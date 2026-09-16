@@ -878,6 +878,7 @@ fn ensure_inventory_selection(
 }
 
 fn request_inventory_slot(
+    mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
     keys: Res<ButtonInput<KeyCode>>,
     players: Query<&crate::interaction::InteractionMode, With<LocalPlayer>>,
     mut requests: MessageWriter<SelectInventorySlotRequested>,
@@ -892,7 +893,15 @@ fn request_inventory_slot(
         (KeyCode::Digit4, 3),
     ]
     .into_iter()
-    .find_map(|(key, slot)| keys.just_pressed(key).then_some(slot));
+    .find_map(|(key, slot)| {
+        let action = [
+            crate::local_input::Action::Hotbar1,
+            crate::local_input::Action::Hotbar2,
+            crate::local_input::Action::Hotbar3,
+            crate::local_input::Action::Hotbar4,
+        ][slot as usize];
+        crate::local_input::take_action(&mut input, action, keys.just_pressed(key)).then_some(slot)
+    });
     if let Some(slot) = selected {
         requests.write(SelectInventorySlotRequested { slot });
     }
@@ -942,11 +951,16 @@ fn handle_select_inventory_slot(
 }
 
 fn request_drop(
+    mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
     keys: Res<ButtonInput<KeyCode>>,
     settings: Res<crate::settings::Settings>,
     mut requests: MessageWriter<DropRequested>,
 ) {
-    if keys.just_pressed(settings.bindings.drop) {
+    if crate::local_input::take_action(
+        &mut input,
+        crate::local_input::Action::Drop,
+        keys.just_pressed(settings.bindings.drop),
+    ) {
         requests.write(DropRequested);
     }
 }

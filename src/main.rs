@@ -36,6 +36,7 @@ mod lab;
 /// Writing on the bottle: what a container claims to be, as distinct from
 /// what it is.
 mod labels;
+mod local_input;
 mod machines;
 mod menu;
 mod nav;
@@ -74,6 +75,10 @@ mod world_state;
 use bevy::prelude::*;
 
 fn main() {
+    if let Err(error) = saves::prepare_user_data() {
+        eprintln!("Cannot prepare ChemGame user data: {error}");
+        std::process::exit(1);
+    }
     let mut app = App::new();
 
     // A Steam build has no loose fallback for original data, maps, models or
@@ -141,6 +146,7 @@ fn main() {
     // Before the plugins, so `NetPlugin` sees a mode already chosen and the
     // loader knows whether there is a menu to show.
     net::apply_command_line(&mut app);
+    app.add_plugins(local_input::LocalInputPlugin);
 
     app.add_plugins((
         (

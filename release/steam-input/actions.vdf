@@ -1,0 +1,171 @@
+"Action Manifest"
+{
+    "configurations"
+    {
+        "controller_neptune"
+        {
+            "0"
+            {
+                "path" "neptune.vdf"
+            }
+        }
+        "controller_xboxone"
+        {
+            "0"
+            {
+                "path" "xboxone.vdf"
+            }
+        }
+        "controller_xbox360"
+        {
+            "0"
+            {
+                "path" "xbox360.vdf"
+            }
+        }
+        "controller_ps4"
+        {
+            "0"
+            {
+                "path" "ps4.vdf"
+            }
+        }
+        "controller_ps5"
+        {
+            "0"
+            {
+                "path" "ps5.vdf"
+            }
+        }
+        "controller_switch_pro"
+        {
+            "0"
+            {
+                "path" "switch_pro.vdf"
+            }
+        }
+        "controller_generic"
+        {
+            "0"
+            {
+                "path" "generic.vdf"
+            }
+        }
+    }
+    "actions"
+    {
+        "Gameplay"
+        {
+            "title" "#Gameplay"
+            "legacy_set" "0"
+            "StickPadGyro"
+            {
+                "move"
+                {
+                    "title" "#move"
+                    "input_mode" "joystick_move"
+                }
+                "look"
+                {
+                    "title" "#look"
+                    "input_mode" "absolute_mouse"
+                }
+            }
+            "Button"
+            {
+                "interact" "#interact"
+                "back" "#back"
+                "inspect" "#inspect"
+                "wheel" "#wheel"
+                "book" "#book"
+                "pause" "#pause"
+                "sprint" "#sprint"
+                "proximity_voice" "#proximity_voice"
+                "handset_voice" "#handset_voice"
+                "hotbar_1" "#hotbar_1"
+                "hotbar_2" "#hotbar_2"
+                "hotbar_3" "#hotbar_3"
+                "hotbar_4" "#hotbar_4"
+                "crew" "#crew"
+                "label" "#label"
+                "drop" "#drop"
+                "drink" "#drink"
+                "apply" "#apply"
+            }
+        }
+        "Panels"
+        {
+            "title" "#Panels"
+            "legacy_set" "0"
+            "StickPadGyro"
+            {
+                "move"
+                {
+                    "title" "#move"
+                    "input_mode" "joystick_move"
+                }
+                "panel_look"
+                {
+                    "title" "#look"
+                    "input_mode" "joystick_move"
+                }
+            }
+            "Button"
+            {
+                "confirm" "#confirm"
+                "back" "#back"
+                "book" "#book"
+                "pause" "#pause"
+                "inspect" "#inspect"
+                "crew" "#crew"
+                "proximity_voice" "#proximity_voice"
+                "handset_voice" "#handset_voice"
+                "up" "#up"
+                "down" "#down"
+                "left" "#left"
+                "right" "#right"
+                "previous_tab" "#previous_tab"
+                "next_tab" "#next_tab"
+                "text_entry" "#text_entry"
+            }
+        }
+    }
+    "localization"
+    {
+        "english"
+        {
+            "title" "ChemGame controls"
+            "description" "Chemistry, voice and panel navigation"
+            "Gameplay" "Gameplay"
+            "Panels" "Panels"
+            "apply" "Apply"
+            "back" "Back"
+            "book" "Book"
+            "confirm" "Confirm"
+            "crew" "Crew"
+            "down" "Down"
+            "drink" "Drink"
+            "drop" "Drop"
+            "handset_voice" "Handset voice"
+            "hotbar_1" "Hotbar 1"
+            "hotbar_2" "Hotbar 2"
+            "hotbar_3" "Hotbar 3"
+            "hotbar_4" "Hotbar 4"
+            "inspect" "Inspect"
+            "interact" "Interact"
+            "label" "Label"
+            "left" "Left"
+            "look" "Look"
+            "move" "Move"
+            "next_tab" "Next tab"
+            "pause" "Pause"
+            "previous_tab" "Previous tab"
+            "proximity_voice" "Proximity voice"
+            "right" "Right"
+            "sprint" "Sprint"
+            "text_entry" "Text entry"
+            "up" "Up"
+            "wheel" "Wheel"
+        }
+    }
+}

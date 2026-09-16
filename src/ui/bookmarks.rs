@@ -30,7 +30,9 @@ use super::icons::{icon_image, BookIcon, BookIconAssets};
 use super::{BOOK_ACCENT, BOOK_INSET, LABEL_INK, TEXT, TEXT_DIM};
 use crate::interaction::InteractionMode;
 use crate::player::LocalPlayer;
-use crate::settings::{key_label, Settings};
+#[cfg(test)]
+use crate::settings::key_label;
+use crate::settings::Settings;
 
 /// How long a tab takes to fly out or come home, in seconds.
 ///
@@ -561,10 +563,19 @@ pub(super) fn click_bookmarks(
 
 pub(super) fn update_bookmark_keys(
     settings: Option<Res<Settings>>,
+    instructions: Option<Res<crate::local_input::presentation::InstructionBindings>>,
     mut chips: Query<(&BookmarkKeyText, &mut Text)>,
 ) {
     for (chip, mut text) in &mut chips {
-        let wanted = key_label(chip.0.key(settings.as_deref()));
+        let token = match chip.0 {
+            Bookmark::Manual => "{book}",
+            Bookmark::Crew => "{social}",
+        };
+        let wanted = crate::local_input::presentation::binding_label(
+            token,
+            chip.0.key(settings.as_deref()),
+            instructions.as_deref(),
+        );
         if text.0 != wanted {
             text.0 = wanted;
         }

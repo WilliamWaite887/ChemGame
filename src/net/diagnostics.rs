@@ -65,11 +65,11 @@ fn role_from_env_args() -> &'static str {
 }
 
 fn netlog_path(role: &str) -> Option<PathBuf> {
-    let root = crate::saves::saves_root();
+    let root = crate::saves::data_root();
     // One level above `saves/`, i.e. directly under the app data folder —
     // this is not save data and must never go through the signed/
     // recoverable save path.
-    let dir = root.parent().map(PathBuf::from).unwrap_or(root);
+    let dir = root;
     if let Err(error) = std::fs::create_dir_all(&dir) {
         warn!("could not create {}: {error}", dir.display());
         return None;

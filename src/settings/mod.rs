@@ -57,6 +57,7 @@ pub(crate) struct AdjustFocusedSlider {
 impl Plugin for SettingsPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(Settings::load())
+            .init_resource::<UiScale>()
             .init_resource::<Paused>()
             .init_resource::<PauseScreen>()
             .init_resource::<Rebinding>()
@@ -385,6 +386,7 @@ fn draw_root(commands: &mut Commands, co_op: bool, training: bool) {
 /// matches on it to format.
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 enum Knob {
+    UiScale,
     Sensitivity,
     Fov,
     Volume,
@@ -410,6 +412,7 @@ impl Knob {
     /// the range rather than at an end, so the shipped value reads as a choice.
     fn range(self) -> (f32, f32) {
         match self {
+            Knob::UiScale => (0.75, 1.5),
             Knob::Sensitivity => (0.0005, 0.0075),
             Knob::Fov => (30.0, 90.0),
             Knob::Volume => (0.0, 1.0),
@@ -425,6 +428,7 @@ impl Knob {
 
     fn title(self) -> &'static str {
         match self {
+            Knob::UiScale => "UI size",
             Knob::Sensitivity => "Look sensitivity",
             Knob::Fov => "Field of view",
             Knob::Volume => "Volume",
@@ -435,6 +439,7 @@ impl Knob {
 
     fn read(self, settings: &Settings) -> f32 {
         match self {
+            Knob::UiScale => settings.ui_scale,
             Knob::Sensitivity => settings.mouse_sensitivity,
             Knob::Fov => settings.fov_degrees,
             Knob::Volume => settings.master_volume,
@@ -445,6 +450,7 @@ impl Knob {
 
     fn write(self, settings: &mut Settings, value: f32) {
         match self {
+            Knob::UiScale => settings.ui_scale = value,
             Knob::Sensitivity => settings.mouse_sensitivity = value,
             Knob::Fov => settings.fov_degrees = value,
             Knob::Volume => settings.master_volume = value,
@@ -457,6 +463,7 @@ impl Knob {
     /// player actually thinks in, which is why this is not one shared format.
     fn format(self, value: f32) -> String {
         match self {
+            Knob::UiScale => format!("{:.0}%", value * 100.0),
             // Scaled up: "0.0022" is a number nobody can compare at a glance,
             // and the underlying radians-per-pixel is an implementation detail.
             Knob::Sensitivity => format!("{:.0}", value * 1000.0 * 10.0),
@@ -530,7 +537,13 @@ struct ResolutionChoice(u32, u32);
 /// The only resolutions offered on screen. There is no dropdown or free-form
 /// numeric entry widget anywhere in this UI — every discrete choice here is a
 /// button row, same as the dispense-amount buttons in `ui::chemmaster5000_body`.
-const RESOLUTION_PRESETS: [(u32, u32); 4] = [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440)];
+const RESOLUTION_PRESETS: [(u32, u32); 5] = [
+    (1280, 720),
+    (1280, 800),
+    (1600, 900),
+    (1920, 1080),
+    (2560, 1440),
+];
 
 /// Shared by both ways of reaching Settings — the pause-reached screen and the
 /// main menu's own — so the copy on the two can't drift apart.
@@ -557,6 +570,7 @@ pub(crate) fn settings_body(panel: &mut ChildSpawnerCommands, settings: &Setting
         ))
         .with_children(|pane| {
             for knob in [
+                Knob::UiScale,
                 Knob::Sensitivity,
                 Knob::Fov,
                 Knob::Volume,
@@ -718,7 +732,7 @@ fn drag_sliders(
     let Ok(window) = windows.single() else {
         return;
     };
-    let Some(cursor) = window.cursor_position() else {
+    let Some(cursor) = window.physical_cursor_position() else {
         return;
     };
     let Some((_, _, node, transform)) = sliders.iter().find(|(slider, _, _, _)| slider.0 == knob)
@@ -807,6 +821,7 @@ pub(crate) fn controls_body(
             ScrollPane,
         ))
         .with_children(|pane| {
+            crate::local_input::presentation::binding_button(pane);
             for slot in BindingSlot::ALL {
                 binding_row(pane, slot, settings, rebinding);
             }
@@ -1023,11 +1038,13 @@ fn sync_display_buttons(
 /// neither wakes the window backend every frame it happens to run.
 fn apply_display_settings(
     settings: Res<Settings>,
+    mut ui_scale: ResMut<UiScale>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
 ) {
     if !settings.is_changed() {
         return;
     }
+    ui_scale.0 = settings.ui_scale;
     let Ok(mut window) = windows.single_mut() else {
         return;
     };
@@ -1052,6 +1069,10 @@ fn apply_display_settings(
 #[derive(Resource, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Missing versions are legacy. Defaults for newly-created settings use 1.
+    #[serde(default)]
+    pub version: u32,
+    pub ui_scale: f32,
     /// Radians of yaw per pixel of mouse movement. Was a hardcoded constant in
     /// `player`.
     pub mouse_sensitivity: f32,
@@ -1083,6 +1104,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            version: 1,
+            ui_scale: 1.0,
             // The value the game shipped with, so an existing player's hands
             // do not have to relearn anything.
             mouse_sensitivity: 0.0022,
@@ -1109,14 +1132,9 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Beside the real save slots, not a literal relative path — so a
-    /// packaged build's settings land under `%LOCALAPPDATA%\ChemGame\saves`
-    /// alongside the saves themselves (and under Steam Cloud) instead of
-    /// wherever the executable's current directory happens to be. In a dev or
-    /// test build this resolves to the same relative `saves/` it always has,
-    /// since `saves::saves_root()`'s own fallback is that literal path.
+    /// Machine preferences stay in the data root, outside the Cloud save folder.
     fn path() -> PathBuf {
-        saves::saves_root().join("settings.ron")
+        saves::data_root().join("settings.ron")
     }
 
     /// Reads the file, falling back to defaults for anything missing.
@@ -1129,13 +1147,8 @@ impl Settings {
         if !path.exists() {
             return Settings::default();
         }
-        match std::fs::read_to_string(&path).map(|text| ron::from_str::<Settings>(&text)) {
-            Ok(Ok(mut settings)) => {
-                settings.bindings.migrate_inspect_binding();
-                settings.bindings.migrate_push_to_talk_binding();
-                settings.bindings.migrate_handset_talk_binding();
-                settings
-            }
+        match std::fs::read_to_string(&path).map(|text| Self::decode(&text)) {
+            Ok(Ok(settings)) => settings,
             Ok(Err(error)) => {
                 warn!("ignoring unreadable {}: {error}", path.display());
                 Settings::default()
@@ -1146,6 +1159,51 @@ impl Settings {
             }
         }
     }
+
+    fn decode(text: &str) -> Result<Self, ron::error::SpannedError> {
+        let mut settings: Self = ron::from_str(text)?;
+        // Defaults erase missing-field information. Read presence separately before
+        // repairing newly introduced legacy bindings; explicit choices always win.
+        let presence: BindingPresenceFile = ron::from_str(text)?;
+        if settings.version == 0 {
+            if !presence.bindings.inspect {
+                settings.bindings.migrate_inspect_binding();
+            }
+            if !presence.bindings.push_to_talk {
+                settings.bindings.migrate_push_to_talk_binding();
+            }
+            if !presence.bindings.handset_talk {
+                settings.bindings.migrate_handset_talk_binding();
+            }
+        }
+        settings.version = 1;
+        settings.ui_scale = if settings.ui_scale.is_finite() {
+            settings.ui_scale.clamp(0.75, 1.5)
+        } else {
+            1.0
+        };
+        Ok(settings)
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct BindingPresenceFile {
+    bindings: BindingPresence,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct BindingPresence {
+    #[serde(deserialize_with = "binding_present")]
+    inspect: bool,
+    #[serde(deserialize_with = "binding_present")]
+    push_to_talk: bool,
+    #[serde(deserialize_with = "binding_present")]
+    handset_talk: bool,
+}
+fn binding_present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    KeyCode::deserialize(deserializer).map(|_| true)
 }
 
 /// Writes the file whenever anything actually changed.
@@ -1497,6 +1555,7 @@ fn handle_binding_clicks(
 /// uses for the join screen's text field: arm on click, consume the next
 /// relevant key event, disarm.
 fn capture_rebind_key(
+    mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
     mut keys: MessageReader<KeyboardInput>,
     mut rebinding: ResMut<Rebinding>,
     mut settings: ResMut<Settings>,
@@ -1507,6 +1566,11 @@ fn capture_rebind_key(
         keys.clear();
         return;
     };
+    if crate::local_input::take_action(&mut input, crate::local_input::Action::Back, false) {
+        rebinding.0 = None;
+        keys.clear();
+        return;
+    }
     for key in keys.read() {
         if key.state != ButtonState::Pressed {
             continue;
@@ -1737,6 +1801,40 @@ mod tests {
     }
 
     #[test]
+    fn legacy_repairs_only_missing_bindings_and_preserves_explicit_collisions() {
+        let missing =
+            Settings::decode("(bindings: (interact: KeyI, drop: KeyV, book: KeyC))").unwrap();
+        assert_eq!(missing.version, 1);
+        assert_ne!(missing.bindings.inspect, KeyCode::KeyI);
+        assert_ne!(missing.bindings.push_to_talk, KeyCode::KeyV);
+        assert_ne!(missing.bindings.handset_talk, KeyCode::KeyC);
+        let explicit = Settings::decode("(bindings: (interact: KeyI, inspect: KeyI, drop: KeyV, push_to_talk: KeyV, book: KeyC, handset_talk: KeyC))").unwrap();
+        assert_eq!(explicit.bindings.inspect, KeyCode::KeyI);
+        assert_eq!(explicit.bindings.push_to_talk, KeyCode::KeyV);
+        assert_eq!(explicit.bindings.handset_talk, KeyCode::KeyC);
+        assert_eq!(explicit.ui_scale, 1.0);
+        let current = Settings::decode(&ron::to_string(&explicit).unwrap()).unwrap();
+        assert_eq!(current, explicit);
+    }
+
+    #[test]
+    fn ui_scale_is_local_persisted_bounded_and_supports_deck_resolution() {
+        assert!(RESOLUTION_PRESETS.contains(&(1280, 800)));
+        assert_eq!(Settings::decode("(ui_scale: 9.0)").unwrap().ui_scale, 1.5);
+        assert_eq!(Settings::decode("(ui_scale: NaN)").unwrap().ui_scale, 1.0);
+        let settings = Settings {
+            ui_scale: 1.25,
+            ..default()
+        };
+        assert_eq!(
+            Settings::decode(&ron::to_string(&settings).unwrap())
+                .unwrap()
+                .ui_scale,
+            1.25
+        );
+    }
+
+    #[test]
     fn a_settings_file_missing_every_field_still_loads() {
         // `#[serde(default)]` on both structs is what keeps adding a knob from
         // costing an existing player the ones they already set.
@@ -1960,6 +2058,7 @@ mod tests {
     #[test]
     fn applying_display_settings_writes_the_dialled_in_mode_and_resolution() {
         let mut app = App::new();
+        app.init_resource::<UiScale>();
         app.insert_resource(Settings {
             display_mode: DisplayMode::Fullscreen,
             resolution: (1920, 1080),
@@ -2000,6 +2099,7 @@ mod tests {
         }
 
         let mut app = App::new();
+        app.init_resource::<UiScale>();
         app.insert_resource(Settings::default())
             .init_resource::<WasChanged>();
         app.world_mut().spawn((Window::default(), PrimaryWindow));
@@ -2050,8 +2150,9 @@ mod tests {
     }
 
     #[test]
-    fn settings_live_beside_the_real_save_slots() {
-        assert_eq!(Settings::path(), saves::saves_root().join("settings.ron"));
+    fn settings_live_outside_the_cloud_save_directory() {
+        assert_eq!(Settings::path(), saves::data_root().join("settings.ron"));
+        assert!(!Settings::path().starts_with(saves::saves_root()));
     }
 
     #[test]

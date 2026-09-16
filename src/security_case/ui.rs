@@ -40,17 +40,14 @@ fn opened(
     }
 }
 fn buttons(
-    buttons: Query<(&Interaction, &ButtonAction), (Changed<Interaction>, With<Button>)>,
+    buttons: Query<(Entity, &Interaction, &ButtonAction), (Changed<Interaction>, With<Button>)>,
     view: Res<View>,
     mut modes: Query<&mut InteractionMode, With<LocalPlayer>>,
     mut requests: MessageWriter<CaseActionRequested>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    activation: crate::menu::ControlActivation,
 ) {
-    if !mouse.just_pressed(MouseButton::Left) {
-        return;
-    }
-    for (interaction, action) in &buttons {
-        if *interaction != Interaction::Pressed {
+    for (entity, interaction, action) in &buttons {
+        if *interaction != Interaction::Pressed || !activation.accepts(entity) {
             continue;
         }
         for mut mode in &mut modes {

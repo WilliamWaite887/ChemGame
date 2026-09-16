@@ -248,6 +248,7 @@ fn stop_capture(mut state: NonSendMut<CaptureState>) {
 /// contains fresh audio rather than a moment already a hundred milliseconds
 /// stale.
 fn capture_and_send_voice(
+    input: Option<Res<crate::local_input::LocalInputFrame>>,
     keys: Res<ButtonInput<KeyCode>>,
     settings: Res<Settings>,
     paused: Res<Paused>,
@@ -268,9 +269,17 @@ fn capture_and_send_voice(
     // The handset wins a simultaneous press: reaching for it is a deliberate
     // choice to be heard station-wide, and letting the far quieter, easy to
     // brush "proximity" key silently win instead would bury that choice.
-    let wanted_mode = if live && keys.pressed(settings.bindings.handset_talk) {
+    let handset = input.as_deref().map_or_else(
+        || keys.pressed(settings.bindings.handset_talk),
+        |input| input.held(crate::local_input::Action::HandsetVoice),
+    );
+    let proximity = input.as_deref().map_or_else(
+        || keys.pressed(settings.bindings.push_to_talk),
+        |input| input.held(crate::local_input::Action::ProximityVoice),
+    );
+    let wanted_mode = if live && handset {
         Some(VoiceMode::Handset(VoiceChannel::Common))
-    } else if live && keys.pressed(settings.bindings.push_to_talk) {
+    } else if live && proximity {
         Some(VoiceMode::Proximity)
     } else {
         None
@@ -367,7 +376,10 @@ fn capture_and_send_voice(
 #[derive(Component)]
 struct TransmittingIndicator;
 
-fn spawn_transmitting_indicator(mut commands: Commands, existing: Query<(), With<TransmittingIndicator>>) {
+fn spawn_transmitting_indicator(
+    mut commands: Commands,
+    existing: Query<(), With<TransmittingIndicator>>,
+) {
     if !existing.is_empty() {
         return;
     }
@@ -385,7 +397,11 @@ fn spawn_transmitting_indicator(mut commands: Commands, existing: Query<(), With
         GlobalZIndex(29),
         TransmittingIndicator,
         crate::until_we_leave_the_lab(),
-        children![(Text::new(""), TextFont::from_font_size(13.0), TextColor::WHITE)],
+        children![(
+            Text::new(""),
+            TextFont::from_font_size(13.0),
+            TextColor::WHITE
+        )],
     ));
 }
 

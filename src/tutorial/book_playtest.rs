@@ -19,7 +19,7 @@ pub(super) fn install(app: &mut App) {
     app.init_resource::<Run>()
         .add_systems(
             PreUpdate,
-            super::playtest::ignore_live_input.after(bevy::input::InputSystems),
+            super::playtest::ignore_live_input.in_set(crate::local_input::InputSet::TestInjection),
         )
         .add_systems(Update, drive);
 }

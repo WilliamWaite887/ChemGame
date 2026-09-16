@@ -40,13 +40,17 @@ impl ReleaseAssetReader {
                 .ok_or("this packed build was compiled without CHEMGAME_ASSET_KEY")?,
         )
         .map_err(|error| error.to_string())?;
-        let root = FileAssetReader::get_base_path();
+        let root = std::env::current_exe()
+            .map_err(|error| format!("cannot locate executable: {error}"))?
+            .parent()
+            .ok_or("executable has no parent directory")?
+            .to_path_buf();
         let packs = PACKS
             .iter()
             .map(|name| PackFile::open(&root.join(name), key).map_err(|error| error.to_string()))
             .collect::<Result<_, _>>()?;
         Ok(Self {
-            loose: FileAssetReader::new("assets"),
+            loose: FileAssetReader::new(root.join("assets")),
             packs,
         })
     }

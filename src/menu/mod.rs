@@ -89,6 +89,7 @@ impl Plugin for MenuPlugin {
             .init_resource::<MenuReturn>()
             .init_resource::<MenuSyntheticPress>()
             .init_resource::<MenuStickRepeat>()
+            .init_resource::<NavigationState>()
             .insert_resource(InputFocusVisible(true))
             .add_systems(Startup, backdrop::load_assets)
             .add_systems(
@@ -126,17 +127,25 @@ impl Plugin for MenuPlugin {
             .add_systems(OnExit(MenuScreen::Controls), clear_screen)
             .add_systems(OnExit(MenuScreen::Credits), clear_screen)
             .add_systems(
-                Update,
+                PreUpdate,
                 (
                     prepare_menu_navigation,
                     navigate_menu,
+                    scroll_focus_into_view,
+                    show_menu_focus,
+                )
+                    .chain()
+                    .after(crate::local_input::InputSet::Overlays),
+            )
+            .add_systems(
+                Update,
+                (
                     type_address.run_if(in_state(MenuScreen::Join)),
                     show_typed_address.run_if(in_state(MenuScreen::Join)),
                     handle_menu_clicks,
                     refresh_save_screen.run_if(in_state(MenuScreen::Save)),
                     handle_connect_failure.run_if(in_state(AppState::Connecting)),
                     button_feedback,
-                    show_menu_focus,
                     backdrop::animate_environment.run_if(backdrop::menu_or_connecting),
                 )
                     .chain()
@@ -178,6 +187,86 @@ struct MenuReturn(Option<MenuScreen>);
 #[derive(Resource, Default)]
 struct MenuSyntheticPress(Option<Entity>);
 
+#[derive(Component)]
+pub(crate) struct NavigationScope(pub i32);
+
+/// Shoulder navigation cycles the tabs in the focused group, then the primary
+/// group when focus is in that panel's content. Ordering follows visible UI order.
+#[derive(Component)]
+pub(crate) struct NavigationTab(pub u8, pub usize);
+
+/// Informational badges can receive focus to explain their icon, without an
+/// activation handler or pretending that they perform a gameplay action.
+#[derive(Component)]
+pub(crate) struct NavigableTooltip;
+
+#[derive(Resource, Default)]
+struct NavigationState {
+    eligible: std::collections::HashSet<Entity>,
+    order: Vec<Entity>,
+    key: String,
+    remembered: std::collections::HashMap<String, usize>,
+}
+
+/// Mouse and controller activations are both edges on a specific control.
+#[derive(SystemParam)]
+pub(crate) struct ControlActivation<'w> {
+    mouse: Option<Res<'w, ButtonInput<MouseButton>>>,
+    synthetic: Option<Res<'w, MenuSyntheticPress>>,
+}
+impl ControlActivation<'_> {
+    pub fn accepts(&self, entity: Entity) -> bool {
+        self.mouse
+            .as_ref()
+            .is_none_or(|mouse| mouse.just_pressed(MouseButton::Left))
+            || self
+                .synthetic
+                .as_ref()
+                .is_some_and(|press| press.0 == Some(entity))
+    }
+}
+
+type NavigationAncestors<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Option<&'static ChildOf>,
+        Option<&'static GlobalZIndex>,
+        Option<&'static NavigationScope>,
+        Option<&'static Node>,
+        Option<&'static Visibility>,
+        Option<&'static InheritedVisibility>,
+    ),
+>;
+fn navigation_scope(mut entity: Entity, ancestors: &NavigationAncestors) -> Option<(i32, Entity)> {
+    let mut scope = (0, entity);
+    for _ in 0..128 {
+        let Ok((parent, z, explicit, node, visibility, inherited)) = ancestors.get(entity) else {
+            return None;
+        };
+        if node.is_some_and(|n| n.display == Display::None)
+            || visibility == Some(&Visibility::Hidden)
+            || inherited.is_some_and(|v| !v.get())
+        {
+            return None;
+        }
+        let priority = explicit.map(|v| v.0).or_else(|| z.map(|v| v.0));
+        if let Some(priority) = priority {
+            if priority >= scope.0 {
+                scope = (priority, entity);
+            }
+        }
+        let Some(parent) = parent else {
+            if scope.0 == 0 {
+                scope.1 = entity;
+            }
+            return Some(scope);
+        };
+        entity = parent.parent();
+    }
+    None
+}
+
 /// Repeat state for an analogue stick held past the navigation threshold.
 #[derive(Resource, Default)]
 struct MenuStickRepeat {
@@ -188,8 +277,8 @@ struct MenuStickRepeat {
 
 /// The address being typed on the join screen.
 #[derive(Resource, Default)]
-struct AddressInput {
-    text: String,
+pub(crate) struct AddressInput {
+    pub text: String,
     /// Set by Enter, cleared by the system that acts on it.
     submitted: bool,
 }
@@ -211,32 +300,113 @@ fn reset_pending_delete(mut pending: ResMut<PendingDelete>) {
 /// establishes a deterministic first focus after a screen rebuild.
 fn prepare_menu_navigation(
     mut commands: Commands,
-    buttons: Query<(Entity, Option<&crate::ui::ButtonTone>), With<Button>>,
-    added: Query<Entity, Added<Button>>,
+    buttons: Query<
+        (
+            Entity,
+            Option<&crate::ui::ButtonTone>,
+            Has<AutoDirectionalNavigation>,
+            Has<Outline>,
+        ),
+        Or<(With<Button>, With<NavigableTooltip>)>,
+    >,
+    ancestors: NavigationAncestors,
+    mode: Query<&crate::interaction::InteractionMode, With<crate::player::LocalPlayer>>,
+    screen: Res<State<MenuScreen>>,
+    pause_screen: Res<settings::PauseScreen>,
+    paused: Res<settings::Paused>,
+    mut navigation: ResMut<NavigationState>,
     mut focus: ResMut<InputFocus>,
+    children: Query<&Children>,
 ) {
-    for entity in &added {
-        commands.entity(entity).insert((
-            AutoDirectionalNavigation::default(),
-            Outline::new(px(2), px(2), Color::NONE),
-        ));
-    }
-
-    let focus_is_live = focus
+    if let Some(index) = focus
         .get()
-        .is_some_and(|entity| buttons.get(entity).is_ok());
-    if focus_is_live {
+        .and_then(|f| navigation.order.iter().position(|e| *e == f))
+    {
+        let key = navigation.key.clone();
+        navigation.remembered.insert(key, index);
+    }
+    let candidates: Vec<_> = buttons
+        .iter()
+        .filter(|(_, tone, _, _)| tone != &Some(&crate::ui::ButtonTone::Disabled))
+        .filter_map(|(entity, _, _, _)| {
+            navigation_scope(entity, &ancestors).map(|scope| (entity, scope))
+        })
+        .collect();
+    let active = candidates
+        .iter()
+        .map(|(_, scope)| *scope)
+        .max_by_key(|(priority, root)| (*priority, root.to_bits()));
+    navigation.eligible = candidates
+        .iter()
+        .filter(|(_, scope)| Some(*scope) == active)
+        .map(|(entity, _)| *entity)
+        .collect();
+    for (entity, _, navigable, outline) in &buttons {
+        if navigation.eligible.contains(&entity) {
+            if !navigable {
+                commands
+                    .entity(entity)
+                    .insert(AutoDirectionalNavigation::default());
+            }
+            if !outline {
+                commands
+                    .entity(entity)
+                    .insert(Outline::new(px(2), px(2), Color::NONE));
+            }
+        } else if navigable {
+            commands
+                .entity(entity)
+                .remove::<AutoDirectionalNavigation>();
+            commands
+                .entity(entity)
+                .insert(Outline::new(px(2), px(2), Color::NONE));
+        }
+    }
+    let mut eligible: Vec<_> = navigation.eligible.iter().copied().collect();
+    // Entity indices are recycled after a dynamic rebuild, so sorting them can
+    // put the last button first. Follow authored sibling order through the tree.
+    eligible.sort_by_key(|entity| {
+        let mut current = *entity;
+        let mut path = Vec::new();
+        for _ in 0..128 {
+            let Ok((Some(parent), ..)) = ancestors.get(current) else {
+                break;
+            };
+            path.push(
+                children
+                    .get(parent.parent())
+                    .ok()
+                    .and_then(|siblings| siblings.iter().position(|e| e == current))
+                    .unwrap_or(0),
+            );
+            current = parent.parent();
+        }
+        path.reverse();
+        path
+    });
+    navigation.key = format!(
+        "{:?}:{:?}:{:?}:{:?}:{:?}",
+        screen.get(),
+        paused.0,
+        *pause_screen,
+        mode.iter().next(),
+        active.map(|s| s.0)
+    );
+    navigation.order = eligible;
+    if focus
+        .get()
+        .is_some_and(|entity| navigation.eligible.contains(&entity))
+    {
         return;
     }
-
-    let mut eligible: Vec<_> = buttons
-        .iter()
-        .filter(|(_, tone)| tone != &Some(&crate::ui::ButtonTone::Disabled))
-        .map(|(entity, _)| entity)
-        .collect();
-    eligible.sort_by_key(|entity| entity.index());
-    if let Some(first) = eligible.first().copied() {
-        focus.set(first, FocusCause::Navigated);
+    let index = navigation
+        .remembered
+        .get(&navigation.key)
+        .copied()
+        .unwrap_or(0)
+        .min(navigation.order.len().saturating_sub(1));
+    if let Some(restored) = navigation.order.get(index).copied() {
+        focus.set(restored, FocusCause::Navigated);
     } else {
         focus.clear();
     }
@@ -254,7 +424,11 @@ fn stick_direction(stick: Vec2) -> IVec2 {
 
 #[derive(SystemParam)]
 struct MenuControls<'w, 's> {
-    time: Res<'w, Time>,
+    time: Res<'w, Time<Real>>,
+    actions: Option<ResMut<'w, crate::local_input::LocalInputFrame>>,
+    app_state: Res<'w, State<AppState>>,
+    pointer: Res<'w, bevy::input::mouse::AccumulatedMouseMotion>,
+    mouse: Res<'w, ButtonInput<MouseButton>>,
     keys: Res<'w, ButtonInput<KeyCode>>,
     gamepads: Query<'w, 's, &'static Gamepad>,
     rebinding: Res<'w, Rebinding>,
@@ -277,19 +451,37 @@ type MenuButtons<'w, 's> = Query<
 /// Left/right adjusts a focused slider; all other controls use the same
 /// automatic spatial relationships as their on-screen layout.
 fn navigate_menu(
-    input: MenuControls,
+    mut input: MenuControls,
+    navigation: Res<NavigationState>,
+    ancestors: NavigationAncestors,
     mut repeat: ResMut<MenuStickRepeat>,
     mut synthetic: ResMut<MenuSyntheticPress>,
     mut navigator: AutoDirectionalNavigator,
     mut buttons: MenuButtons,
-    mut scroll_panes: Query<(&mut ScrollPosition, &ComputedNode), With<crate::ui::ScrollPane>>,
+    mut scroll_panes: Query<
+        (Entity, &mut ScrollPosition, &ComputedNode),
+        With<crate::ui::ScrollPane>,
+    >,
     mut slider_adjustments: MessageWriter<settings::AdjustFocusedSlider>,
+    tabs: Query<(Entity, &NavigationTab, Has<crate::ui::Selected>)>,
 ) {
     // Release last frame's synthetic press before looking for a new one.
     if let Some(entity) = synthetic.0.take() {
         if let Ok((_, mut interaction, _, _, _)) = buttons.get_mut(entity) {
             *interaction = Interaction::None;
         }
+    }
+    if input.actions.as_ref().is_some_and(|frame| {
+        frame.fully_consumed()
+            || matches!(
+                frame.context,
+                crate::local_input::Context::Blocked
+                    | crate::local_input::Context::Roaming
+                    | crate::local_input::Context::Wheel
+                    | crate::local_input::Context::Rebinding
+            )
+    }) {
+        return;
     }
 
     // While a key binding is armed, its capture system owns the keyboard.
@@ -316,7 +508,7 @@ fn navigate_menu(
     let scroll_to_start = keyboard_enabled && input.keys.just_pressed(KeyCode::Home);
     let scroll_to_end = keyboard_enabled && input.keys.just_pressed(KeyCode::End);
     let mut analogue = IVec2::ZERO;
-    for gamepad in &input.gamepads {
+    for gamepad in input.gamepads.iter().filter(|_| input.actions.is_none()) {
         direction.x += i32::from(gamepad.just_pressed(GamepadButton::DPadRight))
             - i32::from(gamepad.just_pressed(GamepadButton::DPadLeft));
         direction.y += i32::from(gamepad.just_pressed(GamepadButton::DPadUp))
@@ -331,10 +523,94 @@ fn navigate_menu(
             analogue = stick_direction(gamepad.left_stick());
         }
     }
+    let mut tab_target = None;
+    if let Some(frame) = input.actions.as_deref_mut() {
+        use crate::local_input::{Action, Context};
+        direction = IVec2::new(
+            i32::from(frame.take(Action::Right)) - i32::from(frame.take(Action::Left)),
+            i32::from(frame.take(Action::Up)) - i32::from(frame.take(Action::Down)),
+        );
+        select = frame.take(Action::Confirm);
+        let tab_step =
+            i32::from(frame.take(Action::NextTab)) - i32::from(frame.take(Action::PreviousTab));
+        if tab_step != 0 {
+            let group = navigator
+                .input_focus()
+                .and_then(|e| tabs.get(e).ok())
+                .map(|(_, tab, _)| tab.0)
+                .or_else(|| {
+                    tabs.iter()
+                        .filter(|(e, _, _)| navigation.eligible.contains(e))
+                        .map(|(_, tab, _)| tab.0)
+                        .min()
+                });
+            let mut choices: Vec<_> = tabs
+                .iter()
+                .filter(|(e, tab, _)| navigation.eligible.contains(e) && Some(tab.0) == group)
+                .collect();
+            choices.sort_by_key(|(_, tab, _)| tab.1);
+            if !choices.is_empty() {
+                let current = choices
+                    .iter()
+                    .position(|(_, _, selected)| *selected)
+                    .unwrap_or(0);
+                tab_target = Some(
+                    choices[(current as i32 + tab_step).rem_euclid(choices.len() as i32) as usize]
+                        .0,
+                );
+            }
+        }
+        // Playing panels route Back through interaction::panel_input.
+        back = frame.context == Context::Menu
+            && *input.app_state.get() != AppState::Playing
+            && frame.take(Action::Back);
+        scroll_delta += frame.scroll.y * 620.0 * input.time.delta_secs();
+        analogue = stick_direction(Vec2::new(frame.navigation.x, -frame.navigation.y));
+        if analogue == IVec2::ZERO {
+            analogue = IVec2::new(
+                i32::from(frame.held(Action::Right)) - i32::from(frame.held(Action::Left)),
+                i32::from(frame.held(Action::Up)) - i32::from(frame.held(Action::Down)),
+            );
+        }
+    }
 
     if scroll_delta != 0.0 || scroll_to_start || scroll_to_end {
-        for (mut position, computed) in &mut scroll_panes {
-            let limit = (computed.content_size().y - computed.size().y).max(0.0);
+        let focused_scope = navigator
+            .input_focus()
+            .and_then(|e| navigation_scope(e, &ancestors));
+        let mut cursor = navigator.input_focus();
+        let mut selected_pane = None;
+        for _ in 0..128 {
+            let Some(entity) = cursor else {
+                break;
+            };
+            if scroll_panes.contains(entity) {
+                selected_pane = Some(entity);
+                break;
+            }
+            cursor = ancestors
+                .get(entity)
+                .ok()
+                .and_then(|(parent, ..)| parent.map(ChildOf::parent));
+        }
+        if selected_pane.is_none() {
+            selected_pane = scroll_panes
+                .iter()
+                .filter(|(e, _, node)| {
+                    navigation_scope(*e, &ancestors) == focused_scope
+                        && node.content_size().y > node.size().y
+                })
+                .min_by(|a, b| {
+                    (a.2.size().x * a.2.size().y).total_cmp(&(b.2.size().x * b.2.size().y))
+                })
+                .map(|(e, ..)| e);
+        }
+        for (entity, mut position, computed) in &mut scroll_panes {
+            if Some(entity) != selected_pane {
+                continue;
+            }
+            let limit = (computed.content_size().y - computed.size().y).max(0.0)
+                * computed.inverse_scale_factor();
             position.y = if scroll_to_start {
                 0.0
             } else if scroll_to_end {
@@ -403,7 +679,11 @@ fn navigate_menu(
 
     // Hovered mouse controls take focus without hiding the controller ring.
     for (entity, interaction, _, _, _) in &mut buttons {
-        if *interaction == Interaction::Hovered && navigator.input_focus() != Some(entity) {
+        if (input.pointer.delta != Vec2::ZERO || input.mouse.just_pressed(MouseButton::Left))
+            && navigation.eligible.contains(&entity)
+            && *interaction == Interaction::Hovered
+            && navigator.input_focus() != Some(entity)
+        {
             navigator
                 .manual_directional_navigation
                 .focus
@@ -411,10 +691,15 @@ fn navigate_menu(
         }
     }
 
-    let target = if back {
+    let target = if tab_target.is_some() {
+        tab_target
+    } else if back {
         buttons
             .iter()
             .find_map(|(entity, _, menu_action, training_action, _)| {
+                if !navigation.eligible.contains(&entity) {
+                    return None;
+                }
                 let menu_back = menu_action
                     .is_some_and(|action| matches!(action, MenuAction::Back | MenuAction::Cancel));
                 let training_back = training_action
@@ -426,7 +711,11 @@ fn navigate_menu(
     } else {
         None
     };
-    if let Some(entity) = target {
+    if let Some(entity) = target.filter(|entity| navigation.eligible.contains(entity)) {
+        navigator
+            .manual_directional_navigation
+            .focus
+            .set(entity, FocusCause::Navigated);
         if let Ok((_, mut interaction, _, _, _)) = buttons.get_mut(entity) {
             *interaction = Interaction::Pressed;
             synthetic.0 = Some(entity);
@@ -447,6 +736,51 @@ fn show_menu_focus(
         } else {
             Color::NONE
         };
+    }
+}
+
+fn scroll_focus_into_view(
+    focus: Res<InputFocus>,
+    nodes: Query<(&ComputedNode, &UiGlobalTransform)>,
+    parents: Query<&ChildOf>,
+    mut panes: Query<
+        (&ComputedNode, &UiGlobalTransform, &mut ScrollPosition),
+        With<crate::ui::ScrollPane>,
+    >,
+) {
+    if !focus.is_changed() {
+        return;
+    }
+    let Some(mut current) = focus.get() else {
+        return;
+    };
+    let Ok((focused, transform)) = nodes.get(current) else {
+        return;
+    };
+    let center = transform.translation.y;
+    let half = focused.size().y * 0.5;
+    for _ in 0..128 {
+        let Ok(parent) = parents.get(current) else {
+            break;
+        };
+        current = parent.parent();
+        if let Ok((pane, position, mut scroll)) = panes.get_mut(current) {
+            let top = position.translation.y - pane.size().y * 0.5;
+            let bottom = position.translation.y + pane.size().y * 0.5;
+            let delta = if center - half < top {
+                center - half - top
+            } else if center + half > bottom {
+                center + half - bottom
+            } else {
+                0.0
+            };
+            let scale = pane.inverse_scale_factor();
+            let limit = (pane.content_size().y - pane.size().y).max(0.0) * scale;
+            if delta != 0.0 {
+                scroll.y = (scroll.y + delta * scale).clamp(0.0, limit);
+            }
+            break;
+        }
     }
 }
 
@@ -880,6 +1214,7 @@ fn refresh_save_screen(
 fn delete_confirmation_card(panel: &mut ChildSpawnerCommands, name: &str) {
     panel
         .spawn((
+            NavigationScope(200),
             Node {
                 width: percent(100),
                 flex_direction: FlexDirection::Column,
@@ -1114,10 +1449,22 @@ fn hint_for(typed: &str) -> String {
 /// player actually has decides what a key produces — a numpad dot and a laptop
 /// dot both arrive as `.`.
 fn type_address(
+    mut editor: Option<ResMut<crate::local_input::text_entry::TextEntry>>,
     mut typed: MessageReader<KeyboardInput>,
     mut input: ResMut<AddressInput>,
     mut screen: ResMut<NextState<MenuScreen>>,
 ) {
+    if let Some(editor) = editor.as_deref_mut() {
+        use crate::local_input::text_entry::{Outcome, Target};
+        typed.clear();
+        if let Some((_, Some(outcome))) = editor.apply(Target::Join, &mut input.text) {
+            match outcome {
+                Outcome::Submit => input.submitted = true,
+                Outcome::Cancel => screen.set(MenuScreen::Mode),
+            }
+        }
+        return;
+    }
     for key in typed.read() {
         if key.state != ButtonState::Pressed {
             continue;
@@ -1661,6 +2008,8 @@ pub(crate) fn menu_shell(
 ) {
     commands
         .spawn((
+            NavigationScope(100),
+            GlobalZIndex(100),
             Node {
                 position_type: PositionType::Absolute,
                 width: percent(100),
@@ -1674,13 +2023,20 @@ pub(crate) fn menu_shell(
         ))
         .with_children(|screen| {
             screen
-                .spawn(Node {
-                    width: px(520),
-                    flex_direction: FlexDirection::Column,
-                    padding: UiRect::all(px(24)),
-                    row_gap: px(10),
-                    ..default()
-                })
+                .spawn((
+                    Node {
+                        width: px(520),
+                        max_width: percent(96),
+                        max_height: percent(92),
+                        overflow: Overflow::scroll_y(),
+                        flex_direction: FlexDirection::Column,
+                        padding: UiRect::all(px(24)),
+                        row_gap: px(10),
+                        ..default()
+                    },
+                    crate::ui::ScrollPane,
+                    ScrollPosition::default(),
+                ))
                 .with_children(|panel| {
                     panel.spawn(heading(title));
                     panel.spawn(label(subtitle, 14.0, TEXT_DIM));
@@ -1749,6 +2105,77 @@ mod tests {
     use bevy::state::app::StatesPlugin;
 
     use super::*;
+
+    #[test]
+    fn navigation_scopes_skip_hidden_disabled_and_restore_parent_focus() {
+        let mut app = App::new();
+        app.add_plugins(StatesPlugin)
+            .init_state::<MenuScreen>()
+            .init_resource::<settings::PauseScreen>()
+            .init_resource::<settings::Paused>()
+            .init_resource::<NavigationState>()
+            .init_resource::<InputFocus>()
+            .add_systems(Update, prepare_menu_navigation);
+        let panel = app
+            .world_mut()
+            .spawn((
+                Node::default(),
+                NavigationScope(30),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let first = app
+            .world_mut()
+            .spawn((Button, ChildOf(panel), InheritedVisibility::VISIBLE))
+            .id();
+        let second = app
+            .world_mut()
+            .spawn((Button, ChildOf(panel), InheritedVisibility::VISIBLE))
+            .id();
+        app.world_mut().spawn((
+            Button,
+            ChildOf(panel),
+            crate::ui::ButtonTone::Disabled,
+            InheritedVisibility::VISIBLE,
+        ));
+        app.world_mut().spawn((
+            Button,
+            ChildOf(panel),
+            Visibility::Hidden,
+            InheritedVisibility::VISIBLE,
+        ));
+        app.update();
+        assert_eq!(app.world().resource::<NavigationState>().eligible.len(), 2);
+        app.world_mut()
+            .resource_mut::<InputFocus>()
+            .set(second, FocusCause::Navigated);
+        app.update();
+        let modal = app
+            .world_mut()
+            .spawn((
+                Node::default(),
+                NavigationScope(200),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let confirm = app
+            .world_mut()
+            .spawn((Button, ChildOf(modal), InheritedVisibility::VISIBLE))
+            .id();
+        app.update();
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(confirm));
+        assert!(!app
+            .world()
+            .resource::<NavigationState>()
+            .eligible
+            .contains(&first));
+        app.world_mut().entity_mut(modal).despawn();
+        app.update();
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(second));
+        app.world_mut().entity_mut(second).despawn();
+        app.update();
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(first));
+    }
 
     /// The menu's decision-making without a window, a camera or a renderer.
     ///

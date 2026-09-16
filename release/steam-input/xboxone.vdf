@@ -1,0 +1,639 @@
+"controller_mappings"
+{
+    "version" "3"
+    "revision" "1"
+    "title" "#title"
+    "description" "#description"
+    "controller_type" "controller_xboxone"
+    "actions"
+    {
+        "Gameplay"
+        {
+            "title" "#Gameplay"
+            "legacy_set" "0"
+            "StickPadGyro"
+            {
+                "move"
+                {
+                    "title" "#move"
+                    "input_mode" "joystick_move"
+                }
+                "look"
+                {
+                    "title" "#look"
+                    "input_mode" "absolute_mouse"
+                }
+            }
+            "Button"
+            {
+                "interact" "#interact"
+                "back" "#back"
+                "inspect" "#inspect"
+                "wheel" "#wheel"
+                "book" "#book"
+                "pause" "#pause"
+                "sprint" "#sprint"
+                "proximity_voice" "#proximity_voice"
+                "handset_voice" "#handset_voice"
+                "hotbar_1" "#hotbar_1"
+                "hotbar_2" "#hotbar_2"
+                "hotbar_3" "#hotbar_3"
+                "hotbar_4" "#hotbar_4"
+                "crew" "#crew"
+                "label" "#label"
+                "drop" "#drop"
+                "drink" "#drink"
+                "apply" "#apply"
+            }
+        }
+        "Panels"
+        {
+            "title" "#Panels"
+            "legacy_set" "0"
+            "StickPadGyro"
+            {
+                "move"
+                {
+                    "title" "#move"
+                    "input_mode" "joystick_move"
+                }
+                "panel_look"
+                {
+                    "title" "#look"
+                    "input_mode" "joystick_move"
+                }
+            }
+            "Button"
+            {
+                "confirm" "#confirm"
+                "back" "#back"
+                "book" "#book"
+                "pause" "#pause"
+                "inspect" "#inspect"
+                "crew" "#crew"
+                "proximity_voice" "#proximity_voice"
+                "handset_voice" "#handset_voice"
+                "up" "#up"
+                "down" "#down"
+                "left" "#left"
+                "right" "#right"
+                "previous_tab" "#previous_tab"
+                "next_tab" "#next_tab"
+                "text_entry" "#text_entry"
+            }
+        }
+    }
+    "localization"
+    {
+        "english"
+        {
+            "title" "ChemGame controls"
+            "description" "Chemistry, voice and panel navigation"
+            "Gameplay" "Gameplay"
+            "Panels" "Panels"
+            "apply" "Apply"
+            "back" "Back"
+            "book" "Book"
+            "confirm" "Confirm"
+            "crew" "Crew"
+            "down" "Down"
+            "drink" "Drink"
+            "drop" "Drop"
+            "handset_voice" "Handset voice"
+            "hotbar_1" "Hotbar 1"
+            "hotbar_2" "Hotbar 2"
+            "hotbar_3" "Hotbar 3"
+            "hotbar_4" "Hotbar 4"
+            "inspect" "Inspect"
+            "interact" "Interact"
+            "label" "Label"
+            "left" "Left"
+            "look" "Look"
+            "move" "Move"
+            "next_tab" "Next tab"
+            "pause" "Pause"
+            "previous_tab" "Previous tab"
+            "proximity_voice" "Proximity voice"
+            "right" "Right"
+            "sprint" "Sprint"
+            "text_entry" "Text entry"
+            "up" "Up"
+            "wheel" "Wheel"
+        }
+    }
+    "group"
+    {
+        "id" "0"
+        "mode" "four_buttons"
+        "inputs"
+        {
+            "button_a"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Gameplay interact"
+                        }
+                    }
+                }
+            }
+            "button_b"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Gameplay back"
+                        }
+                    }
+                }
+            }
+            "button_x"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Gameplay inspect"
+                        }
+                    }
+                }
+            }
+            "button_y"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Gameplay wheel"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "group"
+    {
+        "id" "1"
+        "mode" "switches"
+        "inputs"
+        {
+            "button_escape"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Gameplay pause"
+                        }
+                    }
+                }
+            }
+            "button_menu"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Gameplay book"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "group"
+    {
+        "id" "2"
+        "mode" "trigger"
+        "inputs"
+        {
+            "edge"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Gameplay proximity_voice"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "group"
+    {
+        "id" "3"
+        "mode" "trigger"
+        "inputs"
+        {
+            "edge"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Gameplay handset_voice"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "group"
+    {
+        "id" "4"
+        "mode" "joystick_move"
+        "inputs"
+        {
+            "click"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Gameplay sprint"
+                        }
+                    }
+                }
+            }
+        }
+        "settings"
+        {
+            "virtual_mode" "1"
+        }
+        "gameactions"
+        {
+            "Gameplay" "move"
+        }
+    }
+    "group"
+    {
+        "id" "5"
+        "mode" "joystick_mouse"
+        "inputs"
+        {
+        }
+        "settings"
+        {
+            "virtual_mode" "1"
+        }
+        "gameactions"
+        {
+            "Gameplay" "look"
+        }
+    }
+    "group"
+    {
+        "id" "6"
+        "mode" "dpad"
+        "inputs"
+        {
+            "dpad_north"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Gameplay hotbar_1"
+                        }
+                    }
+                }
+            }
+            "dpad_east"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Gameplay hotbar_2"
+                        }
+                    }
+                }
+            }
+            "dpad_south"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Gameplay hotbar_3"
+                        }
+                    }
+                }
+            }
+            "dpad_west"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Gameplay hotbar_4"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "group"
+    {
+        "id" "7"
+        "mode" "four_buttons"
+        "inputs"
+        {
+            "button_a"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Panels confirm"
+                        }
+                    }
+                }
+            }
+            "button_b"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Panels back"
+                        }
+                    }
+                }
+            }
+            "button_x"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Panels text_entry"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "group"
+    {
+        "id" "8"
+        "mode" "switches"
+        "inputs"
+        {
+            "button_escape"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Panels pause"
+                        }
+                    }
+                }
+            }
+            "button_menu"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Panels book"
+                        }
+                    }
+                }
+            }
+            "left_bumper"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Panels previous_tab"
+                        }
+                    }
+                }
+            }
+            "right_bumper"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Panels next_tab"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "group"
+    {
+        "id" "9"
+        "mode" "trigger"
+        "inputs"
+        {
+            "edge"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Panels proximity_voice"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "group"
+    {
+        "id" "10"
+        "mode" "trigger"
+        "inputs"
+        {
+            "edge"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Panels handset_voice"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "group"
+    {
+        "id" "11"
+        "mode" "joystick_move"
+        "inputs"
+        {
+        }
+        "settings"
+        {
+            "virtual_mode" "1"
+        }
+        "gameactions"
+        {
+            "Panels" "move"
+        }
+    }
+    "group"
+    {
+        "id" "12"
+        "mode" "joystick_move"
+        "inputs"
+        {
+        }
+        "settings"
+        {
+            "virtual_mode" "1"
+        }
+        "gameactions"
+        {
+            "Panels" "panel_look"
+        }
+    }
+    "group"
+    {
+        "id" "13"
+        "mode" "dpad"
+        "inputs"
+        {
+            "dpad_north"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Panels up"
+                        }
+                    }
+                }
+            }
+            "dpad_east"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Panels right"
+                        }
+                    }
+                }
+            }
+            "dpad_south"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Panels down"
+                        }
+                    }
+                }
+            }
+            "dpad_west"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Panels left"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "preset"
+    {
+        "id" "0"
+        "name" "Gameplay"
+        "group_source_bindings"
+        {
+            "0" "button_diamond active"
+            "1" "switch active"
+            "2" "left_trigger active"
+            "3" "right_trigger active"
+            "4" "joystick active"
+            "5" "right_joystick active"
+            "6" "dpad active"
+        }
+    }
+    "preset"
+    {
+        "id" "1"
+        "name" "Panels"
+        "group_source_bindings"
+        {
+            "7" "button_diamond active"
+            "8" "switch active"
+            "9" "left_trigger active"
+            "10" "right_trigger active"
+            "11" "joystick active"
+            "12" "right_joystick active"
+            "13" "dpad active"
+        }
+    }
+    "settings"
+    {
+    }
+}

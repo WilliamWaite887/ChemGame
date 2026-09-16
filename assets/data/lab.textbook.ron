@@ -6,7 +6,7 @@
     title: "Handling glassware and inventory",
     keywords: "controls hotbar hands slots load unload drop",
     summary: "Your four inventory slots hold items, but only the selected item is in your hand.",
-    steps: ["Select a slot with 1–4. Use {interact} to pick up an item or load the selected item into equipment.", "Use equipment again with an empty hand to open its controls; Eject retrieves glassware into a free slot.", "Inspect held items with {inspect}; use {drop} to put one down."],
+    steps: ["Select a slot with {hotbar}. Use {interact} to pick up an item or load the selected item into equipment.", "Use equipment again with an empty hand to open its controls; Eject retrieves glassware into a free slot.", "Inspect held items with {inspect}; use {drop} to put one down."],
     watch: "A full inventory leaves machine outputs nearby. Look at the selected slot before using, drinking, or applying anything.",
     experiment: "Load an empty beaker, retrieve it, then select another slot. Notice which item is actually held.",
     diagram: "Select -> load -> work -> eject",

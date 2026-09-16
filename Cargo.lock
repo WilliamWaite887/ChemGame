@@ -2329,7 +2329,9 @@ dependencies = [
  "ron 0.11.0",
  "rtrb",
  "serde",
+ "serde_json",
  "sha2",
+ "steamworks-sys",
  "zstd",
 ]
 

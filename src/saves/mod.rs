@@ -21,13 +21,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::arc::AntagId;
+mod storage;
+pub use storage::{data_root, prepare_user_data};
 
-/// The directory below `%LOCALAPPDATA%` used by release builds.
-///
-/// Steam Auto-Cloud can map this exact root (`WinAppDataLocal/ChemGame/saves`)
-/// without ever trying to write into the installed game directory. The
-/// relative fallback keeps command-line/test builds usable on platforms which
-/// do not expose `LOCALAPPDATA`.
+/// Cloud career directory below the platform's writable ChemGame data root.
 const SAVES_DIR: &str = "saves";
 const APP_DATA_DIR: &str = "ChemGame";
 const KNOWLEDGE_FILE: &str = "save.ron";
@@ -155,10 +152,7 @@ pub fn write_slot_text(path: &Path, text: &str) {
 /// important for Steam Cloud: Steam owns the install directory, while this is
 /// a documented per-user data root that Auto-Cloud can sync safely.
 pub fn saves_root() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|root| root.join(APP_DATA_DIR).join(SAVES_DIR))
-        .unwrap_or_else(|| PathBuf::from(SAVES_DIR))
+    data_root().join(SAVES_DIR)
 }
 
 /// Reads a slot file, rejecting modified/truncated signed files and falling
@@ -167,9 +161,10 @@ pub fn saves_root() -> PathBuf {
 pub fn read_slot_text(path: &Path) -> Option<String> {
     match read_slot_text_at(path) {
         Ok(Some(text)) => Some(text),
-        Ok(None) => None,
-        Err(error) => {
-            warn!("ignoring invalid save {}: {error}", path.display());
+        result => {
+            if let Err(error) = result {
+                warn!("ignoring invalid save {}: {error}", path.display());
+            }
             let backup = backup_path(path);
             match read_slot_text_at(&backup) {
                 Ok(Some(text)) => {
@@ -221,6 +216,9 @@ fn integrity_key() -> std::io::Result<[u8; TAG_BYTES]> {
             "integrity key has the wrong length",
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if storage::has_signed_files(&saves_root()).map_err(std::io::Error::other)? {
+                return Err(std::io::Error::other("signed saves exist but .integrity-key is missing; restore the original key before saving"));
+            }
             std::fs::create_dir_all(saves_root())?;
             let mut key = [0; TAG_BYTES];
             rand::rng().fill_bytes(&mut key);
@@ -496,7 +494,7 @@ pub fn record_thwarted(antag: AntagId) {
 /// Alongside the saves rather than in a slot: it belongs to this machine, not
 /// to a career, and the whole point is that it survives starting a new game.
 fn last_host_path() -> PathBuf {
-    saves_root().join("last_host.txt")
+    data_root().join("last_host.txt")
 }
 
 /// Remembers an address so rejoining the same lab is one keystroke.
@@ -504,8 +502,8 @@ fn last_host_path() -> PathBuf {
 /// Typing an IP with a mouse-locked game either side of it is the worst part
 /// of joining, and on a home network it is the same address every time.
 pub fn remember_host(address: &str) {
-    if let Err(error) = std::fs::create_dir_all(saves_root()) {
-        warn!("could not create {}: {error}", saves_root().display());
+    if let Err(error) = std::fs::create_dir_all(data_root()) {
+        warn!("could not create {}: {error}", data_root().display());
         return;
     }
     if let Err(error) = std::fs::write(last_host_path(), address) {
@@ -527,73 +525,9 @@ pub fn remembered_host() -> Option<String> {
 /// launch after this change looks like the career was wiped: the old files sit
 /// in the project root where nothing reads them any more.
 pub fn migrate_legacy_saves() {
-    let destination = saves_root();
-    if destination.exists() {
-        return;
+    if let Err(error) = prepare_user_data() {
+        error!("save migration failed: {error}");
     }
-    // Slots used to live below the working directory. Copy the whole tree on
-    // the first launch after this move: it preserves every named career, and
-    // leaving the source intact makes an interrupted migration harmless.
-    let legacy_root = Path::new(SAVES_DIR);
-    if legacy_root.exists() {
-        if let Err(error) = copy_directory(legacy_root, &destination) {
-            warn!(
-                "could not copy existing saves from {} to {}: {error}",
-                legacy_root.display(),
-                destination.display()
-            );
-        } else {
-            info!(
-                "copied existing saves from {} to {}",
-                legacy_root.display(),
-                destination.display()
-            );
-        }
-        return;
-    }
-    let legacy: Vec<&str> = [KNOWLEDGE_FILE, PROGRESS_FILE, WORLD_FILE]
-        .into_iter()
-        .filter(|file| Path::new(file).exists())
-        .collect();
-    if legacy.is_empty() {
-        return;
-    }
-
-    let slot = SaveSlot::default_slot();
-    if let Err(error) = std::fs::create_dir_all(slot.dir()) {
-        warn!("could not create {}: {error}", slot.dir().display());
-        return;
-    }
-    for file in legacy {
-        let to = slot.dir().join(file);
-        // Copy-then-remove rather than `rename`, which fails across volumes —
-        // and a save that is copied but not cleaned up still loads.
-        if let Err(error) = std::fs::copy(file, &to) {
-            warn!(
-                "could not move {file} into {}: {error}",
-                slot.dir().display()
-            );
-            continue;
-        }
-        if let Err(error) = std::fs::remove_file(file) {
-            warn!("copied {file} into the save but could not remove it: {error}");
-        }
-    }
-    info!("moved your existing save into '{}'", slot.name());
-}
-
-fn copy_directory(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_directory(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -51,6 +51,7 @@ pub fn container_description(container: &Container) -> String {
 }
 
 pub(crate) fn input(
+    mut actions: Option<ResMut<crate::local_input::LocalInputFrame>>,
     keys: Res<ButtonInput<KeyCode>>,
     settings: Res<crate::settings::Settings>,
     paused: Option<Res<crate::settings::Paused>>,
@@ -61,18 +62,21 @@ pub(crate) fn input(
     if paused.is_some_and(|p| p.0) {
         return;
     }
+    let inspect = crate::local_input::take_action(
+        &mut actions,
+        crate::local_input::Action::Inspect,
+        keys.just_pressed(settings.bindings.inspect),
+    );
     for (player, mut mode) in &mut players {
         if let InteractionMode::Inspecting { item, machine } = *mode {
-            if keys.just_pressed(settings.bindings.inspect)
-                || held.get(item).map(|(_, h)| h.0) != Ok(player)
-            {
+            if inspect || held.get(item).map(|(_, h)| h.0) != Ok(player) {
                 *mode = machine
                     .filter(|m| machines.get(*m).is_ok_and(|m| m.available_to(player)))
                     .map_or(InteractionMode::Roaming, InteractionMode::UsingMachine);
             }
             continue;
         }
-        if !keys.just_pressed(settings.bindings.inspect) {
+        if !inspect {
             continue;
         }
         if !matches!(
@@ -422,15 +426,33 @@ fn draw(
 }
 
 fn rotate(
+    input: Option<Res<crate::local_input::LocalInputFrame>>,
+    time: Res<Time<Real>>,
     mouse: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
     viewports: Query<&Interaction, With<InspectionViewport>>,
     mut models: Query<&mut Transform, With<InspectionModel>>,
 ) {
-    if mouse.pressed(MouseButton::Left) && viewports.iter().any(|i| *i != Interaction::None) {
+    if input
+        .as_ref()
+        .is_some_and(|frame| frame.context != crate::local_input::Context::Panels)
+    {
+        return;
+    }
+    let pointer =
+        if mouse.pressed(MouseButton::Left) && viewports.iter().any(|i| *i != Interaction::None) {
+            motion.delta * 0.012
+        } else {
+            Vec2::ZERO
+        };
+    let delta = pointer
+        + input
+            .as_ref()
+            .map_or(Vec2::ZERO, |input| input.scroll * 2.5 * time.delta_secs());
+    if delta != Vec2::ZERO {
         for mut model in &mut models {
-            model.rotate_y(-motion.delta.x * 0.012);
-            model.rotate_local_x(-motion.delta.y * 0.012);
+            model.rotate_y(-delta.x);
+            model.rotate_local_x(-delta.y);
         }
     }
 }

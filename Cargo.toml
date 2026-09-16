@@ -37,6 +37,7 @@ opus = "0.4"
 accesskit = "0.24"
 bevy_common_assets = { version = "0.17.0", features = ["ron"] }
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"
 rand = "0.10.2"
 ron = "0.11"
 # Also reads the authored training layout in fallback builds.
@@ -57,6 +58,9 @@ bevy_replicon_renet2 = { path = "crates/bevy_replicon_renet2_patched", default-f
 ] }
 # Published under a hyphenated crate name; imports as `bevy_steamworks` in code.
 bevy-steamworks = "0.17.0"
+# The locked safe wrapper drops the OSK callback handle immediately and sizes
+# its returned text buffer incorrectly. Keep the small OSK bridge explicit.
+steamworks-sys = "=0.13.0"
 # `bevy_replicon_renet2` re-exports renet2's own core (`RenetServer`,
 # `ConnectionConfig`, ...) under its `renet2` module, but not the
 # steam-specific transport types (`SteamServerTransport` and friends) —

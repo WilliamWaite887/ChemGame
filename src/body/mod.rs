@@ -178,12 +178,17 @@ pub struct ApplyHeldRequested {
 /// or use", and a misfire that made you drink the plasma you were reaching for
 /// is not an acceptable failure mode of a button you press constantly.
 fn request_consume(
+    mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
     keys: Res<ButtonInput<KeyCode>>,
     settings: Res<crate::settings::Settings>,
     players: Query<&crate::interaction::InteractionMode, With<crate::player::LocalPlayer>>,
     mut requests: MessageWriter<ConsumeRequested>,
 ) {
-    if !keys.just_pressed(settings.bindings.drink) {
+    if !crate::local_input::take_action(
+        &mut input,
+        crate::local_input::Action::Drink,
+        keys.just_pressed(settings.bindings.drink),
+    ) {
         return;
     }
     // Not while a panel is open: R is a text-adjacent key and the panel has
@@ -199,6 +204,7 @@ fn request_consume(
 /// walking up to the Mixing Chamber holding a syringe would make it ambiguous
 /// whether you meant to load the syringe or inject the machine.
 fn request_apply_held(
+    mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
     keys: Res<ButtonInput<KeyCode>>,
     settings: Res<crate::settings::Settings>,
     players: Query<
@@ -210,7 +216,11 @@ fn request_apply_held(
     >,
     mut requests: MessageWriter<ApplyHeldRequested>,
 ) {
-    if !keys.just_pressed(settings.bindings.apply) {
+    if !crate::local_input::take_action(
+        &mut input,
+        crate::local_input::Action::Apply,
+        keys.just_pressed(settings.bindings.apply),
+    ) {
         return;
     }
     for (focus, mode) in &players {

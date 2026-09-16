@@ -11,6 +11,7 @@ use std::{
 
 use asset_pack_format::{decode_key, write_pack, PackFile};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 const RUNTIME_EXTENSIONS: &[&str] = &["glb", "map", "ogg", "png", "ron"];
 
@@ -45,8 +46,10 @@ fn run() -> Result<(), String> {
     let mut args = env::args_os().skip(1);
     let mut manifest_path = PathBuf::from("release/assets.ron");
     let mut output = None;
+    let mut verify_only = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--verify-only") => verify_only = true,
             Some("--manifest") => {
                 manifest_path = PathBuf::from(args.next().ok_or("--manifest needs a path")?);
             }
@@ -147,7 +150,7 @@ fn run() -> Result<(), String> {
 
     let missing_ignored: Vec<_> = ignored
         .iter()
-        .filter(|path| !asset_root.join(path.replace('/', "\\")).is_file())
+        .filter(|path| !asset_root.join(path).is_file())
         .cloned()
         .collect();
     if !missing_ignored.is_empty() {
@@ -169,22 +172,24 @@ fn run() -> Result<(), String> {
 
     fs::create_dir_all(&output)
         .map_err(|error| format!("could not create {}: {error}", output.display()))?;
+    let mut inventory = std::collections::BTreeMap::<String, String>::new();
     for (pack, paths) in pack_entries {
         let entries = paths
             .iter()
             .map(|path| {
-                fs::read(asset_root.join(path.replace('/', "\\")))
+                fs::read(asset_root.join(path))
                     .map(|bytes| (path.clone(), bytes))
                     .map_err(|error| format!("could not read {path}: {error}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let pack_path = output.join(&pack.file);
-        if pack_path.exists() {
+        if !verify_only && pack_path.exists() {
             fs::remove_file(&pack_path)
                 .map_err(|error| format!("could not replace {}: {error}", pack_path.display()))?;
         }
-        let count =
+        if !verify_only {
             write_pack(&pack_path, entries.clone(), key).map_err(|error| error.to_string())?;
+        }
 
         // Verify the completed file with the same reader the game uses. This
         // catches truncation, key mismatch and index mistakes before upload.
@@ -197,25 +202,54 @@ fn run() -> Result<(), String> {
                 return Err(format!("post-build verification failed for {path}"));
             }
         }
-        println!("built {} with {count} protected assets", pack.file);
+        inventory.insert(pack.file.clone(), file_hash(&pack_path)?);
+        println!("verified {}", pack.file);
     }
 
     for path in &public {
-        let source = asset_root.join(path.replace('/', "\\"));
-        let destination = output.join("assets").join(path.replace('/', "\\"));
+        let source = asset_root.join(path);
+        let destination = output.join("assets").join(path);
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
-        fs::copy(&source, &destination).map_err(|error| {
-            format!(
-                "could not copy public asset {} to {}: {error}",
-                source.display(),
-                destination.display()
-            )
-        })?;
+        if !verify_only {
+            fs::copy(&source, &destination).map_err(|error| {
+                format!(
+                    "could not copy public asset {} to {}: {error}",
+                    source.display(),
+                    destination.display()
+                )
+            })?;
+        }
+        if file_hash(&source)? != file_hash(&destination)? {
+            return Err(format!("public asset mismatch: {path}"));
+        }
+        inventory.insert(format!("assets/{path}"), file_hash(&destination)?);
     }
-    fs::copy(&credits_path, output.join("CREDITS.md"))
-        .map_err(|error| format!("could not stage CREDITS.md: {error}"))?;
+    if !verify_only {
+        fs::copy(&credits_path, output.join("CREDITS.md"))
+            .map_err(|error| format!("could not stage CREDITS.md: {error}"))?;
+    }
+    if file_hash(&credits_path)? != file_hash(&output.join("CREDITS.md"))? {
+        return Err("credits mismatch".into());
+    }
+    inventory.insert("CREDITS.md".into(), file_hash(&output.join("CREDITS.md"))?);
+    // Metadata is beside, not inside, the uploadable content directory.
+    let inventory_path = output.with_extension("inventory.json");
+    if verify_only {
+        let expected: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(&inventory_path).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        if expected != inventory {
+            return Err("asset inventory changed".into());
+        }
+    } else {
+        fs::write(
+            inventory_path,
+            serde_json::to_vec_pretty(&inventory).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    }
 
     let source_only = all_files.len().saturating_sub(classification.len());
     println!(
@@ -224,6 +258,13 @@ fn run() -> Result<(), String> {
         source_only + ignored.len()
     );
     Ok(())
+}
+
+fn file_hash(path: &Path) -> Result<String, String> {
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
+    ))
 }
 
 fn classify(
@@ -243,7 +284,7 @@ fn collect_rules(asset_root: &Path, rules: &[Rule]) -> Result<Vec<String>, Strin
     let mut result = Vec::new();
     for rule in rules {
         let root = normalize_manifest_path(&rule.root)?;
-        let full_root = asset_root.join(root.replace('/', "\\"));
+        let full_root = asset_root.join(root);
         if !full_root.is_dir() {
             return Err(format!(
                 "manifest root does not exist: {}",
@@ -256,7 +297,7 @@ fn collect_rules(asset_root: &Path, rules: &[Rule]) -> Result<Vec<String>, Strin
             .map(|extension| extension.trim_start_matches('.').to_ascii_lowercase())
             .collect();
         for path in walk_files(&full_root)? {
-            let full = full_root.join(path.replace('/', "\\"));
+            let full = full_root.join(path);
             let extension = full
                 .extension()
                 .and_then(|ext| ext.to_str())

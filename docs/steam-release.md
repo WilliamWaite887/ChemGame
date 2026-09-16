@@ -1,99 +1,138 @@
-# Windows Steam release
+# Windows and Linux Steam releases
 
-ChemGame ships one Windows depot. Original data, maps, models, and textures are
-stored in authenticated encrypted packs so they are not casually browsable.
-The 68 third-party sounds remain ordinary `.ogg` files, and `CREDITS.md` is an
-ordinary file in the install root, because their licenses and attribution must
-remain easy to inspect.
+The local release command builds selected platforms from one frozen copy of the
+current release inputs, tests them, audits exact depot contents, then uploads one
+app build to `candidate`. Public/default promotion stays manual.
 
-This is deterrence, not DRM. The game client must contain the decryption key to
-load its own assets, so a determined reverse engineer can eventually extract
-them. Steam DRM may be enabled separately, but it does not change that fact.
+Implementation and acceptance status: [Linux and Deck plan](linux-steamdeck-plan.md).
+A successful package build does not prove clean Steam installation or Deck performance.
 
-The packer protects the Steam download only. It cannot protect files that are
-also available in a public source repository or its Git history. Before treating
-the packs as meaningful launch protection, make the development repository
-private or move the protected original assets to a private repository and purge
-their public history. This release automation intentionally does not change
-repository visibility or rewrite Git history.
+## One-time Windows setup
 
-## One-time setup
-
-1. Confirm the editable `$WindowsDepotId` line near the top of
-   `tools/release-steam.ps1`. It is currently set to `5103231`; change that one
-   line if Steamworks assigns a different Windows depot. App ID `5103230` is
-   fixed separately in the script and game.
-2. Install the Steamworks SDK and set `STEAM_SDK_LOCATION` to its root, either
-   in the release environment or the existing local Cargo configuration.
-3. Install SteamCMD. The script finds the copy inside `STEAM_SDK_LOCATION`
-   automatically; otherwise put `steamcmd.exe` on `PATH` or set
-   `STEAMCMD_PATH` to its full path.
-4. Generate one stable 32-byte key, keep it in the release environment as
-   `CHEMGAME_ASSET_KEY`, and back it up outside the repository. It must be 64
-   hexadecimal characters. Changing it forces a full pack and executable
-   update.
+1. Install Rust 1.97.0, CMake, Python 3.10+ and the Steamworks SDK.
+2. Create ignored `tools/release.local.psd1`:
 
    ```powershell
-   $Bytes = New-Object byte[] 32
-   $Rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-   $Rng.GetBytes($Bytes)
-   $Key = -join ($Bytes | ForEach-Object { $_.ToString("x2") })
-   $Rng.Dispose()
-   $Key
+   @{
+       SteamSdkLocation = 'C:\Steam SDK'
+       Python = 'C:\Python312\python.exe'
+       # LinuxDepotId = 'the actual depot ID assigned in Steamworks'
+   }
    ```
-5. Set `STEAM_USERNAME` or let the local script ask for the Steam build account
-   name. SteamCMD handles passwords and Steam Guard interactively/cached; never
-   add them to this repository.
-6. In Steamworks, create the passworded `candidate` branch once. The script
-   assigns successful uploads to that branch; moving a build to the public
-   default branch remains a deliberate manual action.
 
-Releases are intentionally local-only. Run the commands below from a trusted
-Windows development machine. No GitHub Actions workflow, pushed tag, or other
-remote automation builds or uploads the Steam depot.
+   `STEAM_SDK_LOCATION` and `CHEMGAME_LINUX_DEPOT_ID` process variables take
+   precedence. Do not put passwords or an asset key in this configuration.
+   For ordinary Cargo work, dot-source `. .\tools\development-env.ps1`.
 
-## Release commands
+3. Preserve the established 32-byte asset key. To store a key without displaying
+   it or putting it in command arguments, run:
 
-Build, test, audit, and upload to `candidate`:
+   ```powershell
+   . .\tools\asset-key.ps1 -Save
+   ```
+
+   The hidden prompt accepts 64 hexadecimal characters. The local copy is encrypted
+   with Windows DPAPI under `%LOCALAPPDATA%\ChemGameBuild\asset-key.dpapi`, outside
+   the repository. This is tied to the current Windows user; keep an independent
+   protected backup. The release command decrypts it only into its process environment
+   and restores the previous environment afterwards. An already supplied
+   `CHEMGAME_ASSET_KEY` takes precedence.
+
+   On this machine the previous key was migrated from the old tracked checklist.
+   Removing that plaintext does not remove it from Git history. Changing a shipping
+   key requires replacing the executable and all packs together.
+
+4. Set `STEAM_USERNAME` or answer the release prompt. SteamCMD keeps its normal
+   interactive password/Steam Guard and cached authentication.
+5. Create the `candidate` branch in Steamworks. App ID is `5103230`; Windows depot
+   is `5103231`. Obtain the actual Linux depot ID and configure it locally.
+   Upload preflight rejects absent/invalid Linux IDs. Package-only needs neither
+   configured depot IDs nor a Steam account.
+
+## One-time Ubuntu/WSL2 setup
+
+Install Canonical Ubuntu, launch it once, then verify `wsl --list --verbose`
+reports version 2. From this repository run:
 
 ```powershell
-.\tools\release-steam.ps1
+wsl -d Ubuntu -u root -- bash /mnt/c/Users/William/Documents/ChemGame/tools/setup-linux-build.sh
 ```
 
-Build and inspect the exact depot folder without uploading:
+Adapt that path on another machine. The bootstrap installs Podman and creates a
+dedicated unprivileged `chemgame` build user without changing the interactive
+Ubuntu default user. Pull the exact image named in `release/linux-build.json`:
 
 ```powershell
-.\tools\release-steam.ps1 -PackageOnly
+$Image = (Get-Content release/linux-build.json -Raw | ConvertFrom-Json).image
+wsl -d Ubuntu -u chemgame -- env XDG_RUNTIME_DIR=/run/user/1000 podman --cgroup-manager=cgroupfs pull $Image
 ```
 
-Tests run by default. `-SkipTests` exists for an already-tested rebuild, but
-should not be used for the release that is promoted publicly.
+The first release installs pinned Rust inside the container caches. Compiler,
+CMake, audio/controller/windowing development prerequisites are checked inside
+the SDK before Windows compilation begins. The SDK is mounted at `/steam-sdk`.
+Linux sources, caches and stages remain below the build user's Linux home.
+Select the corresponding Steam Linux Runtime 4 in Steamworks.
+[Valve runtime guidance](https://github.com/ValveSoftware/steam-runtime).
 
-## Depot contents
+## Commands
 
-The staging folder is `target/steam/windows-content` and contains only:
+| Command | Behavior |
+| --- | --- |
+| `.\tools\release-steam.ps1` | Both platforms, tests/audits, one candidate upload |
+| `.\tools\release-steam.ps1 -PackageOnly` | Both platforms, tests/audits, no login or upload |
+| `-Platform Windows` | Explicit Windows-only build; Windows SteamCMD |
+| `-Platform Linux` | Explicit Linux-only build; Linux SteamCMD through WSL |
+| `-WslDistribution Ubuntu` | Select distribution |
+| `-SkipTests` | Explicit override recorded in package reports |
 
-```text
-chemgame.exe
-steam_api64.dll
-CREDITS.md
-content_00.cgp             encrypted data and maps
-content_01.cgp             encrypted models
-content_02.cgp             encrypted textures and UI images
-assets/sounds/**/*.ogg     readable, credited originals
-```
+A missing Linux dependency fails a combined release. There is no automatic
+Windows-only substitution.
 
-No `.py`, `.pyc`, `.blend`, `.blend1`, source Markdown, JSON, SVG, preview
-render, loose RON, loose map, loose GLB, or loose PNG is accepted by the stage
-audit. `steam_appid.txt` is also absent.
+## Snapshot, stages and evidence
 
-`release/assets.ron` is the source of truth for packaging. It classifies each
-runtime-shaped asset as protected, public, or deliberately ignored. Adding a
-new GLB, PNG, RON, map, or OGG without classifying it makes packaging fail,
-which prevents accidental inclusion of new authoring output.
+A lock prevents concurrent releases from this checkout. Every run has a unique
+directory under `target/steam/runs/<run-id>`. Both platforms compile from the same
+verified snapshot of sources, crates, configuration, release tools, credits and
+asset inputs, including required untracked/ignored assets. Changes during capture
+abort it. Later edits cannot change the captured inputs.
 
-Before promoting a candidate build, install it through Steam on a clean Windows
-account, open `CREDITS.md` from the install folder, confirm the sounds are
-readable, and play through startup, a normal shift, save/reload, and Steam
-co-op. Do not test only from the repository: development builds intentionally
-use loose assets and exercise a different reader.
+Windows cache: `target/steam-cache/windows`.
+Linux cache: `~/.cache/chemgame`.
+Linux run/stages: `~/.local/share/chemgame-release/runs/<run-id>`.
+
+Stages contain the platform executable and Steam library, CREDITS.md, three
+encrypted packs, manifest-derived public sounds and explicitly approved
+`steam-input/` files. `release/assets.ron` controls asset classification.
+`release/steam-input-files.json` approves controller configuration files.
+The Windows-generated pack set is copied unchanged and verified with the Linux
+reader. Linux-only releases generate it in the container.
+
+Inventories, snapshot hashes, ELF dependency evidence and upload results sit
+beside content directories, never inside the depots. Audits reject missing,
+extra, changed or linked files, the wrong executable architecture, incorrect
+Linux permissions and mismatched snapshots. Unique runs are retained for diagnosis;
+the scripts do not recursively erase old staging directories.
+
+SteamCMD runs only after all selected audits pass. Combined/Linux uploads use
+Linux SteamCMD and Linux staging, with the Windows package hash-checked after
+copy. A zero exit code alone is insufficient: upload confirmation must include
+the Steam build ID in fresh build output. Unconfirmed results fail visibly;
+inspect Steamworks before retrying an uncertain upload.
+[SteamPipe](https://partner.steamgames.com/doc/sdk/uploading).
+
+## Steamworks and acceptance
+
+Before installation tests, associate both depots with the test package, set
+Windows and Linux launch executables for their respective OSes, select the Linux
+runtime, publish controller configurations and configure
+[Cloud rules](steam-cloud.md). These dashboard steps remain external acceptance
+work until recorded in the plan.
+
+Install `candidate` from Steam on clean Windows and native Linux/Deck, without
+a repository or SDK. Verify startup, controller-only chemistry/label/delivery,
+save/reload, remapping/glyphs/keyboard, voice/co-op and Cloud. Record native and
+Proton runs separately. Use the full checklist in the implementation plan before
+manual public promotion.
+
+Encrypted packs deter casual browsing; they do not make client-held keys
+unextractable. Public sounds and credits remain readable.

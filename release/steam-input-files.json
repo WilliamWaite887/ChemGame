@@ -1,0 +1,10 @@
+[
+  "steam-input/actions.vdf",
+  "steam-input/neptune.vdf",
+  "steam-input/xboxone.vdf",
+  "steam-input/xbox360.vdf",
+  "steam-input/ps4.vdf",
+  "steam-input/ps5.vdf",
+  "steam-input/switch_pro.vdf",
+  "steam-input/generic.vdf"
+]

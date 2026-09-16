@@ -159,6 +159,7 @@ impl Plugin for UiPlugin {
             (
                 handle_panel_clicks,
                 drag_thermostat_slider,
+                step_thermostat_slider,
                 button_feedback,
                 // Before `sync_panel`: it reads `BookmarkFlight` to decide
                 // whether the screen a tab is turning into may draw yet, and a
@@ -1769,6 +1770,7 @@ fn spawn_social_directory(
                 ..default()
             },
             BackgroundColor(Color::srgba(0.015, 0.02, 0.025, 0.72)),
+            GlobalZIndex(30),
             PanelRoot,
             entrance,
             crate::until_we_leave_the_lab(),
@@ -1913,7 +1915,7 @@ fn social_department_sidebar(
             BackgroundColor(BOOK_INSET),
         ))
         .with_children(|sidebar| {
-            for department in Department::ALL {
+            for (index, department) in Department::ALL.into_iter().enumerate() {
                 let mut entity = sidebar.spawn(icon_control(
                     PanelAction::ShowSocialDepartment(department),
                     department.label(),
@@ -1921,6 +1923,7 @@ fn social_department_sidebar(
                     145.0,
                     52.0,
                 ));
+                entity.insert(crate::menu::NavigationTab(0, index));
                 entity.with_children(|control| {
                     control.spawn(icon_image(
                         icons,
@@ -3759,6 +3762,7 @@ fn heater_body(
                             },
                             BackgroundColor(Color::srgb(0.08, 0.09, 0.12)),
                             TempSlider,
+                            crate::settings::NavigableSlider,
                             PreserveButtonBackground,
                         ))
                         .with_children(|track| {
@@ -4033,7 +4037,7 @@ fn drag_thermostat_slider(
     let Some(cursor) = window.cursor_position() else {
         return;
     };
-    let Some(local) = node.normalize_point(*transform, cursor) else {
+    let Some(local) = node.normalize_point(*transform, cursor * window.scale_factor()) else {
         return;
     };
     let value = temp_at_fraction(local.x + 0.5);
@@ -4043,6 +4047,35 @@ fn drag_thermostat_slider(
             machine,
             target: Kelvin(value),
         });
+    }
+}
+
+/// Keeps the dial's fill and printed value on the live target.
+fn step_thermostat_slider(
+    mut adjustments: MessageReader<crate::settings::AdjustFocusedSlider>,
+    tracks: Query<(), With<TempSlider>>,
+    modes: Query<&InteractionMode, With<LocalPlayer>>,
+    thermostats: Query<&Thermostat>,
+    mut target: MessageWriter<SetTargetTemperature>,
+) {
+    let Some(InteractionMode::UsingMachine(machine)) = modes.iter().next().copied() else {
+        adjustments.clear();
+        return;
+    };
+    let Ok(thermostat) = thermostats.get(machine) else {
+        adjustments.clear();
+        return;
+    };
+    for adjustment in adjustments.read() {
+        if tracks.contains(adjustment.entity) {
+            target.write(SetTargetTemperature {
+                machine,
+                target: Kelvin(
+                    (thermostat.target.0 + adjustment.direction.signum() * 5.0)
+                        .clamp(TEMPERATURE_MIN, TEMPERATURE_MAX),
+                ),
+            });
+        }
     }
 }
 
@@ -4932,6 +4965,7 @@ fn icon_control<A: Component>(
 fn icon_badge(title: impl Into<String>, body: impl Into<String>, min_width: f32) -> impl Bundle {
     let title = title.into();
     (
+        crate::menu::NavigableTooltip,
         Node {
             min_width: px(min_width),
             min_height: px(30),
@@ -5051,6 +5085,7 @@ fn spawn_reference_book(
                 ..default()
             },
             BackgroundColor(Color::srgba(0.015, 0.02, 0.025, 0.72)),
+            GlobalZIndex(30),
             PanelRoot,
             entrance,
             crate::until_we_leave_the_lab(),
@@ -5229,7 +5264,7 @@ fn book_sidebar(
         .with_children(|sidebar| {
             // "All" first, and it is what a fresh book opens on.
             let tabs = std::iter::once(None).chain(Category::ALL.map(Some));
-            for tab in tabs {
+            for (index, tab) in tabs.enumerate() {
                 let (known, total) = category_counts(db, knowledge, tab);
                 let name = match tab {
                     Some(category) => category.label(),
@@ -5245,6 +5280,7 @@ fn book_sidebar(
                     72.0,
                     52.0,
                 ));
+                entity.insert(crate::menu::NavigationTab(0, index));
                 entity.with_children(|control| {
                     control.spawn(icon_image(
                         icons,
@@ -5452,7 +5488,7 @@ fn book_entries(
             }
 
             pane.spawn(row()).with_children(|filters| {
-                for filter in BookFilter::ALL {
+                for (index, filter) in BookFilter::ALL.into_iter().enumerate() {
                     let count = match filter {
                         BookFilter::All => recorded + ready + frontier + locked,
                         BookFilter::Recorded => recorded,
@@ -5467,6 +5503,7 @@ fn book_entries(
                         62.0,
                         62.0,
                     ));
+                    entity.insert(crate::menu::NavigationTab(1, index));
                     entity.with_children(|control| {
                         control.spawn(icon_image(
                             icons,
@@ -6720,7 +6757,10 @@ fn scroll_active_pane(
         return;
     }
 
-    let cursor = windows.iter().next().and_then(Window::cursor_position);
+    let cursor = windows
+        .iter()
+        .next()
+        .and_then(Window::physical_cursor_position);
     // A board contains a radio pane inside its page. Wheel input goes to the
     // smallest pane under the pointer, so scrolling the radio does not also
     // move the surrounding service controls.
@@ -6739,7 +6779,8 @@ fn scroll_active_pane(
             continue;
         }
         // Content taller than the box is exactly how far it can travel.
-        let limit = (computed.content_size().y - computed.size().y).max(0.0);
+        let limit = (computed.content_size().y - computed.size().y).max(0.0)
+            * computed.inverse_scale_factor();
         position.y = (position.y - scrolled).clamp(0.0, limit);
     }
 }
@@ -7228,6 +7269,7 @@ fn update_phase_banner(
 fn update_order_queue(
     db: Res<ChemDb>,
     settings: Option<Res<crate::settings::Settings>>,
+    instructions: Option<Res<crate::local_input::presentation::InstructionBindings>>,
     shift: Res<Shift>,
     orders: Query<(
         &CrewMember,
@@ -7331,10 +7373,12 @@ fn update_order_queue(
         } else {
             String::new()
         },
-        crate::settings::key_label(
+        crate::local_input::presentation::binding_label(
+            "{social}",
             settings
                 .as_deref()
-                .map_or(KeyCode::Tab, |settings| settings.bindings.social)
+                .map_or(KeyCode::Tab, |settings| settings.bindings.social),
+            instructions.as_deref()
         ),
         shift.succeeded,
         shift.botched
@@ -7656,6 +7700,7 @@ fn update_hotbar(
     local: Query<(Entity, &SelectedInventorySlot), With<LocalPlayer>>,
     items: HotbarItems,
     settings: Option<Res<crate::settings::Settings>>,
+    instructions: Option<Res<crate::local_input::presentation::InstructionBindings>>,
     mut cells: Query<(&HotbarCell, &mut BackgroundColor, &mut BorderColor)>,
     mut texts: Query<(&HotbarText, &mut Text, &mut TextColor)>,
 ) {
@@ -7700,7 +7745,11 @@ fn update_hotbar(
                     format!(
                         "{}  {} inspect",
                         slot + 1,
-                        format!("{key:?}").trim_start_matches("Key")
+                        crate::local_input::presentation::binding_label(
+                            "{inspect}",
+                            key,
+                            instructions.as_deref()
+                        )
                     )
                 } else {
                     format!("{}", slot + 1)
@@ -9117,7 +9166,7 @@ struct PanelMessages<'w> {
 
 #[allow(clippy::too_many_arguments)]
 fn handle_panel_clicks(
-    buttons: Query<(&Interaction, &PanelAction, Option<&ButtonTone>), Changed<Interaction>>,
+    buttons: Query<(Entity, &Interaction, &PanelAction, Option<&ButtonTone>), Changed<Interaction>>,
     mut modes: Query<(Entity, &mut InteractionMode), With<LocalPlayer>>,
     mut machine_views: ParamSet<(Query<&mut Machine>, Query<(Entity, &Machine)>)>,
     mut amounts: Query<&mut DispenseAmount>,
@@ -9139,7 +9188,7 @@ fn handle_panel_clicks(
     mut hplc_view: ResMut<HplcView>,
     mut social_view: ResMut<SocialView>,
     mut packaging: ResMut<mixing::PackagingDraft>,
-    mouse: Option<Res<ButtonInput<MouseButton>>>,
+    activation: crate::menu::ControlActivation,
 ) {
     let Some((player, mut mode)) = modes.iter_mut().next() else {
         return;
@@ -9154,11 +9203,11 @@ fn handle_panel_clicks(
         .find(|(_, machine)| machine.kind == MachineKind::StandingBoard)
         .map(|(entity, _)| entity);
 
-    if mouse.is_some_and(|mouse| !mouse.just_pressed(MouseButton::Left)) {
-        return;
-    }
-    for (interaction, action, tone) in &buttons {
-        if *interaction != Interaction::Pressed || tone == Some(&ButtonTone::Disabled) {
+    for (entity, interaction, action, tone) in &buttons {
+        if *interaction != Interaction::Pressed
+            || tone == Some(&ButtonTone::Disabled)
+            || !activation.accepts(entity)
+        {
             continue;
         }
 

@@ -154,7 +154,18 @@ pub fn expand(text: &str, settings: &Settings) -> String {
     ] {
         text = text.replace(token, &crate::settings::key_label(key));
     }
-    text
+    text.replace("{pause}", "Escape")
+        .replace("{back}", "Escape")
+        .replace("{hotbar}", "1–4")
+        .replace("{hotbar2}", "2")
+}
+pub(crate) fn expand_for_input(
+    text: &str,
+    settings: &Settings,
+    instructions: Option<&crate::local_input::presentation::InstructionBindings>,
+) -> String {
+    let text = instructions.map_or_else(|| text.to_owned(), |labels| labels.expand(text));
+    expand(&text, settings)
 }
 fn remember_scroll(
     panes: Query<(&ArticleScroll, &ScrollPosition)>,
@@ -205,11 +216,30 @@ fn clicks(
     }
 }
 fn search_input(
+    mut editor: Option<ResMut<crate::local_input::text_entry::TextEntry>>,
     mut events: MessageReader<KeyboardInput>,
     mut view: ResMut<TextbookView>,
     screen: Res<PauseScreen>,
     paused: Res<Paused>,
 ) {
+    if let Some(editor) = editor.as_deref_mut() {
+        events.clear();
+        if paused.0 && *screen == PauseScreen::Textbook && view.searching {
+            let before = view.query.clone();
+            if let Some((_, outcome)) = editor.apply(
+                crate::local_input::text_entry::Target::Search,
+                &mut view.query,
+            ) {
+                if outcome.is_some() {
+                    view.searching = false;
+                }
+                if before != view.query || outcome.is_some() {
+                    view.revision += 1;
+                }
+            }
+        }
+        return;
+    }
     for event in events.read() {
         if !paused.0
             || *screen != PauseScreen::Textbook
@@ -370,6 +400,7 @@ fn draw(
     mut view: ResMut<TextbookView>,
     book: Res<Textbook>,
     settings: Res<Settings>,
+    instructions: Option<Res<crate::local_input::presentation::InstructionBindings>>,
     icons: Res<BookIconAssets>,
     mode: Option<Res<crate::net::LaunchMode>>,
     roots: Query<Entity, With<TextbookRoot>>,
@@ -381,7 +412,13 @@ fn draw(
             PauseScreen::Textbook | PauseScreen::TextbookArticle
         );
     let signature = (*screen, view.revision, view.article, visible);
-    if *previous == Some(signature) && (!visible || !roots.is_empty()) {
+    if *previous == Some(signature)
+        && (!visible || !roots.is_empty())
+        && !settings.is_changed()
+        && !instructions
+            .as_ref()
+            .is_some_and(|labels| labels.is_changed())
+    {
         return;
     }
     *previous = Some(signature);
@@ -414,7 +451,7 @@ fn draw(
                 align_items: AlignItems::Center,
                 ..default()
             },
-            BackgroundColor(PANEL_BG),
+            BackgroundColor(PANEL_BG.with_alpha(1.0)),
         ))
         .with_children(|root| {
             root.spawn(Node {
@@ -438,9 +475,22 @@ fn draw(
                     TEXT_DIM,
                 ));
                 panel.spawn(row()).with_children(|r| {
-                    r.spawn(button("Contents", Action::Index));
-                    r.spawn(button("What went wrong?", Action::Trouble));
-                    r.spawn(button("Glossary", Action::Glossary));
+                    for (index, title, action, active) in [
+                        (0, "Contents", Action::Index, view.query.is_empty()),
+                        (
+                            1,
+                            "What went wrong?",
+                            Action::Trouble,
+                            view.query == "troubleshoot",
+                        ),
+                        (2, "Glossary", Action::Glossary, view.query == "glossary"),
+                    ] {
+                        let mut tab =
+                            r.spawn((button(title, action), crate::menu::NavigationTab(0, index)));
+                        if active {
+                            tab.insert(crate::ui::Selected);
+                        }
+                    }
                     r.spawn(button("Pause menu", crate::settings::PauseAction::Back));
                 });
                 if selected.is_none() {
@@ -491,7 +541,11 @@ fn draw(
                                 ));
                                 title_row.spawn(label(&a.title, 22.0, TEXT));
                             });
-                            body.spawn(label(expand(&a.summary, &settings), FONT_SIZE_TITLE, TEXT));
+                            body.spawn(label(
+                                expand_for_input(&a.summary, &settings, instructions.as_deref()),
+                                FONT_SIZE_TITLE,
+                                TEXT,
+                            ));
                             if !a.steps.is_empty() {
                                 body.spawn((
                                     Node {
@@ -524,7 +578,11 @@ fn draw(
                                                 )],
                                             ));
                                             r.spawn(label(
-                                                expand(step, &settings),
+                                                expand_for_input(
+                                                    step,
+                                                    &settings,
+                                                    instructions.as_deref(),
+                                                ),
                                                 FONT_SIZE_BODY,
                                                 TEXT,
                                             ));
@@ -537,7 +595,7 @@ fn draw(
                                 &icons,
                                 BookIcon::Critical,
                                 "Watch",
-                                expand(&a.watch, &settings),
+                                expand_for_input(&a.watch, &settings, instructions.as_deref()),
                                 WARNING_BG,
                                 WARNING_BORDER,
                             );
@@ -547,7 +605,11 @@ fn draw(
                                     &icons,
                                     BookIcon::Research,
                                     "Try this",
-                                    expand(&a.experiment, &settings),
+                                    expand_for_input(
+                                        &a.experiment,
+                                        &settings,
+                                        instructions.as_deref(),
+                                    ),
                                     TIP_BG,
                                     TIP_BORDER,
                                 );

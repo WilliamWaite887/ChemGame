@@ -24,6 +24,7 @@ impl Default for PackagingDraft {
 }
 
 pub(super) fn type_label(
+    mut editor: Option<ResMut<crate::local_input::text_entry::TextEntry>>,
     mut events: MessageReader<KeyboardInput>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     modes: Query<&InteractionMode, With<LocalPlayer>>,
@@ -56,6 +57,22 @@ pub(super) fn type_label(
     }
     if !draft.editing {
         events.clear();
+        return;
+    }
+    if let Some(editor) = editor.as_deref_mut() {
+        use crate::local_input::text_entry::Target;
+        events.clear();
+        if let Some(machine) = machine {
+            if let Some((cursor, outcome)) =
+                editor.apply(Target::Packaging(machine), &mut draft.text)
+            {
+                draft.cursor = cursor;
+                if outcome.is_some() {
+                    draft.editing = false;
+                }
+            }
+        }
+        keys.reset_all();
         return;
     }
     for event in events.read() {

@@ -311,6 +311,8 @@ pub(crate) fn escape_blocked_by_evacuation(
 }
 
 pub(crate) fn panel_input(
+    mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
+    wheel: Option<Res<crate::local_input::ActionWheelState>>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     cursor: Single<&mut CursorOptions>,
@@ -324,10 +326,29 @@ pub(crate) fn panel_input(
     mut machines: Query<&mut Machine>,
     mut leaving: MessageWriter<LeaveMachineRequested>,
 ) {
-    let escape = keys.just_pressed(KeyCode::Escape);
-    let book = keys.just_pressed(settings.bindings.book);
-    let social = keys.just_pressed(settings.bindings.social);
+    let escape = !rebinding.is_armed()
+        && crate::local_input::take_action(
+            &mut input,
+            crate::local_input::Action::Back,
+            keys.just_pressed(KeyCode::Escape),
+        );
+    let pause_action =
+        crate::local_input::take_action(&mut input, crate::local_input::Action::Pause, false);
+    let book = crate::local_input::take_action(
+        &mut input,
+        crate::local_input::Action::Book,
+        keys.just_pressed(settings.bindings.book),
+    );
+    let social = crate::local_input::take_action(
+        &mut input,
+        crate::local_input::Action::Crew,
+        keys.just_pressed(settings.bindings.social),
+    );
     let blocks_escape = escape_blocked_by_evacuation(*screen, finished.as_deref());
+    if wheel.is_some_and(|w| w.open) {
+        free_the_cursor(cursor, true);
+        return;
+    }
 
     // The pause menu owns Escape whenever it is up, and nothing else here
     // should run underneath it — a keypress meant to close the menu must not
@@ -339,7 +360,7 @@ pub(crate) fn panel_input(
         // while a binding row is armed: that Escape belongs to
         // `settings::capture_rebind_key` alone, cancelling the capture, and
         // must not *also* step the pause screen back in the same frame.
-        if escape && !blocks_escape && !rebinding.is_armed() {
+        if (escape || pause_action) && !blocks_escape && !rebinding.is_armed() {
             match crate::settings::escape_steps_pause_screen_back_to(*screen) {
                 Some(next) => *screen = next,
                 None => paused.0 = false,
@@ -350,6 +371,11 @@ pub(crate) fn panel_input(
     }
 
     let mut panel_open = false;
+    if pause_action {
+        paused.0 = true;
+        free_the_cursor(cursor, true);
+        return;
+    }
 
     for (player, mut mode) in &mut players {
         // The book opens and closes on the same key from anywhere it can be
@@ -732,6 +758,7 @@ fn interactable_ancestor(
 }
 
 fn request_interaction(
+    mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
     keys: Res<ButtonInput<KeyCode>>,
     controls: Res<crate::settings::Settings>,
     players: Query<(Entity, &Focus, &InteractionMode), With<LocalPlayer>>,
@@ -741,7 +768,11 @@ fn request_interaction(
     pending: Query<&crate::order_intake::AwaitingConversation>,
     mut conversations: MessageWriter<crate::order_intake::OpenOrderConversation>,
 ) {
-    if !keys.just_pressed(controls.bindings.interact) {
+    if !crate::local_input::take_action(
+        &mut input,
+        crate::local_input::Action::Interact,
+        keys.just_pressed(controls.bindings.interact),
+    ) {
         return;
     }
     for (_player, focus, mode) in &players {
@@ -806,6 +837,8 @@ fn spawn_hud(mut commands: Commands) {
 
 #[allow(clippy::too_many_arguments)]
 fn update_prompt(
+    settings: Option<Res<crate::settings::Settings>>,
+    instructions: Option<Res<crate::local_input::presentation::InstructionBindings>>,
     players: Query<(Entity, &Focus), With<LocalPlayer>>,
     interactables: Query<&Interactable>,
     machines: Query<&Machine>,
@@ -819,6 +852,27 @@ fn update_prompt(
     pending: Query<&crate::order_intake::AwaitingConversation>,
 ) {
     let mut text = prompt.into_inner();
+    let interact = crate::local_input::presentation::binding_label(
+        "{interact}",
+        settings
+            .as_ref()
+            .map_or(KeyCode::KeyE, |s| s.bindings.interact),
+        instructions.as_deref(),
+    );
+    let apply = crate::local_input::presentation::binding_label(
+        "{apply}",
+        settings
+            .as_ref()
+            .map_or(KeyCode::KeyF, |s| s.bindings.apply),
+        instructions.as_deref(),
+    );
+    let drink = crate::local_input::presentation::binding_label(
+        "{drink}",
+        settings
+            .as_ref()
+            .map_or(KeyCode::KeyR, |s| s.bindings.drink),
+        instructions.as_deref(),
+    );
     let message = players
         .iter()
         .find_map(|(player, focus)| {
@@ -828,7 +882,7 @@ fn update_prompt(
                 if let Ok(waiting) = pending.get(target) {
                     let name = crew.get(target).map_or("Crew member", |c| c.name.as_str());
                     return Some(if waiting.arrived {
-                        format!("[E]  speak to {name}")
+                        format!("[{interact}]  speak to {name}")
                     } else {
                         format!("{name} - heading to the window")
                     });
@@ -841,7 +895,7 @@ fn update_prompt(
                         format!("{label} - in use")
                     }
                     Ok(_) if !empty_handed && slotted.iter().any(|slot| slot.0 == target) => {
-                        format!("[E]  {label} - vessel loaded; open to eject")
+                        format!("[{interact}]  {label} - vessel loaded; open to eject")
                     }
                     // An empty hand aimed at a person is the one press nothing
                     // else in the game claims, and `speech::handle_talk` takes
@@ -851,13 +905,13 @@ fn update_prompt(
                     // anything without a beaker in hand.
                     _ => match crew.get(target) {
                         Ok(member) if empty_handed => {
-                            format!("[E]  speak to {}", member.name)
+                            format!("[{interact}]  speak to {}", member.name)
                         }
                         // Reading a label reveals its claim. Only laboratory
                         // equipment identifies the actual contents.
                         _ => match written.get(target) {
-                            Ok(written) => format!("[E]  “{}”", written.0),
-                            Err(_) => format!("[E]  {label}"),
+                            Ok(written) => format!("[{interact}]  “{}”", written.0),
+                            Err(_) => format!("[{interact}]  {label}"),
                         },
                     },
                 })
@@ -875,45 +929,49 @@ fn update_prompt(
                             (ContainerKind::PhPaper, _) => focus
                                 .target
                                 .filter(|target| containers.contains(*target))
-                                .map(|_| "[F]  test approximate pH".to_string()),
+                                .map(|_| format!("[{apply}]  test approximate pH")),
                             (ContainerKind::Syringe | ContainerKind::SyringeGun, true) => focus
                                 .target
                                 .filter(|target| containers.contains(*target))
-                                .map(|_| "[F]  draw".to_string()),
+                                .map(|_| format!("[{apply}]  draw")),
                             (ContainerKind::Syringe | ContainerKind::SyringeGun, false) => {
-                                Some("[F]  inject".to_string())
+                                Some(format!("[{apply}]  inject"))
                             }
                             (_, true) => None,
-                            (ContainerKind::Pill, false) => Some("[R]  swallow".to_string()),
-                            (ContainerKind::Patch, false) => Some("[R]  apply patch".to_string()),
+                            (ContainerKind::Pill, false) => Some(format!("[{drink}]  swallow")),
+                            (ContainerKind::Patch, false) => {
+                                Some(format!("[{drink}]  apply patch"))
+                            }
                             (
                                 ContainerKind::SprayBottle
                                 | ContainerKind::PressureSprayer
                                 | ContainerKind::WaterGun,
                                 false,
-                            ) => Some("[F]  spray chemical".to_string()),
+                            ) => Some(format!("[{apply}]  spray chemical")),
                             (ContainerKind::SmokeProjector, false) => {
-                                Some("[R]  project smoke payload".to_string())
+                                Some(format!("[{drink}]  project smoke payload"))
                             }
                             (kind, false) if kind.charge_fuse().is_some() => {
-                                Some("[R]  arm and place charge".to_string())
+                                Some(format!("[{drink}]  arm and place charge"))
                             }
                             (kind, false) => {
                                 let application = match focus.target {
                                     Some(target) if containers.contains(target) => {
-                                        "[F]  pour 10u".to_string()
+                                        format!("[{apply}]  pour 10u")
                                     }
                                     Some(target) if bodies.contains(target) => {
-                                        "[F]  splash 10u".to_string()
+                                        format!("[{apply}]  splash 10u")
                                     }
                                     Some(_) => String::new(),
                                     None if focus.point.is_some() => {
-                                        "[F]  pour 10u on floor".to_string()
+                                        format!("[{apply}]  pour 10u on floor")
                                     }
                                     None => String::new(),
                                 };
-                                let drink =
-                                    format!("[R]  drink from {}", kind.label().to_lowercase());
+                                let drink = format!(
+                                    "[{drink}]  drink from {}",
+                                    kind.label().to_lowercase()
+                                );
                                 Some(if application.is_empty() {
                                     drink
                                 } else {

@@ -1,0 +1,6 @@
+{
+  "image": "registry.gitlab.steamos.cloud/steamrt/steamrt4/sdk@sha256:2ff6220464894964266c7dbda1b91ca24e433a58ad3edff26571a2a9e5163e00",
+  "image_version": "4.0.20260805.254769",
+  "rust": "1.97.0",
+  "wsl_user": "chemgame"
+}

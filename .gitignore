@@ -104,3 +104,5 @@ art-source/life-between-departments/verification/existing-files-after.json
 art-source/life-between-departments/verification/existing-files-before.json
 art-source/life-between-departments/verification/export-validation.json
 art-source/life-between-departments/inventory.json
+
+tools/release.local.psd1

@@ -59,10 +59,14 @@ fn clear_tooltip(
 /// exit/re-entry flicker on its own source.
 pub(super) fn update_tooltips(
     mut commands: Commands,
-    time: Res<Time>,
+    time: Res<Time<Real>>,
+    focus: Option<Res<bevy::input_focus::InputFocus>>,
+    input: Option<Res<crate::local_input::LocalInputFrame>>,
+    scale: Option<Res<UiScale>>,
     windows: Query<&Window>,
     mut wheel: MessageReader<MouseWheel>,
     sources: Query<(Entity, &Interaction, &TooltipSource)>,
+    nodes: Query<(&ComputedNode, &UiGlobalTransform)>,
     roots: Query<Entity, With<TooltipRoot>>,
     mut state: ResMut<TooltipState>,
 ) {
@@ -73,10 +77,22 @@ pub(super) fn update_tooltips(
         return;
     }
 
-    let hovered = sources
+    let focused_source = focus
+        .as_ref()
+        .and_then(|f| f.get())
+        .filter(|e| sources.contains(*e));
+    let pointer_source = sources
         .iter()
         .find(|(_, interaction, _)| **interaction == Interaction::Hovered)
         .map(|(entity, _, _)| entity);
+    let hovered = if input
+        .as_ref()
+        .is_some_and(|i| i.controller != crate::local_input::ControllerSource::None)
+    {
+        focused_source.or(pointer_source)
+    } else {
+        pointer_source.or(focused_source)
+    };
 
     if hovered != state.hovered {
         state.hovered = hovered;
@@ -102,20 +118,31 @@ pub(super) fn update_tooltips(
     let Ok(window) = windows.single() else {
         return;
     };
-    let Some(cursor) = window.cursor_position() else {
+    let ui_scale = scale.as_ref().map_or(1.0, |s| s.0);
+    let focused = focus.as_ref().and_then(|f| f.get()) == Some(source_entity);
+    let anchor = if focused {
+        nodes.get(source_entity).ok().map(|(node, transform)| {
+            (transform.translation + Vec2::new(node.size().x * 0.5, 0.0))
+                * node.inverse_scale_factor()
+        })
+    } else {
+        window.cursor_position().map(|p| p / ui_scale)
+    };
+    let Some(cursor) = anchor else {
         return;
     };
 
-    let left = if cursor.x + TOOLTIP_CURSOR_GAP + TOOLTIP_WIDTH <= window.width() {
+    let left = if cursor.x + TOOLTIP_CURSOR_GAP + TOOLTIP_WIDTH <= window.width() / ui_scale {
         cursor.x + TOOLTIP_CURSOR_GAP
     } else {
         (cursor.x - TOOLTIP_CURSOR_GAP - TOOLTIP_WIDTH).max(8.0)
     };
-    let top = if cursor.y + TOOLTIP_CURSOR_GAP + TOOLTIP_ESTIMATED_HEIGHT <= window.height() {
-        cursor.y + TOOLTIP_CURSOR_GAP
-    } else {
-        (cursor.y - TOOLTIP_CURSOR_GAP - TOOLTIP_ESTIMATED_HEIGHT).max(8.0)
-    };
+    let top =
+        if cursor.y + TOOLTIP_CURSOR_GAP + TOOLTIP_ESTIMATED_HEIGHT <= window.height() / ui_scale {
+            cursor.y + TOOLTIP_CURSOR_GAP
+        } else {
+            (cursor.y - TOOLTIP_CURSOR_GAP - TOOLTIP_ESTIMATED_HEIGHT).max(8.0)
+        };
 
     commands
         .spawn((
@@ -180,7 +207,7 @@ mod tests {
     #[test]
     fn hover_shows_one_bubble_and_exit_clears_it() {
         let mut app = App::new();
-        app.init_resource::<Time>()
+        app.init_resource::<Time<Real>>()
             .init_resource::<TooltipState>()
             .add_message::<MouseWheel>()
             .add_systems(Update, update_tooltips);
@@ -195,7 +222,7 @@ mod tests {
             ))
             .id();
         app.world_mut()
-            .resource_mut::<Time>()
+            .resource_mut::<Time<Real>>()
             .advance_by(Duration::from_millis(210));
         app.update();
 
@@ -215,6 +242,43 @@ mod tests {
                 .iter(app.world())
                 .count(),
             0
+        );
+    }
+
+    #[test]
+    fn focused_tooltip_appears_without_a_cursor_and_with_paused_game_time() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<Time<Virtual>>()
+            .init_resource::<bevy::input_focus::InputFocus>()
+            .init_resource::<TooltipState>()
+            .insert_resource(UiScale(1.25))
+            .add_message::<MouseWheel>()
+            .add_systems(Update, update_tooltips);
+        app.world_mut().resource_mut::<Time<Virtual>>().pause();
+        app.world_mut().spawn(Window::default());
+        let entity = app
+            .world_mut()
+            .spawn((
+                Interaction::None,
+                TooltipSource::new("Focused", "Controller tooltip"),
+                ComputedNode::default(),
+                UiGlobalTransform::from_xy(400.0, 300.0),
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<bevy::input_focus::InputFocus>()
+            .set(entity, bevy::input_focus::FocusCause::Navigated);
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(210));
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<TooltipRoot>>()
+                .iter(app.world())
+                .count(),
+            1
         );
     }
 }

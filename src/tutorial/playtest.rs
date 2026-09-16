@@ -18,12 +18,23 @@ struct Scenario {
     input: Option<KeyCode>,
 }
 pub(super) fn install(app: &mut App) {
+    // Render controller hints without claiming hardware/Steam acceptance. The
+    // scenario still drives the existing real-action sequence through injection.
+    if std::env::args().any(|a| a == "--controller-hints-playtest") {
+        app.world_mut()
+            .spawn(bevy::input::gamepad::Gamepad::default());
+    }
     app.init_resource::<Scenario>()
         .add_systems(
             PreUpdate,
-            ignore_live_input.after(bevy::input::InputSystems),
+            ignore_live_input.in_set(crate::local_input::InputSet::TestInjection),
         )
-        .add_systems(PreUpdate, inject_input.after(ignore_live_input))
+        .add_systems(
+            PreUpdate,
+            inject_input
+                .after(ignore_live_input)
+                .in_set(crate::local_input::InputSet::TestInjection),
+        )
         .add_systems(PostUpdate, drive.after(super::advance));
 }
 fn inject_input(mut scenario: ResMut<Scenario>, mut keys: ResMut<ButtonInput<KeyCode>>) {

@@ -1,223 +1,155 @@
 param(
     [switch]$PackageOnly,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [ValidateSet('Both', 'Windows', 'Linux')][string]$Platform = 'Both',
+    [string]$WslDistribution = 'Ubuntu'
 )
-
-
-$WindowsDepotId = "5103231"
-$SteamAppId = "5103230"
-$SteamBranch = "candidate"
-
 Set-StrictMode -Version Latest
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = 'Stop'
 
-function Invoke-Checked {
-    param(
-        [Parameter(Mandatory = $true)][string]$Program,
-        [Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments
-    )
-
-    & $Program @Arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "$Program exited with code $LASTEXITCODE"
+function Invoke-Checked([string]$Program) {
+    & $Program @args
+    if ($LASTEXITCODE -ne 0) { throw "$Program exited with code $LASTEXITCODE" }
+}
+function Assert-UnlinkedPath([string]$Path) {
+    $ItemPath = [IO.Path]::GetFullPath($Path)
+    while ($ItemPath) {
+        if (Test-Path -LiteralPath $ItemPath) {
+            $Item = Get-Item -LiteralPath $ItemPath -Force
+            if (($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Release path traverses a link or junction: $ItemPath"
+            }
+        }
+        $ItemPath = [IO.Path]::GetDirectoryName($ItemPath)
     }
 }
-
-# Windows PowerShell 5.1 runs on .NET Framework, which predates
-# System.IO.Path.GetRelativePath. The release runner only needs paths beneath
-# one already-validated staging root, so use a compatible prefix calculation.
-function Get-StageRelativePath {
-    param(
-        [Parameter(Mandatory = $true)][string]$Root,
-        [Parameter(Mandatory = $true)][string]$FullPath
-    )
-
-    $RootPrefix = [System.IO.Path]::GetFullPath($Root).TrimEnd('\') + '\'
-    $ResolvedPath = [System.IO.Path]::GetFullPath($FullPath)
-    if (-not $ResolvedPath.StartsWith($RootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "File is outside the Steam staging root: $ResolvedPath"
-    }
-    return $ResolvedPath.Substring($RootPrefix.Length).Replace('\', '/')
+function Convert-WslPath([string]$Path) {
+    $Result = & wsl.exe -d $WslDistribution -u $BuildUser --exec wslpath -a -u $Path
+    if ($LASTEXITCODE -ne 0) { throw 'WSL path conversion failed' }
+    return ($Result | Out-String).Trim()
+}
+function Invoke-Linux([string]$Operation) {
+    Invoke-Checked wsl.exe -d $WslDistribution -u $BuildUser --exec env XDG_RUNTIME_DIR=/run/user/$BuildUid python3 $LinuxHelper $Operation $LinuxSource $LinuxRun $LinuxSdk @args
 }
 
-$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$SteamRoot = Join-Path $RepoRoot "target\steam"
-$StageRoot = Join-Path $SteamRoot "windows-content"
-$VdfRoot = Join-Path $SteamRoot "steamcmd"
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$Local = @{}
+$LocalFile = Join-Path $PSScriptRoot 'release.local.psd1'
+if (Test-Path -LiteralPath $LocalFile) { $Local = Import-PowerShellDataFile -LiteralPath $LocalFile }
+$Python = if ($Local.ContainsKey('Python')) { $Local.Python } else { 'python' }
+$Sdk = if ($env:STEAM_SDK_LOCATION) { $env:STEAM_SDK_LOCATION } elseif ($Local.ContainsKey('SteamSdkLocation')) { $Local.SteamSdkLocation } else { '' }
+$LinuxDepot = if ($env:CHEMGAME_LINUX_DEPOT_ID) { $env:CHEMGAME_LINUX_DEPOT_ID } elseif ($Local.ContainsKey('LinuxDepotId')) { [string]$Local.LinuxDepotId } else { '' }
+$Selected = if ($Platform -eq 'Both') { @('Windows', 'Linux') } else { @($Platform) }
+$WithLinux = $Selected -contains 'Linux'
 $PreviousLocation = Get-Location
-
+$SavedEnvironment = @{}
+foreach ($Name in @('STEAM_SDK_LOCATION', 'CARGO_TARGET_DIR', 'WSLENV', 'CHEMGAME_ASSET_KEY', 'CHEMGAME_DATA_ROOT')) { $SavedEnvironment[$Name] = [Environment]::GetEnvironmentVariable($Name, 'Process') }
+$Lock = $null
+$RunRoot = $null
 try {
-    Set-Location $RepoRoot
-
-    if ([string]::IsNullOrWhiteSpace($env:CHEMGAME_ASSET_KEY) -or
-        $env:CHEMGAME_ASSET_KEY -notmatch '^[0-9A-Fa-f]{64}$') {
-        throw "Set CHEMGAME_ASSET_KEY to a stable 64-character hexadecimal key before releasing."
+    . (Join-Path $PSScriptRoot 'asset-key.ps1')
+    # Validate every selected prerequisite before spending time building either depot.
+    if ($env:CHEMGAME_ASSET_KEY -notmatch '^[0-9A-Fa-f]{64}$') { throw 'Set CHEMGAME_ASSET_KEY to a stable 64-character hexadecimal key in this process environment.' }
+    if (-not $Sdk -or -not (Test-Path -LiteralPath $Sdk -PathType Container)) { throw 'Set STEAM_SDK_LOCATION or SteamSdkLocation in tools/release.local.psd1.' }
+    Invoke-Checked $Python -c 'import sys; assert sys.version_info >= (3, 10), "Python 3.10 or later required"'
+    $Config = Get-Content -LiteralPath (Join-Path $RepoRoot 'release/linux-build.json') -Raw | ConvertFrom-Json
+    if (-not $PackageOnly -and $WithLinux -and ($LinuxDepot -notmatch '^[1-9][0-9]*$' -or $LinuxDepot -in @('5103230', '5103231'))) {
+        throw 'Configure the real Linux depot ID in CHEMGAME_LINUX_DEPOT_ID or local LinuxDepotId. PackageOnly does not need a depot ID.'
     }
-    if (Test-Path -LiteralPath $StageRoot) {
-        $ResolvedStage = (Resolve-Path -LiteralPath $StageRoot).Path
-        $AllowedRoot = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot "target\steam"))
-        if (-not $ResolvedStage.StartsWith($AllowedRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
-            $ResolvedStage -eq $AllowedRoot) {
-            throw "Refusing to clear unexpected staging path: $ResolvedStage"
-        }
-        Remove-Item -LiteralPath $ResolvedStage -Recurse -Force
+    $env:STEAM_SDK_LOCATION = $Sdk
+    if ($Selected -contains 'Windows') {
+        $Version = (& rustc --version | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or -not $Version.StartsWith("rustc $($Config.rust) ")) { throw "Windows requires Rust $($Config.rust); found $Version" }
+        foreach ($Program in @('cargo', 'cmake')) { if (-not (Get-Command $Program -ErrorAction SilentlyContinue)) { throw "Missing Windows prerequisite: $Program" } }
+        if (-not (Test-Path -LiteralPath (Join-Path $Sdk 'redistributable_bin/win64/steam_api64.dll'))) { throw 'Windows Steam library missing' }
     }
-    New-Item -ItemType Directory -Path $StageRoot -Force | Out-Null
-
-    if (-not $SkipTests) {
-        Invoke-Checked cargo test --workspace
+    $SteamCmd = $null
+    if (-not $PackageOnly -and -not $WithLinux) {
+        $SteamCmd = if ($env:STEAMCMD_PATH) { $env:STEAMCMD_PATH } else { Join-Path $Sdk 'tools/ContentBuilder/builder/steamcmd.exe' }
+        if (-not (Test-Path -LiteralPath $SteamCmd -PathType Leaf)) { throw 'Windows SteamCMD is missing; set STEAMCMD_PATH.' }
     }
-    Invoke-Checked cargo build --release --bin chemgame --features packed-assets
-    Invoke-Checked -Program cargo -Arguments @(
-        "run",
-        "--release",
-        "--bin",
-        "pack-assets",
-        "--",
-        "--output",
-        $StageRoot
-    )
-
-    $ReleaseRoot = Join-Path $RepoRoot "target\release"
-    foreach ($RequiredFile in @("chemgame.exe", "steam_api64.dll")) {
-        $Source = Join-Path $ReleaseRoot $RequiredFile
-        if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) {
-            throw "Required release file was not built: $Source"
-        }
-        Copy-Item -LiteralPath $Source -Destination (Join-Path $StageRoot $RequiredFile)
+    $SteamRoot = Join-Path $RepoRoot 'target/steam'
+    Assert-UnlinkedPath $SteamRoot
+    [IO.Directory]::CreateDirectory($SteamRoot) | Out-Null
+    $LockPath = Join-Path $SteamRoot 'release.lock'
+    Assert-UnlinkedPath $LockPath
+    $Lock = [IO.File]::Open($LockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    $RunId = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+    $RunRoot = Join-Path $SteamRoot "runs/$RunId"
+    $Source = Join-Path $RunRoot 'source'
+    $Support = Join-Path $RepoRoot 'tools/release_support.py'
+    if ($WithLinux) {
+        $BuildUser = $Config.wsl_user
+        if ($BuildUser -notmatch '^[a-z_][a-z0-9_-]*$') { throw 'Invalid WSL build user' }
+        $BuildUid = (& wsl.exe -d $WslDistribution -u $BuildUser --exec id -u | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or $BuildUid -notmatch '^[1-9][0-9]*$') { throw 'Ubuntu/rootless build user unavailable; run tools/setup-linux-build.sh first.' }
+        $LinuxHome = (& wsl.exe -d $WslDistribution -u $BuildUser --exec printenv HOME | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or -not $LinuxHome.StartsWith('/') -or $LinuxHome.StartsWith('/mnt/')) { throw 'Linux build home must be on the WSL Linux filesystem' }
+        $LinuxRun = "$LinuxHome/.local/share/chemgame-release/runs/$RunId"
+        $LinuxSource = Convert-WslPath $RepoRoot
+        $LinuxSdk = Convert-WslPath $Sdk
+        $LinuxHelper = "$LinuxSource/tools/linux-release.py"
+        Invoke-Linux preflight
+        # WSLENV exports the process value without placing it in wsl.exe arguments.
+        $env:WSLENV = (($env:WSLENV -split ':' | Where-Object { $_ -and $_ -notmatch '^CHEMGAME_ASSET_KEY(/|$)' }) + @('CHEMGAME_ASSET_KEY/u')) -join ':'
     }
-
-    $AllowedRootFiles = @(
-        "chemgame.exe",
-        "steam_api64.dll",
-        "CREDITS.md",
-        "content_00.cgp",
-        "content_01.cgp",
-        "content_02.cgp"
-    )
-    $Unexpected = Get-ChildItem -LiteralPath $StageRoot -File -Recurse | Where-Object {
-        $Relative = Get-StageRelativePath -Root $StageRoot -FullPath $_.FullName
-        if ($Relative.StartsWith("assets/sounds/", [System.StringComparison]::Ordinal)) {
-            return $_.Extension -ne ".ogg"
-        }
-        return $Relative -notin $AllowedRootFiles
+    Invoke-Checked $Python $Support snapshot $RepoRoot $Source
+    # From here on all code/tooling and assets are taken from the frozen inputs.
+    $Support = Join-Path $Source 'tools/release_support.py'
+    $Snapshot = Get-Content -LiteralPath (Join-Path $RunRoot 'snapshot.json') -Raw | ConvertFrom-Json
+    Set-Location $Source
+    $StageFlags = @()
+    if ($SkipTests) { $StageFlags += '--skip-tests' }
+    if ($WithLinux) {
+        $HostRun = Convert-WslPath $RunRoot
+        $LinuxSource = "$HostRun/source"
+        $LinuxHelper = "$LinuxSource/tools/linux-release.py"
+        Invoke-Linux import --host-run $HostRun
+        $LinuxSource = "$LinuxRun/source"
+        $LinuxHelper = "$LinuxSource/tools/linux-release.py"
+        Invoke-Linux setup
     }
-    if ($Unexpected) {
-        throw "Unexpected files entered the Steam stage: $($Unexpected.FullName -join ', ')"
+    if ($Selected -contains 'Windows') {
+        $env:CARGO_TARGET_DIR = Join-Path $RepoRoot 'target/steam-cache/windows'
+        $env:CHEMGAME_DATA_ROOT = Join-Path $RunRoot 'test-data'
+        Assert-UnlinkedPath $env:CARGO_TARGET_DIR
+        if (-not $SkipTests) { Invoke-Checked cargo test --workspace --locked }
+        Invoke-Checked cargo build --locked --release --bin chemgame --bin pack-assets --features packed-assets
+        $Binaries = Join-Path $env:CARGO_TARGET_DIR 'release'
+        Invoke-Checked (Join-Path $Binaries 'pack-assets.exe') --output (Join-Path $RunRoot 'packs')
+        Invoke-Checked $Python $Support stage $Source (Join-Path $RunRoot 'packs') $Binaries Windows (Join-Path $RunRoot 'windows-content') @StageFlags
     }
-    $LooseSourceFiles = Get-ChildItem -LiteralPath $StageRoot -File -Recurse | Where-Object {
-        $_.Extension -in @(".py", ".pyc", ".blend", ".blend1", ".ron", ".map", ".glb", ".png", ".json", ".svg")
+    if ($WithLinux) {
+        if ($Selected -contains 'Windows') { Invoke-Linux packages --host-run $HostRun }
+        Invoke-Linux build @StageFlags
     }
-    if ($LooseSourceFiles) {
-        throw "Protected or authoring files were staged loose: $($LooseSourceFiles.FullName -join ', ')"
+    foreach ($SelectedPlatform in $Selected) {
+        if ($SelectedPlatform -eq 'Windows') { Invoke-Checked $Python $Support audit (Join-Path $RunRoot 'windows-content') $Snapshot.snapshot_id }
     }
-
-    $SoundCount = (Get-ChildItem -LiteralPath (Join-Path $StageRoot "assets\sounds") -Filter "*.ogg" -File -Recurse).Count
-    if ($SoundCount -ne 68) {
-        throw "Expected 68 credited public sounds, but staged $SoundCount. Update CREDITS.md and the release audit together."
-    }
-    Write-Host "Windows Steam content is ready at $StageRoot ($SoundCount public sounds; CREDITS.md is readable)."
-
     if ($PackageOnly) {
-        Write-Host "PackageOnly was selected; Steam upload was skipped."
-        return
-    }
-
-    if ($WindowsDepotId -notmatch '^\d+$') {
-        throw "Edit tools/release-steam.ps1 and replace PASTE_WINDOWS_DEPOT_ID_HERE with the numeric Windows depot ID."
-    }
-
-    $SteamCmd = $env:STEAMCMD_PATH
-    if ([string]::IsNullOrWhiteSpace($SteamCmd)) {
-        $SdkLocation = $env:STEAM_SDK_LOCATION
-        if ([string]::IsNullOrWhiteSpace($SdkLocation)) {
-            $CargoConfig = Join-Path $RepoRoot ".cargo\config.toml"
-            if (Test-Path -LiteralPath $CargoConfig -PathType Leaf) {
-                $CargoConfigText = Get-Content -LiteralPath $CargoConfig -Raw
-                if ($CargoConfigText -match 'STEAM_SDK_LOCATION\s*=\s*\{\s*value\s*=\s*"([^"]+)"') {
-                    $SdkLocation = $Matches[1]
-                }
-            }
+        Write-Host "Package-only completed. Snapshot: $($Snapshot.snapshot_id)"
+        Write-Host "Windows reports/run: $RunRoot"
+        if ($WithLinux) { Write-Host "Linux packages/run: $LinuxRun ($WslDistribution)" }
+    } else {
+        $SteamUser = $env:STEAM_USERNAME
+        if (-not $SteamUser) { $SteamUser = Read-Host 'Steam build account username' }
+        if ([string]::IsNullOrWhiteSpace($SteamUser) -or $SteamUser.StartsWith('+')) { throw 'A valid Steam build username is required' }
+        Write-Host 'Uploading selected depots together to candidate. SteamCMD retains interactive/cached authentication.'
+        if ($WithLinux) {
+            Invoke-Linux upload --platforms ($Selected -join ',') --linux-depot $LinuxDepot --user $SteamUser
+        } else {
+            Invoke-Checked $Python $Support vdf $RunRoot Windows
+            & $SteamCmd +login $SteamUser +run_app_build (Join-Path $RunRoot 'app_build.vdf') +quit
+            $SteamExit = $LASTEXITCODE
+            Invoke-Checked $Python $Support record-upload $RunRoot $SteamExit
         }
-        if (-not [string]::IsNullOrWhiteSpace($SdkLocation)) {
-            $SdkSteamCmd = Join-Path $SdkLocation "tools\ContentBuilder\builder\steamcmd.exe"
-            if (Test-Path -LiteralPath $SdkSteamCmd -PathType Leaf) {
-                $SteamCmd = $SdkSteamCmd
-            }
-        }
-        if ([string]::IsNullOrWhiteSpace($SteamCmd)) {
-            $SteamCmdCommand = Get-Command steamcmd.exe -ErrorAction SilentlyContinue
-            if ($null -ne $SteamCmdCommand) {
-                $SteamCmd = $SteamCmdCommand.Source
-            }
-        }
-        if ([string]::IsNullOrWhiteSpace($SteamCmd)) {
-            throw "Set STEAMCMD_PATH to steamcmd.exe, install it in the Steamworks SDK, or put it on PATH."
-        }
+        Write-Host 'Candidate upload confirmed. Public/default promotion remains manual.'
     }
-    if (-not (Test-Path -LiteralPath $SteamCmd -PathType Leaf)) {
-        throw "steamcmd.exe was not found at STEAMCMD_PATH: $SteamCmd"
-    }
-
-    $SteamUser = $env:STEAM_USERNAME
-    if ([string]::IsNullOrWhiteSpace($SteamUser)) {
-        $SteamUser = Read-Host "Steam build account username"
-    }
-
-    New-Item -ItemType Directory -Path $VdfRoot -Force | Out-Null
-    $BuildOutput = Join-Path $SteamRoot "build-output"
-    New-Item -ItemType Directory -Path $BuildOutput -Force | Out-Null
-    $ContentRootForVdf = $StageRoot.Replace('\', '/')
-    $BuildOutputForVdf = $BuildOutput.Replace('\', '/')
-    $DepotVdf = Join-Path $VdfRoot "depot_windows.vdf"
-    $AppVdf = Join-Path $VdfRoot "app_build.vdf"
-
-    $DepotVdfText = @"
-"DepotBuild"
-{
-    "DepotID" "$WindowsDepotId"
-    "ContentRoot" "$ContentRootForVdf"
-    "FileMapping"
-    {
-        "LocalPath" "*"
-        "DepotPath" "."
-        "Recursive" "1"
-    }
-}
-"@
-    [System.IO.File]::WriteAllText(
-        $DepotVdf,
-        $DepotVdfText,
-        [System.Text.UTF8Encoding]::new($false)
-    )
-
-    $DepotVdfForApp = $DepotVdf.Replace('\', '/')
-    $AppVdfText = @"
-"AppBuild"
-{
-    "AppID" "$SteamAppId"
-    "Desc" "ChemGame Windows $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))"
-    "BuildOutput" "$BuildOutputForVdf"
-    "ContentRoot" "$ContentRootForVdf"
-    "SetLive" "$SteamBranch"
-    "Preview" "0"
-    "Depots"
-    {
-        "$WindowsDepotId" "$DepotVdfForApp"
-    }
-}
-"@
-    [System.IO.File]::WriteAllText(
-        $AppVdf,
-        $AppVdfText,
-        [System.Text.UTF8Encoding]::new($false)
-    )
-
-    Write-Host "Uploading App $SteamAppId / Windows depot $WindowsDepotId to the '$SteamBranch' branch."
-    Write-Host "SteamCMD may request the build account password or Steam Guard code; neither is stored by this script."
-    Invoke-Checked $SteamCmd +login $SteamUser +run_app_build $AppVdf +quit
-    Write-Host "Steam upload completed and was assigned to '$SteamBranch'. Public/default promotion remains manual."
-}
-finally {
+} catch {
+    if ($RunRoot) { Write-Host "Release incomplete. Preserved run for diagnosis: $RunRoot" }
+    throw
+} finally {
+    if ($Lock) { $Lock.Dispose() }
+    foreach ($Name in $SavedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($Name, $SavedEnvironment[$Name], 'Process') }
     Set-Location $PreviousLocation
 }

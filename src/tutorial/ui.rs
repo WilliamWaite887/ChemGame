@@ -315,6 +315,7 @@ fn hud(
     runner: Res<Runner>,
     lessons: Res<Lessons>,
     settings: Res<crate::settings::Settings>,
+    instructions: Option<Res<crate::local_input::presentation::InstructionBindings>>,
     paused: Res<Paused>,
     screen: Res<PauseScreen>,
     book: Res<crate::textbook::Textbook>,
@@ -326,7 +327,13 @@ fn hud(
         .iter()
         .any(|(b, blood)| b.0.collapsed || blood.0.incapacitated());
     let sig = (runner.revision, paused.0, collapsed, *screen);
-    if *previous == Some(sig) && !roots.is_empty() {
+    if *previous == Some(sig)
+        && !roots.is_empty()
+        && !settings.is_changed()
+        && !instructions
+            .as_ref()
+            .is_some_and(|labels| labels.is_changed())
+    {
         return;
     }
     *previous = Some(sig);
@@ -348,10 +355,10 @@ fn hud(
                 p.spawn(label("Use Pause > Training help to choose what comes next.",15.0,TEXT_DIM));
                 if full{p.spawn(button("Start a Career",Action::Career));p.spawn(button("Choose a Practice Lesson",Action::Lessons));p.spawn(button("Keep Experimenting",Action::Free));}
             }else if let Some(stage)=stage {
-                p.spawn(label(crate::textbook::expand(&stage.objective,&settings),17.0,TEXT));
-                if full||runner.expanded{p.spawn(label(crate::textbook::expand(&stage.explanation,&settings),16.0,TEXT_DIM));}
+                p.spawn(label(crate::textbook::expand_for_input(&stage.objective,&settings,instructions.as_deref()),17.0,TEXT));
+                if full||runner.expanded{p.spawn(label(crate::textbook::expand_for_input(&stage.explanation,&settings,instructions.as_deref()),16.0,TEXT_DIM));}
                 if runner.offered&&runner.hint==0{p.spawn(label("Need a hint? Pause > Training help.",14.0,TEXT_DIM));}
-                for hint in stage.hints.iter().take(runner.hint){p.spawn(label(crate::textbook::expand(hint,&settings),15.0,TEXT));}
+                for hint in stage.hints.iter().take(runner.hint){p.spawn(label(crate::textbook::expand_for_input(hint,&settings,instructions.as_deref()),15.0,TEXT));}
                 if full {
                     p.spawn(row()).with_children(|r|{if runner.hint<stage.hints.len(){r.spawn(button(if runner.hint==0{"Show instructions"}else{"More help"},Action::Hint));}r.spawn(button("Show / hide explanation",Action::Details));});
                     p.spawn(button("Lab Textbook",crate::settings::PauseAction::OpenTextbook));

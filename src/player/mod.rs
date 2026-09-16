@@ -768,21 +768,34 @@ fn grab_cursor(mut cursor: Single<&mut CursorOptions>) {
 
 fn mouse_look(
     mut motion: MessageReader<MouseMotion>,
+    input: Option<Res<crate::local_input::LocalInputFrame>>,
+    time: Res<Time>,
     cursor: Single<&CursorOptions>,
     settings: Res<crate::settings::Settings>,
     mut players: Query<(&mut Look, &InteractionMode), With<LocalPlayer>>,
 ) {
-    let delta: Vec2 = motion.read().map(|m| m.delta).sum();
-    if cursor.grab_mode == CursorGrabMode::None || delta == Vec2::ZERO {
+    let raw_delta: Vec2 = motion.read().map(|m| m.delta).sum();
+    let mouse_delta = if cursor.grab_mode == CursorGrabMode::None {
+        Vec2::ZERO
+    } else {
+        input
+            .as_ref()
+            .map_or(raw_delta, |input| input.mouse_displacement)
+    };
+    let delta = mouse_delta * settings.mouse_sensitivity
+        + input.as_ref().map_or(Vec2::ZERO, |input| {
+            input.look_rate * time.delta_secs()
+                + input.controller_look_displacement * settings.mouse_sensitivity
+        });
+    if delta == Vec2::ZERO {
         return;
     }
-    let sensitivity = settings.mouse_sensitivity;
     for (mut look, mode) in &mut players {
         if !mode.is_roaming() {
             continue;
         }
-        look.yaw -= delta.x * sensitivity;
-        look.pitch = (look.pitch - delta.y * sensitivity).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        look.yaw -= delta.x;
+        look.pitch = (look.pitch - delta.y).clamp(-PITCH_LIMIT, PITCH_LIMIT);
     }
 }
 
@@ -807,32 +820,28 @@ fn read_move_intent(
     keys: &ButtonInput<KeyCode>,
     settings: &crate::settings::Settings,
     mode: &InteractionMode,
+    input: Option<&crate::local_input::LocalInputFrame>,
 ) -> (Vec2, bool) {
-    let bind = &settings.bindings;
-    let mut direction = Vec2::ZERO;
-    if mode.is_roaming() {
-        if keys.pressed(bind.forward) {
-            direction.y -= 1.0;
-        }
-        if keys.pressed(bind.back) {
-            direction.y += 1.0;
-        }
-        if keys.pressed(bind.left) {
-            direction.x -= 1.0;
-        }
-        if keys.pressed(bind.right) {
-            direction.x += 1.0;
-        }
+    if !mode.is_roaming() {
+        return (Vec2::ZERO, false);
     }
-    let direction = direction.normalize_or_zero();
-    // Only meaningful while actually roaming, for the same reason `direction`
-    // is: a chemist at an open panel is not running anywhere.
-    let sprint = mode.is_roaming() && keys.pressed(bind.sprint);
-    (direction, sprint)
+    if let Some(input) = input {
+        return (
+            input.movement,
+            input.held(crate::local_input::Action::Sprint),
+        );
+    }
+    // Minimal headless fixtures can omit the input plugin. The live application
+    // always supplies the shared frame, including fractional analog magnitude.
+    (
+        crate::local_input::keyboard_movement(keys, &settings.bindings),
+        keys.pressed(settings.bindings.sprint),
+    )
 }
 
 fn send_move_input(
     time: Res<Time>,
+    input: Option<Res<crate::local_input::LocalInputFrame>>,
     keys: Res<ButtonInput<KeyCode>>,
     settings: Res<crate::settings::Settings>,
     players: Query<(&Look, &InteractionMode), With<LocalPlayer>>,
@@ -844,7 +853,7 @@ fn send_move_input(
         return;
     };
 
-    let (direction, sprint) = read_move_intent(&keys, &settings, mode);
+    let (direction, sprint) = read_move_intent(&keys, &settings, mode, input.as_deref());
 
     // Any change goes out the same frame, so this costs no responsiveness —
     // note that includes mouse-look, since `yaw` is part of the command, and
@@ -996,6 +1005,7 @@ fn apply_move_input(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn predict_local_movement(
     time: Res<Time>,
+    input: Option<Res<crate::local_input::LocalInputFrame>>,
     keys: Res<ButtonInput<KeyCode>>,
     settings: Res<crate::settings::Settings>,
     solids: Query<(&Transform, &Solid), Without<Chemist>>,
@@ -1034,7 +1044,7 @@ fn predict_local_movement(
         predicted.translation = authoritative.translation;
     }
 
-    let (direction, sprint) = read_move_intent(&keys, &settings, mode);
+    let (direction, sprint) = read_move_intent(&keys, &settings, mode, input.as_deref());
     if direction == Vec2::ZERO {
         return;
     }
@@ -1887,6 +1897,39 @@ mod tests {
             .insert_resource(lab::WalkableAreas::from_floor_plan())
             .add_systems(Update, predict_local_movement);
         app
+    }
+
+    #[test]
+    fn fractional_controller_intent_matches_prediction_and_keeps_resend_cadence() {
+        let mut app = predict_app();
+        app.init_resource::<crate::local_input::LocalInputFrame>()
+            .add_message::<MoveInput>()
+            .add_systems(Update, send_move_input);
+        let chemist = local_chemist(&mut app);
+        tick(&mut app, 0.0);
+        app.world_mut()
+            .resource_mut::<crate::local_input::LocalInputFrame>()
+            .movement = Vec2::new(0.0, -0.4);
+        let before = app.world().get::<Predicted>(chemist).unwrap().translation;
+        tick(&mut app, 0.02);
+        let direction = app
+            .world()
+            .resource::<Messages<MoveInput>>()
+            .iter_current_update_messages()
+            .last()
+            .unwrap()
+            .direction;
+        assert_eq!(direction, Vec2::new(0.0, -0.4));
+        let after = app.world().get::<Predicted>(chemist).unwrap().translation;
+        assert!((after.z - before.z - direction.y * WALK_SPEED * 0.02).abs() < 0.001);
+        // Drain so an old message cannot be mistaken for a resend.
+        app.world_mut()
+            .resource_mut::<Messages<MoveInput>>()
+            .clear();
+        tick(&mut app, 0.02);
+        assert_eq!(app.world().resource::<Messages<MoveInput>>().len(), 0);
+        tick(&mut app, MOVE_INPUT_RESEND_SECONDS);
+        assert_eq!(app.world().resource::<Messages<MoveInput>>().len(), 1);
     }
 
     fn local_chemist(app: &mut App) -> Entity {

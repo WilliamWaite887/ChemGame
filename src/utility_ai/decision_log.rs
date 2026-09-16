@@ -69,10 +69,10 @@ const RUNNERS_UP: usize = 3;
 const REPEAT_FLUSH_SECONDS: f32 = 30.0;
 
 fn ailog_path() -> Option<PathBuf> {
-    let root = crate::saves::saves_root();
+    let root = crate::saves::data_root();
     // One level above `saves/`, matching `net::diagnostics`: throwaway
     // diagnostic text must never go through the signed save path.
-    let dir = root.parent().map(PathBuf::from).unwrap_or(root);
+    let dir = root;
     if let Err(error) = std::fs::create_dir_all(&dir) {
         warn!("could not create {}: {error}", dir.display());
         return None;

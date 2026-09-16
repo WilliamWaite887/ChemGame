@@ -229,8 +229,11 @@ pub(super) fn draw(world: &mut World) {
             .iter(world)
             .next()?;
         let size = camera.logical_viewport_size()?;
-        let expanded =
-            crate::textbook::expand(&text, world.resource::<crate::settings::Settings>());
+        let expanded = crate::textbook::expand_for_input(
+            &text,
+            world.resource::<crate::settings::Settings>(),
+            world.get_resource::<crate::local_input::presentation::InstructionBindings>(),
+        );
         let (point, text) = match camera.world_to_viewport(transform, at) {
             Ok(point) => (point, format!("{expanded}\n▼")),
             Err(_) => (

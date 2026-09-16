@@ -140,13 +140,18 @@ pub struct LabelDraft {
 
 /// Opens the label field on whatever is in hand.
 fn start_labelling(
+    mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
     keys: Res<ButtonInput<KeyCode>>,
     settings: Res<crate::settings::Settings>,
     mut draft: ResMut<LabelDraft>,
     held: Query<(Entity, &HeldBy, Option<&Label>)>,
     mut players: Query<(Entity, &mut InteractionMode), With<LocalPlayer>>,
 ) {
-    if !keys.just_pressed(settings.bindings.label) {
+    if !crate::local_input::take_action(
+        &mut input,
+        crate::local_input::Action::Label,
+        keys.just_pressed(settings.bindings.label),
+    ) {
         return;
     }
     for (player, mut mode) in &mut players {
@@ -170,6 +175,7 @@ fn start_labelling(
 /// already takes Escape out of every non-roaming mode back to the floor, so
 /// handling it here as well would be two systems racing to own one key.
 fn type_label(
+    mut editor: Option<ResMut<crate::local_input::text_entry::TextEntry>>,
     mut typed: MessageReader<KeyboardInput>,
     mut draft: ResMut<LabelDraft>,
     mut requests: MessageWriter<LabelRequested>,
@@ -185,6 +191,20 @@ fn type_label(
         typed.clear();
         return;
     };
+    if let Some(editor) = editor.as_deref_mut() {
+        use crate::local_input::text_entry::{Outcome, Target};
+        typed.clear();
+        if let Some((_, Some(outcome))) = editor.apply(Target::Label(container), &mut draft.text) {
+            if outcome == Outcome::Submit {
+                requests.write(LabelRequested {
+                    container,
+                    text: draft.text.trim().to_string(),
+                });
+            }
+            *mode = InteractionMode::Roaming;
+        }
+        return;
+    }
 
     for key in typed.read() {
         if key.state != ButtonState::Pressed {

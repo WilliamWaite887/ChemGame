@@ -27,7 +27,7 @@
     marker: "Supply bench",
     focus: "supplies",
     article: "handling",
-    hints: ("Press 2 to select the second slot, then select the slot holding your beaker.", "Use the number keys 1–4 to change the selected slot.", "Select a slot other than slot 1 to complete this step. Then select your beaker again."),
+    hints: ("Use {hotbar2} to select the second slot, then select the slot holding your beaker.", "Use {hotbar} to change the selected slot.", "Select a slot other than slot 1 to complete this step. Then select your beaker again."),
 ), (
     goal: Load,
     objective: "Load your beaker into the ChemMaster 5000.",
@@ -51,7 +51,7 @@
     marker: "Talk to Lab Instructor · {interact}",
     focus: "instructor",
     article: "experiments",
-    hints: ("Close machine panels, press Escape, open Lab Textbook, and choose Handling glassware.", "In the textbook, select a topic to open its article.", "Press Escape to leave the article, again to return to Pause, then Resume."),
+    hints: ("Close machine panels, use {pause}, open Lab Textbook, and choose Handling glassware.", "In the textbook, select a topic to open its article.", "Use {back} to leave the article, again to return to Pause, then Resume."),
 )],
 ),
 (
@@ -419,7 +419,7 @@
     marker: "Reset spill bay · {interact}",
     focus: "cleanup",
     article: "hazards",
-    hints: ("Open Pause > Training help and choose Reset spill bay. Restart Exercise also restores your health and supplies.", "Press Escape, open Training help, and choose Reset spill bay.", "Resume to check the clear floor. To also restore health and supplies, use Restart exercise."),
+    hints: ("Open Pause > Training help and choose Reset spill bay. Restart Exercise also restores your health and supplies.", "Use {pause}, open Training help, and choose Reset spill bay.", "Resume to check the clear floor. To also restore health and supplies, use Restart exercise."),
 )],
 )
 ]
