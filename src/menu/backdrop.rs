@@ -7,8 +7,6 @@
 
 use bevy::prelude::*;
 
-use crate::AppState;
-
 const STATION_KIT: &str = "3dassets/station_starter_kit/glb";
 const REACTION_ORIGIN: Vec3 = Vec3::new(1.35, 0.0, 0.35);
 const LIQUID_CENTER: Vec3 = Vec3::new(1.30, 0.91, 1.04);
@@ -60,7 +58,11 @@ pub(super) fn load_assets(mut commands: Commands, assets: Res<AssetServer>) {
 
 /// Builds the backdrop once and leaves it in place while screens change or a
 /// connection attempt temporarily enters `AppState::Connecting`.
-pub(super) fn ensure_environment(
+///
+/// This also spawns the game's only UI camera, which is why the legal gates
+/// call it too: without one, a screen in any pre-menu state renders nothing at
+/// all. Idempotent, so entering the menu after a gate is a no-op.
+pub(crate) fn ensure_environment(
     mut commands: Commands,
     assets: Option<Res<MenuSceneAssets>>,
     existing: Query<Entity, With<MenuEnvironment>>,
@@ -254,8 +256,4 @@ pub(super) fn clear_environment(
     for root in &roots {
         commands.entity(root).despawn();
     }
-}
-
-pub(super) fn menu_or_connecting(state: Res<State<AppState>>) -> bool {
-    matches!(state.get(), AppState::MainMenu | AppState::Connecting)
 }

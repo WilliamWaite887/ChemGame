@@ -69,8 +69,8 @@ def import_packages(host_run, run):
         else: shutil.copyfile(source, destination)
     shared.audit(run / "windows-content", manifest["snapshot_id"])
 
-def upload(run, platforms, depot, sdk, user):
-    shared.make_vdf(run, platforms, depot)
+def upload(run, platforms, depot, sdk, user, target="release", branch=None):
+    shared.make_vdf(run, platforms, depot, target, branch)
     steam_home = Path.home() / ".local/share/chemgame-steamcmd"
     if not (steam_home / "steamcmd.sh").exists():
         # A writable Linux copy lets SteamCMD update and retain cached login.
@@ -79,7 +79,7 @@ def upload(run, platforms, depot, sdk, user):
         if path.exists(): path.chmod(0o755)
     result = subprocess.run(["bash", str(steam_home / "steamcmd.sh"), "+login", user,
                              "+run_app_build", str(run / "app_build.vdf"), "+quit"], cwd=steam_home)
-    shared.record_upload(run, result.returncode)
+    shared.record_upload(run, result.returncode, target, branch)
 
 def main():
     p = argparse.ArgumentParser()
@@ -92,6 +92,8 @@ def main():
     p.add_argument("--platforms", default="Windows,Linux")
     p.add_argument("--linux-depot", default="")
     p.add_argument("--user", default="")
+    p.add_argument("--target", default="release")
+    p.add_argument("--branch", default=None)
     args = p.parse_args()
     config = preflight(args.source, args.sdk)
     if args.operation == "preflight": print("Linux preflight passed")
@@ -99,7 +101,7 @@ def main():
     elif args.operation == "packages": import_packages(args.host_run, args.run)
     elif args.operation in ("setup", "test", "build"):
         podman(config, args.run, args.sdk, args.operation, args.skip_tests)
-    elif args.operation == "upload": upload(args.run, args.platforms, args.linux_depot, args.sdk, args.user)
+    elif args.operation == "upload": upload(args.run, args.platforms, args.linux_depot, args.sdk, args.user, args.target, args.branch)
 
 if __name__ == "__main__":
     try: main()

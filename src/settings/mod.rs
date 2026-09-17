@@ -99,7 +99,15 @@ impl Plugin for SettingsPlugin {
                     button_feedback.run_if(in_state(AppState::Playing)),
                 )
                     .chain()
-                    .run_if(in_state(AppState::Playing).or_else(in_state(AppState::MainMenu))),
+                    // The menu-like half covers the legal gates as well, for
+                    // `apply_display_settings`: `Settings` is inserted at
+                    // plugin build and its change tick clears within a frame or
+                    // two, so a gate that ran without this would show the
+                    // agreement at 1.0 scale and then snap to the player's real
+                    // `ui_scale` on reaching the menu. The rest of the chain
+                    // rides along inert — no sliders or binding rows exist on a
+                    // gate screen for them to find.
+                    .run_if(in_state(AppState::Playing).or_else(crate::legal::in_menu_like_state)),
             )
             // The dev clock multiplier, applied once per entry into the lab
             // rather than every frame: `set_relative_speed` is a set, not an

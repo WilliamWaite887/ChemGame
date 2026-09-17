@@ -100,6 +100,12 @@ impl Plugin for MenuPlugin {
                 OnEnter(AppState::Connecting),
                 (backdrop::ensure_environment, open_connecting).chain(),
             )
+            // The legal gates come before the menu and draw with its shell, so
+            // they need the backdrop's UI camera up before they spawn anything.
+            // `ensure_environment` is idempotent, so the menu's own call a
+            // moment later is a no-op.
+            .add_systems(OnEnter(AppState::Agreement), backdrop::ensure_environment)
+            .add_systems(OnEnter(AppState::PreRelease), backdrop::ensure_environment)
             .add_systems(OnEnter(AppState::Playing), backdrop::clear_environment)
             .add_systems(OnEnter(MenuScreen::Mode), show_mode_screen)
             .add_systems(OnEnter(MenuScreen::Multiplayer), show_multiplayer_screen)
@@ -146,10 +152,16 @@ impl Plugin for MenuPlugin {
                     refresh_save_screen.run_if(in_state(MenuScreen::Save)),
                     handle_connect_failure.run_if(in_state(AppState::Connecting)),
                     button_feedback,
-                    backdrop::animate_environment.run_if(backdrop::menu_or_connecting),
+                    backdrop::animate_environment,
                 )
                     .chain()
-                    .run_if(in_state(AppState::MainMenu).or_else(in_state(AppState::Connecting))),
+                    // Widened past MainMenu/Connecting to cover the legal
+                    // gates, which draw with this module's buttons and shell:
+                    // without `button_feedback` they would have no hover or
+                    // press response at all. The screen-specific systems above
+                    // are gated on their own `MenuScreen`, which is `Hidden`
+                    // throughout the gates, so they stay inert there.
+                    .run_if(crate::legal::in_menu_like_state),
             );
         #[cfg(debug_assertions)]
         app.add_systems(
@@ -1053,7 +1065,7 @@ fn credits_text() -> String {
             let fields: Vec<_> = line
                 .trim_matches('|')
                 .split('|')
-                .map(|field| clean_credit_markdown(field.trim()))
+                .map(|field| crate::ui::plain_markdown(field.trim()))
                 .collect();
             if let Some((file, details)) = fields.split_first() {
                 out.push_str(file);
@@ -1075,28 +1087,11 @@ fn credits_text() -> String {
             out.push_str(&heading.to_uppercase());
             out.push_str("\n\n");
         } else {
-            out.push_str(&clean_credit_markdown(line));
+            out.push_str(&crate::ui::plain_markdown(line));
             out.push('\n');
         }
     }
     crate::ui::font_safe_text(out)
-}
-
-fn clean_credit_markdown(input: &str) -> String {
-    let mut text = input.replace("**", "").replace('`', "");
-    while let Some(open) = text.find('[') {
-        let Some(label_end) = text[open + 1..].find("](").map(|at| open + 1 + at) else {
-            break;
-        };
-        let url_start = label_end + 2;
-        let Some(url_end) = text[url_start..].find(')').map(|at| url_start + at) else {
-            break;
-        };
-        let label = text[open + 1..label_end].to_string();
-        let url = text[url_start..url_end].to_string();
-        text.replace_range(open..=url_end, &format!("{label} ({url})"));
-    }
-    text
 }
 
 fn show_save_screen(

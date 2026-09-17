@@ -106,6 +106,47 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError): release.make_vdf(self.run, "Linux", "123456")
         self.assertFalse((self.run / "app_build.vdf").exists())
 
+    def test_playtest_target_uses_its_own_app_depot_and_branch(self):
+        stage, snapshot_id = self.package("Windows")
+        release.make_vdf(self.run, "Windows", "", target="playtest")
+        app = (self.run / "app_build.vdf").read_text()
+        self.assertIn('"AppID" "5226590"', app)
+        # Same deliberate two-step as the parent game: land on candidate, then
+        # promote by hand. "default" must never be emitted -- Steam rejects the
+        # commit after the content has already uploaded.
+        self.assertIn('"SetLive" "candidate"', app)
+        self.assertNotIn('"SetLive" "default"', app)
+        self.assertIn("5226591", app)
+        # The parent game's numbers must never leak into a playtest build.
+        self.assertNotIn("5103230", app)
+        self.assertNotIn("5103231", app)
+        # A build log for the wrong app cannot be read back as this one's success.
+        out = self.run / "build-output"
+        out.mkdir(exist_ok=True)
+        (out / "app.log").write_text("Successfully finished AppID 5103230 build (BuildID 999).")
+        with self.assertRaises(ValueError): release.record_upload(self.run, 0, "playtest")
+        (out / "app.log").write_text("Successfully finished AppID 5226590 build (BuildID 777).")
+        release.record_upload(self.run, 0, "playtest")
+        report = release.read_json(self.run / "upload-result.json")
+        self.assertEqual(report["steam_build_id"], "777")
+        self.assertEqual(report["app_id"], "5226590")
+        self.assertEqual(report["outcome"], "uploaded_candidate")
+
+    def test_setlive_default_is_refused_and_branch_can_be_overridden(self):
+        self.package("Windows")
+        # Steam rejects a commit with SetLive "default"; fail before uploading.
+        with self.assertRaisesRegex(ValueError, "cannot be 'default'"):
+            release.make_vdf(self.run, "Windows", "", target="playtest", branch="default")
+        # "-" uploads without assigning the build to any branch.
+        release.make_vdf(self.run, "Windows", "", target="playtest", branch="-")
+        self.assertIn('"SetLive" ""', (self.run / "app_build.vdf").read_text())
+        # An explicit branch overrides the target default.
+        release.make_vdf(self.run, "Windows", "", target="playtest", branch="testers")
+        self.assertIn('"SetLive" "testers"', (self.run / "app_build.vdf").read_text())
+
+    def test_unknown_target_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "unknown target"): release.target_config("bogus")
+
     def test_linux_preflight_rejects_missing_tools_and_missing_sdk_library(self):
         release.write_json(self.repo / "release/linux-build.json", {
             "image": "registry.gitlab.steamos.cloud/steamrt/steamrt4/sdk@sha256:" + "0" * 64,

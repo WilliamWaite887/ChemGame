@@ -196,13 +196,14 @@ impl Plugin for UiPlugin {
                 .run_if(in_state(AppState::Playing)),
         )
         // Reuses the one scroll idiom above for the main menu's own
-        // Settings/Controls screens - see `ScrollPane`'s doc comment. A
-        // separate registration rather than widening the chain above's
-        // `run_if`: everything else in that chain is Playing-only gameplay
-        // presentation with no business running in the menu at all.
+        // Settings/Controls/Credits screens and the legal gates that precede
+        // them - see `ScrollPane`'s doc comment. A separate registration rather
+        // than widening the chain above's `run_if`: everything else in that
+        // chain is Playing-only gameplay presentation with no business running
+        // in the menu at all.
         .add_systems(
             Update,
-            scroll_active_pane.run_if(in_state(AppState::MainMenu)),
+            scroll_active_pane.run_if(crate::legal::in_menu_like_state),
         )
         // The bundled bitmap font intentionally has a compact glyph set.
         // Normalize presentation text after every state-specific UI system so
@@ -6723,7 +6724,8 @@ fn category_counts(
 /// and this is the one scroll idiom the UI already has. Still never more than
 /// one alive at once: the pause overlay only exists while `Paused` is true,
 /// which requires roaming to be false, so it can never coexist with a machine
-/// panel's own pane; nothing spawns one during `AppState::MainMenu` otherwise.
+/// panel's own pane; and of the pre-menu states only the legal gate spawns one,
+/// on a screen that is the only thing alive at the time.
 #[derive(Component)]
 pub(crate) struct ScrollPane;
 
@@ -8833,6 +8835,30 @@ pub(crate) fn font_safe_text(text: impl AsRef<str>) -> String {
         });
     }
     safe
+}
+
+/// Flattens the Markdown authored files use into something the menu can show:
+/// bold and code markers drop away, and `[label](url)` becomes `label (url)`
+/// so a link's destination survives in a UI that cannot be clicked.
+///
+/// Lives here beside [`font_safe_text`] because both are presentation-boundary
+/// text transforms, and two screens now render repository Markdown: Credits
+/// from `CREDITS.md`, and the legal gate from `EULA.md`/`PRIVACY.md`.
+pub(crate) fn plain_markdown(input: &str) -> String {
+    let mut text = input.replace("**", "").replace('`', "");
+    while let Some(open) = text.find('[') {
+        let Some(label_end) = text[open + 1..].find("](").map(|at| open + 1 + at) else {
+            break;
+        };
+        let url_start = label_end + 2;
+        let Some(url_end) = text[url_start..].find(')').map(|at| url_start + at) else {
+            break;
+        };
+        let label = text[open + 1..label_end].to_string();
+        let url = text[url_start..url_end].to_string();
+        text.replace_range(open..=url_end, &format!("{label} ({url})"));
+    }
+    text
 }
 
 fn normalize_changed_ui_text(mut text: Query<&mut Text, Changed<Text>>) {

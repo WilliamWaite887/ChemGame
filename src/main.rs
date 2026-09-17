@@ -36,6 +36,8 @@ mod lab;
 /// Writing on the bottle: what a container claims to be, as distinct from
 /// what it is.
 mod labels;
+/// The agreement and pre-release gates every launch passes through.
+mod legal;
 mod local_input;
 mod machines;
 mod menu;
@@ -292,6 +294,9 @@ fn main() {
             ui::UiPlugin,
             menu::MenuPlugin,
             settings::SettingsPlugin,
+            // After `menu`, whose panel shell and buttons it draws with, and
+            // whose `run_if` fences it widens to cover its own two states.
+            legal::LegalPlugin,
             // Draws on `settings`' overlay when the arc resolves, which is
             // why it goes here rather than with `arc`.
             ending::EndingPlugin,
@@ -362,6 +367,12 @@ pub enum AppState {
     /// they have parsed.
     #[default]
     Loading,
+    /// The EULA and privacy policy, shown once on the first launch that has no
+    /// acceptance on record. See `legal`.
+    Agreement,
+    /// The pre-release notice, shown on every launch while
+    /// `legal::PRE_RELEASE` is set.
+    PreRelease,
     /// Picking how to play and which save. Skipped when the command line
     /// already said.
     MainMenu,

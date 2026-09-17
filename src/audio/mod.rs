@@ -117,6 +117,12 @@ impl Plugin for SfxPlugin {
                     },
                 ),
             )
+            // From the first gate onwards, for the same reason the backdrop is
+            // up there: the legal screens are the first thing a new player
+            // sees, and silence would make them feel like a launcher bolted on
+            // in front of the game rather than part of it.
+            .add_systems(OnEnter(AppState::Agreement), ensure_menu_ambience)
+            .add_systems(OnEnter(AppState::PreRelease), ensure_menu_ambience)
             .add_systems(OnEnter(AppState::MainMenu), ensure_menu_ambience)
             .add_systems(OnEnter(AppState::Connecting), ensure_menu_ambience)
             // UI feedback and the volume dial are application-wide. Keeping

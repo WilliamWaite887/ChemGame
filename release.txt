@@ -18,6 +18,26 @@ Every release
    and evidence status in docs/linux-steamdeck-plan.md.
 9. Public/default promotion remains manual in Steamworks after acceptance.
 
+Playtest builds (Space Chem Playtest, app 5226590, depot 5226591)
+- Windows only. The same binary as the parent game: it initialises App ID
+  5103230, and Steam grants playtest owners a licence to it, so multiplayer and
+  lobbies behave exactly as tested. No separate build or code change.
+- Package and audit without uploading:
+  .\tools\release-steam.ps1 -Target playtest -Platform Windows -PackageOnly
+- Upload and set live for testers:
+  .\tools\release-steam.ps1 -Target playtest -Platform Windows
+- Uploads land on the playtest's candidate branch, exactly like the parent
+  game. Set the build live on default by hand in Steamworks -> App Admin ->
+  Builds when you are ready to hand it to testers.
+- Never pass -Branch default. SteamPipe refuses to assign a build to the
+  default branch from a VDF: the content uploads, then the commit fails with a
+  bare "Failed to commit build ... : Failure", which looks like an upload
+  problem but is not. The tooling refuses that value up front.
+- -Branch <name> overrides the branch; -Branch - uploads without assigning the
+  build to any branch.
+- Passing -Platform Both or Linux with -Target playtest is refused: no Linux
+  playtest depot exists.
+
 
 # The asset key now lives in DPAPI-encrypted per-user storage at
 # %LOCALAPPDATA%/ChemGameBuild/asset-key.dpapi and is loaded automatically by

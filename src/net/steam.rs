@@ -454,6 +454,9 @@ fn handle_lobby_join_requested(
     client: Option<Res<Client>>,
     current: Res<State<AppState>>,
     mut app_state: ResMut<NextState<AppState>>,
+    // Optional for the same reason `client` is: the timing tests drive this
+    // system without the rest of the app around it.
+    mut destination: Option<ResMut<crate::legal::LaunchDestination>>,
 ) {
     for event in events.read() {
         let SteamworksEvent::CallbackResult(CallbackResult::GameLobbyJoinRequested(request)) =
@@ -496,6 +499,18 @@ fn handle_lobby_join_requested(
             // straight to `Connecting` itself, so the hand-off just happens a
             // few frames later instead.
             AppState::Loading => {}
+            // Not while a legal gate is up either, for a sharper reason: the
+            // agreement is the one thing that must gate every way into the
+            // game, and setting the state here would step straight over it.
+            // The launch already has a remembered destination, so re-point that
+            // instead and let the gate's own hand-off dial once the player is
+            // through. `chem_data::finish_loading` has already run by now, so
+            // nothing else will recompute it.
+            AppState::Agreement | AppState::PreRelease => {
+                if let Some(destination) = destination.as_mut() {
+                    destination.0 = AppState::Connecting;
+                }
+            }
             // Already dialling somebody. The state is not changing, so
             // `OnEnter(AppState::Connecting)` — and with it
             // `start_joining_steam` — will not fire again, and the newly
@@ -658,6 +673,9 @@ mod tests {
         app.add_plugins(StatesPlugin)
             .init_state::<AppState>()
             .init_resource::<LaunchMode>()
+            // Present so the legal-gate arm has something to re-point; the real
+            // app gets this from `chem_data::finish_loading`.
+            .init_resource::<crate::legal::LaunchDestination>()
             .add_message::<SteamworksEvent>()
             .add_systems(Update, handle_lobby_join_requested);
         app.world_mut()
@@ -704,6 +722,35 @@ mod tests {
             AppState::Loading,
             "the chemistry must be allowed to finish parsing first"
         );
+    }
+
+    /// The agreement gates every way into the game, and an invite is the way
+    /// most likely to be used to step over one: it arrives unprompted, from
+    /// outside the process. The launch must be re-pointed and left waiting.
+    #[test]
+    fn an_invite_accepted_at_a_legal_gate_waits_behind_it() {
+        for gate in [AppState::Agreement, AppState::PreRelease] {
+            let mut app = invite_app(gate);
+            accept_invite(&mut app);
+
+            assert_eq!(
+                *app.world().resource::<LaunchMode>(),
+                LaunchMode::JoinSteam(LobbyId::from_raw(LOBBY)),
+                "{gate:?}: the invite must still be remembered"
+            );
+            assert_eq!(
+                state(&app),
+                gate,
+                "{gate:?}: the gate must not be stepped over"
+            );
+            assert_eq!(
+                app.world()
+                    .resource::<crate::legal::LaunchDestination>()
+                    .0,
+                AppState::Connecting,
+                "{gate:?}: the launch must be dialling once the player is through"
+            );
+        }
     }
 
     #[test]

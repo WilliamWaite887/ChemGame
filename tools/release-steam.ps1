@@ -2,6 +2,10 @@ param(
     [switch]$PackageOnly,
     [switch]$SkipTests,
     [ValidateSet('Both', 'Windows', 'Linux')][string]$Platform = 'Both',
+    [ValidateSet('release', 'playtest')][string]$Target = 'release',
+    # Overrides the target's SetLive branch. '-' uploads without assigning the
+    # build to any branch. 'default' is refused: Steam rejects the commit.
+    [string]$Branch = '',
     [string]$WslDistribution = 'Ubuntu'
 )
 Set-StrictMode -Version Latest
@@ -53,8 +57,21 @@ try {
     if (-not $Sdk -or -not (Test-Path -LiteralPath $Sdk -PathType Container)) { throw 'Set STEAM_SDK_LOCATION or SteamSdkLocation in tools/release.local.psd1.' }
     Invoke-Checked $Python -c 'import sys; assert sys.version_info >= (3, 10), "Python 3.10 or later required"'
     $Config = Get-Content -LiteralPath (Join-Path $RepoRoot 'release/linux-build.json') -Raw | ConvertFrom-Json
-    if (-not $PackageOnly -and $WithLinux -and ($LinuxDepot -notmatch '^[1-9][0-9]*$' -or $LinuxDepot -in @('5103230', '5103231'))) {
+    # Reserved IDs come from the selected target, so a playtest upload cannot be
+    # validated against the parent game's numbers (or vice versa). Resolved from
+    # the repository copy: the frozen snapshot does not exist yet at this point.
+    $BranchArgs = if ($Branch) { @('--branch', $Branch) } else { @() }
+    $TargetIds = (& $Python (Join-Path $RepoRoot 'tools/release_support.py') target-ids $Target @BranchArgs | Out-String).Trim() -split '\s+'
+    if ($LASTEXITCODE -ne 0 -or $TargetIds.Count -ne 3) { throw "Could not resolve target '$Target'" }
+    $TargetApp, $TargetWindowsDepot, $TargetBranch = $TargetIds
+    if ($TargetBranch -eq '-') { $TargetBranch = '' }
+    if (-not $PackageOnly -and $WithLinux -and ($LinuxDepot -notmatch '^[1-9][0-9]*$' -or $LinuxDepot -in @($TargetApp, $TargetWindowsDepot))) {
         throw 'Configure the real Linux depot ID in CHEMGAME_LINUX_DEPOT_ID or local LinuxDepotId. PackageOnly does not need a depot ID.'
+    }
+    # The playtest app has one Windows depot only; a Linux playtest depot has
+    # never been configured, so refuse rather than upload Linux content to it.
+    if ($Target -eq 'playtest' -and $WithLinux) {
+        throw 'The playtest target is Windows-only. Use -Target playtest -Platform Windows.'
     }
     $env:STEAM_SDK_LOCATION = $Sdk
     if ($Selected -contains 'Windows') {
@@ -134,16 +151,24 @@ try {
         $SteamUser = $env:STEAM_USERNAME
         if (-not $SteamUser) { $SteamUser = Read-Host 'Steam build account username' }
         if ([string]::IsNullOrWhiteSpace($SteamUser) -or $SteamUser.StartsWith('+')) { throw 'A valid Steam build username is required' }
-        Write-Host 'Uploading selected depots together to candidate. SteamCMD retains interactive/cached authentication.'
+        $BranchText = if ($TargetBranch) { "branch '$TargetBranch'" } else { 'no branch (set it live in Steamworks afterwards)' }
+        Write-Host "Uploading selected depots together to app $TargetApp, $BranchText. SteamCMD retains interactive/cached authentication."
         if ($WithLinux) {
-            Invoke-Linux upload --platforms ($Selected -join ',') --linux-depot $LinuxDepot --user $SteamUser
+            Invoke-Linux upload --platforms ($Selected -join ',') --linux-depot $LinuxDepot --user $SteamUser --target $Target @BranchArgs
         } else {
-            Invoke-Checked $Python $Support vdf $RunRoot Windows
+            Invoke-Checked $Python $Support vdf $RunRoot Windows '' --target $Target @BranchArgs
             & $SteamCmd +login $SteamUser +run_app_build (Join-Path $RunRoot 'app_build.vdf') +quit
             $SteamExit = $LASTEXITCODE
-            Invoke-Checked $Python $Support record-upload $RunRoot $SteamExit
+            Invoke-Checked $Python $Support record-upload $RunRoot $SteamExit --target $Target @BranchArgs
         }
-        Write-Host 'Candidate upload confirmed. Public/default promotion remains manual.'
+        if ($TargetBranch -eq 'candidate') {
+            Write-Host 'Candidate upload confirmed. Public/default promotion remains manual.'
+        } elseif ($TargetBranch) {
+            Write-Host "Upload confirmed and set live on '$TargetBranch' for app $TargetApp."
+        } else {
+            Write-Host "Upload confirmed for app $TargetApp. The build is NOT live yet:"
+            Write-Host '  Steamworks -> App Admin -> Builds -> Set Build Live on the branch testers use.'
+        }
     }
 } catch {
     if ($RunRoot) { Write-Host "Release incomplete. Preserved run for diagnosis: $RunRoot" }

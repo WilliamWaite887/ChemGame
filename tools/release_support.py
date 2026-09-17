@@ -176,15 +176,46 @@ def vdf_quote(value):
     if any(c in value for c in ('"', "\n", "\r")): raise ValueError("unsafe VDF value")
     return '"' + value + '"'
 
-def make_vdf(run, selected, linux_id):
+# Upload targets. The release build itself is identical for every target: the
+# game always initialises the parent App ID (src/net/steam.rs), and Valve grants
+# playtest owners a licence to it, so a playtest upload is a packaging choice
+# rather than a different binary.
+#
+# "branch" is the SetLive value: the build is assigned to that branch on upload,
+# and promoting it to the public/default branch stays a deliberate click in
+# Steamworks. Both targets use a passworded "candidate" branch.
+#
+# SetLive must name an existing, non-default branch. "default" is rejected --
+# SteamPipe will not set a build live on the default branch from a VDF, and
+# reports a bare "Failed to commit build ... : Failure" *after* the content has
+# already uploaded, which looks like an upload problem but is not. An empty
+# value uploads without assigning the build to anything, which is the safe
+# fallback when no branch exists yet.
+TARGETS = {
+    "release":  {"app": "5103230", "windows_depot": "5103231", "branch": "candidate", "label": "ChemGame"},
+    "playtest": {"app": "5226590", "windows_depot": "5226591", "branch": "candidate", "label": "ChemGame Playtest"},
+}
+
+def target_config(target, branch=None):
+    if target not in TARGETS: raise ValueError(f"unknown target {target!r}; expected one of {', '.join(sorted(TARGETS))}")
+    config = dict(TARGETS[target])
+    # An explicit branch overrides the target default; "-" means "no branch".
+    if branch is not None: config["branch"] = "" if branch == "-" else branch
+    if config["branch"] == "default":
+        raise ValueError("SetLive cannot be 'default': Steam rejects the commit. Use a real branch, or '-' to upload without assigning it.")
+    return config
+
+def make_vdf(run, selected, linux_id, target="release", branch=None):
     run = Path(run).resolve()
     source = read_json(run / "snapshot.json")
-    depots = {"Windows": "5103231", "Linux": linux_id}
+    config = target_config(target, branch)
+    reserved = {config["app"], config["windows_depot"]}
+    depots = {"Windows": config["windows_depot"], "Linux": linux_id}
     lines = []
     for platform in selected.split(","):
         depot = depots[platform]
         if not depot or not depot.isdigit() or depot == "0": raise ValueError(f"configure a real {platform} depot ID before upload")
-        if platform == "Linux" and depot in ("5103230", "5103231"): raise ValueError("Linux depot must be distinct from App ID and Windows depot")
+        if platform == "Linux" and depot in reserved: raise ValueError("Linux depot must be distinct from App ID and Windows depot")
         stage_root = run / (platform.lower() + "-content")
         audit(stage_root, source["snapshot_id"])
         depot_file = run / ("depot_" + platform.lower() + ".vdf")
@@ -192,26 +223,32 @@ def make_vdf(run, selected, linux_id):
         lines.append(vdf_quote(depot) + " " + vdf_quote(depot_file))
     app = run / "app_build.vdf"
     (run / "build-output").mkdir(exist_ok=True)
-    app.write_text('"AppBuild"\n{\n"AppID" "5103230"\n"Desc" ' + vdf_quote("ChemGame " + source["snapshot_id"][:16]) + '\n"BuildOutput" ' + vdf_quote(run / "build-output") + '\n"SetLive" "candidate"\n"Preview" "0"\n"Depots"\n{\n' + '\n'.join(lines) + '\n}\n}\n', encoding="utf-8")
+    app.write_text('"AppBuild"\n{\n"AppID" ' + vdf_quote(config["app"]) + '\n"Desc" ' + vdf_quote(config["label"] + " " + source["snapshot_id"][:16]) + '\n"BuildOutput" ' + vdf_quote(run / "build-output") + '\n"SetLive" ' + vdf_quote(config["branch"]) + '\n"Preview" "0"\n"Depots"\n{\n' + '\n'.join(lines) + '\n}\n}\n', encoding="utf-8")
     print(app)
 
-def record_upload(run, returncode):
+def record_upload(run, returncode, target="release", branch=None):
     run = Path(run)
     manifest = read_json(run / "snapshot.json")
+    config = target_config(target, branch)
     build_ids = set()
     # Only this unique run's output is eligible; old cached Steam logs cannot
     # turn a failed or interrupted upload into a successful release report.
+    # The App ID is matched explicitly so a build for the wrong app can never
+    # be read back as a success for this one.
+    pattern = r"Successfully finished AppID " + re.escape(config["app"]) + r" build \(BuildID (\d+)\)"
     for path in walk(run / "build-output"):
         if path.suffix.lower() not in (".log", ".txt"): continue
         log = path.read_text(encoding="utf-8", errors="replace")
-        build_ids.update(re.findall(r"Successfully finished AppID 5103230 build \(BuildID (\d+)\)", log, re.IGNORECASE))
+        build_ids.update(re.findall(pattern, log, re.IGNORECASE))
     success = returncode == 0 and len(build_ids) == 1
     report = {"snapshot_id": manifest["snapshot_id"], "steam_exit_code": returncode,
+              "target": target, "app_id": config["app"], "branch": config["branch"],
               "steam_build_id": next(iter(build_ids)) if success else None,
-              "outcome": "uploaded_candidate" if success else "unconfirmed_or_failed"}
+              "outcome": ("uploaded_" + (config["branch"] or "unassigned")) if success else "unconfirmed_or_failed"}
     write_json(run / "upload-result.json", report)
     if not success: raise ValueError("Steam upload not confirmed: inspect this run's build-output and Steamworks; do not assume success or retry blindly")
-    print(f"Confirmed Steam build {report['steam_build_id']} uploaded to candidate")
+    where = f"branch {config['branch']}" if config["branch"] else "no branch (set it live in Steamworks)"
+    print(f"Confirmed Steam build {report['steam_build_id']} uploaded to {where} (app {config['app']})")
 
 def main():
     p = argparse.ArgumentParser()
@@ -223,14 +260,22 @@ def main():
     s.add_argument("--skip-tests", action="store_true")
     s = sub.add_parser("audit"); s.add_argument("stage"); s.add_argument("snapshot_id")
     s = sub.add_parser("vdf"); s.add_argument("run"); s.add_argument("platforms"); s.add_argument("linux_id", nargs="?", default="")
+    s.add_argument("--target", default="release", choices=sorted(TARGETS)); s.add_argument("--branch", default=None)
     s = sub.add_parser("record-upload"); s.add_argument("run"); s.add_argument("returncode", type=int)
+    s.add_argument("--target", default="release", choices=sorted(TARGETS)); s.add_argument("--branch", default=None)
+    s = sub.add_parser("target-ids"); s.add_argument("target"); s.add_argument("--branch", default=None)
     args = p.parse_args()
     if args.command == "snapshot": snapshot(args.repo, args.destination)
     elif args.command == "verify-snapshot": verify_snapshot(args.source)
     elif args.command == "stage": stage(args.source, args.assets, args.binaries, args.platform, args.destination, args.skip_tests)
     elif args.command == "audit": audit(args.stage, args.snapshot_id)
-    elif args.command == "vdf": make_vdf(args.run, args.platforms, args.linux_id)
-    elif args.command == "record-upload": record_upload(args.run, args.returncode)
+    elif args.command == "vdf": make_vdf(args.run, args.platforms, args.linux_id, args.target, args.branch)
+    elif args.command == "record-upload": record_upload(args.run, args.returncode, args.target, args.branch)
+    elif args.command == "target-ids":
+        config = target_config(args.target, args.branch)
+        # A literal "-" stands in for an empty branch so the caller always reads
+        # exactly three whitespace-separated fields.
+        print(config["app"], config["windows_depot"], config["branch"] or "-")
 
 if __name__ == "__main__":
     try: main()

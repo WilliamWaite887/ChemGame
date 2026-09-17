@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 pub(crate) enum Target {
     Label(Entity),
     Packaging(Entity),
-    Join,
     Search,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -51,6 +51,7 @@ fn start_loading(mut commands: Commands, assets: Res<AssetServer>) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_loading(
     mut commands: Commands,
     pending: Res<PendingChemData>,
@@ -59,6 +60,7 @@ fn finish_loading(
     mut next: ResMut<NextState<AppState>>,
     from_args: Option<Res<crate::net::LaunchedFromArgs>>,
     mode: Res<crate::net::LaunchMode>,
+    acceptance: Option<Res<crate::legal::Acceptance>>,
 ) {
     // Asset reads finish independently. Removing the first result before the
     // other exists permanently loses it and leaves startup on Loading.
@@ -84,7 +86,16 @@ fn finish_loading(
             commands.remove_resource::<PendingChemData>();
             // The menu needs the chemistry loaded before it can show a save's
             // recipe count, so it opens here rather than at startup.
-            next.set(next_state_after_loading(from_args.is_some(), *mode));
+            let (first, destination) = next_state_after_loading(
+                from_args.is_some(),
+                *mode,
+                acceptance.is_some_and(|accepted| accepted.0),
+                crate::legal::pre_release_enabled(),
+            );
+            // Remembered before the gates intercept, because it cannot be
+            // re-derived afterwards — see `legal::LaunchDestination`.
+            commands.insert_resource(crate::legal::LaunchDestination(destination));
+            next.set(first);
         }
         Err(error) => {
             // Bad data is a content bug, not something to limp along with:
@@ -94,7 +105,13 @@ fn finish_loading(
     }
 }
 
-/// Where a launch goes once the chemistry has parsed.
+/// Where a launch goes once the chemistry has parsed, and where it was headed.
+///
+/// Returns `(first screen, eventual destination)`. They differ only while a
+/// legal gate is in the way: the destination is what this launch would have
+/// reached with no gates at all, and `legal` resumes it once the player is
+/// through. Returned together rather than computed in two places so the
+/// invariant "the gates never change where a launch ends up" is one assertion.
 ///
 /// Split out of [`finish_loading`] purely so it can be tested: reaching that
 /// system otherwise needs the whole asset pipeline.
@@ -105,8 +122,13 @@ fn finish_loading(
 /// leaves the state alone in that case, since moving it would strand this
 /// very system, and this is where that deferred hand-off lands. `--join` and
 /// Steam's `+connect_lobby` reach the same branch by the ordinary route.
-fn next_state_after_loading(from_args: bool, mode: crate::net::LaunchMode) -> AppState {
-    if matches!(
+fn next_state_after_loading(
+    from_args: bool,
+    mode: crate::net::LaunchMode,
+    accepted: bool,
+    pre_release: bool,
+) -> (AppState, AppState) {
+    let destination = if matches!(
         mode,
         crate::net::LaunchMode::Join(_) | crate::net::LaunchMode::JoinSteam(_)
     ) {
@@ -118,7 +140,17 @@ fn next_state_after_loading(from_args: bool, mode: crate::net::LaunchMode) -> Ap
         AppState::Playing
     } else {
         AppState::MainMenu
-    }
+    };
+    // Legal first: the agreement gates the game itself, so it outranks an
+    // informational notice that shows every launch anyway.
+    let first = if !accepted {
+        AppState::Agreement
+    } else if pre_release {
+        AppState::PreRelease
+    } else {
+        destination
+    };
+    (first, destination)
 }
 
 #[cfg(test)]
@@ -152,6 +184,22 @@ mod tests {
         assert!(!app.world().contains_resource::<ChemDb>());
     }
 
+    /// Every launch shape, for the tests that sweep all of them.
+    fn every_launch() -> Vec<(bool, LaunchMode)> {
+        let mut all = Vec::new();
+        for mode in [
+            LaunchMode::Join("127.0.0.1:5327".parse().unwrap()),
+            LaunchMode::JoinSteam(LobbyId::from_raw(1)),
+            LaunchMode::Singleplayer,
+            LaunchMode::HostSteam,
+        ] {
+            for from_args in [true, false] {
+                all.push((from_args, mode));
+            }
+        }
+        all
+    }
+
     #[test]
     fn a_guest_waits_in_connecting_however_they_were_launched() {
         // The Steam case is the one with teeth: an invite accepted during
@@ -164,7 +212,7 @@ mod tests {
         ] {
             for from_args in [true, false] {
                 assert_eq!(
-                    next_state_after_loading(from_args, mode),
+                    next_state_after_loading(from_args, mode, true, false).1,
                     AppState::Connecting,
                     "{mode:?} launched from_args={from_args} must wait for the handshake"
                 );
@@ -175,18 +223,57 @@ mod tests {
     #[test]
     fn nothing_on_the_command_line_still_means_the_menu() {
         assert_eq!(
-            next_state_after_loading(false, LaunchMode::Singleplayer),
-            AppState::MainMenu
+            next_state_after_loading(false, LaunchMode::Singleplayer, true, false),
+            (AppState::MainMenu, AppState::MainMenu)
         );
         // ...and a flag still skips it, which is what keeps two-terminal
         // co-op testing bearable.
         assert_eq!(
-            next_state_after_loading(true, LaunchMode::Singleplayer),
-            AppState::Playing
+            next_state_after_loading(true, LaunchMode::Singleplayer, true, false),
+            (AppState::Playing, AppState::Playing)
         );
         assert_eq!(
-            next_state_after_loading(true, LaunchMode::HostSteam),
-            AppState::Playing
+            next_state_after_loading(true, LaunchMode::HostSteam, true, false),
+            (AppState::Playing, AppState::Playing)
         );
+    }
+
+    /// The whole point of returning a pair: a gate delays a launch, it never
+    /// redirects one. An invite that arrives on a machine which has not agreed
+    /// yet must still be dialling once the player is through the screens.
+    #[test]
+    fn the_destination_never_depends_on_the_gates() {
+        for (from_args, mode) in every_launch() {
+            let ungated = next_state_after_loading(from_args, mode, true, false).0;
+            for accepted in [true, false] {
+                for pre_release in [true, false] {
+                    assert_eq!(
+                        next_state_after_loading(from_args, mode, accepted, pre_release).1,
+                        ungated,
+                        "{mode:?} from_args={from_args} accepted={accepted} \
+                         pre_release={pre_release} changed where the launch ends up"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Legal outranks the informational notice, on every launch shape.
+    #[test]
+    fn the_agreement_comes_before_the_pre_release_notice() {
+        for (from_args, mode) in every_launch() {
+            assert_eq!(
+                next_state_after_loading(from_args, mode, false, true).0,
+                AppState::Agreement
+            );
+            assert_eq!(
+                next_state_after_loading(from_args, mode, false, false).0,
+                AppState::Agreement
+            );
+            assert_eq!(
+                next_state_after_loading(from_args, mode, true, true).0,
+                AppState::PreRelease
+            );
+        }
     }
 }
