@@ -427,9 +427,8 @@ pub fn next_slot_name() -> String {
 
 /// Which main antagonists this machine has beaten.
 ///
-/// Alongside the saves rather than inside one, for exactly the reason
-/// [`last_host_path`] gives for the address file: this belongs to the player,
-/// not to a career. Beating the Cult in one save is what unlocks playing *as*
+/// Alongside the saves rather than inside one, because it belongs to the
+/// player, not to a career. Beating the Cult in one save is what unlocks playing *as*
 /// the Cult in the next one, so a per-slot file would make the unlock
 /// unreachable by design.
 const CAMPAIGN_FILE: &str = "campaign.ron";
@@ -487,35 +486,6 @@ pub fn record_thwarted(antag: AntagId) {
     };
     write_slot_text(&campaign_path(), &text);
     info!("{} thwarted — antagonist runs unlocked", antag.label());
-}
-
-/// Where the last address joined is remembered.
-///
-/// Alongside the saves rather than in a slot: it belongs to this machine, not
-/// to a career, and the whole point is that it survives starting a new game.
-fn last_host_path() -> PathBuf {
-    data_root().join("last_host.txt")
-}
-
-/// Remembers an address so rejoining the same lab is one keystroke.
-///
-/// Typing an IP with a mouse-locked game either side of it is the worst part
-/// of joining, and on a home network it is the same address every time.
-pub fn remember_host(address: &str) {
-    if let Err(error) = std::fs::create_dir_all(data_root()) {
-        warn!("could not create {}: {error}", data_root().display());
-        return;
-    }
-    if let Err(error) = std::fs::write(last_host_path(), address) {
-        warn!("could not remember the address: {error}");
-    }
-}
-
-/// The last address joined, if there is one.
-pub fn remembered_host() -> Option<String> {
-    let text = std::fs::read_to_string(last_host_path()).ok()?;
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Moves a save written before there were slots into one.

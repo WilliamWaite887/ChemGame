@@ -1559,8 +1559,7 @@ fn handle_binding_clicks(
 
 /// Consumes the next key press while a row is armed.
 ///
-/// The same raw-`KeyboardInput`-reading idiom `menu::type_address` already
-/// uses for the join screen's text field: arm on click, consume the next
+/// A raw-`KeyboardInput`-reading idiom: arm on click, consume the next
 /// relevant key event, disarm.
 fn capture_rebind_key(
     mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,

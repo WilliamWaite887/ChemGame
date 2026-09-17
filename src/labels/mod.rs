@@ -45,9 +45,9 @@
 //! would have opened the book mid-word. That guard lives there, beside the
 //! read, rather than here.
 //!
-//! Typing itself follows `menu::type_address`: driven by the keypress's own
-//! `text` rather than its key code, *"so the layout the player actually has
-//! decides what a key produces"*.
+//! Typing is driven by the keypress's own `text` rather than its key code, so
+//! the layout the player actually has decides what a key produces — a numpad
+//! dot and a laptop dot both arrive as `.`.
 
 use bevy::ecs::entity::MapEntities;
 use bevy::input::keyboard::KeyboardInput;
@@ -65,9 +65,8 @@ use crate::AppState;
 
 /// Longest a label may be.
 ///
-/// Bounded for the same reason `menu::type_address` bounds its own field: an
-/// unbounded string is a way to make the layout jump, and this one also
-/// crosses the wire from a client that can say anything.
+/// Bounded because an unbounded string is a way to make the layout jump, and
+/// this one also crosses the wire from a client that can say anything.
 pub const MAX_LABEL: usize = 256;
 
 pub fn clean_label(text: &str) -> String {
@@ -229,7 +228,7 @@ fn type_label(
                 };
                 // Printable characters only. Without this, Tab and Enter
                 // arrive as whitespace in the middle of the word — the same
-                // filter `menu::type_address` applies for the same reason.
+                // filter `text_entry::Session::insert` applies.
                 for character in text.chars().filter(|c| !c.is_control()) {
                     if draft.text.chars().count() < MAX_LABEL {
                         draft.text.push(character);

@@ -31,19 +31,15 @@ struct Session {
     physical_edit: bool,
 }
 impl Session {
-    fn allowed(&self, c: char) -> bool {
-        if self.target == Some(Target::Join) {
-            c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_')
-        } else {
-            !c.is_control()
-        }
-    }
     fn insert(&mut self, text: &str) {
         self.cursor = boundary(&self.text, self.cursor);
         let room = self.limit.saturating_sub(self.text.chars().count());
+        // Control characters only: every remaining field is free text, so the
+        // filter that used to narrow an address to IP syntax has no target
+        // left to narrow.
         let value: String = text
             .chars()
-            .filter(|c| self.allowed(*c))
+            .filter(|c| !c.is_control())
             .take(room)
             .collect();
         self.text.insert_str(self.cursor, &value);
@@ -157,18 +153,11 @@ fn select_and_edit(
     modes: Query<&InteractionMode, With<LocalPlayer>>,
     labels: Option<Res<crate::labels::LabelDraft>>,
     packaging: Option<Res<crate::ui::mixing::PackagingDraft>>,
-    address: Option<Res<crate::menu::AddressInput>>,
-    menu: Option<Res<State<crate::menu::MenuScreen>>>,
     book: Option<Res<crate::textbook::TextbookView>>,
     paused: Res<Paused>,
     pause_screen: Option<Res<crate::settings::PauseScreen>>,
 ) {
-    let selected = if menu
-        .as_ref()
-        .is_some_and(|s| *s.get() == crate::menu::MenuScreen::Join)
-    {
-        address.as_ref().map(|s| (Target::Join, s.text.clone(), 64))
-    } else if paused.0
+    let selected = if paused.0
         && pause_screen
             .as_ref()
             .is_some_and(|s| **s == crate::settings::PauseScreen::Textbook)
@@ -467,31 +456,33 @@ mod tests {
         session.cursor = 2; // even a stale byte cursor cannot slice inside é
         session.key(KeyCode::Delete, None);
         assert_eq!(session.text, "az");
-        let mut address = Session {
-            target: Some(Target::Join),
+        // Control characters are the only thing every field filters out; a
+        // newline pasted into a search box must not become part of the query.
+        let mut pasted = Session {
+            target: Some(Target::Search),
             limit: 64,
             ..default()
         };
-        address.insert("host.local:5327 /é\n");
-        assert_eq!(address.text, "host.local:5327");
+        pasted.insert("host.local:5327 /é\n");
+        assert_eq!(pasted.text, "host.local:5327 /é");
     }
     #[test]
     fn stale_keyboard_callback_cannot_submit_a_new_field() {
         let mut editor = TextEntry {
             session: Session {
                 id: 2,
-                target: Some(Target::Join),
+                target: Some(Target::Search),
                 limit: 64,
                 steam_open: true,
                 ..default()
             },
             ..default()
         };
-        editor.accept_result(1, Some("wrong-host".into()));
+        editor.accept_result(1, Some("stale-query".into()));
         assert!(editor.session.text.is_empty());
         assert_eq!(editor.session.outcome, None);
-        editor.accept_result(2, Some("real-host".into()));
-        assert_eq!(editor.session.text, "real-host");
+        editor.accept_result(2, Some("real-query".into()));
+        assert_eq!(editor.session.text, "real-query");
         assert_eq!(editor.session.outcome, Some(Outcome::Submit));
     }
 }

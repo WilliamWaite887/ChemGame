@@ -154,7 +154,11 @@ fn write_acceptance(path: &std::path::Path) {
 pub fn in_menu_like_state(state: Res<State<AppState>>) -> bool {
     matches!(
         state.get(),
-        AppState::Agreement | AppState::PreRelease | AppState::MainMenu | AppState::Connecting
+        AppState::Agreement
+            | AppState::PreRelease
+            | AppState::MainMenu
+            | AppState::Lobby
+            | AppState::Connecting
     )
 }
 
@@ -321,7 +325,7 @@ fn show_pre_release(mut commands: Commands) {
         &mut commands,
         LegalRoot,
         "Pre-release build",
-        "ChemGame is unfinished software.",
+        "ChemGame is unfinished software. Literally everything is subject to change.",
         |panel| {
             panel
                 .spawn((

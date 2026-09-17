@@ -376,6 +376,13 @@ pub enum AppState {
     /// Picking how to play and which save. Skipped when the command line
     /// already said.
     MainMenu,
+    /// In a Steam lobby, pre-game. Members, ready flags and the slot cap live
+    /// in Steam lobby data; no renet transport exists yet, which is what keeps
+    /// this out of `Playing`'s way — `OnEnter(Playing)` still solely owns
+    /// creating the `RenetServer`. Host and guests share this state: the host
+    /// has opened a lobby but not a server, and a guest has joined a lobby but
+    /// dialled nobody.
+    Lobby,
     /// Dialling out, over whichever transport `LaunchMode` picked. No lab, no
     /// gameplay systems run here — every such system is gated on `Playing`
     /// specifically, so simply not being `Playing` yet is what keeps a

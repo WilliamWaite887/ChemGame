@@ -58,6 +58,7 @@ use crate::AppState;
 /// Plain-text co-op debug logging, for handing a session's networking
 /// activity to whoever (or whatever AI) is diagnosing a problem.
 pub mod diagnostics;
+pub mod lobby;
 pub mod steam;
 
 /// Explicit revision for replicated Rust types that are not represented by
@@ -242,9 +243,16 @@ pub enum LaunchMode {
     /// One chemist, no sockets. Server logic runs locally.
     #[default]
     Singleplayer,
-    /// Listen server: plays the game and accepts up to three more chemists.
+    /// Listen server over the direct/LAN transport. **Development and testing
+    /// only** — reached from `--host`, never from the menu, which hosts through
+    /// Steam ([`LaunchMode::HostSteam`]). Kept because two terminals on one
+    /// machine is the only way co-op gets tested without Steam running: see the
+    /// `-Mode coop` playtest scripts in `tools/`.
     Host,
-    /// Joins a lab hosted elsewhere.
+    /// Joins a LAN/dev host at an address. **Development and testing only** —
+    /// reached from `--join <addr>`; the menu's only join path is a Steam
+    /// lobby. There is deliberately no address-typing screen: an IP is not
+    /// something a real player has.
     Join(SocketAddr),
     /// Listen server, reached through a Steam lobby instead of an address.
     HostSteam,
@@ -423,10 +431,10 @@ pub fn apply_command_line(app: &mut App) {
 }
 
 /// The literal-syntax subset of [`parse_address`]: an IP, or an IP and port.
-/// No DNS — cheap enough to run on every keystroke, which is exactly why
-/// `menu::hint_for` uses this and not `parse_address`. A hostname typed
-/// character by character would otherwise trigger a blocking resolve on
-/// almost every partial string in between.
+/// No DNS, so it never blocks — which is why [`parse_address`] tries this
+/// first and only falls through to a resolve when the value is not already an
+/// address. Kept separate rather than inlined so a caller that must not block
+/// has a half it can use on its own.
 pub fn parse_literal_address(value: &str) -> Option<SocketAddr> {
     value
         .parse::<SocketAddr>()
@@ -660,6 +668,9 @@ fn bind_accounts(
     clients: Query<(Entity, Option<&ConnectedAccount>), With<AuthorizedClient>>,
     mut decisions: MessageWriter<ToClients<AccountDecision>>,
     mut disconnects: MessageWriter<DisconnectRequest>,
+    // Absent for a LAN game, a singleplayer save and every existing test,
+    // which is exactly the "no cap beyond the transport's own" case.
+    settings: Option<Res<lobby::LobbySettings>>,
 ) {
     // Commands are deferred, so this frame-local map is deliberately updated
     // as hellos are accepted. Without it, two clients claiming the same ID in
@@ -696,6 +707,16 @@ fn bind_accounts(
             .any(|(entity, bound)| *entity != client && *bound == account)
         {
             Some("this chemist account is already connected to the lobby")
+        } else if settings.as_ref().is_some_and(|settings| {
+            // `bindings` counts guests already bound; +1 for the host's own
+            // seat, which is never a connection. The transport already caps at
+            // `MAX_REMOTE_CLIENTS`, so this only enforces a *narrower* cap the
+            // host chose by closing seats — and it enforces it here, on the
+            // server, so a hand-built client cannot talk its way past the
+            // guest-side check in `steam::poll_lobby_join`.
+            !lobby::has_room(bindings.len() + 1, settings.open_slots)
+        }) {
+            Some("the lobby is full")
         } else {
             None
         };
@@ -1115,10 +1136,6 @@ fn start_joining(
 
     commands.insert_resource(client);
     commands.insert_resource(transport);
-    // Offered back as the prefilled address next time. Remembered here rather
-    // than when it was typed so only one that got as far as a socket is kept,
-    // and stored resolved so the port is visible in the field.
-    crate::saves::remember_host(&address.to_string());
     info!("joining the lab at {address}");
 }
 
@@ -1936,8 +1953,8 @@ mod tests {
 
     #[test]
     fn a_bare_ip_hints_without_touching_dns() {
-        // The cheap subset `menu::hint_for` runs on every keystroke — must
-        // never fall through to a resolve, or typing would block on DNS.
+        // `parse_address`'s non-blocking first step: an already-literal
+        // address must never fall through to a resolve.
         assert_eq!(
             parse_literal_address("192.168.1.40"),
             Some(SocketAddr::new(
@@ -2114,6 +2131,81 @@ mod tests {
         assert_eq!(
             app.world().resource::<Messages<DisconnectRequest>>().len(),
             1
+        );
+    }
+
+    /// The host's chosen cap is enforced on the server, not only in the UI.
+    ///
+    /// `steam::poll_lobby_join` refuses a full lobby guest-side, which is where
+    /// the player-visible message comes from — but a client that skipped that
+    /// check must still be turned away here, which is why the cap lives in
+    /// `bind_accounts` as well as in the lobby screen.
+    #[test]
+    fn a_host_whose_seats_are_closed_refuses_the_next_account() {
+        let mut app = App::new();
+        app.add_message::<FromClient<AccountHello>>()
+            .add_message::<ToClients<AccountDecision>>()
+            .add_message::<DisconnectRequest>()
+            // Two seats: the host's own, plus room for exactly one guest.
+            .insert_resource(lobby::LobbySettings {
+                open_slots: 2,
+                ..default()
+            })
+            .add_systems(Update, bind_accounts);
+        let first = app.world_mut().spawn(AuthorizedClient).id();
+        let second = app.world_mut().spawn(AuthorizedClient).id();
+        for (client, byte) in [(first, 21), (second, 22)] {
+            app.world_mut().write_message(FromClient {
+                client_id: ClientId::Client(client),
+                message: AccountHello {
+                    account: AccountId::from_bytes([byte; 16]),
+                },
+            });
+        }
+        app.update();
+
+        assert!(
+            app.world().get::<ConnectedAccount>(first).is_some(),
+            "the one open seat must still be fillable"
+        );
+        assert!(
+            app.world().get::<ConnectedAccount>(second).is_none(),
+            "a second guest must not get a seat the host closed"
+        );
+        assert_eq!(
+            app.world().resource::<Messages<DisconnectRequest>>().len(),
+            1,
+            "the refused guest must be disconnected, not left half-joined"
+        );
+    }
+
+    /// Without `LobbySettings` — a LAN game, a solo save, every other test —
+    /// only the transport's own `MAX_REMOTE_CLIENTS` applies.
+    #[test]
+    fn without_a_host_cap_every_seat_stays_open() {
+        let mut app = App::new();
+        app.add_message::<FromClient<AccountHello>>()
+            .add_message::<ToClients<AccountDecision>>()
+            .add_message::<DisconnectRequest>()
+            .add_systems(Update, bind_accounts);
+        let clients: Vec<_> = (0..MAX_REMOTE_CLIENTS)
+            .map(|_| app.world_mut().spawn(AuthorizedClient).id())
+            .collect();
+        for (index, client) in clients.iter().enumerate() {
+            app.world_mut().write_message(FromClient {
+                client_id: ClientId::Client(*client),
+                message: AccountHello {
+                    account: AccountId::from_bytes([index as u8 + 31; 16]),
+                },
+            });
+        }
+        app.update();
+
+        assert!(
+            clients
+                .iter()
+                .all(|client| app.world().get::<ConnectedAccount>(*client).is_some()),
+            "no host cap means no extra rejection"
         );
     }
 

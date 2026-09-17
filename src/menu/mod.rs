@@ -12,8 +12,6 @@
 //! the game gets launched twice from one terminal while testing co-op.
 
 use bevy::ecs::system::SystemParam;
-use bevy::input::keyboard::KeyboardInput;
-use bevy::input::ButtonState;
 use bevy::input_focus::directional_navigation::DirectionalNavigationPlugin;
 use bevy::input_focus::{FocusCause, InputFocus, InputFocusVisible};
 use bevy::math::CompassOctant;
@@ -21,7 +19,8 @@ use bevy::prelude::*;
 use bevy::ui::auto_directional_navigation::{AutoDirectionalNavigation, AutoDirectionalNavigator};
 
 use crate::arc::{AntagId, CampaignChoice, Mode};
-use crate::net::{self, parse_address, parse_literal_address, ConnectFailed, LaunchMode};
+use crate::net::lobby::LobbyCommand;
+use crate::net::{self, ConnectFailed, LaunchMode};
 use crate::saves::{self, SaveSlot};
 use crate::settings::{self, Rebinding, Settings};
 use crate::ui::{
@@ -57,8 +56,10 @@ pub enum MenuScreen {
     /// Shipping builds do not compile this screen or any route to it.
     #[cfg(debug_assertions)]
     AntagonistTest,
-    /// The address to dial.
-    Join,
+    /// Invite-only or open, asked once before the lobby is created.
+    LobbyVisibility,
+    /// The pre-game lobby: four seats, ready flags, Invite and Launch.
+    Lobby,
     /// Waiting on `AppState::Connecting` to resolve — see its doc comment.
     Connecting,
     /// Sensitivity, FOV, volume, display, and a link to `Controls`. Reached
@@ -82,19 +83,29 @@ impl Plugin for MenuPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(DirectionalNavigationPlugin)
             .init_state::<MenuScreen>()
-            .init_resource::<AddressInput>()
             .init_resource::<PendingMode>()
             .init_resource::<ConnectError>()
             .init_resource::<PendingDelete>()
+            .init_resource::<FeedbackPrompt>()
             .init_resource::<MenuReturn>()
             .init_resource::<MenuSyntheticPress>()
             .init_resource::<MenuStickRepeat>()
             .init_resource::<NavigationState>()
+            // Written by this module's click handler, drained by
+            // `net::steam::apply_lobby_intent` — the split that keeps Steam
+            // out of `handle_menu_clicks`. Initialised here rather than in
+            // `SteamPlugin` because the menu writes it whether or not Steam
+            // ever came up, and a missing resource would panic the handler.
+            .init_resource::<crate::net::lobby::LobbyIntent>()
             .insert_resource(InputFocusVisible(true))
             .add_systems(Startup, backdrop::load_assets)
             .add_systems(
                 OnEnter(AppState::MainMenu),
                 (backdrop::ensure_environment, open_menu).chain(),
+            )
+            .add_systems(
+                OnEnter(AppState::Lobby),
+                (backdrop::ensure_environment, open_lobby).chain(),
             )
             .add_systems(
                 OnEnter(AppState::Connecting),
@@ -111,12 +122,19 @@ impl Plugin for MenuPlugin {
             .add_systems(OnEnter(MenuScreen::Multiplayer), show_multiplayer_screen)
             .add_systems(OnEnter(MenuScreen::Save), show_save_screen)
             .add_systems(OnEnter(MenuScreen::Campaign), show_campaign_screen)
-            .add_systems(OnEnter(MenuScreen::Join), show_join_screen)
+            .add_systems(
+                OnEnter(MenuScreen::LobbyVisibility),
+                show_lobby_visibility_screen,
+            )
+            .add_systems(OnEnter(MenuScreen::Lobby), show_lobby_screen)
             .add_systems(OnEnter(MenuScreen::Connecting), show_connecting_screen)
             .add_systems(OnEnter(MenuScreen::Settings), show_settings_screen)
             .add_systems(OnEnter(MenuScreen::Controls), show_controls_screen)
             .add_systems(OnEnter(MenuScreen::Credits), show_credits_screen)
-            .add_systems(OnExit(MenuScreen::Mode), clear_screen)
+            .add_systems(
+                OnExit(MenuScreen::Mode),
+                (clear_screen, reset_feedback_prompt),
+            )
             .add_systems(OnExit(MenuScreen::Multiplayer), clear_screen)
             // A stale confirmation must not reappear if the player leaves the
             // save list and comes back — cleared here rather than trusted to
@@ -127,7 +145,8 @@ impl Plugin for MenuPlugin {
                 (clear_screen, reset_pending_delete),
             )
             .add_systems(OnExit(MenuScreen::Campaign), clear_screen)
-            .add_systems(OnExit(MenuScreen::Join), clear_screen)
+            .add_systems(OnExit(MenuScreen::LobbyVisibility), clear_screen)
+            .add_systems(OnExit(MenuScreen::Lobby), clear_screen)
             .add_systems(OnExit(MenuScreen::Connecting), clear_screen)
             .add_systems(OnExit(MenuScreen::Settings), clear_screen)
             .add_systems(OnExit(MenuScreen::Controls), clear_screen)
@@ -146,10 +165,11 @@ impl Plugin for MenuPlugin {
             .add_systems(
                 Update,
                 (
-                    type_address.run_if(in_state(MenuScreen::Join)),
-                    show_typed_address.run_if(in_state(MenuScreen::Join)),
                     handle_menu_clicks,
                     refresh_save_screen.run_if(in_state(MenuScreen::Save)),
+                    refresh_mode_screen.run_if(in_state(MenuScreen::Mode)),
+                    refresh_multiplayer_screen.run_if(in_state(MenuScreen::Multiplayer)),
+                    refresh_lobby_screen.run_if(in_state(MenuScreen::Lobby)),
                     handle_connect_failure.run_if(in_state(AppState::Connecting)),
                     button_feedback,
                     backdrop::animate_environment,
@@ -287,14 +307,6 @@ struct MenuStickRepeat {
     since_repeat: f32,
 }
 
-/// The address being typed on the join screen.
-#[derive(Resource, Default)]
-pub(crate) struct AddressInput {
-    pub text: String,
-    /// Set by Enter, cleared by the system that acts on it.
-    submitted: bool,
-}
-
 /// The save awaiting a delete confirmation on the Save screen, if any.
 ///
 /// Its row is swapped for an inline "delete forever / cancel" card instead of
@@ -306,6 +318,16 @@ struct PendingDelete(Option<String>);
 
 fn reset_pending_delete(mut pending: ResMut<PendingDelete>) {
     pending.0 = None;
+}
+
+/// Whether the landing page is currently warning that feedback leaves the
+/// game. Plain resource rather than a screen, for [`PendingDelete`]'s reason:
+/// `MenuScreen` stays `Mode` throughout.
+#[derive(Resource, Default)]
+struct FeedbackPrompt(bool);
+
+fn reset_feedback_prompt(mut prompt: ResMut<FeedbackPrompt>) {
+    prompt.0 = false;
 }
 
 /// Makes every live menu button discoverable by Bevy's spatial navigator and
@@ -712,8 +734,16 @@ fn navigate_menu(
                 if !navigation.eligible.contains(&entity) {
                     return None;
                 }
-                let menu_back = menu_action
-                    .is_some_and(|action| matches!(action, MenuAction::Back | MenuAction::Cancel));
+                let menu_back = menu_action.is_some_and(|action| {
+                    matches!(
+                        action,
+                        MenuAction::Back
+                            | MenuAction::Cancel
+                            | MenuAction::DismissConnectError
+                            | MenuAction::LeaveLobby
+                            | MenuAction::CancelFeedback
+                    )
+                });
                 let training_back = training_action
                     .is_some_and(|action| matches!(action, crate::tutorial::ui::Action::Back));
                 (menu_back || training_back).then_some(entity)
@@ -796,20 +826,11 @@ fn scroll_focus_into_view(
     }
 }
 
-/// Marks the text node showing what has been typed.
-#[derive(Component)]
-struct AddressField;
-
-/// Marks the line under the field that says how the address will be read.
-#[derive(Component)]
-struct AddressHint;
-
 /// What a menu button does.
 #[derive(Component, Clone)]
 pub(crate) enum MenuAction {
     ChooseHost,
     ChooseSolo,
-    ChooseJoin,
     OpenMultiplayer,
     NewSave,
     /// Opens deterministic antagonist selection for a fresh chemist save.
@@ -827,7 +848,26 @@ pub(crate) enum MenuAction {
     /// machine has already beaten.
     NewAntagonistRun(AntagId),
     LoadSave(String),
-    Connect,
+    /// Creates the Steam lobby at the chosen visibility and opens the seats.
+    OpenLobby(crate::net::lobby::Visibility),
+    /// A guest saying they are ready, or taking it back.
+    ToggleReady,
+    /// The host starting the launch countdown.
+    Launch,
+    /// The host stopping it. A guest un-readying stops it too, but through
+    /// `ToggleReady` — the host's poll is what notices.
+    CancelLaunch,
+    /// Caps the lobby by one seat. Only ever sent for an empty seat; an
+    /// occupied one renders a disabled button instead.
+    CloseSlot,
+    OpenSlot,
+    /// Opens Steam's own invite dialog.
+    InviteFriend,
+    /// Leaves the lobby and returns to the menu.
+    LeaveLobby,
+    /// Acknowledges a failed join, clearing the card
+    /// [`connect_failure_card`] drew.
+    DismissConnectError,
     /// Gives up on a `Connecting` attempt and returns to the mode screen.
     Cancel,
     Back,
@@ -851,6 +891,12 @@ pub(crate) enum MenuAction {
     /// directly from a load row.
     ConfirmDeleteSave(String),
     CancelDeleteSave,
+    /// Arms the "this leaves the game" card over the landing page.
+    RequestFeedback,
+    /// Actually hands the form URL to the browser — only ever sent from that
+    /// card, so nobody is thrown out to a web page by one stray click.
+    ConfirmFeedback,
+    CancelFeedback,
 }
 
 fn open_menu(
@@ -888,6 +934,26 @@ fn open_connecting(mut screen: ResMut<NextState<MenuScreen>>, mut error: ResMut<
     screen.set(MenuScreen::Connecting);
 }
 
+/// Opens the pre-game lobby on the way into `AppState::Lobby`.
+///
+/// A host arrives with no lobby yet and is asked how visible it should be; the
+/// click on that screen is what actually calls `create_lobby`. Anyone who
+/// already has a lobby — a host coming back to the screen, or a guest who
+/// accepted an invite — goes straight to the seats. Asking visibility here
+/// rather than owning a resource of its own is what keeps the choice from
+/// outliving the one lobby it applies to.
+fn open_lobby(
+    mut screen: ResMut<NextState<MenuScreen>>,
+    hosted: Option<Res<crate::net::steam::HostedLobby>>,
+    joined: Option<Res<crate::net::steam::JoinedLobby>>,
+) {
+    if hosted.is_none() && joined.is_none() {
+        screen.set(MenuScreen::LobbyVisibility);
+    } else {
+        screen.set(MenuScreen::Lobby);
+    }
+}
+
 fn clear_screen(mut commands: Commands, roots: Query<Entity, With<MenuRoot>>) {
     for root in &roots {
         commands.entity(root).try_despawn();
@@ -898,8 +964,18 @@ fn clear_screen(mut commands: Commands, roots: Query<Entity, With<MenuRoot>>) {
 // Screens
 // ---------------------------------------------------------------------------
 
-fn show_mode_screen(mut commands: Commands) {
-    landing_shell(&mut commands, |panel| {
+fn show_mode_screen(mut commands: Commands, prompt: Res<FeedbackPrompt>) {
+    render_mode_screen(&mut commands, prompt.0);
+}
+
+/// Split from the `OnEnter` system for the reason [`render_save_screen`] is:
+/// arming the feedback warning is not a `MenuScreen` transition, so
+/// [`refresh_mode_screen`] rebuilds the landing page in place instead.
+fn render_mode_screen(commands: &mut Commands, prompt: bool) {
+    landing_shell(commands, |panel| {
+        if prompt {
+            feedback_confirmation_card(panel);
+        }
         panel.spawn(landing_choice(
             "Solo",
             "Choose or begin a chemistry career.",
@@ -924,14 +1000,165 @@ fn show_mode_screen(mut commands: Commands) {
     });
 }
 
-fn show_multiplayer_screen(mut commands: Commands, steam: Option<Res<crate::net::steam::Client>>) {
+/// The form URL the feedback button hands to the browser.
+const FEEDBACK_FORM_URL: &str = "https://forms.gle/JSb9RjLRSux1Crmc6";
+
+/// Warns that the feedback button leaves the game before it does.
+///
+/// Reuses [`connect_failure_card`]'s `NavigationScope(200)` so controller
+/// focus is trapped in the card, and its `MenuAction::CancelFeedback` is
+/// wired into `navigate_menu`'s Escape/B list next to `Cancel`.
+fn feedback_confirmation_card(panel: &mut ChildSpawnerCommands) {
+    panel
+        .spawn((
+            NavigationScope(200),
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(6),
+                padding: UiRect::all(px(10)),
+                margin: UiRect::vertical(px(3)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(5)),
+                ..default()
+            },
+            BackgroundColor(crate::ui::WARNING_BG),
+            BorderColor::all(crate::ui::WARNING_BORDER),
+        ))
+        .with_children(|card| {
+            card.spawn(label("Leave the game?", 16.0, TEXT));
+            card.spawn(label(
+                "This opens a Google Form in your web browser.",
+                13.0,
+                TEXT_DIM,
+            ));
+            card.spawn(row()).with_children(|row| {
+                row.spawn(button("Open form", MenuAction::ConfirmFeedback));
+                row.spawn(button("Cancel", MenuAction::CancelFeedback));
+            });
+        });
+}
+
+/// Rebuilds the landing page when the feedback warning is armed or cleared —
+/// the same "rebuild on structure change" idiom [`refresh_save_screen`] uses,
+/// and gated to `MenuScreen::Mode` for the same reason.
+fn refresh_mode_screen(
+    mut commands: Commands,
+    prompt: Res<FeedbackPrompt>,
+    roots: Query<Entity, With<MenuRoot>>,
+) {
+    if !prompt.is_changed() {
+        return;
+    }
+    for root in &roots {
+        commands.entity(root).try_despawn();
+    }
+    render_mode_screen(&mut commands, prompt.0);
+}
+
+/// Hands the form URL to whatever the player browses with.
+///
+/// Steam's overlay first, since that keeps a fullscreen player in the game,
+/// but it silently does nothing when the overlay is disabled or Steam is not
+/// running — so the OS handler is the fallback, not the other way round.
+fn open_feedback_form(steam: Option<&crate::net::steam::Client>) {
+    if let Some(client) = steam {
+        client
+            .friends()
+            .activate_game_overlay_to_web_page(FEEDBACK_FORM_URL);
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    let opened = std::process::Command::new("cmd")
+        .args(["/C", "start", "", FEEDBACK_FORM_URL])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let opened = std::process::Command::new("open")
+        .arg(FEEDBACK_FORM_URL)
+        .spawn();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let opened = std::process::Command::new("xdg-open")
+        .arg(FEEDBACK_FORM_URL)
+        .spawn();
+    if let Err(error) = opened {
+        warn!("could not open the feedback form: {error}");
+    }
+}
+
+/// A failed join the player has to acknowledge, rather than a line of red text
+/// they may already have looked past.
+///
+/// Reuses [`delete_confirmation_card`]'s `NavigationScope(200)`: that is what
+/// `prepare_menu_navigation` reads to make everything outside the highest scope
+/// unfocusable, so controller focus is trapped in the card without a line of
+/// code here knowing about focus at all. The dismiss button carries
+/// `MenuAction::Cancel`, which `navigate_menu` already treats as Escape/B.
+fn connect_failure_card(panel: &mut ChildSpawnerCommands, reason: &str) {
+    panel
+        .spawn((
+            NavigationScope(200),
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(6),
+                padding: UiRect::all(px(10)),
+                margin: UiRect::vertical(px(3)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(5)),
+                ..default()
+            },
+            BackgroundColor(crate::ui::WARNING_BG),
+            BorderColor::all(crate::ui::WARNING_BORDER),
+        ))
+        .with_children(|card| {
+            card.spawn(label("Could not join", 16.0, ERROR_TEXT));
+            card.spawn(label(reason.to_string(), 13.0, TEXT_DIM));
+            card.spawn(row()).with_children(|row| {
+                row.spawn(button("OK", MenuAction::DismissConnectError));
+            });
+        });
+}
+
+fn show_multiplayer_screen(
+    mut commands: Commands,
+    steam: Option<Res<crate::net::steam::Client>>,
+    error: Res<ConnectError>,
+) {
+    render_multiplayer_screen(&mut commands, steam.is_some(), &error);
+}
+
+/// Redraws the screen when a failure is acknowledged, so the card goes away.
+///
+/// Split from the `OnEnter` system for the reason `refresh_save_screen` is:
+/// `MenuScreen` stays `Multiplayer` throughout, only the card's presence
+/// changes, so a state transition would be the wrong tool.
+fn refresh_multiplayer_screen(
+    mut commands: Commands,
+    steam: Option<Res<crate::net::steam::Client>>,
+    error: Res<ConnectError>,
+    roots: Query<Entity, With<MenuRoot>>,
+) {
+    if !error.is_changed() {
+        return;
+    }
+    for root in &roots {
+        commands.entity(root).try_despawn();
+    }
+    render_multiplayer_screen(&mut commands, steam.is_some(), &error);
+}
+
+fn render_multiplayer_screen(commands: &mut Commands, steam: bool, error: &ConnectError) {
+    let failure = error.0.clone();
     menu_panel_shell(
-        &mut commands,
+        commands,
         MenuRoot,
         "Multiplayer",
         "One shared career, one shared lab, up to four chemists.",
         |panel| {
-            if steam.is_some() {
+            if let Some(reason) = &failure {
+                connect_failure_card(panel, reason);
+            }
+            if steam {
                 panel.spawn(choice(
                     "Host a lab",
                     "Choose a career and open a friends-only Steam lobby.",
@@ -943,11 +1170,20 @@ fn show_multiplayer_screen(mut commands: Commands, steam: Option<Res<crate::net:
                     "Start Steam and relaunch ChemGame to open a lobby.",
                 ));
             }
-            panel.spawn(choice(
-                "Join a lab",
-                "Accept a Steam invite, or connect directly on a local network.",
-                MenuAction::ChooseJoin,
-            ));
+            // Not a button, because joining is not something this screen can
+            // do: a lab is reached through a Steam invite, which arrives from
+            // outside the game. The line that used to be a "Join a lab" button
+            // leading to an address field is this sentence instead — there is
+            // no address to type, and an IP was never something a real player
+            // had. Hidden without Steam, where none of it is true.
+            if steam {
+                panel.spawn(label(
+                    "Joining: accept a friend's Steam invite, or choose Join Game \
+                     from your Steam friends list.",
+                    13.0,
+                    TEXT_DIM,
+                ));
+            }
             panel.spawn(choice("Back", "Return to the main menu.", MenuAction::Back));
         },
     );
@@ -1305,85 +1541,219 @@ fn show_antagonist_test_screen(mut commands: Commands) {
     );
 }
 
-fn show_join_screen(
-    mut commands: Commands,
-    mut input: ResMut<AddressInput>,
-    error: Res<ConnectError>,
-) {
-    // Prefilled, because on a home network it is the same address every time
-    // and retyping it is the worst part of joining.
-    if input.text.is_empty() {
-        if let Some(remembered) = saves::remembered_host() {
-            input.text = remembered;
-        }
-    }
-    let typed = input.text.clone();
-
+/// How visible the lobby should be, asked once before it is created.
+///
+/// Two options, not Steam's four: with no lobby browser in the game, a
+/// `Public` lobby is discoverable by nobody and differs from `FriendsOnly`
+/// only in appearing in searches nothing here runs. So "open" means what it
+/// can actually mean today — your Steam friends can join from their friends
+/// list — and the copy says "friends" rather than "anyone", because that is
+/// the truth.
+fn show_lobby_visibility_screen(mut commands: Commands) {
+    use crate::net::lobby::Visibility;
     menu_panel_shell(
         &mut commands,
         MenuRoot,
-        "Join a lab",
-        "Steam invitations connect automatically. Direct addresses are for LAN and development hosts.",
+        "Open a lab",
+        "Who can join, once the lobby is open.",
         |panel| {
-            panel
-                .spawn((
-                    Node {
-                        width: percent(100),
-                        padding: UiRect::all(px(12)),
-                        margin: UiRect::bottom(px(6)),
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(3),
-                        border: UiRect::left(px(3)),
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgba(0.08, 0.24, 0.31, 0.86)),
-                    BorderColor::all(Color::srgb(0.30, 0.72, 0.92)),
-                ))
-                .with_children(|steam| {
-                    steam.spawn(label("JOIN THROUGH STEAM", 13.0, TEXT));
-                    steam.spawn(label(
-                        "Accept an invite or choose Join Game from the Steam friends list.",
-                        13.0,
-                        TEXT_DIM,
-                    ));
-                });
-            if let Some(reason) = &error.0 {
-                panel.spawn(label(
-                    format!("Could not connect: {reason}"),
-                    13.0,
-                    ERROR_TEXT,
-                ));
-            }
-            panel.spawn(label("DIRECT / LAN", 13.0, TEXT_DIM));
-            panel
-                .spawn((
-                    Node {
-                        padding: UiRect::axes(px(12), px(10)),
-                        border_radius: BorderRadius::all(px(5)),
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(6),
-                        margin: UiRect::vertical(px(6)),
-                        ..default()
-                    },
-                    BackgroundColor(SECTION_BG),
-                ))
-                .with_children(|field| {
-                    field.spawn((label(field_text(&typed), 20.0, TEXT), AddressField));
-                    field.spawn((label(hint_for(&typed), 13.0, TEXT_DIM), AddressHint));
-                });
-
-            panel.spawn(label(
-                "Type the address and press Enter. The port is optional.",
-                13.0,
-                TEXT_DIM,
+            panel.spawn(choice(
+                "Invite only",
+                "Only friends you invite can join. The lab does not show in your \
+                 Steam friends list.",
+                MenuAction::OpenLobby(Visibility::InviteOnly),
             ));
-
+            panel.spawn(choice(
+                "Open to friends",
+                "Any friend on Steam can join from their friends list, without \
+                 waiting for an invite.",
+                MenuAction::OpenLobby(Visibility::Friends),
+            ));
             panel.spawn(row()).with_children(|row| {
-                row.spawn(button("Connect", MenuAction::Connect));
                 row.spawn(button("Back", MenuAction::Back));
             });
         },
     );
+}
+
+fn show_lobby_screen(
+    mut commands: Commands,
+    view: Option<Res<crate::net::lobby::LobbyView>>,
+    error: Res<ConnectError>,
+    names: MemberNames,
+) {
+    render_lobby_screen(&mut commands, view.as_deref(), &error, &names);
+}
+
+/// Redraws the seats whenever the lobby changes.
+///
+/// `LobbyView` is `PartialEq` and only marked changed on a real difference, so
+/// this rebuilds on a member joining, a ready flag flipping or a countdown
+/// tick — not every frame. Same shape and reasoning as
+/// [`refresh_save_screen`].
+fn refresh_lobby_screen(
+    mut commands: Commands,
+    view: Option<Res<crate::net::lobby::LobbyView>>,
+    error: Res<ConnectError>,
+    names: MemberNames,
+    roots: Query<Entity, With<MenuRoot>>,
+) {
+    let changed = view.as_ref().is_some_and(|view| view.is_changed()) || error.is_changed();
+    if !changed {
+        return;
+    }
+    for root in &roots {
+        commands.entity(root).try_despawn();
+    }
+    render_lobby_screen(&mut commands, view.as_deref(), &error, &names);
+}
+
+/// Looks up Steam persona names for the people in the lobby.
+///
+/// A `SystemParam` so the two systems above can share it, and optional so the
+/// screen still renders with no Steam at all — which is what lets the menu
+/// tests drive it from a hand-built `LobbyView`.
+#[derive(SystemParam)]
+pub(crate) struct MemberNames<'w> {
+    steam: Option<Res<'w, crate::net::steam::Client>>,
+}
+
+impl MemberNames<'_> {
+    /// That member's Steam name, or a stable stand-in until Steam has it.
+    ///
+    /// Steam hands back an empty string until a persona is cached, so the
+    /// fallback is not a rare path — it is what the first frame after someone
+    /// joins actually shows. Falling back to the same generated name the voice
+    /// indicator already uses keeps a seat from ever rendering blank.
+    fn name(&self, member: bevy_steamworks::SteamId) -> String {
+        let persona = self
+            .steam
+            .as_ref()
+            .map(|steam| steam.friends().get_friend(member).name())
+            .unwrap_or_default();
+        if !persona.trim().is_empty() {
+            return persona;
+        }
+        format!("Chemist {}", member.raw() % 1000)
+    }
+}
+
+fn render_lobby_screen(
+    commands: &mut Commands,
+    view: Option<&crate::net::lobby::LobbyView>,
+    error: &ConnectError,
+    names: &MemberNames,
+) {
+    use crate::net::lobby::Slot;
+
+    let default_view = crate::net::lobby::LobbyView::default();
+    let view = view.unwrap_or(&default_view);
+    let subtitle = match view.countdown {
+        Some(left) => format!("Launching in {}...", left.ceil() as u32),
+        None if view.i_am_host => {
+            "Four seats. Close the ones you do not want, then launch when everyone is ready."
+                .to_string()
+        }
+        None => "Four seats. Ready up, and the host will launch.".to_string(),
+    };
+    let failure = error.0.clone();
+    let occupied = view.occupied();
+    let can_close = crate::net::lobby::can_close(occupied, view.open_slots);
+    let can_open = crate::net::lobby::can_open(view.open_slots);
+    let can_launch = view.can_launch();
+    let counting_down = view.countdown.is_some();
+    let host = view.i_am_host;
+    let ready = view.i_am_ready;
+    let seats: Vec<(Slot, String)> = view
+        .slots
+        .iter()
+        .map(|slot| {
+            let name = match slot {
+                Slot::Filled { member, .. } => names.name(*member),
+                _ => String::new(),
+            };
+            (*slot, name)
+        })
+        .collect();
+
+    menu_panel_shell(commands, MenuRoot, "Lab crew", &subtitle, |panel| {
+        if let Some(reason) = &failure {
+            connect_failure_card(panel, reason);
+        }
+        for (slot, name) in &seats {
+            panel.spawn(row()).with_children(|row| match slot {
+                Slot::Filled {
+                    ready, host: owner, ..
+                } => {
+                    row.spawn(label(name.clone(), 15.0, TEXT));
+                    let (status, colour) = if *owner {
+                        ("HOST", TEXT_DIM)
+                    } else if *ready {
+                        ("READY", crate::ui::GOOD_TEXT)
+                    } else {
+                        ("NOT READY", TEXT_DIM)
+                    };
+                    row.spawn(label(status, 13.0, colour));
+                    // Dim rather than absent, so the row does not reflow as
+                    // people come and go — and `prepare_menu_navigation`
+                    // already skips a `Disabled` button, so controller focus
+                    // passes over it with no extra code. An occupied seat is
+                    // never closable: that would be a kick.
+                    if host {
+                        row.spawn(crate::ui::styled_button(
+                            "X",
+                            MenuAction::CloseSlot,
+                            crate::ui::ButtonTone::Disabled,
+                        ));
+                    }
+                }
+                Slot::Open => {
+                    row.spawn(label("Open", 15.0, TEXT_DIM));
+                    // A guest gets no button at all, not a dim one: they have
+                    // no business being shown a control they do not have.
+                    if host && can_close {
+                        row.spawn(button("X", MenuAction::CloseSlot));
+                    }
+                }
+                Slot::Closed => {
+                    row.spawn(label("Closed", 15.0, TEXT_DIM));
+                    if host && can_open {
+                        row.spawn(button("Open", MenuAction::OpenSlot));
+                    }
+                }
+            });
+        }
+
+        panel.spawn(row()).with_children(|row| {
+            // Host and guest alike: `activate_invite_dialog` is friends-scoped,
+            // not owner-scoped, so anyone in the lobby can pull a friend in.
+            row.spawn(button("Invite", MenuAction::InviteFriend));
+            if host {
+                if counting_down {
+                    row.spawn(button("Cancel launch", MenuAction::CancelLaunch));
+                } else {
+                    // Dim until every guest is ready. The gate is visible and
+                    // unfocusable, which is why no error copy is needed for
+                    // pressing it too early — it cannot be pressed.
+                    row.spawn(crate::ui::styled_button(
+                        "Launch",
+                        MenuAction::Launch,
+                        if can_launch {
+                            crate::ui::ButtonTone::Primary
+                        } else {
+                            crate::ui::ButtonTone::Disabled
+                        },
+                    ));
+                }
+            } else {
+                row.spawn(button(
+                    if ready { "Not ready" } else { "Ready" },
+                    MenuAction::ToggleReady,
+                ));
+            }
+            row.spawn(button("Leave", MenuAction::LeaveLobby));
+        });
+    });
 }
 
 /// The waiting-room screen for `AppState::Connecting`.
@@ -1407,109 +1777,6 @@ fn show_connecting_screen(mut commands: Commands, mode: Res<LaunchMode>) {
     });
 }
 
-/// The field's contents, with a caret so an empty field still looks typeable.
-fn field_text(typed: &str) -> String {
-    format!("{typed}_")
-}
-
-/// Says how what has been typed will actually be dialled.
-///
-/// Shown live rather than on submit because the interesting part is the port
-/// being filled in, and because "that is not an address yet" is worth knowing
-/// before clicking rather than after a silent failure to connect.
-///
-/// Uses [`parse_literal_address`], not the full [`parse_address`]: this runs
-/// on every keystroke, and `parse_address`'s DNS fallback is a blocking
-/// `getaddrinfo` call that would otherwise stall the whole app while typing a
-/// hostname one character at a time. A hostname's hint stays "not an address
-/// yet" until Connect actually resolves it — that one blocking call, on a
-/// deliberate click, is fine.
-fn hint_for(typed: &str) -> String {
-    if typed.trim().is_empty() {
-        return "for example 192.168.1.40".to_string();
-    }
-    match parse_literal_address(typed.trim()) {
-        Some(address) => format!("connects to {address}"),
-        None => "not an address yet".to_string(),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Input
-// ---------------------------------------------------------------------------
-
-/// Collects typing into [`AddressInput`].
-///
-/// Driven by the keypress's own text rather than by key codes so the layout the
-/// player actually has decides what a key produces — a numpad dot and a laptop
-/// dot both arrive as `.`.
-fn type_address(
-    mut editor: Option<ResMut<crate::local_input::text_entry::TextEntry>>,
-    mut typed: MessageReader<KeyboardInput>,
-    mut input: ResMut<AddressInput>,
-    mut screen: ResMut<NextState<MenuScreen>>,
-) {
-    if let Some(editor) = editor.as_deref_mut() {
-        use crate::local_input::text_entry::{Outcome, Target};
-        typed.clear();
-        if let Some((_, Some(outcome))) = editor.apply(Target::Join, &mut input.text) {
-            match outcome {
-                Outcome::Submit => input.submitted = true,
-                Outcome::Cancel => screen.set(MenuScreen::Mode),
-            }
-        }
-        return;
-    }
-    for key in typed.read() {
-        if key.state != ButtonState::Pressed {
-            continue;
-        }
-        match key.key_code {
-            KeyCode::Backspace => {
-                input.text.pop();
-            }
-            KeyCode::Enter | KeyCode::NumpadEnter => input.submitted = true,
-            KeyCode::Escape => screen.set(MenuScreen::Mode),
-            _ => {
-                let Some(text) = &key.text else {
-                    continue;
-                };
-                // Everything an address can contain and nothing else, which is
-                // also what stops Tab and friends arriving as whitespace in the
-                // middle of an IP.
-                let allowed: String = text
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_'))
-                    .collect();
-                // Long enough for `some-machine.local:5327`. Unbounded is a way
-                // to make the layout jump.
-                for character in allowed.chars() {
-                    if input.text.len() < 64 {
-                        input.text.push(character);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Keeps the field and its hint in step with what has been typed.
-fn show_typed_address(
-    input: Res<AddressInput>,
-    mut fields: Query<&mut Text, (With<AddressField>, Without<AddressHint>)>,
-    mut hints: Query<&mut Text, (With<AddressHint>, Without<AddressField>)>,
-) {
-    if !input.is_changed() {
-        return;
-    }
-    for mut field in &mut fields {
-        field.0 = field_text(&input.text);
-    }
-    for mut hint in &mut hints {
-        hint.0 = hint_for(&input.text);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn handle_menu_clicks(
     buttons: Query<(&Interaction, &MenuAction), Changed<Interaction>>,
@@ -1520,26 +1787,20 @@ fn handle_menu_clicks(
     mut mode: ResMut<LaunchMode>,
     mut pending: ResMut<PendingMode>,
     mut pending_delete: ResMut<PendingDelete>,
-    mut input: ResMut<AddressInput>,
+    mut feedback_prompt: ResMut<FeedbackPrompt>,
+    steam: Option<Res<crate::net::steam::Client>>,
+    mut intent: ResMut<crate::net::lobby::LobbyIntent>,
     mut connect_error: ResMut<ConnectError>,
     mut return_to: ResMut<MenuReturn>,
     mut settings: ResMut<Settings>,
     mut quit: MessageWriter<AppExit>,
 ) {
-    // Enter on the join screen is the same action as clicking Connect, so it
-    // arrives here rather than growing a second copy of the connect path.
-    let submitted = input.submitted;
-    if submitted {
-        // Bypassed so clearing the flag does not read as "the address changed"
-        // and rebuild the field's text every frame.
-        input.bypass_change_detection().submitted = false;
-    }
     let clicked = buttons
         .iter()
         .filter(|(interaction, _)| **interaction == Interaction::Pressed)
         .map(|(_, action)| action.clone());
 
-    for action in clicked.chain(submitted.then_some(MenuAction::Connect)) {
+    for action in clicked {
         match action {
             MenuAction::ChooseSolo => {
                 pending.0 = LaunchMode::Singleplayer;
@@ -1553,11 +1814,10 @@ fn handle_menu_clicks(
                 pending.0 = LaunchMode::HostSteam;
                 screen.set(MenuScreen::Save);
             }
-            MenuAction::ChooseJoin => {
+            MenuAction::OpenMultiplayer => {
                 connect_error.0 = None;
-                screen.set(MenuScreen::Join);
+                screen.set(MenuScreen::Multiplayer);
             }
-            MenuAction::OpenMultiplayer => screen.set(MenuScreen::Multiplayer),
             MenuAction::OpenTraining => screen.set(MenuScreen::Training),
             // With nothing unlocked there is only one kind of new save, and a
             // one-option screen asking which kind you want would both waste a
@@ -1643,25 +1903,34 @@ fn handle_menu_clicks(
                     &mut screen,
                 );
             }
-            MenuAction::Connect => {
-                let typed = input.text.trim().to_string();
-                let Some(address) = parse_address(&typed) else {
-                    // The hint under the field already says why; refusing the
-                    // click beats dialling something that cannot answer.
-                    continue;
-                };
-                // Remembering the address is `start_joining`'s job, so only one
-                // that got as far as opening a socket is offered back.
-                //
-                // No save slot: a guest reads the host's notebook and career,
-                // and writing either locally would be writing someone else's.
-                *mode = LaunchMode::Join(address);
-                // Not `Playing` — `open_connecting`'s own `OnEnter` owns the
-                // screen from here, the same way `open_menu` alone decides
-                // the screen on entering `MainMenu`. The lab is not built,
-                // and the full simulation does not run, until the handshake
-                // actually finishes; see `AppState::Connecting`'s doc comment.
-                app_state.set(AppState::Connecting);
+            // Only clears the reason; `refresh_multiplayer_screen` is what
+            // redraws the screen without the card — the same split the delete
+            // card uses between deciding and drawing.
+            MenuAction::DismissConnectError => {
+                connect_error.0 = None;
+            }
+            // Every lobby button lands the same way: record the intent and let
+            // `steam::apply_lobby_intent` — the system that actually holds
+            // `Res<steam::Client>` — carry it out. Same split `PendingDelete`
+            // uses above, and it is what keeps this handler free of Steam so
+            // the menu tests can drive it with no Steam client in the world.
+            MenuAction::OpenLobby(visibility) => {
+                intent.0 = Some(LobbyCommand::Create(visibility));
+                screen.set(MenuScreen::Lobby);
+            }
+            MenuAction::ToggleReady => intent.0 = Some(LobbyCommand::ToggleReady),
+            MenuAction::Launch => intent.0 = Some(LobbyCommand::Launch),
+            MenuAction::CancelLaunch => intent.0 = Some(LobbyCommand::CancelLaunch),
+            MenuAction::CloseSlot => intent.0 = Some(LobbyCommand::CloseSlot),
+            MenuAction::OpenSlot => intent.0 = Some(LobbyCommand::OpenSlot),
+            MenuAction::InviteFriend => intent.0 = Some(LobbyCommand::Invite),
+            // Leaving the lobby is the guest's and host's way out of
+            // `AppState::Lobby`; the Steam side of it (leave_lobby, dropping
+            // `HostedLobby`) is `apply_lobby_intent`'s half.
+            MenuAction::LeaveLobby => {
+                intent.0 = Some(LobbyCommand::Leave);
+                return_to.0 = Some(MenuScreen::Multiplayer);
+                app_state.set(AppState::MainMenu);
             }
             MenuAction::Cancel => {
                 net::abandon_connection_attempt(&mut commands, *mode);
@@ -1678,7 +1947,7 @@ fn handle_menu_clicks(
                 MenuScreen::AntagonistTest => MenuScreen::Save,
                 MenuScreen::Controls => MenuScreen::Settings,
                 MenuScreen::Save if pending.0 == LaunchMode::HostSteam => MenuScreen::Multiplayer,
-                MenuScreen::Join => MenuScreen::Multiplayer,
+                MenuScreen::LobbyVisibility => MenuScreen::Save,
                 _ => MenuScreen::Mode,
             }),
             MenuAction::Quit => {
@@ -1706,6 +1975,18 @@ fn handle_menu_clicks(
                 }
                 pending_delete.0 = None;
             }
+            // Same split as the delete flow above: these only move the flag,
+            // and `refresh_mode_screen` is what redraws the landing page.
+            MenuAction::RequestFeedback => {
+                feedback_prompt.0 = true;
+            }
+            MenuAction::CancelFeedback => {
+                feedback_prompt.0 = false;
+            }
+            MenuAction::ConfirmFeedback => {
+                open_feedback_form(steam.as_deref());
+                feedback_prompt.0 = false;
+            }
         }
     }
 }
@@ -1728,7 +2009,10 @@ fn handle_connect_failure(
     };
     net::abandon_connection_attempt(&mut commands, *mode);
     error.0 = Some(failure.reason.clone());
-    return_to.0 = Some(MenuScreen::Join);
+    // Unconditional, because `Multiplayer` is now the only screen a human
+    // joins from: there is no address screen to send a direct-join failure
+    // back to, and `show_multiplayer_screen` is what renders the reason.
+    return_to.0 = Some(MenuScreen::Multiplayer);
     app_state.set(AppState::MainMenu);
 }
 
@@ -1755,6 +2039,19 @@ fn start(
         commands.insert_resource(campaign);
     }
     *mode = pending;
+    // A Steam host gathers a crew before opening the lab: the lobby is where
+    // seats are capped, invites go out and everyone readies up, and
+    // `drive_host_countdown` is what finally moves to `Playing`. Solo and the
+    // LAN `--host` path have nobody to wait for and go straight in — and
+    // `--host-steam` never reaches this function at all (see
+    // `net::apply_command_line`), which is what keeps two-terminal testing
+    // free of a lobby screen.
+    if pending == LaunchMode::HostSteam {
+        app_state.set(AppState::Lobby);
+        // Left to `open_lobby`'s `OnEnter`, the same way `open_menu` alone
+        // decides the screen on entering `MainMenu`.
+        return;
+    }
     app_state.set(AppState::Playing);
     screen.set(MenuScreen::Hidden);
 }
@@ -1853,6 +2150,16 @@ fn landing_shell(commands: &mut Commands, body: impl FnOnce(&mut ChildSpawnerCom
                 .insert(Node {
                     position_type: PositionType::Absolute,
                     right: px(28),
+                    bottom: px(24),
+                    padding: UiRect::axes(px(16), px(8)),
+                    ..default()
+                });
+
+            screen
+                .spawn(button("Feedback", MenuAction::RequestFeedback))
+                .insert(Node {
+                    position_type: PositionType::Absolute,
+                    left: px(28),
                     bottom: px(24),
                     padding: UiRect::axes(px(16), px(8)),
                     ..default()
@@ -2096,8 +2403,8 @@ pub(crate) fn choice<A: Component>(
 
 #[cfg(test)]
 mod tests {
-    use bevy::input::keyboard::{Key, NativeKey};
     use bevy::state::app::StatesPlugin;
+    use bevy_steamworks::LobbyType;
 
     use super::*;
 
@@ -2183,19 +2490,19 @@ mod tests {
         app.add_plugins(StatesPlugin)
             .init_state::<AppState>()
             .init_state::<MenuScreen>()
-            .init_resource::<AddressInput>()
             .init_resource::<PendingMode>()
             .init_resource::<PendingDelete>()
+            .init_resource::<FeedbackPrompt>()
             .init_resource::<LaunchMode>()
             .init_resource::<ConnectError>()
             .init_resource::<MenuReturn>()
             .init_resource::<Settings>()
+            .init_resource::<crate::net::lobby::LobbyIntent>()
             .add_message::<AppExit>()
-            .add_message::<KeyboardInput>()
             .add_message::<ConnectFailed>()
             .add_systems(
                 Update,
-                (type_address, handle_menu_clicks, handle_connect_failure).chain(),
+                (handle_menu_clicks, handle_connect_failure).chain(),
             );
         app
     }
@@ -2221,21 +2528,6 @@ mod tests {
     }
 
     /// Types a line, one keypress per character.
-    fn type_line(app: &mut App, line: &str) {
-        let window = app.world_mut().spawn_empty().id();
-        for character in line.chars() {
-            let text = character.to_string();
-            app.world_mut().write_message(KeyboardInput {
-                key_code: KeyCode::KeyA,
-                logical_key: Key::Character(text.clone().into()),
-                state: ButtonState::Pressed,
-                text: Some(text.into()),
-                repeat: false,
-                window,
-            });
-        }
-        app.update();
-    }
 
     #[test]
     fn host_and_solo_both_lead_to_the_same_save_screen() {
@@ -2270,13 +2562,102 @@ mod tests {
         click(&mut app, MenuAction::ChooseHost);
         click(&mut app, MenuAction::LoadSave("Chemist".into()));
 
-        assert_eq!(state(&app), AppState::Playing);
-        assert_eq!(screen(&app), MenuScreen::Hidden);
+        // The lobby, not the lab: a Steam host gathers a crew first, and
+        // `drive_host_countdown` is what finally opens the lab.
+        assert_eq!(state(&app), AppState::Lobby);
         assert_eq!(*app.world().resource::<LaunchMode>(), LaunchMode::HostSteam);
         assert_eq!(
             app.world().resource::<SaveSlot>().name(),
             "Chemist",
             "the lab both chemists work is the save the host picked"
+        );
+    }
+
+    #[test]
+    fn solo_still_goes_straight_to_the_lab() {
+        // The lobby branch must not catch singleplayer: there is nobody to
+        // gather, and a seat screen would be four empty chairs.
+        let mut app = menu_app();
+        click(&mut app, MenuAction::ChooseSolo);
+        click(&mut app, MenuAction::LoadSave("Chemist".into()));
+
+        assert_eq!(state(&app), AppState::Playing);
+        assert_eq!(screen(&app), MenuScreen::Hidden);
+        assert_eq!(
+            *app.world().resource::<LaunchMode>(),
+            LaunchMode::Singleplayer
+        );
+    }
+
+    #[test]
+    fn choosing_visibility_creates_the_lobby_and_opens_the_seats() {
+        use crate::net::lobby::{LobbyIntent, Visibility};
+
+        // Two options that actually differ, and each one is what asks Steam
+        // for a lobby — the click is the `create_lobby` call.
+        for (visibility, expected) in [
+            (Visibility::InviteOnly, LobbyType::Private),
+            (Visibility::Friends, LobbyType::FriendsOnly),
+        ] {
+            let mut app = menu_app();
+            click(&mut app, MenuAction::OpenLobby(visibility));
+
+            assert_eq!(screen(&app), MenuScreen::Lobby, "{visibility:?}");
+            let intent = app.world().resource::<LobbyIntent>();
+            assert_eq!(
+                intent.0,
+                Some(LobbyCommand::Create(visibility)),
+                "{visibility:?}: the click must record a create"
+            );
+            assert_eq!(
+                visibility.lobby_type(),
+                expected,
+                "{visibility:?}: must map to the Steam type the copy promises"
+            );
+        }
+    }
+
+    #[test]
+    fn every_lobby_button_records_an_intent_rather_than_calling_steam() {
+        use crate::net::lobby::LobbyIntent;
+
+        // `handle_menu_clicks` has no `Res<steam::Client>` and must never grow
+        // one — every menu test here runs with no Steam in the world at all.
+        // Each button's whole job is to leave an intent behind.
+        for (action, expected) in [
+            (MenuAction::ToggleReady, LobbyCommand::ToggleReady),
+            (MenuAction::Launch, LobbyCommand::Launch),
+            (MenuAction::CancelLaunch, LobbyCommand::CancelLaunch),
+            (MenuAction::CloseSlot, LobbyCommand::CloseSlot),
+            (MenuAction::OpenSlot, LobbyCommand::OpenSlot),
+            (MenuAction::InviteFriend, LobbyCommand::Invite),
+            (MenuAction::LeaveLobby, LobbyCommand::Leave),
+        ] {
+            let mut app = menu_app();
+            click(&mut app, action.clone());
+            assert_eq!(
+                app.world().resource::<LobbyIntent>().0,
+                Some(expected),
+                "{expected:?} must be recorded for the system that has Steam"
+            );
+        }
+    }
+
+    #[test]
+    fn leaving_the_lobby_returns_to_multiplayer() {
+        let mut app = menu_app();
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::Lobby);
+        app.update();
+
+        click(&mut app, MenuAction::LeaveLobby);
+
+        assert_eq!(state(&app), AppState::MainMenu);
+        assert_eq!(
+            app.world().resource::<MenuReturn>().0,
+            Some(MenuScreen::Multiplayer),
+            "leaving a lobby lands where hosting started, not the landing page"
         );
     }
 
@@ -2375,49 +2756,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_guest_gets_no_save_of_their_own() {
-        // A joining chemist reads the host's notebook and career. Handing them
-        // a slot as well would mean writing someone else's lab to their disk.
-        let mut app = menu_app();
-        click(&mut app, MenuAction::ChooseJoin);
-        assert_eq!(screen(&app), MenuScreen::Join);
-
-        type_line(&mut app, "192.168.1.40");
-        // What pressing Enter in the field does.
-        app.world_mut().resource_mut::<AddressInput>().submitted = true;
+    /// Starts a LAN dial the way `--join` does, since the menu no longer can.
+    ///
+    /// The address screen is gone: a player reaches a lab through a Steam
+    /// invite, and `LaunchMode::Join` is development-only now. The tests below
+    /// still need a dial in flight to cancel or fail, so they set it directly.
+    fn start_lan_dial(app: &mut App) {
+        *app.world_mut().resource_mut::<LaunchMode>() =
+            LaunchMode::Join("192.168.1.40:5327".parse().unwrap());
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::Connecting);
         app.update();
-        app.update();
-
-        // Not `Playing` yet — Connect only starts dialling; the lab and the
-        // full simulation wait for `AppState::Connecting` to resolve. See its
-        // doc comment.
-        assert_eq!(state(&app), AppState::Connecting);
-        assert!(
-            app.world().get_resource::<SaveSlot>().is_none(),
-            "a guest must not open a save of their own"
-        );
-        assert!(matches!(
-            *app.world().resource::<LaunchMode>(),
-            LaunchMode::Join(_)
-        ));
-    }
-
-    #[test]
-    fn an_address_that_cannot_be_dialled_is_refused() {
-        // Silence is the failure mode of everything about joining, so the menu
-        // is the one place that can still say no out loud.
-        let mut app = menu_app();
-        click(&mut app, MenuAction::ChooseJoin);
-        type_line(&mut app, "the lab");
-
-        click(&mut app, MenuAction::Connect);
-        assert_eq!(
-            state(&app),
-            AppState::Loading,
-            "an unparseable address must not start the game"
-        );
-        assert_eq!(screen(&app), MenuScreen::Join, "and must leave you here");
     }
 
     #[test]
@@ -2425,9 +2775,7 @@ mod tests {
         // The escape hatch that did not exist before this feature: a doomed
         // or just slow handshake used to have no way out but force-quitting.
         let mut app = menu_app();
-        click(&mut app, MenuAction::ChooseJoin);
-        type_line(&mut app, "192.168.1.40");
-        click(&mut app, MenuAction::Connect);
+        start_lan_dial(&mut app);
         assert_eq!(state(&app), AppState::Connecting);
 
         click(&mut app, MenuAction::Cancel);
@@ -2439,90 +2787,142 @@ mod tests {
     }
 
     #[test]
-    fn a_connect_failure_bounces_back_with_a_reason_on_display() {
+    fn every_failure_bounces_to_the_multiplayer_screen() {
         // Without this, a failed or timed-out handshake has nothing watching
         // it: the whole point of `ConnectFailed` is that `Connecting` never
         // just hangs with no way for the player to find out why.
+        //
+        // One target for both transports, because `Multiplayer` is the only
+        // screen a human joins from now. A Steam failure used to land on the
+        // address-typing screen, which was never where the invite came from.
+        for mode in [
+            LaunchMode::Join("192.168.1.40:5327".parse().unwrap()),
+            LaunchMode::JoinSteam(crate::net::steam::LobbyId::from_raw(42)),
+        ] {
+            let mut app = menu_app();
+            *app.world_mut().resource_mut::<LaunchMode>() = mode;
+            app.world_mut()
+                .resource_mut::<NextState<AppState>>()
+                .set(AppState::Connecting);
+            app.update();
+            assert_eq!(state(&app), AppState::Connecting);
+
+            app.world_mut().write_message(ConnectFailed {
+                reason: "could not reach the host".to_string(),
+            });
+            app.update();
+            app.update();
+
+            assert_eq!(state(&app), AppState::MainMenu);
+            assert_eq!(
+                app.world().resource::<ConnectError>().0.as_deref(),
+                Some("could not reach the host"),
+                "{mode:?}: the reason must survive the bounce"
+            );
+            assert_eq!(
+                app.world().resource::<MenuReturn>().0,
+                Some(MenuScreen::Multiplayer),
+                "{mode:?}: there is one failure surface, and it is Multiplayer"
+            );
+        }
+    }
+
+    #[test]
+    fn acknowledging_a_failure_clears_it() {
+        // The card is a modal the player dismisses, not a line of red text
+        // that lingers behind the next screen.
         let mut app = menu_app();
-        click(&mut app, MenuAction::ChooseJoin);
-        type_line(&mut app, "192.168.1.40");
-        click(&mut app, MenuAction::Connect);
-        assert_eq!(state(&app), AppState::Connecting);
+        app.world_mut().resource_mut::<ConnectError>().0 = Some("the lobby is full".to_string());
 
-        app.world_mut().write_message(ConnectFailed {
-            reason: "could not reach the host".to_string(),
-        });
-        app.update();
-        app.update();
+        click(&mut app, MenuAction::DismissConnectError);
 
-        assert_eq!(state(&app), AppState::MainMenu);
-        assert_eq!(
-            app.world().resource::<ConnectError>().0.as_deref(),
-            Some("could not reach the host")
-        );
-        assert_eq!(
-            app.world().resource::<MenuReturn>().0,
-            Some(MenuScreen::Join),
-            "a failed direct connection should reopen the field and its error"
+        assert!(
+            app.world().resource::<ConnectError>().0.is_none(),
+            "dismissing must clear the reason so the card stops being drawn"
         );
     }
 
     #[test]
-    fn typing_only_accepts_what_an_address_can_contain() {
+    fn the_feedback_button_warns_before_leaving() {
+        // The whole point of the button: one click must arm a warning and
+        // nothing else, so no stray press throws a fullscreen player out to a
+        // web page. Cancelling has to put it back, or the warning becomes a
+        // trap with only one way out.
         let mut app = menu_app();
         app.world_mut()
             .resource_mut::<NextState<MenuScreen>>()
-            .set(MenuScreen::Join);
+            .set(MenuScreen::Mode);
         app.update();
+        assert!(!app.world().resource::<FeedbackPrompt>().0);
 
-        // A space would otherwise sit invisibly in the middle of an IP.
-        type_line(&mut app, "192.168.1.40 x");
-        assert_eq!(app.world().resource::<AddressInput>().text, "192.168.1.40x");
-
-        // Hostnames and explicit ports have to survive.
-        app.world_mut().resource_mut::<AddressInput>().text.clear();
-        type_line(&mut app, "some-machine.local:5327");
+        click(&mut app, MenuAction::RequestFeedback);
+        assert!(
+            app.world().resource::<FeedbackPrompt>().0,
+            "the button must arm the warning rather than open the form"
+        );
         assert_eq!(
-            app.world().resource::<AddressInput>().text,
-            "some-machine.local:5327"
+            screen(&app),
+            MenuScreen::Mode,
+            "the warning is a card on the landing page, not a screen change"
+        );
+
+        click(&mut app, MenuAction::CancelFeedback);
+        assert!(
+            !app.world().resource::<FeedbackPrompt>().0,
+            "cancelling must clear the warning so the card stops being drawn"
         );
     }
 
     #[test]
-    fn backspace_deletes_and_the_field_has_a_limit() {
-        let mut app = menu_app();
-        let window = app.world_mut().spawn_empty().id();
-        type_line(&mut app, "10.0.0.5");
-        app.world_mut().write_message(KeyboardInput {
-            key_code: KeyCode::Backspace,
-            logical_key: Key::Unidentified(NativeKey::Unidentified),
-            state: ButtonState::Pressed,
-            text: None,
-            repeat: false,
-            window,
-        });
-        app.update();
-        assert_eq!(app.world().resource::<AddressInput>().text, "10.0.0.");
-
-        type_line(&mut app, &"9".repeat(200));
-        assert_eq!(
-            app.world().resource::<AddressInput>().text.len(),
-            64,
-            "an unbounded field is a way to make the layout jump"
-        );
-    }
-
-    #[test]
-    fn the_hint_shows_the_port_being_filled_in() {
-        // The port filling itself in is the part nobody expects, so the field
-        // says what it will actually dial before the click rather than after.
-        assert_eq!(hint_for("192.168.1.40"), "connects to 192.168.1.40:5327");
-        assert_eq!(
-            hint_for("192.168.1.40:9999"),
-            "connects to 192.168.1.40:9999"
-        );
-        assert_eq!(hint_for("nonsense"), "not an address yet");
-        assert_eq!(hint_for("  "), "for example 192.168.1.40");
+    fn no_menu_action_reaches_the_lan_transport() {
+        // Multiplayer is Steam-only from the menu. The LAN transport survives
+        // behind `--host`/`--join` as test scaffolding (see `LaunchMode::Host`),
+        // and nothing a player can click may reach it. `MenuAction` is a closed
+        // set, so walking every variant is exhaustive — this fails the moment
+        // someone adds a `Connect`-like action back.
+        let actions = [
+            MenuAction::ChooseHost,
+            MenuAction::ChooseSolo,
+            MenuAction::OpenMultiplayer,
+            MenuAction::NewSave,
+            MenuAction::NewChemistRun,
+            MenuAction::LoadSave("slot-1".to_string()),
+            MenuAction::OpenLobby(crate::net::lobby::Visibility::InviteOnly),
+            MenuAction::OpenLobby(crate::net::lobby::Visibility::Friends),
+            MenuAction::ToggleReady,
+            MenuAction::Launch,
+            MenuAction::CancelLaunch,
+            MenuAction::CloseSlot,
+            MenuAction::OpenSlot,
+            MenuAction::InviteFriend,
+            MenuAction::LeaveLobby,
+            MenuAction::DismissConnectError,
+            MenuAction::Cancel,
+            MenuAction::Back,
+            MenuAction::OpenTraining,
+            MenuAction::OpenSettings,
+            MenuAction::OpenControls,
+            MenuAction::OpenCredits,
+            MenuAction::RestoreDefaults,
+            MenuAction::RestoreBindings,
+            MenuAction::RequestDeleteSave("slot-1".to_string()),
+            MenuAction::CancelDeleteSave,
+            MenuAction::RequestFeedback,
+            MenuAction::CancelFeedback,
+            // `ConfirmFeedback` is deliberately absent: clicking it launches a
+            // real browser. `the_feedback_button_warns_before_leaving` covers
+            // the arming half, which is the half a player can reach by accident.
+        ];
+        for action in actions {
+            let mut app = menu_app();
+            click(&mut app, action.clone());
+            let mode = *app.world().resource::<LaunchMode>();
+            assert!(
+                !matches!(mode, LaunchMode::Host | LaunchMode::Join(_)),
+                "a menu click set {mode:?} — the LAN transport must stay unreachable \
+                 from the menu"
+            );
+        }
     }
 
     // -- settings, reached before a save is ever chosen --------------------

@@ -51,6 +51,8 @@ use std::sync::mpsc::Receiver;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use bevy::ecs::system::Local;
+
 use bevy::prelude::*;
 use bevy_renet2::steam::{
     AccessPermission, SteamClientTransport, SteamServerConfig, SteamServerTransport,
@@ -58,10 +60,10 @@ use bevy_renet2::steam::{
 use bevy_replicon::prelude::{ClientState, RepliconChannels};
 use bevy_replicon_renet2::renet2::{ConnectionConfig, DisconnectReason, RenetClient, RenetServer};
 use bevy_replicon_renet2::{RenetChannelsExt, RepliconRenetPlugins};
-use bevy_steamworks::{CallbackResult, LobbyType, SResult, SteamId, SteamworksEvent};
+use bevy_steamworks::{CallbackResult, SResult, SteamId, SteamworksEvent};
 pub use bevy_steamworks::{Client, LobbyId};
 
-use super::{hosting_steam, joining_steam, ConnectFailed};
+use super::{hosting_steam, joining_steam, lobby, ConnectFailed};
 use crate::AppState;
 
 /// Valve's App ID for this game, from the Steamworks partner dashboard.
@@ -76,18 +78,17 @@ pub const STEAM_APP_ID: u32 = 5_103_230;
 ///
 /// Steam's lobby count includes its owner; the transport's client count does
 /// not. Keeping both names prevents an off-by-one fifth chemist.
-pub(super) const LOBBY_CAPACITY: usize = 4;
+pub const LOBBY_CAPACITY: usize = 4;
 pub(super) const MAX_REMOTE_CLIENTS: usize = super::MAX_REMOTE_CLIENTS;
 const _: () = assert!(MAX_REMOTE_CLIENTS + 1 == LOBBY_CAPACITY);
 const PROTOCOL_LOBBY_KEY: &str = "chem_protocol";
 
 /// The lobby currently being hosted, once Steam has actually created it.
 ///
-/// Exists mainly so a future "invite via Steam" button has something to
-/// pass to [`invite_friend`] — Steam already surfaces the active lobby to
-/// friends through its own overlay/friends-list UI without one, so nothing
-/// reads this yet.
-#[allow(dead_code)]
+/// Read by the pre-game lobby screen (which needs somewhere to send an
+/// invite, a member list to draw, and room data to write) and by
+/// [`serve_existing_lobby`], which turns an already-open lobby into a served
+/// lab rather than creating a second one.
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct HostedLobby(pub LobbyId);
 
@@ -113,7 +114,7 @@ struct PendingLobbyJoin(Mutex<Receiver<Result<LobbyId, ()>>>);
 /// permanently eating one of the host's four seats, and advertising them to
 /// friends as being in a lab they walked out of.
 #[derive(Resource, Clone, Copy, Debug)]
-struct JoinedLobby(LobbyId);
+pub struct JoinedLobby(pub LobbyId);
 
 /// How many times to dial the host before giving up.
 ///
@@ -197,6 +198,35 @@ impl Plugin for SteamPlugin {
             .add_systems(
                 OnEnter(AppState::Playing),
                 start_hosting_steam.run_if(hosting_steam),
+            )
+            // Retried each frame rather than once on enter: `--host-steam`
+            // reaches `Playing` before `create_lobby`'s callback returns, so
+            // there is no lobby to serve yet on the first frame.
+            .add_systems(
+                Update,
+                serve_existing_lobby
+                    .run_if(in_state(AppState::Playing))
+                    .run_if(hosting_steam)
+                    .run_if(resource_exists::<HostedLobby>),
+            )
+            // The pre-game crew screen. Ordered: carry out the click, re-read
+            // Steam, then act on what it says — so a ready flag set this frame
+            // is visible to the countdown in the same frame.
+            .add_systems(
+                Update,
+                (
+                    apply_lobby_intent,
+                    poll_lobby_view,
+                    drive_host_countdown
+                        .run_if(resource_exists::<HostedLobby>)
+                        .run_if(resource_exists::<lobby::LobbyView>)
+                        .run_if(resource_exists::<lobby::LobbySettings>),
+                    (follow_host_launch, notice_host_left)
+                        .run_if(resource_exists::<JoinedLobby>)
+                        .run_if(resource_exists::<lobby::LobbyView>),
+                )
+                    .chain()
+                    .run_if(in_state(AppState::Lobby)),
             )
             // A joining process stops at `AppState::Connecting` — see its doc
             // comment on `AppState` — instead of running the full simulation
@@ -373,10 +403,19 @@ fn prewarm_relay_network(client: Res<Client>) {
     client.networking_utils().init_relay_network_access();
 }
 
-fn start_hosting_steam(client: Res<Client>, mut commands: Commands) {
+/// Opens a lobby for the pre-game crew screen, at the chosen visibility.
+///
+/// Split out of the old `start_hosting_steam`, which both created the lobby
+/// *and* built the transport in one breath. Those are now two moments: a lobby
+/// exists while the host is still gathering people in `AppState::Lobby`, and
+/// [`serve_existing_lobby`] turns it into a served lab on the way into
+/// `Playing`. `create_lobby` still asks for [`LOBBY_CAPACITY`] regardless of
+/// the host's chosen cap — a narrower cap is our own `open_slots` key, because
+/// steamworks exposes no setter for Steam's member limit.
+fn create_pregame_lobby(commands: &mut Commands, client: &Client, visibility: lobby::Visibility) {
     let (tx, rx) = std::sync::mpsc::channel();
     client.matchmaking().create_lobby(
-        LobbyType::FriendsOnly,
+        visibility.lobby_type(),
         LOBBY_CAPACITY as u32,
         move |result| {
             // The receiver may already be gone if the app is shutting down;
@@ -385,14 +424,38 @@ fn start_hosting_steam(client: Res<Client>, mut commands: Commands) {
         },
     );
     commands.insert_resource(PendingLobbyCreation(Mutex::new(rx)));
-    info!("opening a Steam lobby...");
+    info!("opening a Steam lobby ({visibility:?})...");
 }
 
+/// Hosting from the command line, where there is no lobby screen to pass
+/// through.
+///
+/// `--host-steam` exists for testing and skips the menu entirely, so it has
+/// nobody to gather and no visibility to choose; it opens a friends-only lobby
+/// and [`serve_existing_lobby`] picks it up the moment the lobby lands. A host
+/// who came through the menu already has a lobby by now, so this does nothing.
+fn start_hosting_steam(
+    client: Res<Client>,
+    mut commands: Commands,
+    hosted: Option<Res<HostedLobby>>,
+    pending: Option<Res<PendingLobbyCreation>>,
+) {
+    if hosted.is_some() || pending.is_some() {
+        return;
+    }
+    create_pregame_lobby(&mut commands, &client, lobby::Visibility::Friends);
+}
+
+/// Publishes the lobby's data once Steam has actually created it.
+///
+/// Only matchmaking state here — no transport. The compatibility fingerprint
+/// has to be published before anyone can join (`poll_lobby_join` refuses a
+/// lobby without it), and `open_slots`/`state` are what the crew screen and a
+/// joining guest read.
 fn poll_lobby_creation(
     mut commands: Commands,
     pending: Res<PendingLobbyCreation>,
     client: Res<Client>,
-    channels: Res<RepliconChannels>,
 ) {
     let Ok(result) = pending.0.lock().unwrap().try_recv() else {
         return;
@@ -407,6 +470,42 @@ fn poll_lobby_creation(
         }
     };
 
+    let protocol = format!("{:016x}", super::PROTOCOL_ID);
+    if !client
+        .matchmaking()
+        .set_lobby_data(lobby, PROTOCOL_LOBBY_KEY, &protocol)
+    {
+        error!("could not publish the chemistry protocol for Steam lobby {lobby:?}");
+        client.matchmaking().leave_lobby(lobby);
+        return;
+    }
+    let matchmaking = client.matchmaking();
+    matchmaking.set_lobby_data(lobby, lobby::OPEN_SLOTS_KEY, &LOBBY_CAPACITY.to_string());
+    matchmaking.set_lobby_data(lobby, lobby::STATE_KEY, lobby::STATE_LOBBY);
+    commands.insert_resource(HostedLobby(lobby));
+    commands.init_resource::<lobby::LobbySettings>();
+    info!("Steam lobby {lobby:?} open — invite a friend");
+}
+
+/// Turns the already-open lobby into a served lab.
+///
+/// The second half of what `poll_lobby_creation` used to do in one go. Runs on
+/// `OnEnter(AppState::Playing)` for a Steam host, whether they came through the
+/// crew screen or straight from `--host-steam`, and is what adds the transport
+/// rather than creating a second lobby. Retried each frame until the lobby
+/// exists, because `--host-steam` reaches `Playing` before `create_lobby`'s
+/// callback has come back.
+fn serve_existing_lobby(
+    mut commands: Commands,
+    client: Res<Client>,
+    channels: Res<RepliconChannels>,
+    hosted: Res<HostedLobby>,
+    server: Option<Res<RenetServer>>,
+) {
+    if server.is_some() {
+        return;
+    }
+    let lobby = hosted.0;
     let server = RenetServer::new(ConnectionConfig::from_channels(
         channels.server_configs(),
         channels.client_configs(),
@@ -414,28 +513,331 @@ fn poll_lobby_creation(
     let config = SteamServerConfig {
         max_clients: MAX_REMOTE_CLIENTS,
         // Only players who are in the lobby can open a connection, so an
-        // invite (or a future in-app lobby list) is what actually gates who
-        // can join — nobody can dial in from outside it.
+        // invite is what actually gates who can join — nobody can dial in
+        // from outside it.
         access_permission: AccessPermission::InLobby(lobby),
     };
     match SteamServerTransport::new(&client, config) {
         Ok(transport) => {
-            let protocol = format!("{:016x}", super::PROTOCOL_ID);
-            if !client
+            // The lab is open now, so a guest who was waiting in the crew
+            // screen knows to dial, and `poll_lobby_join` lets late joiners in.
+            client
                 .matchmaking()
-                .set_lobby_data(lobby, PROTOCOL_LOBBY_KEY, &protocol)
-            {
-                error!("could not publish the chemistry protocol for Steam lobby {lobby:?}");
-                client.matchmaking().leave_lobby(lobby);
-                return;
-            }
+                .set_lobby_data(lobby, lobby::STATE_KEY, lobby::STATE_PLAYING);
             commands.insert_resource(server);
             commands.insert_resource(transport);
-            commands.insert_resource(HostedLobby(lobby));
-            info!("lab open — Steam lobby {lobby:?}; invite a friend from the Steam overlay");
+            info!("lab open — serving Steam lobby {lobby:?}");
         }
         Err(e) => error!("could not start the Steam transport: {e:?}"),
     }
+}
+
+/// Carries out whatever the player pressed on the crew screen.
+///
+/// The half of the split that holds `Res<Client>`; `menu::handle_menu_clicks`
+/// only records the intent. Every Steam call the lobby makes is here, which is
+/// why the menu stays testable with no Steam in the world.
+#[allow(clippy::too_many_arguments)]
+fn apply_lobby_intent(
+    mut commands: Commands,
+    client: Res<Client>,
+    time: Res<Time<Real>>,
+    mut intent: ResMut<lobby::LobbyIntent>,
+    mut settings: Option<ResMut<lobby::LobbySettings>>,
+    view: Option<Res<lobby::LobbyView>>,
+    hosted: Option<Res<HostedLobby>>,
+    joined: Option<Res<JoinedLobby>>,
+) {
+    let Some(command) = intent.0.take() else {
+        return;
+    };
+    // Whichever lobby this process is in: a host's own, or one it joined.
+    let i_am_host = hosted.is_some();
+    let lobby = hosted.map(|hosted| hosted.0).or(joined.map(|j| j.0));
+    let matchmaking = client.matchmaking();
+
+    match command {
+        lobby::LobbyCommand::Create(visibility) => {
+            if lobby.is_none() {
+                create_pregame_lobby(&mut commands, &client, visibility);
+            }
+        }
+        lobby::LobbyCommand::ToggleReady => {
+            let Some(lobby) = lobby else { return };
+            // Per-member data, so a guest writes their own flag without
+            // needing to be the owner. The host's poll is what notices.
+            let ready = view.as_ref().is_some_and(|view| view.i_am_ready);
+            matchmaking.set_lobby_member_data(
+                lobby,
+                lobby::READY_KEY,
+                if ready { "" } else { lobby::READY_YES },
+            );
+        }
+        lobby::LobbyCommand::Launch => {
+            let Some(lobby) = lobby else { return };
+            let Some(settings) = settings.as_mut() else {
+                return;
+            };
+            // Re-checked here rather than trusted to the button's tone: a
+            // synthetic activation or a stale frame must not launch a lobby
+            // whose crew stopped being ready.
+            if !view.as_ref().is_some_and(|view| view.can_launch()) {
+                return;
+            }
+            settings.launch_at = Some(time.elapsed());
+            matchmaking.set_lobby_data(
+                lobby,
+                lobby::LAUNCH_AT_KEY,
+                &time.elapsed().as_millis().to_string(),
+            );
+            info!("launching in {}s", lobby::LAUNCH_COUNTDOWN.as_secs());
+        }
+        lobby::LobbyCommand::CancelLaunch => {
+            let Some(lobby) = lobby else { return };
+            if let Some(settings) = settings.as_mut() {
+                settings.launch_at = None;
+            }
+            matchmaking.delete_lobby_data(lobby, lobby::LAUNCH_AT_KEY);
+            info!("launch cancelled");
+        }
+        lobby::LobbyCommand::CloseSlot | lobby::LobbyCommand::OpenSlot => {
+            let Some(lobby) = lobby else { return };
+            let Some(settings) = settings.as_mut() else {
+                return;
+            };
+            let occupied = view.as_ref().map(|view| view.occupied()).unwrap_or(1);
+            let open_slots = match command {
+                lobby::LobbyCommand::CloseSlot
+                    if lobby::can_close(occupied, settings.open_slots) =>
+                {
+                    settings.open_slots - 1
+                }
+                lobby::LobbyCommand::OpenSlot if lobby::can_open(settings.open_slots) => {
+                    settings.open_slots + 1
+                }
+                // The button should not have been live; nothing to do.
+                _ => return,
+            };
+            settings.open_slots = open_slots;
+            matchmaking.set_lobby_data(lobby, lobby::OPEN_SLOTS_KEY, &open_slots.to_string());
+        }
+        lobby::LobbyCommand::Invite => {
+            let Some(lobby) = lobby else { return };
+            // Friends-scoped, not owner-scoped, so a guest can invite too.
+            invite_friend(&client, lobby);
+        }
+        lobby::LobbyCommand::Leave => {
+            // The host's lobby and a guest's membership unwind through the
+            // same two helpers the session teardown already uses, so there is
+            // one place that knows how to let go of each.
+            if i_am_host {
+                close_host(&mut commands);
+            } else {
+                abandon_join(&mut commands);
+            }
+            commands.remove_resource::<lobby::LobbyView>();
+            commands.remove_resource::<lobby::LobbySettings>();
+        }
+    }
+}
+
+/// Reads the lobby out of Steam into [`lobby::LobbyView`] for the UI.
+///
+/// Polls rather than reacting to `LobbyDataUpdate`: that callback only says
+/// "something in this lobby changed", so reacting to it still means re-reading
+/// everything, and a missed callback would leave the screen stale forever.
+/// Four members times a couple of string reads per frame is nothing, and the
+/// `PartialEq` compare below is what keeps the *screen* from being rebuilt
+/// unless something really moved.
+#[allow(clippy::too_many_arguments)]
+fn poll_lobby_view(
+    mut commands: Commands,
+    client: Res<Client>,
+    time: Res<Time<Real>>,
+    hosted: Option<Res<HostedLobby>>,
+    joined: Option<Res<JoinedLobby>>,
+    settings: Option<Res<lobby::LobbySettings>>,
+    existing: Option<ResMut<lobby::LobbyView>>,
+    mut first_seen: Local<Option<Duration>>,
+) {
+    let Some(lobby) = hosted.map(|hosted| hosted.0).or(joined.map(|j| j.0)) else {
+        return;
+    };
+    let matchmaking = client.matchmaking();
+    let me = client.user().steam_id();
+    let host = matchmaking.lobby_owner(lobby);
+
+    let members: Vec<(SteamId, bool)> = matchmaking
+        .lobby_members(lobby)
+        .into_iter()
+        .map(|member| {
+            let ready = matchmaking
+                .get_lobby_member_data(lobby, member, lobby::READY_KEY)
+                .is_some_and(|value| value == lobby::READY_YES);
+            (member, ready)
+        })
+        .collect();
+
+    let open_slots = matchmaking
+        .lobby_data(lobby, lobby::OPEN_SLOTS_KEY)
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(LOBBY_CAPACITY);
+    let launched = matchmaking
+        .lobby_data(lobby, lobby::STATE_KEY)
+        .is_some_and(|state| state == lobby::STATE_PLAYING);
+
+    // A guest measures the countdown from when *it* first saw `launch_at`,
+    // because the host's clock is not this process's clock. The host uses its
+    // own recorded instant, which is the one that actually fires.
+    let countdown = if matchmaking
+        .lobby_data(lobby, lobby::LAUNCH_AT_KEY)
+        .is_some()
+    {
+        let started = settings
+            .as_ref()
+            .and_then(|settings| settings.launch_at)
+            .unwrap_or_else(|| *first_seen.get_or_insert(time.elapsed()));
+        lobby::remaining(started, time.elapsed())
+    } else {
+        *first_seen = None;
+        None
+    };
+
+    let view = lobby::LobbyView {
+        slots: lobby::slots(&members, host, open_slots),
+        open_slots,
+        i_am_host: me == host,
+        i_am_ready: members
+            .iter()
+            .any(|(member, ready)| *member == me && *ready),
+        countdown,
+        launched,
+        // Steam hands ownership to somebody else when an owner leaves, so a
+        // lobby that no longer lists its host at all is one whose host quit.
+        host_left: !members.iter().any(|(member, _)| *member == host),
+    };
+
+    match existing {
+        // Only mark it changed when something really changed, or the screen
+        // would be despawned and rebuilt every frame.
+        Some(existing) if *existing == view => {}
+        Some(mut existing) => *existing = view,
+        None => commands.insert_resource(view),
+    }
+}
+
+/// The host's countdown, and the moment it opens the lab.
+///
+/// Host-authoritative: `set_lobby_data` is owner-only, so there is exactly one
+/// writer of the decision and no ordering question. A guest un-readying is
+/// noticed here, not acted on there.
+fn drive_host_countdown(
+    client: Res<Client>,
+    // `Time<Real>`, not `Time<Virtual>`: `--speed` scales the simulation and
+    // must not make a lobby countdown finish early.
+    time: Res<Time<Real>>,
+    hosted: Res<HostedLobby>,
+    view: Res<lobby::LobbyView>,
+    mut settings: ResMut<lobby::LobbySettings>,
+    mut app_state: ResMut<NextState<AppState>>,
+    mut screen: ResMut<NextState<crate::menu::MenuScreen>>,
+) {
+    let lobby = hosted.0;
+    let matchmaking = client.matchmaking();
+
+    // Steam admits members up to the lobby's own capacity, so closing seats
+    // has to stop the door as well as grey out a row. Only on change, so this
+    // is not an FFI call every frame.
+    let joinable = lobby::has_room(view.occupied(), settings.open_slots);
+    if joinable != settings.joinable {
+        matchmaking.set_lobby_joinable(lobby, joinable);
+        settings.joinable = joinable;
+    }
+
+    let Some(started) = settings.launch_at else {
+        return;
+    };
+    // Somebody took their ready back — the countdown stops for everyone,
+    // which is the whole point of it being three seconds rather than none.
+    if !view.can_launch() && view.countdown.is_some() {
+        let still_ready = view.slots.iter().any(|slot| {
+            matches!(
+                slot,
+                lobby::Slot::Filled {
+                    host: false,
+                    ready: true,
+                    ..
+                }
+            )
+        });
+        if !still_ready || view.occupied() <= 1 {
+            settings.launch_at = None;
+            matchmaking.delete_lobby_data(lobby, lobby::LAUNCH_AT_KEY);
+            info!("launch cancelled — the crew is no longer ready");
+            return;
+        }
+    }
+
+    if lobby::remaining(started, time.elapsed()).is_none() {
+        settings.launch_at = None;
+        matchmaking.delete_lobby_data(lobby, lobby::LAUNCH_AT_KEY);
+        // `serve_existing_lobby` builds the transport on the way in and
+        // publishes `state=playing`, which is what tells the guests to dial.
+        app_state.set(AppState::Playing);
+        screen.set(crate::menu::MenuScreen::Hidden);
+    }
+}
+
+/// A guest follows the host out of the lobby and into the lab.
+///
+/// Sets up the ordinary join: `AppState::Connecting` runs
+/// `start_joining_steam` -> `poll_lobby_join` -> `dial_host` exactly as an
+/// invite-accepted join does, so nothing new synchronises the hand-off. The
+/// host-builds-transport-before-guest-dials gap is already covered by
+/// [`JOIN_ATTEMPTS`], which exists for precisely this race.
+fn follow_host_launch(
+    // Optional, and `notice_host_left` is why: it removes `LobbyView` when the
+    // host walks away, and a run condition checked before the chain started
+    // would still let this run in the same frame against a resource that is
+    // already gone.
+    view: Option<Res<lobby::LobbyView>>,
+    // Optional too: `notice_host_left` -> `abandon_join` removes this, and the
+    // chain's run condition was evaluated before that happened.
+    joined: Option<Res<JoinedLobby>>,
+    mut mode: ResMut<super::LaunchMode>,
+    mut app_state: ResMut<NextState<AppState>>,
+) {
+    let (Some(view), Some(joined)) = (view, joined) else {
+        return;
+    };
+    if view.i_am_host || !view.launched {
+        return;
+    }
+    info!("the host opened the lab — joining");
+    *mode = super::LaunchMode::JoinSteam(joined.0);
+    app_state.set(AppState::Connecting);
+}
+
+/// Tells a guest their host walked away, rather than leaving them waiting.
+fn notice_host_left(
+    mut commands: Commands,
+    // Optional for the same reason as above: this system removes the resource
+    // it reads, so a second run before the next poll must be a no-op.
+    view: Option<Res<lobby::LobbyView>>,
+    mut failed: MessageWriter<ConnectFailed>,
+    mut app_state: ResMut<NextState<AppState>>,
+) {
+    let Some(view) = view else { return };
+    if view.i_am_host || !view.host_left || view.launched {
+        return;
+    }
+    warn!("the host left the lobby");
+    abandon_join(&mut commands);
+    commands.remove_resource::<lobby::LobbyView>();
+    failed.write(ConnectFailed {
+        reason: "the host left the lobby".to_string(),
+    });
+    app_state.set(AppState::MainMenu);
 }
 
 /// Reacts to a Steam overlay invite being accepted.
@@ -465,13 +867,20 @@ fn handle_lobby_join_requested(
             continue;
         };
 
-        // Refused mid-game, because there is no way back out of a running
-        // lab: nothing in this project has an `OnExit(AppState::Playing)`,
-        // so the machines, glassware, HUD and camera would all still be
-        // standing when `OnEnter(Playing)` built the host's replicated set
-        // on top of them. Worse, a `HostSteam` process would be holding a
-        // `RenetServer` while acquiring a `RenetClient`, which is the
-        // replication loop replicon warns about by name.
+        // Refused mid-game — but not for the reason this comment used to
+        // give. There *is* an `OnExit(AppState::Playing)` now, in about twenty
+        // places (`net::close_session_transport`, `session::clear_session_
+        // state`, every `until_we_leave_the_lab()`), so teardown is real.
+        //
+        // The live problem is ordering: this handler sets `LaunchMode::
+        // JoinSteam` and `AppState::Connecting` in the same frame, and
+        // `close_session_transport` matches on `*mode` when the exit runs — so
+        // it would read the *new* mode, try to tear down a `RenetClient` that
+        // does not exist, and leave the old `RenetServer` listening. Serving
+        // a lab and dialling one at the same time is the replication loop
+        // replicon warns about by name. Making lab-to-lab hopping work means
+        // sequencing teardown-then-dial across two transitions, which is its
+        // own change; every other way into a lab already works.
         if *current.get() == AppState::Playing {
             warn!(
                 "ignoring a Steam invite to lobby {:?}: already in a lab — \
@@ -556,6 +965,7 @@ fn poll_lobby_join(
     client: Res<Client>,
     channels: Res<RepliconChannels>,
     time: Res<Time<Real>>,
+    mut app_state: ResMut<NextState<AppState>>,
     mut failed: MessageWriter<ConnectFailed>,
 ) {
     let Ok(result) = pending.0.lock().unwrap().try_recv() else {
@@ -589,8 +999,48 @@ fn poll_lobby_join(
         return;
     }
 
+    // The host's own cap, which Steam knows nothing about: `create_lobby`
+    // always asks for the full four, and steamworks exposes no setter for
+    // Steam's member limit, so a closed seat is our `open_slots` key. Checked
+    // after Steam already admitted us, hence the -1 for our own membership.
+    // This is where "the lobby is full" reaches a player, and it covers a late
+    // join into a running lab as much as a pre-game one.
+    let open_slots = client
+        .matchmaking()
+        .lobby_data(lobby, lobby::OPEN_SLOTS_KEY)
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(LOBBY_CAPACITY);
+    let occupied = client
+        .matchmaking()
+        .lobby_member_count(lobby)
+        .saturating_sub(1);
+    if !lobby::has_room(occupied, open_slots) {
+        client.matchmaking().leave_lobby(lobby);
+        error!("refusing Steam lobby {lobby:?}: it is full");
+        failed.write(ConnectFailed {
+            reason: "the lobby is full".to_string(),
+        });
+        return;
+    }
+
     let host = client.matchmaking().lobby_owner(lobby);
     commands.insert_resource(JoinedLobby(lobby));
+
+    // The host has not opened the lab yet, so there is nothing to dial: wait
+    // in the crew screen with everyone else and ready up. `follow_host_launch`
+    // dials the moment `state` flips to `playing`. A lab already running skips
+    // this entirely, which is what keeps late joining a straight dial.
+    let in_pregame = client
+        .matchmaking()
+        .lobby_data(lobby, lobby::STATE_KEY)
+        .as_deref()
+        == Some(lobby::STATE_LOBBY);
+    if in_pregame {
+        info!("joined Steam lobby {lobby:?} — waiting for the host to launch");
+        app_state.set(AppState::Lobby);
+        return;
+    }
+
     commands.insert_resource(SteamJoinAttempt {
         lobby,
         host,
@@ -786,12 +1236,120 @@ mod tests {
         assert_eq!(state(&app), AppState::Connecting);
     }
 
+    /// Drives `follow_host_launch`/`notice_host_left` with no Steam at all.
+    ///
+    /// Possible because both read only a hand-buildable `LobbyView` and
+    /// `JoinedLobby` — the same trick that makes the invite-timing tests above
+    /// work without a Steam client.
+    fn guest_app(view: lobby::LobbyView) -> App {
+        let mut app = App::new();
+        app.add_plugins(StatesPlugin)
+            .init_state::<AppState>()
+            .init_resource::<LaunchMode>()
+            .add_message::<ConnectFailed>()
+            .insert_resource(view)
+            .insert_resource(JoinedLobby(LobbyId::from_raw(LOBBY)))
+            .add_systems(Update, (follow_host_launch, notice_host_left));
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::Lobby);
+        app.update();
+        app
+    }
+
+    fn crew(host_ready: bool, guest_ready: bool) -> [lobby::Slot; LOBBY_CAPACITY] {
+        lobby::slots(
+            &[
+                (SteamId::from_raw(1), host_ready),
+                (SteamId::from_raw(2), guest_ready),
+            ],
+            SteamId::from_raw(1),
+            LOBBY_CAPACITY,
+        )
+    }
+
+    #[test]
+    fn a_guest_follows_the_host_into_the_game() {
+        // The whole pre-game hand-off: the host published `state=playing`, so
+        // the guest dials through the ordinary `Connecting` path rather than
+        // needing any new synchronisation.
+        let mut app = guest_app(lobby::LobbyView {
+            slots: crew(false, true),
+            launched: true,
+            ..default()
+        });
+        app.update();
+
+        assert_eq!(
+            *app.world().resource::<LaunchMode>(),
+            LaunchMode::JoinSteam(LobbyId::from_raw(LOBBY)),
+            "the guest must dial the lobby it is already in"
+        );
+        assert_eq!(state(&app), AppState::Connecting);
+    }
+
+    #[test]
+    fn a_guest_waits_while_the_host_is_still_gathering() {
+        // Nothing to dial until the host launches, so the guest must stay in
+        // the crew screen rather than timing out against a lab that is not up.
+        let mut app = guest_app(lobby::LobbyView {
+            slots: crew(false, true),
+            launched: false,
+            ..default()
+        });
+        app.update();
+
+        assert_eq!(state(&app), AppState::Lobby);
+        assert_eq!(
+            *app.world().resource::<LaunchMode>(),
+            LaunchMode::Singleplayer,
+            "no dial should have been set up yet"
+        );
+    }
+
+    /// Replaces the deleted `menu::a_guest_gets_no_save_of_their_own`, which
+    /// used the address screen. Same invariant, on the path that carries it
+    /// now: a guest reads the host's notebook and career, so handing them a
+    /// slot would mean writing someone else's lab to their disk.
+    #[test]
+    fn a_guest_following_the_host_opens_no_save_of_their_own() {
+        let mut app = guest_app(lobby::LobbyView {
+            slots: crew(false, true),
+            launched: true,
+            ..default()
+        });
+        app.update();
+
+        assert_eq!(state(&app), AppState::Connecting);
+        assert!(
+            app.world().get_resource::<crate::saves::SaveSlot>().is_none(),
+            "a guest must not open a save of their own"
+        );
+    }
+
+    #[test]
+    fn a_guest_whose_host_walks_away_is_told_rather_than_left_waiting() {
+        // The lobby outlives its owner in Steam's model, so a guest can sit in
+        // a lobby whose host quit. Silence is the failure mode this whole
+        // module has been punished for before.
+        let mut app = guest_app(lobby::LobbyView {
+            slots: crew(false, true),
+            host_left: true,
+            ..default()
+        });
+        app.update();
+
+        assert_eq!(state(&app), AppState::MainMenu);
+        let failures = app.world().resource::<Messages<ConnectFailed>>();
+        assert_eq!(failures.len(), 1, "the guest must be told why");
+    }
+
     #[test]
     fn an_invite_accepted_mid_game_is_refused() {
-        // Nothing here has an `OnExit(AppState::Playing)`, so accepting would
-        // stack the host's replicated lab on top of the one already standing;
-        // and a host would hold a `RenetServer` and a `RenetClient` at once,
-        // which is replicon's replication loop by name.
+        // Not because teardown is missing — it exists — but because this
+        // handler retargets `LaunchMode` before `close_session_transport`
+        // reads it on the way out, so the old server would be left listening
+        // while a client dialled. See the handler for the full ordering.
         let mut app = invite_app(AppState::Playing);
         app.world_mut().insert_resource(LaunchMode::HostSteam);
         accept_invite(&mut app);
