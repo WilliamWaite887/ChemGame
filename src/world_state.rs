@@ -29,7 +29,7 @@ use crate::saves::SaveSlot;
 use crate::social::{EvidenceItem, ParcelPayload, SocialParcel};
 use crate::AppState;
 
-const WORLD_FORMAT_VERSION: u32 = 6;
+const WORLD_FORMAT_VERSION: u32 = 7;
 const AUTOSAVE_SECONDS: f32 = 2.0;
 
 pub struct WorldStatePlugin;
@@ -64,6 +64,7 @@ impl Plugin for WorldStatePlugin {
                 (
                     restore_lobby_players,
                     restore_placed_items,
+                    restore_accepted_orders,
                     capture_world_cache,
                     autosave_world,
                 )
@@ -113,6 +114,7 @@ pub struct PendingWorldState {
     write_blocked: bool,
     players: VecDeque<PlayerSave>,
     placed: Vec<PlacedItemSave>,
+    accepted: Vec<AcceptedOrderSave>,
 }
 
 impl PendingWorldState {
@@ -131,6 +133,41 @@ struct WorldSave {
     placed: Vec<PlacedItemSave>,
     #[serde(default)]
     security: crate::security_case::SecurityCaseState,
+    /// Orders the player has already accepted, and the crew waiting on them.
+    #[serde(default)]
+    accepted: Vec<AcceptedOrderSave>,
+}
+
+/// One accepted order and the crew member who made it.
+///
+/// Only *accepted* orders are kept. A `PendingOrder` is a visit that has not
+/// become a commitment yet — its crew member would have come back on the
+/// arrival clock anyway — but an accepted order is work the player agreed to,
+/// and dropping it on quit silently voids a delivery they were mid-way through.
+///
+/// The crew member is respawned from their roster identity rather than their
+/// exact position: they walk back in through the door and re-queue at the
+/// counter, which reuses the whole live arrival path instead of trying to
+/// restore a half-finished nav route (`CrewRoute`'s waypoints are derived
+/// state and the lab may not even have finished spawning when this runs).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct AcceptedOrderSave {
+    name: String,
+    role: String,
+    /// Reagent key, not `ReagentId` — positional ids are fine on the wire but
+    /// too brittle for a file that outlives a build. Same reasoning as
+    /// [`ContainerSave`].
+    reagent: String,
+    specific: bool,
+    #[serde(default)]
+    minimum_purity: f32,
+    amount_raw: i32,
+    plea: String,
+    patience: f32,
+    #[serde(default)]
+    waited: f32,
+    context: crate::order_intake::RequestContext,
+    sequence: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -376,6 +413,7 @@ fn load_world(mut commands: Commands, slot: Option<Res<SaveSlot>>) {
                 write_blocked: false,
                 players: save.players.into(),
                 placed: save.placed,
+                accepted: save.accepted,
             });
         }
         Err(error) => {
@@ -520,6 +558,83 @@ fn restore_placed_items(
     pending.placed = waiting;
 }
 
+/// Walks the crew back in for every order the player had already accepted.
+///
+/// Runs every frame while anything is still waiting, exactly like
+/// [`restore_placed_items`]: the roster asset and the station's residents both
+/// arrive asynchronously, so the first frames of a session usually cannot
+/// place anybody yet. A name missing from the roster is dropped rather than
+/// retried forever — that is a content change between builds, not a wait.
+fn restore_accepted_orders(
+    mut commands: Commands,
+    db: Res<ChemDb>,
+    mut pending: ResMut<PendingWorldState>,
+    station: Option<Res<crate::orders::StationData>>,
+    mut intake: Option<ResMut<crate::order_intake::IntakeState>>,
+    mut residents: crate::crew::AvailableResidents,
+) {
+    if pending.accepted.is_empty() {
+        return;
+    }
+    let Some(station) = station else {
+        return;
+    };
+
+    let mut waiting = Vec::new();
+    for (lane, saved) in std::mem::take(&mut pending.accepted).into_iter().enumerate() {
+        let Some(crew_def) = station.crew.iter().find(|def| def.name == saved.name) else {
+            warn!(
+                "saved order for unknown crew member '{}' was dropped",
+                saved.name
+            );
+            continue;
+        };
+        let Some(reagent) = db.reagents.id_of(&saved.reagent) else {
+            warn!(
+                "saved order for unknown reagent '{}' was dropped",
+                saved.reagent
+            );
+            continue;
+        };
+        let Some(crew) = crate::crew::recall_or_spawn_crew_member(
+            &mut commands,
+            &mut residents,
+            crew_def,
+            lane as f32 * 0.95,
+        ) else {
+            // That body exists but is busy or down this frame. Try again next.
+            waiting.push(saved);
+            continue;
+        };
+
+        let order = crate::orders::Order {
+            reagent,
+            specific: saved.specific,
+            minimum_purity: saved.minimum_purity,
+            amount: Units::from_raw(saved.amount_raw),
+            plea: saved.plea.clone(),
+            patience: saved.patience,
+            waited: saved.waited,
+        };
+        if let Some(intake) = intake.as_mut() {
+            intake.resume_after(saved.context.id, saved.sequence);
+        }
+        commands.entity(crew).insert((
+            crate::interaction::Interactable::new(format!(
+                "{} — hand over {}",
+                saved.name,
+                crate::order_intake::requirements(&order, &db)
+            )),
+            order,
+            crate::order_intake::AcceptedOrder {
+                sequence: saved.sequence,
+            },
+            saved.context,
+        ));
+    }
+    pending.accepted = waiting;
+}
+
 fn spawn_item(
     commands: &mut Commands,
     saved: ItemSave,
@@ -654,6 +769,16 @@ struct SnapshotSource<'w, 's> {
     report_outputs: Query<'w, 's, &'static crate::analysis_reports::ReportOutput>,
     security: Option<Res<'w, crate::security_case::SecurityCaseState>>,
     machines: Query<'w, 's, (&'static Machine, &'static Transform)>,
+    accepted: Query<
+        'w,
+        's,
+        (
+            &'static crate::crew::CrewMember,
+            &'static crate::orders::Order,
+            &'static crate::order_intake::RequestContext,
+            &'static crate::order_intake::AcceptedOrder,
+        ),
+    >,
 }
 
 fn item_save(
@@ -829,11 +954,35 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
     }
     players.extend(pending.players.iter().cloned());
     placed.extend(pending.placed.iter().cloned());
+
+    let mut accepted: Vec<AcceptedOrderSave> = source
+        .accepted
+        .iter()
+        .map(|(member, order, context, sequence)| AcceptedOrderSave {
+            name: member.name.clone(),
+            role: member.role.clone(),
+            reagent: db.reagents.get(order.reagent).key.clone(),
+            specific: order.specific,
+            minimum_purity: order.minimum_purity,
+            amount_raw: order.amount.raw(),
+            plea: order.plea.clone(),
+            patience: order.patience,
+            waited: order.waited,
+            context: *context,
+            sequence: sequence.sequence,
+        })
+        .collect();
+    // Unrestored orders are still owed: a save quit before the lab finished
+    // spawning must not silently drop the commitments it just loaded.
+    accepted.extend(pending.accepted.iter().cloned());
+    accepted.sort_by_key(|order| order.sequence);
+
     WorldSave {
         version: WORLD_FORMAT_VERSION,
         players,
         placed,
         security: source.security.as_deref().cloned().unwrap_or_default(),
+        accepted,
     }
 }
 
@@ -1104,6 +1253,98 @@ mod tests {
         )));
     }
 
+    /// The bug this covers: quitting used to drop every accepted order and the
+    /// crew member waiting on it, because both are plain `DespawnOnExit`
+    /// entities that nothing captured.
+    #[test]
+    fn an_accepted_order_and_its_crew_member_survive_a_save_and_reload() {
+        let water = db().reagent("water");
+        let mut world = World::new();
+        let crew: Vec<crate::crew::CrewDef> =
+            ron::from_str(include_str!("../assets/data/station.crew.ron")).unwrap();
+        let def = crew[0].clone();
+        world.insert_resource(crate::orders::StationData {
+            crew,
+            config: ron::from_str(include_str!("../assets/data/station.orders.ron")).unwrap(),
+        });
+        world.init_resource::<crate::order_intake::IntakeState>();
+        world.insert_resource(PendingWorldState::default());
+
+        let order = crate::orders::Order {
+            reagent: water,
+            specific: true,
+            minimum_purity: 0.8,
+            amount: Units::whole(12),
+            plea: "Please, my crops.".into(),
+            patience: 140.0,
+            waited: 31.0,
+        };
+        let context = crate::order_intake::RequestContext {
+            id: 9,
+            source: crate::order_intake::RequestSource::Ordinary,
+            campaign: None,
+            greeting: crate::order_intake::GreetingKind::Ordinary,
+            step: None,
+        };
+        world.insert_resource(db());
+        world.spawn((
+            crate::crew::CrewMember {
+                name: def.name.clone(),
+                role: def.role.clone(),
+            },
+            order.clone(),
+            context,
+            crate::order_intake::AcceptedOrder { sequence: 4 },
+        ));
+
+        // Capture, then round-trip through the real on-disk format.
+        world.insert_resource(CachedWorldState::default());
+        world.run_system_once(capture_world_cache).unwrap();
+        let captured = world.resource::<CachedWorldState>().0.clone().unwrap();
+        assert_eq!(captured.accepted.len(), 1, "the accepted order is captured");
+        let text = ron::ser::to_string(&captured).unwrap();
+        let restored: WorldSave = ron::from_str(&text).unwrap();
+        assert_eq!(restored, captured);
+
+        // A fresh world loads it: the crew member walks back in still owing it.
+        let mut reloaded = World::new();
+        reloaded.insert_resource(db());
+        reloaded.insert_resource(crate::orders::StationData {
+            crew: ron::from_str(include_str!("../assets/data/station.crew.ron")).unwrap(),
+            config: ron::from_str(include_str!("../assets/data/station.orders.ron")).unwrap(),
+        });
+        reloaded.init_resource::<crate::order_intake::IntakeState>();
+        reloaded.insert_resource(PendingWorldState {
+            accepted: restored.accepted,
+            ..default()
+        });
+        reloaded.run_system_once(restore_accepted_orders).unwrap();
+        reloaded.flush();
+
+        let (member, live, live_context, accepted) = reloaded
+            .query::<(
+                &crate::crew::CrewMember,
+                &crate::orders::Order,
+                &crate::order_intake::RequestContext,
+                &crate::order_intake::AcceptedOrder,
+            )>()
+            .single(&reloaded)
+            .unwrap();
+        assert_eq!(member.name, def.name);
+        assert_eq!(live.reagent, order.reagent);
+        assert_eq!(live.amount, order.amount);
+        assert_eq!(live.patience, order.patience);
+        assert_eq!(live.waited, order.waited, "patience already spent is kept");
+        assert!(live.specific);
+        assert_eq!(live.minimum_purity, 0.8);
+        assert_eq!(*live_context, context);
+        assert_eq!(accepted.sequence, 4);
+        assert!(
+            reloaded.resource::<PendingWorldState>().accepted.is_empty(),
+            "a restored order is not owed twice"
+        );
+    }
+
     #[test]
     fn previous_world_format_needs_no_security_or_new_annotations() {
         let saved: WorldSave = ron::from_str("(version:5,players:[],placed:[])").unwrap();
@@ -1290,6 +1531,7 @@ mod tests {
             ]
             .into(),
             placed: Vec::new(),
+            accepted: Vec::new(),
         });
         let host = world
             .spawn((

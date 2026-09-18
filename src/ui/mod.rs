@@ -303,6 +303,15 @@ enum PanelAction {
     SetBookPage(usize),
     OpenRecipe(ReactionId),
     CloseRecipe,
+    /// Prop a recipe up on the machine reference rail. Distinct from
+    /// [`PanelAction::OpenRecipe`] so that picking one beside the machine does
+    /// not also navigate the book to that recipe's tree screen.
+    ShowRailRecipe(ReactionId),
+    CloseRailRecipe,
+    /// Browse a heading on the rail. Distinct from
+    /// [`PanelAction::ShowCategory`], which also clears the book's open recipe
+    /// and would drop whatever the chemist has propped up.
+    ShowRailCategory(Option<Category>),
     CloseBook,
     ToggleAcceptingOrders,
     CallItAShift,
@@ -461,6 +470,26 @@ struct BookView {
     page: usize,
     /// The recipe whose tree screen is open, if any. `None` is the list.
     open_recipe: Option<ReactionId>,
+    /// The recipe the machine reference rail is showing, when the player
+    /// picked one from the rail's own list. Separate from `open_recipe` so
+    /// that browsing the book does not disturb what a chemist has propped up
+    /// beside the machine, and so that closing the rail's detail does not also
+    /// back the book out of its tree screen. Falls back to `open_recipe` when
+    /// unset - see [`rail_subject`].
+    rail_recipe: Option<ReactionId>,
+    /// The heading the rail is browsing. Its own rather than shared with
+    /// `category` because the two screens are read at different moments: the
+    /// book is where a chemist plans, the rail is what they keep open while
+    /// working, and switching one must not reshuffle the other. Sharing it
+    /// would also mean the rail's tabs inherited `ShowCategory`, which clears
+    /// `open_recipe` and would drop whatever is propped up.
+    ///
+    /// `None` is "All recipes", and it is what the rail opens on. A specific
+    /// heading would be the shorter list, but a chemist's recorded methods are
+    /// scattered across headings and most headings hold none of them - a fresh
+    /// save knows three methods, filed under three different headings, so any
+    /// default but this one opens on an empty list.
+    rail_category: Option<Category>,
 }
 
 /// The analyzer band this player has highlighted.
@@ -564,6 +593,10 @@ struct PanelSignature {
     /// The recipe whose tree screen is open, if any - same rationale as
     /// `book_category`: opening or closing it changes what the panel shows.
     book_recipe: Option<ReactionId>,
+    /// The recipe propped up on the machine reference rail, and the heading it
+    /// is browsing. Same rationale again: both change what the panel shows.
+    rail_recipe: Option<ReactionId>,
+    rail_category: Option<Category>,
     /// The standing board draws entirely from these, so without them its
     /// panel would freeze on whatever it happened to show first.
     department_standing: Vec<(Department, i32)>,
@@ -665,6 +698,8 @@ impl Default for PanelSignature {
             book_filter: BookFilter::All,
             book_page: 0,
             book_recipe: None,
+            rail_recipe: None,
+            rail_category: None,
             department_standing: Vec::new(),
             ivy_standing: i32::MIN,
             // Neither `true` nor `false` alone is guaranteed to differ from
@@ -1281,6 +1316,8 @@ fn sync_panel(
         book_filter: views.book.filter,
         book_page: views.book.page,
         book_recipe: views.book.open_recipe,
+        rail_recipe: views.book.rail_recipe,
+        rail_category: views.book.rail_category,
         department_standing: Department::ALL
             .into_iter()
             .map(|dept| (dept, shift.standing(dept)))
@@ -1368,6 +1405,14 @@ fn sync_panel(
         return;
     };
 
+    // Only the machines that actually run a recipe. A grinder, an analyzer, a
+    // locker, a delivery window and the standing board have nothing to read a
+    // formula against.
+    let rail = matches!(
+        machine.kind,
+        MachineKind::ChemMaster5000 | MachineKind::MixingChamber | MachineKind::ReactionChamber
+    );
+
     commands
         .spawn((
             // Full-screen flex wrapper so the panel stays centred at any
@@ -1386,9 +1431,34 @@ fn sync_panel(
             crate::until_we_leave_the_lab(),
         ))
         .with_children(|screen| {
+            // The card and the reference rail sit side by side as two equal
+            // halves, so the width cap moves out here onto the pair. Left on
+            // the card it would be per-child, and the card would refuse to
+            // yield any room for the rail on a narrow screen - the row would
+            // simply overflow.
+            //
+            // `Stretch` rather than `Center` so the two halves are the same
+            // height as each other, which is most of what makes them read as a
+            // matched pair rather than a panel with something bolted beside it.
+            screen
+                .spawn(Node {
+                    max_width: percent(96),
+                    // A cap, not a fixed height, so a short panel like the
+                    // Reaction Chamber's stays a short box rather than a
+                    // full-screen column of empty background. The rail centres
+                    // itself against whatever height the machine card takes.
+                    max_height: percent(90),
+                    align_items: AlignItems::Stretch,
+                    column_gap: px(12),
+                    ..default()
+                })
+                .with_children(|screen| {
             screen
                 .spawn((
                     Node {
+                        // Its own authored width, rail or no rail. The rail is
+                        // a small box set beside it, not a second half, so the
+                        // machine keeps the size it was designed at.
                         width: px(
                             if matches!(
                                 machine.kind,
@@ -1401,8 +1471,10 @@ fn sync_panel(
                                 760
                             },
                         ),
-                        max_width: percent(94),
-                        max_height: percent(90),
+                        // Shrinkable so the rail beside it gets its share at
+                        // 1366x768 and on a Steam Deck; `width` above is the
+                        // preferred size, not a floor, without this.
+                        min_width: px(0),
                         flex_direction: FlexDirection::Column,
                         padding: UiRect::all(px(18)),
                         row_gap: px(10),
@@ -1433,6 +1505,11 @@ fn sync_panel(
                         .spawn((
                             Node {
                                 width: percent(100),
+                                // Capped, never grown: a body that grew to fill
+                                // its half would turn every short panel - the
+                                // Reaction Chamber, an empty Mixing Chamber -
+                                // into a tall box mostly full of nothing.
+                                min_height: px(0),
                                 max_height: vh(76),
                                 flex_direction: FlexDirection::Column,
                                 row_gap: px(10),
@@ -1587,6 +1664,11 @@ fn sync_panel(
                                 }
                             }
                         });
+                });
+
+            if rail {
+                machine_reference_rail(screen, &db, &knowledge, &views.book, &views.icons);
+            }
                 });
         });
 }
@@ -5866,6 +5948,291 @@ fn reagent_token(
         });
 }
 
+/// Which recipe the rail's detail block is showing, if any.
+///
+/// The player's own rail pick wins; otherwise the book's open recipe carries
+/// over, which is what makes "open it in the manual, press Esc, keep working"
+/// do the obvious thing - [`BookView::open_recipe`] already survives that
+/// transition untouched (see `InteractionMode::toggled_book`).
+fn rail_subject(view: &BookView) -> Option<ReactionId> {
+    view.rail_recipe.or(view.open_recipe)
+}
+
+/// What the rail lists under a heading: the methods the chemist has recorded.
+///
+/// The rail is a working surface, not the whole manual - it is a small box
+/// beside a machine. A recorded method is the only kind with a formula to
+/// read, and reading a formula while the controls that use it are on screen is
+/// the entire reason this exists; every other state is a row that cannot
+/// answer the question being asked of it. The manual (B) still holds all of
+/// them, hints and purchases included.
+///
+/// [`recipes_in`] already orders recorded-first then alphabetically, so with
+/// one state left the list comes out alphabetical.
+fn rail_recipes<'a>(
+    db: &'a ChemDb,
+    knowledge: &Knowledge,
+    category: Option<Category>,
+) -> Vec<&'a chem_sim::Reaction> {
+    recipes_in(db, knowledge, category)
+        .into_iter()
+        .filter(|reaction| knowledge.is_known(reaction.id))
+        .collect()
+}
+
+/// The reference box beside a machine panel: a working copy of the manual,
+/// narrowed to the methods the chemist has recorded.
+///
+/// This exists so a recipe can be read *while* the controls that use it are on
+/// screen. The manual covers the machine panel completely, so consulting it
+/// mid-batch means closing the machine, reading, and reopening - the loop this
+/// replaces.
+///
+/// It keeps the book's own shape - headings across the top, methods under them,
+/// one open at a time - so there is nothing new to learn. What it drops is
+/// everything with no formula to show: see [`rail_recipes`].
+///
+/// Spoiler discipline comes free from that filter, but is still asserted
+/// rather than assumed: [`formula_strip`] carries no gate of its own - the
+/// gate lives in its callers, here and in [`render_recipe_node`] - so the
+/// `is_known` check below is what keeps the research economy honest if the
+/// list's filter ever loosens again.
+fn machine_reference_rail(
+    parent: &mut ChildSpawnerCommands,
+    db: &ChemDb,
+    knowledge: &Knowledge,
+    view: &BookView,
+    icons: &BookIconAssets,
+) {
+    let subject = rail_subject(view);
+
+    parent
+        .spawn((
+            Node {
+                // A reference box, not a second panel: roughly half the
+                // machine card's width and short enough to sit inside its
+                // height rather than matching it. `align_self` overrides the
+                // row's `Stretch`, which would otherwise pull it full-height
+                // and leave the empty band this replaced.
+                width: percent(38),
+                max_width: px(430),
+                min_width: px(0),
+                align_self: AlignSelf::Center,
+                // A sibling of the machine card rather than part of it, so the
+                // formula stays put while the machine's own body scrolls -
+                // which is the entire point. The method list and the formula
+                // below it each scroll on their own, so this root does not.
+                flex_direction: FlexDirection::Column,
+                row_gap: px(6),
+                padding: UiRect::all(px(12)),
+                border: UiRect::all(px(2)),
+                border_radius: BorderRadius::all(px(8)),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            BackgroundColor(PANEL_BG),
+            BorderColor::all(Color::srgb(0.24, 0.40, 0.50)),
+        ))
+        .with_children(|rail| {
+            rail.spawn(row()).with_children(|header| {
+                header.spawn(icon_image(icons, BookIcon::Book, 20.0, BOOK_ACCENT));
+                header.spawn(label("BENCH REFERENCE", 15.0, Color::srgb(0.90, 0.94, 0.96)));
+            });
+
+            // Headings, as the book has them, in one wrapped strip across the
+            // top of the column.
+            rail.spawn(Node {
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(4),
+                row_gap: px(4),
+                flex_shrink: 0.0,
+                ..default()
+            })
+            .with_children(|tabs| {
+                for tab in std::iter::once(None).chain(Category::ALL.map(Some)) {
+                    let name = match tab {
+                        Some(category) => category.label(),
+                        None => "All recipes",
+                    };
+                    let recorded = rail_recipes(db, knowledge, tab).len();
+                    let mut entity = tabs.spawn(icon_control(
+                        PanelAction::ShowRailCategory(tab),
+                        name,
+                        match tab {
+                            Some(category) => category.blurb(),
+                            None => "Every method you have recorded.",
+                        },
+                        38.0,
+                        32.0,
+                    ));
+                    entity.with_children(|control| {
+                        control.spawn(icon_image(
+                            icons,
+                            BookIcon::category(tab),
+                            16.0,
+                            if tab == view.rail_category {
+                                BOOK_ACCENT
+                            } else if recorded == 0 {
+                                // Nothing recorded under this heading yet;
+                                // still reachable, just not advertised.
+                                Color::srgb(0.38, 0.43, 0.48)
+                            } else {
+                                TEXT_DIM
+                            },
+                        ));
+                    });
+                    if tab == view.rail_category {
+                        entity.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
+                    }
+                }
+            });
+
+            let listed = rail_recipes(db, knowledge, view.rail_category);
+            rail.spawn(label(
+                match view.rail_category {
+                    Some(category) => category.label().to_string(),
+                    None => "All recipes".to_string(),
+                },
+                13.0,
+                BOOK_ACCENT,
+            ));
+            // The list scrolls inside its own part of the column so that
+            // picking a long-listed method does not push its own formula off
+            // the bottom - the formula is what the chemist is here to read.
+            //
+            // Capped rather than grown: growing it spread a six-entry list
+            // across the whole column and left a band of empty background
+            // between the last method and the formula below.
+            rail.spawn((
+                Node {
+                    width: percent(100),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(2),
+                    flex_shrink: 1.0,
+                    min_height: px(0),
+                    max_height: vh(26),
+                    overflow: Overflow::scroll_y(),
+                    ..default()
+                },
+                ScrollPosition::default(),
+                ScrollPane,
+            ))
+            .with_children(|list| {
+                if listed.is_empty() {
+                    list.spawn(label(
+                        "Nothing recorded under this heading yet. The manual (B) has the rest.",
+                        12.0,
+                        TEXT_DIM,
+                    ));
+                }
+                for reaction in &listed {
+                    let picked = subject == Some(reaction.id);
+                    let mut option = list.spawn((
+                        Button,
+                        Node {
+                            width: percent(100),
+                            align_items: AlignItems::Center,
+                            flex_wrap: FlexWrap::Wrap,
+                            column_gap: px(6),
+                            padding: UiRect::axes(px(6), px(3)),
+                            border_radius: BorderRadius::all(px(4)),
+                            ..default()
+                        },
+                        BackgroundColor(SECTION_BG),
+                        accessibility_label(
+                            format!("Show {}", product_name(db, reaction.id)),
+                            Role::Button,
+                        ),
+                        PanelAction::ShowRailRecipe(reaction.id),
+                    ));
+                    option.with_children(|row| {
+                        // No status marker: every method here is recorded, so
+                        // a seal on each row would say the same thing twelve
+                        // times. The product's own colour is the thing that
+                        // actually distinguishes one row from the next.
+                        if let Some((product, _)) = reaction.products.first() {
+                            let [r, g, b] = db.reagents.get(*product).color;
+                            row.spawn(swatch_chip(Color::srgb(r, g, b)));
+                        }
+                        row.spawn(label(product_name(db, reaction.id), 13.0, TEXT));
+                    });
+                    // The same marker the book's category tabs use, so
+                    // `button_feedback` highlights the open one for free.
+                    if picked {
+                        option.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
+                    }
+                }
+            });
+
+            let Some(reaction) = subject.map(|id| db.reactions.get(id)) else {
+                return;
+            };
+            rail.spawn(Node {
+                width: percent(100),
+                height: px(1),
+                margin: UiRect::vertical(px(2)),
+                flex_shrink: 0.0,
+                ..default()
+            })
+            .insert(BackgroundColor(Color::srgba(0.30, 0.40, 0.48, 0.55)));
+            rail.spawn(row()).with_children(|title| {
+                if let Some((product, _)) = reaction.products.first() {
+                    let [r, g, b] = db.reagents.get(*product).color;
+                    title.spawn(swatch_chip(Color::srgb(r, g, b)));
+                }
+                title.spawn(label(product_name(db, reaction.id), 16.0, TEXT));
+            });
+
+            // The open method's own pane. Bounded and scrolling for the same
+            // reason the list above is: a formula with several inputs plus its
+            // conditions is taller than the space left over, and the half it
+            // would push off is the half being read.
+            rail.spawn((
+                Node {
+                    width: percent(100),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(5),
+                    flex_shrink: 1.0,
+                    min_height: px(0),
+                    max_height: vh(34),
+                    overflow: Overflow::scroll_y(),
+                    ..default()
+                },
+                ScrollPosition::default(),
+                ScrollPane,
+            ))
+            .with_children(|detail| {
+                // The list can only offer recorded methods, but `subject` also
+                // accepts the book's pin, and that one can be anything the
+                // chemist opened in the manual. `formula_strip` has no gate of
+                // its own, so this is the one that matters.
+                if !knowledge.is_known(reaction.id) {
+                    detail.spawn(label(
+                        "Not recorded yet. The manual (B) has its hints and what it would \
+                         cost to study.",
+                        12.0,
+                        TEXT_DIM,
+                    ));
+                    return;
+                }
+                formula_strip(detail, db, reaction, icons);
+                let presentation = RecipePresentation::new(reaction, None);
+                let mut conditions = vec![presentation.processing, presentation.temperature];
+                conditions.extend(presentation.ph);
+                conditions.extend(presentation.minimum_purity);
+                detail.spawn(label(conditions.join("  ·  "), 12.0, TEXT_DIM));
+                detail.spawn(label(preparation_line(db, reaction), 12.0, TEXT_DIM));
+            });
+
+            rail.spawn(styled_button(
+                "Clear",
+                PanelAction::CloseRailRecipe,
+                ButtonTone::Utility,
+            ));
+        });
+}
+
 fn formula_strip(
     parent: &mut ChildSpawnerCommands,
     db: &ChemDb,
@@ -9280,6 +9647,21 @@ fn handle_panel_clicks(
                 book.open_recipe = None;
                 continue;
             }
+            // The rail lives on the machine panel, but its selection is pure
+            // presentation state like every other book control here, so it
+            // goes out before the machine guard too.
+            PanelAction::ShowRailRecipe(reaction) => {
+                book.rail_recipe = Some(*reaction);
+                continue;
+            }
+            PanelAction::CloseRailRecipe => {
+                book.rail_recipe = None;
+                continue;
+            }
+            PanelAction::ShowRailCategory(category) => {
+                book.rail_category = *category;
+                continue;
+            }
             PanelAction::CloseBook => {
                 *mode = mode.toggled_book();
                 return;
@@ -9489,6 +9871,9 @@ fn handle_panel_clicks(
             | PanelAction::SetBookPage(_)
             | PanelAction::OpenRecipe(_)
             | PanelAction::CloseRecipe
+            | PanelAction::ShowRailRecipe(_)
+            | PanelAction::CloseRailRecipe
+            | PanelAction::ShowRailCategory(_)
             | PanelAction::CloseBook
             | PanelAction::OpenOrders
             | PanelAction::ShowSocialDepartment(_)
@@ -10328,6 +10713,134 @@ mod tests {
         .expect("chemistry data should load");
         let knowledge = Knowledge::new(&data);
         (ChemDb(data), knowledge)
+    }
+
+    // -- the machine reference rail -----------------------------------------
+
+    #[test]
+    fn the_rail_lists_only_recorded_methods() {
+        // The rail is a small box beside a machine, not the manual. A method
+        // with no recorded formula has nothing to show there, and those are
+        // the bulk of the book early on - listing them is what made the first
+        // version unreadably long.
+        let (db, knowledge) = book_fixture();
+        let listed = rail_recipes(&db, &knowledge, None);
+
+        assert!(
+            listed.iter().all(|reaction| knowledge.is_known(reaction.id)),
+            "only a recorded method has a formula to read"
+        );
+        assert_eq!(
+            listed.len(),
+            knowledge.known_count(),
+            "and every recorded method is reachable from some heading"
+        );
+        assert!(
+            listed.len() < recipes_in(&db, &knowledge, None).len(),
+            "the whole point is that this is shorter than the book"
+        );
+    }
+
+    #[test]
+    fn a_method_the_chemist_learns_appears_on_the_rail() {
+        let (db, mut knowledge) = book_fixture();
+        let unknown = *db
+            .reactions
+            .iter()
+            .find(|reaction| !reaction.residue && !knowledge.is_known(reaction.id))
+            .map(|reaction| &reaction.id)
+            .expect("a fresh chemist has plenty left to learn");
+
+        assert!(!rail_recipes(&db, &knowledge, None)
+            .iter()
+            .any(|reaction| reaction.id == unknown));
+
+        knowledge.learn(unknown);
+
+        assert!(
+            rail_recipes(&db, &knowledge, None)
+                .iter()
+                .any(|reaction| reaction.id == unknown),
+            "recording a method is what puts it on the bench"
+        );
+    }
+
+    #[test]
+    fn the_rail_opens_on_a_heading_that_has_something_in_it() {
+        // A fresh chemist's three recorded methods are filed under three
+        // different headings, so every specific heading opens empty. "All"
+        // is the only default that shows the chemist their own notebook.
+        let (db, knowledge) = book_fixture();
+        let view = BookView::default();
+
+        assert!(
+            !rail_recipes(&db, &knowledge, view.rail_category).is_empty(),
+            "the rail must not open on an empty list"
+        );
+    }
+
+    #[test]
+    fn every_rail_heading_holds_only_that_heading_s_methods() {
+        let (db, knowledge) = book_fixture();
+
+        for category in Category::ALL {
+            for reaction in rail_recipes(&db, &knowledge, Some(category)) {
+                assert!(
+                    reaction_categories(&db, reaction.id).contains(&category),
+                    "{} is filed under {category:?} but does not belong to it",
+                    reaction.key
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_rail_falls_back_from_its_own_pick_to_the_book_pin() {
+        let (db, _) = book_fixture();
+        let one = db.reactions.get(ReactionId(0));
+        let two = db.reactions.get(ReactionId(1));
+
+        assert_eq!(
+            rail_subject(&BookView {
+                rail_recipe: Some(two.id),
+                open_recipe: Some(one.id),
+                ..default()
+            }),
+            Some(two.id),
+            "the chemist's own rail pick wins"
+        );
+        assert_eq!(
+            rail_subject(&BookView {
+                open_recipe: Some(one.id),
+                ..default()
+            }),
+            Some(one.id),
+            "otherwise the book pin carries over from the manual"
+        );
+        assert_eq!(
+            rail_subject(&BookView::default()),
+            None,
+            "and nothing is propped up until something is chosen"
+        );
+    }
+
+    #[test]
+    fn browsing_the_rail_does_not_disturb_the_book() {
+        // `ShowCategory` clears `open_recipe`; the rail's own tabs must not,
+        // or changing heading beside the machine would drop whatever formula
+        // the chemist is working from.
+        let mut view = BookView {
+            open_recipe: Some(ReactionId(3)),
+            category: Some(Category::Trauma),
+            ..default()
+        };
+
+        view.rail_category = Some(Category::Burns);
+        view.rail_recipe = Some(ReactionId(5));
+
+        assert_eq!(view.open_recipe, Some(ReactionId(3)));
+        assert_eq!(view.category, Some(Category::Trauma));
+        assert_eq!(rail_subject(&view), Some(ReactionId(5)));
     }
 
     #[test]

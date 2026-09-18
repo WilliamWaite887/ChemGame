@@ -27,7 +27,7 @@ pub const WAITING_LIMIT: usize = 2;
 pub const GREETING_SECONDS: f32 = 180.0;
 pub const REMINDER_SECONDS: f32 = 120.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RequestSource {
     Ordinary,
     Specific,
@@ -45,7 +45,7 @@ pub enum RequestSource {
     MedicalCase,
 }
 
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestContext {
     pub id: u64,
     pub source: RequestSource,
@@ -54,7 +54,7 @@ pub struct RequestContext {
     pub step: Option<usize>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GreetingKind {
     Ordinary,
     Campaign,
@@ -67,6 +67,16 @@ pub struct IntakeState {
     reserved: HashSet<String>,
     // A blocked source keeps its place, rather than losing to plugin order.
     due: VecDeque<(RequestSource, f64)>,
+}
+
+impl IntakeState {
+    /// Keeps restored orders from colliding with fresh ones: a reloaded save
+    /// re-seeds both counters past everything it brought back, so request ids
+    /// stay unique and `AcceptedOrder::sequence` keeps its queue ordering.
+    pub fn resume_after(&mut self, request_id: u64, acceptance: u64) {
+        self.next_id = self.next_id.max(request_id);
+        self.next_acceptance = self.next_acceptance.max(acceptance);
+    }
 }
 
 #[derive(SystemParam)]
