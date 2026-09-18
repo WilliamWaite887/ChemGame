@@ -106,3 +106,9 @@ art-source/life-between-departments/verification/export-validation.json
 art-source/life-between-departments/inventory.json
 
 tools/release.local.psd1
+
+# Knowledge-graph output from the graphify skill. Regenerated on demand
+# (pure AST extraction, no API cost), so it never belongs in the repo.
+# Unanchored: a scan rooted at a subdirectory drops one there too.
+graphify-out/
+CLAUDE.md

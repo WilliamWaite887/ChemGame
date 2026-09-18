@@ -52,6 +52,12 @@ const STALL_PROGRESS: f32 = 0.2;
 /// candidate nearer than this is skipped in favour of the next one out.
 const MIN_RECOVERY_STEP: f32 = 0.75;
 
+/// Regions this much longer in one axis than the other are treated as
+/// hallways for local steering. Keeping the centerline clear of both walls
+/// makes ambient traffic read naturally without pulling people away from a
+/// work surface in an ordinary room.
+const HALLWAY_ASPECT_RATIO: f32 = 2.5;
+
 /// A walkable rectangle and the ways out of it.
 struct Node {
     bounds: Bounds,
@@ -195,6 +201,35 @@ impl NavGraph {
         self.nodes[node].bounds.nearest(point)
     }
 
+    /// Pull a point onto the centerline of an elongated walkable region when
+    /// it is already inside that region. The long axis is left untouched, so
+    /// door crossings and destinations retain their authored position.
+    fn hallway_centerline(&self, point: Vec3) -> Option<Vec3> {
+        self.nodes
+            .iter()
+            .filter(|node| node.bounds.holds(point))
+            .filter_map(|node| {
+                let width = node.bounds.max_x - node.bounds.min_x;
+                let depth = node.bounds.max_z - node.bounds.min_z;
+                if width >= depth * HALLWAY_ASPECT_RATIO {
+                    Some(Vec3::new(
+                        point.x,
+                        point.y,
+                        (node.bounds.min_z + node.bounds.max_z) * 0.5,
+                    ))
+                } else if depth >= width * HALLWAY_ASPECT_RATIO {
+                    Some(Vec3::new(
+                        (node.bounds.min_x + node.bounds.max_x) * 0.5,
+                        point.y,
+                        point.z,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .next()
+    }
+
     /// Waypoints from `from` to `to`, ending on `to`.
     ///
     /// `None` when the two are in parts of the station with no route between
@@ -216,7 +251,16 @@ impl NavGraph {
         // it holds stays inside it. Two points that merely *fall back* to the
         // same region prove nothing about the floor between them.
         if start == goal && start_held && goal_held {
-            return Some(vec![normalized_goal]);
+            let mut direct = Vec::with_capacity(2);
+            if let Some(center) = self.hallway_centerline(from) {
+                if center.distance_squared(from) > 0.01
+                    && center.distance_squared(normalized_goal) > 0.01
+                {
+                    direct.push(Vec3::new(center.x, normalized_goal.y, center.z));
+                }
+            }
+            direct.push(normalized_goal);
+            return Some(direct);
         }
 
         // Dijkstra over regions, measuring the walk portal-to-portal rather than
@@ -273,6 +317,10 @@ impl NavGraph {
         let portals = waypoints.len().saturating_sub(1);
         for waypoint in &mut waypoints[..portals] {
             waypoint.y += body_offset;
+            if let Some(center) = self.hallway_centerline(*waypoint) {
+                waypoint.x = center.x;
+                waypoint.z = center.z;
+            }
         }
         // A body that is not standing anywhere yet — crew spawn outside the
         // station, by the door — gets an explicit leg onto the floor before
@@ -867,6 +915,29 @@ mod tests {
             assert!(trail.remaining(at.translation).unwrap() > 0.04);
         }
         assert!((at.translation.x - 0.65).abs() < 0.001);
+    }
+
+    #[test]
+    fn same_hallway_route_gets_a_centerline_waypoint() {
+        let mut areas = WalkableAreas::default();
+        areas.push(
+            Bounds {
+                min_x: 0.0,
+                max_x: 12.0,
+                min_z: 0.0,
+                max_z: 4.0,
+            },
+            Some("Hallway".into()),
+        );
+        let graph = NavGraph::build(&areas, NAV_RADIUS);
+        let from = Vec3::new(1.0, 0.0, NAV_RADIUS + 0.2);
+        let to = Vec3::new(11.0, 0.0, 4.0 - NAV_RADIUS - 0.2);
+        let path = graph.path(from, to).expect("same hallway is walkable");
+
+        assert_eq!(path.len(), 2, "expected a centerline leg and final goal");
+        assert!((path[0].z - 2.0).abs() < 0.001, "path={path:?}");
+        assert!((path[0].x - from.x).abs() < 0.001, "path={path:?}");
+        assert_eq!(path[1], to);
     }
 
     #[test]
