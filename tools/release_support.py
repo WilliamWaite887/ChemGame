@@ -15,7 +15,9 @@ import struct
 import subprocess
 import sys
 
-ROOT_FILES = ("Cargo.toml", "Cargo.lock", "build.rs", "CREDITS.md", "EULA.md", "PRIVACY.md", "rust-toolchain.toml")
+# Tests need this authoring inventory, but not the rest of the art-source tree.
+STATION_INVENTORY = "art-source/life-between-departments/inventory.json"
+ROOT_FILES = ("Cargo.toml", "Cargo.lock", "build.rs", "CREDITS.md", "EULA.md", "PRIVACY.md", "rust-toolchain.toml", STATION_INVENTORY)
 ROOT_DIRS = ("src", "crates", "assets", "release", "tools", "docs")
 BINARIES = {"Windows": ("chemgame.exe", "steam_api64.dll"), "Linux": ("chemgame", "libsteam_api.so")}
 
@@ -78,7 +80,7 @@ def input_files(repo):
         if path.name.startswith(".env") or ".local." in path.name or path.suffix in (".pem", ".key", ".pfx", ".dpapi"): continue
         safe_path(repo, relative)
         out[relative] = digest(path)
-    for name in ("Cargo.toml", "Cargo.lock", "build.rs", "CREDITS.md", "EULA.md", "PRIVACY.md", "release/assets.ron"):
+    for name in ("Cargo.toml", "Cargo.lock", "build.rs", "CREDITS.md", "EULA.md", "PRIVACY.md", "release/assets.ron", STATION_INVENTORY):
         if name not in out: raise ValueError(f"missing snapshot input: {name}")
     return out
 
