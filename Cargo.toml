@@ -93,6 +93,8 @@ opt-level = 3
 
 [dev-dependencies]
 ron = "0.11"
+# Bevy already uses this parser; expose channel readers for animation export tests.
+gltf = { version = "1.4.1", default-features = false, features = ["utils", "names"] }
 # The same parser `bevy_trenchbroom` loads maps with, pinned to the version it
 # depends on, so `lab::tb_map` validates the map against the real thing rather
 # than against our own idea of the format.

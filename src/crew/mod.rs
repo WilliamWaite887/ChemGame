@@ -17,8 +17,9 @@ use chem_sim::StatusKind;
 use serde::{Deserialize, Serialize};
 
 use crate::body::{Bloodstream, Body, COLLAPSE_PENALTY};
-use crate::character_lab::{
-    character_animation_speed, desired_character_animation, CharacterAnimation,
+use crate::character_animation::{
+    character_animation_speed, load_character_graph, symptom_start_time, AnimationContext,
+    CharacterAnimation, CharacterNodes, CharacterPosture, PresentedSymptom, ReactionSelection,
 };
 use crate::interaction::{Interactable, InteractionMode};
 use crate::lab::{DeliveryLane, DeliveryStations, MapReady, COUNTER_SPOT, DOOR_MAX_X, DOOR_MIN_X};
@@ -495,9 +496,17 @@ impl CrewRoute {
 
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn routing_diagnostic(&self) -> String {
-        format!("pending {:?}, index {}/{}, recoveries {}, remaining mark {}, next {:?}, goal {:?}, counter_bound {}",
-            self.pending, self.index, self.waypoints.len(), self.unstick, self.recovery_remaining,
-            self.waypoints.get(self.index), self.waypoints.last(), self.counter_bound)
+        format!(
+            "pending {:?}, index {}/{}, recoveries {}, remaining mark {}, next {:?}, goal {:?}, counter_bound {}",
+            self.pending,
+            self.index,
+            self.waypoints.len(),
+            self.unstick,
+            self.recovery_remaining,
+            self.waypoints.get(self.index),
+            self.waypoints.last(),
+            self.counter_bound
+        )
     }
 
     fn record_recovery_progress(&mut self, remaining: f32) {
@@ -699,27 +708,20 @@ impl CrewAssets {
 struct CrewModelAsset {
     scene: Handle<WorldAsset>,
     animation_graph: Handle<AnimationGraph>,
-    animation_nodes: [AnimationNodeIndex; 15],
+    animation_nodes: CharacterNodes,
 }
 
 fn load_crew_model(
+    commands: &mut Commands,
     path: &'static str,
     asset_server: &AssetServer,
     animation_graphs: &mut Assets<AnimationGraph>,
 ) -> CrewModelAsset {
-    // Blender exports Actions alphabetically: Collapsed, Idle, Sedated,
-    // Sitting, Stimulated, Unsteady, Walk, WalkDrunk, Working. Mirrors
-    // `character_lab::load_character_lab_assets`'s own mapping — the two
-    // load the same rig's clips, just per-department GLBs instead of one
-    // shared test-subject GLB.
-    let (graph, nodes) =
-        AnimationGraph::from_clips(crate::stagecraft::character_clips(asset_server, path));
+    let (graph, nodes) = load_character_graph(commands, asset_server, animation_graphs, path);
     CrewModelAsset {
         scene: asset_server.load(GltfAssetLabel::Scene(0).from_asset(path)),
-        animation_graph: animation_graphs.add(graph),
-        animation_nodes: nodes
-            .try_into()
-            .expect("the shared crew rig has fifteen clips"),
+        animation_graph: graph,
+        animation_nodes: nodes,
     }
 }
 
@@ -728,55 +730,65 @@ fn load_crew_assets(
     asset_server: Res<AssetServer>,
     mut animation_graphs: ResMut<Assets<AnimationGraph>>,
 ) {
-    commands.insert_resource(CrewAssets {
+    let assets = CrewAssets {
         models: [
             load_crew_model(
+                &mut commands,
                 "3dassets/glb/first_char_medical.glb",
                 &asset_server,
                 &mut animation_graphs,
             ),
             load_crew_model(
+                &mut commands,
                 "3dassets/glb/first_char_security.glb",
                 &asset_server,
                 &mut animation_graphs,
             ),
             load_crew_model(
+                &mut commands,
                 "3dassets/glb/first_char_engineering.glb",
                 &asset_server,
                 &mut animation_graphs,
             ),
             load_crew_model(
+                &mut commands,
                 "3dassets/glb/first_char_cargo.glb",
                 &asset_server,
                 &mut animation_graphs,
             ),
             load_crew_model(
+                &mut commands,
                 "3dassets/glb/first_char_service.glb",
                 &asset_server,
                 &mut animation_graphs,
             ),
             load_crew_model(
+                &mut commands,
                 "3dassets/glb/first_char_corwin.glb",
                 &asset_server,
                 &mut animation_graphs,
             ),
             load_crew_model(
+                &mut commands,
                 "3dassets/glb/first_char_cult_watching.glb",
                 &asset_server,
                 &mut animation_graphs,
             ),
             load_crew_model(
+                &mut commands,
                 "3dassets/glb/first_char_cult_silent.glb",
                 &asset_server,
                 &mut animation_graphs,
             ),
             load_crew_model(
+                &mut commands,
                 "3dassets/glb/first_char_cult_blooded.glb",
                 &asset_server,
                 &mut animation_graphs,
             ),
         ],
-    });
+    };
+    commands.insert_resource(assets);
 }
 
 /// The imported visual root, and the crew member it belongs to.
@@ -813,6 +825,7 @@ struct CrewAnimationController {
     crew: Entity,
     theme: usize,
     current: CharacterAnimation,
+    reaction: ReactionSelection,
     last_position: Option<Vec3>,
     motion_hold: f32,
 }
@@ -956,6 +969,7 @@ fn attach_crew_animation(
                 crew: visual.crew,
                 theme: visual.theme,
                 current: initial,
+                reaction: ReactionSelection::default(),
                 last_position: None,
                 motion_hold: 0.0,
             },
@@ -993,11 +1007,12 @@ fn post_presentation_animation(
 
 #[allow(clippy::too_many_arguments)]
 fn drive_crew_animation(
+    mut commands: Commands,
     time: Res<Time>,
     assets: Option<Res<CrewAssets>>,
     performances: Query<&crate::stagecraft::Performance>,
     crew_posts: Res<CrewPosts>,
-    bloods: Query<&Bloodstream>,
+    bloods: Query<(&Bloodstream, Option<&crate::body::Body>)>,
     routes: Query<&CrewRoute>,
     errands: Query<&Errand>,
     pursuits: Query<&crate::showdown::Pursuit>,
@@ -1014,7 +1029,7 @@ fn drive_crew_animation(
         return;
     };
     for (mut player, mut transitions, mut controller) in &mut players {
-        let Ok(blood) = bloods.get(controller.crew) else {
+        let Ok((blood, body)) = bloods.get(controller.crew) else {
             continue;
         };
         // All three ways a body can be walking, not just the ordinary one.
@@ -1042,51 +1057,70 @@ fn drive_crew_animation(
             || pursuits
                 .get(controller.crew)
                 .is_ok_and(crate::showdown::Pursuit::is_moving);
-        let mut desired = desired_character_animation(&blood.0, moving);
-        if !moving {
-            desired = match postures.get(controller.crew).copied() {
-                Ok(crate::utility_ai::NpcPosture::Lying) => CharacterAnimation::Collapsed,
-                Ok(crate::utility_ai::NpcPosture::Sitting)
-                    if desired == CharacterAnimation::Idle =>
-                {
-                    CharacterAnimation::Sitting
-                }
-                _ => desired,
-            };
-        }
-        // Neither `Working` nor `Sitting` has a bloodstream signal of its
-        // own — both are a presentation choice layered on top of an
-        // otherwise-plain `Idle`, derived from comparing the resident's own
-        // (replicated) `Transform` against the (locally-known) `CrewPosts`
-        // marker positions. No new network state: both peers already have
-        // everything this needs.
+        let posture = match postures.get(controller.crew).copied() {
+            Ok(crate::utility_ai::NpcPosture::Lying) => CharacterPosture::Lying,
+            Ok(crate::utility_ai::NpcPosture::Sitting) if !moving => CharacterPosture::Sitting,
+            _ => CharacterPosture::Standing,
+        };
+        let post_animation = if !moving {
+            members
+                .get(controller.crew)
+                .ok()
+                .zip(transforms.get(controller.crew).ok())
+                .and_then(|(member, at)| {
+                    post_presentation_animation(&crew_posts, member, at.translation)
+                })
+        } else {
+            None
+        };
+        let posture = if posture == CharacterPosture::Standing
+            && post_animation == Some(CharacterAnimation::Sitting)
+        {
+            CharacterPosture::Sitting
+        } else {
+            posture
+        };
+        let action = performances
+            .get(controller.crew)
+            .ok()
+            .and_then(|p| p.animation(&blood.0));
+        let mut desired = controller.reaction.resolve(
+            &blood.0,
+            AnimationContext {
+                moving,
+                collapsed: body.is_some_and(|b| b.0.collapsed),
+                posture,
+                action,
+            },
+            time.delta_secs(),
+        );
         if desired == CharacterAnimation::Idle {
-            if let (Ok(member), Ok(transform)) = (
-                members.get(controller.crew),
-                transforms.get(controller.crew),
-            ) {
-                if let Some(post_animation) =
-                    post_presentation_animation(&crew_posts, member, transform.translation)
-                {
-                    desired = post_animation;
-                }
+            if let Some(post) = post_animation {
+                desired = post;
             }
         }
         let model = &assets.models[controller.theme];
-        if let Some(action) = performances
-            .get(controller.crew)
-            .ok()
-            .and_then(|p| p.animation(&blood.0))
-        {
-            desired = action;
-        }
-        let node = model.animation_nodes[desired as usize];
+        let node = controller.reaction.node(desired, &model.animation_nodes);
         let speed = character_animation_speed(&blood.0, desired);
-        if desired != controller.current {
+        if desired != controller.current || transitions.get_main_animation() != Some(node) {
+            // Keep the current beat when only expression strength changes.
+            let seek = if desired == controller.current {
+                transitions
+                    .get_main_animation()
+                    .and_then(|old| player.animation(old))
+                    .map(|active| active.seek_time())
+            } else {
+                None
+            }
+            .unwrap_or_else(|| symptom_start_time(controller.crew, desired));
             transitions
                 .play(&mut player, node, Duration::from_millis(260))
                 .repeat()
-                .set_speed(speed);
+                .set_speed(speed)
+                .set_seek_time(seek);
+            commands
+                .entity(controller.crew)
+                .insert(PresentedSymptom(desired.authored_symptom()));
             controller.current = desired;
         } else if let Some(active) = player.animation_mut(node) {
             active.set_speed(speed);

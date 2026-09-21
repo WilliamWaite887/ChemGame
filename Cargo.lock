@@ -2321,6 +2321,7 @@ dependencies = [
  "bevy_replicon_renet2",
  "bevy_trenchbroom",
  "chem_sim",
+ "gltf",
  "opus",
  "postcard",
  "quake-map",

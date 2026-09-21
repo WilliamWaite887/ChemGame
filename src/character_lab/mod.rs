@@ -13,6 +13,12 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 use crate::body::{Bloodstream, Body};
+#[cfg(test)]
+use crate::character_animation::desired_character_animation;
+use crate::character_animation::{
+    character_animation_speed, load_character_graph, symptom_start_time, AnimationContext,
+    CharacterAnimation, CharacterNodes, PresentedSymptom, ReactionSelection,
+};
 use crate::chem_data::ChemDb;
 use crate::containers::{Container, ContainerKind};
 use crate::interaction::{InteractRequested, Interactable};
@@ -31,7 +37,7 @@ const SAMPLE_UNITS: i32 = 5;
 
 /// Broad enough to exercise every current presentation channel without
 /// turning the development rack into a duplicate of the chemistry book.
-const TEST_DOSES: [(&str, &str); 8] = [
+const TEST_DOSES: [(&str, &str); 9] = [
     ("hyperzine", "hastened"),
     ("chloral_hydrate", "sedated + blurred"),
     ("hooch", "drunk + unsteady"),
@@ -40,6 +46,7 @@ const TEST_DOSES: [(&str, &str); 8] = [
     ("unstable_mutagen", "mutating + irradiated"),
     ("space_drugs", "euphoric + hallucinating"),
     ("bath_salts", "paranoid + hastened"),
+    ("carbon_dioxide", "choking"),
 ];
 
 pub struct CharacterLabPlugin;
@@ -67,6 +74,7 @@ impl Plugin for CharacterLabPlugin {
                 drive_test_subject_animation.after(attach_test_subject_animation),
                 pace_locomotion_previews.run_if(is_authority),
                 reset_subject_and_samples.run_if(is_authority),
+                preview_effect_controls.run_if(is_authority),
             )
                 .run_if(in_state(AppState::Playing)),
         );
@@ -117,39 +125,14 @@ struct TestDose(ReagentId);
 struct CharacterLabAssets {
     subject: Handle<WorldAsset>,
     animation_graph: Handle<AnimationGraph>,
-    animation_nodes: [AnimationNodeIndex; 9],
+    animation_nodes: CharacterNodes,
 }
 
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Component)]
 struct TestSubjectAnimationPlayer {
     subject: Entity,
     current: CharacterAnimation,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CharacterAnimation {
-    Idle = 0,
-    Stimulated = 1,
-    Sedated = 2,
-    Unsteady = 3,
-    Collapsed = 4,
-    Walk = 5,
-    WalkDrunk = 6,
-    /// A looping upper-body gesture for a resident standing at their own
-    /// work post. Never selected by [`desired_character_animation`] itself —
-    /// it has no bloodstream signal to key off — `crew::drive_crew_animation`
-    /// layers it on top of an otherwise-idle resident by comparing their own
-    /// position against `crew::CrewPosts`.
-    Working = 7,
-    /// A held pose for a resident at a communal relax spot's seat. Selected
-    /// the same way `Working` is — see its doc comment.
-    Sitting = 8,
-    Apply = 9,
-    Charge = 10,
-    CultAttack = 11,
-    CultNotice = 12,
-    Pour = 13,
-    Stagger = 14,
+    reaction: ReactionSelection,
 }
 
 fn load_character_lab_assets(
@@ -159,29 +142,16 @@ fn load_character_lab_assets(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut animation_graphs: ResMut<Assets<AnimationGraph>>,
 ) {
-    // Blender exports Actions alphabetically: Collapsed, Idle, Sedated,
-    // Sitting, Stimulated, Unsteady, Walk, WalkDrunk, Working. Keep
-    // gameplay-facing node order explicit even though Blender stores the
-    // clips alphabetically. Verified against the exported GLB's own
-    // `animations` array, not guessed — see the station-kit/Bevy-postdates-
-    // cutoff memory's rule for this exact pipeline.
-    let (animation_graph, animation_nodes) = AnimationGraph::from_clips([
-        asset_server.load(GltfAssetLabel::Animation(1).from_asset(SUBJECT_MODEL)), // Idle
-        asset_server.load(GltfAssetLabel::Animation(4).from_asset(SUBJECT_MODEL)), // Stimulated
-        asset_server.load(GltfAssetLabel::Animation(2).from_asset(SUBJECT_MODEL)), // Sedated
-        asset_server.load(GltfAssetLabel::Animation(5).from_asset(SUBJECT_MODEL)), // Unsteady
-        asset_server.load(GltfAssetLabel::Animation(0).from_asset(SUBJECT_MODEL)), // Collapsed
-        asset_server.load(GltfAssetLabel::Animation(6).from_asset(SUBJECT_MODEL)), // Walk
-        asset_server.load(GltfAssetLabel::Animation(7).from_asset(SUBJECT_MODEL)), // WalkDrunk
-        asset_server.load(GltfAssetLabel::Animation(8).from_asset(SUBJECT_MODEL)), // Working
-        asset_server.load(GltfAssetLabel::Animation(3).from_asset(SUBJECT_MODEL)), // Sitting
-    ]);
+    let (animation_graph, animation_nodes) = load_character_graph(
+        &mut commands,
+        &asset_server,
+        &mut animation_graphs,
+        SUBJECT_MODEL,
+    );
     commands.insert_resource(CharacterLabAssets {
         subject: asset_server.load(GltfAssetLabel::Scene(0).from_asset(SUBJECT_MODEL)),
-        animation_graph: animation_graphs.add(animation_graph),
-        animation_nodes: animation_nodes
-            .try_into()
-            .expect("the character animation graph has exactly nine clips"),
+        animation_graph,
+        animation_nodes,
     });
 
     // A deliberately plain local-only plinth for the sample row. The bottles
@@ -252,7 +222,11 @@ fn spawn_character_lab(mut commands: Commands, db: Res<ChemDb>) {
             sample,
             TestDose(reagent),
             Interactable::new(format!("{reagent_name} sample — {effect}")),
-            Transform::from_xyz(start_x + index as f32 * 0.445, SAMPLE_Y, RACK_POSITION.z),
+            Transform::from_xyz(
+                start_x + index as f32 * (3.10 / (TEST_DOSES.len() - 1) as f32),
+                SAMPLE_Y,
+                RACK_POSITION.z,
+            ),
             Replicated,
             crate::until_we_leave_the_lab(),
         ));
@@ -405,83 +379,17 @@ fn attach_test_subject_animation(
             TestSubjectAnimationPlayer {
                 subject,
                 current: initial,
+                reaction: ReactionSelection::default(),
             },
         ));
     }
 }
 
-pub(crate) fn desired_character_animation(
-    blood: &chem_sim::Bloodstream,
-    locomotion_preview: bool,
-) -> CharacterAnimation {
-    if blood.incapacitated() || blood.appears_dead() {
-        CharacterAnimation::Collapsed
-    } else if locomotion_preview {
-        if blood.status(StatusKind::Unsteady).intensity > 0.0
-            || blood.status(StatusKind::Drunk).intensity > 0.0
-        {
-            CharacterAnimation::WalkDrunk
-        } else {
-            CharacterAnimation::Walk
-        }
-    } else if blood.status(StatusKind::Sedated).intensity > 0.0
-        || blood.status(StatusKind::Sluggish).intensity > 0.0
-    {
-        CharacterAnimation::Sedated
-    } else if blood.status(StatusKind::Unsteady).intensity > 0.0
-        || blood.status(StatusKind::Drunk).intensity > 0.0
-    {
-        CharacterAnimation::Unsteady
-    } else if blood.status(StatusKind::Hastened).intensity > 0.0
-        || blood.status(StatusKind::Paranoid).intensity > 0.0
-        || blood.status(StatusKind::Euphoric).intensity > 0.0
-    {
-        CharacterAnimation::Stimulated
-    } else {
-        CharacterAnimation::Idle
-    }
-}
-
-pub(crate) fn character_animation_speed(
-    blood: &chem_sim::Bloodstream,
-    animation: CharacterAnimation,
-) -> f32 {
-    match animation {
-        CharacterAnimation::Idle => 1.0,
-        CharacterAnimation::Stimulated => {
-            1.0 + blood.status(StatusKind::Hastened).intensity.min(3.0) * 0.16
-        }
-        CharacterAnimation::Sedated => {
-            (0.82 - blood.status(StatusKind::Sedated).intensity * 0.08).max(0.45)
-        }
-        CharacterAnimation::Unsteady => {
-            0.90 + blood.status(StatusKind::Unsteady).intensity.min(3.0) * 0.08
-        }
-        CharacterAnimation::Collapsed => 1.0,
-        CharacterAnimation::Walk => {
-            (1.0 - blood.status(StatusKind::Sedated).intensity.min(3.0) * 0.12).max(0.58)
-        }
-        CharacterAnimation::WalkDrunk => {
-            (0.88 - blood.status(StatusKind::Drunk).intensity.min(3.0) * 0.06).max(0.58)
-        }
-        // Neither is ever selected while a chemical status would otherwise
-        // apply — `drive_crew_animation` only reaches for them once
-        // `desired_character_animation` has already settled on `Idle` — so
-        // there is no bloodstream signal to scale either by.
-        CharacterAnimation::Working => 1.0,
-        CharacterAnimation::Sitting => 1.0,
-        CharacterAnimation::Apply
-        | CharacterAnimation::Charge
-        | CharacterAnimation::CultAttack
-        | CharacterAnimation::CultNotice
-        | CharacterAnimation::Pour
-        | CharacterAnimation::Stagger => 1.0,
-    }
-}
-
 fn drive_test_subject_animation(
+    mut commands: Commands,
+    time: Res<Time>,
     assets: Option<Res<CharacterLabAssets>>,
-    bloods: Query<&Bloodstream>,
+    bloods: Query<(&Bloodstream, Option<&crate::body::Body>)>,
     locomotion_previews: Query<(), With<LocomotionPreview>>,
     mut players: Query<(
         &mut AnimationPlayer,
@@ -493,18 +401,40 @@ fn drive_test_subject_animation(
         return;
     };
     for (mut player, mut transitions, mut controller) in &mut players {
-        let Ok(blood) = bloods.get(controller.subject) else {
+        let Ok((blood, body)) = bloods.get(controller.subject) else {
             continue;
         };
-        let desired =
-            desired_character_animation(&blood.0, locomotion_previews.contains(controller.subject));
-        let node = assets.animation_nodes[desired as usize];
+        let moving = locomotion_previews.contains(controller.subject);
+        let desired = controller.reaction.resolve(
+            &blood.0,
+            AnimationContext {
+                moving,
+                collapsed: body.is_some_and(|b| b.0.collapsed),
+                ..default()
+            },
+            time.delta_secs(),
+        );
+        let node = controller.reaction.node(desired, &assets.animation_nodes);
         let speed = character_animation_speed(&blood.0, desired);
-        if desired != controller.current {
+        if desired != controller.current || transitions.get_main_animation() != Some(node) {
+            // Keep the current beat when only expression strength changes.
+            let seek = if desired == controller.current {
+                transitions
+                    .get_main_animation()
+                    .and_then(|old| player.animation(old))
+                    .map(|active| active.seek_time())
+            } else {
+                None
+            }
+            .unwrap_or_else(|| symptom_start_time(controller.subject, desired));
             transitions
                 .play(&mut player, node, Duration::from_millis(320))
                 .repeat()
-                .set_speed(speed);
+                .set_speed(speed)
+                .set_seek_time(seek);
+            commands
+                .entity(controller.subject)
+                .insert(PresentedSymptom(desired.authored_symptom()));
             controller.current = desired;
         } else if let Some(active) = player.animation_mut(node) {
             active.set_speed(speed);
@@ -515,13 +445,18 @@ fn drive_test_subject_animation(
 fn pace_locomotion_previews(
     time: Res<Time>,
     mut previews: Query<
-        (&Bloodstream, &mut Transform, &mut LocomotionPreviewState),
+        (
+            &Body,
+            &Bloodstream,
+            &mut Transform,
+            &mut LocomotionPreviewState,
+        ),
         With<LocomotionPreview>,
     >,
 ) {
     let lane_length = LOCOMOTION_START.distance(LOCOMOTION_END);
-    for (blood, mut transform, mut state) in &mut previews {
-        if blood.0.incapacitated() || blood.0.appears_dead() {
+    for (body, blood, mut transform, mut state) in &mut previews {
+        if body.0.collapsed || blood.0.incapacitated() || blood.0.appears_dead() {
             continue;
         }
 
@@ -557,6 +492,96 @@ fn locomotion_facing(direction: f32) -> Quat {
     } else {
         -std::f32::consts::FRAC_PI_2
     })
+}
+
+#[derive(Component)]
+struct EffectPreviewLabel;
+
+/// Debug-only, authority-owned status injection. Ordinary samples still exercise
+/// metabolism; these controls isolate symptoms for visual comparisons.
+fn preview_effect_controls(
+    mut commands: Commands,
+    keys: Res<ButtonInput<KeyCode>>,
+    text_focus: Option<Res<crate::local_input::TextInputActive>>,
+    mut mode: Local<usize>,
+    mut strong: Local<bool>,
+    mut subjects: Query<(&mut Body, &mut Bloodstream), With<TestSubject>>,
+    mut labels: Query<&mut Text, With<EffectPreviewLabel>>,
+) {
+    if text_focus.is_some_and(|focus| focus.0)
+        || !(keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight))
+        || subjects.is_empty()
+    {
+        return;
+    }
+    if keys.just_pressed(KeyCode::F11) {
+        *mode = (*mode + 1) % EFFECT_PREVIEWS.len();
+    } else if keys.just_pressed(KeyCode::F12) {
+        *strong = !*strong;
+    } else {
+        return;
+    }
+    let intensity = if *strong { 1.8 } else { 0.6 };
+    for (mut body, mut blood) in &mut subjects {
+        *body = Body::default();
+        blood.0 = isolated_preview_blood(*mode, intensity);
+    }
+    let name = EFFECT_PREVIEWS[*mode].0;
+    let label = format!(
+        "EFFECT PREVIEW: {name} ({intensity:.1})\nCtrl+F11: next | Ctrl+F12: intensity\nE on subject: clear; samples still work"
+    );
+    if let Ok(mut text) = labels.single_mut() {
+        text.0 = label;
+    } else {
+        commands.spawn((
+            EffectPreviewLabel,
+            Text::new(label),
+            TextFont {
+                font_size: FontSize::Px(16.0),
+                ..default()
+            },
+            Node {
+                position_type: PositionType::Absolute,
+                right: px(18),
+                top: px(100),
+                ..default()
+            },
+            crate::until_we_leave_the_lab(),
+        ));
+    }
+}
+
+const EFFECT_PREVIEWS: &[(&str, &[StatusKind])] = &[
+    ("Neutral", &[]),
+    ("Chilled", &[StatusKind::Chilled]),
+    ("Paranoid", &[StatusKind::Paranoid]),
+    (
+        "Chilled + Paranoid",
+        &[StatusKind::Chilled, StatusKind::Paranoid],
+    ),
+    ("Burning", &[StatusKind::Burning]),
+    ("Hallucinating", &[StatusKind::Hallucinating]),
+    ("Euphoric", &[StatusKind::Euphoric]),
+    ("Choking", &[StatusKind::Choking]),
+    ("Hastened", &[StatusKind::Hastened]),
+    ("Sedated", &[StatusKind::Sedated]),
+    ("Drunk", &[StatusKind::Drunk]),
+    (
+        "Euphoric + Hallucinating",
+        &[StatusKind::Euphoric, StatusKind::Hallucinating],
+    ),
+    (
+        "Burning + Choking",
+        &[StatusKind::Burning, StatusKind::Choking],
+    ),
+];
+
+fn isolated_preview_blood(mode: usize, intensity: f32) -> chem_sim::Bloodstream {
+    let mut blood = chem_sim::Bloodstream::default();
+    for &status in EFFECT_PREVIEWS[mode].1 {
+        blood.add_status(status, 300.0, intensity);
+    }
+    blood
 }
 
 fn reset_subject_and_samples(
@@ -612,6 +637,28 @@ mod tests {
         for (key, _) in TEST_DOSES {
             assert!(db.reagents.id_of(key).is_some(), "unknown test dose {key}");
         }
+    }
+
+    #[test]
+    fn isolated_previews_start_clean_and_keep_intensities_separate() {
+        for (mode, (_, statuses)) in EFFECT_PREVIEWS.iter().enumerate() {
+            let count = statuses.len();
+            let blood = isolated_preview_blood(mode, 0.6);
+            assert_eq!(blood.active_statuses().count(), count);
+            for status in chem_sim::StatusKind::ALL {
+                assert_eq!(
+                    blood.status(status).intensity,
+                    if statuses.contains(&status) { 0.6 } else { 0.0 }
+                );
+            }
+            assert!(!blood.incapacitated());
+        }
+        assert_eq!(
+            isolated_preview_blood(1, 1.8)
+                .status(StatusKind::Chilled)
+                .intensity,
+            1.8
+        );
     }
 
     #[test]

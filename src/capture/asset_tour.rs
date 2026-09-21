@@ -38,6 +38,7 @@ pub(super) fn register(app: &mut App) {
     };
     std::fs::create_dir_all(&output).expect("create asset-tour output directory");
     super::cult_tour::register(app);
+    super::effect_tour::register(app);
     app.insert_resource(AssetTour {
         output,
         elapsed: -12.0,
@@ -50,6 +51,7 @@ pub(super) fn register(app: &mut App) {
         Update,
         tour.after(super::fly_camera)
             .after(super::cult_tour::ReviewUpdate)
+            .after(super::effect_tour::ReviewUpdate)
             .run_if(in_state(AppState::Playing))
             .run_if(resource_exists::<MapReady>)
             .run_if(resource_exists::<AssetTour>)
@@ -67,6 +69,7 @@ fn stop_tour(mut commands: Commands) {
     // the menu. CapturePlugin separately restores the ordinary player camera.
     commands.remove_resource::<AssetTour>();
     commands.remove_resource::<super::cult_tour::CultReview>();
+    commands.remove_resource::<super::effect_tour::EffectReview>();
 }
 
 // Eye-height room views. Stable poses
@@ -113,11 +116,14 @@ fn tour(
     mut cameras: Query<&mut Transform, With<PlayerCamera>>,
     mut exit: MessageWriter<AppExit>,
     cult: Option<Res<super::cult_tour::CultReview>>,
+    effects: Option<Res<super::effect_tour::EffectReview>>,
 ) {
     if cult.as_ref().is_some_and(|review| !review.ready) {
         return;
     }
-    let views = if cult.is_some() {
+    let views = if effects.is_some() {
+        super::effect_tour::VIEWS
+    } else if cult.is_some() {
         super::cult_tour::VIEWS
     } else {
         VIEWS

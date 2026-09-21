@@ -3,7 +3,7 @@
 //! children; hit testing, navigation, damage and replication roots are unchanged.
 use crate::{
     audio::{Sfx, WorldSfx},
-    character_lab::CharacterAnimation,
+    character_animation::CharacterAnimation,
     containers::{Container, ContainerVisual},
     AppState,
 };
@@ -65,7 +65,8 @@ pub(crate) struct Performance {
 }
 impl Performance {
     pub(crate) fn animation(&self, blood: &chem_sim::Bloodstream) -> Option<CharacterAnimation> {
-        (!blood.incapacitated() && self.remaining > 0.0).then(|| self.kind.animation())
+        (!blood.incapacitated() && !blood.appears_dead() && self.remaining > 0.0)
+            .then(|| self.kind.animation())
     }
 }
 #[derive(Component)]
@@ -529,21 +530,6 @@ fn notice_stagger(
             commands.entity(entity).insert(WasUnsteady(unsteady));
         }
     }
-}
-
-/// Both player and crew GLBs now share the nine-clip base rig. Keeping the
-/// semantic mapping here prevents a later added Blender Action shifting gait.
-pub(crate) fn character_clips(
-    server: &AssetServer,
-    path: &'static str,
-) -> Vec<Handle<AnimationClip>> {
-    [1, 4, 2, 5, 0, 6, 7, 8, 3]
-        .into_iter()
-        .map(|i| server.load(GltfAssetLabel::Animation(i).from_asset(path)))
-        .chain((0..6).map(|i| {
-            server.load(GltfAssetLabel::Animation(i).from_asset("3dassets/glb/chem_actions.glb"))
-        }))
-        .collect()
 }
 
 #[cfg(debug_assertions)]

@@ -13,6 +13,7 @@ mod botanist;
 /// Screenshot-capture dev tool: HUD hide + free camera. See its own doc
 /// comment for why this is safe to toggle mid-session.
 mod capture;
+mod character_animation;
 mod character_lab;
 mod chem_data;
 mod chem_world;
@@ -329,7 +330,10 @@ fn main() {
     // reason as `freight` — a dev-only screenshot tool, unrelated to any of
     // the groupings above, so it has no natural home in one of them anyway.
     app.add_plugins(capture::CapturePlugin);
-    app.add_plugins(stagecraft::StagecraftPlugin);
+    app.add_plugins((
+        stagecraft::StagecraftPlugin,
+        character_animation::CharacterAnimationPlugin,
+    ));
 
     // Kept out of the tuple above (already near Bevy's 16-plugin limit) and
     // added only when Steam actually initialised — its systems assume

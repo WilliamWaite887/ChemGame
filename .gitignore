@@ -114,3 +114,13 @@ graphify-out/
 CLAUDE.md
 AGENTS.md
 docs/development-next-steps.md
+docs/concepts/character-rig/chemical-effects-pilot/Shiver.gif
+docs/concepts/character-rig/chemical-effects-pilot/Suspicious.gif
+docs/concepts/character-rig/chemical-effects-pilot/README.md
+docs/concepts/character-rig/chemical-effects-pilot/contact-sheet.jpg
+.gitignore
+docs/concepts/character-rig/chemical-effects-pilot/WalkShiver.gif
+docs/concepts/character-rig/chemical-effects-pilot/WalkSuspicious.gif
+assets/3dassets/build_chemical_effects.py
+assets/3dassets/render_chemical_effects.py
+tools/assemble_chemical_effect_previews.py

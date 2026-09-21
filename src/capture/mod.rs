@@ -10,6 +10,8 @@ pub(crate) mod asset_tour;
 #[cfg(debug_assertions)]
 mod cult_tour;
 #[cfg(debug_assertions)]
+mod effect_tour;
+#[cfg(debug_assertions)]
 pub(crate) mod trailer;
 pub struct CapturePlugin;
 impl Plugin for CapturePlugin {

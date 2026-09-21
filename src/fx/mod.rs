@@ -445,22 +445,66 @@ fn effective_fov_radians(base_degrees: f32, sluggish: f32, hastened: f32) -> f32
 /// A gait wobble, computed fresh from the current time rather than
 /// accumulated onto — a status wearing off shrinks the wobble back toward
 /// zero instead of leaving whatever the last frame's offset happened to be.
-fn gait_offset(blood: &ChemBloodstream, t: f32) -> (Vec3, f32) {
-    let drunk = blood.status(StatusKind::Drunk).intensity;
-    let unsteady = blood.status(StatusKind::Unsteady).intensity;
-    let hastened = blood.status(StatusKind::Hastened).intensity;
-    let sluggish = blood.status(StatusKind::Sluggish).intensity;
+fn gait_offset(blood: &ChemBloodstream, t: f32, authored: Option<StatusKind>) -> (Vec3, f32) {
+    let drunk = if authored == Some(StatusKind::Drunk) {
+        0.0
+    } else {
+        blood.status(StatusKind::Drunk).intensity
+    };
+    let unsteady = if authored == Some(StatusKind::Drunk) {
+        0.0
+    } else {
+        blood.status(StatusKind::Unsteady).intensity
+    };
+    let hastened = if authored == Some(StatusKind::Hastened) {
+        0.0
+    } else {
+        blood.status(StatusKind::Hastened).intensity
+    };
+    let sluggish = if authored == Some(StatusKind::Sedated) {
+        0.0
+    } else {
+        blood.status(StatusKind::Sluggish).intensity
+    };
     let irradiated = blood.status(StatusKind::Irradiated).intensity;
     let stabilized = blood.status(StatusKind::Stabilized).intensity;
-    let sedated = blood.status(StatusKind::Sedated).intensity;
-    let euphoric = blood.status(StatusKind::Euphoric).intensity;
-    let hallucinating = blood.status(StatusKind::Hallucinating).intensity;
-    let paranoid = blood.status(StatusKind::Paranoid).intensity;
+    let sedated = if authored == Some(StatusKind::Sedated) {
+        0.0
+    } else {
+        blood.status(StatusKind::Sedated).intensity
+    };
+    let euphoric = if authored == Some(StatusKind::Euphoric) {
+        0.0
+    } else {
+        blood.status(StatusKind::Euphoric).intensity
+    };
+    let hallucinating = if authored == Some(StatusKind::Hallucinating) {
+        0.0
+    } else {
+        blood.status(StatusKind::Hallucinating).intensity
+    };
+    let paranoid = if authored == Some(StatusKind::Paranoid) {
+        0.0
+    } else {
+        blood.status(StatusKind::Paranoid).intensity
+    };
     let analgesic = blood.status(StatusKind::Analgesic).intensity;
-    let burning = blood.status(StatusKind::Burning).intensity;
-    let chilled = blood.status(StatusKind::Chilled).intensity;
+    let burning = if authored == Some(StatusKind::Burning) {
+        0.0
+    } else {
+        blood.status(StatusKind::Burning).intensity
+    };
+    let chilled = if authored == Some(StatusKind::Chilled) {
+        0.0
+    } else {
+        blood.status(StatusKind::Chilled).intensity
+    };
     let radiation_shield = blood.status(StatusKind::RadiationShield).intensity;
-    let choking = blood.status(StatusKind::Choking).intensity;
+    let choking = if authored == Some(StatusKind::Choking) {
+        0.0
+    } else {
+        blood.status(StatusKind::Choking).intensity
+    };
     let mutating = blood.status(StatusKind::Mutating).intensity;
     let focused = blood.status(StatusKind::Focused).intensity;
 
@@ -583,16 +627,19 @@ fn body_scale(blood: &ChemBloodstream, t: f32) -> Vec3 {
 fn animate_chemist_body(
     time: Res<Time>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    bloods: Query<&Bloodstream>,
+    bloods: Query<(
+        &Bloodstream,
+        Option<&crate::character_animation::PresentedSymptom>,
+    )>,
     mut parts: Query<(&ChemistBody, &mut Transform)>,
     surfaces: Query<(&ChemistSurface, &MeshMaterial3d<StandardMaterial>)>,
 ) {
     let t = time.elapsed_secs();
     for (part, mut transform) in &mut parts {
-        let Ok(blood) = bloods.get(part.chemist) else {
+        let Ok((blood, symptom)) = bloods.get(part.chemist) else {
             continue;
         };
-        let (offset, roll) = gait_offset(&blood.0, t);
+        let (offset, roll) = gait_offset(&blood.0, t, symptom.and_then(|s| s.0));
         apply_part_pose(
             &mut transform,
             part.rest,
@@ -603,7 +650,7 @@ fn animate_chemist_body(
         );
     }
     for (surface, material) in &surfaces {
-        let Ok(blood) = bloods.get(surface.chemist) else {
+        let Ok((blood, _)) = bloods.get(surface.chemist) else {
             continue;
         };
         apply_part_tint(
@@ -681,16 +728,19 @@ fn apply_part_tint(
 fn animate_crew_body(
     time: Res<Time>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    bloods: Query<&Bloodstream>,
+    bloods: Query<(
+        &Bloodstream,
+        Option<&crate::character_animation::PresentedSymptom>,
+    )>,
     mut parts: Query<(&CrewBody, &mut Transform)>,
     surfaces: Query<(&CrewSurface, &MeshMaterial3d<StandardMaterial>)>,
 ) {
     let t = time.elapsed_secs();
     for (part, mut transform) in &mut parts {
-        let Ok(blood) = bloods.get(part.crew) else {
+        let Ok((blood, symptom)) = bloods.get(part.crew) else {
             continue;
         };
-        let (offset, roll) = gait_offset(&blood.0, t);
+        let (offset, roll) = gait_offset(&blood.0, t, symptom.and_then(|s| s.0));
         apply_part_pose(
             &mut transform,
             part.rest,
@@ -701,7 +751,7 @@ fn animate_crew_body(
         );
     }
     for (surface, material) in &surfaces {
-        let Ok(blood) = bloods.get(surface.crew) else {
+        let Ok((blood, _)) = bloods.get(surface.crew) else {
             continue;
         };
         apply_part_tint(
@@ -720,16 +770,19 @@ fn animate_crew_body(
 fn animate_test_subject(
     time: Res<Time>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    bloods: Query<&Bloodstream>,
+    bloods: Query<(
+        &Bloodstream,
+        Option<&crate::character_animation::PresentedSymptom>,
+    )>,
     mut visuals: Query<(&TestSubjectVisual, &mut Transform)>,
     surfaces: Query<(&TestSubjectSurface, &MeshMaterial3d<StandardMaterial>)>,
 ) {
     let t = time.elapsed_secs();
     for (visual, mut transform) in &mut visuals {
-        let Ok(blood) = bloods.get(visual.subject) else {
+        let Ok((blood, symptom)) = bloods.get(visual.subject) else {
             continue;
         };
-        let (mut offset, mut roll) = gait_offset(&blood.0, t);
+        let (mut offset, mut roll) = gait_offset(&blood.0, t, symptom.and_then(|s| s.0));
         if blood.0.incapacitated() || blood.0.appears_dead() {
             // The imported rig owns its authored collapsed pose. Primitive
             // characters still use gait_offset's whole-body fall, but layering
@@ -748,7 +801,7 @@ fn animate_test_subject(
     }
 
     for (surface, material) in &surfaces {
-        let Ok(blood) = bloods.get(surface.subject) else {
+        let Ok((blood, _)) = bloods.get(surface.subject) else {
             continue;
         };
         apply_part_tint(
@@ -774,7 +827,7 @@ mod tests {
     #[test]
     fn an_empty_bloodstream_wobbles_and_tints_nothing() {
         let blood = ChemBloodstream::default();
-        let (offset, roll) = gait_offset(&blood, 1.23);
+        let (offset, roll) = gait_offset(&blood, 1.23, None);
         assert_eq!(offset, Vec3::ZERO);
         assert_eq!(roll, 0.0);
 
@@ -814,7 +867,7 @@ mod tests {
         let mut blood = ChemBloodstream::default();
         blood.add_status(StatusKind::Drunk, 4.0, 1.0);
 
-        let (offset, roll) = gait_offset(&blood, 0.4);
+        let (offset, roll) = gait_offset(&blood, 0.4, None);
         assert_ne!((offset, roll), (Vec3::ZERO, 0.0));
 
         let tinted = status_tint(Color::WHITE, &blood).to_srgba();
@@ -823,6 +876,37 @@ mod tests {
             tinted.blue < base.blue,
             "a drunk flush should warm white away from blue"
         );
+    }
+
+    #[test]
+    fn authored_symptom_replaces_only_its_own_whole_body_jitter() {
+        for status in [
+            StatusKind::Chilled,
+            StatusKind::Paranoid,
+            StatusKind::Burning,
+            StatusKind::Hallucinating,
+            StatusKind::Euphoric,
+            StatusKind::Choking,
+            StatusKind::Hastened,
+            StatusKind::Sedated,
+            StatusKind::Drunk,
+        ] {
+            let mut blood = ChemBloodstream::default();
+            blood.add_status(status, 10.0, 1.0);
+            assert_ne!(gait_offset(&blood, 0.4, None), (Vec3::ZERO, 0.0));
+            assert_eq!(gait_offset(&blood, 0.4, Some(status)), (Vec3::ZERO, 0.0));
+            blood.add_status(StatusKind::Irradiated, 10.0, 1.0);
+            assert_ne!(gait_offset(&blood, 0.4, Some(status)), (Vec3::ZERO, 0.0));
+        }
+        for (secondary, authored) in [
+            (StatusKind::Sluggish, StatusKind::Sedated),
+            (StatusKind::Unsteady, StatusKind::Drunk),
+        ] {
+            let mut blood = ChemBloodstream::default();
+            blood.add_status(secondary, 10.0, 1.0);
+            assert_ne!(gait_offset(&blood, 0.4, None), (Vec3::ZERO, 0.0));
+            assert_eq!(gait_offset(&blood, 0.4, Some(authored)), (Vec3::ZERO, 0.0));
+        }
     }
 
     #[test]

@@ -1177,6 +1177,7 @@ mod tests {
                     .init_asset::<Image>()
                     .init_asset::<StandardMaterial>()
                     .init_asset::<WorldAsset>()
+                    .init_asset::<bevy::gltf::Gltf>()
                     .init_asset::<AnimationClip>()
                     .init_asset::<AnimationGraph>()
                     .add_systems(

@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 use crate::body::{Bloodstream, Body};
-use crate::character_lab::{
-    character_animation_speed, desired_character_animation, CharacterAnimation,
+use crate::character_animation::{
+    character_animation_speed, load_character_graph, symptom_start_time, AnimationContext,
+    CharacterAnimation, CharacterNodes, PresentedSymptom, ReactionSelection,
 };
 use crate::interaction::{Focus, InteractionMode};
 use crate::lab::{self, Solid};
@@ -490,7 +491,7 @@ fn adopt_my_chemist(mut commands: Commands, mut assigned: MessageReader<YouAreCh
 pub(crate) struct ChemistAssets {
     model: Handle<WorldAsset>,
     animation_graph: Handle<AnimationGraph>,
-    animation_nodes: [AnimationNodeIndex; 15],
+    animation_nodes: CharacterNodes,
 }
 
 pub(crate) fn load_chemist_assets(
@@ -500,13 +501,11 @@ pub(crate) fn load_chemist_assets(
 ) {
     let path = "3dassets/glb/first_char_player.glb";
     let (graph, nodes) =
-        AnimationGraph::from_clips(crate::stagecraft::character_clips(&asset_server, path));
+        load_character_graph(&mut commands, &asset_server, &mut animation_graphs, path);
     commands.insert_resource(ChemistAssets {
         model: asset_server.load(GltfAssetLabel::Scene(0).from_asset(path)),
-        animation_graph: animation_graphs.add(graph),
-        animation_nodes: nodes
-            .try_into()
-            .expect("the shared player rig has fifteen clips"),
+        animation_graph: graph,
+        animation_nodes: nodes,
     });
 }
 
@@ -536,6 +535,9 @@ struct ChemistFaceConfigured;
 struct ChemistAnimationController {
     chemist: Entity,
     current: CharacterAnimation,
+    reaction: ReactionSelection,
+    last_position: Option<Vec3>,
+    motion_hold: f32,
 }
 
 /// Gives every chemist something to look at.
@@ -691,16 +693,22 @@ fn attach_chemist_animation(
             ChemistAnimationController {
                 chemist: visual.chemist,
                 current: initial,
+                reaction: ReactionSelection::default(),
+                last_position: None,
+                motion_hold: 0.0,
             },
         ));
     }
 }
 
 fn drive_chemist_animation(
+    mut commands: Commands,
+    time: Res<Time>,
     assets: Option<Res<ChemistAssets>>,
     performances: Query<&crate::stagecraft::Performance>,
-    bloods: Query<&Bloodstream>,
+    bloods: Query<(&Bloodstream, Option<&crate::body::Body>)>,
     intents: Query<&MoveIntent>,
+    transforms: Query<&Transform>,
     mut players: Query<(
         &mut AnimationPlayer,
         &mut AnimationTransitions,
@@ -711,24 +719,60 @@ fn drive_chemist_animation(
         return;
     };
     for (mut player, mut transitions, mut controller) in &mut players {
-        let Ok(blood) = bloods.get(controller.chemist) else {
+        let Ok((blood, body)) = bloods.get(controller.chemist) else {
             continue;
         };
-        let moving = intents
-            .get(controller.chemist)
-            .is_ok_and(|intent| intent.direction != Vec2::ZERO);
-        let desired = performances
+        // MoveIntent belongs to the authority. Remote observers still see the
+        // gait through replicated displacement, held between network updates.
+        controller.motion_hold = (controller.motion_hold - time.delta_secs()).max(0.0);
+        if let Ok(at) = transforms.get(controller.chemist) {
+            if controller
+                .last_position
+                .is_some_and(|old| old.distance_squared(at.translation) > 0.000004)
+            {
+                controller.motion_hold = 0.15;
+            }
+            controller.last_position = Some(at.translation);
+        }
+        let moving = controller.motion_hold > 0.0
+            || intents
+                .get(controller.chemist)
+                .is_ok_and(|intent| intent.direction != Vec2::ZERO);
+        let action = performances
             .get(controller.chemist)
             .ok()
-            .and_then(|p| p.animation(&blood.0))
-            .unwrap_or_else(|| desired_character_animation(&blood.0, moving));
-        let node = assets.animation_nodes[desired as usize];
+            .and_then(|p| p.animation(&blood.0));
+        let desired = controller.reaction.resolve(
+            &blood.0,
+            AnimationContext {
+                moving,
+                collapsed: body.is_some_and(|b| b.0.collapsed),
+                action,
+                ..default()
+            },
+            time.delta_secs(),
+        );
+        let node = controller.reaction.node(desired, &assets.animation_nodes);
         let speed = character_animation_speed(&blood.0, desired);
-        if desired != controller.current {
+        if desired != controller.current || transitions.get_main_animation() != Some(node) {
+            // Keep the current beat when only expression strength changes.
+            let seek = if desired == controller.current {
+                transitions
+                    .get_main_animation()
+                    .and_then(|old| player.animation(old))
+                    .map(|active| active.seek_time())
+            } else {
+                None
+            }
+            .unwrap_or_else(|| symptom_start_time(controller.chemist, desired));
             transitions
                 .play(&mut player, node, Duration::from_millis(260))
                 .repeat()
-                .set_speed(speed);
+                .set_speed(speed)
+                .set_seek_time(seek);
+            commands
+                .entity(controller.chemist)
+                .insert(PresentedSymptom(desired.authored_symptom()));
             controller.current = desired;
         } else if let Some(active) = player.animation_mut(node) {
             active.set_speed(speed);
@@ -1564,6 +1608,118 @@ mod tests {
     }
 
     #[test]
+    fn observed_motion_plays_the_effect_gait_without_authority_move_intent() {
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(20));
+        let (_, nodes) = AnimationGraph::from_clips(
+            (0..CharacterAnimation::COUNT * 2).map(|_| Handle::<AnimationClip>::default()),
+        );
+        app.insert_resource(ChemistAssets {
+            model: Handle::default(),
+            animation_graph: Handle::default(),
+            animation_nodes: nodes.try_into().unwrap(),
+        })
+        .add_systems(Update, drive_chemist_animation);
+        let mut blood = Bloodstream::default();
+        blood
+            .0
+            .add_status(chem_sim::StatusKind::Paranoid, 30.0, 1.0);
+        let actor = app
+            .world_mut()
+            .spawn((Transform::default(), Body::default(), blood))
+            .id();
+        let visual = app
+            .world_mut()
+            .spawn((
+                AnimationPlayer::default(),
+                AnimationTransitions::new(),
+                ChemistAnimationController {
+                    chemist: actor,
+                    current: CharacterAnimation::Idle,
+                    reaction: ReactionSelection::default(),
+                    last_position: None,
+                    motion_hold: 0.0,
+                },
+            ))
+            .id();
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<ChemistAnimationController>(visual)
+                .unwrap()
+                .current,
+            CharacterAnimation::Suspicious
+        );
+        app.world_mut()
+            .get_mut::<Transform>(actor)
+            .unwrap()
+            .translation
+            .x = 0.2;
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<ChemistAnimationController>(visual)
+                .unwrap()
+                .current,
+            CharacterAnimation::WalkSuspicious
+        );
+        assert_eq!(
+            app.world().get::<Transform>(actor).unwrap().translation,
+            Vec3::new(0.2, 0.0, 0.0)
+        );
+        assert_eq!(
+            app.world().get::<PresentedSymptom>(actor).unwrap().0,
+            Some(chem_sim::StatusKind::Paranoid)
+        );
+        let strong_node = app
+            .world()
+            .get::<AnimationTransitions>(visual)
+            .unwrap()
+            .get_main_animation()
+            .unwrap();
+        app.world_mut()
+            .get_mut::<AnimationPlayer>(visual)
+            .unwrap()
+            .animation_mut(strong_node)
+            .unwrap()
+            .set_seek_time(0.73);
+        let mut mild = Bloodstream::default();
+        mild.0.add_status(chem_sim::StatusKind::Paranoid, 30.0, 0.6);
+        app.world_mut().entity_mut(actor).insert(mild);
+        app.update();
+        let mild_node = app
+            .world()
+            .get::<AnimationTransitions>(visual)
+            .unwrap()
+            .get_main_animation()
+            .unwrap();
+        assert_ne!(mild_node, strong_node, "intensity changes the played clip");
+        assert_eq!(
+            app.world()
+                .get::<AnimationPlayer>(visual)
+                .unwrap()
+                .animation(mild_node)
+                .unwrap()
+                .seek_time(),
+            0.73,
+            "strength crossfades preserve the current beat"
+        );
+        app.world_mut().get_mut::<Body>(actor).unwrap().0.collapsed = true;
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<ChemistAnimationController>(visual)
+                .unwrap()
+                .current,
+            CharacterAnimation::Collapsed
+        );
+        assert_eq!(app.world().get::<PresentedSymptom>(actor).unwrap().0, None);
+    }
+
+    #[test]
     fn every_chemist_gets_a_body_and_only_yours_is_hidden() {
         // Two chemists sharing a lab have to be able to see each other, and
         // neither wants to be looking at the inside of their own head.
@@ -1581,10 +1737,11 @@ mod tests {
                 Update,
                 (dress_chemists, adopt_my_chemist, hide_own_body).chain(),
             );
-        let (graph, nodes) =
-            AnimationGraph::from_clips(std::array::from_fn::<Handle<AnimationClip>, 15, _>(|_| {
-                Handle::default()
-            }));
+        let (graph, nodes) = AnimationGraph::from_clips(std::array::from_fn::<
+            Handle<AnimationClip>,
+            { CharacterAnimation::COUNT * 2 },
+            _,
+        >(|_| Handle::default()));
         let animation_graph = app
             .world_mut()
             .resource_mut::<Assets<AnimationGraph>>()
