@@ -3,7 +3,7 @@ use super::{CultScript, CultVisual, CultVisualId, Script};
 use crate::arc::{AntagId, Campaign, CampaignArc, CampaignId};
 use crate::body::Body;
 use crate::chem_data::ChemDb;
-use crate::containers::{Container, HeldBy};
+use crate::containers::{ActiveHand, CarrySlot, Container, InventorySlot};
 use crate::interaction::{
     authority_segment_blocked, authority_target_in_reach, InteractRequested, Interactable, REACH,
 };
@@ -330,8 +330,8 @@ pub(crate) fn clean_residue(
     db: Res<ChemDb>,
     mut requests: MessageReader<FromClient<InteractRequested>>,
     targets: Query<(&CultResidue, &Transform)>,
-    chemists: Query<(Entity, &Chemist, &Transform, Option<&Body>)>,
-    mut containers: Query<(&mut Container, &HeldBy)>,
+    chemists: Query<(Entity, &Chemist, &Transform, Option<&Body>, &ActiveHand)>,
+    mut containers: Query<(&mut Container, &InventorySlot)>,
     solids: Query<(&Transform, &Solid)>,
     mut radio: ResMut<RadioLog>,
 ) {
@@ -343,9 +343,9 @@ pub(crate) fn clean_residue(
         let Ok((target, target_transform)) = targets.get(request.target) else {
             continue;
         };
-        let Some((player, _, actor_transform, body)) = chemists
+        let Some((player, _, actor_transform, body, active)) = chemists
             .iter()
-            .find(|(_, chemist, _, _)| chemist.client == request.client_id)
+            .find(|(_, chemist, _, _, _)| chemist.client == request.client_id)
         else {
             continue;
         };
@@ -372,7 +372,9 @@ pub(crate) fn clean_residue(
             continue;
         };
         let record = &campaign.cult_aftermath.sites[index];
-        let held = containers.iter_mut().find(|(_, held)| held.0 == player);
+        let held = containers.iter_mut().find(|(_, slot)| {
+            slot.owner == player && slot.slot == CarrySlot::Hand(active.0)
+        });
         if record.spent && record.site.cleanup == Cleanup::Dismantle {
             if held.is_some() {
                 radio.push(RadioEntry::new(

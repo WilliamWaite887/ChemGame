@@ -5789,7 +5789,49 @@ fn every_decoration_kind_has_an_exported_glb() {
 #[test]
 fn every_station_kit_glb_parses_with_bevys_gltf_parser() {
     let directory = "assets/3dassets/station_starter_kit/glb";
-    let mut count = 0;
+    let manifest_files = |path: &str| {
+        let bytes = std::fs::read(path)
+            .unwrap_or_else(|error| panic!("reading asset inventory {path}: {error}"));
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|error| panic!("parsing asset inventory {path}: {error}"));
+        let assets = value["assets"]
+            .as_array()
+            .unwrap_or_else(|| panic!("asset inventory {path} has no assets array"));
+        if let Some(declared) = value.get("count").and_then(serde_json::Value::as_u64) {
+            assert_eq!(
+                declared as usize,
+                assets.len(),
+                "asset inventory {path} has a stale declared count"
+            );
+        }
+        assets
+            .iter()
+            .flat_map(|asset| {
+                let primary = asset["file"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("an asset in {path} has no file"));
+                std::iter::once(primary)
+                    .chain(asset["runtime_dressing_file"].as_str())
+                    .map(|file| {
+                        file.replace('\\', "/")
+                            .strip_prefix("glb/")
+                            .unwrap_or_else(|| panic!("an asset in {path} is outside glb/"))
+                            .to_owned()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let mut expected =
+        manifest_files("assets/3dassets/station_starter_kit/station_starter_kit_manifest.json");
+    for file in manifest_files("art-source/life-between-departments/inventory.json") {
+        assert!(
+            expected.insert(file.clone()),
+            "asset inventories both claim glb/{file}"
+        );
+    }
+
+    let mut found = std::collections::BTreeSet::new();
     for entry in
         std::fs::read_dir(directory).unwrap_or_else(|error| panic!("reading {directory}: {error}"))
     {
@@ -5797,7 +5839,12 @@ fn every_station_kit_glb_parses_with_bevys_gltf_parser() {
         if path.extension().and_then(|extension| extension.to_str()) != Some("glb") {
             continue;
         }
-        count += 1;
+        let file = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_else(|| panic!("{} has no UTF-8 filename", path.display()))
+            .to_owned();
+        assert!(found.insert(file.clone()), "duplicate GLB filename {file}");
         let bytes = std::fs::read(&path)
             .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
         bevy::gltf::gltf::Gltf::from_slice(&bytes).unwrap_or_else(|error| {
@@ -5805,8 +5852,8 @@ fn every_station_kit_glb_parses_with_bevys_gltf_parser() {
         });
     }
     assert_eq!(
-        count, 162,
-        "the station starter kit should contain 162 GLBs, including eight new Cult station assets"
+        found, expected,
+        "the runtime GLBs must exactly match the canonical kit and life-between-departments inventories"
     );
 }
 

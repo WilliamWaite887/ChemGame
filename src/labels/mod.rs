@@ -56,7 +56,7 @@ use bevy::prelude::*;
 use bevy_replicon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::containers::HeldBy;
+use crate::containers::{active_hand_item, ActiveHand, HeldBy, InventorySlot};
 use crate::interaction::InteractionMode;
 use crate::machines::chemist_entity;
 use crate::net::is_authority;
@@ -143,7 +143,9 @@ fn start_labelling(
     keys: Res<ButtonInput<KeyCode>>,
     settings: Res<crate::settings::Settings>,
     mut draft: ResMut<LabelDraft>,
-    held: Query<(Entity, &HeldBy, Option<&Label>)>,
+    active: Query<&ActiveHand>,
+    inventory: Query<(Entity, &InventorySlot)>,
+    labels: Query<&Label>,
     mut players: Query<(Entity, &mut InteractionMode), With<LocalPlayer>>,
 ) {
     if !crate::local_input::take_action(
@@ -157,13 +159,15 @@ fn start_labelling(
         if !mode.is_roaming() {
             continue;
         }
-        let Some((container, _, existing)) = held.iter().find(|(_, holder, _)| holder.0 == player)
-        else {
+        let Some(container) = active_hand_item(player, &active, &inventory) else {
             continue;
         };
         // Seeded with whatever it already says, so correcting a label is an
         // edit rather than a retype.
-        draft.text = existing.map(|label| label.0.clone()).unwrap_or_default();
+        draft.text = labels
+            .get(container)
+            .map(|label| label.0.clone())
+            .unwrap_or_default();
         *mode = InteractionMode::Labelling(container);
     }
 }
@@ -384,7 +388,7 @@ fn handle_label_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::containers::{Container, ContainerKind};
+    use crate::containers::{ActiveHand, CarrySlot, Container, ContainerKind, Hand, InventorySlot};
     use bevy::input::keyboard::{Key, NativeKey};
 
     // -----------------------------------------------------------------------
@@ -403,10 +407,17 @@ mod tests {
             .add_systems(Update, (type_label, start_labelling, draw_draft).chain());
         let player = app
             .world_mut()
-            .spawn((LocalPlayer, InteractionMode::Roaming))
+            .spawn((LocalPlayer, InteractionMode::Roaming, ActiveHand::default()))
             .id();
         app.world_mut()
-            .spawn((Container::new(ContainerKind::Bottle), HeldBy(player)));
+            .spawn((
+                Container::new(ContainerKind::Bottle),
+                HeldBy(player),
+                InventorySlot {
+                    owner: player,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+            ));
         (app, player)
     }
 

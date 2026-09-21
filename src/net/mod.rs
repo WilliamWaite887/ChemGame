@@ -31,8 +31,7 @@ use crate::body::{Bloodstream, Body};
 use crate::character_lab::{LocomotionPreview, TestSubject};
 use crate::chem_world::ChemicalPuddle;
 use crate::containers::{
-    ArmedCharge, Container, HeldBy, InSlot, InSlotB, InSlotC, InventorySlot, SelectedInventorySlot,
-    Stored,
+    ActiveHand, ArmedCharge, Container, HeldBy, InSlot, InSlotB, InSlotC, InventorySlot, Stored,
 };
 use crate::crew::{AtCounter, CrewAppearance, CrewMember, NeedsMedicalEvacuation, StationResident};
 use crate::cult::{CultHerald, CultVisual, Cultist, RitualAnchor, RitualFocus};
@@ -64,7 +63,7 @@ pub mod steam;
 /// Explicit revision for replicated Rust types that are not represented by
 /// the authored chemistry catalogs below. Bump it when one of those wire
 /// shapes changes incompatibly.
-const PROTOCOL_REVISION: u64 = 17;
+const PROTOCOL_REVISION: u64 = 18;
 
 /// FNV-1a is deliberately small and `const`: the protocol id is derived at
 /// compile time from every catalog whose list position crosses the wire.
@@ -900,7 +899,9 @@ fn register_replication(app: &mut App) {
         .replicate::<ArmedCharge>()
         .replicate::<HeldBy>()
         .replicate::<InventorySlot>()
-        .replicate::<SelectedInventorySlot>()
+        // Which hand a chemist is working with: the other chemist sees it,
+        // and it decides what their own E and Q act on.
+        .replicate::<ActiveHand>()
         .replicate::<InSlot>()
         // The Mixing Chamber's second beaker slot. Same reasoning as `InSlot`
         // itself: both chemists have to see which beaker is in which slot.
@@ -1599,35 +1600,66 @@ mod tests {
         assert!(received[0].2.label.contains("seal intact"));
     }
 
+    /// Both a hand and a pack cell have to survive the wire, and the pack
+    /// cell has to arrive as a pack cell — a `CarrySlot` that decayed to the
+    /// wrong variant would put a private item into a visible hand on the
+    /// other client.
     #[test]
-    fn inventory_cells_and_selection_replicate_with_mapped_ownership() {
+    fn inventory_cells_replicate_with_mapped_ownership() {
         let (mut server, mut client) = connected_pair();
-        let owner = server
-            .world_mut()
-            .spawn((Replicated, SelectedInventorySlot(2)))
-            .id();
+        let owner = server.world_mut().spawn(Replicated).id();
         server.world_mut().spawn((
             Replicated,
             Container::new(ContainerKind::SmokeProjector),
-            InventorySlot { owner, slot: 2 },
+            InventorySlot {
+                owner,
+                slot: crate::containers::CarrySlot::Hand(crate::containers::Hand::Left),
+            },
             HeldBy(owner),
+        ));
+        server.world_mut().spawn((
+            Replicated,
+            Container::new(ContainerKind::Pill),
+            InventorySlot {
+                owner,
+                slot: crate::containers::CarrySlot::Pack(2),
+            },
         ));
 
         settle(&mut server, &mut client);
 
-        let mut owners = client
-            .world_mut()
-            .query::<(Entity, &SelectedInventorySlot)>();
-        let (mapped_owner, selected) = owners.single(client.world()).unwrap();
-        assert_eq!(selected.0, 2);
         let mut items = client
             .world_mut()
-            .query::<(&InventorySlot, &Container, &HeldBy)>();
-        let (entry, container, held) = items.single(client.world()).unwrap();
-        assert_eq!(entry.owner, mapped_owner);
-        assert_eq!(held.0, mapped_owner);
-        assert_eq!(entry.slot, 2);
-        assert_eq!(container.kind, ContainerKind::SmokeProjector);
+            .query::<(&InventorySlot, &Container, Option<&HeldBy>)>();
+        let mut seen: Vec<_> = items
+            .iter(client.world())
+            .map(|(entry, container, held)| {
+                (entry.owner, entry.slot, container.kind, held.map(|h| h.0))
+            })
+            .collect();
+        seen.sort_by_key(|(_, slot, ..)| format!("{slot:?}"));
+        assert_eq!(seen.len(), 2);
+
+        let mapped_owner = seen[0].0;
+        assert_eq!(
+            seen[0],
+            (
+                mapped_owner,
+                crate::containers::CarrySlot::Hand(crate::containers::Hand::Left),
+                ContainerKind::SmokeProjector,
+                Some(mapped_owner),
+            )
+        );
+        assert_eq!(
+            seen[1],
+            (
+                mapped_owner,
+                crate::containers::CarrySlot::Pack(2),
+                ContainerKind::Pill,
+                None,
+            ),
+            "a stowed item arrives stowed, and is not in a hand"
+        );
     }
 
     #[test]

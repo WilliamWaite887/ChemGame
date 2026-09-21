@@ -1,6 +1,6 @@
 //! Opt-in rendered acceptance. Relocation is a harness shortcut; actions use real handlers.
 use super::*;
-use crate::containers::{InSlotB, InSlotC, InventorySlot, SelectedInventorySlot, Stored};
+use crate::containers::{InSlotB, InSlotC, InventorySlot, Stored};
 use crate::machines::*;
 use crate::settings::Paused;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot};
@@ -99,7 +99,10 @@ fn hold(world: &mut World, player: Entity, item: Entity) {
     let occupied: Vec<_> = world
         .query::<(Entity, &InventorySlot)>()
         .iter(world)
-        .filter(|(_, s)| s.owner == player && s.slot == 0)
+        .filter(|(_, s)| {
+            s.owner == player
+                && s.slot == crate::containers::CarrySlot::Hand(crate::containers::Hand::Right)
+        })
         .map(|(e, _)| e)
         .collect();
     for id in occupied {
@@ -112,10 +115,9 @@ fn hold(world: &mut World, player: Entity, item: Entity) {
             HeldBy(player),
             InventorySlot {
                 owner: player,
-                slot: 0,
+                slot: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
             },
         ));
-    world.entity_mut(player).insert(SelectedInventorySlot(0));
 }
 fn aim_at(world: &mut World, player: Entity, target: Entity) -> bool {
     near(world, player, target);
@@ -359,9 +361,14 @@ fn drive(world: &mut World) {
             request(world, crate::interaction::InteractRequested { target });
         }
         Goal::Select => {
+            // The lesson is now "use your other hand", so the scripted press
+            // moves whatever is in the right hand across to the left.
             request(
                 world,
-                crate::containers::SelectInventorySlotRequested { slot: 1 },
+                crate::containers::MoveItemRequested {
+                    from: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
+                    to: crate::containers::CarrySlot::Hand(crate::containers::Hand::Left),
+                },
             );
         }
         Goal::Load => {
@@ -843,6 +850,7 @@ fn practice(world: &mut World, player: Entity, goal: Goal) -> bool {
             request(
                 world,
                 crate::body::ApplyHeldRequested {
+                    hand: crate::containers::Hand::Right,
                     target: Some(target),
                     point: None,
                 },
@@ -950,6 +958,7 @@ fn practice(world: &mut World, player: Entity, goal: Goal) -> bool {
                 request(
                     world,
                     crate::body::ApplyHeldRequested {
+                        hand: crate::containers::Hand::Right,
                         target: None,
                         point: Some(Vec3::new(point.x, 0.0, point.z)),
                     },

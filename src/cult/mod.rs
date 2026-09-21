@@ -20,7 +20,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::body::Body;
 use crate::chem_data::ChemDb;
-use crate::containers::{Container, ContainerKind, HeldBy};
+use crate::containers::{active_hand_item, ActiveHand, Container, ContainerKind, InventorySlot};
+#[cfg(test)]
+use crate::containers::HeldBy;
 use crate::crew::{spawn_crew_member, Ambient, CrewDef, CrewMember, CrewRoute};
 use crate::interaction::{InteractRequested, Interactable};
 use crate::lab::{CrisisSpots, MapReady};
@@ -1232,7 +1234,9 @@ fn handle_incident_delivery(
     mut campaign: Option<ResMut<crate::arc::Campaign>>,
     mut requests: MessageReader<FromClient<InteractRequested>>,
     anchors: Query<&RitualAnchor>,
-    containers: Query<(Entity, &Container, &HeldBy)>,
+    containers: Query<&Container>,
+    active: Query<&ActiveHand>,
+    inventory: Query<(Entity, &InventorySlot)>,
     chemists: Query<(Entity, &Chemist)>,
     mut radio: ResMut<RadioLog>,
 ) {
@@ -1247,9 +1251,7 @@ fn handle_incident_delivery(
         let Some(player) = chemist_entity(&chemists, request.client_id) else {
             continue;
         };
-        let Some((container_entity, container, _)) =
-            containers.iter().find(|(_, _, held)| held.0 == player)
-        else {
+        let Some(container_entity) = active_hand_item(player, &active, &inventory) else {
             let hint = db
                 .reagents
                 .id_of(&anchor.treatment)
@@ -1266,6 +1268,9 @@ fn handle_incident_delivery(
                 )
                 .urgent(),
             );
+            continue;
+        };
+        let Ok(container) = containers.get(container_entity) else {
             continue;
         };
         let Some(treatment) = db.reagents.id_of(&anchor.treatment) else {
@@ -1362,6 +1367,7 @@ struct CultDressed;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::containers::{CarrySlot, Hand};
     use crate::orders::{Department, Outcome};
     use std::collections::HashSet;
 
@@ -2131,11 +2137,21 @@ mod tests {
         vial.solution = solution;
         let player = app
             .world_mut()
-            .spawn(Chemist {
-                client: bevy_replicon::prelude::ClientId::Server,
-            })
+            .spawn((
+                Chemist {
+                    client: bevy_replicon::prelude::ClientId::Server,
+                },
+                ActiveHand::default(),
+            ))
             .id();
-        app.world_mut().spawn((vial, HeldBy(player)));
+        app.world_mut().spawn((
+            vial,
+            HeldBy(player),
+            InventorySlot {
+                owner: player,
+                slot: CarrySlot::Hand(Hand::Right),
+            },
+        ));
         app.world_mut().write_message(FromClient {
             client_id: bevy_replicon::prelude::ClientId::Server,
             message: InteractRequested {

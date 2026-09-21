@@ -18,8 +18,8 @@ use crate::audio::{PlaySfx, Sfx};
 use crate::body::{Bloodstream, Body};
 use crate::chem_data::ChemDb;
 use crate::containers::{
-    Container, ContainerKind, InSlot, InSlotB, InSlotC, InventorySlot, SelectedInventorySlot,
-    Stored, INVENTORY_SLOTS,
+    CarrySlot, Container, ContainerKind, Hand, InSlot, InSlotB, InSlotC, InventorySlot, Stored,
+    BACKPACK_SLOTS,
 };
 use crate::crew::CrewMember;
 use crate::interaction::{leave_machine, Interactable, InteractionMode, LeaveMachineRequested};
@@ -299,6 +299,15 @@ enum PanelAction {
     BuyHint(ReactionId),
     UpgradeDispenser,
     ShowCategory(Option<Category>),
+    ShowBookTab(BookTab),
+    /// Click a carry slot: picks it up if nothing is picked up, otherwise
+    /// moves what is picked up into it. Clicking the picked-up slot again puts
+    /// it back down, so there is always a way out without moving anything.
+    ///
+    /// The flag is whether the slot had something in it when the cell was
+    /// drawn, so that clicking an empty slot with nothing selected does
+    /// nothing rather than arming a move that cannot go anywhere.
+    CarrySlotClicked(CarrySlot, bool),
     ShowBookFilter(BookFilter),
     SetBookPage(usize),
     OpenRecipe(ReactionId),
@@ -353,6 +362,45 @@ impl Default for SocialView {
 
 fn reset_social_view(mut view: ResMut<SocialView>) {
     *view = SocialView::default();
+}
+
+/// Which of the manual's two halves is open.
+///
+/// The book is the one screen a chemist already opens constantly, so the
+/// backpack lives in it rather than behind a key of its own. Presentation
+/// state, like [`BookFilter`]: neither replicated nor saved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BookTab {
+    #[default]
+    Recipes,
+    Backpack,
+}
+
+impl BookTab {
+    const ALL: [Self; 2] = [Self::Recipes, Self::Backpack];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Recipes => "Recipes",
+            Self::Backpack => "Backpack",
+        }
+    }
+
+    fn icon(self) -> BookIcon {
+        match self {
+            Self::Recipes => BookIcon::Book,
+            Self::Backpack => BookIcon::Inputs,
+        }
+    }
+
+    fn explanation(self) -> &'static str {
+        match self {
+            Self::Recipes => "Every recorded and discoverable method in the manual.",
+            Self::Backpack => {
+                "What you are carrying. Move things between your hands and your pack."
+            }
+        }
+    }
 }
 
 /// Which heading the reference book is open at. `None` is the "All" tab.
@@ -465,6 +513,11 @@ impl RecipeState {
 
 #[derive(Resource, Default)]
 struct BookView {
+    tab: BookTab,
+    /// The slot a chemist has picked up from, waiting for somewhere to put it.
+    /// Click-to-select then click-to-place rather than drag-and-drop: it is
+    /// less code, and it works on a controller without a cursor.
+    held_slot: Option<CarrySlot>,
     category: Option<Category>,
     filter: BookFilter,
     page: usize,
@@ -588,6 +641,18 @@ struct PanelSignature {
     /// switching tab is exactly the same kind of change as any other: it
     /// alters what the panel shows, so it rebuilds the panel.
     book_category: Option<Category>,
+    /// Which half of the manual is open, and which slot is picked up inside
+    /// the backpack half. Same rationale as `book_category`.
+    book_tab: BookTab,
+    book_held_slot: Option<CarrySlot>,
+    /// What the local chemist is carrying, already rendered to the lines the
+    /// backpack draws. The finished strings rather than the entity ids, for
+    /// the same reason `stored` is: a beaker's *contents* change while it sits
+    /// in your pack, and the ids alone would not notice. **Without this the
+    /// panel never redraws after a move** - the move is applied by the
+    /// authority a frame later, so nothing else in this signature has changed
+    /// by the time the click is handled.
+    carried: Vec<(CarrySlot, StoredItem)>,
     book_filter: BookFilter,
     book_page: usize,
     /// The recipe whose tree screen is open, if any - same rationale as
@@ -695,6 +760,9 @@ impl Default for PanelSignature {
             known_recipes: usize::MAX,
             career_stage: CareerStage::Mastery,
             book_category: None,
+            book_tab: BookTab::Recipes,
+            book_held_slot: None,
+            carried: Vec::new(),
             book_filter: BookFilter::All,
             book_page: 0,
             book_recipe: None,
@@ -894,6 +962,13 @@ struct StorageView<'w, 's> {
     /// locker list something this module has never heard of.
     labels: Query<'w, 's, &'static Interactable>,
     written: Query<'w, 's, &'static crate::labels::Label>,
+    /// What anyone is carrying, hands and pack alike. Filtered to the local
+    /// chemist by [`carried_items`]; bundled here rather than as its own
+    /// `sync_panel` parameter because that system is one off Bevy's ceiling,
+    /// and because naming an item is exactly what `labels`/`written` above
+    /// already do for the locker.
+    carried: Query<'w, 's, (Entity, &'static InventorySlot)>,
+    local: Query<'w, 's, Entity, With<LocalPlayer>>,
 }
 
 /// What the standing board reads on top of [`Shift`] itself.
@@ -1121,30 +1196,67 @@ fn stored_items(
 ) -> Vec<StoredItem> {
     stored_in(locker, &view.stored)
         .into_iter()
-        .map(|item| {
-            let entry = containers.get(item).ok();
-            let container = entry.map(|(container, _)| container);
-            // A shelf of identical beakers is exactly what labelling is for,
-            // so what is written on one wins over its kind here.
-            let name = view
-                .written
-                .get(item)
-                .ok()
-                .filter(|marked| !marked.0.trim().is_empty())
-                .map(|marked| format!("\"{}\"", marked.0))
-                .or_else(|| container.map(|container| container.kind.label().to_string()))
-                .or_else(|| view.labels.get(item).ok().map(|label| label.label.clone()))
-                .unwrap_or_else(|| "Item".to_string());
-            let detail = container.map_or_else(String::new, |container| {
-                if entry.is_some_and(|(_, label)| label.is_some()) {
-                    String::new()
-                } else {
-                    crate::inspection::container_description(container)
-                }
-            });
-            StoredItem { item, name, detail }
-        })
+        .map(|item| describe_item(item, view, containers))
         .collect()
+}
+
+/// Names one item the way a shelf or a backpack lists it.
+///
+/// Shared by both because they ask the identical question and a beaker on a
+/// shelf and a beaker in a pack should never read differently.
+fn describe_item(item: Entity, view: &StorageView, containers: &SlotContents) -> StoredItem {
+    let entry = containers.get(item).ok();
+    let container = entry.map(|(container, _)| container);
+    // A shelf of identical beakers is exactly what labelling is for, so what
+    // is written on one wins over its kind here.
+    let name = view
+        .written
+        .get(item)
+        .ok()
+        .filter(|marked| !marked.0.trim().is_empty())
+        .map(|marked| format!("\"{}\"", marked.0))
+        .or_else(|| container.map(|container| container.kind.label().to_string()))
+        .or_else(|| view.labels.get(item).ok().map(|label| label.label.clone()))
+        .unwrap_or_else(|| "Item".to_string());
+    let detail = container.map_or_else(String::new, |container| {
+        if entry.is_some_and(|(_, label)| label.is_some()) {
+            String::new()
+        } else {
+            crate::inspection::container_description(container)
+        }
+    });
+    StoredItem { item, name, detail }
+}
+
+/// What the local chemist is carrying, in `all_carry_slots` order.
+///
+/// Only occupied slots appear; the panel draws the empty ones from
+/// `all_carry_slots` itself, so a slot missing here *is* an empty slot.
+fn carried_items(view: &StorageView, containers: &SlotContents) -> Vec<(CarrySlot, StoredItem)> {
+    let Some(player) = view.local.iter().next() else {
+        return Vec::new();
+    };
+    let mut carried: Vec<_> = view
+        .carried
+        .iter()
+        .filter(|(_, slot)| slot.owner == player)
+        .map(|(item, slot)| (slot.slot, describe_item(item, view, containers)))
+        .collect();
+    // Sorted so the signature comparison is stable: query iteration order is
+    // not, and an unstable order here would rebuild the panel every frame.
+    carried.sort_by_key(|(slot, _)| carry_slot_order(*slot));
+    carried
+}
+
+/// A total order over carry slots: hands first, then the pack in index order.
+///
+/// Matches `all_carry_slots`, which is what the panel draws in.
+fn carry_slot_order(slot: CarrySlot) -> u8 {
+    match slot {
+        CarrySlot::Hand(Hand::Left) => 0,
+        CarrySlot::Hand(Hand::Right) => 1,
+        CarrySlot::Pack(index) => 2 + index,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1244,6 +1356,16 @@ fn sync_panel(
         _ => Vec::new(),
     };
 
+    // Only while the backpack tab is open, for the same reason `stored` is
+    // gated above: otherwise every frame of every other panel pays for a scan
+    // of everything anyone in the lab is carrying.
+    let carried = match mode {
+        InteractionMode::ReadingBook(_) if views.book.tab == BookTab::Backpack => {
+            carried_items(&storage, &containers)
+        }
+        _ => Vec::new(),
+    };
+
     let signature = PanelSignature {
         packaging: views.packaging.clone(),
         buffer_metrics: machine_parts.and_then(|(_, _, b, ..)| b).map(|b| {
@@ -1313,6 +1435,9 @@ fn sync_panel(
         known_recipes: knowledge.known_count(),
         career_stage,
         book_category: views.book.category,
+        book_tab: views.book.tab,
+        book_held_slot: views.book.held_slot,
+        carried: carried.clone(),
         book_filter: views.book.filter,
         book_page: views.book.page,
         book_recipe: views.book.open_recipe,
@@ -1379,6 +1504,7 @@ fn sync_panel(
             board.shift.succeeded,
             &views.icons,
             entrance,
+            &carried,
         );
         return;
     }
@@ -1453,222 +1579,226 @@ fn sync_panel(
                     ..default()
                 })
                 .with_children(|screen| {
-            screen
-                .spawn((
-                    Node {
-                        // Its own authored width, rail or no rail. The rail is
-                        // a small box set beside it, not a second half, so the
-                        // machine keeps the size it was designed at.
-                        width: px(
-                            if matches!(
-                                machine.kind,
-                                MachineKind::ChemMaster5000
-                                    | MachineKind::StandingBoard
-                                    | MachineKind::MixingChamber
-                            ) {
-                                1040
-                            } else {
-                                760
-                            },
-                        ),
-                        // Shrinkable so the rail beside it gets its share at
-                        // 1366x768 and on a Steam Deck; `width` above is the
-                        // preferred size, not a floor, without this.
-                        min_width: px(0),
-                        flex_direction: FlexDirection::Column,
-                        padding: UiRect::all(px(18)),
-                        row_gap: px(10),
-                        border: UiRect::all(px(2)),
-                        border_radius: BorderRadius::all(px(8)),
-                        ..default()
-                    },
-                    BackgroundColor(PANEL_BG),
-                    BorderColor::all(Color::srgb(0.24, 0.40, 0.50)),
-                ))
-                .with_children(|panel| {
-                    panel
-                        .spawn(Node {
-                            width: percent(100),
-                            justify_content: JustifyContent::SpaceBetween,
-                            align_items: AlignItems::Center,
-                            ..default()
-                        })
-                        .with_children(|header| {
-                            header.spawn(heading(machine.kind.label()));
-                            header.spawn(styled_button(
-                                "Close  (Esc)",
-                                PanelAction::Close,
-                                ButtonTone::Utility,
-                            ));
-                        });
-                    panel
+                    screen
                         .spawn((
                             Node {
-                                width: percent(100),
-                                // Capped, never grown: a body that grew to fill
-                                // its half would turn every short panel - the
-                                // Reaction Chamber, an empty Mixing Chamber -
-                                // into a tall box mostly full of nothing.
-                                min_height: px(0),
-                                max_height: vh(76),
+                                // Its own authored width, rail or no rail. The rail is
+                                // a small box set beside it, not a second half, so the
+                                // machine keeps the size it was designed at.
+                                width: px(
+                                    if matches!(
+                                        machine.kind,
+                                        MachineKind::ChemMaster5000
+                                            | MachineKind::StandingBoard
+                                            | MachineKind::MixingChamber
+                                    ) {
+                                        1040
+                                    } else {
+                                        760
+                                    },
+                                ),
+                                // Shrinkable so the rail beside it gets its share at
+                                // 1366x768 and on a Steam Deck; `width` above is the
+                                // preferred size, not a floor, without this.
+                                min_width: px(0),
                                 flex_direction: FlexDirection::Column,
+                                padding: UiRect::all(px(18)),
                                 row_gap: px(10),
-                                overflow: Overflow::scroll_y(),
+                                border: UiRect::all(px(2)),
+                                border_radius: BorderRadius::all(px(8)),
                                 ..default()
                             },
-                            ScrollPosition::default(),
-                            ScrollPane,
+                            BackgroundColor(PANEL_BG),
+                            BorderColor::all(Color::srgb(0.24, 0.40, 0.50)),
                         ))
-                        .with_children(|body| {
-                            if machine.disabled_for > 0.0 {
-                                body.spawn(label(
-                                    format!(
+                        .with_children(|panel| {
+                            panel
+                                .spawn(Node {
+                                    width: percent(100),
+                                    justify_content: JustifyContent::SpaceBetween,
+                                    align_items: AlignItems::Center,
+                                    ..default()
+                                })
+                                .with_children(|header| {
+                                    header.spawn(heading(machine.kind.label()));
+                                    header.spawn(styled_button(
+                                        "Close  (Esc)",
+                                        PanelAction::Close,
+                                        ButtonTone::Utility,
+                                    ));
+                                });
+                            panel
+                                .spawn((
+                                    Node {
+                                        width: percent(100),
+                                        // Capped, never grown: a body that grew to fill
+                                        // its half would turn every short panel - the
+                                        // Reaction Chamber, an empty Mixing Chamber -
+                                        // into a tall box mostly full of nothing.
+                                        min_height: px(0),
+                                        max_height: vh(76),
+                                        flex_direction: FlexDirection::Column,
+                                        row_gap: px(10),
+                                        overflow: Overflow::scroll_y(),
+                                        ..default()
+                                    },
+                                    ScrollPosition::default(),
+                                    ScrollPane,
+                                ))
+                                .with_children(|body| {
+                                    if machine.disabled_for > 0.0 {
+                                        body.spawn(label(
+                                            format!(
                                         "⚠ ELECTROMAGNETIC LOCKOUT - controls recovering in {:.0}s",
                                         machine.disabled_for.ceil()
                                     ),
-                                    15.0,
-                                    ERROR_TEXT,
-                                ));
-                            }
-
-                            match machine.kind {
-                                MachineKind::ChemMaster5000 => {
-                                    chemmaster5000_body(
-                                        body,
-                                        &db,
-                                        &knowledge,
-                                        amount,
-                                        loaded_entity,
-                                        loaded,
-                                        marked,
-                                        reacting,
-                                        &views.icons,
-                                    );
-                                }
-                                MachineKind::MixingChamber => {
-                                    mixing::body(
-                                        body,
-                                        &db,
-                                        open_machine.unwrap(),
-                                        buffer,
-                                        loaded_entity,
-                                        loaded,
-                                        loaded_entity_b,
-                                        loaded_b,
-                                        agitation,
-                                        &views.packaging,
-                                        std::array::from_fn(|index| {
-                                            views
-                                                .mixing_scroll
-                                                .iter()
-                                                .find(|(area, _)| area.0 == index)
-                                                .map_or(0.0, |(_, position)| position.y)
-                                        }),
-                                    );
-                                }
-                                MachineKind::Analyzer => {
-                                    if let Some(snapshot) =
-                                        open_machine.and_then(|e| views.reports.get(e).ok())
-                                    {
-                                        if loaded_entity == Some(snapshot.item)
-                                            && loaded.is_some_and(|c| {
-                                                snapshot.report.matches(&c.solution, &db)
-                                            })
-                                        {
-                                            body.spawn(styled_button(
-                                                "Print Report",
-                                                PanelAction::PrintReport(snapshot.report.id),
-                                                ButtonTone::Primary,
-                                            ));
-                                        }
+                                            15.0,
+                                            ERROR_TEXT,
+                                        ));
                                     }
-                                    analyzer_body(
-                                        body,
-                                        &db,
-                                        &knowledge,
-                                        loaded,
-                                        hplc_report,
-                                        views.hplc.selected,
-                                    );
-                                }
-                                MachineKind::Grinder => {
-                                    grinder_body(
-                                        body,
-                                        &db,
-                                        catalog.as_deref(),
-                                        hopper,
-                                        loaded_entity,
-                                        loaded,
-                                        marked,
-                                        reacting,
-                                    );
-                                }
-                                MachineKind::DeliveryWindow => {
-                                    delivery_window_body(
-                                        body,
-                                        &db,
-                                        [
-                                            (
-                                                MachineSlot::A,
+
+                                    match machine.kind {
+                                        MachineKind::ChemMaster5000 => {
+                                            chemmaster5000_body(
+                                                body,
+                                                &db,
+                                                &knowledge,
+                                                amount,
                                                 loaded_entity,
                                                 loaded,
                                                 marked,
                                                 reacting,
-                                            ),
-                                            (
-                                                MachineSlot::B,
+                                                &views.icons,
+                                            );
+                                        }
+                                        MachineKind::MixingChamber => {
+                                            mixing::body(
+                                                body,
+                                                &db,
+                                                open_machine.unwrap(),
+                                                buffer,
+                                                loaded_entity,
+                                                loaded,
                                                 loaded_entity_b,
                                                 loaded_b,
-                                                marked_b,
-                                                reacting_b,
-                                            ),
-                                            (
-                                                MachineSlot::C,
-                                                loaded_entity_c,
-                                                loaded_c,
-                                                marked_c,
-                                                reacting_c,
-                                            ),
-                                        ],
-                                    );
-                                }
-                                MachineKind::StandingBoard => {
-                                    if let Some(case) =
-                                        board.security.as_deref().filter(|s| !s.text.is_empty())
-                                    {
-                                        body.spawn(label(&case.text, 14.0, TEXT));
+                                                agitation,
+                                                &views.packaging,
+                                                std::array::from_fn(|index| {
+                                                    views
+                                                        .mixing_scroll
+                                                        .iter()
+                                                        .find(|(area, _)| area.0 == index)
+                                                        .map_or(0.0, |(_, position)| position.y)
+                                                }),
+                                            );
+                                        }
+                                        MachineKind::Analyzer => {
+                                            if let Some(snapshot) =
+                                                open_machine.and_then(|e| views.reports.get(e).ok())
+                                            {
+                                                if loaded_entity == Some(snapshot.item)
+                                                    && loaded.is_some_and(|c| {
+                                                        snapshot.report.matches(&c.solution, &db)
+                                                    })
+                                                {
+                                                    body.spawn(styled_button(
+                                                        "Print Report",
+                                                        PanelAction::PrintReport(
+                                                            snapshot.report.id,
+                                                        ),
+                                                        ButtonTone::Primary,
+                                                    ));
+                                                }
+                                            }
+                                            analyzer_body(
+                                                body,
+                                                &db,
+                                                &knowledge,
+                                                loaded,
+                                                hplc_report,
+                                                views.hplc.selected,
+                                            );
+                                        }
+                                        MachineKind::Grinder => {
+                                            grinder_body(
+                                                body,
+                                                &db,
+                                                catalog.as_deref(),
+                                                hopper,
+                                                loaded_entity,
+                                                loaded,
+                                                marked,
+                                                reacting,
+                                            );
+                                        }
+                                        MachineKind::DeliveryWindow => {
+                                            delivery_window_body(
+                                                body,
+                                                &db,
+                                                [
+                                                    (
+                                                        MachineSlot::A,
+                                                        loaded_entity,
+                                                        loaded,
+                                                        marked,
+                                                        reacting,
+                                                    ),
+                                                    (
+                                                        MachineSlot::B,
+                                                        loaded_entity_b,
+                                                        loaded_b,
+                                                        marked_b,
+                                                        reacting_b,
+                                                    ),
+                                                    (
+                                                        MachineSlot::C,
+                                                        loaded_entity_c,
+                                                        loaded_c,
+                                                        marked_c,
+                                                        reacting_c,
+                                                    ),
+                                                ],
+                                            );
+                                        }
+                                        MachineKind::StandingBoard => {
+                                            if let Some(case) = board
+                                                .security
+                                                .as_deref()
+                                                .filter(|s| !s.text.is_empty())
+                                            {
+                                                body.spawn(label(&case.text, 14.0, TEXT));
+                                            }
+                                            let radio_scroll = board.radio_scroll_state();
+                                            standing_board_body(
+                                                body,
+                                                shift,
+                                                &stage,
+                                                arc.as_ref(),
+                                                &board.radio,
+                                                radio_scroll,
+                                            );
+                                        }
+                                        MachineKind::ReactionChamber => {
+                                            heater_body(
+                                                body,
+                                                &db,
+                                                &knowledge,
+                                                thermostat,
+                                                loaded_entity,
+                                                loaded,
+                                                reacting,
+                                            );
+                                        }
+                                        MachineKind::Locker => {
+                                            locker_body(body, &stored);
+                                        }
                                     }
-                                    let radio_scroll = board.radio_scroll_state();
-                                    standing_board_body(
-                                        body,
-                                        shift,
-                                        &stage,
-                                        arc.as_ref(),
-                                        &board.radio,
-                                        radio_scroll,
-                                    );
-                                }
-                                MachineKind::ReactionChamber => {
-                                    heater_body(
-                                        body,
-                                        &db,
-                                        &knowledge,
-                                        thermostat,
-                                        loaded_entity,
-                                        loaded,
-                                        reacting,
-                                    );
-                                }
-                                MachineKind::Locker => {
-                                    locker_body(body, &stored);
-                                }
-                            }
+                                });
                         });
-                });
 
-            if rail {
-                machine_reference_rail(screen, &db, &knowledge, &views.book, &views.icons);
-            }
+                    if rail {
+                        machine_reference_rail(screen, &db, &knowledge, &views.book, &views.icons);
+                    }
                 });
         });
 }
@@ -5156,6 +5286,8 @@ fn spawn_reference_book(
     // Fades and settles the shell when a bookmark tab just handed off to it;
     // `settled` for an ordinary rebuild, which must not replay the entrance.
     entrance: bookmarks::PanelEntrance,
+    // Empty unless the backpack tab is open - `sync_panel` only reads it then.
+    carried: &[(CarrySlot, StoredItem)],
 ) {
     commands
         .spawn((
@@ -5203,6 +5335,37 @@ fn spawn_reference_book(
                             title.spawn(icon_image(icons, BookIcon::Book, 30.0, BOOK_ACCENT));
                             title.spawn(heading("CHEMISTRY FIELD MANUAL"));
                             title.spawn(label("LAB COPY", 12.0, TEXT_DIM));
+                        });
+                        // The two halves of the manual. `NavigationTab(0, _)`
+                        // puts them on the controller's first tab row, ahead
+                        // of the state filters at row 1.
+                        header.spawn(row()).with_children(|tabs| {
+                            for (index, tab) in BookTab::ALL.into_iter().enumerate() {
+                                let mut entity = tabs.spawn(icon_control(
+                                    PanelAction::ShowBookTab(tab),
+                                    tab.label(),
+                                    tab.explanation(),
+                                    86.0,
+                                    52.0,
+                                ));
+                                entity.insert(crate::menu::NavigationTab(0, index));
+                                entity.with_children(|control| {
+                                    control.spawn(icon_image(
+                                        icons,
+                                        tab.icon(),
+                                        20.0,
+                                        if tab == view.tab {
+                                            BOOK_ACCENT
+                                        } else {
+                                            TEXT_DIM
+                                        },
+                                    ));
+                                    control.spawn(label(tab.label(), 12.0, TEXT));
+                                });
+                                if tab == view.tab {
+                                    entity.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
+                                }
+                            }
                         });
                         header.spawn(button(
                             if at_machine {
@@ -5302,18 +5465,21 @@ fn spawn_reference_book(
                         flex_grow: 1.0,
                         ..default()
                     })
-                    .with_children(|columns| match view.open_recipe {
-                        Some(id) => spawn_recipe_tree(
-                            columns,
-                            db,
-                            knowledge,
-                            &progress,
-                            db.reactions.get(id),
-                            icons,
-                        ),
-                        None => {
-                            book_sidebar(columns, db, knowledge, view.category, icons);
-                            book_entries(columns, db, knowledge, &progress, view, icons);
+                    .with_children(|columns| {
+                        match (view.tab, view.open_recipe) {
+                            (BookTab::Backpack, _) => backpack_body(columns, view, carried, icons),
+                            (BookTab::Recipes, Some(id)) => spawn_recipe_tree(
+                                columns,
+                                db,
+                                knowledge,
+                                &progress,
+                                db.reactions.get(id),
+                                icons,
+                            ),
+                            (BookTab::Recipes, None) => {
+                                book_sidebar(columns, db, knowledge, view.category, icons);
+                                book_entries(columns, db, knowledge, &progress, view, icons);
+                            }
                         }
                     });
                 });
@@ -5472,6 +5638,197 @@ fn filter_matches(filter: BookFilter, state: RecipeState) -> bool {
                 | (BookFilter::Frontier, RecipeState::Frontier)
                 | (BookFilter::Locked, RecipeState::Locked)
         )
+}
+
+/// What clicking a carry slot does: the new selection, and the move to send.
+///
+/// Pure so the three-way rule can be checked without a panel to click on.
+/// `occupied` is whether the clicked slot had something in it when its cell
+/// was drawn.
+fn carry_slot_click(
+    selected: Option<CarrySlot>,
+    clicked: CarrySlot,
+    occupied: bool,
+) -> (Option<CarrySlot>, Option<(CarrySlot, CarrySlot)>) {
+    match selected {
+        // Clicking the picked-up slot again puts it back down. Always a way
+        // out of a selection without moving anything.
+        Some(from) if from == clicked => (None, None),
+        Some(from) => (None, Some((from, clicked))),
+        // Picking up an empty slot would arm a move that could only ever be a
+        // no-op, and leave the panel claiming to hold nothing.
+        None => (occupied.then_some(clicked), None),
+    }
+}
+
+/// The backpack screen: two hands and four pack slots, and what is in them.
+///
+/// Click a slot to pick it up, click another to move it there. Two full slots
+/// swap. Clicking the picked-up slot again puts it back down, so there is
+/// always a way out of a selection without moving anything.
+///
+/// Drag-and-drop was the alternative and is worse here: it needs pointer
+/// capture, a drag ghost and a drop-target hit test, and none of it works on a
+/// controller. Click-to-place is the same two presses either way.
+fn backpack_body(
+    columns: &mut ChildSpawnerCommands,
+    view: &BookView,
+    carried: &[(CarrySlot, StoredItem)],
+    icons: &BookIconAssets,
+) {
+    let held = view.held_slot;
+    let item_in = |slot: CarrySlot| {
+        carried
+            .iter()
+            .find(|(carried_slot, _)| *carried_slot == slot)
+            .map(|(_, item)| item)
+    };
+
+    columns
+        .spawn(Node {
+            flex_grow: 1.0,
+            flex_direction: FlexDirection::Column,
+            row_gap: px(10),
+            ..default()
+        })
+        .with_children(|pane| {
+            section_header(
+                pane,
+                icons,
+                BookIcon::Inputs,
+                "CARRIED",
+                "Your hands are visible to everyone in the lab. Your pack is not.",
+            );
+            pane.spawn(label(
+                match held {
+                    Some(slot) => match item_in(slot) {
+                        Some(item) => format!(
+                            "Holding {}. Pick a slot to move it to, or click it again to put it back.",
+                            item.name
+                        ),
+                        // The item moved or vanished while picked up - another
+                        // chemist took it, or it was consumed. Say so rather
+                        // than leaving a selection pointing at nothing.
+                        None => "That slot is empty now. Pick another.".to_string(),
+                    },
+                    None => "Click a slot to pick it up, then click where it should go.".to_string(),
+                },
+                13.0,
+                if held.is_some() { BOOK_ACCENT } else { TEXT_DIM },
+            ));
+
+            let pack: Vec<_> = (0..BACKPACK_SLOTS).map(CarrySlot::Pack).collect();
+            for (title, blurb, slots) in [
+                (
+                    "HANDS",
+                    "Held in the open. An item here can be used, handed over and seen.",
+                    &Hand::ALL.map(CarrySlot::Hand)[..],
+                ),
+                (
+                    "PACK",
+                    "Out of sight and out of reach. Nothing in here can be used until it is back in a hand.",
+                    &pack[..],
+                ),
+            ] {
+                pane.spawn(label(title, 11.0, BOOK_ACCENT));
+                pane.spawn(label(blurb, 12.0, TEXT_DIM));
+                pane.spawn((
+                    Node {
+                        width: percent(100),
+                        flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::Wrap,
+                        column_gap: px(8),
+                        row_gap: px(8),
+                        padding: UiRect::all(px(8)),
+                        border_radius: BorderRadius::all(px(7)),
+                        ..default()
+                    },
+                    BackgroundColor(BOOK_INSET),
+                ))
+                .with_children(|grid| {
+                    for slot in slots {
+                        carry_slot_cell(grid, *slot, item_in(*slot), held);
+                    }
+                });
+            }
+        });
+}
+
+/// One slot of the backpack screen.
+fn carry_slot_cell(
+    grid: &mut ChildSpawnerCommands,
+    slot: CarrySlot,
+    item: Option<&StoredItem>,
+    held: Option<CarrySlot>,
+) {
+    let name = match slot {
+        CarrySlot::Hand(hand) => hand.label().to_string(),
+        CarrySlot::Pack(index) => format!("Pack {}", index + 1),
+    };
+    let explanation = match (item, held) {
+        (_, Some(from)) if from == slot => "Click again to put this back down.",
+        (Some(_), Some(_)) => "Swap these two.",
+        (None, Some(_)) => "Move it here.",
+        (Some(_), None) => "Pick this up.",
+        (None, None) => "Empty.",
+    };
+    let mut entity = grid.spawn((
+        icon_control(
+            PanelAction::CarrySlotClicked(slot, item.is_some()),
+            name.clone(),
+            explanation,
+            150.0,
+            78.0,
+        ),
+        // `icon_control` lays its children out in a row, which suits the
+        // filter tabs it was written for — an icon beside a count. A slot has
+        // two or three lines of text and has to stack them, left-aligned, or
+        // they run together into "Left handEmpty".
+        Node {
+            width: px(150),
+            min_height: px(78),
+            padding: UiRect::all(px(8)),
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Start,
+            row_gap: px(3),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(6)),
+            overflow: Overflow::clip(),
+            ..default()
+        },
+    ));
+    entity.with_children(|cell| {
+        cell.spawn(label(name, 11.0, TEXT_DIM));
+        match item {
+            Some(item) => {
+                cell.spawn((
+                    label(item.name.clone(), 13.0, TEXT),
+                    // The cell is a fixed width and an item name is not - let
+                    // it clip rather than push the cell wider than its row.
+                    TextLayout {
+                        linebreak: LineBreak::NoWrap,
+                        ..default()
+                    },
+                ));
+                if !item.detail.is_empty() {
+                    cell.spawn((
+                        label(item.detail.clone(), 11.0, TEXT_DIM),
+                        TextLayout {
+                            linebreak: LineBreak::NoWrap,
+                            ..default()
+                        },
+                    ));
+                }
+            }
+            None => {
+                cell.spawn(label("Empty", 12.0, TEXT_DIM));
+            }
+        }
+    });
+    if held == Some(slot) {
+        entity.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
+    }
 }
 
 /// The browse screen: category navigation stays fixed at the left while the
@@ -6036,7 +6393,11 @@ fn machine_reference_rail(
         .with_children(|rail| {
             rail.spawn(row()).with_children(|header| {
                 header.spawn(icon_image(icons, BookIcon::Book, 20.0, BOOK_ACCENT));
-                header.spawn(label("BENCH REFERENCE", 15.0, Color::srgb(0.90, 0.94, 0.96)));
+                header.spawn(label(
+                    "BENCH REFERENCE",
+                    15.0,
+                    Color::srgb(0.90, 0.94, 0.96),
+                ));
             });
 
             // Headings, as the book has them, in one wrapped strip across the
@@ -7940,17 +8301,17 @@ fn expire_toasts(mut commands: Commands, time: Res<Time>, mut toasts: Query<(Ent
 }
 
 // ---------------------------------------------------------------------------
-// Four-slot inventory hotbar
+// Two-hand hotbar
 // ---------------------------------------------------------------------------
 
 #[derive(Component)]
-struct HotbarCell(u8);
+struct HotbarCell(Hand);
 
 #[derive(Component)]
 enum HotbarText {
-    Key(u8),
-    Name(u8),
-    Amount(u8),
+    Key(Hand),
+    Name(Hand),
+    Amount(Hand),
 }
 
 /// Everything a hotbar cell needs off the thing in the slot: what kind of
@@ -7967,18 +8328,25 @@ type HotbarItems<'w, 's> = Query<
     ),
 >;
 
+/// A cell is 96px wide and its name does not wrap, so anything much over
+/// eleven characters is cut off mid-word. These are the kinds whose full
+/// `label()` is too long; everything else already fits.
 fn hotbar_container_name(kind: ContainerKind) -> &'static str {
     match kind {
-        ContainerKind::ChemicalCharge5 => "Charge · 5s",
-        ContainerKind::ChemicalCharge10 => "Charge · 10s",
-        ContainerKind::ChemicalCharge20 => "Charge · 20s",
+        ContainerKind::ChemicalCharge5 => "Charge 5s",
+        ContainerKind::ChemicalCharge10 => "Charge 10s",
+        ContainerKind::ChemicalCharge20 => "Charge 20s",
         ContainerKind::PhPaper
         | ContainerKind::PhPaperStrongAcid
         | ContainerKind::PhPaperAcid
         | ContainerKind::PhPaperNeutral
         | ContainerKind::PhPaperBase
         | ContainerKind::PhPaperStrongBase => "pH Paper",
-        ContainerKind::SmokeProjector => "Smoke Projector",
+        ContainerKind::SmokeProjector => "Smoke Proj.",
+        ContainerKind::LargeBeaker => "Lg. Beaker",
+        ContainerKind::PressureSprayer => "Press. Spr.",
+        ContainerKind::SprayBottle => "Spray Btl.",
+        ContainerKind::Patch => "Patch",
         _ => kind.label(),
     }
 }
@@ -8024,7 +8392,7 @@ fn spawn_hotbar(mut commands: Commands) {
                 BackgroundColor(Color::srgba(0.035, 0.04, 0.05, 0.88)),
             ))
             .with_children(|bar| {
-                for slot in 0..INVENTORY_SLOTS {
+                for slot in Hand::ALL {
                     bar.spawn((
                         Node {
                             width: px(96),
@@ -8034,6 +8402,10 @@ fn spawn_hotbar(mut commands: Commands) {
                             padding: UiRect::all(px(6)),
                             border: UiRect::all(px(3)),
                             border_radius: BorderRadius::all(px(3)),
+                            // A name longer than the cell is cut off at the
+                            // edge rather than spilling out through the
+                            // border and over the volume line below it.
+                            overflow: Overflow::clip(),
                             ..default()
                         },
                         BackgroundColor(Color::srgba(0.10, 0.11, 0.13, 0.94)),
@@ -8051,6 +8423,13 @@ fn spawn_hotbar(mut commands: Commands) {
                             Text::new(""),
                             TextFont::from_font_size(13.0),
                             TextColor(TEXT),
+                            // The cell is a fixed 72px tall with three lines
+                            // in it. A name that wrapped to two would push the
+                            // volume line out through the bottom border.
+                            TextLayout {
+                                linebreak: LineBreak::NoWrap,
+                                ..default()
+                            },
                             HotbarText::Name(slot),
                         ));
                         cell.spawn((
@@ -8065,26 +8444,34 @@ fn spawn_hotbar(mut commands: Commands) {
         });
 }
 
+/// Two cues, deliberately kept separate: the **border** marks the active hand,
+/// the **fill** marks a hand with something in it. Painting both with one
+/// colour would make "holding" and "about to act with" indistinguishable, and
+/// those are exactly the two things a chemist needs to tell apart at a glance.
 fn update_hotbar(
-    local: Query<(Entity, &SelectedInventorySlot), With<LocalPlayer>>,
+    local: Query<(Entity, &crate::containers::ActiveHand), With<LocalPlayer>>,
     items: HotbarItems,
     settings: Option<Res<crate::settings::Settings>>,
     instructions: Option<Res<crate::local_input::presentation::InstructionBindings>>,
     mut cells: Query<(&HotbarCell, &mut BackgroundColor, &mut BorderColor)>,
     mut texts: Query<(&HotbarText, &mut Text, &mut TextColor)>,
 ) {
-    let Ok((owner, selected)) = local.single() else {
+    let Ok((owner, active)) = local.single() else {
         return;
+    };
+    let holding = |hand: Hand| {
+        items
+            .iter()
+            .any(|(entry, _, _, _)| entry.owner == owner && entry.slot == CarrySlot::Hand(hand))
     };
 
     for (cell, mut background, mut border) in &mut cells {
-        let active = cell.0 == selected.0;
-        let wanted_background = if active {
+        let wanted_background = if holding(cell.0) {
             Color::srgba(0.18, 0.20, 0.23, 0.98)
         } else {
             Color::srgba(0.10, 0.11, 0.13, 0.94)
         };
-        let wanted_border = if active {
+        let wanted_border = if cell.0 == active.0 {
             Color::srgb(0.92, 0.80, 0.42)
         } else {
             Color::srgb(0.28, 0.30, 0.34)
@@ -8104,16 +8491,23 @@ fn update_hotbar(
         };
         let item = items
             .iter()
-            .find(|(entry, _, _, _)| entry.owner == owner && entry.slot == slot);
+            .find(|(entry, _, _, _)| entry.owner == owner && entry.slot == CarrySlot::Hand(slot));
+        let side = match slot {
+            Hand::Left => "L",
+            Hand::Right => "R",
+        };
         let (wanted, wanted_color) = match part {
+            // Which hand, and — only on the active one, and only when there is
+            // something to look at — how to inspect it. No "click to use" or
+            // "scroll to swap": those are learned in the first ten seconds and
+            // then read as clutter forever after.
             HotbarText::Key(_) => (
-                if slot == selected.0 && item.is_some() {
+                if slot == active.0 && item.is_some() {
                     let key = settings
                         .as_deref()
                         .map_or(KeyCode::KeyI, |s| s.bindings.inspect);
                     format!(
-                        "{}  {} inspect",
-                        slot + 1,
+                        "{side}  {} inspect",
                         crate::local_input::presentation::binding_label(
                             "{inspect}",
                             key,
@@ -8121,7 +8515,7 @@ fn update_hotbar(
                         )
                     )
                 } else {
-                    format!("{}", slot + 1)
+                    side.to_string()
                 },
                 TEXT_DIM,
             ),
@@ -9554,6 +9948,7 @@ struct PanelMessages<'w> {
     buy_hint: MessageWriter<'w, BuyHintRequested>,
     answer_approach: MessageWriter<'w, crate::utility_ai::AnswerApproachRequested>,
     upgrade_dispenser: MessageWriter<'w, UpgradeDispenserRequested>,
+    move_item: MessageWriter<'w, crate::containers::MoveItemRequested>,
     play: MessageWriter<'w, PlaySfx>,
 }
 
@@ -9627,6 +10022,23 @@ fn handle_panel_clicks(
                 book.category = *category;
                 book.page = 0;
                 book.open_recipe = None;
+                continue;
+            }
+            PanelAction::ShowBookTab(tab) => {
+                book.tab = *tab;
+                // A selection is meaningless once the backpack is off screen,
+                // and leaving one set would have the tab open mid-move next
+                // time with no way to see what is picked up.
+                book.held_slot = None;
+                continue;
+            }
+            PanelAction::CarrySlotClicked(slot, occupied) => {
+                let (selection, move_item) = carry_slot_click(book.held_slot, *slot, *occupied);
+                book.held_slot = selection;
+                if let Some((from, to)) = move_item {
+                    out.move_item
+                        .write(crate::containers::MoveItemRequested { from, to });
+                }
                 continue;
             }
             PanelAction::ShowBookFilter(filter) => {
@@ -9867,6 +10279,8 @@ fn handle_panel_clicks(
             | PanelAction::UpgradeDispenser
             | PanelAction::UnlockAll
             | PanelAction::ShowCategory(_)
+            | PanelAction::ShowBookTab(_)
+            | PanelAction::CarrySlotClicked(_, _)
             | PanelAction::ShowBookFilter(_)
             | PanelAction::SetBookPage(_)
             | PanelAction::OpenRecipe(_)
@@ -10222,8 +10636,12 @@ mod tests {
         assert!(visible.contains("saline"));
     }
 
-    #[test]
-    fn social_navigation_and_shops_do_not_require_an_open_machine_panel() {
+    /// An app that can run `handle_panel_clicks`.
+    ///
+    /// Every writer in [`PanelMessages`] has to be registered or the system
+    /// fails parameter validation and panics, whichever button the test
+    /// actually presses.
+    fn panel_click_app() -> App {
         let mut app = App::new();
         app.init_resource::<BookView>()
             .init_resource::<mixing::PackagingDraft>()
@@ -10251,8 +10669,15 @@ mod tests {
             .add_message::<BuyHintRequested>()
             .add_message::<crate::utility_ai::AnswerApproachRequested>()
             .add_message::<UpgradeDispenserRequested>()
+            .add_message::<crate::containers::MoveItemRequested>()
             .add_message::<PlaySfx>()
             .add_systems(Update, handle_panel_clicks);
+        app
+    }
+
+    #[test]
+    fn social_navigation_and_shops_do_not_require_an_open_machine_panel() {
+        let mut app = panel_click_app();
         let board = app
             .world_mut()
             .spawn(Machine::new(MachineKind::StandingBoard))
@@ -10727,7 +11152,9 @@ mod tests {
         let listed = rail_recipes(&db, &knowledge, None);
 
         assert!(
-            listed.iter().all(|reaction| knowledge.is_known(reaction.id)),
+            listed
+                .iter()
+                .all(|reaction| knowledge.is_known(reaction.id)),
             "only a recorded method has a formula to read"
         );
         assert_eq!(
@@ -10967,6 +11394,203 @@ mod tests {
             db.reactions.recipe_count()
         );
         assert_eq!(counts[0], knowledge.known_count());
+    }
+
+    /// The cell is a fixed 72px tall and its name line does not wrap, so a
+    /// name wider than the cell is cut off mid-word instead of reflowing.
+    /// "Large Beaker" did exactly that and pushed the volume line out through
+    /// the bottom border; `hotbar_container_name` shortens the offenders.
+    ///
+    /// Bounds the *authored* string rather than measuring glyphs, which needs
+    /// no font and no `World`. The limit is calibrated against the observed
+    /// failure, not derived: 96px wide, less 6px padding and a 3px border each
+    /// side, leaves 78px, and "Large Beaker" — twelve characters — wrapped in
+    /// it. Eleven is the largest that is known to fit.
+    #[test]
+    fn every_hotbar_container_name_fits_on_one_line() {
+        const MAX_CHARS: usize = 11;
+        for kind in ContainerKind::ALL {
+            let shown = hotbar_container_name(kind);
+            assert!(
+                shown.chars().count() <= MAX_CHARS,
+                "{kind:?} shows {shown:?} ({} chars) — too wide for the cell, \
+                 add a shorter name to `hotbar_container_name`",
+                shown.chars().count()
+            );
+        }
+    }
+
+    #[test]
+    fn clicking_carry_slots_picks_up_places_and_cancels() {
+        let left = CarrySlot::Hand(Hand::Left);
+        let right = CarrySlot::Hand(Hand::Right);
+        let pack = CarrySlot::Pack(0);
+
+        // Nothing selected: an occupied slot is picked up, an empty one is not.
+        assert_eq!(carry_slot_click(None, right, true), (Some(right), None));
+        assert_eq!(carry_slot_click(None, pack, false), (None, None));
+
+        // Something selected: any other slot is the destination, full or not.
+        // A full destination is a swap, which `handle_move_item` already does.
+        assert_eq!(
+            carry_slot_click(Some(right), pack, false),
+            (None, Some((right, pack)))
+        );
+        assert_eq!(
+            carry_slot_click(Some(right), left, true),
+            (None, Some((right, left)))
+        );
+
+        // Clicking what is already picked up cancels, and must never emit a
+        // move: `from == to` would be a no-op on the authority, but a panel
+        // that sent one would be claiming a move it did not make.
+        assert_eq!(carry_slot_click(Some(pack), pack, true), (None, None));
+    }
+
+    /// The panel only redraws when its signature compares unequal, so anything
+    /// the backpack *shows* has to be in the signature or moving an item looks
+    /// like nothing happened.
+    ///
+    /// The move itself is applied by the authority a frame after the click, so
+    /// by then the tab and the selection are both back to what they were - the
+    /// carried set is the only thing left that differs. This is the number-one
+    /// "it compiles fine and looks broken" mistake in this module.
+    #[test]
+    fn the_panel_signature_notices_an_item_changing_slot() {
+        let item = |slot| {
+            (
+                slot,
+                StoredItem {
+                    item: Entity::PLACEHOLDER,
+                    name: "Beaker".into(),
+                    detail: "30u water".into(),
+                },
+            )
+        };
+        let with = |carried, tab, held| PanelSignature {
+            carried,
+            book_tab: tab,
+            book_held_slot: held,
+            ..Default::default()
+        };
+
+        let in_hand = with(
+            vec![item(CarrySlot::Hand(Hand::Right))],
+            BookTab::Backpack,
+            None,
+        );
+        assert!(
+            in_hand != with(vec![item(CarrySlot::Pack(0))], BookTab::Backpack, None),
+            "the same beaker in a different slot must rebuild the panel"
+        );
+        assert!(
+            in_hand != with(Vec::new(), BookTab::Recipes, None),
+            "switching tab must rebuild the panel"
+        );
+        assert!(
+            in_hand
+                != with(
+                    vec![item(CarrySlot::Hand(Hand::Right))],
+                    BookTab::Backpack,
+                    Some(CarrySlot::Pack(1)),
+                ),
+            "picking a slot up has to repaint it as selected"
+        );
+    }
+
+    #[test]
+    fn every_carry_slot_has_exactly_one_place_in_the_panel_order() {
+        // `carried_items` sorts by this so the signature comparison is stable;
+        // two slots sharing a key would make the order depend on query
+        // iteration, and the panel would rebuild every frame.
+        let mut seen: Vec<_> = crate::containers::all_carry_slots()
+            .map(carry_slot_order)
+            .collect();
+        let total = seen.len();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), total, "every slot needs its own sort key");
+        assert_eq!(
+            total,
+            2 + BACKPACK_SLOTS as usize,
+            "two hands and the whole pack"
+        );
+    }
+
+    /// Two clicks in the backpack must reach the authority as one move.
+    ///
+    /// The book's own controls are handled before `handle_panel_clicks`'
+    /// machine guard, so this has to work with no machine open at all - a
+    /// chemist rearranging their pack in the middle of a corridor is the
+    /// normal case, not the exception.
+    #[test]
+    fn placing_a_carried_item_sends_one_move_and_clears_the_selection() {
+        let mut app = panel_click_app();
+        app.world_mut()
+            .spawn((LocalPlayer, InteractionMode::ReadingBook(None)));
+
+        let right = CarrySlot::Hand(Hand::Right);
+        let pack = CarrySlot::Pack(2);
+
+        // Pick up the right hand. Nothing crosses the wire yet: the authority
+        // has no business knowing what a chemist is looking at.
+        let click = app
+            .world_mut()
+            .spawn((
+                Interaction::Pressed,
+                PanelAction::CarrySlotClicked(right, true),
+            ))
+            .id();
+        app.update();
+        assert_eq!(app.world().resource::<BookView>().held_slot, Some(right));
+        let messages = app
+            .world()
+            .resource::<Messages<crate::containers::MoveItemRequested>>();
+        assert_eq!(messages.get_cursor().read(messages).count(), 0);
+
+        // Place it into an empty pack cell.
+        app.world_mut().entity_mut(click).despawn();
+        app.world_mut().spawn((
+            Interaction::Pressed,
+            PanelAction::CarrySlotClicked(pack, false),
+        ));
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<BookView>().held_slot,
+            None,
+            "placing an item must clear the selection, or the next click moves it again"
+        );
+        let messages = app
+            .world()
+            .resource::<Messages<crate::containers::MoveItemRequested>>();
+        let mut cursor = messages.get_cursor();
+        let sent: Vec<_> = cursor.read(messages).collect();
+        assert_eq!(sent.len(), 1, "two clicks are one move, not two");
+        assert_eq!((sent[0].from, sent[0].to), (right, pack));
+    }
+
+    /// Switching tab drops a half-finished move.
+    ///
+    /// A selection that survived the tab would have the backpack open next
+    /// time already holding something, with no visible cue why the next click
+    /// moved an item the chemist had forgotten they picked up.
+    #[test]
+    fn leaving_the_backpack_tab_forgets_what_was_picked_up() {
+        let mut app = panel_click_app();
+        app.world_mut()
+            .spawn((LocalPlayer, InteractionMode::ReadingBook(None)));
+        app.world_mut().resource_mut::<BookView>().held_slot = Some(CarrySlot::Pack(0));
+
+        app.world_mut().spawn((
+            Interaction::Pressed,
+            PanelAction::ShowBookTab(BookTab::Recipes),
+        ));
+        app.update();
+
+        let view = app.world().resource::<BookView>();
+        assert_eq!(view.tab, BookTab::Recipes);
+        assert_eq!(view.held_slot, None);
     }
 
     #[test]

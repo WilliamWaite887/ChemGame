@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1] / "release"
 OUT = ROOT / "steam-input"
 TYPES = ("neptune", "xboxone", "xbox360", "ps4", "ps5", "switch_pro", "generic")
-GAME = "interact back inspect wheel book pause sprint proximity_voice handset_voice hotbar_1 hotbar_2 hotbar_3 hotbar_4 crew label drop drink apply".split()
+GAME = "interact back inspect wheel book pause sprint proximity_voice handset_voice pack_slot_1 pack_slot_2 pack_slot_3 pack_slot_4 crew label drop drink apply use_hand switch_hand combine_hands".split()
 PANELS = "confirm back book pause inspect crew proximity_voice handset_voice up down left right previous_tab next_tab text_entry".split()
 
 def block(key, children, indent=0):
@@ -58,7 +58,13 @@ def controller(kind):
         group("joystick", "joystick_move", [("click", "sprint")] if roaming else [], "move")
         group("right_joystick", "joystick_mouse" if roaming else "joystick_move", analog="look" if roaming else "panel_look")
         group("dpad", "dpad", list(zip(("dpad_north", "dpad_east", "dpad_south", "dpad_west"),
-                                       ("hotbar_1", "hotbar_2", "hotbar_3", "hotbar_4") if roaming else ("up", "right", "down", "left"))))
+                                       ("pack_slot_1", "pack_slot_2", "pack_slot_3", "pack_slot_4") if roaming else ("up", "right", "down", "left"))))
+        # Mouse-only verbs need a pad home. Use-hand remains available through
+        # the action wheel's Apply entry; switching and combining need direct
+        # bindings because they have no wheel fallback.
+        if roaming:
+            group("switch", "switches", [("left_bumper", "switch_hand"),
+                                         ("right_bumper", "combine_hands")])
         presets.append(("preset", [("id", str(index)), ("name", action_set), ("group_source_bindings", mappings)]))
     return block("controller_mappings", result + groups + presets + [("settings", [])]) + "\n"
 

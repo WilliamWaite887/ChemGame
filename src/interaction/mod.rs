@@ -12,7 +12,9 @@ use bevy_replicon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::chem_world::PuddleVisual;
-use crate::containers::{Container, ContainerKind, HeldBy, InSlot};
+use crate::containers::{
+    active_hand_item, ActiveHand, Container, ContainerKind, HeldBy, InSlot, InventorySlot,
+};
 use crate::crew::{EvacuateCrewRequested, NeedsMedicalEvacuation};
 use crate::hazards::{HazardVisual, SmokeVisual};
 use crate::machines::Machine;
@@ -661,7 +663,9 @@ fn update_focus(
     interactables: Query<(), With<Interactable>>,
     parents: Query<&ChildOf>,
     held: Query<(), With<HeldBy>>,
-    holding: Query<(&HeldBy, &Container)>,
+    active: Query<&ActiveHand>,
+    inventory: Query<(Entity, &InventorySlot)>,
+    containers: Query<&Container>,
     smoke: Query<(), With<SmokeVisual>>,
     hazards: Query<(), With<HazardVisual>>,
     puddles: Query<(), With<PuddleVisual>>,
@@ -684,10 +688,9 @@ fn update_focus(
         // presentation, not the gate itself, but a hit past ordinary REACH
         // would otherwise be discarded before Focus is ever set, so F would
         // silently do nothing no matter how far the item actually reaches.
-        let max_reach = holding
-            .iter()
-            .find(|(holder, _)| holder.0 == camera.chemist)
-            .map(|(_, container)| container.kind.reach())
+        let max_reach = active_hand_item(camera.chemist, &active, &inventory)
+            .and_then(|item| containers.get(item).ok())
+            .map(|container| container.kind.reach())
             .unwrap_or(REACH);
 
         let ray = Ray3d::new(camera_transform.translation(), camera_transform.forward());
@@ -843,7 +846,9 @@ fn update_prompt(
     interactables: Query<&Interactable>,
     machines: Query<&Machine>,
     slotted: Query<&InSlot>,
-    held: Query<(&HeldBy, &Container)>,
+    active: Query<&ActiveHand>,
+    inventory: Query<(Entity, &InventorySlot)>,
+    held_containers: Query<&Container>,
     containers: Query<(), With<Container>>,
     bodies: Query<(), With<crate::body::Body>>,
     crew: Query<&crate::crew::CrewMember>,
@@ -876,7 +881,9 @@ fn update_prompt(
     let message = players
         .iter()
         .find_map(|(player, focus)| {
-            let empty_handed = !held.iter().any(|(holder, _)| holder.0 == player);
+            let carrying = active_hand_item(player, &active, &inventory)
+                .and_then(|item| held_containers.get(item).ok());
+            let empty_handed = carrying.is_none();
             let looking_at = focus.target.and_then(|target| {
                 let label = &interactables.get(target).ok()?.label;
                 if let Ok(waiting) = pending.get(target) {
@@ -920,10 +927,7 @@ fn update_prompt(
             // What is in your hand is worth saying too. Taking a chemical is a
             // keypress with no button and no panel behind it, so without this
             // the whole mechanic is invisible.
-            let carrying =
-                held.iter()
-                    .find(|(holder, _)| holder.0 == player)
-                    .and_then(|(_, container)| {
+            let carrying = carrying.and_then(|container| {
                         let empty = container.solution.total_volume().is_zero();
                         match (container.kind, empty) {
                             (ContainerKind::PhPaper, _) => focus

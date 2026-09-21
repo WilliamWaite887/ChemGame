@@ -1,12 +1,16 @@
 //! Local, non-destructive inspection. Descriptions deliberately distinguish claims
 //! from measurements; this module never changes a solution or teaches a recipe.
 use crate::{
-    containers::{Container, ContainerKind, HeldBy},
+    containers::{
+        active_hand_item, ActiveHand, Container, ContainerKind, InventorySlot,
+    },
     interaction::{Interactable, InteractionMode},
     labels::Label,
     player::LocalPlayer,
     AppState,
 };
+#[cfg(test)]
+use crate::containers::HeldBy;
 use bevy::{
     camera::{
         primitives::{Aabb, MeshAabb},
@@ -56,7 +60,8 @@ pub(crate) fn input(
     settings: Res<crate::settings::Settings>,
     paused: Option<Res<crate::settings::Paused>>,
     mut players: Query<(Entity, &mut InteractionMode), With<LocalPlayer>>,
-    held: Query<(Entity, &HeldBy)>,
+    active: Query<&ActiveHand>,
+    inventory: Query<(Entity, &InventorySlot)>,
     machines: Query<&crate::machines::Machine>,
 ) {
     if paused.is_some_and(|p| p.0) {
@@ -69,7 +74,11 @@ pub(crate) fn input(
     );
     for (player, mut mode) in &mut players {
         if let InteractionMode::Inspecting { item, machine } = *mode {
-            if inspect || held.get(item).map(|(_, h)| h.0) != Ok(player) {
+            if inspect
+                || !inventory.get(item).is_ok_and(|(_, slot)| {
+                    slot.owner == player && slot.slot.is_hand()
+                })
+            {
                 *mode = machine
                     .filter(|m| machines.get(*m).is_ok_and(|m| m.available_to(player)))
                     .map_or(InteractionMode::Roaming, InteractionMode::UsingMachine);
@@ -85,7 +94,7 @@ pub(crate) fn input(
         ) {
             continue;
         }
-        if let Some((item, _)) = held.iter().find(|(_, h)| h.0 == player) {
+        if let Some(item) = active_hand_item(player, &active, &inventory) {
             *mode = InteractionMode::Inspecting {
                 item,
                 machine: mode.claimed_machine(),
@@ -520,14 +529,23 @@ mod tests {
             .add_systems(Update, input);
         let player = app
             .world_mut()
-            .spawn((LocalPlayer, InteractionMode::Roaming))
+            .spawn((LocalPlayer, InteractionMode::Roaming, ActiveHand::default()))
             .id();
         let mut machine = crate::machines::Machine::new(crate::machines::MachineKind::Analyzer);
         machine.in_use_by = Some(player);
         let machine = app.world_mut().spawn(machine).id();
         *app.world_mut().get_mut::<InteractionMode>(player).unwrap() =
             InteractionMode::UsingMachine(machine);
-        let item = app.world_mut().spawn(HeldBy(player)).id();
+        let item = app
+            .world_mut()
+            .spawn((
+                HeldBy(player),
+                InventorySlot {
+                    owner: player,
+                    slot: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
+                },
+            ))
+            .id();
         let key = app
             .world()
             .resource::<crate::settings::Settings>()
@@ -551,7 +569,9 @@ mod tests {
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
             .reset_all();
-        app.world_mut().entity_mut(item).remove::<HeldBy>();
+        app.world_mut()
+            .entity_mut(item)
+            .remove::<(HeldBy, InventorySlot)>();
         app.update();
         assert_eq!(
             *app.world().get::<InteractionMode>(player).unwrap(),

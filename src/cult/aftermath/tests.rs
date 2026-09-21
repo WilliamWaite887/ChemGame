@@ -1,6 +1,6 @@
 use super::*;
 use crate::arc::{ArcOutcome, Mode};
-use crate::containers::ContainerKind;
+use crate::containers::{CarrySlot, ContainerKind, Hand, HeldBy};
 
 fn script() -> CultScript {
     ron::from_str(include_str!("../../../assets/data/station.cult.ron")).unwrap()
@@ -152,13 +152,24 @@ fn cleanup_app() -> (App, Entity, Entity, Entity) {
             Chemist {
                 client: ClientId::Server,
             },
+            ActiveHand::default(),
             Transform::from_xyz(0.0, 1.0, 1.0),
         ))
         .id();
     let mut container = Container::new(ContainerKind::Bottle);
     let _ = container.solution.add(cleaner, Units::whole(10));
     let _ = container.solution.add(water, Units::whole(4));
-    let bottle = app.world_mut().spawn((container, HeldBy(player))).id();
+    let bottle = app
+        .world_mut()
+        .spawn((
+            container,
+            HeldBy(player),
+            InventorySlot {
+                owner: player,
+                slot: CarrySlot::Hand(Hand::Right),
+            },
+        ))
+        .id();
     (app, target, player, bottle)
 }
 
@@ -217,7 +228,13 @@ fn remote_through_wall_and_another_players_container_cannot_clean() {
             }
             _ => {
                 let other = app.world_mut().spawn_empty().id();
-                app.world_mut().entity_mut(bottle).insert(HeldBy(other));
+                app.world_mut().entity_mut(bottle).insert((
+                    HeldBy(other),
+                    InventorySlot {
+                        owner: other,
+                        slot: CarrySlot::Hand(Hand::Right),
+                    },
+                ));
             }
         }
         request(&mut app, target);
@@ -283,7 +300,9 @@ fn spent_debris_needs_empty_hands_and_cleaning_keeps_victory() {
         app.world().resource::<Campaign>().cult_aftermath.pending(),
         4
     );
-    app.world_mut().entity_mut(bottle).remove::<HeldBy>();
+    app.world_mut()
+        .entity_mut(bottle)
+        .remove::<(HeldBy, InventorySlot)>();
     request(&mut app, target);
     app.update();
     assert_eq!(

@@ -1,9 +1,7 @@
 //! Immutable measurements on physical paper. Claims (Label) never enter a scan.
 use crate::{
     chem_data::ChemDb,
-    containers::{
-        free_inventory_slot, Container, HeldBy, InSlot, InventorySlot, SelectedInventorySlot,
-    },
+    containers::{free_carry_slot, CarrySlot, Container, HeldBy, InSlot, InventorySlot},
     machines::{Machine, MachineKind},
     net::is_authority,
     AppState,
@@ -233,12 +231,10 @@ fn print(
     samples: Query<(&Container, &InSlot)>,
     outputs: Query<&ReportOutput>,
     inventory: Query<&InventorySlot>,
-    held: Query<&HeldBy>,
-    selected: Query<&SelectedInventorySlot>,
 ) {
     let mut occupied: std::collections::HashSet<_> = outputs.iter().map(|o| o.0).collect();
     // Two prints in one frame must not both claim the same inventory cell.
-    let mut reserved: Vec<(Entity, u8)> = Vec::new();
+    let mut reserved: Vec<(Entity, CarrySlot)> = Vec::new();
     for request in requests.read() {
         if occupied.contains(&request.machine) {
             continue;
@@ -272,21 +268,11 @@ fn print(
         // Straight into a free hand where there is one, exactly as packaging
         // does. Paper left on the floor beside the machine is easy to walk
         // away from without noticing.
-        let preferred = selected.get(player).map_or(0, |s| s.0);
-        if held.iter().any(|holder| holder.0 == player) {
-            reserved.push((player, preferred));
-        }
-        let cell = free_inventory_slot(player, preferred, &inventory, &reserved);
+        let cell = free_carry_slot(player, None, &inventory, &reserved);
         if let Some(slot) = cell {
             reserved.push((player, slot));
         }
-        crate::machines::place_output(
-            &mut commands,
-            report,
-            player,
-            cell.map(|slot| (slot, preferred)),
-            position,
-        );
+        crate::machines::place_output(&mut commands, report, player, cell, position);
         // An uncollected sheet still blocks a reprint; one that went straight
         // into a pocket is already collected, so the machine is free again.
         if cell.is_none() {
@@ -463,7 +449,7 @@ mod tests {
 
         // Fill every pocket: the next sheet has nowhere to go but the floor,
         // and that one *does* hold the output until it is picked up.
-        for slot in 0..crate::containers::INVENTORY_SLOTS {
+        for slot in crate::containers::all_carry_slots() {
             app.world_mut().spawn(InventorySlot {
                 owner: player,
                 slot,
@@ -484,7 +470,7 @@ mod tests {
         app.world_mut().entity_mut(dropped.0).insert((
             InventorySlot {
                 owner: player,
-                slot: 0,
+                slot: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
             },
             HeldBy(player),
         ));

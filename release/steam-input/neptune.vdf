@@ -35,15 +35,18 @@
                 "sprint" "#sprint"
                 "proximity_voice" "#proximity_voice"
                 "handset_voice" "#handset_voice"
-                "hotbar_1" "#hotbar_1"
-                "hotbar_2" "#hotbar_2"
-                "hotbar_3" "#hotbar_3"
-                "hotbar_4" "#hotbar_4"
+                "pack_slot_1" "#pack_slot_1"
+                "pack_slot_2" "#pack_slot_2"
+                "pack_slot_3" "#pack_slot_3"
+                "pack_slot_4" "#pack_slot_4"
                 "crew" "#crew"
                 "label" "#label"
                 "drop" "#drop"
                 "drink" "#drink"
                 "apply" "#apply"
+                "use_hand" "#use_hand"
+                "switch_hand" "#switch_hand"
+                "combine_hands" "#combine_hands"
             }
         }
         "Panels"
@@ -94,16 +97,13 @@
             "apply" "Apply"
             "back" "Back"
             "book" "Book"
+            "combine_hands" "Combine hands"
             "confirm" "Confirm"
             "crew" "Crew"
             "down" "Down"
             "drink" "Drink"
             "drop" "Drop"
             "handset_voice" "Handset voice"
-            "hotbar_1" "Hotbar 1"
-            "hotbar_2" "Hotbar 2"
-            "hotbar_3" "Hotbar 3"
-            "hotbar_4" "Hotbar 4"
             "inspect" "Inspect"
             "interact" "Interact"
             "label" "Label"
@@ -111,13 +111,19 @@
             "look" "Look"
             "move" "Move"
             "next_tab" "Next tab"
+            "pack_slot_1" "Pack slot 1"
+            "pack_slot_2" "Pack slot 2"
+            "pack_slot_3" "Pack slot 3"
+            "pack_slot_4" "Pack slot 4"
             "pause" "Pause"
             "previous_tab" "Previous tab"
             "proximity_voice" "Proximity voice"
             "right" "Right"
             "sprint" "Sprint"
+            "switch_hand" "Switch hand"
             "text_entry" "Text entry"
             "up" "Up"
+            "use_hand" "Use hand"
             "wheel" "Wheel"
         }
     }
@@ -316,7 +322,7 @@
                     {
                         "bindings"
                         {
-                            "binding" "game_action Gameplay hotbar_1"
+                            "binding" "game_action Gameplay pack_slot_1"
                         }
                     }
                 }
@@ -329,7 +335,7 @@
                     {
                         "bindings"
                         {
-                            "binding" "game_action Gameplay hotbar_2"
+                            "binding" "game_action Gameplay pack_slot_2"
                         }
                     }
                 }
@@ -342,7 +348,7 @@
                     {
                         "bindings"
                         {
-                            "binding" "game_action Gameplay hotbar_3"
+                            "binding" "game_action Gameplay pack_slot_3"
                         }
                     }
                 }
@@ -355,7 +361,7 @@
                     {
                         "bindings"
                         {
-                            "binding" "game_action Gameplay hotbar_4"
+                            "binding" "game_action Gameplay pack_slot_4"
                         }
                     }
                 }
@@ -365,6 +371,40 @@
     "group"
     {
         "id" "7"
+        "mode" "switches"
+        "inputs"
+        {
+            "left_bumper"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Gameplay switch_hand"
+                        }
+                    }
+                }
+            }
+            "right_bumper"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Gameplay combine_hands"
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "group"
+    {
+        "id" "8"
         "mode" "four_buttons"
         "inputs"
         {
@@ -411,7 +451,7 @@
     }
     "group"
     {
-        "id" "8"
+        "id" "9"
         "mode" "switches"
         "inputs"
         {
@@ -471,7 +511,7 @@
     }
     "group"
     {
-        "id" "9"
+        "id" "10"
         "mode" "trigger"
         "inputs"
         {
@@ -492,7 +532,7 @@
     }
     "group"
     {
-        "id" "10"
+        "id" "11"
         "mode" "trigger"
         "inputs"
         {
@@ -513,7 +553,7 @@
     }
     "group"
     {
-        "id" "11"
+        "id" "12"
         "mode" "joystick_move"
         "inputs"
         {
@@ -529,7 +569,7 @@
     }
     "group"
     {
-        "id" "12"
+        "id" "13"
         "mode" "joystick_move"
         "inputs"
         {
@@ -545,7 +585,7 @@
     }
     "group"
     {
-        "id" "13"
+        "id" "14"
         "mode" "dpad"
         "inputs"
         {
@@ -616,6 +656,7 @@
             "4" "joystick active"
             "5" "right_joystick active"
             "6" "dpad active"
+            "7" "switch active"
         }
     }
     "preset"
@@ -624,13 +665,13 @@
         "name" "Panels"
         "group_source_bindings"
         {
-            "7" "button_diamond active"
-            "8" "switch active"
-            "9" "left_trigger active"
-            "10" "right_trigger active"
-            "11" "joystick active"
-            "12" "right_joystick active"
-            "13" "dpad active"
+            "8" "button_diamond active"
+            "9" "switch active"
+            "10" "left_trigger active"
+            "11" "right_trigger active"
+            "12" "joystick active"
+            "13" "right_joystick active"
+            "14" "dpad active"
         }
     }
     "settings"

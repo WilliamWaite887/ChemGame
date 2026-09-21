@@ -1,9 +1,12 @@
-//! Beakers, bottles, pills and the chemist's four-slot hotbar.
+//! Beakers, bottles, pills, two hands and a four-slot backpack.
 //!
-//! A container is an entity. [`InventorySlot`] records which chemist owns it,
-//! while [`HeldBy`] marks only the currently selected hotbar item. Keeping both
-//! relations on the item is what lets it move between a bench, either chemist,
-//! a locker, and a machine without maintaining parallel entity lists.
+//! A container is an entity. [`InventorySlot`] records which actor owns it and
+//! *where* they are carrying it — a [`Hand`], which everyone can see, or a
+//! backpack cell, which nobody can until they search you. [`HeldBy`] marks the
+//! items in hands specifically, so "what is this actor holding" stays a cheap
+//! query. Keeping both relations on the item is what lets it move between a
+//! bench, either chemist, an NPC, a locker and a machine without maintaining
+//! parallel entity lists.
 
 use bevy::ecs::entity::MapEntities;
 use bevy::prelude::*;
@@ -37,7 +40,8 @@ pub struct ContainerPlugin;
 impl Plugin for ContainerPlugin {
     fn build(&self, app: &mut App) {
         app.add_client_message::<DropRequested>(Channel::Ordered)
-            .add_client_message::<SelectInventorySlotRequested>(Channel::Ordered)
+            .add_client_message::<MoveItemRequested>(Channel::Ordered)
+            .add_client_message::<SwitchHandRequested>(Channel::Ordered)
             .add_message::<EmitWorldSfx>()
             .add_systems(
                 OnEnter(AppState::Playing),
@@ -55,8 +59,9 @@ impl Plugin for ContainerPlugin {
                 Update,
                 (
                     (
-                        ensure_inventory_selection,
-                        handle_select_inventory_slot,
+                        ensure_active_hand,
+                        handle_switch_hand,
+                        handle_move_item,
                         handle_pickup,
                         handle_drop,
                         tick_armed_charges,
@@ -64,7 +69,8 @@ impl Plugin for ContainerPlugin {
                         .chain()
                         .run_if(is_authority),
                     (
-                        request_inventory_slot.run_if(crate::settings::not_paused),
+                        request_switch_hand.run_if(crate::settings::not_paused),
+                        request_move_item.run_if(crate::settings::not_paused),
                         request_drop.run_if(crate::settings::not_paused),
                         // Runs everywhere: a replicated beaker arrives as
                         // contents and a position, and each end builds the
@@ -431,57 +437,180 @@ impl Container {
 #[derive(Component, Serialize, Deserialize)]
 pub struct HeldBy(#[entities] pub Entity);
 
-/// Four inventory cells, numbered left to right like a compact Minecraft
-/// hotbar. The relation lives on the item so despawning an item automatically
-/// frees its cell without maintaining a second entity list.
-pub const INVENTORY_SLOTS: u8 = 4;
+/// Which hand an item is in. Both hands carry; the active one acts — see
+/// [`ActiveHand`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Hand {
+    Left,
+    /// The hand a chemist starts with active, for no better reason than that
+    /// most people are right-handed.
+    #[default]
+    Right,
+}
+
+impl Hand {
+    pub const ALL: [Hand; 2] = [Hand::Left, Hand::Right];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Hand::Left => "Left hand",
+            Hand::Right => "Right hand",
+        }
+    }
+
+    /// The other one. With exactly two hands this is what "switch" means.
+    pub fn other(self) -> Hand {
+        match self {
+            Hand::Left => Hand::Right,
+            Hand::Right => Hand::Left,
+        }
+    }
+}
+
+/// Where a carried item sits: in a hand, where everyone can see it, or in the
+/// backpack, where nobody can until they search you.
+///
+/// The relation lives on the item so despawning an item automatically frees
+/// its place without maintaining a second entity list.
+///
+/// The backpack is deliberately *passive storage*: an item in a pack slot is
+/// hidden from the world, the interaction raycast and NPC perception, and no
+/// verb can act on it. Everything a chemist actually does happens in a hand.
+/// That is what keeps every `HeldBy` call site dealing in hands alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CarrySlot {
+    Hand(Hand),
+    Pack(u8),
+}
+
+impl CarrySlot {
+    /// The hand this slot is, if it is one. The single place code asks
+    /// "is this thing actually in a hand?".
+    pub fn hand(self) -> Option<Hand> {
+        match self {
+            CarrySlot::Hand(hand) => Some(hand),
+            CarrySlot::Pack(_) => None,
+        }
+    }
+
+    pub fn is_hand(self) -> bool {
+        self.hand().is_some()
+    }
+
+    /// Whether this is a slot an actor can actually own — a guard for values
+    /// arriving from a save file or off the wire.
+    pub fn is_valid(self) -> bool {
+        match self {
+            CarrySlot::Hand(_) => true,
+            CarrySlot::Pack(slot) => slot < BACKPACK_SLOTS,
+        }
+    }
+}
+
+/// Backpack cells, numbered left to right. Four, plus the two hands, is six
+/// places to put something — two more than the flat hotbar that preceded them.
+pub const BACKPACK_SLOTS: u8 = 4;
+
+/// Every place one actor can carry something, hands first.
+pub fn all_carry_slots() -> impl Iterator<Item = CarrySlot> {
+    Hand::ALL
+        .into_iter()
+        .map(CarrySlot::Hand)
+        .chain((0..BACKPACK_SLOTS).map(CarrySlot::Pack))
+}
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, MapEntities)]
 pub struct InventorySlot {
     #[entities]
     pub owner: Entity,
-    pub slot: u8,
+    pub slot: CarrySlot,
 }
 
-/// The inventory cell currently represented by [`HeldBy`].
+/// Which hand acts.
+///
+/// Both hands carry, and both are visible to everyone; only one of them is
+/// *doing* things. Left click uses it, `Q` drops what is in it, `E` hands it
+/// over. Routing every verb through one active hand is what keeps "which hand
+/// did you mean" a single question answered by the scroll wheel, rather than a
+/// question every verb has to ask separately.
+///
+/// Replicated because the other chemist sees which hand you are working with,
+/// and because Phase 3's NPCs answer the same question about themselves.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SelectedInventorySlot(pub u8);
+pub struct ActiveHand(pub Hand);
 
-/// Requests selection of one of the four number-key cells.
+/// Requests the other hand become the active one. No field: there are two
+/// hands, so "switch" is unambiguous, and a message that named a hand could
+/// be replayed to force a particular one.
 #[derive(Message, Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct SelectInventorySlotRequested {
-    pub slot: u8,
+pub struct SwitchHandRequested;
+
+/// Requests moving a carried item from one place to another. One message
+/// covers hand↔hand, hand↔pack and pack↔pack, because all three are the same
+/// operation: swap whatever is in `from` with whatever is in `to`.
+#[derive(Message, Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct MoveItemRequested {
+    pub from: CarrySlot,
+    pub to: CarrySlot,
 }
 
-/// Finds a free cell, preferring the selected one so picking something up with
-/// an empty hand immediately puts it in view.
-/// `reserved` is used by handlers that may accept several requests in one frame.
-/// Deferred commands do not appear in a query until the handler returns, so
-/// reservations prevent two valid requests from claiming the same free cell.
-pub fn free_inventory_slot(
+/// Finds a free place, preferring `preferred` so picking something up with an
+/// empty hand immediately puts it in view. Hands are searched before the pack:
+/// what you just picked up should be in your hand, ready to use.
+///
+/// `reserved` is used by handlers that may accept several requests in one
+/// frame. Deferred commands do not appear in a query until the handler
+/// returns, so reservations prevent two valid requests claiming one cell.
+pub fn free_carry_slot(
     owner: Entity,
-    preferred: u8,
+    preferred: Option<CarrySlot>,
     inventory: &Query<&InventorySlot>,
-    reserved: &[(Entity, u8)],
-) -> Option<u8> {
-    let mut occupied = [false; INVENTORY_SLOTS as usize];
-    for entry in inventory.iter().filter(|entry| entry.owner == owner) {
-        if let Some(cell) = occupied.get_mut(entry.slot as usize) {
-            *cell = true;
+    reserved: &[(Entity, CarrySlot)],
+) -> Option<CarrySlot> {
+    let taken = |slot: CarrySlot| {
+        inventory
+            .iter()
+            .any(|entry| entry.owner == owner && entry.slot == slot)
+            || reserved
+                .iter()
+                .any(|(holder, held)| *holder == owner && *held == slot)
+    };
+    if let Some(preferred) = preferred {
+        if preferred.is_valid() && !taken(preferred) {
+            return Some(preferred);
         }
     }
-    for (_, slot) in reserved.iter().filter(|(reserved, _)| *reserved == owner) {
-        if let Some(cell) = occupied.get_mut(*slot as usize) {
-            *cell = true;
-        }
-    }
-    if preferred < INVENTORY_SLOTS && !occupied[preferred as usize] {
-        return Some(preferred);
-    }
-    occupied
-        .iter()
-        .position(|occupied| !occupied)
-        .map(|slot| slot as u8)
+    all_carry_slots().find(|slot| !taken(*slot))
+}
+
+/// The item in one specific hand, if any.
+///
+/// Every verb the player aimed with a mouse button resolves through this, so
+/// "which hand did they mean" is answered by the request rather than by
+/// whichever item the ECS happened to iterate first.
+pub fn item_in_hand(
+    owner: Entity,
+    hand: Hand,
+    inventory: &Query<(Entity, &InventorySlot)>,
+) -> Option<Entity> {
+    inventory.iter().find_map(|(item, entry)| {
+        (entry.owner == owner && entry.slot == CarrySlot::Hand(hand)).then_some(item)
+    })
+}
+
+/// What is in the actor's *active* hand — the one that clicks, drops and hands
+/// over.
+///
+/// This is the answer for every verb the player did not aim with a hand
+/// explicitly: labelling, inspecting, handing an item to a crew member. There
+/// is no tie-break to get wrong, because the scroll wheel already decided.
+pub fn active_hand_item(
+    owner: Entity,
+    active: &Query<&ActiveHand>,
+    inventory: &Query<(Entity, &InventorySlot)>,
+) -> Option<Entity> {
+    let hand = active.get(owner).ok()?.0;
+    item_in_hand(owner, hand, inventory)
 }
 
 /// Sitting in this machine's container slot.
@@ -816,7 +945,6 @@ fn handle_pickup(
     pickable: Pickable,
     held: Query<&HeldBy>,
     inventory: Query<&InventorySlot>,
-    selected: Query<&SelectedInventorySlot>,
     stored: Query<&Stored>,
     custody: Query<(), With<crate::security_case::CaseCustody>>,
     chemists: Query<(Entity, &Chemist)>,
@@ -846,8 +974,10 @@ fn handle_pickup(
         if stored.contains(request.target) || custody.contains(request.target) {
             continue;
         }
-        let preferred = selected.get(player).map_or(0, |selected| selected.0);
-        let Some(slot) = free_inventory_slot(player, preferred, &inventory, &reserved) else {
+        // No preference: `free_carry_slot` already tries both hands before the
+        // pack, so what you just picked up lands in a hand whenever one is
+        // free and quietly goes to the backpack when both are full.
+        let Some(slot) = free_carry_slot(player, None, &inventory, &reserved) else {
             continue;
         };
         reserved.push((player, slot));
@@ -860,65 +990,94 @@ fn handle_pickup(
                 owner: player,
                 slot,
             });
-        if slot == preferred {
+        if slot.is_hand() {
             item.insert(HeldBy(player));
         }
     }
 }
 
-fn ensure_inventory_selection(
-    mut commands: Commands,
-    chemists: Query<Entity, (Added<Chemist>, Without<SelectedInventorySlot>)>,
+/// Number keys stow the matching backpack cell into a free hand, and pull it
+/// back out again. The backpack menu is the full interface; this is the
+/// shortcut for the one move anyone makes in a hurry.
+fn request_move_item(
+    mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    players: Query<(Entity, &crate::interaction::InteractionMode), With<LocalPlayer>>,
+    inventory: Query<&InventorySlot>,
+    mut requests: MessageWriter<MoveItemRequested>,
 ) {
-    for chemist in &chemists {
-        commands
-            .entity(chemist)
-            .insert(SelectedInventorySlot::default());
+    let Ok((me, mode)) = players.single() else {
+        return;
+    };
+    if !mode.is_roaming() {
+        return;
+    }
+    let pressed = [
+        (KeyCode::Digit1, crate::local_input::Action::PackSlot1, 0u8),
+        (KeyCode::Digit2, crate::local_input::Action::PackSlot2, 1),
+        (KeyCode::Digit3, crate::local_input::Action::PackSlot3, 2),
+        (KeyCode::Digit4, crate::local_input::Action::PackSlot4, 3),
+    ]
+    .into_iter()
+    .find_map(|(key, action, slot)| {
+        crate::local_input::take_action(&mut input, action, keys.just_pressed(key))
+            .then_some(CarrySlot::Pack(slot))
+    });
+    let Some(pack) = pressed else {
+        return;
+    };
+    let occupied = |slot: CarrySlot| {
+        inventory
+            .iter()
+            .any(|entry| entry.owner == me && entry.slot == slot)
+    };
+    // A full cell comes out into a free hand; an empty one takes whatever is
+    // in hand. Either way the right hand is tried first.
+    let hand = Hand::ALL
+        .into_iter()
+        .map(CarrySlot::Hand)
+        .find(|hand| occupied(*hand) != occupied(pack));
+    if let Some(hand) = hand {
+        let (from, to) = if occupied(pack) {
+            (pack, hand)
+        } else {
+            (hand, pack)
+        };
+        requests.write(MoveItemRequested { from, to });
     }
 }
 
-fn request_inventory_slot(
+/// Scroll wheel switches hands. Either direction: with two hands there is no
+/// "next", only "the other one", and making up-vs-down mean different hands
+/// would be a distinction nobody could feel.
+fn request_switch_hand(
     mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
-    keys: Res<ButtonInput<KeyCode>>,
+    mut wheel: MessageReader<bevy::input::mouse::MouseWheel>,
     players: Query<&crate::interaction::InteractionMode, With<LocalPlayer>>,
-    mut requests: MessageWriter<SelectInventorySlotRequested>,
+    mut requests: MessageWriter<SwitchHandRequested>,
 ) {
+    // The wheel reaches `Action::SwitchHand` through `local_input::sample`,
+    // like every other input. This reader is the headless-test fallback for
+    // fixtures that omit the plugin — see `take_action`.
+    let scrolled = wheel.read().any(|event| event.y != 0.0 || event.x != 0.0);
     if !players.iter().any(|mode| mode.is_roaming()) {
         return;
     }
-    let selected = [
-        (KeyCode::Digit1, 0),
-        (KeyCode::Digit2, 1),
-        (KeyCode::Digit3, 2),
-        (KeyCode::Digit4, 3),
-    ]
-    .into_iter()
-    .find_map(|(key, slot)| {
-        let action = [
-            crate::local_input::Action::Hotbar1,
-            crate::local_input::Action::Hotbar2,
-            crate::local_input::Action::Hotbar3,
-            crate::local_input::Action::Hotbar4,
-        ][slot as usize];
-        crate::local_input::take_action(&mut input, action, keys.just_pressed(key)).then_some(slot)
-    });
-    if let Some(slot) = selected {
-        requests.write(SelectInventorySlotRequested { slot });
+    if crate::local_input::take_action(&mut input, crate::local_input::Action::SwitchHand, scrolled)
+    {
+        requests.write(SwitchHandRequested);
     }
 }
 
-fn handle_select_inventory_slot(
-    mut commands: Commands,
-    mut requests: MessageReader<FromClient<SelectInventorySlotRequested>>,
+/// Server-side hand switch. The actor comes from the connection, so one client
+/// cannot switch the other chemist's hands.
+fn handle_switch_hand(
+    mut requests: MessageReader<FromClient<SwitchHandRequested>>,
     chemists: Query<(Entity, &Chemist)>,
     bodies: Query<(&Body, &Bloodstream)>,
-    mut selected: Query<&mut SelectedInventorySlot>,
-    inventory: Query<(Entity, &InventorySlot, Option<&HeldBy>)>,
+    mut active: Query<&mut ActiveHand>,
 ) {
     for request in requests.read() {
-        if request.message.slot >= INVENTORY_SLOTS {
-            continue;
-        }
         let Some(player) = chemist_entity(&chemists, request.client_id) else {
             continue;
         };
@@ -928,23 +1087,72 @@ fn handle_select_inventory_slot(
         {
             continue;
         }
-        let Ok(mut current) = selected.get_mut(player) else {
-            continue;
-        };
-        if current.0 == request.message.slot {
+        if let Ok(mut active) = active.get_mut(player) {
+            active.0 = active.0.other();
+        }
+    }
+}
+
+/// Every chemist has an active hand from the moment they exist, so no verb has
+/// to cope with the component being absent.
+fn ensure_active_hand(
+    mut commands: Commands,
+    chemists: Query<Entity, (Added<Chemist>, Without<ActiveHand>)>,
+) {
+    for chemist in &chemists {
+        commands.entity(chemist).insert(ActiveHand::default());
+    }
+}
+
+/// Server-side carry move. Swaps whatever sits in the two slots and keeps
+/// [`HeldBy`] present on exactly the items that ended up in a hand.
+///
+/// The actor comes from the connection, never from the message, so one client
+/// cannot rearrange the other chemist's backpack.
+fn handle_move_item(
+    mut commands: Commands,
+    mut requests: MessageReader<FromClient<MoveItemRequested>>,
+    chemists: Query<(Entity, &Chemist)>,
+    bodies: Query<(&Body, &Bloodstream)>,
+    inventory: Query<(Entity, &InventorySlot)>,
+) {
+    for request in requests.read() {
+        let MoveItemRequested { from, to } = request.message;
+        if from == to || !from.is_valid() || !to.is_valid() {
             continue;
         }
-        current.0 = request.message.slot;
-        for (item, entry, held) in &inventory {
-            if entry.owner != player {
+        let Some(player) = chemist_entity(&chemists, request.client_id) else {
+            continue;
+        };
+        // Someone on the floor is not rummaging through their pack.
+        if bodies
+            .get(player)
+            .is_ok_and(|(body, blood)| body.0.collapsed || blood.0.incapacitated())
+        {
+            continue;
+        }
+        let at = |slot: CarrySlot| {
+            inventory.iter().find_map(|(item, entry)| {
+                (entry.owner == player && entry.slot == slot).then_some(item)
+            })
+        };
+        let (moving, displaced) = (at(from), at(to));
+        if moving.is_none() && displaced.is_none() {
+            continue;
+        }
+        for (item, slot) in [(moving, to), (displaced, from)] {
+            let Some(item) = item else {
                 continue;
-            }
-            if entry.slot == current.0 {
-                if held.is_none() {
-                    commands.entity(item).insert(HeldBy(player));
-                }
-            } else if held.is_some() {
-                commands.entity(item).remove::<HeldBy>();
+            };
+            let mut item = commands.entity(item);
+            item.insert(InventorySlot {
+                owner: player,
+                slot,
+            });
+            if slot.is_hand() {
+                item.insert(HeldBy(player));
+            } else {
+                item.remove::<HeldBy>();
             }
         }
     }
@@ -975,8 +1183,9 @@ fn request_drop(
 fn handle_drop(
     mut commands: Commands,
     mut requests: MessageReader<FromClient<DropRequested>>,
-    held: Query<(Entity, &HeldBy, Option<&Container>)>,
+    held: Query<(Entity, &InventorySlot, Option<&Container>)>,
     chemists: Query<(Entity, &Chemist)>,
+    active: Query<&ActiveHand>,
     transforms: Query<&Transform>,
     solids: Query<(&Transform, &Solid)>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
@@ -990,6 +1199,12 @@ fn handle_drop(
         let Ok(transform) = transforms.get(player) else {
             continue;
         };
+        // Only the active hand lets go. Dropping both at once on one keypress
+        // would make `Q` a far more destructive button than it looks.
+        let Ok(active) = active.get(player) else {
+            continue;
+        };
+        let wanted = CarrySlot::Hand(active.0);
         // Gathered once, and only if somebody actually dropped something: this
         // is every wall, bench and machine in the suite, and a drop is a
         // keypress rather than a per-frame event.
@@ -1000,8 +1215,8 @@ fn handle_drop(
                 .collect::<Vec<_>>()
         });
 
-        for (container, holder, contents) in &held {
-            if holder.0 != player {
+        for (container, entry, contents) in &held {
+            if entry.owner != player || entry.slot != wanted {
                 continue;
             }
             // Far enough forward to land on the bench you are facing rather
@@ -1034,7 +1249,13 @@ fn handle_drop(
 /// server replicated, which is all anyone needs to see.
 fn carry_held_containers(
     mut commands: Commands,
-    newly_held: Query<(Entity, &HeldBy, Option<&ChildOf>, &Transform)>,
+    newly_held: Query<(
+        Entity,
+        &HeldBy,
+        Option<&InventorySlot>,
+        Option<&ChildOf>,
+        &Transform,
+    )>,
     mut dropped: RemovedComponents<HeldBy>,
     local: Query<Entity, With<LocalPlayer>>,
     cameras: Query<(Entity, &PlayerCamera)>,
@@ -1047,13 +1268,22 @@ fn carry_held_containers(
         return;
     };
 
-    for (container, holder, parent, transform) in &newly_held {
+    for (container, holder, slot, parent, transform) in &newly_held {
         let first_person = holder.0 == me && !capture.as_ref().is_some_and(|s| s.free_camera);
         let anchor = if first_person { camera } else { holder.0 };
+        // Left-hand items sit on the other side of the view. Mirroring x
+        // keeps both clear of the crosshair rather than stacking them.
+        let hand = slot
+            .and_then(|slot| slot.slot.hand())
+            .unwrap_or(Hand::Right);
+        let mirror = match hand {
+            Hand::Right => 1.0,
+            Hand::Left => -1.0,
+        };
         let offset = if first_person {
-            HOLD_OFFSET
+            Vec3::new(HOLD_OFFSET.x * mirror, HOLD_OFFSET.y, HOLD_OFFSET.z)
         } else {
-            Vec3::new(0.28, -0.28, -0.26)
+            Vec3::new(0.28 * mirror, -0.28, -0.26)
         };
         if parent.is_none_or(|p| p.parent() != anchor)
             || *transform != Transform::from_translation(offset)
@@ -1071,10 +1301,17 @@ fn carry_held_containers(
     }
 }
 
-/// Inventory items outside the selected cell exist and replicate, but remain
-/// out of the world raycast until selected. Four cells per chemist is tiny, so
-/// this direct reconciliation is cheaper and safer than coordinating several
-/// added/removed-component edge systems.
+/// Backpack items exist and replicate, but stay invisible and out of the world
+/// raycast until they are moved to a hand.
+///
+/// This is the visible half of the privacy rule: what is in your pack is not
+/// drawn, so it cannot be seen by another player looking at you, and cannot be
+/// hit by anyone's crosshair. `HeldBy` is present exactly on hand items — see
+/// [`handle_move_item`] — so keying on it is the same question as "is this in
+/// a hand".
+///
+/// Six places per actor is tiny, so this direct reconciliation is cheaper and
+/// safer than coordinating several added/removed-component edge systems.
 fn sync_inventory_visibility(
     mut commands: Commands,
     inventory: Query<(Entity, Has<HeldBy>, Option<&Visibility>), With<InventorySlot>>,
@@ -1167,72 +1404,397 @@ mod tests {
     use super::*;
     use bevy::ecs::system::SystemState;
 
+    /// Picking something up should put it in a hand while one is free, and
+    /// only then start filling the pack — a beaker you just picked up is no
+    /// use to you buried in your backpack.
     #[test]
-    fn inventory_prefers_the_selected_cell_then_fills_to_four() {
+    fn pickup_fills_both_hands_before_the_backpack() {
         let mut world = World::new();
         let owner = world.spawn_empty().id();
-        let first = world.spawn(InventorySlot { owner, slot: 2 }).id();
         let mut state: SystemState<Query<&InventorySlot>> = SystemState::new(&mut world);
         let inventory = state.get(&world).unwrap();
-        assert_eq!(free_inventory_slot(owner, 0, &inventory, &[]), Some(0));
         assert_eq!(
-            free_inventory_slot(owner, 0, &inventory, &[(owner, 0)]),
-            Some(1),
-            "two pickup requests in one frame must reserve different cells"
+            free_carry_slot(owner, None, &inventory, &[]),
+            Some(CarrySlot::Hand(Hand::Left)),
+            "hands come first"
+        );
+        assert_eq!(
+            free_carry_slot(
+                owner,
+                None,
+                &inventory,
+                &[(owner, CarrySlot::Hand(Hand::Left))]
+            ),
+            Some(CarrySlot::Hand(Hand::Right)),
+            "two pickups in one frame must reserve different places"
         );
         state.apply(&mut world);
 
-        world
-            .entity_mut(first)
-            .insert(InventorySlot { owner, slot: 0 });
-        world.spawn(InventorySlot { owner, slot: 1 });
-        world.spawn(InventorySlot { owner, slot: 2 });
+        for hand in Hand::ALL {
+            world.spawn(InventorySlot {
+                owner,
+                slot: CarrySlot::Hand(hand),
+            });
+        }
         let mut state: SystemState<Query<&InventorySlot>> = SystemState::new(&mut world);
         let inventory = state.get(&world).unwrap();
-        assert_eq!(free_inventory_slot(owner, 0, &inventory, &[]), Some(3));
+        assert_eq!(
+            free_carry_slot(owner, None, &inventory, &[]),
+            Some(CarrySlot::Pack(0)),
+            "with both hands full the pack takes the overflow"
+        );
         state.apply(&mut world);
 
-        world.spawn(InventorySlot { owner, slot: 3 });
+        for slot in 0..BACKPACK_SLOTS {
+            world.spawn(InventorySlot {
+                owner,
+                slot: CarrySlot::Pack(slot),
+            });
+        }
         let mut state: SystemState<Query<&InventorySlot>> = SystemState::new(&mut world);
         let inventory = state.get(&world).unwrap();
-        assert_eq!(free_inventory_slot(owner, 0, &inventory, &[]), None);
+        assert_eq!(
+            free_carry_slot(owner, None, &inventory, &[]),
+            None,
+            "six places and no more"
+        );
     }
 
+    /// Another actor's full inventory must not make yours look full.
     #[test]
-    fn selecting_a_hotbar_cell_moves_the_single_active_hand() {
+    fn carry_slots_are_counted_per_owner() {
+        let mut world = World::new();
+        let owner = world.spawn_empty().id();
+        let stranger = world.spawn_empty().id();
+        for slot in all_carry_slots() {
+            world.spawn(InventorySlot {
+                owner: stranger,
+                slot,
+            });
+        }
+        let mut state: SystemState<Query<&InventorySlot>> = SystemState::new(&mut world);
+        let inventory = state.get(&world).unwrap();
+        assert_eq!(
+            free_carry_slot(owner, None, &inventory, &[]),
+            Some(CarrySlot::Hand(Hand::Left))
+        );
+    }
+
+    fn move_app() -> App {
         let mut app = App::new();
-        app.add_message::<FromClient<SelectInventorySlotRequested>>()
-            .add_systems(Update, handle_select_inventory_slot);
+        app.add_message::<FromClient<MoveItemRequested>>()
+            .add_systems(Update, handle_move_item);
+        app
+    }
+
+    /// Stowing drops `HeldBy`; drawing restores it. That component is what
+    /// every other system reads to answer "is this in a hand", and what an
+    /// NPC's perception will key on, so it has to track the slot exactly.
+    #[test]
+    fn moving_between_hand_and_pack_tracks_held_by() {
+        let mut app = move_app();
+        let owner = app
+            .world_mut()
+            .spawn(Chemist {
+                client: ClientId::Server,
+            })
+            .id();
+        let item = app
+            .world_mut()
+            .spawn((
+                InventorySlot {
+                    owner,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+                HeldBy(owner),
+            ))
+            .id();
+
+        app.world_mut().write_message(FromClient {
+            client_id: ClientId::Server,
+            message: MoveItemRequested {
+                from: CarrySlot::Hand(Hand::Right),
+                to: CarrySlot::Pack(2),
+            },
+        });
+        app.update();
+        assert!(
+            app.world().get::<HeldBy>(item).is_none(),
+            "an item in the pack is not in a hand"
+        );
+        assert_eq!(
+            app.world().get::<InventorySlot>(item).unwrap().slot,
+            CarrySlot::Pack(2)
+        );
+
+        app.world_mut().write_message(FromClient {
+            client_id: ClientId::Server,
+            message: MoveItemRequested {
+                from: CarrySlot::Pack(2),
+                to: CarrySlot::Hand(Hand::Left),
+            },
+        });
+        app.update();
+        assert_eq!(
+            app.world().get::<HeldBy>(item).map(|held| held.0),
+            Some(owner)
+        );
+        assert_eq!(
+            app.world().get::<InventorySlot>(item).unwrap().slot,
+            CarrySlot::Hand(Hand::Left)
+        );
+    }
+
+    /// Moving onto an occupied slot swaps rather than overwrites — otherwise
+    /// one of the two items would lose its place and be unreachable.
+    #[test]
+    fn moving_onto_an_occupied_slot_swaps_both_items() {
+        let mut app = move_app();
+        let owner = app
+            .world_mut()
+            .spawn(Chemist {
+                client: ClientId::Server,
+            })
+            .id();
+        let in_hand = app
+            .world_mut()
+            .spawn((
+                InventorySlot {
+                    owner,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+                HeldBy(owner),
+            ))
+            .id();
+        let in_pack = app
+            .world_mut()
+            .spawn(InventorySlot {
+                owner,
+                slot: CarrySlot::Pack(0),
+            })
+            .id();
+
+        app.world_mut().write_message(FromClient {
+            client_id: ClientId::Server,
+            message: MoveItemRequested {
+                from: CarrySlot::Hand(Hand::Right),
+                to: CarrySlot::Pack(0),
+            },
+        });
+        app.update();
+
+        assert_eq!(
+            app.world().get::<InventorySlot>(in_hand).unwrap().slot,
+            CarrySlot::Pack(0)
+        );
+        assert!(app.world().get::<HeldBy>(in_hand).is_none());
+        assert_eq!(
+            app.world().get::<InventorySlot>(in_pack).unwrap().slot,
+            CarrySlot::Hand(Hand::Right),
+            "the displaced item takes the hand that was vacated"
+        );
+        assert_eq!(
+            app.world().get::<HeldBy>(in_pack).map(|held| held.0),
+            Some(owner)
+        );
+    }
+
+    /// The slot comes off the wire. A pack index past the end must be refused
+    /// rather than creating a cell nothing can ever reach.
+    #[test]
+    fn an_out_of_range_pack_slot_is_refused() {
+        let mut app = move_app();
+        let owner = app
+            .world_mut()
+            .spawn(Chemist {
+                client: ClientId::Server,
+            })
+            .id();
+        let item = app
+            .world_mut()
+            .spawn((
+                InventorySlot {
+                    owner,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+                HeldBy(owner),
+            ))
+            .id();
+        app.world_mut().write_message(FromClient {
+            client_id: ClientId::Server,
+            message: MoveItemRequested {
+                from: CarrySlot::Hand(Hand::Right),
+                to: CarrySlot::Pack(BACKPACK_SLOTS + 3),
+            },
+        });
+        app.update();
+        assert_eq!(
+            app.world().get::<InventorySlot>(item).unwrap().slot,
+            CarrySlot::Hand(Hand::Right),
+            "the item stays where it was"
+        );
+    }
+
+    /// With two hands, "what is this actor holding" has two answers. Verbs
+    /// aimed with a mouse button must resolve the hand they were given, not
+    /// whichever item the ECS happens to iterate first.
+    #[test]
+    fn item_in_hand_resolves_the_named_hand() {
+        let mut world = World::new();
+        let owner = world.spawn_empty().id();
+        let left = world
+            .spawn(InventorySlot {
+                owner,
+                slot: CarrySlot::Hand(Hand::Left),
+            })
+            .id();
+        let right = world
+            .spawn(InventorySlot {
+                owner,
+                slot: CarrySlot::Hand(Hand::Right),
+            })
+            .id();
+        world.spawn(InventorySlot {
+            owner,
+            slot: CarrySlot::Pack(0),
+        });
+
+        let mut state: SystemState<Query<(Entity, &InventorySlot)>> = SystemState::new(&mut world);
+        let inventory = state.get(&world).unwrap();
+        assert_eq!(item_in_hand(owner, Hand::Left, &inventory), Some(left));
+        assert_eq!(item_in_hand(owner, Hand::Right, &inventory), Some(right));
+    }
+
+    /// Scrolling swaps which hand acts, and swaps back.
+    #[test]
+    fn switching_alternates_the_active_hand() {
+        let mut app = App::new();
+        app.add_message::<FromClient<SwitchHandRequested>>()
+            .add_systems(Update, handle_switch_hand);
         let owner = app
             .world_mut()
             .spawn((
                 Chemist {
                     client: ClientId::Server,
                 },
-                SelectedInventorySlot(0),
+                ActiveHand(Hand::Right),
             ))
             .id();
-        let first = app
+
+        for expected in [Hand::Left, Hand::Right, Hand::Left] {
+            app.world_mut().write_message(FromClient {
+                client_id: ClientId::Server,
+                message: SwitchHandRequested,
+            });
+            app.update();
+            assert_eq!(app.world().get::<ActiveHand>(owner).unwrap().0, expected);
+        }
+    }
+
+    /// `Q` lets go of one thing, not everything. Dropping both hands on one
+    /// keypress would make it far more destructive than it looks.
+    #[test]
+    fn dropping_releases_only_the_active_hand() {
+        let mut app = App::new();
+        app.add_message::<FromClient<DropRequested>>()
+            .add_systems(Update, handle_drop);
+        let owner = app
             .world_mut()
-            .spawn((InventorySlot { owner, slot: 0 }, HeldBy(owner)))
+            .spawn((
+                Chemist {
+                    client: ClientId::Server,
+                },
+                ActiveHand(Hand::Right),
+                Transform::default(),
+            ))
             .id();
-        let second = app.world_mut().spawn(InventorySlot { owner, slot: 1 }).id();
+        let kept = app
+            .world_mut()
+            .spawn((
+                Container::new(ContainerKind::Beaker),
+                HeldBy(owner),
+                InventorySlot {
+                    owner,
+                    slot: CarrySlot::Hand(Hand::Left),
+                },
+            ))
+            .id();
+        let dropped = app
+            .world_mut()
+            .spawn((
+                Container::new(ContainerKind::Bottle),
+                HeldBy(owner),
+                InventorySlot {
+                    owner,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+            ))
+            .id();
+
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
-            message: SelectInventorySlotRequested { slot: 1 },
+            message: DropRequested,
         });
-
         app.update();
 
-        assert!(app.world().get::<HeldBy>(first).is_none());
-        assert_eq!(
-            app.world().get::<HeldBy>(second).map(|held| held.0),
-            Some(owner)
+        assert!(
+            app.world().get::<HeldBy>(dropped).is_none(),
+            "the active hand let go"
+        );
+        assert!(
+            app.world().get::<InventorySlot>(dropped).is_none(),
+            "and gave up its place"
         );
         assert_eq!(
-            app.world().get::<SelectedInventorySlot>(owner).unwrap().0,
-            1
+            app.world().get::<HeldBy>(kept).map(|held| held.0),
+            Some(owner),
+            "the idle hand kept hold of its beaker"
         );
+    }
+
+    /// A verb must never reach into the backpack: that is the whole privacy
+    /// guarantee, and one quietly using a stowed item would break it without
+    /// any test noticing.
+    #[test]
+    fn the_active_hand_never_reaches_into_the_backpack() {
+        let mut world = World::new();
+        let owner = world.spawn(ActiveHand(Hand::Right)).id();
+        world.spawn(InventorySlot {
+            owner,
+            slot: CarrySlot::Pack(1),
+        });
+        let mut state: SystemState<(Query<&ActiveHand>, Query<(Entity, &InventorySlot)>)> =
+            SystemState::new(&mut world);
+        let (active, inventory) = state.get(&world).unwrap();
+        assert_eq!(active_hand_item(owner, &active, &inventory), None);
+    }
+
+    /// The scroll wheel decides which hand acts; `active_hand_item` must
+    /// follow it rather than preferring one side.
+    #[test]
+    fn the_active_hand_item_follows_the_active_hand() {
+        for hand in Hand::ALL {
+            let mut world = World::new();
+            let owner = world.spawn(ActiveHand(hand)).id();
+            let wanted = world
+                .spawn(InventorySlot {
+                    owner,
+                    slot: CarrySlot::Hand(hand),
+                })
+                .id();
+            world.spawn(InventorySlot {
+                owner,
+                slot: CarrySlot::Hand(hand.other()),
+            });
+            let mut state: SystemState<(Query<&ActiveHand>, Query<(Entity, &InventorySlot)>)> =
+                SystemState::new(&mut world);
+            let (active, inventory) = state.get(&world).unwrap();
+            assert_eq!(
+                active_hand_item(owner, &active, &inventory),
+                Some(wanted),
+                "{hand:?} is active, so its item is the one that acts"
+            );
+        }
     }
 
     #[test]

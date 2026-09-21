@@ -26,10 +26,10 @@ pub(crate) enum Action {
     Sprint,
     ProximityVoice,
     HandsetVoice,
-    Hotbar1,
-    Hotbar2,
-    Hotbar3,
-    Hotbar4,
+    PackSlot1,
+    PackSlot2,
+    PackSlot3,
+    PackSlot4,
     Crew,
     Label,
     Drop,
@@ -43,9 +43,15 @@ pub(crate) enum Action {
     PreviousTab,
     NextTab,
     TextEntry,
+    /// Use whatever is in the active hand. `Apply` is its keyboard alias.
+    UseHand,
+    /// Make the other hand the active one.
+    SwitchHand,
+    /// Use the active hand's item on the other hand's item.
+    CombineHands,
 }
 impl Action {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 29] = [
         Self::Interact,
         Self::Back,
         Self::Inspect,
@@ -55,10 +61,10 @@ impl Action {
         Self::Sprint,
         Self::ProximityVoice,
         Self::HandsetVoice,
-        Self::Hotbar1,
-        Self::Hotbar2,
-        Self::Hotbar3,
-        Self::Hotbar4,
+        Self::PackSlot1,
+        Self::PackSlot2,
+        Self::PackSlot3,
+        Self::PackSlot4,
         Self::Crew,
         Self::Label,
         Self::Drop,
@@ -72,6 +78,9 @@ impl Action {
         Self::PreviousTab,
         Self::NextTab,
         Self::TextEntry,
+        Self::UseHand,
+        Self::SwitchHand,
+        Self::CombineHands,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -84,10 +93,10 @@ impl Action {
             Self::Sprint => "sprint",
             Self::ProximityVoice => "proximity_voice",
             Self::HandsetVoice => "handset_voice",
-            Self::Hotbar1 => "hotbar_1",
-            Self::Hotbar2 => "hotbar_2",
-            Self::Hotbar3 => "hotbar_3",
-            Self::Hotbar4 => "hotbar_4",
+            Self::PackSlot1 => "pack_slot_1",
+            Self::PackSlot2 => "pack_slot_2",
+            Self::PackSlot3 => "pack_slot_3",
+            Self::PackSlot4 => "pack_slot_4",
             Self::Crew => "crew",
             Self::Label => "label",
             Self::Drop => "drop",
@@ -101,6 +110,9 @@ impl Action {
             Self::PreviousTab => "previous_tab",
             Self::NextTab => "next_tab",
             Self::TextEntry => "text_entry",
+            Self::UseHand => "use_hand",
+            Self::SwitchHand => "switch_hand",
+            Self::CombineHands => "combine_hands",
         }
     }
     fn bit(self) -> u64 {
@@ -179,6 +191,10 @@ impl LocalInputFrame {
         self.released = self.held & !held;
         self.held = held;
         self.consumed = 0;
+    }
+    #[cfg(test)]
+    pub(crate) fn press_for_test(&mut self, action: Action) {
+        self.update_digital(action.bit());
     }
 }
 
@@ -285,6 +301,8 @@ fn allowed(context: Context, action: Action) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn sample(
     keys: Res<ButtonInput<KeyCode>>,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    mut mouse_wheel: MessageReader<bevy::input::mouse::MouseWheel>,
     motion: Res<AccumulatedMouseMotion>,
     settings: Res<Settings>,
     paused: Res<Paused>,
@@ -355,10 +373,10 @@ fn sample(
         (Action::Apply, bind.apply),
         (Action::ProximityVoice, bind.push_to_talk),
         (Action::HandsetVoice, bind.handset_talk),
-        (Action::Hotbar1, KeyCode::Digit1),
-        (Action::Hotbar2, KeyCode::Digit2),
-        (Action::Hotbar3, KeyCode::Digit3),
-        (Action::Hotbar4, KeyCode::Digit4),
+        (Action::PackSlot1, KeyCode::Digit1),
+        (Action::PackSlot2, KeyCode::Digit2),
+        (Action::PackSlot3, KeyCode::Digit3),
+        (Action::PackSlot4, KeyCode::Digit4),
         (Action::Back, KeyCode::Escape),
         (Action::Confirm, KeyCode::Enter),
         (Action::Up, KeyCode::ArrowUp),
@@ -372,6 +390,27 @@ fn sample(
     }
     if matches!(context, Context::Menu | Context::Panels) && keys.pressed(KeyCode::Space) {
         keyboard |= Action::Confirm.bit();
+    }
+    // Mouse joins the same bitmask every other input resolves through, so
+    // `take_action` can arbitrate it and one click cannot be claimed twice.
+    // Roaming only: while a panel is open the pointer belongs to the UI, and
+    // the wheel is scrolling a list rather than switching hands.
+    //
+    // The wheel reader is drained unconditionally — an event that arrived
+    // while a panel was open must not be delivered later as a hand switch.
+    let scrolled = mouse_wheel
+        .read()
+        .any(|event| event.y != 0.0 || event.x != 0.0);
+    if matches!(context, Context::Roaming) {
+        if mouse_buttons.pressed(MouseButton::Left) {
+            keyboard |= Action::UseHand.bit();
+        }
+        if mouse_buttons.pressed(MouseButton::Right) {
+            keyboard |= Action::CombineHands.bit();
+        }
+        if scrolled {
+            keyboard |= Action::SwitchHand.bit();
+        }
     }
     if frame.initialized && frame.context != context {
         frame.suppressed_keyboard |= keyboard & frame.previous_keyboard;
@@ -476,12 +515,16 @@ fn fallback(entity: Entity, pad: &Gamepad, context: Context) -> ControllerFrame 
         (GamepadButton::RightTrigger, Action::NextTab),
         (
             GamepadButton::DPadUp,
-            if roaming { Action::Hotbar1 } else { Action::Up },
+            if roaming {
+                Action::PackSlot1
+            } else {
+                Action::Up
+            },
         ),
         (
             GamepadButton::DPadRight,
             if roaming {
-                Action::Hotbar2
+                Action::PackSlot2
             } else {
                 Action::Right
             },
@@ -489,7 +532,7 @@ fn fallback(entity: Entity, pad: &Gamepad, context: Context) -> ControllerFrame 
         (
             GamepadButton::DPadDown,
             if roaming {
-                Action::Hotbar3
+                Action::PackSlot3
             } else {
                 Action::Down
             },
@@ -497,7 +540,7 @@ fn fallback(entity: Entity, pad: &Gamepad, context: Context) -> ControllerFrame 
         (
             GamepadButton::DPadLeft,
             if roaming {
-                Action::Hotbar4
+                Action::PackSlot4
             } else {
                 Action::Left
             },
@@ -513,6 +556,148 @@ fn fallback(entity: Entity, pad: &Gamepad, context: Context) -> ControllerFrame 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn roaming_app() -> App {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::input::InputPlugin,
+            bevy::state::app::StatesPlugin,
+        ))
+        .insert_state(AppState::Playing)
+        .init_resource::<Settings>()
+        .init_resource::<Paused>()
+        .init_resource::<Rebinding>()
+        .add_plugins(LocalInputPlugin);
+        app.world_mut()
+            .spawn((LocalPlayer, InteractionMode::Roaming));
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        app.update();
+        app
+    }
+
+    /// The mouse has to reach the semantic bitmask, not just be read by the
+    /// system that wants it.
+    ///
+    /// `take_action` ignores its `legacy` argument whenever `LocalInputFrame`
+    /// exists — which is always, in the live game. A system reading
+    /// `ButtonInput<MouseButton>` directly and passing the result as `legacy`
+    /// therefore does nothing at all: the click is silently dropped. That is
+    /// exactly how left-click and the scroll wheel shipped dead, and only
+    /// `sample` populating these bits makes them work.
+    #[test]
+    fn left_click_and_the_wheel_reach_the_semantic_frame() {
+        let mut app = roaming_app();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert!(
+            app.world_mut()
+                .resource_mut::<LocalInputFrame>()
+                .take(Action::UseHand),
+            "left click must arrive as UseHand"
+        );
+
+        let mut app = roaming_app();
+        app.world_mut()
+            .write_message(bevy::input::mouse::MouseWheel {
+                unit: bevy::input::mouse::MouseScrollUnit::Line,
+                x: 0.0,
+                y: 1.0,
+                window: Entity::PLACEHOLDER,
+                phase: bevy::input::touch::TouchPhase::Moved,
+            });
+        app.update();
+        assert!(
+            app.world_mut()
+                .resource_mut::<LocalInputFrame>()
+                .take(Action::SwitchHand),
+            "a wheel tick must arrive as SwitchHand"
+        );
+
+        let mut app = roaming_app();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Right);
+        app.update();
+        assert!(
+            app.world_mut()
+                .resource_mut::<LocalInputFrame>()
+                .take(Action::CombineHands),
+            "right click must arrive as CombineHands"
+        );
+    }
+
+    #[test]
+    fn bundled_steam_configs_keep_the_hand_actions_reachable() {
+        let root = "release/steam-input";
+        let actions = std::fs::read_to_string(format!("{root}/actions.vdf"))
+            .expect("Steam Input action manifest should be readable");
+        for action in ["apply", "use_hand", "switch_hand", "combine_hands"] {
+            assert!(
+                actions.contains(&format!("\"{action}\" \"#{action}\"")),
+                "action manifest is missing {action}"
+            );
+        }
+        for kind in [
+            "neptune",
+            "xboxone",
+            "xbox360",
+            "ps4",
+            "ps5",
+            "switch_pro",
+            "generic",
+        ] {
+            let text = std::fs::read_to_string(format!("{root}/{kind}.vdf"))
+                .unwrap_or_else(|error| panic!("reading {kind} Steam config: {error}"));
+            for action in ["switch_hand", "combine_hands"] {
+                assert!(
+                    text.contains(&format!("game_action Gameplay {action}")),
+                    "{kind} has no direct binding for {action}"
+                );
+            }
+            // Applying remains on the controller action wheel; declaring both
+            // names lets Steam show a direct binding if the player adds one.
+            for action in ["apply", "use_hand"] {
+                assert!(
+                    text.contains(&format!("\"{action}\" \"#{action}\"")),
+                    "{kind} does not declare {action}"
+                );
+            }
+        }
+    }
+
+    /// The pointer belongs to the UI while a panel is open: clicking a button
+    /// must not also fire the item in your hand.
+    #[test]
+    fn the_mouse_does_not_act_through_an_open_panel() {
+        let mut app = roaming_app();
+        {
+            let mut modes = app.world_mut().query::<&mut InteractionMode>();
+            let mut mode = modes.single_mut(app.world_mut()).unwrap();
+            *mode = InteractionMode::ReadingBook(None);
+        }
+        {
+            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            buttons.press(MouseButton::Left);
+            buttons.press(MouseButton::Right);
+        }
+        app.world_mut()
+            .write_message(bevy::input::mouse::MouseWheel {
+                unit: bevy::input::mouse::MouseScrollUnit::Line,
+                x: 0.0,
+                y: 1.0,
+                window: Entity::PLACEHOLDER,
+                phase: bevy::input::touch::TouchPhase::Moved,
+            });
+        app.update();
+        let mut frame = app.world_mut().resource_mut::<LocalInputFrame>();
+        assert!(!frame.take(Action::UseHand));
+        assert!(!frame.take(Action::SwitchHand));
+        assert!(!frame.take(Action::CombineHands));
+    }
+
     #[test]
     fn reconnect_and_focus_return_require_release_before_a_new_controller_press() {
         let mut app = App::new();

@@ -97,7 +97,9 @@ impl Plugin for MenuPlugin {
             // `SteamPlugin` because the menu writes it whether or not Steam
             // ever came up, and a missing resource would panic the handler.
             .init_resource::<crate::net::lobby::LobbyIntent>()
-            .insert_resource(InputFocusVisible(true))
+            // Starts hidden: the game opens under a mouse cursor, and
+            // `track_focus_visibility` turns it on the moment anyone navigates.
+            .insert_resource(InputFocusVisible(false))
             .add_systems(Startup, backdrop::load_assets)
             .add_systems(
                 OnEnter(AppState::MainMenu),
@@ -156,6 +158,9 @@ impl Plugin for MenuPlugin {
                 (
                     prepare_menu_navigation,
                     navigate_menu,
+                    // Between navigation and the things that draw focus, so
+                    // both see this frame's answer rather than last frame's.
+                    track_focus_visibility,
                     scroll_focus_into_view,
                     show_menu_focus,
                 )
@@ -762,6 +767,54 @@ fn navigate_menu(
             *interaction = Interaction::Pressed;
             synthetic.0 = Some(entity);
         }
+    }
+}
+
+/// Whether the focus ring — and the tooltip that follows it — should be shown.
+///
+/// `InputFocus` is always *set*: `prepare_menu_navigation` restores it to the
+/// first eligible button whenever a panel opens, so a controller always has
+/// somewhere to start. That is right for the focus, and wrong as a cue to the
+/// player, because on mouse and keyboard nothing has been selected at all.
+///
+/// Left visible, it pinned a cyan ring and a tooltip to whichever button
+/// happened to be first in a freshly-opened panel, and neither went away when
+/// the pointer moved elsewhere.
+///
+/// So: moving the mouse hides it, pressing a navigation key or a pad button
+/// shows it. The player's last input decides, which is the same rule every
+/// desktop toolkit uses for focus rings.
+fn track_focus_visibility(
+    pointer: Res<bevy::input::mouse::AccumulatedMouseMotion>,
+    keys: Res<ButtonInput<KeyCode>>,
+    gamepads: Query<&Gamepad>,
+    mut visible: ResMut<InputFocusVisible>,
+) {
+    const NAVIGATION_KEYS: [KeyCode; 8] = [
+        KeyCode::ArrowUp,
+        KeyCode::ArrowDown,
+        KeyCode::ArrowLeft,
+        KeyCode::ArrowRight,
+        KeyCode::Tab,
+        KeyCode::Enter,
+        KeyCode::Space,
+        KeyCode::Escape,
+    ];
+    let navigated = keys.any_just_pressed(NAVIGATION_KEYS)
+        || gamepads
+            .iter()
+            .any(|pad| pad.get_pressed().next().is_some() || pad.left_stick().length() > 0.5);
+    // Mouse motion loses to a navigation press on the same frame: a stick
+    // nudge that also jostles the desk should not hide the ring it just moved.
+    let wanted = if navigated {
+        true
+    } else if pointer.delta != Vec2::ZERO {
+        false
+    } else {
+        visible.0
+    };
+    if visible.0 != wanted {
+        visible.0 = wanted;
     }
 }
 
@@ -2408,6 +2461,50 @@ mod tests {
 
     use super::*;
 
+    /// Moving the mouse hides the focus ring; navigating brings it back.
+    ///
+    /// Both the ring and the hover tooltip read `InputFocusVisible`. It used
+    /// to be hardcoded `true`, which left a ring and a bubble stuck on the
+    /// first button of every freshly-opened panel with nothing hovering it.
+    #[test]
+    fn the_focus_ring_follows_the_last_device_the_player_used() {
+        let mut app = App::new();
+        app.init_resource::<bevy::input::mouse::AccumulatedMouseMotion>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(InputFocusVisible(false))
+            .add_systems(Update, track_focus_visibility);
+
+        // A navigation key shows it.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::ArrowDown);
+        app.update();
+        assert!(app.world().resource::<InputFocusVisible>().0);
+
+        // It stays shown while nothing at all happens - a ring must not
+        // flicker off just because the player stopped to read.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        app.update();
+        assert!(app.world().resource::<InputFocusVisible>().0);
+
+        // Moving the mouse hides it.
+        app.world_mut()
+            .resource_mut::<bevy::input::mouse::AccumulatedMouseMotion>()
+            .delta = Vec2::new(4.0, 0.0);
+        app.update();
+        assert!(!app.world().resource::<InputFocusVisible>().0);
+
+        // And a key pressed on the same frame as a jostled mouse wins, so a
+        // stick nudge that shakes the desk does not hide the ring it moved.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::ArrowUp);
+        app.update();
+        assert!(app.world().resource::<InputFocusVisible>().0);
+    }
+
     #[test]
     fn navigation_scopes_skip_hidden_disabled_and_restore_parent_focus() {
         let mut app = App::new();
@@ -2500,10 +2597,7 @@ mod tests {
             .init_resource::<crate::net::lobby::LobbyIntent>()
             .add_message::<AppExit>()
             .add_message::<ConnectFailed>()
-            .add_systems(
-                Update,
-                (handle_menu_clicks, handle_connect_failure).chain(),
-            );
+            .add_systems(Update, (handle_menu_clicks, handle_connect_failure).chain());
         app
     }
 

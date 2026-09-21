@@ -504,7 +504,7 @@ fn drive(world: &mut World) {
                     .remove::<InSlot>()
                     .insert(InventorySlot {
                         owner: f.worker,
-                        slot: 3,
+                        slot: crate::containers::CarrySlot::Pack(3),
                     });
                 world.get_mut::<Machine>(f.analyzer).unwrap().in_use_by = None;
                 place_actor(world, f.worker, f.warden);

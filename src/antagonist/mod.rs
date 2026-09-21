@@ -20,7 +20,9 @@ use rand::prelude::*;
 use serde::Deserialize;
 
 use crate::chem_data::ChemDb;
-use crate::containers::{Container, HeldBy};
+use crate::containers::{active_hand_item, ActiveHand, Container, InventorySlot};
+#[cfg(test)]
+use crate::containers::HeldBy;
 use crate::crew::{CrewMember, CrewPhase, CrewRoute};
 use crate::interaction::{InteractRequested, Interactable};
 use crate::machines::{chemist_entity, ReactionsFired};
@@ -743,7 +745,9 @@ fn handle_illicit_offer_pickup(
     mut requests: MessageReader<FromClient<InteractRequested>>,
     chemists: Query<(Entity, &Chemist)>,
     mut offers: Query<(&IllicitOffer, &mut CrewRoute)>,
-    mut containers: Query<(Entity, &mut Container, &HeldBy)>,
+    mut containers: Query<&mut Container>,
+    active: Query<&ActiveHand>,
+    inventory: Query<(Entity, &InventorySlot)>,
     mut underworld: ResMut<UnderworldStanding>,
     mut fired: MessageWriter<ReactionsFired>,
 ) {
@@ -760,10 +764,10 @@ fn handle_illicit_offer_pickup(
         if underworld.level() < offer.cost {
             continue;
         }
-        let Some((container_entity, mut container, _)) = containers
-            .iter_mut()
-            .find(|(_, _, holder)| holder.0 == player)
-        else {
+        let Some(container_entity) = active_hand_item(player, &active, &inventory) else {
+            continue;
+        };
+        let Ok(mut container) = containers.get_mut(container_entity) else {
             continue;
         };
         let reagent = offer.reagent;
@@ -1474,12 +1478,22 @@ mod tests {
     fn player_holding(app: &mut App, kind: ContainerKind) -> Entity {
         let player = app
             .world_mut()
-            .spawn(crate::player::Chemist {
-                client: ClientId::Server,
-            })
+            .spawn((
+                crate::player::Chemist {
+                    client: ClientId::Server,
+                },
+                crate::containers::ActiveHand::default(),
+            ))
             .id();
         app.world_mut()
-            .spawn((Container::new(kind), HeldBy(player)));
+            .spawn((
+                Container::new(kind),
+                HeldBy(player),
+                crate::containers::InventorySlot {
+                    owner: player,
+                    slot: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
+                },
+            ));
         player
     }
 

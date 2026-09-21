@@ -59,7 +59,6 @@ fn fixture() -> Fixture {
             Transform::from_xyz(0.0, 0.93, 1.0),
             Body::default(),
             Bloodstream::default(),
-            crate::containers::SelectedInventorySlot(0),
         ))
         .id();
     let officer = app
@@ -296,7 +295,7 @@ fn inaccessible_or_changed_target_withdraws_without_substitution() {
         if removed {
             f.app.world_mut().entity_mut(f.batch).insert(InventorySlot {
                 owner: f.player,
-                slot: 2,
+                slot: crate::containers::CarrySlot::Pack(2),
             });
         } else {
             f.app
@@ -362,7 +361,7 @@ fn authentic_report_releases_custody_but_timer_waits_for_collection() {
         report,
         InventorySlot {
             owner: f.player,
-            slot: 1,
+            slot: crate::containers::CarrySlot::Pack(1),
         },
         crate::labels::Label("this is a prank".into()),
     ));
@@ -413,7 +412,7 @@ fn mismatched_report_and_remote_appeal_are_rejected() {
         report,
         InventorySlot {
             owner: f.player,
-            slot: 1,
+            slot: crate::containers::CarrySlot::Pack(1),
         },
     ));
     let warden = f.warden;
@@ -473,7 +472,7 @@ fn duplicate_collection_cannot_duplicate_batch_or_close_another_case() {
         report,
         InventorySlot {
             owner: f.player,
-            slot: 1,
+            slot: crate::containers::CarrySlot::Pack(1),
         },
     ));
     action(&mut f, warden, CaseAction::PresentReport);

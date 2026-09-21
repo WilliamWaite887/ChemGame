@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::{EmitWorldSfx, Sfx};
 use crate::body::{ApplyHeldRequested, Bloodstream, Body};
-use crate::containers::{Container, ContainerKind, HeldBy};
+use crate::containers::{
+    active_hand_item, item_in_hand, ActiveHand, Container, ContainerKind, InventorySlot,
+};
 use crate::crew::{Ambient, CrewMember, CrewPhase, CrewRoute};
 use crate::interaction::{authority_segment_blocked, InteractRequested, Interactable};
 use crate::net::is_authority;
@@ -879,7 +881,8 @@ fn handle_personal_favor_delivery(
     db: Res<crate::chem_data::ChemDb>,
     mut requests: MessageReader<FromClient<InteractRequested>>,
     chemists: Query<(Entity, &Chemist)>,
-    held: Query<(Entity, &HeldBy)>,
+    active: Query<&ActiveHand>,
+    inventory: Query<(Entity, &InventorySlot)>,
     containers: Query<&Container>,
     labels: Query<&crate::labels::Label>,
     mut social: ResMut<SocialState>,
@@ -890,7 +893,7 @@ fn handle_personal_favor_delivery(
         let Some(player) = crate::machines::chemist_entity(&chemists, request.client_id) else {
             continue;
         };
-        let Some((held_entity, _)) = held.iter().find(|(_, holder)| holder.0 == player) else {
+        let Some(held_entity) = active_hand_item(player, &active, &inventory) else {
             continue;
         };
         let Ok((member, favor)) = favors.get(request.target) else {
@@ -964,7 +967,9 @@ fn handle_parcel_delivery(
     mut commands: Commands,
     mut requests: MessageReader<FromClient<InteractRequested>>,
     chemists: Query<(Entity, &Chemist)>,
-    held: Query<(Entity, &HeldBy, &SocialParcel, &ParcelPayload)>,
+    active: Query<&ActiveHand>,
+    inventory: Query<(Entity, &InventorySlot)>,
+    parcels: Query<(&SocialParcel, &ParcelPayload)>,
     targets: Query<(&CrewMember, &Transform)>,
     favors: Query<(Entity, &CrewMember, &PersonalFavor)>,
     mut social: ResMut<SocialState>,
@@ -976,9 +981,10 @@ fn handle_parcel_delivery(
         let Some(player) = crate::machines::chemist_entity(&chemists, request.client_id) else {
             continue;
         };
-        let Some((parcel_entity, _, parcel, payload)) =
-            held.iter().find(|(_, holder, _, _)| holder.0 == player)
-        else {
+        let Some(parcel_entity) = active_hand_item(player, &active, &inventory) else {
+            continue;
+        };
+        let Ok((parcel, payload)) = parcels.get(parcel_entity) else {
             continue;
         };
         let Ok((recipient, transform)) = targets.get(request.target) else {
@@ -1046,7 +1052,8 @@ fn handle_parcel_opening(
     db: Res<crate::chem_data::ChemDb>,
     mut requests: MessageReader<FromClient<ApplyHeldRequested>>,
     chemists: Query<(Entity, &Chemist)>,
-    held: Query<(Entity, &HeldBy, &SocialParcel, &ParcelPayload)>,
+    inventory: Query<(Entity, &InventorySlot)>,
+    parcels: Query<(&SocialParcel, &ParcelPayload)>,
     mut social: ResMut<SocialState>,
     mut sounds: MessageWriter<EmitWorldSfx>,
     mut observed: MessageWriter<ObservedAction>,
@@ -1056,9 +1063,10 @@ fn handle_parcel_opening(
         let Some(player) = crate::machines::chemist_entity(&chemists, request.client_id) else {
             continue;
         };
-        let Some((parcel_entity, _, parcel, payload)) =
-            held.iter().find(|(_, holder, _, _)| holder.0 == player)
-        else {
+        let Some(parcel_entity) = item_in_hand(player, request.hand, &inventory) else {
+            continue;
+        };
+        let Ok((parcel, payload)) = parcels.get(parcel_entity) else {
             continue;
         };
         if parcel.seal != ParcelSeal::Sealed {
@@ -1102,7 +1110,9 @@ fn handle_evidence_resolution(
     mut commands: Commands,
     mut requests: MessageReader<FromClient<InteractRequested>>,
     chemists: Query<(Entity, &Chemist)>,
-    held: Query<(Entity, &HeldBy, &EvidenceItem)>,
+    active: Query<&ActiveHand>,
+    inventory: Query<(Entity, &InventorySlot)>,
+    evidence: Query<&EvidenceItem>,
     targets: Query<(Entity, Option<&CrewMember>, Has<EvidenceLockbox>)>,
     mut social: ResMut<SocialState>,
     mut shift: ResMut<Shift>,
@@ -1129,11 +1139,15 @@ fn handle_evidence_resolution(
         let Some(player) = crate::machines::chemist_entity(&chemists, request.client_id) else {
             continue;
         };
-        let Some((evidence_entity, _, _evidence)) = held.iter().find(|(_, holder, evidence)| {
-            holder.0 == player && evidence.against == selected.resident()
-        }) else {
+        let Some(evidence_entity) = active_hand_item(player, &active, &inventory) else {
             continue;
         };
+        let Ok(evidence) = evidence.get(evidence_entity) else {
+            continue;
+        };
+        if evidence.against != selected.resident() {
+            continue;
+        }
         let Ok((target_entity, member, lockbox)) = targets.get(request.target) else {
             continue;
         };

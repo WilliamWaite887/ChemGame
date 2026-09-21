@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::chem_data::ChemDb;
 use crate::containers::{
-    Container, ContainerKind, HeldBy, InSlot, InSlotB, InSlotC, InventorySlot,
-    SelectedInventorySlot, Stored, INVENTORY_SLOTS,
+    all_carry_slots, ActiveHand, CarrySlot, Container, ContainerKind, Hand, HeldBy, InSlot, InSlotB,
+    InSlotC, InventorySlot, Stored, BACKPACK_SLOTS,
 };
 use crate::labels::Label;
 use crate::machines::{Machine, MachineKind, Overclock};
@@ -29,7 +29,7 @@ use crate::saves::SaveSlot;
 use crate::social::{EvidenceItem, ParcelPayload, SocialParcel};
 use crate::AppState;
 
-const WORLD_FORMAT_VERSION: u32 = 7;
+const WORLD_FORMAT_VERSION: u32 = 8;
 const AUTOSAVE_SECONDS: f32 = 2.0;
 
 pub struct WorldStatePlugin;
@@ -183,18 +183,51 @@ struct PlayerSave {
     position: [f32; 3],
     #[serde(default)]
     yaw: f32,
+    /// Which visible hand acts after loading. Older saves default to right,
+    /// matching the player spawn default and the legacy hotbar migration.
     #[serde(default)]
-    selected_slot: u8,
+    active_hand: Hand,
     #[serde(default)]
     items: Vec<InventoryItemSave>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct InventoryItemSave {
+    /// Legacy flat hotbar cell, `0..4`. Retained only so a save written before
+    /// hands existed still loads — [`InventoryItemSave::carry_slot`] reads it
+    /// when `carry` is absent. Never written again.
+    #[serde(default)]
     slot: u8,
     #[serde(default)]
     active: bool,
+    /// Where this item is carried. Absent in saves written before the backpack
+    /// existed; see [`InventoryItemSave::carry_slot`].
+    #[serde(default)]
+    carry: Option<CarrySlot>,
     item: ItemSave,
+}
+
+impl InventoryItemSave {
+    /// Where this item should end up on load.
+    ///
+    /// A pre-backpack save only knew four equal cells and which one was
+    /// selected. The selected cell becomes the right hand — that is the item
+    /// the player was actually holding — and the rest fill the backpack in
+    /// order, which is the closest honest translation of "carried, but not in
+    /// view". Anything beyond the pack's capacity is dropped rather than
+    /// silently stacked.
+    fn carry_slot(&self) -> Option<CarrySlot> {
+        if let Some(carry) = self.carry {
+            return carry.is_valid().then_some(carry);
+        }
+        if self.active {
+            return Some(CarrySlot::Hand(Hand::Right));
+        }
+        // Cells before the active one keep their index; the active cell is
+        // gone from the pack, so later ones shuffle down into the gap.
+        let pack = self.slot.min(BACKPACK_SLOTS.saturating_sub(1));
+        (pack < BACKPACK_SLOTS).then_some(CarrySlot::Pack(pack))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -431,7 +464,7 @@ fn restore_lobby_players(
     db: Res<ChemDb>,
     mut pending: ResMut<PendingWorldState>,
     added: Query<(Entity, &PlayerAccount, &Chemist), Added<PlayerAccount>>,
-    mut players: Query<(&mut Transform, &mut Look, &mut SelectedInventorySlot)>,
+    mut players: Query<(&mut Transform, &mut Look)>,
 ) {
     let mut arrivals: Vec<(Entity, AccountId, bool)> = added
         .iter()
@@ -464,16 +497,31 @@ fn restore_lobby_players(
         let Some(saved) = pending.players.remove(index) else {
             continue;
         };
-        let Ok((mut transform, mut look, mut selected)) = players.get_mut(entity) else {
+        let Ok((mut transform, mut look)) = players.get_mut(entity) else {
             continue;
         };
         transform.translation = Vec3::from_array(saved.position);
         transform.rotation = Quat::from_rotation_y(saved.yaw);
         look.yaw = saved.yaw;
-        selected.0 = saved.selected_slot.min(INVENTORY_SLOTS - 1);
+        commands.entity(entity).insert(ActiveHand(saved.active_hand));
         let player_position = transform.translation;
+        let mut claimed: Vec<CarrySlot> = Vec::new();
         for inventory in saved.items {
-            let slot = inventory.slot.min(INVENTORY_SLOTS - 1);
+            let Some(slot) = inventory.carry_slot() else {
+                continue;
+            };
+            // A hand-written or migrated save can name one place twice. Give
+            // the loser the next free slot rather than overwriting a cell and
+            // losing an item outright.
+            let slot = if claimed.contains(&slot) {
+                let Some(free) = all_carry_slots().find(|slot| !claimed.contains(slot)) else {
+                    continue;
+                };
+                free
+            } else {
+                slot
+            };
+            claimed.push(slot);
             let item = spawn_item(
                 &mut commands,
                 inventory.item,
@@ -485,7 +533,7 @@ fn restore_lobby_players(
                 owner: entity,
                 slot,
             });
-            if inventory.active {
+            if slot.is_hand() {
                 entity_commands.insert(HeldBy(entity));
             }
         }
@@ -581,7 +629,10 @@ fn restore_accepted_orders(
     };
 
     let mut waiting = Vec::new();
-    for (lane, saved) in std::mem::take(&mut pending.accepted).into_iter().enumerate() {
+    for (lane, saved) in std::mem::take(&mut pending.accepted)
+        .into_iter()
+        .enumerate()
+    {
         let Some(crew_def) = station.crew.iter().find(|def| def.name == saved.name) else {
             warn!(
                 "saved order for unknown crew member '{}' was dropped",
@@ -722,7 +773,7 @@ type PlayerQuery<'w, 's> = Query<
         Option<&'static Chemist>,
         &'static Transform,
         &'static Look,
-        &'static SelectedInventorySlot,
+        Option<&'static ActiveHand>,
     ),
 >;
 
@@ -823,7 +874,7 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
     let mut live: Vec<(Entity, AccountId, PlayerSave)> = source
         .players
         .iter()
-        .map(|(entity, account, chemist, transform, look, selected)| {
+        .map(|(entity, account, chemist, transform, look, active_hand)| {
             let host = chemist.is_some_and(|chemist| chemist.client == ClientId::Server);
             (
                 entity,
@@ -833,7 +884,7 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
                     host,
                     position: transform.translation.to_array(),
                     yaw: look.yaw,
-                    selected_slot: selected.0,
+                    active_hand: active_hand.copied().unwrap_or_default().0,
                     items: Vec::new(),
                 },
             )
@@ -898,14 +949,19 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
             .and_then(|inventory| owners.get(&inventory.owner).copied())
             .or_else(|| held.and_then(|held| owners.get(&held.0).copied()));
         if let Some(owner) = owner {
+            // An item with `HeldBy` but no `InventorySlot` is mid-flight
+            // between two commands; treat it as being in the right hand
+            // rather than dropping it from the save.
             let slot = inventory
                 .map(|inventory| inventory.slot)
-                .unwrap_or(live[owner].2.selected_slot);
-            let active = held.is_some_and(|held| held.0 == live[owner].0);
-            live[owner]
-                .2
-                .items
-                .push(InventoryItemSave { slot, active, item });
+                .unwrap_or(CarrySlot::Hand(Hand::Right));
+            let active = slot.is_hand();
+            live[owner].2.items.push(InventoryItemSave {
+                slot: 0,
+                active,
+                carry: Some(slot),
+                item,
+            });
             continue;
         }
 
@@ -1391,7 +1447,6 @@ mod tests {
                     yaw: 0.4,
                     pitch: 0.0,
                 },
-                SelectedInventorySlot(2),
             ))
             .id();
         let connection = world.spawn_empty().id();
@@ -1406,16 +1461,22 @@ mod tests {
                     yaw: -0.8,
                     pitch: 0.0,
                 },
-                SelectedInventorySlot(1),
             ))
             .id();
-        for (owner, slot) in [(host, 2), (guest, 1)] {
-            world.spawn((
+        for (owner, slot) in [
+            (host, CarrySlot::Hand(Hand::Right)),
+            (guest, CarrySlot::Pack(1)),
+        ] {
+            let mut item = world.spawn((
                 Container::new(ContainerKind::Beaker),
                 Transform::default(),
                 InventorySlot { owner, slot },
-                HeldBy(owner),
             ));
+            // `HeldBy` belongs only on what is actually in a hand — the same
+            // invariant `handle_move_item` maintains.
+            if slot.is_hand() {
+                item.insert(HeldBy(owner));
+            }
         }
 
         #[derive(Resource)]
@@ -1436,7 +1497,66 @@ mod tests {
             .0
             .players
             .iter()
-            .all(|player| player.items.len() == 1 && player.items[0].active));
+            .all(|player| player.items.len() == 1));
+        // Where each item was carried has to survive the round trip, or a
+        // stowed item would come back in a hand for everyone to see.
+        let mut carried: Vec<_> = captured
+            .0
+            .players
+            .iter()
+            .map(|player| (player.items[0].carry, player.items[0].active))
+            .collect();
+        carried.sort_by_key(|(slot, _)| format!("{slot:?}"));
+        assert_eq!(
+            carried,
+            vec![
+                (Some(CarrySlot::Hand(Hand::Right)), true),
+                (Some(CarrySlot::Pack(1)), false),
+            ]
+        );
+    }
+
+    /// A save written before hands existed knew four equal cells and which
+    /// one was selected. It has to come back as a chemist holding the item
+    /// they were actually holding, with the rest stowed — not as four items
+    /// competing for two hands.
+    #[test]
+    fn a_pre_backpack_save_migrates_its_hotbar_into_a_hand_and_the_pack() {
+        let legacy = |slot: u8, active: bool| InventoryItemSave {
+            slot,
+            active,
+            carry: None,
+            item: ItemSave::Container(ContainerSave {
+                kind: ContainerKind::Beaker,
+                solution: SolutionSave {
+                    temperature: Kelvin::AMBIENT.0,
+                    reagents: Vec::new(),
+                },
+                label: None,
+            }),
+        };
+        assert_eq!(
+            legacy(2, true).carry_slot(),
+            Some(CarrySlot::Hand(Hand::Right)),
+            "the cell that was selected is the one in hand"
+        );
+        for slot in 0..BACKPACK_SLOTS {
+            assert_eq!(
+                legacy(slot, false).carry_slot(),
+                Some(CarrySlot::Pack(slot)),
+                "an unselected cell keeps its place in the pack"
+            );
+        }
+        // A newer save says where the item is outright, and that always wins.
+        let mut explicit = legacy(0, true);
+        explicit.carry = Some(CarrySlot::Pack(3));
+        assert_eq!(explicit.carry_slot(), Some(CarrySlot::Pack(3)));
+
+        // A pack index off the end of the backpack is refused rather than
+        // creating a cell nothing can reach.
+        let mut nonsense = legacy(0, false);
+        nonsense.carry = Some(CarrySlot::Pack(BACKPACK_SLOTS + 2));
+        assert_eq!(nonsense.carry_slot(), None);
     }
 
     #[test]
@@ -1489,15 +1609,16 @@ mod tests {
         world.insert_resource(db());
         let host_account = AccountId::from_bytes([1; 16]);
         let guest_account = AccountId::from_bytes([2; 16]);
-        let held = |account, host, position, slot, kind| PlayerSave {
+        let held = |account, host, position, active_hand, slot: CarrySlot, kind| PlayerSave {
             account: Some(account),
             host,
             position,
             yaw: if host { 0.25 } else { -0.75 },
-            selected_slot: slot,
+            active_hand,
             items: vec![InventoryItemSave {
-                slot,
-                active: true,
+                slot: 0,
+                active: slot.is_hand(),
+                carry: Some(slot),
                 item: ItemSave::Container(ContainerSave {
                     kind,
                     solution: SolutionSave {
@@ -1518,14 +1639,16 @@ mod tests {
                     host_account,
                     false,
                     [1.0, 1.7, 2.0],
-                    2,
+                    Hand::Left,
+                    CarrySlot::Hand(Hand::Right),
                     ContainerKind::LargeBeaker,
                 ),
                 held(
                     guest_account,
                     true,
                     [5.0, 1.7, 6.0],
-                    1,
+                    Hand::Right,
+                    CarrySlot::Pack(1),
                     ContainerKind::Bottle,
                 ),
             ]
@@ -1541,7 +1664,6 @@ mod tests {
                 },
                 Transform::default(),
                 Look::default(),
-                SelectedInventorySlot::default(),
             ))
             .id();
         let connection = world.spawn_empty().id();
@@ -1553,7 +1675,6 @@ mod tests {
                 },
                 Transform::default(),
                 Look::default(),
-                SelectedInventorySlot::default(),
             ))
             .id();
 
@@ -1562,15 +1683,22 @@ mod tests {
 
         assert_eq!(world.get::<Transform>(host).unwrap().translation.x, 1.0);
         assert_eq!(world.get::<Transform>(guest).unwrap().translation.x, 5.0);
-        assert_eq!(world.get::<SelectedInventorySlot>(host).unwrap().0, 2);
-        assert_eq!(world.get::<SelectedInventorySlot>(guest).unwrap().0, 1);
-        let mut inventory = world.query::<(&InventorySlot, &HeldBy, &Container)>();
-        let held_by: Vec<(Entity, u8, ContainerKind)> = inventory
+        assert_eq!(world.get::<ActiveHand>(host), Some(&ActiveHand(Hand::Left)));
+        assert_eq!(
+            world.get::<ActiveHand>(guest),
+            Some(&ActiveHand(Hand::Right))
+        );
+        let mut inventory = world.query::<(&InventorySlot, &Container)>();
+        let carried: Vec<(Entity, CarrySlot, ContainerKind)> = inventory
             .iter(&world)
-            .map(|(slot, held, container)| (held.0, slot.slot, container.kind))
+            .map(|(slot, container)| (slot.owner, slot.slot, container.kind))
             .collect();
-        assert!(held_by.contains(&(host, 2, ContainerKind::LargeBeaker)));
-        assert!(held_by.contains(&(guest, 1, ContainerKind::Bottle)));
+        assert!(carried.contains(&(
+            host,
+            CarrySlot::Hand(Hand::Right),
+            ContainerKind::LargeBeaker
+        )));
+        assert!(carried.contains(&(guest, CarrySlot::Pack(1), ContainerKind::Bottle)));
         assert!(world.resource::<PendingWorldState>().players.is_empty());
     }
 }

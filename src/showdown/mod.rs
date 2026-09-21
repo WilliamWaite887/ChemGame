@@ -37,7 +37,7 @@ use crate::arc::{ArcOutcome, Campaign, Script, ShowdownForm};
 use crate::audio::{EmitWorldSfx, Sfx};
 use crate::body::{Bloodstream, Body};
 use crate::chem_data::ChemDb;
-use crate::containers::{Container, HeldBy};
+use crate::containers::{active_hand_item, ActiveHand, Container, InventorySlot};
 use crate::crew::{spawn_crew_member, CrewDef, CrewPhase, CrewRoute, BODY_OFFSET};
 use crate::hazards::{HazardFelt, HazardKind, SmokeCloud, SmokePayload};
 use crate::interaction::{InteractRequested, Interactable};
@@ -480,7 +480,9 @@ fn handle_breach_delivery(
     showdown: Option<ResMut<Showdown>>,
     mut requests: MessageReader<FromClient<InteractRequested>>,
     breaches: Query<(), With<Breach>>,
-    containers: Query<(Entity, &Container, &HeldBy)>,
+    containers: Query<&Container>,
+    active: Query<&ActiveHand>,
+    inventory: Query<(Entity, &InventorySlot)>,
     chemists: Query<(Entity, &Chemist)>,
     mut radio: ResMut<RadioLog>,
 ) {
@@ -509,9 +511,10 @@ fn handle_breach_delivery(
         let Some(player) = chemist_entity(&chemists, request.client_id) else {
             continue;
         };
-        let Some((container_entity, container, _)) =
-            containers.iter().find(|(_, _, holder)| holder.0 == player)
-        else {
+        let Some(container_entity) = active_hand_item(player, &active, &inventory) else {
+            continue;
+        };
+        let Ok(container) = containers.get(container_entity) else {
             continue;
         };
 

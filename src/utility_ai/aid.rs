@@ -474,11 +474,9 @@ fn handle_aid_offers(
     time: Res<Time>,
     chemists: Query<(Entity, &crate::player::Chemist)>,
     positions: Query<&Transform>,
-    held: Query<(
-        Entity,
-        &crate::containers::Container,
-        &crate::containers::HeldBy,
-    )>,
+    active: Query<&crate::containers::ActiveHand>,
+    inventory: Query<(Entity, &crate::containers::InventorySlot)>,
+    containers: Query<&crate::containers::Container>,
     labels: Query<&crate::labels::Label>,
 ) {
     for request in requests.read() {
@@ -496,10 +494,14 @@ fn handle_aid_offers(
         if !crate::interaction::authority_target_in_reach(at, spot.at, crate::interaction::REACH) {
             continue;
         }
-        let Some((container, contents, _)) = held
-            .iter()
-            .find(|(_, _, holder)| holder.0 == player)
-            .map(|(entity, container, holder)| (entity, container.solution.clone(), holder))
+        let Some(container) =
+            crate::containers::active_hand_item(player, &active, &inventory)
+        else {
+            continue;
+        };
+        let Ok(contents) = containers
+            .get(container)
+            .map(|container| container.solution.clone())
         else {
             continue;
         };
@@ -1510,7 +1512,14 @@ mod tests {
             .solution
             .add(chem_sim::ReagentId(1), chem_sim::Units::whole(5));
         app.world_mut()
-            .spawn((container, crate::containers::HeldBy(player)));
+            .spawn((
+                container,
+                crate::containers::HeldBy(player),
+                crate::containers::InventorySlot {
+                    owner: player,
+                    slot: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
+                },
+            ));
         request_offer(&mut app);
 
         let intakes = app.world().resource::<AidIntakes>();
@@ -1852,6 +1861,7 @@ mod tests {
                 crate::player::Chemist {
                     client: ClientId::Server,
                 },
+                crate::containers::ActiveHand::default(),
                 Transform::from_translation(at),
             ))
             .id();
@@ -1864,7 +1874,14 @@ mod tests {
             .add(chem_sim::ReagentId(1), chem_sim::Units::whole(20));
         let held = app
             .world_mut()
-            .spawn((container, crate::containers::HeldBy(player)))
+            .spawn((
+                container,
+                crate::containers::HeldBy(player),
+                crate::containers::InventorySlot {
+                    owner: player,
+                    slot: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
+                },
+            ))
             .id();
         (player, held)
     }

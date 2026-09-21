@@ -318,8 +318,6 @@ struct Advancing<'w, 's> {
     lockers: Query<'w, 's, (Entity, &'static Transform), With<CaseLocker>>,
     solids: Query<'w, 's, (&'static Transform, &'static crate::lab::Solid)>,
     inventory: Query<'w, 's, &'static InventorySlot>,
-    selected: Query<'w, 's, &'static crate::containers::SelectedInventorySlot>,
-    held: Query<'w, 's, &'static HeldBy>,
 }
 fn advance(
     mut commands: Commands,
@@ -451,23 +449,13 @@ fn advance(
         crate::labels::Label(format!("Reference sample — case {:016X}", case.id)),
     ));
     if let Some(player) = runtime.initiator {
-        let preferred = world.selected.get(player).map_or(0, |s| s.0);
-        let occupied_hand = if world.held.iter().any(|h| h.0 == player) {
-            vec![(player, preferred)]
-        } else {
-            vec![]
-        };
-        if let Some(slot) = crate::containers::free_inventory_slot(
-            player,
-            preferred,
-            &world.inventory,
-            &occupied_hand,
-        ) {
+        if let Some(slot) = crate::containers::free_carry_slot(player, None, &world.inventory, &[])
+        {
             commands.entity(sample).insert(InventorySlot {
                 owner: player,
                 slot,
             });
-            if slot == preferred {
+            if slot.is_hand() {
                 commands.entity(sample).insert(HeldBy(player));
             }
         }
@@ -989,9 +977,7 @@ struct ActionWorld<'w, 's> {
     wardens:
         Query<'w, 's, (&'static Body, &'static Bloodstream, &'static Transform), With<CaseWarden>>,
     lockers: Query<'w, 's, (Entity, &'static Transform), With<CaseLocker>>,
-    selected: Query<'w, 's, &'static crate::containers::SelectedInventorySlot>,
     inventory: Query<'w, 's, &'static InventorySlot>,
-    held: Query<'w, 's, &'static HeldBy>,
     players: Query<'w, 's, (&'static Body, &'static Bloodstream), With<crate::player::Chemist>>,
     placements: Query<
         'w,
@@ -1284,27 +1270,18 @@ fn actions(
                             .transfer_to(&mut original.solution, amount);
                     }
                 }
-                let preferred = world.selected.get(player).map_or(0, |s| s.0);
                 commands
                     .entity(batch)
                     .remove::<(Stored, CaseCustody)>()
                     .insert(Visibility::Inherited);
-                let occupied_hand = if world.held.iter().any(|held| held.0 == player) {
-                    vec![(player, preferred)]
-                } else {
-                    vec![]
-                };
-                if let Some(slot) = crate::containers::free_inventory_slot(
-                    player,
-                    preferred,
-                    &world.inventory,
-                    &occupied_hand,
-                ) {
+                if let Some(slot) =
+                    crate::containers::free_carry_slot(player, None, &world.inventory, &[])
+                {
                     commands.entity(batch).insert(InventorySlot {
                         owner: player,
                         slot,
                     });
-                    if slot == preferred {
+                    if slot.is_hand() {
                         commands.entity(batch).insert(HeldBy(player));
                     }
                 } else if let Some((_, at)) = world.lockers.iter().next() {

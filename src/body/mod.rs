@@ -21,7 +21,7 @@ use crate::chem_data::ChemDb;
 use crate::chem_world::{
     assess_exposure, order_authorizes_dose, spawn_puddle, ChemicalExposure, ExposureSource,
 };
-use crate::containers::{ArmedCharge, Container, ContainerKind, HeldBy, InventorySlot};
+use crate::containers::{ArmedCharge, Container, ContainerKind, Hand, HeldBy, InventorySlot};
 use crate::machines::{chemist_entity, ReactionsFired};
 use crate::net::is_authority;
 use crate::player::Chemist;
@@ -110,7 +110,8 @@ impl Plugin for BodyPlugin {
                     // collapsing does not, since nothing about being paused
                     // makes a panel safe to leave open on a chemist who just
                     // went down.
-                    (request_consume, request_apply_held).run_if(crate::settings::not_paused),
+                    (request_consume, request_apply_held, request_combine_hands)
+                        .run_if(crate::settings::not_paused),
                     close_panel_on_collapse,
                 )
                     .run_if(in_state(AppState::Playing)),
@@ -148,13 +149,16 @@ impl Default for MetabolismClock {
     }
 }
 
-/// Drink or swallow whatever is in hand.
+/// Drink or swallow whatever is in the named hand.
 ///
-/// No fields, exactly like `DropRequested`: the sender's identity comes from
-/// the connection, never from the message, so one client cannot make the other
-/// chemist swallow something.
+/// Carries the hand but *not* the actor: the sender's identity comes from the
+/// connection, never from the message, so one client cannot make the other
+/// chemist swallow something. Which of their own two hands they meant is
+/// theirs to say.
 #[derive(Message, Serialize, Deserialize, Clone)]
-pub struct ConsumeRequested;
+pub struct ConsumeRequested {
+    pub hand: Hand,
+}
 
 /// Use what is in hand on what is under the crosshair.
 ///
@@ -166,6 +170,8 @@ pub struct ConsumeRequested;
 /// syringe on a body injects; a syringe on nothing injects you.
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct ApplyHeldRequested {
+    /// Which hand acts — the active one at the moment of the click.
+    pub hand: Hand,
     #[entities]
     pub target: Option<Entity>,
     /// World-space camera hit, used when the application is a floor pour.
@@ -181,7 +187,13 @@ fn request_consume(
     mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
     keys: Res<ButtonInput<KeyCode>>,
     settings: Res<crate::settings::Settings>,
-    players: Query<&crate::interaction::InteractionMode, With<crate::player::LocalPlayer>>,
+    players: Query<
+        (
+            &crate::interaction::InteractionMode,
+            &crate::containers::ActiveHand,
+        ),
+        With<crate::player::LocalPlayer>,
+    >,
     mut requests: MessageWriter<ConsumeRequested>,
 ) {
     if !crate::local_input::take_action(
@@ -193,42 +205,102 @@ fn request_consume(
     }
     // Not while a panel is open: R is a text-adjacent key and the panel has
     // focus.
-    if players.iter().any(|mode| mode.is_roaming()) {
-        requests.write(ConsumeRequested);
+    for (mode, active) in &players {
+        if mode.is_roaming() {
+            requests.write(ConsumeRequested { hand: active.0 });
+        }
     }
 }
 
-/// **F** — use the thing in your hand on the thing you are looking at.
+/// **Left click** — use what is in the active hand on what you are looking at.
 ///
-/// Deliberately not `E`. `E` already means "pick up, or load this machine", and
-/// walking up to the Mixing Chamber holding a syringe would make it ambiguous
-/// whether you meant to load the syringe or inject the machine.
+/// One button, because the active hand already answers "which hand". That
+/// leaves right click free for something else entirely, and it keeps `E`
+/// meaning what it always meant — "pick up, load this machine, or hand this
+/// over" — rather than splitting into a per-hand pair.
+///
+/// `F` survives as the rebindable keyboard alias, so existing muscle memory,
+/// the tutorial and the controller's Apply action all keep working. The mouse
+/// button itself is not rebindable: every other `MouseButton` use in the game
+/// is in menus, sliders and panels, so nothing during roaming competes for it.
 fn request_apply_held(
     mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
     keys: Res<ButtonInput<KeyCode>>,
+    mouse: Option<Res<ButtonInput<MouseButton>>>,
     settings: Res<crate::settings::Settings>,
     players: Query<
         (
             &crate::interaction::Focus,
             &crate::interaction::InteractionMode,
+            &crate::containers::ActiveHand,
         ),
         With<crate::player::LocalPlayer>,
     >,
     mut requests: MessageWriter<ApplyHeldRequested>,
 ) {
-    if !crate::local_input::take_action(
+    // Left click reaches `Action::UseHand` through `local_input::sample`; the
+    // direct read here is the headless-test fallback for fixtures that omit
+    // the plugin, exactly as the `F` alias is.
+    let clicked = mouse
+        .as_deref()
+        .is_some_and(|mouse| mouse.just_pressed(MouseButton::Left));
+    let use_hand = crate::local_input::take_action(
+        &mut input,
+        crate::local_input::Action::UseHand,
+        clicked || keys.just_pressed(settings.bindings.apply),
+    );
+    // `Apply` is the rebindable keyboard/Steam action and is also what the
+    // controller action wheel exposes. `UseHand` is the mouse gesture. They
+    // intentionally meet here, after the input layer has arbitrated ownership,
+    // so either route produces exactly one gameplay request.
+    let apply = crate::local_input::take_action(
         &mut input,
         crate::local_input::Action::Apply,
-        keys.just_pressed(settings.bindings.apply),
-    ) {
+        false,
+    );
+    if !use_hand && !apply {
         return;
     }
-    for (focus, mode) in &players {
+    for (focus, mode, active) in &players {
         if mode.is_roaming() {
             requests.write(ApplyHeldRequested {
+                hand: active.0,
                 target: focus.target,
                 point: focus.point,
             });
+        }
+    }
+}
+
+/// **Right click** — use the active hand's item on the other hand's.
+///
+/// The gesture right click was freed up for. It needs no crosshair and no
+/// target: both operands are already in your hands, so this is the one hand
+/// verb that works with your back to the wall.
+///
+/// Not rebindable, for the same reason left click is not: `Bindings` is typed
+/// `KeyCode` throughout, and nothing during roaming competes for the button.
+fn request_combine_hands(
+    mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
+    mouse: Option<Res<ButtonInput<MouseButton>>>,
+    players: Query<&crate::interaction::InteractionMode, With<crate::player::LocalPlayer>>,
+    mut requests: MessageWriter<crate::machines::CombineHandsRequested>,
+) {
+    // As with left click, the direct read is only the headless-test fallback;
+    // in the running game the bit arrives through `local_input::sample`.
+    let clicked = mouse
+        .as_deref()
+        .is_some_and(|mouse| mouse.just_pressed(MouseButton::Right));
+    if !crate::local_input::take_action(
+        &mut input,
+        crate::local_input::Action::CombineHands,
+        clicked,
+    ) {
+        return;
+    }
+    for mode in &players {
+        if mode.is_roaming() {
+            requests.write(crate::machines::CombineHandsRequested);
         }
     }
 }
@@ -249,7 +321,9 @@ fn handle_apply_held(
     // via `bodies.iter()` without a second query — this function is already
     // at Bevy's system-parameter arity limit.
     mut bodies: Query<(Entity, &mut Body, &mut Bloodstream)>,
-    held: Query<(Entity, &HeldBy)>,
+    // Carries the slot as well as the holder: with two hands, "what is this
+    // player holding" has two answers, and the request names which one.
+    held: Query<(Entity, &crate::containers::InventorySlot)>,
     mut containers: Query<&mut Container>,
     chemist_bodies: Query<(), With<Chemist>>,
     test_subjects: Query<(), With<crate::character_lab::TestSubject>>,
@@ -285,7 +359,7 @@ fn handle_apply_held(
         // confrontation item (a Syringe Gun, a Pressure Sprayer, a Water Gun)
         // reaches further than `ContainerKind::reach`'s ordinary hand-reach
         // default, and that per-item distance is not knowable until `kind` is.
-        let Some((held_entity, _)) = held.iter().find(|(_, holder)| holder.0 == player) else {
+        let Some(held_entity) = crate::containers::item_in_hand(player, request.hand, &held) else {
             continue;
         };
         let Ok(container) = containers.get(held_entity) else {
@@ -716,7 +790,7 @@ fn handle_consume(
     transforms: Query<&Transform>,
     solids: Query<(&Transform, &crate::lab::Solid)>,
     mut bodies: Query<(&mut Body, &mut Bloodstream)>,
-    held: Query<(Entity, &HeldBy)>,
+    held: Query<(Entity, &crate::containers::InventorySlot)>,
     mut containers: Query<&mut Container>,
     mut exposures: MessageWriter<ChemicalExposure>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
@@ -731,7 +805,7 @@ fn handle_consume(
         if body.0.collapsed || blood.0.incapacitated() {
             continue;
         }
-        let Some((entity, _)) = held.iter().find(|(_, holder)| holder.0 == player) else {
+        let Some(entity) = crate::containers::item_in_hand(player, request.hand, &held) else {
             continue;
         };
         let Ok(mut container) = containers.get_mut(entity) else {
@@ -1157,6 +1231,40 @@ mod tests {
         app
     }
 
+    #[test]
+    fn rebindable_apply_action_routes_to_the_active_hand() {
+        let mut app = App::new();
+        app.init_resource::<crate::local_input::LocalInputFrame>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<crate::settings::Settings>()
+            .add_message::<ApplyHeldRequested>()
+            .add_systems(Update, request_apply_held);
+        let target = app.world_mut().spawn_empty().id();
+        app.world_mut().spawn((
+            crate::player::LocalPlayer,
+            crate::interaction::Focus {
+                target: Some(target),
+                point: Some(Vec3::new(1.0, 2.0, 3.0)),
+            },
+            crate::interaction::InteractionMode::Roaming,
+            crate::containers::ActiveHand(Hand::Left),
+        ));
+        app.world_mut()
+            .resource_mut::<crate::local_input::LocalInputFrame>()
+            .press_for_test(crate::local_input::Action::Apply);
+
+        app.update();
+
+        let messages = app.world().resource::<Messages<ApplyHeldRequested>>();
+        let mut cursor = messages.get_cursor();
+        let requests = cursor.read(messages).collect::<Vec<_>>();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].hand, Hand::Left);
+        assert_eq!(requests[0].target, Some(target));
+        assert_eq!(requests[0].point, Some(Vec3::new(1.0, 2.0, 3.0)));
+    }
+
     /// A chemist holding `kind` filled with `amount` of `reagent`.
     fn chemist_holding(
         app: &mut App,
@@ -1179,14 +1287,26 @@ mod tests {
 
         let mut container = Container::new(kind);
         let _ = container.solution.add(id, Units::whole(amount));
-        let held = app.world_mut().spawn((container, HeldBy(player))).id();
+        // `HeldBy` alone is not enough any more: the slot is what says *which*
+        // hand, and every verb resolves the hand its request named.
+        let held = app
+            .world_mut()
+            .spawn((
+                container,
+                HeldBy(player),
+                InventorySlot {
+                    owner: player,
+                    slot: crate::containers::CarrySlot::Hand(Hand::Right),
+                },
+            ))
+            .id();
         (player, held)
     }
 
     fn consume(app: &mut App) {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
-            message: ConsumeRequested,
+            message: ConsumeRequested { hand: Hand::Right },
         });
         app.update();
     }
@@ -1348,6 +1468,7 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                hand: Hand::Right,
                 target,
                 point: None,
             },
@@ -1488,6 +1609,92 @@ mod tests {
             Units::whole(15)
         );
         assert!(blood_of(&app, player).stomach.is_empty());
+    }
+
+    /// The bug this whole two-hand pass had to be deliberate about.
+    ///
+    /// When a chemist holds something in each hand, resolving "what are they
+    /// holding" with a `.find()` returns whichever item the ECS happens to
+    /// iterate first — which still compiles, and fails non-deterministically.
+    /// A request naming a hand must act on *that* hand's item.
+    #[test]
+    fn a_verb_acts_on_the_hand_the_request_named_not_an_arbitrary_one() {
+        for hand in [Hand::Left, Hand::Right] {
+            let mut app = test_app();
+            // A syringe in the named hand, an empty beaker in the other.
+            let (player, syringe) =
+                chemist_holding(&mut app, ContainerKind::Syringe, "dylovene", 15);
+            app.world_mut().entity_mut(syringe).insert(InventorySlot {
+                owner: player,
+                slot: crate::containers::CarrySlot::Hand(hand),
+            });
+            let other = match hand {
+                Hand::Left => Hand::Right,
+                Hand::Right => Hand::Left,
+            };
+            let beaker = app
+                .world_mut()
+                .spawn((
+                    Container::new(ContainerKind::Beaker),
+                    HeldBy(player),
+                    InventorySlot {
+                        owner: player,
+                        slot: crate::containers::CarrySlot::Hand(other),
+                    },
+                ))
+                .id();
+
+            app.world_mut().write_message(FromClient {
+                client_id: ClientId::Server,
+                message: ApplyHeldRequested {
+                    hand,
+                    target: None,
+                    point: None,
+                },
+            });
+            app.update();
+
+            let dylovene = app.world().resource::<ChemDb>().reagent("dylovene");
+            assert!(
+                contents_of(&app, syringe).is_empty(),
+                "{hand:?}: the syringe in the named hand is the one that fired"
+            );
+            assert_eq!(
+                blood_of(&app, player).blood.volume_of(dylovene),
+                Units::whole(15),
+                "{hand:?}: the full dose went in"
+            );
+            assert!(
+                contents_of(&app, beaker).is_empty(),
+                "{hand:?}: the other hand was untouched"
+            );
+        }
+    }
+
+    /// Nothing in the named hand means nothing happens, even when the other
+    /// hand is holding something perfectly usable.
+    #[test]
+    fn a_verb_aimed_at_an_empty_hand_does_nothing() {
+        let mut app = test_app();
+        let (player, syringe) = chemist_holding(&mut app, ContainerKind::Syringe, "dylovene", 15);
+
+        app.world_mut().write_message(FromClient {
+            client_id: ClientId::Server,
+            message: ApplyHeldRequested {
+                hand: Hand::Left,
+                target: None,
+                point: None,
+            },
+        });
+        app.update();
+
+        let dylovene = app.world().resource::<ChemDb>().reagent("dylovene");
+        assert_eq!(
+            contents_of(&app, syringe).volume_of(dylovene),
+            Units::whole(15),
+            "the syringe in the right hand was not fired by a left-hand click"
+        );
+        assert!(blood_of(&app, player).blood.is_empty());
     }
 
     #[test]
@@ -1746,6 +1953,7 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                hand: Hand::Right,
                 target: None,
                 point: Some(Vec3::new(1.0, 0.0, 0.0)),
             },
@@ -1778,6 +1986,7 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                hand: Hand::Right,
                 target: Some(target),
                 point: Some(Vec3::new(20.0, crate::player::EYE_HEIGHT, 0.0)),
             },
@@ -1817,6 +2026,7 @@ mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: ClientId::Server,
                 message: ApplyHeldRequested {
+                    hand: Hand::Right,
                     target: None,
                     point: Some(point),
                 },
@@ -1860,6 +2070,7 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                hand: Hand::Right,
                 target: Some(target),
                 point: None,
             },
@@ -1976,6 +2187,7 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                hand: Hand::Right,
                 target: None,
                 point: Some(Vec3::new(3.0, crate::player::EYE_HEIGHT, 0.0)),
             },
@@ -2035,6 +2247,7 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                hand: Hand::Right,
                 target: None,
                 point: Some(Vec3::new(3.0, crate::player::EYE_HEIGHT, 0.0)),
             },
@@ -2087,6 +2300,7 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                hand: Hand::Right,
                 target: Some(target),
                 point: None,
             },

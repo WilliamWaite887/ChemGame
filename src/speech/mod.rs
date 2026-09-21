@@ -1681,8 +1681,8 @@ fn handle_talk(
     script: Option<Res<Script>>,
     mood: StationMood,
     mut requests: MessageReader<FromClient<InteractRequested>>,
-    chemists: Query<(Entity, &Chemist)>,
-    held: Query<&crate::containers::HeldBy>,
+    chemists: Query<(Entity, &Chemist, &crate::containers::ActiveHand)>,
+    inventory: Query<&crate::containers::InventorySlot>,
     crew: Query<(
         &CrewMember,
         Option<&Remarks>,
@@ -1697,11 +1697,18 @@ fn handle_talk(
         return;
     };
     for request in requests.read() {
-        let Some(player) = crate::machines::chemist_entity(&chemists, request.client_id) else {
+        let Some((player, active)) = chemists
+            .iter()
+            .find(|(_, chemist, _)| chemist.client == request.client_id)
+            .map(|(entity, _, active)| (entity, active.0))
+        else {
             continue;
         };
         // A full hand is somebody else's press. See the doc above.
-        if held.iter().any(|holder| holder.0 == player) {
+        if inventory.iter().any(|slot| {
+            slot.owner == player
+                && slot.slot == crate::containers::CarrySlot::Hand(active)
+        }) {
             continue;
         }
         let Ok((member, remarks, talking, favor, social_remarks)) = crew.get(request.target) else {
@@ -2700,9 +2707,12 @@ mod tests {
             .add_systems(Update, handle_talk);
         let player = app
             .world_mut()
-            .spawn(Chemist {
-                client: bevy_replicon::prelude::ClientId::Server,
-            })
+            .spawn((
+                Chemist {
+                    client: bevy_replicon::prelude::ClientId::Server,
+                },
+                crate::containers::ActiveHand::default(),
+            ))
             .id();
         (app, player)
     }
@@ -2752,6 +2762,10 @@ mod tests {
         app.world_mut().spawn((
             crate::containers::Container::new(crate::containers::ContainerKind::Beaker),
             crate::containers::HeldBy(player),
+            crate::containers::InventorySlot {
+                owner: player,
+                slot: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
+            },
         ));
 
         app.world_mut().write_message(FromClient {

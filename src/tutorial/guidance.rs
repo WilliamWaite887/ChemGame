@@ -339,9 +339,10 @@ mod tests {
         world.get_mut::<Transform>(beaker).unwrap().translation.x = 2.0;
         assert_eq!(target(&mut world, &stage, Vec3::ZERO).unwrap().0.x, 2.0);
         let owner = world.spawn_empty().id();
-        world
-            .entity_mut(beaker)
-            .insert(InventorySlot { owner, slot: 0 });
+        world.entity_mut(beaker).insert(InventorySlot {
+            owner,
+            slot: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
+        });
         let carrying = target(&mut world, &stage, Vec3::ZERO).unwrap();
         assert_eq!(
             carrying.0.x,

@@ -53,17 +53,17 @@ impl InstructionBindings {
             ("{book}", Action::Book),
             ("{pause}", Action::Pause),
             ("{back}", Action::Back),
-            ("{hotbar2}", Action::Hotbar2),
+            ("{hotbar2}", Action::PackSlot2),
         ] {
             labels.insert(token, label(action));
         }
         labels.insert(
             "{hotbar}",
             [
-                Action::Hotbar1,
-                Action::Hotbar2,
-                Action::Hotbar3,
-                Action::Hotbar4,
+                Action::PackSlot1,
+                Action::PackSlot2,
+                Action::PackSlot3,
+                Action::PackSlot4,
             ]
             .map(label)
             .join(" / "),
@@ -188,10 +188,10 @@ fn fallback(action: Action) -> &'static str {
         Action::Pause => "Menu",
         Action::PreviousTab => "LB",
         Action::NextTab => "RB",
-        Action::Hotbar1 => "D-pad Up",
-        Action::Hotbar2 => "D-pad Right",
-        Action::Hotbar3 => "D-pad Down",
-        Action::Hotbar4 => "D-pad Left",
+        Action::PackSlot1 => "D-pad Up",
+        Action::PackSlot2 => "D-pad Right",
+        Action::PackSlot3 => "D-pad Down",
+        Action::PackSlot4 => "D-pad Left",
         _ => "Controller",
     }
 }

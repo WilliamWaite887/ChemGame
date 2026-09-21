@@ -204,7 +204,11 @@ fn animate_items(
     )>,
     slots: Query<&crate::containers::InSlot>,
     mixing: Query<(), With<crate::machines::AgitationRun>>,
-    held: Query<(&crate::containers::HeldBy, &GlobalTransform)>,
+    held: Query<(
+        &crate::containers::HeldBy,
+        Option<&crate::containers::InventorySlot>,
+        &GlobalTransform,
+    )>,
     hands: Query<(&HandAnchor, &GlobalTransform)>,
     local: Query<Entity, With<crate::player::LocalPlayer>>,
     capture: Option<Res<crate::capture::CaptureState>>,
@@ -212,11 +216,20 @@ fn animate_items(
     for (e, visual, mut t, gesture) in &mut visuals {
         *t = Transform::default();
         let mut anchored = false;
-        if let Ok((holder, root)) = held.get(visual.0) {
+        if let Ok((holder, slot, root)) = held.get(visual.0) {
             let first_person = local.single().ok() == Some(holder.0)
                 && !capture.as_ref().is_some_and(|s| s.free_camera);
             if !first_person {
-                if let Some((_, hand)) = hands.iter().find(|(anchor, _)| anchor.0 == holder.0) {
+                // Anchor to the hand this item is actually in. An item with
+                // `HeldBy` but no slot yet is mid-pickup; the right hand is
+                // the better guess than no hand at all.
+                let wanted = slot
+                    .and_then(|slot| slot.slot.hand())
+                    .unwrap_or(crate::containers::Hand::Right);
+                if let Some((_, hand)) = hands
+                    .iter()
+                    .find(|(anchor, _)| anchor.actor == holder.0 && anchor.hand == wanted)
+                {
                     let point = hand.transform_point(Vec3::new(0.0, 0.035, 0.0));
                     t.translation = root.affine().inverse().transform_point3(point);
                     anchored = true;
@@ -676,29 +689,44 @@ mod tests {
     }
 }
 
+/// One of an actor's two hand joints, and whose it is.
+///
+/// Both hands are tagged: an item is anchored to the hand its own
+/// `InventorySlot` names, so a chemist carrying two things has each in the
+/// right one. Crew members are matched as well as chemists, which is what
+/// makes an NPC hold something with no extra rendering code.
 #[derive(Component)]
-struct HandAnchor(Entity);
+struct HandAnchor {
+    actor: Entity,
+    hand: crate::containers::Hand,
+}
 fn tag_hand_anchors(
     mut commands: Commands,
     new: Query<(Entity, &Name), Added<Name>>,
     parents: Query<&ChildOf>,
     actors: Query<(), Or<(With<crate::player::Chemist>, With<crate::crew::CrewMember>)>>,
     alive: Query<()>,
-    mut pending: Local<Vec<Entity>>,
+    mut pending: Local<Vec<(Entity, crate::containers::Hand)>>,
 ) {
     for (entity, name) in &new {
-        if name.as_str() == "hand.R" {
-            pending.push(entity);
-        }
+        let hand = match name.as_str() {
+            "hand.R" => crate::containers::Hand::Right,
+            "hand.L" => crate::containers::Hand::Left,
+            _ => continue,
+        };
+        pending.push((entity, hand));
     }
-    pending.retain(|&joint| {
+    pending.retain(|&(joint, hand)| {
         if !alive.contains(joint) {
             return false;
         }
         let mut cursor = joint;
         for _ in 0..32 {
             if actors.contains(cursor) {
-                commands.entity(joint).insert(HandAnchor(cursor));
+                commands.entity(joint).insert(HandAnchor {
+                    actor: cursor,
+                    hand,
+                });
                 return false;
             }
             let Ok(parent) = parents.get(cursor) else {

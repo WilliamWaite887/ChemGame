@@ -112,3 +112,5 @@ tools/release.local.psd1
 # Unanchored: a scan rooted at a subdirectory drops one there too.
 graphify-out/
 CLAUDE.md
+AGENTS.md
+docs/development-next-steps.md

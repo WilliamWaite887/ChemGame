@@ -57,10 +57,12 @@ fn clear_tooltip(
 /// Shows at most one bubble, only after a stable 200 ms hover. The bubble is
 /// pick-through, so appearing under the pointer cannot manufacture a hover
 /// exit/re-entry flicker on its own source.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn update_tooltips(
     mut commands: Commands,
     time: Res<Time<Real>>,
     focus: Option<Res<bevy::input_focus::InputFocus>>,
+    focus_visible: Option<Res<bevy::input_focus::InputFocusVisible>>,
     input: Option<Res<crate::local_input::LocalInputFrame>>,
     scale: Option<Res<UiScale>>,
     windows: Query<&Window>,
@@ -77,8 +79,15 @@ pub(super) fn update_tooltips(
         return;
     }
 
+    // Focus is *always* set — `prepare_menu_navigation` restores it to the
+    // first eligible button whenever a panel opens, so a controller always has
+    // somewhere to start. Reading it unconditionally pinned a bubble to that
+    // button on every freshly-opened panel, with nothing hovering it and no
+    // way to dismiss it. `InputFocusVisible` is the existing answer to "is the
+    // player actually navigating?", and the focus ring already follows it.
     let focused_source = focus
         .as_ref()
+        .filter(|_| focus_visible.is_none_or(|visible| visible.0))
         .and_then(|f| f.get())
         .filter(|e| sources.contains(*e));
     let pointer_source = sources
@@ -245,12 +254,61 @@ mod tests {
         );
     }
 
+    /// A panel that opens under a mouse pointer must not pin a bubble to
+    /// whatever button `prepare_menu_navigation` happened to focus.
+    ///
+    /// That focus is always set — it is what a controller would start on — so
+    /// reading it unconditionally showed a tooltip with nothing hovered, and
+    /// moving the mouse away never dismissed it because nothing about the
+    /// focus had changed. The bug was visible on every panel in the game.
+    #[test]
+    fn an_unfocused_pointer_session_shows_no_tooltip_at_all() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<bevy::input_focus::InputFocus>()
+            // What the mouse-and-keyboard player has: focus is set, but the
+            // ring — and so the tooltip — is not being shown.
+            .insert_resource(bevy::input_focus::InputFocusVisible(false))
+            .init_resource::<TooltipState>()
+            .add_message::<MouseWheel>()
+            .add_systems(Update, update_tooltips);
+        app.world_mut().spawn(Window::default());
+        let entity = app
+            .world_mut()
+            .spawn((
+                Interaction::None,
+                TooltipSource::new("Pack 4", "Empty."),
+                ComputedNode::default(),
+                UiGlobalTransform::from_xy(400.0, 300.0),
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<bevy::input_focus::InputFocus>()
+            .set(entity, bevy::input_focus::FocusCause::Navigated);
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(400));
+        app.update();
+
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<TooltipRoot>>()
+                .iter(app.world())
+                .count(),
+            0,
+            "focus alone must not raise a bubble while the focus ring is hidden"
+        );
+    }
+
     #[test]
     fn focused_tooltip_appears_without_a_cursor_and_with_paused_game_time() {
         let mut app = App::new();
         app.init_resource::<Time<Real>>()
             .init_resource::<Time<Virtual>>()
             .init_resource::<bevy::input_focus::InputFocus>()
+            // The controller case: the player is navigating, so the ring is
+            // shown and the bubble follows it.
+            .insert_resource(bevy::input_focus::InputFocusVisible(true))
             .init_resource::<TooltipState>()
             .insert_resource(UiScale(1.25))
             .add_message::<MouseWheel>()

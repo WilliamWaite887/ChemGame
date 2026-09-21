@@ -1,7 +1,7 @@
 //! Explicit debug-only rendered/network acceptance scenario. Use isolated appdata.
 use super::*;
 use crate::{
-    analysis_reports::{AnalysisReport, AnalyzerSnapshot, PrintReportRequested, ReportOutput},
+    analysis_reports::{AnalysisReport, AnalyzerSnapshot, PrintReportRequested},
     net::LaunchMode,
     player::LocalPlayer,
 };
@@ -209,7 +209,7 @@ fn reset_sides(world: &mut World, fixture: &Fixture) {
         world.entity_mut(item).insert(container);
     }
     if fixture.cycle == 2 {
-        for slot in 0..4 {
+        for slot in crate::containers::all_carry_slots() {
             let occupied = world
                 .query::<&InventorySlot>()
                 .iter(world)
@@ -274,8 +274,6 @@ fn seed(world: &mut World) -> Option<Fixture> {
             .remove::<(HeldBy, InventorySlot)>()
             .insert(Transform::from_xyz(-1.0, 1.0, 0.0));
     }
-    world.entity_mut(worker).insert(SelectedInventorySlot(0));
-    world.entity_mut(receiver).insert(SelectedInventorySlot(0));
     let machine_at = world.get::<Transform>(mixer).unwrap().translation;
     for (player, offset) in [(worker, -0.4), (receiver, 0.4)] {
         world.get_mut::<Transform>(player).unwrap().translation = Vec3::new(
@@ -479,8 +477,10 @@ fn drive(world: &mut World) {
                     match f.cycle {
                         0 => assert_eq!(world.get::<HeldBy>(package).unwrap().0, f.worker),
                         1 => {
-                            assert_eq!(world.get::<InventorySlot>(package).unwrap().slot, 1);
-                            assert!(world.get::<HeldBy>(package).is_none());
+                            assert_eq!(
+                                world.get::<InventorySlot>(package).unwrap().slot,
+                                crate::containers::CarrySlot::Hand(crate::containers::Hand::Left),
+                            );
                         }
                         _ => {
                             assert!(world.get::<InventorySlot>(package).is_none());
@@ -518,7 +518,9 @@ fn drive(world: &mut World) {
                     let spare = world
                         .query::<(Entity, &InventorySlot)>()
                         .iter(world)
-                        .find(|(_, i)| i.owner == f.worker && i.slot == 3)
+                        .find(|(_, i)| {
+                            i.owner == f.worker && i.slot == crate::containers::CarrySlot::Pack(3)
+                        })
                         .map(|(e, _)| e);
                     if let Some(spare) = spare {
                         world
@@ -557,11 +559,14 @@ fn drive(world: &mut World) {
                 }
             }
             if authority {
+                let report_id = world
+                    .get::<AnalyzerSnapshot>(f.analyzer)
+                    .map(|snapshot| snapshot.report.id);
                 if let Some(report) = world
-                    .query::<(Entity, &ReportOutput)>()
+                    .query::<(Entity, &AnalysisReport)>()
                     .iter(world)
-                    .find(|(_, o)| o.0 == f.analyzer)
-                    .map(|(e, _)| e)
+                    .find(|(_, report)| Some(report.id) == report_id)
+                    .map(|(entity, _)| entity)
                 {
                     f.report = Some(report);
                     assert!(world
@@ -582,8 +587,11 @@ fn drive(world: &mut World) {
                     }
                     if let Some(slot) = world.get::<InventorySlot>(report).copied() {
                         if once(world, &f, 1) {
-                            world.write_message(crate::containers::SelectInventorySlotRequested {
-                                slot: slot.slot,
+                            world.write_message(crate::containers::MoveItemRequested {
+                                from: slot.slot,
+                                to: crate::containers::CarrySlot::Hand(
+                                    crate::containers::Hand::Right,
+                                ),
                             });
                         }
                     }
@@ -627,8 +635,11 @@ fn drive(world: &mut World) {
                     }
                     if let Some(slot) = world.get::<InventorySlot>(report).copied() {
                         if slot.owner == local && once(world, &f, 1) {
-                            world.write_message(crate::containers::SelectInventorySlotRequested {
-                                slot: slot.slot,
+                            world.write_message(crate::containers::MoveItemRequested {
+                                from: slot.slot,
+                                to: crate::containers::CarrySlot::Hand(
+                                    crate::containers::Hand::Right,
+                                ),
                             });
                         }
                     }
@@ -665,8 +676,9 @@ fn drive(world: &mut World) {
                 world.entity_mut(local).insert(InteractionMode::Roaming);
                 if let Some(slot) = world.get::<InventorySlot>(f.products[0]).copied() {
                     if once(world, &f, 0) {
-                        world.write_message(crate::containers::SelectInventorySlotRequested {
-                            slot: slot.slot,
+                        world.write_message(crate::containers::MoveItemRequested {
+                            from: slot.slot,
+                            to: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
                         });
                     }
                 }
@@ -697,8 +709,9 @@ fn drive(world: &mut World) {
                 }
                 if let Some(slot) = world.get::<InventorySlot>(f.products[0]).copied() {
                     if slot.owner == local && once(world, &f, 1) {
-                        world.write_message(crate::containers::SelectInventorySlotRequested {
-                            slot: slot.slot,
+                        world.write_message(crate::containers::MoveItemRequested {
+                            from: slot.slot,
+                            to: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
                         });
                     }
                 }

@@ -17,9 +17,12 @@ use crate::audio::{EmitWorldSfx, Sfx};
 use crate::body::ApplyHeldRequested;
 use crate::chem_data::ChemDb;
 use crate::containers::{
-    free_inventory_slot, set_down_lift, spawn_container, Container, ContainerKind, HeldBy, InSlot,
-    InSlotB, InSlotC, InventorySlot, SelectedInventorySlot, Stored,
+    active_hand_item, free_carry_slot, item_in_hand, set_down_lift, spawn_container, ActiveHand,
+    CarrySlot, Container, ContainerKind, HeldBy, InSlot, InSlotB, InSlotC, InventorySlot,
+    Stored,
 };
+#[cfg(test)]
+use crate::containers::Hand;
 use crate::interaction::{
     InteractRequested, Interactable, InteractionMode, LeaveMachineRequested, MachineOpened,
 };
@@ -57,6 +60,7 @@ impl Plugin for MachinePlugin {
             .add_mapped_client_message::<TakeRequested>(Channel::Ordered)
             .add_mapped_client_message::<BufferTransferRequested>(Channel::Ordered)
             .add_mapped_client_message::<AgitateRequested>(Channel::Ordered)
+            .add_client_message::<CombineHandsRequested>(Channel::Ordered)
             .add_mapped_client_message::<PackageRequested>(Channel::Ordered)
             .add_mapped_client_message::<AnalyzeRequested>(Channel::Ordered)
             .add_mapped_client_message::<PurifyRequested>(Channel::Ordered)
@@ -74,6 +78,7 @@ impl Plugin for MachinePlugin {
                         handle_leave_machine,
                         handle_dispense,
                         handle_agitate,
+                        handle_combine_hands,
                         handle_buffer_transfer,
                         handle_package,
                         handle_analyze,
@@ -327,7 +332,7 @@ fn handle_overclock_use(
     mut requests: MessageReader<FromClient<ApplyHeldRequested>>,
     chemists: Query<(Entity, &Chemist)>,
     chambers: Query<&Machine>,
-    held: Query<(Entity, &HeldBy)>,
+    inventory: Query<(Entity, &InventorySlot)>,
     mut tools: Query<&mut Overclock>,
 ) {
     for request in requests.read() {
@@ -340,7 +345,7 @@ fn handle_overclock_use(
         if !is_reaction_chamber(target, &chambers) {
             continue;
         }
-        let Some((tool_entity, _)) = held.iter().find(|(_, holder)| holder.0 == player) else {
+        let Some(tool_entity) = item_in_hand(player, request.hand, &inventory) else {
             continue;
         };
         let Ok(mut tool) = tools.get_mut(tool_entity) else {
@@ -631,6 +636,19 @@ pub struct AgitateRequested {
     pub direction: AgitateDirection,
 }
 
+/// **Right click** — use the active hand's item on the other hand's item.
+///
+/// Carries no operands at all: the authority reads both hands off the actor it
+/// resolved from `client_id`, so there is nothing here a client could edit to
+/// reach into someone else's hands.
+///
+/// What the pair means is decided server-side, exactly as
+/// [`ApplyHeldRequested`](crate::body::ApplyHeldRequested) decides what a
+/// crosshair target means. A syringe on a container draws; two beakers whose
+/// contents make an agitated recipe start one in your hands.
+#[derive(Message, Serialize, Deserialize, Clone)]
+pub struct CombineHandsRequested;
+
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct PackageRequested {
     #[entities]
@@ -739,7 +757,8 @@ fn handle_machine_interact(
     mut hoppers: Query<&mut Hopper>,
     mut modes: Query<&mut InteractionMode>,
     chemists: Query<(Entity, &Chemist)>,
-    held: Query<(Entity, &HeldBy)>,
+    active: Query<&ActiveHand>,
+    inventory: Query<(Entity, &InventorySlot)>,
     produce: Query<&Produce>,
     slotted: Query<(Entity, &InSlot)>,
     slotted_b: Query<(Entity, &InSlotB)>,
@@ -772,10 +791,7 @@ fn handle_machine_interact(
             continue;
         };
 
-        let carrying = held
-            .iter()
-            .find(|(_, holder)| holder.0 == player)
-            .map(|(entity, _)| entity);
+        let carrying = active_hand_item(player, &active, &inventory);
 
         // A locker takes whatever is in hand and asks nothing about it. That
         // is deliberately unlike the two branches below, which both key off
@@ -1808,6 +1824,200 @@ fn handle_agitate(
     }
 }
 
+/// Uses the active hand's item on the other hand's, whatever that pair means.
+///
+/// Two pairs mean something today, and they share this one handler because
+/// they share the one gesture: both hands full, right click.
+///
+/// - **Syringe + container** — draws, the same proportional draw a syringe
+///   makes from a beaker on the bench. The syringe may be in either hand; the
+///   *other* one is the source, so it works whichever way round you picked
+///   them up.
+/// - **Beaker + beaker** — starts an agitation run in your hands, the same
+///   provenance-checked combination a Mixing Chamber performs. Nothing else
+///   here knows it is not a machine: `AgitationRun` names its destination by
+///   entity and `tick_reactions` queries it unfiltered, so a held beaker steps
+///   on exactly the same clock.
+///
+/// A held agitation is the impatient option, deliberately. It costs you both
+/// hands for the whole run — you cannot open a door, pick anything up or
+/// defend yourself until it finishes — where the Mixing Chamber costs you only
+/// the walk to it.
+#[allow(clippy::too_many_arguments)]
+fn handle_combine_hands(
+    mut commands: Commands,
+    db: Res<ChemDb>,
+    mut requests: MessageReader<FromClient<CombineHandsRequested>>,
+    chemists: Query<(Entity, &Chemist)>,
+    bodies: Query<&crate::body::Body>,
+    bloodstreams: Query<&crate::body::Bloodstream>,
+    active: Query<&ActiveHand>,
+    held: Query<(Entity, &InventorySlot)>,
+    running: Query<(), With<AgitationRun>>,
+    mut containers: Query<(Entity, &mut Container, Has<Reacting>)>,
+) {
+    let mut acted = HashSet::new();
+    for request in requests.read() {
+        let Some(player) = chemist_entity(&chemists, request.client_id) else {
+            continue;
+        };
+        // One combination per actor per frame: a held mouse button would
+        // otherwise draw a syringe dry in three frames.
+        if !acted.insert(player) {
+            continue;
+        }
+        if bodies.get(player).is_ok_and(|body| body.0.collapsed)
+            || bloodstreams
+                .get(player)
+                .is_ok_and(|blood| blood.0.incapacitated())
+        {
+            continue;
+        }
+        // Both hands must be full, and neither may already be mid-run — the
+        // actor carries the `AgitationRun` for a held batch, so one in flight
+        // means these hands are busy.
+        if running.contains(player) {
+            continue;
+        }
+        let Ok(active_hand) = active.get(player) else {
+            continue;
+        };
+        let Some(tool) = item_in_hand(player, active_hand.0, &held) else {
+            continue;
+        };
+        let Some(other) = item_in_hand(player, active_hand.0.other(), &held) else {
+            continue;
+        };
+
+        let Ok([(_, tool_container, _), (_, other_container, _)]) =
+            containers.get_many([tool, other])
+        else {
+            continue;
+        };
+        let tool_kind = tool_container.kind;
+        let other_kind = other_container.kind;
+
+        // A syringe draws from whatever the other hand holds. Either hand may
+        // be the syringe: the active one is the tool, so a syringe in the off
+        // hand means the *container* was the thing you chose to act with, and
+        // filling it from a syringe is the same operation read backwards.
+        let syringe = |kind| matches!(kind, ContainerKind::Syringe | ContainerKind::SyringeGun);
+        if syringe(tool_kind) != syringe(other_kind) {
+            let (needle, source) = if syringe(tool_kind) {
+                (tool, other)
+            } else {
+                (other, tool)
+            };
+            let space = {
+                let Ok((_, needle_container, _)) = containers.get(needle) else {
+                    continue;
+                };
+                needle_container.solution.available_volume()
+            };
+            if !space.is_positive() {
+                continue;
+            }
+            // Proportional, matching `handle_apply_held`'s bench draw: you
+            // cannot syringe one reagent out of a mixture and leave the rest.
+            let mut drawn = {
+                let Ok((_, mut source_container, _)) = containers.get_mut(source) else {
+                    continue;
+                };
+                source_container
+                    .mutate(&db, |solution| solution.split(space))
+                    .0
+            };
+            if drawn.is_empty() {
+                continue;
+            }
+            if let Ok((_, mut needle_container, _)) = containers.get_mut(needle) {
+                needle_container.mutate(&db, |solution| {
+                    let volume = drawn.total_volume();
+                    let _ = drawn.transfer_to(solution, volume);
+                });
+            }
+            continue;
+        }
+
+        // Otherwise: two beakers, agitated in the hands. The active hand pours
+        // into the other, so the hand you chose is the one left empty-ish and
+        // the off hand ends up holding the batch.
+        if !matches!(
+            tool_kind,
+            ContainerKind::Beaker | ContainerKind::LargeBeaker
+        ) || !matches!(
+            other_kind,
+            ContainerKind::Beaker | ContainerKind::LargeBeaker
+        ) {
+            continue;
+        }
+        let Ok(
+            [(_, mut source_container, source_reacting), (_, mut destination_container, destination_reacting)],
+        ) = containers.get_many_mut([tool, other])
+        else {
+            continue;
+        };
+        // Same rule as the Mixing Chamber: never splice a second process into
+        // a batch that already has its own accumulated report.
+        if source_reacting
+            || destination_reacting
+            || chem_sim::is_reacting(&source_container.solution, &db.reactions)
+            || chem_sim::is_reacting(&destination_container.solution, &db.reactions)
+        {
+            continue;
+        }
+        let source_volume = source_container.solution.total_volume();
+        let destination_volume = destination_container.solution.total_volume();
+        if !source_volume.is_positive()
+            || destination_container.solution.available_volume() < source_volume
+        {
+            continue;
+        }
+        // The provenance check, unchanged: the two sides must have been in
+        // separate containers immediately before they met.
+        let activation = db
+            .reactions
+            .activate_agitation(&source_container.solution, &destination_container.solution);
+        if activation.is_empty() {
+            continue;
+        }
+        let combined_temperature = Kelvin(
+            (source_container.solution.temperature.0 * source_volume.as_f32()
+                + destination_container.solution.temperature.0 * destination_volume.as_f32())
+                / (source_volume + destination_volume).as_f32(),
+        );
+        let moved = source_container
+            .solution
+            .transfer_to(&mut destination_container.solution, source_volume);
+        if moved != source_volume {
+            // Capacity was checked before mutation, so this is defensive; the
+            // transfer API puts rejected liquid back in the source.
+            continue;
+        }
+        destination_container.solution.temperature = combined_temperature;
+        source_container.set_changed();
+        destination_container.set_changed();
+
+        let expected_secs =
+            expected_agitation_secs(&destination_container.solution, &activation, &db);
+        let distinct_reagents = destination_container.solution.len();
+        // The run rides on the chemist, not on a machine. `tick_reactions`
+        // queries `AgitationRun` with no `Machine` filter and steps whatever
+        // `destination` names, so this needs no new clock.
+        commands.entity(player).insert(AgitationRun {
+            destination: other,
+            direction: AgitateDirection::AToB,
+            activation,
+            elapsed_secs: 0.0,
+            expected_secs,
+            chemistry_accumulator_secs: 0.0,
+            reactions: Vec::new(),
+            effects: Vec::new(),
+            distinct_reagents,
+        });
+    }
+}
+
 fn handle_buffer_transfer(
     mut prepared: Option<ResMut<crate::security_case::preparation::PreparedBatches>>,
     db: Res<ChemDb>,
@@ -1954,11 +2164,10 @@ fn handle_package(
     mut machines: Query<(&mut Buffer, &Transform)>,
     machine_states: Query<&Machine>,
     chemists: Query<(Entity, &Chemist)>,
+    active_hands: Query<&ActiveHand>,
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
     inventory: Query<&InventorySlot>,
-    selected: Query<&SelectedInventorySlot>,
-    held: Query<&HeldBy>,
     fittings: Query<(&Solid, Option<&Facing>)>,
     active: Query<(), With<AgitationRun>>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
@@ -2028,13 +2237,11 @@ fn handle_package(
             .or_else(|| {
                 (request.kind != ContainerKind::PhPaper).then(|| automatic_label(&portion, &db))
             });
-        let preferred = selected.get(player).map_or(0, |s| s.0);
-        // Older session states can have a held item before inventory metadata
-        // is repaired. Treat that hand as occupied throughout this transaction.
-        if held.iter().any(|holder| holder.0 == player) {
-            reserved.push((player, preferred));
-        }
-        let slot = free_inventory_slot(player, preferred, &inventory, &reserved);
+        let preferred = active_hands
+            .get(player)
+            .ok()
+            .map(|active| CarrySlot::Hand(active.0));
+        let slot = free_carry_slot(player, preferred, &inventory, &reserved);
         let drop_at = fittings.get(request.machine).map_or(
             transform.translation + Vec3::new(0.0, 0.95, 0.45),
             |(solid, facing)| front_of(transform, solid, facing, request.kind.dimensions().1 * 0.5),
@@ -2055,13 +2262,7 @@ fn handle_package(
         if let Some(slot) = slot {
             reserved.push((player, slot));
         }
-        place_output(
-            &mut commands,
-            package,
-            player,
-            slot.map(|s| (s, preferred)),
-            drop_at,
-        );
+        place_output(&mut commands, package, player, slot, drop_at);
         emit_world_sfx(&mut sounds, Sfx::PackagePop, drop_at);
     }
 }
@@ -2106,7 +2307,7 @@ fn give_back(
     commands: &mut Commands,
     item: Entity,
     player: Entity,
-    inventory_cell: Option<(u8, u8)>,
+    inventory_cell: Option<CarrySlot>,
     machine: &Transform,
     solid: &Solid,
     facing: Option<&Facing>,
@@ -2126,17 +2327,17 @@ pub(crate) fn place_output(
     commands: &mut Commands,
     item: Entity,
     player: Entity,
-    cell: Option<(u8, u8)>,
+    cell: Option<CarrySlot>,
     drop_at: Vec3,
 ) {
     let mut item = commands.entity(item);
     item.remove::<(HeldBy, InventorySlot)>();
-    if let Some((slot, selected)) = cell {
+    if let Some(slot) = cell {
         item.insert(InventorySlot {
             owner: player,
             slot,
         });
-        if slot == selected {
+        if slot.is_hand() {
             item.insert(HeldBy(player));
         }
     } else {
@@ -2177,9 +2378,7 @@ fn handle_eject(
     slotted: Query<(Entity, &InSlot)>,
     slotted_b: Query<(Entity, &InSlotB)>,
     slotted_c: Query<(Entity, &InSlotC)>,
-    held: Query<&HeldBy>,
     inventory: Query<&InventorySlot>,
-    selected: Query<&SelectedInventorySlot>,
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
@@ -2217,15 +2416,7 @@ fn handle_eject(
         ) else {
             continue;
         };
-        let selected = selected.get(player).map_or(0, |selected| selected.0);
-        let legacy_full_hand = held.iter().any(|held| held.0 == player)
-            && !inventory
-                .iter()
-                .any(|entry| entry.owner == player && entry.slot == selected);
-        if legacy_full_hand {
-            continue;
-        }
-        let Some(slot) = free_inventory_slot(player, selected, &inventory, &reserved) else {
+        let Some(slot) = free_carry_slot(player, None, &inventory, &reserved) else {
             continue;
         };
         reserved.push((player, slot));
@@ -2240,7 +2431,7 @@ fn handle_eject(
             owner: player,
             slot,
         });
-        if slot == selected {
+        if slot.is_hand() {
             item.insert(HeldBy(player));
         }
         emit_world_sfx(&mut sounds, Sfx::Eject, transform.translation);
@@ -2271,9 +2462,7 @@ fn handle_take(
     chemists: Query<(Entity, &Chemist)>,
     stored: Query<&Stored>,
     containers: Query<&Container>,
-    held: Query<&HeldBy>,
     inventory: Query<&InventorySlot>,
-    selected: Query<&SelectedInventorySlot>,
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
 ) {
@@ -2302,16 +2491,8 @@ fn handle_take(
             continue;
         };
 
-        let selected = selected.get(player).map_or(0, |selected| selected.0);
-        let legacy_full_hand = held.iter().any(|held| held.0 == player)
-            && !inventory
-                .iter()
-                .any(|entry| entry.owner == player && entry.slot == selected);
-        let cell = (!legacy_full_hand)
-            .then(|| free_inventory_slot(player, selected, &inventory, &reserved))
-            .flatten()
-            .map(|slot| (slot, selected));
-        if let Some((slot, _)) = cell {
+        let cell = free_carry_slot(player, None, &inventory, &reserved);
+        if let Some(slot) = cell {
             reserved.push((player, slot));
         }
         commands.entity(request.item).remove::<Stored>();
@@ -2740,6 +2921,7 @@ pub(crate) mod tests {
             .add_message::<FromClient<EmptyRequested>>()
             .add_message::<FromClient<TakeRequested>>()
             .add_message::<FromClient<ApplyHeldRequested>>()
+            .add_message::<FromClient<CombineHandsRequested>>()
             // What the server tells a client when it grants them a machine.
             // Headless there is nobody to tell, but the writer still has to
             // exist for the system to run.
@@ -2753,6 +2935,7 @@ pub(crate) mod tests {
                     handle_leave_machine,
                     handle_dispense,
                     handle_agitate,
+                    handle_combine_hands,
                     handle_buffer_transfer,
                     handle_package,
                     handle_purify,
@@ -2848,7 +3031,11 @@ pub(crate) mod tests {
         let client = ClientId::Client(app.world_mut().spawn_empty().id());
         let chemist = app
             .world_mut()
-            .spawn((InteractionMode::default(), Chemist { client }))
+            .spawn((
+                InteractionMode::default(),
+                Chemist { client },
+                ActiveHand::default(),
+            ))
             .id();
         (client, chemist)
     }
@@ -4442,11 +4629,22 @@ pub(crate) mod tests {
         let client = ClientId::Client(app.world_mut().spawn_empty().id());
         let chemist = app
             .world_mut()
-            .spawn((InteractionMode::default(), Chemist { client }))
+            .spawn((
+                InteractionMode::default(),
+                Chemist { client },
+                ActiveHand::default(),
+            ))
             .id();
         let item = app
             .world_mut()
-            .spawn((Produce(poppy), HeldBy(chemist)))
+            .spawn((
+                Produce(poppy),
+                HeldBy(chemist),
+                InventorySlot {
+                    owner: chemist,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+            ))
             .id();
 
         app.world_mut().write_message(FromClient {
@@ -4480,9 +4678,23 @@ pub(crate) mod tests {
         let client = ClientId::Client(app.world_mut().spawn_empty().id());
         let chemist = app
             .world_mut()
-            .spawn((InteractionMode::default(), Chemist { client }))
+            .spawn((
+                InteractionMode::default(),
+                Chemist { client },
+                ActiveHand::default(),
+            ))
             .id();
-        let item = app.world_mut().spawn((Produce(aloe), HeldBy(chemist))).id();
+        let item = app
+            .world_mut()
+            .spawn((
+                Produce(aloe),
+                HeldBy(chemist),
+                InventorySlot {
+                    owner: chemist,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+            ))
+            .id();
 
         app.world_mut().write_message(FromClient {
             client_id: client,
@@ -4654,6 +4866,24 @@ pub(crate) mod tests {
     }
 
     fn press_e(app: &mut App, client: ClientId, target: Entity) {
+        // Older fixtures described carrying with `HeldBy` alone. Production
+        // items always have an `InventorySlot`; complete that relation here so
+        // these tests exercise the same active-hand selection as the game.
+        let missing = {
+            let mut query = app
+                .world_mut()
+                .query_filtered::<(Entity, &HeldBy), Without<InventorySlot>>();
+            query
+                .iter(app.world())
+                .map(|(item, held)| (item, held.0))
+                .collect::<Vec<_>>()
+        };
+        for (item, owner) in missing {
+            app.world_mut().entity_mut(item).insert(InventorySlot {
+                owner,
+                slot: CarrySlot::Hand(Hand::Right),
+            });
+        }
         app.world_mut().write_message(FromClient {
             client_id: client,
             message: InteractRequested { target },
@@ -4704,6 +4934,30 @@ pub(crate) mod tests {
         assert_eq!(
             app.world().get::<HeldBy>(beaker).map(|held| held.0),
             Some(chemist),
+        );
+    }
+
+    #[test]
+    fn machine_interaction_uses_the_active_hand_when_both_are_full() {
+        let mut app = test_app();
+        let (client, player, left, right) = both_hands(
+            &mut app,
+            Hand::Left,
+            (ContainerKind::Bottle, &[("water", 5)]),
+            (ContainerKind::Beaker, &[("sugar", 5)]),
+        );
+        let locker = locker(&mut app);
+
+        press_e(&mut app, client, locker);
+
+        assert_eq!(app.world().get::<Stored>(left).map(|stored| stored.0), Some(locker));
+        assert!(app.world().get::<InventorySlot>(left).is_none());
+        assert_eq!(
+            app.world().get::<InventorySlot>(right),
+            Some(&InventorySlot {
+                owner: player,
+                slot: CarrySlot::Hand(Hand::Right),
+            })
         );
     }
 
@@ -5022,7 +5276,14 @@ pub(crate) mod tests {
             .iter()
             .map(|(_, player)| {
                 app.world_mut()
-                    .spawn((Container::new(ContainerKind::Beaker), HeldBy(*player)))
+                    .spawn((
+                        Container::new(ContainerKind::Beaker),
+                        HeldBy(*player),
+                        InventorySlot {
+                            owner: *player,
+                            slot: CarrySlot::Hand(Hand::Right),
+                        },
+                    ))
                     .id()
             })
             .collect();
@@ -5436,12 +5697,20 @@ pub(crate) mod tests {
             .id();
         let tool = app
             .world_mut()
-            .spawn((Overclock { charges: 2 }, HeldBy(player)))
+            .spawn((
+                Overclock { charges: 2 },
+                HeldBy(player),
+                InventorySlot {
+                    owner: player,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+            ))
             .id();
 
         app.world_mut().write_message(FromClient {
             client_id: client,
             message: ApplyHeldRequested {
+                hand: Hand::Right,
                 target: Some(mixer),
                 point: None,
             },
@@ -5463,12 +5732,20 @@ pub(crate) mod tests {
         let machine = chamber(&mut app, 400.0, false, &[]);
         let tool = app
             .world_mut()
-            .spawn((Overclock { charges: 2 }, HeldBy(player)))
+            .spawn((
+                Overclock { charges: 2 },
+                HeldBy(player),
+                InventorySlot {
+                    owner: player,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+            ))
             .id();
 
         app.world_mut().write_message(FromClient {
             client_id: client,
             message: ApplyHeldRequested {
+                hand: Hand::Right,
                 target: Some(machine),
                 point: None,
             },
@@ -5713,8 +5990,11 @@ pub(crate) mod tests {
         }
     }
 
+    /// A package must take a *free* place. Both hands full means it goes to
+    /// the backpack rather than displacing something the chemist was already
+    /// carrying.
     #[test]
-    fn packaging_does_not_create_a_second_held_item_for_a_legacy_hand() {
+    fn packaging_into_full_hands_uses_the_backpack() {
         let mut app = test_app();
         let (client, machine, _, _) = staged_mixer(&mut app, &[], &[]);
         let player = app
@@ -5723,13 +6003,21 @@ pub(crate) mod tests {
             .unwrap()
             .in_use_by
             .unwrap();
-        app.world_mut()
-            .entity_mut(player)
-            .insert(SelectedInventorySlot(0));
-        let existing = app
-            .world_mut()
-            .spawn((Container::new(ContainerKind::Beaker), HeldBy(player)))
-            .id();
+        let existing: Vec<_> = Hand::ALL
+            .into_iter()
+            .map(|hand| {
+                app.world_mut()
+                    .spawn((
+                        Container::new(ContainerKind::Beaker),
+                        InventorySlot {
+                            owner: player,
+                            slot: CarrySlot::Hand(hand),
+                        },
+                        HeldBy(player),
+                    ))
+                    .id()
+            })
+            .collect();
         let water = reagent(&app, "water");
         let _ = app
             .world_mut()
@@ -5747,18 +6035,22 @@ pub(crate) mod tests {
             },
         });
         app.update();
-        let held: Vec<_> = app
+
+        let mut held: Vec<_> = app
             .world_mut()
             .query::<(Entity, &HeldBy)>()
             .iter(app.world())
             .filter(|(_, h)| h.0 == player)
             .map(|(e, _)| e)
             .collect();
+        held.sort();
+        let mut expected = existing.clone();
+        expected.sort();
         assert_eq!(
-            held,
-            vec![existing],
-            "an existing hand without migrated inventory metadata still occupies the hand"
+            held, expected,
+            "the two beakers already in hand keep their hands"
         );
+
         let package = app
             .world_mut()
             .query::<(Entity, &Container)>()
@@ -5766,10 +6058,11 @@ pub(crate) mod tests {
             .find(|(_, c)| c.kind == ContainerKind::Bottle)
             .unwrap()
             .0;
-        assert!(app
-            .world()
-            .get::<InventorySlot>(package)
-            .is_none_or(|slot| slot.slot != 0));
+        assert_eq!(
+            app.world().get::<InventorySlot>(package).map(|s| s.slot),
+            Some(CarrySlot::Pack(0)),
+            "the new bottle goes into the pack, not into an occupied hand"
+        );
     }
 
     #[test]
@@ -5901,7 +6194,9 @@ pub(crate) mod tests {
 
     #[test]
     fn labeled_packages_use_inventory_then_drop_and_duplicate_requests_are_ignored() {
-        for occupied in [0, 1, 4] {
+        // Empty, one hand gone, and every one of the six places full — the
+        // last is what forces the package onto the floor.
+        for occupied in [0, 1, 6] {
             let mut app = test_app();
             let (client, machine, _, _) = staged_mixer(&mut app, &[], &[]);
             let player = app
@@ -5910,11 +6205,11 @@ pub(crate) mod tests {
                 .unwrap()
                 .in_use_by
                 .unwrap();
-            app.world_mut()
-                .entity_mut(player)
-                .insert(SelectedInventorySlot(0));
             let mut carried = None;
-            for slot in 0..occupied {
+            for (index, slot) in crate::containers::all_carry_slots()
+                .take(occupied as usize)
+                .enumerate()
+            {
                 let e = app
                     .world_mut()
                     .spawn(InventorySlot {
@@ -5922,8 +6217,10 @@ pub(crate) mod tests {
                         slot,
                     })
                     .id();
-                if slot == 0 {
+                if slot.is_hand() {
                     app.world_mut().entity_mut(e).insert(HeldBy(player));
+                }
+                if index == 0 {
                     carried = Some(e);
                 }
             }
@@ -5967,8 +6264,13 @@ pub(crate) mod tests {
             match occupied {
                 0 => assert_eq!(app.world().get::<HeldBy>(*item).unwrap().0, player),
                 1 => {
-                    assert_eq!(app.world().get::<InventorySlot>(*item).unwrap().slot, 1);
-                    assert!(app.world().get::<HeldBy>(*item).is_none());
+                    // The left hand was taken above, so the package takes the
+                    // right — still a hand, so still held.
+                    assert_eq!(
+                        app.world().get::<InventorySlot>(*item).unwrap().slot,
+                        CarrySlot::Hand(Hand::Right),
+                    );
+                    assert_eq!(app.world().get::<HeldBy>(*item).unwrap().0, player);
                 }
                 _ => {
                     assert!(app.world().get::<InventorySlot>(*item).is_none());
@@ -6025,5 +6327,247 @@ pub(crate) mod tests {
             .unwrap()
             .1
             .is_none());
+    }
+
+    // -- Right click: the active hand's item on the other hand's -------------
+
+    /// A chemist with something in each hand, `active` naming which one acts.
+    ///
+    /// Returns the two items in `(active, other)` order — the order
+    /// `handle_combine_hands` reads them in, so a test never has to work out
+    /// which entity ended up where.
+    fn both_hands(
+        app: &mut App,
+        active: Hand,
+        active_item: (ContainerKind, &[(&str, i32)]),
+        other_item: (ContainerKind, &[(&str, i32)]),
+    ) -> (ClientId, Entity, Entity, Entity) {
+        let (client, player) = chemist(app);
+        app.world_mut().entity_mut(player).insert((
+            crate::body::Body::default(),
+            crate::body::Bloodstream::default(),
+            ActiveHand(active),
+        ));
+        let mut spawn = |(kind, contents): (ContainerKind, &[(&str, i32)]), hand| {
+            let mut container = Container::new(kind);
+            for (key, amount) in contents {
+                let id = app.world().resource::<ChemDb>().reagent(key);
+                let _ = container.solution.add(id, Units::whole(*amount));
+            }
+            app.world_mut()
+                .spawn((
+                    container,
+                    HeldBy(player),
+                    InventorySlot {
+                        owner: player,
+                        slot: CarrySlot::Hand(hand),
+                    },
+                ))
+                .id()
+        };
+        let tool = spawn(active_item, active);
+        let other = spawn(other_item, active.other());
+        (client, player, tool, other)
+    }
+
+    fn combine(app: &mut App, client: ClientId) {
+        app.world_mut().write_message(FromClient {
+            client_id: client,
+            message: CombineHandsRequested,
+        });
+        app.update();
+    }
+
+    fn volume_of(app: &App, container: Entity, key: &str) -> Units {
+        let id = app.world().resource::<ChemDb>().reagent(key);
+        app.world()
+            .get::<Container>(container)
+            .unwrap()
+            .solution
+            .volume_of(id)
+    }
+
+    #[test]
+    fn a_syringe_draws_from_the_container_in_the_other_hand() {
+        let mut app = test_app();
+        let (client, _, syringe, beaker) = both_hands(
+            &mut app,
+            Hand::Right,
+            (ContainerKind::Syringe, &[]),
+            (ContainerKind::Beaker, &[("water", 30)]),
+        );
+
+        combine(&mut app, client);
+
+        assert_eq!(
+            volume_of(&app, syringe, "water"),
+            Units::whole(15),
+            "the syringe fills to its capacity and no further"
+        );
+        assert_eq!(volume_of(&app, beaker, "water"), Units::whole(15));
+    }
+
+    #[test]
+    fn the_syringe_may_be_the_off_hand() {
+        // Which hand is active picks the *tool*, not which item is the needle:
+        // holding the beaker actively and filling it from the syringe is the
+        // same operation read backwards, and a player should not have to
+        // remember which way round they picked the two up.
+        let mut app = test_app();
+        let (client, _, _beaker, syringe) = both_hands(
+            &mut app,
+            Hand::Left,
+            (ContainerKind::Beaker, &[("water", 30)]),
+            (ContainerKind::Syringe, &[]),
+        );
+
+        combine(&mut app, client);
+
+        assert_eq!(volume_of(&app, syringe, "water"), Units::whole(15));
+    }
+
+    #[test]
+    fn two_beakers_agitate_in_the_hands_and_finish() {
+        // The same recipe the Mixing Chamber makes, made without walking to
+        // one. `AgitationRun` rides on the chemist; `tick_reactions` does not
+        // know or care that it is not a machine.
+        let mut app = test_app();
+        let (client, player, source, destination) = both_hands(
+            &mut app,
+            Hand::Right,
+            (ContainerKind::Beaker, &[("inaprovaline", 5)]),
+            (ContainerKind::Beaker, &[("carbon", 5)]),
+        );
+
+        combine(&mut app, client);
+        assert!(
+            app.world().get::<AgitationRun>(player).is_some(),
+            "the run belongs to the chemist, not to any machine"
+        );
+
+        run_for(&mut app, 8.0);
+
+        assert!(app.world().get::<AgitationRun>(player).is_none());
+        assert_eq!(
+            volume_of(&app, destination, "bicaridine"),
+            Units::whole(10),
+            "the off hand ends up holding the batch"
+        );
+        assert!(app
+            .world()
+            .get::<Container>(source)
+            .unwrap()
+            .solution
+            .is_empty());
+    }
+
+    #[test]
+    fn pouring_one_beaker_into_another_is_still_not_a_shortcut() {
+        // The provenance rule is the whole point of an agitated recipe. Two
+        // beakers that make nothing when combined must not start a run, or
+        // right click becomes a way to launder any mixture into a staged one.
+        let mut app = test_app();
+        let (client, player, _, other) = both_hands(
+            &mut app,
+            Hand::Right,
+            (ContainerKind::Beaker, &[("water", 5)]),
+            (ContainerKind::Beaker, &[("water", 5)]),
+        );
+
+        combine(&mut app, client);
+
+        assert!(
+            app.world().get::<AgitationRun>(player).is_none(),
+            "no agitated recipe is prepared, so nothing starts"
+        );
+        assert_eq!(
+            volume_of(&app, other, "water"),
+            Units::whole(5),
+            "and no liquid moves either — a refused combination is harmless"
+        );
+    }
+
+    #[test]
+    fn combining_needs_both_hands_full() {
+        let mut app = test_app();
+        let (client, player) = chemist(&mut app);
+        app.world_mut().entity_mut(player).insert((
+            crate::body::Body::default(),
+            crate::body::Bloodstream::default(),
+            ActiveHand::default(),
+        ));
+        let mut container = Container::new(ContainerKind::Syringe);
+        let water = app.world().resource::<ChemDb>().reagent("water");
+        let _ = container.solution.add(water, Units::whole(5));
+        let lonely = app
+            .world_mut()
+            .spawn((
+                container,
+                HeldBy(player),
+                InventorySlot {
+                    owner: player,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+            ))
+            .id();
+
+        combine(&mut app, client);
+
+        assert_eq!(
+            volume_of(&app, lonely, "water"),
+            Units::whole(5),
+            "one full hand and one empty is not a combination"
+        );
+    }
+
+    #[test]
+    fn a_held_run_cannot_be_restarted_while_it_is_going() {
+        // Both hands are committed for the length of the run. Without this a
+        // held button would stack runs on one chemist and the last insert
+        // would win, silently discarding the earlier batch's provenance.
+        let mut app = test_app();
+        let (client, player, _, _) = both_hands(
+            &mut app,
+            Hand::Right,
+            (ContainerKind::Beaker, &[("inaprovaline", 5)]),
+            (ContainerKind::Beaker, &[("carbon", 5)]),
+        );
+
+        combine(&mut app, client);
+        let started = app.world().get::<AgitationRun>(player).unwrap().clone();
+        run_for(&mut app, 0.5);
+        combine(&mut app, client);
+
+        let now = app.world().get::<AgitationRun>(player).unwrap();
+        assert!(
+            now.elapsed_secs > started.elapsed_secs,
+            "the second click must not reset the run in progress"
+        );
+    }
+
+    #[test]
+    fn a_batch_whose_beaker_is_gone_releases_the_hands() {
+        // Setting the beaker down mid-run is allowed — the chemistry carries
+        // on in whatever is holding it, which is what `tick_reactions` already
+        // does for every beaker in the lab. But if the beaker is *destroyed*,
+        // the run has nothing left to step, and the chemist must not be left
+        // holding a component that refuses every future combination.
+        let mut app = test_app();
+        let (client, player, _, destination) = both_hands(
+            &mut app,
+            Hand::Right,
+            (ContainerKind::Beaker, &[("inaprovaline", 5)]),
+            (ContainerKind::Beaker, &[("carbon", 5)]),
+        );
+
+        combine(&mut app, client);
+        assert!(app.world().get::<AgitationRun>(player).is_some());
+        app.world_mut().entity_mut(destination).despawn();
+        run_for(&mut app, 0.2);
+
+        assert!(
+            app.world().get::<AgitationRun>(player).is_none(),
+            "a run with no destination left must clear itself"
+        );
     }
 }

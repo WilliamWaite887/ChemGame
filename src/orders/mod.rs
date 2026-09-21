@@ -16,8 +16,8 @@ use crate::body::{Bloodstream, Body};
 use crate::chem_data::ChemDb;
 use crate::chem_world::{assess_exposure, ChemicalExposure, ExposureSource};
 use crate::containers::{
-    spawn_container, Container, ContainerKind, HeldBy, InSlot, InSlotB, InSlotC, InventorySlot,
-    Stored,
+    spawn_container, ActiveHand, CarrySlot, Container, ContainerKind, HeldBy, InSlot, InSlotB,
+    InSlotC, InventorySlot, Stored,
 };
 use crate::crew::{
     recall_or_spawn_crew_member, AvailableResidents, CrewDef, CrewMember, CrewPhase, CrewRoute,
@@ -28,8 +28,7 @@ use crate::lab::{DeliveryLane, DeliveryStation, DeliveryStations, COUNTER_SPOT};
 #[cfg(test)]
 use crate::machines::MachineSlot;
 use crate::machines::{
-    chemist_entity, slotted_container, slotted_container_b, slotted_container_c, Machine,
-    MachineKind,
+    slotted_container, slotted_container_b, slotted_container_c, Machine, MachineKind,
 };
 use crate::net::is_authority;
 use crate::player::Chemist;
@@ -2145,8 +2144,8 @@ pub(crate) fn handle_delivery(
         Option<&RetainsDelivery>,
     )>,
     mut bodies: Query<(&mut Body, &mut Bloodstream)>,
-    containers: Query<(Entity, &Container, &HeldBy)>,
-    chemists: Query<(Entity, &Chemist)>,
+    containers: Query<(Entity, &Container, &InventorySlot)>,
+    chemists: Query<(Entity, &Chemist, &ActiveHand)>,
     mut knowledge: ResMut<Knowledge>,
     instability: Option<Res<crate::instability::Instability>>,
     labels: Query<&crate::labels::Label>,
@@ -2154,7 +2153,11 @@ pub(crate) fn handle_delivery(
     mut suspicion: Option<ResMut<crate::antagonist::SecuritySuspicion>>,
 ) {
     for request in requests.read() {
-        let Some(player) = chemist_entity(&chemists, request.client_id) else {
+        let Some((player, active_hand)) = chemists
+            .iter()
+            .find(|(_, chemist, _)| chemist.client == request.client_id)
+            .map(|(entity, _, active)| (entity, active.0))
+        else {
             continue;
         };
         let Ok((
@@ -2186,9 +2189,9 @@ pub(crate) fn handle_delivery(
         ) {
             continue;
         }
-        let Some((container_entity, container, _)) =
-            containers.iter().find(|(_, _, holder)| holder.0 == player)
-        else {
+        let Some((container_entity, container, _)) = containers.iter().find(|(_, _, slot)| {
+            slot.owner == player && slot.slot == CarrySlot::Hand(active_hand)
+        }) else {
             continue;
         };
 

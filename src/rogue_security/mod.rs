@@ -32,7 +32,9 @@ use serde::{Deserialize, Serialize};
 use crate::audio::{EmitWorldSfx, Sfx};
 use crate::body::{ApplyHeldRequested, Body};
 use crate::chem_data::ChemDb;
-use crate::containers::{Container, HeldBy};
+use crate::containers::{
+    active_hand_item, item_in_hand, ActiveHand, Container, InventorySlot,
+};
 use crate::crew::{spawn_crew_member, CrewDef, CrewPhase, CrewRoute};
 use crate::hazards::{HazardFelt, HazardKind};
 use crate::interaction::{InteractRequested, Interactable};
@@ -309,7 +311,9 @@ fn handle_rogue_delivery(
     mut officers: Query<(&mut CrewRoute, &RogueOfficer)>,
     mut shift: ResMut<Shift>,
     mut radio: ResMut<RadioLog>,
-    containers: Query<(Entity, &Container, &HeldBy)>,
+    containers: Query<&Container>,
+    active: Query<&ActiveHand>,
+    inventory: Query<(Entity, &InventorySlot)>,
     chemists: Query<(Entity, &Chemist)>,
 ) {
     for request in requests.read() {
@@ -319,9 +323,10 @@ fn handle_rogue_delivery(
         let Ok((mut route, officer)) = officers.get_mut(request.target) else {
             continue;
         };
-        let Some((container_entity, container, _)) =
-            containers.iter().find(|(_, _, holder)| holder.0 == player)
-        else {
+        let Some(container_entity) = active_hand_item(player, &active, &inventory) else {
+            continue;
+        };
+        let Ok(container) = containers.get(container_entity) else {
             continue;
         };
         if container.solution.volume_of(officer.reagent) < officer.amount {
@@ -529,7 +534,7 @@ fn handle_deterrent_use(
     mut commands: Commands,
     mut requests: MessageReader<FromClient<ApplyHeldRequested>>,
     chemists: Query<(Entity, &Chemist)>,
-    held: Query<(Entity, &HeldBy)>,
+    inventory: Query<(Entity, &InventorySlot)>,
     mut deterrents: Query<&mut Deterrent>,
     mut officers: Query<&mut CrewRoute, With<RogueOfficer>>,
 ) {
@@ -543,7 +548,7 @@ fn handle_deterrent_use(
         let Ok(mut route) = officers.get_mut(target) else {
             continue;
         };
-        let Some((deterrent_entity, _)) = held.iter().find(|(_, holder)| holder.0 == player) else {
+        let Some(deterrent_entity) = item_in_hand(player, request.hand, &inventory) else {
             continue;
         };
         let Ok(mut deterrent) = deterrents.get_mut(deterrent_entity) else {

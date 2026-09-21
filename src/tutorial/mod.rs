@@ -296,7 +296,7 @@ pub(crate) fn clear_session(world: &mut World) {
         crate::order_intake::AcceptOrder,
         crate::analysis_reports::PrintReportRequested,
         crate::containers::DropRequested,
-        crate::containers::SelectInventorySlotRequested,
+        crate::containers::MoveItemRequested,
         crate::knowledge::UnlockAllRequested,
         crate::knowledge::BuyHintRequested
     );
@@ -726,20 +726,27 @@ fn observe(world: &mut World) {
     let db = world.resource::<crate::chem_data::ChemDb>().0.clone();
     let db = crate::chem_data::ChemDb(db);
     let local = world
-        .query_filtered::<(
-            Entity,
-            &InteractionMode,
-            &crate::containers::SelectedInventorySlot,
-        ), With<LocalPlayer>>()
+        .query_filtered::<(Entity, &InteractionMode), With<LocalPlayer>>()
         .iter(world)
         .next()
-        .map(|(e, m, s)| (e, *m, s.0));
-    let Some((player, mode, selected)) = local else {
+        .map(|(e, m)| (e, *m));
+    let Some((player, mode)) = local else {
         world.insert_resource(runner);
         return;
     };
+    // The old goal was "press a number key to change hotbar slot". Its
+    // successor is putting something in the left hand: the same lesson —
+    // you carry more than the one thing in front of you — in the shape the
+    // inventory now actually has.
+    let using_both_hands = world
+        .query::<&crate::containers::InventorySlot>()
+        .iter(world)
+        .any(|entry| {
+            entry.owner == player
+                && entry.slot == crate::containers::CarrySlot::Hand(crate::containers::Hand::Left)
+        });
     let evidence = &mut runner.evidence;
-    if selected != 0 {
+    if using_both_hands {
         evidence.set(Goal::Select);
     }
     match mode {

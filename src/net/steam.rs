@@ -790,11 +790,12 @@ fn drive_host_countdown(
 
 /// A guest follows the host out of the lobby and into the lab.
 ///
-/// Sets up the ordinary join: `AppState::Connecting` runs
-/// `start_joining_steam` -> `poll_lobby_join` -> `dial_host` exactly as an
-/// invite-accepted join does, so nothing new synchronises the hand-off. The
-/// host-builds-transport-before-guest-dials gap is already covered by
-/// [`JOIN_ATTEMPTS`], which exists for precisely this race.
+/// Sets up the ordinary connecting state. [`start_joining_steam`] notices that
+/// this guest is already a member and dials the host directly; asking Steam to
+/// join the lobby a second time can be rejected once the host closes the final
+/// empty seat for a full duo. The host-builds-transport-before-guest-dials gap
+/// is already covered by [`JOIN_ATTEMPTS`], which exists for precisely this
+/// race.
 fn follow_host_launch(
     // Optional, and `notice_host_left` is why: it removes `LobbyView` when the
     // host walks away, and a run condition checked before the chain started
@@ -934,10 +935,41 @@ fn handle_lobby_join_requested(
     }
 }
 
-fn start_joining_steam(mode: Res<super::LaunchMode>, client: Res<Client>, mut commands: Commands) {
+fn already_in_lobby(joined: Option<&JoinedLobby>, lobby: LobbyId) -> bool {
+    joined.is_some_and(|joined| joined.0 == lobby)
+}
+
+fn start_joining_steam(
+    mode: Res<super::LaunchMode>,
+    client: Res<Client>,
+    channels: Res<RepliconChannels>,
+    time: Res<Time<Real>>,
+    joined: Option<Res<JoinedLobby>>,
+    mut commands: Commands,
+    mut failed: MessageWriter<ConnectFailed>,
+) {
     let super::LaunchMode::JoinSteam(lobby) = *mode else {
         return;
     };
+    if already_in_lobby(joined.as_deref(), lobby) {
+        let host = client.matchmaking().lobby_owner(lobby);
+        commands.insert_resource(SteamJoinAttempt {
+            lobby,
+            host,
+            attempts_left: JOIN_ATTEMPTS - 1,
+            dialed_at: time.elapsed(),
+            retry_at: None,
+        });
+        dial_host(
+            &mut commands,
+            &client,
+            &channels,
+            lobby,
+            host,
+            &mut failed,
+        );
+        return;
+    }
     begin_lobby_join(&mut commands, &client, lobby);
 }
 
@@ -1286,6 +1318,25 @@ mod tests {
             "the guest must dial the lobby it is already in"
         );
         assert_eq!(state(&app), AppState::Connecting);
+    }
+
+    #[test]
+    fn a_duo_guest_does_not_rejoin_the_lobby_after_the_host_closes_two_seats() {
+        let lobby = LobbyId::from_raw(LOBBY);
+        let joined = JoinedLobby(lobby);
+
+        assert!(
+            !lobby::has_room(2, 2),
+            "the launched duo has no spare seat for a new member"
+        );
+        assert!(
+            already_in_lobby(Some(&joined), lobby),
+            "the existing guest must bypass Steam admission and dial the host directly"
+        );
+        assert!(!already_in_lobby(
+            Some(&joined),
+            LobbyId::from_raw(LOBBY + 1)
+        ));
     }
 
     #[test]

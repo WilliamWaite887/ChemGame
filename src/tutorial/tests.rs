@@ -111,8 +111,8 @@ fn app() -> (App, Entity, Entity, Entity) {
             crate::player::Chemist { client },
             crate::body::Body::default(),
             crate::body::Bloodstream::default(),
+            crate::containers::ActiveHand::default(),
             InteractionMode::Roaming,
-            crate::containers::SelectedInventorySlot(0),
             Transform::from_xyz(0.0, 1.7, 1.0),
         ))
         .id();
@@ -467,7 +467,7 @@ fn restarting_discards_pending_actions_and_evidence_but_keeps_profile() {
 fn full_inventory_keeps_packaged_material_available_for_recovery() {
     use crate::{containers::*, machines::*};
     let (mut app, worker, bench, _) = app();
-    for slot in 0..INVENTORY_SLOTS {
+    for slot in all_carry_slots() {
         app.world_mut().spawn((
             Container::new(ContainerKind::Beaker),
             InventorySlot {
