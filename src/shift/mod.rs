@@ -3757,6 +3757,7 @@ mod tests {
             vec![crate::social::DialogueLine {
                 speaker: crate::social::SATO.into(),
                 text: "Shared save transcript.".into(),
+                station_age_seconds: Some(90_061),
             }],
         );
         let save = ProgressSave {

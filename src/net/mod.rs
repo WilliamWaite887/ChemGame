@@ -63,7 +63,7 @@ pub mod steam;
 /// Explicit revision for replicated Rust types that are not represented by
 /// the authored chemistry catalogs below. Bump it when one of those wire
 /// shapes changes incompatibly.
-const PROTOCOL_REVISION: u64 = 18;
+const PROTOCOL_REVISION: u64 = 19;
 
 /// FNV-1a is deliberately small and `const`: the protocol id is derived at
 /// compile time from every catalog whose list position crosses the wire.
@@ -1220,6 +1220,7 @@ mod tests {
         let (mut server, mut client) = connected_pair();
         server
             .init_resource::<IntakeState>()
+            .init_resource::<crate::orders::Shift>()
             .insert_resource(crate::chem_data::ChemDb(
                 chem_sim::ChemData::from_ron(
                     include_str!("../../assets/data/chem.reagents.ron"),
@@ -1548,6 +1549,7 @@ mod tests {
             lines: vec![crate::social::DialogueLine {
                 speaker: crate::social::OKONKWO.into(),
                 text: "Both chemists should remember this line.".into(),
+                station_age_seconds: Some(90_061),
             }],
         };
         server.world_mut().spawn((

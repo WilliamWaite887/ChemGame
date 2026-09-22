@@ -111,6 +111,8 @@ fn accept(app: &mut App, client: ClientId, target: Entity, id: u64) {
 #[test]
 fn talking_preserves_held_beaker_and_does_not_accept_or_reset_time() {
     let mut app = app();
+    app.init_resource::<crate::social::SocialState>();
+    app.world_mut().resource_mut::<Shift>().station_age_seconds = 3_661;
     let player = actor(&mut app, ClientId::Server);
     let npc = visitor(&mut app, 7);
     let beaker = app
@@ -124,6 +126,13 @@ fn talking_preserves_held_beaker_and_does_not_accept_or_reset_time() {
     assert!(app.world().get::<PendingOrder>(npc).unwrap().waited >= 100.0);
     assert_eq!(app.world().get::<HeldBy>(beaker).unwrap().0, player);
     accept(&mut app, ClientId::Server, npc, 7);
+    let social = app.world().resource::<crate::social::SocialState>();
+    let name = &app.world().get::<CrewMember>(npc).unwrap().name;
+    assert_eq!(social.dialogue_history[name].len(), 1);
+    assert_eq!(
+        social.dialogue_history[name][0].station_age_seconds,
+        Some(3_661)
+    );
     assert_eq!(app.world().get::<Order>(npc).unwrap().remaining(), 150.0);
     assert!(app.world().get::<AwaitingConversation>(npc).is_none());
     assert_eq!(app.world().get::<HeldBy>(beaker).unwrap().0, player);

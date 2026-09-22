@@ -2508,7 +2508,11 @@ fn draw_resident_record(panel: &mut ChildSpawnerCommands, resident: &ResidentSoc
                 });
             }
 
-            record.spawn(label("REMEMBERED DIALOGUE", 13.0, BOOK_ACCENT));
+            record.spawn(label(
+                "REMEMBERED DIALOGUE · NEWEST FIRST",
+                13.0,
+                BOOK_ACCENT,
+            ));
             if resident.history.lines.is_empty() {
                 record.spawn(label(
                     "No conversation with this resident has been recorded in this save.",
@@ -2516,18 +2520,36 @@ fn draw_resident_record(panel: &mut ChildSpawnerCommands, resident: &ResidentSoc
                     TEXT_DIM,
                 ));
             } else {
-                for line in &resident.history.lines {
+                for (index, line) in resident.history.lines.iter().rev().enumerate() {
+                    let latest = index == 0;
                     record
                         .spawn((
                             Node {
                                 width: percent(100),
+                                flex_direction: FlexDirection::Column,
+                                row_gap: px(4),
                                 padding: UiRect::axes(px(9), px(6)),
+                                border: UiRect::left(px(2)),
                                 border_radius: BorderRadius::all(px(4)),
                                 ..default()
                             },
-                            BackgroundColor(Color::srgba(0.11, 0.13, 0.16, 0.9)),
+                            BackgroundColor(if latest {
+                                Color::srgba(0.12, 0.20, 0.25, 0.95)
+                            } else {
+                                Color::srgba(0.11, 0.13, 0.16, 0.9)
+                            }),
+                            BorderColor::all(if latest { BOOK_ACCENT } else { Color::NONE }),
                         ))
                         .with_children(|entry| {
+                            entry.spawn(label(
+                                if latest {
+                                    format!("LATEST · {}", line.timestamp_label())
+                                } else {
+                                    line.timestamp_label()
+                                },
+                                11.0,
+                                if latest { BOOK_ACCENT } else { TEXT_DIM },
+                            ));
                             entry.spawn(label(
                                 format!("{}: {}", line.speaker, line.text),
                                 12.0,

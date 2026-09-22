@@ -202,6 +202,7 @@ mod tests {
             vec![crate::social::DialogueLine {
                 speaker: crate::social::OKONKWO.into(),
                 text: "Dialogue from the last save.".into(),
+                station_age_seconds: Some(90_061),
             }],
         );
         world.insert_resource(social);

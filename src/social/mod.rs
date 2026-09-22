@@ -194,6 +194,24 @@ pub struct ResidentRelationship {
 pub struct DialogueLine {
     pub speaker: String,
     pub text: String,
+    /// Station elapsed time when spoken. Older saves have no timestamp.
+    #[serde(default)]
+    pub station_age_seconds: Option<u32>,
+}
+
+impl DialogueLine {
+    pub fn timestamp_label(&self) -> String {
+        match self.station_age_seconds {
+            Some(seconds) => format!(
+                "Day {} · {:02}:{:02}:{:02}",
+                seconds / 86_400 + 1,
+                seconds / 3_600 % 24,
+                seconds / 60 % 60,
+                seconds % 60,
+            ),
+            None => "Time not recorded".to_string(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,7 +393,12 @@ impl SocialState {
         id
     }
 
-    pub(crate) fn remember_dialogue(&mut self, resident: &str, text: &str) {
+    pub(crate) fn remember_dialogue(
+        &mut self,
+        resident: &str,
+        text: &str,
+        station_age_seconds: Option<u32>,
+    ) {
         let lines = self
             .dialogue_history
             .entry(resident.to_string())
@@ -383,6 +406,7 @@ impl SocialState {
         lines.push(DialogueLine {
             speaker: resident.to_string(),
             text: text.to_string(),
+            station_age_seconds,
         });
     }
 }
@@ -512,11 +536,12 @@ fn reset_favor_clock(mut clock: ResMut<FavorClock>) {
 
 fn remember_resident_dialogue(
     mut social: ResMut<SocialState>,
+    shift: Res<Shift>,
     spoken: Query<(&CrewMember, &Speech), Changed<Speech>>,
 ) {
     for (member, speech) in &spoken {
         if RESIDENT_NAMES.contains(&member.name.as_str()) {
-            social.remember_dialogue(&member.name, &speech.text);
+            social.remember_dialogue(&member.name, &speech.text, Some(shift.station_age_seconds));
         }
     }
 }
@@ -1521,7 +1546,7 @@ mod tests {
         social.relationships.remove(VALE);
         social.relationships.remove(AMARI);
         social.relationship_mut(IVY).tier = RelationshipTier::Trusted;
-        social.remember_dialogue(IVY, "Keep the old conversation.");
+        social.remember_dialogue(IVY, "Keep the old conversation.", None);
         let antagonist = social.resident_antagonist;
 
         social.migrate_resident_roster();
@@ -1586,7 +1611,7 @@ mod tests {
     fn remembered_dialogue_is_complete_and_belongs_to_this_social_save() {
         let mut social = SocialState::fresh();
         for index in 0..37 {
-            social.remember_dialogue(OKONKWO, &format!("line {index}"));
+            social.remember_dialogue(OKONKWO, &format!("line {index}"), Some(index));
         }
         let lines = &social.dialogue_history[OKONKWO];
         assert_eq!(lines.len(), 37);
@@ -1598,8 +1623,8 @@ mod tests {
         );
 
         let mut shared = SocialState::fresh();
-        shared.remember_dialogue(SATO, "Same question, first chemist.");
-        shared.remember_dialogue(SATO, "Same question, first chemist.");
+        shared.remember_dialogue(SATO, "Same question, first chemist.", Some(10));
+        shared.remember_dialogue(SATO, "Same question, first chemist.", Some(20));
         assert_eq!(
             shared.dialogue_history[SATO].len(),
             2,
@@ -1611,6 +1636,10 @@ mod tests {
     fn every_resident_utterance_joins_the_one_shared_coop_transcript() {
         let mut app = App::new();
         app.insert_resource(SocialState::fresh())
+            .insert_resource(Shift {
+                station_age_seconds: 86_399,
+                ..default()
+            })
             .add_systems(Update, remember_resident_dialogue);
         let resident = app
             .world_mut()
@@ -1626,6 +1655,7 @@ mod tests {
             ))
             .id();
         app.update();
+        app.world_mut().resource_mut::<Shift>().station_age_seconds = 86_400;
         app.world_mut().entity_mut(resident).insert(Speech {
             text: "Second chemist's conversation.".into(),
             tone: SpeechTone::Neutral,
@@ -1636,6 +1666,18 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "First chemist's conversation.");
         assert_eq!(lines[1].text, "Second chemist's conversation.");
+        assert_eq!(lines[0].timestamp_label(), "Day 1 · 23:59:59");
+        assert_eq!(lines[1].timestamp_label(), "Day 2 · 00:00:00");
+        assert_eq!(lines[0].station_age_seconds, Some(86_399));
+        assert_eq!(lines[1].station_age_seconds, Some(86_400));
+    }
+
+    #[test]
+    fn remembered_dialogue_from_older_saves_has_no_invented_timestamp() {
+        let line: DialogueLine =
+            ron::from_str(r#"(speaker:"Miner Sato",text:"An old conversation.")"#).unwrap();
+        assert_eq!(line.station_age_seconds, None);
+        assert_eq!(line.timestamp_label(), "Time not recorded");
     }
 
     #[test]

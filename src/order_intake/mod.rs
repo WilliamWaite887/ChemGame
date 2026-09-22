@@ -589,6 +589,7 @@ pub(crate) fn accept_orders(
     mut pending: Query<(&CrewMember, &mut PendingOrder, &AwaitingConversation)>,
     db: Res<crate::chem_data::ChemDb>,
     mut social: Option<ResMut<crate::social::SocialState>>,
+    shift: Res<Shift>,
 ) {
     let mut accepted = HashSet::new();
     for request in requests.read() {
@@ -622,7 +623,7 @@ pub(crate) fn accept_orders(
             .join("\n\n");
         intake.next_acceptance += 1;
         if let Some(social) = social.as_mut() {
-            social.remember_dialogue(&member.name, &order.plea);
+            social.remember_dialogue(&member.name, &order.plea, Some(shift.station_age_seconds));
         }
         commands
             .entity(request.target)
