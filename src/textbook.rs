@@ -156,8 +156,8 @@ pub fn expand(text: &str, settings: &Settings) -> String {
     }
     text.replace("{pause}", "Escape")
         .replace("{back}", "Escape")
-        .replace("{hotbar}", "1–4")
-        .replace("{hotbar2}", "2")
+        .replace("{pack}", "1–4")
+        .replace("{switch}", "Mouse wheel")
 }
 pub(crate) fn expand_for_input(
     text: &str,

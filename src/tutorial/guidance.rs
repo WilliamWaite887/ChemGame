@@ -323,7 +323,7 @@ mod tests {
         let (mut world, stage) = setup("bearings", Goal::Load);
         let chemmaster5000 = world
             .spawn((
-                crate::lab::MachineSpotId("training.chemmaster5000".into()),
+                crate::lab::MachineSpotId(stage.focus.clone()),
                 Transform::from_xyz(4.0, 1.0, 0.0),
             ))
             .id();
@@ -367,7 +367,7 @@ mod tests {
     fn sample_marker_never_reveals_unmeasured_contents() {
         let (mut world, stage) = setup("mistake", Goal::AnalyzeMistake);
         world.spawn((
-            crate::lab::MachineSpotId("training.analyzer".into()),
+            crate::lab::MachineSpotId(stage.focus.clone()),
             Transform::from_xyz(4.0, 1.0, 0.0),
         ));
         world.spawn((

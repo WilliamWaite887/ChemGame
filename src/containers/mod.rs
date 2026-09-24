@@ -949,6 +949,7 @@ fn handle_pickup(
     custody: Query<(), With<crate::security_case::CaseCustody>>,
     chemists: Query<(Entity, &Chemist)>,
     bodies: Query<(&Body, &Bloodstream)>,
+    active: Query<&ActiveHand>,
 ) {
     let mut reserved = Vec::new();
     for request in requests.read() {
@@ -974,10 +975,12 @@ fn handle_pickup(
         if stored.contains(request.target) || custody.contains(request.target) {
             continue;
         }
-        // No preference: `free_carry_slot` already tries both hands before the
-        // pack, so what you just picked up lands in a hand whenever one is
-        // free and quietly goes to the backpack when both are full.
-        let Some(slot) = free_carry_slot(player, None, &inventory, &reserved) else {
+        // The active hand first, because it is the one every verb uses: a
+        // beaker landing in the idle hand cannot be loaded or handed over
+        // without a scroll the player has no reason to know about. Then the
+        // other hand, then the backpack when both are full.
+        let preferred = active.get(player).ok().map(|hand| CarrySlot::Hand(hand.0));
+        let Some(slot) = free_carry_slot(player, preferred, &inventory, &reserved) else {
             continue;
         };
         reserved.push((player, slot));
@@ -1002,11 +1005,18 @@ fn handle_pickup(
 fn request_move_item(
     mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
     keys: Res<ButtonInput<KeyCode>>,
-    players: Query<(Entity, &crate::interaction::InteractionMode), With<LocalPlayer>>,
+    players: Query<
+        (
+            Entity,
+            &crate::interaction::InteractionMode,
+            Option<&ActiveHand>,
+        ),
+        With<LocalPlayer>,
+    >,
     inventory: Query<&InventorySlot>,
     mut requests: MessageWriter<MoveItemRequested>,
 ) {
-    let Ok((me, mode)) = players.single() else {
+    let Ok((me, mode, active)) = players.single() else {
         return;
     };
     if !mode.is_roaming() {
@@ -1032,8 +1042,10 @@ fn request_move_item(
             .any(|entry| entry.owner == me && entry.slot == slot)
     };
     // A full cell comes out into a free hand; an empty one takes whatever is
-    // in hand. Either way the right hand is tried first.
-    let hand = Hand::ALL
+    // in hand. Either way the active hand is tried first, so what comes out is
+    // ready to use and what goes in is what you were using.
+    let first = active.map_or_else(Hand::default, |hand| hand.0);
+    let hand = [first, first.other()]
         .into_iter()
         .map(CarrySlot::Hand)
         .find(|hand| occupied(*hand) != occupied(pack));
@@ -1688,6 +1700,37 @@ mod tests {
             });
             app.update();
             assert_eq!(app.world().get::<ActiveHand>(owner).unwrap().0, expected);
+        }
+    }
+
+    /// A first beaker in the idle hand cannot be loaded or handed over, and
+    /// nothing tells a new player to scroll. Pickup fills the active hand
+    /// first, then the other one.
+    #[test]
+    fn pickup_fills_the_active_hand_first() {
+        let mut app = App::new();
+        app.add_message::<FromClient<InteractRequested>>()
+            .add_systems(Update, handle_pickup);
+        app.world_mut().spawn((
+            Chemist {
+                client: ClientId::Server,
+            },
+            ActiveHand(Hand::Right),
+        ));
+        for expected in [Hand::Right, Hand::Left] {
+            let beaker = app
+                .world_mut()
+                .spawn(Container::new(ContainerKind::Beaker))
+                .id();
+            app.world_mut().write_message(FromClient {
+                client_id: ClientId::Server,
+                message: InteractRequested { target: beaker },
+            });
+            app.update();
+            assert_eq!(
+                app.world().get::<InventorySlot>(beaker).map(|s| s.slot),
+                Some(CarrySlot::Hand(expected))
+            );
         }
     }
 

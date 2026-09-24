@@ -81,6 +81,13 @@ input paths.
 
 ## Initial executed rendered results
 
+These results predate the 2026-09-21 two-hand inventory. The driver also
+places items in the right hand and loads machines directly, so it never
+exercised real pickup, eject or active-hand loading. Treat the core course
+as unverified until someone plays it by hand. Since 2026-09-24 training also
+runs in the sealed chemistry department of `lab.map` instead of a separate
+tutorial map; none of the rendered scenarios below have been re-run there.
+
 - Core course: PASS, all six exercises, including both final 10u handovers.
 - All seven optional lessons: PASS.
 - Solo textbook: PASS, with simulation-clock pause checked.

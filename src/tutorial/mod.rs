@@ -4,8 +4,6 @@ mod book_playtest;
 mod guidance;
 #[cfg(debug_assertions)]
 mod lifecycle_playtest;
-#[cfg(any(test, not(feature = "trenchbroom")))]
-mod map;
 #[cfg(debug_assertions)]
 mod playtest;
 #[cfg(test)]
@@ -26,6 +24,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 pub use ui::pause_controls;
 pub const TRAINING_REQUEST_BIT: u64 = 1 << 63;
+/// `training_spot` ids `lab.map` must author inside the chemistry department.
+/// Actor spots are at body height; item spots sit on the surface.
+pub(crate) const REQUIRED_SPOTS: &[&str] = &[
+    "instructor",
+    "customer",
+    "patient",
+    "supplies",
+    "sample",
+    "experiment",
+    "cleanup",
+];
 
 #[derive(Resource)]
 pub struct StartCareer;
@@ -242,11 +251,6 @@ impl Plugin for TutorialPlugin {
                 talk.run_if(in_state(AppState::Playing))
                     .run_if(crate::session::training_session),
             );
-        #[cfg(not(feature = "trenchbroom"))]
-        app.add_systems(
-            OnEnter(AppState::Playing),
-            map::spawn.run_if(crate::session::training_session),
-        );
         ui::install(app);
         #[cfg(debug_assertions)]
         if std::env::args().any(|a| a == "--tutorial-playtest") {
@@ -314,9 +318,16 @@ fn launch(world: &mut World, id: String) {
     world.insert_resource(SessionKind::Training);
     world.insert_resource(crate::net::LaunchMode::Singleplayer);
     world.insert_resource(Runner::new(id.clone()));
+    // The bookmark is "where the core course stands"; practice lessons and
+    // free practice never move it.
+    let core = world
+        .resource::<Lessons>()
+        .0
+        .iter()
+        .any(|lesson| lesson.id == id && lesson.core);
     let mut profile = world.resource_mut::<Profile>();
     profile.0.version = 1;
-    if id != "free" {
+    if core {
         profile.0.resume = Some(id);
     }
     profile.save();
@@ -339,10 +350,12 @@ fn restart(world: &mut World, id: String) {
         .set(AppState::MainMenu);
 }
 
+/// Item markers sit on the surface itself (a worktop or the floor); each item
+/// is lifted by its own half-height so nothing sinks into a bench or floats.
 fn fixture(
     world: &mut World,
     kind: ContainerKind,
-    position: Vec3,
+    surface: Vec3,
     contents: &[(&str, i32)],
     label: Option<&str>,
 ) -> Entity {
@@ -351,7 +364,7 @@ fn fixture(
     let id = crate::containers::spawn_container(
         &mut state.get_mut(world).expect("Commands are available"),
         kind,
-        position,
+        surface + Vec3::Y * kind.dimensions().1 * 0.5,
     );
     state.apply(world);
     let mut solution = Solution::new(kind.capacity());
@@ -461,18 +474,7 @@ fn prepare(world: &mut World) {
         world.insert_resource(runner);
         return;
     }
-    let required = [
-        "spawn",
-        "supplies",
-        "instructor",
-        "customer",
-        "customer_exit",
-        "patient",
-        "sample",
-        "experiment",
-        "cleanup",
-    ];
-    if required
+    if REQUIRED_SPOTS
         .iter()
         .any(|id| !world.resource::<TrainingSpots>().0.contains_key(*id))
     {
@@ -488,13 +490,7 @@ fn prepare(world: &mut World) {
         world.insert_resource(runner);
         return;
     }
-    let start = spot(world, "spawn");
-    for mut at in world
-        .query_filtered::<&mut Transform, With<LocalPlayer>>()
-        .iter_mut(world)
-    {
-        at.translation = start + Vec3::Y * crate::player::EYE_HEIGHT;
-    }
+    // The chemist already starts at the station's `chemist_start`.
     if world
         .query_filtered::<Entity, With<LocalPlayer>>()
         .iter(world)
@@ -504,10 +500,12 @@ fn prepare(world: &mut World) {
         world.insert_resource(runner);
         return;
     }
-    let exit = spot(world, "customer_exit");
+    // Customers come in and leave by the sealed chemistry door: they appear
+    // just inside it and walk back to it to go.
+    let door = spot(world, "customer");
     world
         .resource_mut::<crate::crew::Departments>()
-        .set("Training".into(), exit);
+        .set("Training".into(), door);
     actor(
         world,
         "Lab Instructor",
@@ -558,11 +556,12 @@ fn prepare(world: &mut World) {
     world.spawn((
         Actor::Cleanup,
         crate::interaction::Interactable {
-            label: "Reset spill bay".into(),
+            label: "Clear spills".into(),
         },
         Mesh3d(cleanup_mesh),
         MeshMaterial3d(cleanup_material),
-        Transform::from_translation(spot(world, "cleanup")),
+        // The marker is on the floor; the 0.7 m box stands on it.
+        Transform::from_translation(spot(world, "cleanup") + Vec3::Y * 0.35),
         Visibility::default(),
         crate::until_we_leave_the_lab(),
     ));
@@ -612,7 +611,7 @@ fn prepare(world: &mut World) {
                 .unwrap()
                 .id;
             let mut state = SystemState::<Commands>::new(world);
-            let at = spot(world, "sample");
+            let at = spot(world, "sample") + Vec3::Y * crate::containers::set_down_lift(None);
             {
                 let mut commands = state.get_mut(world).expect("Commands are available");
                 for i in 0..2 {
@@ -734,19 +733,20 @@ fn observe(world: &mut World) {
         world.insert_resource(runner);
         return;
     };
-    // The old goal was "press a number key to change hotbar slot". Its
-    // successor is putting something in the left hand: the same lesson —
-    // you carry more than the one thing in front of you — in the shape the
-    // inventory now actually has.
-    let using_both_hands = world
-        .query::<&crate::containers::InventorySlot>()
+    // "Switch hands": both hands carry something and the player has scrolled
+    // to the left one. Pickup fills the active (right) hand first, so the left
+    // being active proves the switch rather than an accident of pickup order.
+    use crate::containers::{ActiveHand, Hand, InventorySlot};
+    let full_hands = world
+        .query::<&InventorySlot>()
         .iter(world)
-        .any(|entry| {
-            entry.owner == player
-                && entry.slot == crate::containers::CarrySlot::Hand(crate::containers::Hand::Left)
-        });
+        .filter(|entry| entry.owner == player && entry.slot.is_hand())
+        .count();
+    let switched = world
+        .get::<ActiveHand>(player)
+        .is_some_and(|active| active.0 == Hand::Left);
     let evidence = &mut runner.evidence;
-    if using_both_hands {
+    if full_hands == Hand::ALL.len() && switched {
         evidence.set(Goal::Select);
     }
     match mode {
@@ -1122,7 +1122,9 @@ fn advance(world: &mut World) {
             let mut profile = world.resource_mut::<Profile>();
             profile.0.completed.insert(lesson.id.clone());
             profile.0.skipped.remove(&lesson.id);
-            profile.0.resume = next.clone();
+            if lesson.core {
+                profile.0.resume = next.clone();
+            }
             profile.save();
         }
         if let Some(next) = next {

@@ -2244,20 +2244,12 @@ fn reset_map_runtime(mut commands: Commands) {
     commands.insert_resource(Departments::default());
 }
 
-fn spawn_lab_map(
-    mut commands: Commands,
-    assets: Res<AssetServer>,
-    kind: Res<crate::session::SessionKind>,
-) {
+fn spawn_lab_map(mut commands: Commands, assets: Res<AssetServer>) {
+    // Training uses the real station too, so new chemists learn the lab they
+    // will work in; `door` keeps it sealed off from the rest of the station.
     commands.spawn((
         LabMapRoot,
-        WorldAssetRoot(
-            assets.load(if *kind == crate::session::SessionKind::Training {
-                "maps/tutorial.map#Scene"
-            } else {
-                "maps/lab.map#Scene"
-            }),
-        ),
+        WorldAssetRoot(assets.load("maps/lab.map#Scene")),
         crate::until_we_leave_the_lab(),
     ));
 

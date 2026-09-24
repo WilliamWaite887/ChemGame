@@ -53,12 +53,12 @@ impl InstructionBindings {
             ("{book}", Action::Book),
             ("{pause}", Action::Pause),
             ("{back}", Action::Back),
-            ("{hotbar2}", Action::PackSlot2),
+            ("{switch}", Action::SwitchHand),
         ] {
             labels.insert(token, label(action));
         }
         labels.insert(
-            "{hotbar}",
+            "{pack}",
             [
                 Action::PackSlot1,
                 Action::PackSlot2,
@@ -192,6 +192,8 @@ fn fallback(action: Action) -> &'static str {
         Action::PackSlot2 => "D-pad Right",
         Action::PackSlot3 => "D-pad Down",
         Action::PackSlot4 => "D-pad Left",
+        // The bundled Steam configs bind it to the left bumper in gameplay.
+        Action::SwitchHand => "LB",
         _ => "Controller",
     }
 }
@@ -335,8 +337,8 @@ mod instruction_tests {
         );
         assert_eq!(binding_label("{interact}", KeyCode::KeyJ, None), "J");
         assert_eq!(
-            labels.expand("Use {interact}; {drop}; slot {hotbar2}"),
-            "Use Right bumper; Left grip > Drop; slot D-pad Right"
+            labels.expand("Use {interact}; {drop}; switch {switch}"),
+            "Use Right bumper; Left grip > Drop; switch LB"
         );
         origins.insert(Action::Drop, (String::new(), "Right grip".into()));
         assert_eq!(

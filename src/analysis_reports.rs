@@ -231,6 +231,7 @@ fn print(
     samples: Query<(&Container, &InSlot)>,
     outputs: Query<&ReportOutput>,
     inventory: Query<&InventorySlot>,
+    hands: Query<&crate::containers::ActiveHand>,
 ) {
     let mut occupied: std::collections::HashSet<_> = outputs.iter().map(|o| o.0).collect();
     // Two prints in one frame must not both claim the same inventory cell.
@@ -265,10 +266,11 @@ fn print(
         let position = crate::machines::front_of(transform, solid, facing, 0.02);
         let report = spawn(&mut commands, snapshot.report.clone(), position);
 
-        // Straight into a free hand where there is one, exactly as packaging
-        // does. Paper left on the floor beside the machine is easy to walk
-        // away from without noticing.
-        let cell = free_carry_slot(player, None, &inventory, &reserved);
+        // Straight into a free hand where there is one, active hand first,
+        // exactly as packaging does. Paper left on the floor beside the
+        // machine is easy to walk away from without noticing.
+        let preferred = hands.get(player).ok().map(|hand| CarrySlot::Hand(hand.0));
+        let cell = free_carry_slot(player, preferred, &inventory, &reserved);
         if let Some(slot) = cell {
             reserved.push((player, slot));
         }

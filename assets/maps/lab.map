@@ -8475,3 +8475,38 @@
 "id" "cult.scar.maintenance_fracture"
 "angles" "0 0 0"
 }
+{
+"classname" "training_spot"
+"origin" "-20 60 37.2"
+"id" "instructor"
+}
+{
+"classname" "training_spot"
+"origin" "-260 -160 37.2"
+"id" "customer"
+}
+{
+"classname" "training_spot"
+"origin" "-130 480 37.2"
+"id" "patient"
+}
+{
+"classname" "training_spot"
+"origin" "96 -36 38"
+"id" "supplies"
+}
+{
+"classname" "training_spot"
+"origin" "56 -344 36"
+"id" "sample"
+}
+{
+"classname" "training_spot"
+"origin" "112 440 0"
+"id" "experiment"
+}
+{
+"classname" "training_spot"
+"origin" "200 352 0"
+"id" "cleanup"
+}

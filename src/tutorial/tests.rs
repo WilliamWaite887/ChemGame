@@ -22,6 +22,8 @@ fn training_characters_can_be_targeted_by_the_normal_interaction_system() {
 fn training_content_links_and_goals_are_valid() {
     let lessons = Lessons::default();
     let book = crate::textbook::Textbook::default();
+    // Every focus names a machine or training marker the station map authors.
+    let map = std::fs::read_to_string("assets/maps/lab.map").expect("station map");
     assert_eq!(lessons.0.len(), 13);
     assert_eq!(lessons.0.iter().filter(|l| l.core).count(), 6);
     let mut ids = HashSet::new();
@@ -30,10 +32,16 @@ fn training_content_links_and_goals_are_valid() {
         assert!(!l.stages.is_empty());
         for stage in &l.stages {
             assert!(book.0.iter().any(|a| a.id == stage.article));
+            assert!(
+                map.contains(&format!("\"id\" \"{}\"", stage.focus)),
+                "focus `{}` is not a lab.map marker",
+                stage.focus
+            );
             assert!(stage.hints.iter().all(|h| !h.is_empty()));
             assert!(!stage.objective.is_empty());
             assert!(!stage.marker.is_empty());
-            for text in stage.hints.iter().chain([&stage.marker, &stage.objective]) {
+            let authored = [&stage.marker, &stage.objective, &stage.explanation];
+            for text in stage.hints.iter().chain(authored) {
                 assert!(
                     !crate::textbook::expand(text, &crate::settings::Settings::default())
                         .contains('{')
@@ -285,6 +293,33 @@ fn actual_preparation_analysis_packaging_and_delivery_complete_only_after_verifi
     assert!(app.world().resource::<Runner>().evidence.has(Goal::Deliver));
     assert!(app.world().get::<Container>(bottle).is_none());
     assert!(!app.world().contains_resource::<crate::saves::SaveSlot>());
+}
+#[test]
+fn switching_hands_needs_both_hands_full_and_the_left_one_active() {
+    use crate::containers::{ActiveHand, CarrySlot, Hand, HeldBy, InventorySlot};
+    let (mut app, worker, _, _) = app();
+    let hold = |app: &mut App, hand: Hand| {
+        app.world_mut().spawn((
+            Container::new(ContainerKind::Beaker),
+            HeldBy(worker),
+            InventorySlot {
+                owner: worker,
+                slot: CarrySlot::Hand(hand),
+            },
+        ));
+        app.update();
+    };
+    hold(&mut app, Hand::Right);
+    hold(&mut app, Hand::Left);
+    assert!(
+        !app.world().resource::<Runner>().evidence.has(Goal::Select),
+        "a second pickup is not a switch"
+    );
+    app.world_mut()
+        .entity_mut(worker)
+        .insert(ActiveHand(Hand::Left));
+    app.update();
+    assert!(app.world().resource::<Runner>().evidence.has(Goal::Select));
 }
 #[test]
 fn hplc_is_available_in_training_and_career_without_unlocking_recipes() {

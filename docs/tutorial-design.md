@@ -43,7 +43,7 @@ and never name unmeasured ingredients.
 
 | ID | Objective and completion evidence | Source and implementation |
 |---|---|---|
-| bearings | Meet instructor; pick up, select, load and retrieve glassware; read textbook | docs/chemistry-player-guide.md (first shift); containers, interaction, textbook |
+| bearings | Meet instructor; pick up glassware, switch hands (both hands full, left active), load and retrieve; read textbook | docs/chemistry-player-guide.md (first shift); containers, interaction, textbook |
 | request | Hear, accept, and review a 10u Kelotane request | conversation-first-orders.md; order_intake and order directory |
 | batch | Consult book and prepare clean 10u Kelotane | docs/chemistry-player-guide.md (foundation medicines); chemistry data and ChemMaster 5000 |
 | delivery | Analyze, bottle, inspect and successfully deliver 10u | label-first-chemistry-plan.md; analyzer, mixer, inspection and actual delivery grading |
@@ -74,11 +74,11 @@ and advanced synthesis without revealing new formulas or inventing fake reaction
 Voluntary off-script discoveries use normal chemistry but stay in the training
 session. No advanced sample is supplied as a shortcut to a recipe unlock.
 
-The experiment bay has a training reset control, also available through Pause.
+The Reaction Bay has a training Clear spills control, also available through Pause.
 This clears training spills mechanically. It does not introduce a chemical cleaner
 sample that would reveal a new recipe on analysis. Career cleanup chemistry is
 explained in the textbook. Restart Exercise additionally restores health and all
-fixtures; resetting only the spill bay does not heal the player.
+fixtures; clearing spills alone does not heal the player.
 
 ## Textbook content map
 
@@ -129,10 +129,20 @@ any label-belief override. Exercise generations reject stale handoff events.
 Seeded bottles are not credited as newly packaged outputs. A consumed but unsuitable
 handoff gets a replacement practice request rather than leaving the exercise stuck.
 
-The map is `assets/maps/tutorial.map`. Its `training_spot` markers own instructor,
-customer and departure, patient, supplies, sample, spawn, annex and cleanup locations. Existing
-machine markers and queue machinery are reused. The non-TrenchBroom build reads
-the same layout for its simple geometry and fixtures.
+Training runs in the real station, `assets/maps/lab.map`, so new chemists learn
+the lab they will work in. Every door stays shut in a training session
+(`door::decide_door_state` does not run), which seals the chemistry department
+(Lobby, Mixing Hall, Prep & Storage, Analysis, Reaction Bay and the Medical Handoff
+Vestibule) at its one public door. The station's crew are career-only, so nobody
+else is there. `training_spot` markers in `lab.map` place the instructor (Mixing
+Hall), practice customers (just inside the chemistry door, where they arrive and
+leave), the patient (Medical Handoff Vestibule), supplies (Mixing Hall clean
+workbench), samples (Analysis sample bench), and the spill experiment and cleanup
+control (Reaction Bay). Item markers sit on the surface; fixtures add their own
+half-height. The station's real machines, delivery window and queue are used.
+`tutorial::REQUIRED_SPOTS` lists the markers; `lab::tb_map` tests that each is
+unique, inside the department and reachable without leaving it. The
+non-TrenchBroom build has no station map and hides Training.
 
 Analysis and HPLC purification are available on every analyzer from the start.
 Training uses the same capability and authority validation as a career rather
@@ -179,7 +189,7 @@ Revise unclear interactions and observations before increasing text length.
 | Bindings, search and reading position | `textbook::tests::search_and_bindings_are_live` and `reading_preserves_each_articles_scroll_and_resolves_all_control_tokens` |
 | Escape hierarchy | `textbook::tests::escape_visits_contents_then_pause_before_resuming` |
 | Solo/host/client textbook and time behavior | `tools/run-textbook-playtest.ps1 -Mode solo` and `-Mode coop` |
-| Authored map markers and paths | `tutorial::map::tests::training_map_has_all_markers_and_connected_workstations`; rendered customer travel |
+| Authored map markers and paths | `lab::tb_map::training_markers_sit_inside_the_sealed_chemistry_department`; lesson focus ids in `tutorial::tests::training_content_links_and_goals_are_valid` |
 
 A listed case is a traceable validation route, not a claim that it passed. See
 `docs/tutorial-verification.md` for the actual executed results and remaining

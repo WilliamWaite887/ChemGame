@@ -1039,9 +1039,12 @@ fn render_mode_screen(commands: &mut Commands, prompt: bool) {
             "Host or join a lab for up to four chemists.",
             MenuAction::OpenMultiplayer,
         ));
+        // Training runs inside the authored station, which only the
+        // TrenchBroom build loads.
+        #[cfg(feature = "trenchbroom")]
         panel.spawn(landing_choice(
             "Training",
-            "Guided lessons and an open practice laboratory.",
+            "Lessons in your own chemistry lab, sealed off from the station.",
             MenuAction::OpenTraining,
         ));
         panel.spawn(landing_choice(

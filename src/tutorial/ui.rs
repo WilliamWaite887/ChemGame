@@ -53,7 +53,6 @@ pub fn pause_controls(panel: &mut ChildSpawnerCommands) {
     panel.spawn(row()).with_children(|row| {
         row.spawn(button("Training help", Action::Help));
         row.spawn(button("Restart exercise", Action::Restart));
-        row.spawn(button("Leave training", Action::Leave));
     });
 }
 fn shell(commands: &mut Commands, title: &str, body: impl FnOnce(&mut ChildSpawnerCommands)) {
@@ -85,7 +84,7 @@ fn training_menu(mut commands: Commands, profile: Res<Profile>) {
     shell(&mut commands, "Training", |p| {
         p.spawn(choice(
             if profile.0.resume.is_some() {
-                "Continue core course / last exercise"
+                "Continue core course"
             } else {
                 "Start core course"
             },
@@ -104,7 +103,7 @@ fn training_menu(mut commands: Commands, profile: Res<Profile>) {
         ));
         p.spawn(choice(
             "Free practice",
-            "An open lab, free replacement supplies, and a textbook.",
+            "An open lab and the textbook. Restart it for fresh supplies.",
             Action::Free,
         ));
         p.spawn(button("Back", Action::Back));
@@ -251,9 +250,9 @@ fn clicks(world: &mut World) {
             Action::Skip => {
                 if let Some(r) = world.get_resource::<Runner>() {
                     let id = r.lesson.clone();
-                    let next = world
-                        .resource::<Lessons>()
-                        .0
+                    let lessons = &world.resource::<Lessons>().0;
+                    let core = lessons.iter().any(|l| l.id == id && l.core);
+                    let next = lessons
                         .iter()
                         .skip_while(|l| l.id != id)
                         .nth(1)
@@ -264,7 +263,9 @@ fn clicks(world: &mut World) {
                         if !p.0.completed.contains(&id) {
                             p.0.skipped.insert(id);
                         }
-                        p.0.resume = next.clone();
+                        if core {
+                            p.0.resume = next.clone();
+                        }
                         p.save();
                     }
                     if let Some(next) = next {
@@ -367,7 +368,7 @@ fn hud(
             }else{p.spawn(label("Choose a small experiment. Pause offers the textbook, more lessons, and fresh supplies.",16.0,TEXT_DIM));}
             if full {
                 p.spawn(row()).with_children(|r|{r.spawn(button("Restart exercise / supplies",Action::Restart));if stage.is_some(){r.spawn(button("Skip exercise",Action::Skip));}});
-                p.spawn(row()).with_children(|r|{r.spawn(button("Practice lessons",Action::Lessons));r.spawn(button("Free practice",Action::Free));r.spawn(button("Reset spill bay",Action::Clean));});
+                p.spawn(row()).with_children(|r|{r.spawn(button("Practice lessons",Action::Lessons));r.spawn(button("Free practice",Action::Free));r.spawn(button("Clear spills",Action::Clean));});
                 p.spawn(button("Resume",crate::settings::PauseAction::Resume));p.spawn(button("Leave training",Action::Leave));
             }
         });

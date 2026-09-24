@@ -2379,6 +2379,7 @@ fn handle_eject(
     slotted_b: Query<(Entity, &InSlotB)>,
     slotted_c: Query<(Entity, &InSlotC)>,
     inventory: Query<&InventorySlot>,
+    hands: Query<&ActiveHand>,
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
@@ -2416,7 +2417,10 @@ fn handle_eject(
         ) else {
             continue;
         };
-        let Some(slot) = free_carry_slot(player, None, &inventory, &reserved) else {
+        // The active hand first, as for packaging, so the ejected beaker is
+        // the one the next machine will load.
+        let preferred = hands.get(player).ok().map(|hand| CarrySlot::Hand(hand.0));
+        let Some(slot) = free_carry_slot(player, preferred, &inventory, &reserved) else {
             continue;
         };
         reserved.push((player, slot));
@@ -2463,6 +2467,7 @@ fn handle_take(
     stored: Query<&Stored>,
     containers: Query<&Container>,
     inventory: Query<&InventorySlot>,
+    hands: Query<&ActiveHand>,
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
 ) {
@@ -2491,7 +2496,8 @@ fn handle_take(
             continue;
         };
 
-        let cell = free_carry_slot(player, None, &inventory, &reserved);
+        let preferred = hands.get(player).ok().map(|hand| CarrySlot::Hand(hand.0));
+        let cell = free_carry_slot(player, preferred, &inventory, &reserved);
         if let Some(slot) = cell {
             reserved.push((player, slot));
         }

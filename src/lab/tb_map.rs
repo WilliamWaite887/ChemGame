@@ -6793,6 +6793,7 @@ fn every_entity_in_the_map_is_a_class_the_game_registers() {
         "escape_pod",
         "crisis_spot",
         "room_sign",
+        "training_spot",
     ];
 
     for entity in parse() {
@@ -6800,6 +6801,63 @@ fn every_entity_in_the_map_is_a_class_the_game_registers() {
         assert!(
             KNOWN.contains(&name.as_str()),
             "{MAP} has a `{name}` entity, which no class in lab::tb registers",
+        );
+    }
+}
+
+/// Training runs in this map with every door shut, so each marker the
+/// tutorial needs must exist once and be reachable from the chemist's start
+/// without leaving the department. Item markers sit on benches, whose floor
+/// is carved out of the walkable area, so "reachable" means the walk ends in a
+/// chemistry room within interaction reach of the marker.
+#[test]
+fn training_markers_sit_inside_the_sealed_chemistry_department() {
+    const CHEMISTRY: &[&str] = &[
+        "Lobby",
+        "Mixing Hall",
+        "Prep & Storage",
+        "Analysis",
+        "Reaction Bay",
+        "Medical Handoff Vestibule",
+    ];
+    let map = parse();
+    let areas = authored_walkable_areas();
+    let nav = NavGraph::build(&areas, NAV_RADIUS);
+    for id in crate::tutorial::REQUIRED_SPOTS {
+        let markers: Vec<_> = map
+            .iter()
+            .filter(|e| {
+                classname(e).as_deref() == Some("training_spot")
+                    && property(e, "id").as_deref() == Some(*id)
+            })
+            .collect();
+        assert_eq!(markers.len(), 1, "exactly one training_spot `{id}`");
+        let (x, z) = origin_xz(markers[0]).unwrap();
+        let at = Vec3::new(x, 0.0, z);
+        let end = nav.standable_goal(at);
+        let route = nav
+            .path(crate::lab::SPAWN_SPOT, end)
+            .unwrap_or_else(|| panic!("training_spot `{id}` cannot be walked to"));
+        for step in &route {
+            assert!(
+                areas
+                    .room_at(*step)
+                    .is_none_or(|room| CHEMISTRY.contains(&room)),
+                "the route to `{id}` leaves the department through {:?}",
+                areas.room_at(*step)
+            );
+        }
+        assert!(
+            areas
+                .room_at(end)
+                .is_some_and(|room| CHEMISTRY.contains(&room)),
+            "training_spot `{id}` is reached from {:?}, outside the chemistry department",
+            areas.room_at(end)
+        );
+        assert!(
+            end.with_y(0.0).distance(at) <= crate::interaction::REACH,
+            "training_spot `{id}` is {:.2} m from the nearest floor",
+            end.with_y(0.0).distance(at)
         );
     }
 }

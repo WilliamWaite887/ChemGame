@@ -375,7 +375,11 @@ fn draw_root(commands: &mut Commands, co_op: bool, training: bool) {
             ));
             panel.spawn(choice(
                 "Quit to menu",
-                "Leaves the lab. Your notebook and career are already saved.",
+                if training {
+                    "Leaves the practice lab. Your careers are untouched."
+                } else {
+                    "Leaves the lab. Your notebook and career are already saved."
+                },
                 PauseAction::QuitToMenu,
             ));
             panel.spawn(choice(
