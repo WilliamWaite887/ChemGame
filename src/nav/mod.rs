@@ -204,7 +204,24 @@ impl NavGraph {
     /// Pull a point onto the centerline of an elongated walkable region when
     /// it is already inside that region. The long axis is left untouched, so
     /// door crossings and destinations retain their authored position.
+    ///
+    /// Never moves a point out of a region that held it. A doorway's crossing
+    /// lies in both the door slab and the room, and a long room — Cargo is
+    /// 41 m by 12 m — reads as a hallway, so its centerline used to drag the
+    /// Cargo door's crossing 0.3 m outside the slab's standable band. A walker
+    /// arriving at the waypoint before it could never see past the door post,
+    /// stood still until its errand expired, and no medic ever reached a
+    /// casualty in Cargo.
     fn hallway_centerline(&self, point: Vec3) -> Option<Vec3> {
+        let centered = self.centerline_of_any_hallway(point)?;
+        self.nodes
+            .iter()
+            .filter(|node| node.bounds.holds(point))
+            .all(|node| node.bounds.holds(centered))
+            .then_some(centered)
+    }
+
+    fn centerline_of_any_hallway(&self, point: Vec3) -> Option<Vec3> {
         self.nodes
             .iter()
             .filter(|node| node.bounds.holds(point))

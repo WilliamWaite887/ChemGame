@@ -304,6 +304,7 @@ fn spawn_department_rows(mut commands: Commands, existing: Query<&DepartmentStat
                 department,
                 state: None,
                 claimed_label: None,
+                stock: Vec::new(),
             },
             Replicated,
         ));

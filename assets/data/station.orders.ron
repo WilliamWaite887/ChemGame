@@ -259,37 +259,6 @@
             themes: ["demolition", "breach"], minimum_successes: 65, minimum_recipes_known: 28, exact: true, minimum_purity: 0.95, patience_scale: 2.3,
         ),
         (
-            reagent: "libital",
-            amounts: [12, 16, 20],
-            plea: "Medical need a clean advanced trauma batch for patients who cannot tolerate contaminants.",
-            specific_plea: "Medical require Libital at no less than eighty-five percent purity.",
-            themes: ["trauma"], minimum_successes: 30, exact: true, minimum_purity: 0.85, patience_scale: 1.5,
-        ),
-        (
-            // The mastery quality check. Lenturi's four-part synthesis is
-            // useful before this appears; at 95% the player must also use the
-            // analyzer's HPLC program and account for its yield loss.
-            reagent: "lenturi",
-            amounts: [12, 16, 20, 24],
-            plea: "Medical need a chromatography-grade superior burn treatment for a critical graft case.",
-            specific_plea: "Medical require Lenturi at no less than ninety-five percent purity.",
-            themes: ["burns"], minimum_successes: 60, minimum_recipes_known: 24, exact: true, minimum_purity: 0.95, patience_scale: 2.25,
-        ),
-        (
-            reagent: "granibitaluri",
-            amounts: [15, 24, 30],
-            plea: "Medical need a steady mixed-injury treatment for a workshop accident.",
-            specific_plea: "Medical specifically request Granibitaluri for a mixed-injury observation trial.",
-            themes: ["trauma", "burns"], minimum_successes: 12, patience_scale: 1.25,
-        ),
-        (
-            reagent: "rezadone",
-            amounts: [12, 18, 24],
-            plea: "Medical have a badly burned casualty with extensive physical trauma and need one superior restorative batch.",
-            specific_plea: "Medical specifically require clean Rezadone for a combined trauma and burn case.",
-            themes: ["trauma", "burns"], minimum_successes: 30, exact: true, minimum_purity: 0.80, patience_scale: 1.6,
-        ),
-        (
             reagent: "oculine",
             amounts: [9, 12, 15],
             plea: "Medical have a chemically blinded technician who needs specialist vision care.",
@@ -325,32 +294,11 @@
             themes: ["poison"], minimum_successes: 25, exact: true, minimum_purity: 0.75, patience_scale: 1.55,
         ),
         (
-            reagent: "hercuri",
-            amounts: [10, 15, 20],
-            plea: "Medical have burn casualties still reigniting after a machinery fire and need a cold suppressant batch.",
-            specific_plea: "Medical specifically require clean Hercuri for burn casualties who are still reigniting.",
-            themes: ["burns"], minimum_successes: 35, exact: true, minimum_purity: 0.80, patience_scale: 1.75,
-        ),
-        (
-            reagent: "syriniver",
-            amounts: [5],
-            plea: "Toxicology need a precise concentrate for an aggressive diluted blood purge; excess stock is unsafe.",
-            specific_plea: "Toxicology specifically require one five-unit batch of clean Syriniver concentrate for dilution.",
-            themes: ["poison"], minimum_successes: 40, exact: true, minimum_purity: 0.85, patience_scale: 1.9,
-        ),
-        (
             reagent: "pyroxadone",
             amounts: [9, 12, 15],
             plea: "Medical are preparing a controlled combustion ward for catastrophic mixed trauma and need expert recovery stock.",
             specific_plea: "Medical specifically require high-purity Pyroxadone for a controlled combustion treatment.",
             themes: ["trauma", "burns"], minimum_successes: 55, exact: true, minimum_purity: 0.90, patience_scale: 2.1,
-        ),
-        (
-            reagent: "regenerative_jelly",
-            amounts: [8, 12, 16],
-            plea: "Medical have a multi-system casualty who needs a purified biological restorative rather than four separate drips.",
-            specific_plea: "Medical specifically require Regenerative Jelly at no less than ninety-five percent purity.",
-            themes: ["trauma", "burns", "poison"], minimum_successes: 65, minimum_recipes_known: 24, exact: true, minimum_purity: 0.95, patience_scale: 2.2,
         ),
         (
             reagent: "penthrite",
@@ -367,13 +315,6 @@
             themes: ["concussion", "poison"], minimum_successes: 50, minimum_recipes_known: 20, exact: true, minimum_purity: 0.90, patience_scale: 2.0,
         ),
         (
-            reagent: "ammoniated_mercury",
-            amounts: [6, 9],
-            plea: "Toxicology need a clean heavy-metal purge for a rapidly deteriorating patient.",
-            specific_plea: "Toxicology specifically require Ammoniated Mercury at eighty-five percent purity.",
-            themes: ["poison"], minimum_successes: 35, exact: true, minimum_purity: 0.85, patience_scale: 1.75,
-        ),
-        (
             reagent: "neurine",
             amounts: [8, 12, 16],
             plea: "Medical need a neural repair batch for persistent sensory and motor impairment.",
@@ -388,46 +329,6 @@
             themes: ["radiation"], minimum_successes: 50, exact: true, minimum_purity: 0.90, patience_scale: 2.0,
         ),
         (
-            reagent: "bicaridine",
-            themes: ["trauma"],
-            // Overdoses at 15u, but the recipe (chem.reactions.ron) only
-            // ever yields even amounts, so 15 itself can never be made
-            // exactly — a pill, bottle or syringe can only overshoot it to
-            // 16 and grade Overdose. 14 is the real ceiling.
-            amounts: [8, 12, 14],
-            plea: "Got a crewman bleeding badly down here. Whatever stops it, quick as you can.",
-            specific_plea: "Got a crewman bleeding badly down here. Bicaridine, quick as you can.",
-        ),
-        (
-            reagent: "kelotane",
-            themes: ["burns"],
-            // Overdoses at 15u. Same even-only recipe as bicaridine (see
-            // above), so 14 is the real ceiling — 15 cannot be made exactly.
-            amounts: [10, 12, 14],
-            plea: "Welder burn. Nothing dramatic. Something for it would sort him out.",
-            specific_plea: "Welder burn. Nothing dramatic. Some kelotane would sort it.",
-        ),
-        (
-            reagent: "dermaline",
-            themes: ["burns"],
-            // Overdoses at 10u — the tightest of the medicines, which is the
-            // trade for it being the strongest burn treatment. The recipe
-            // yields in multiples of 3, so 9 is as close as it gets — 10
-            // itself would force an overshoot into Overdose.
-            amounts: [6, 8, 9],
-            plea: "Plasma fire in engineering, burns are deep. Need your best burn treatment.",
-            specific_plea: "Plasma fire in engineering, burns are deep. Need dermaline — nothing weaker's touching this.",
-        ),
-        (
-            reagent: "dylovene",
-            themes: ["poison"],
-            // Overdoses at 20u, but the recipe yields in multiples of 3, so
-            // 20 itself can never be made exactly. 18 is the real ceiling.
-            amounts: [12, 16, 18],
-            plea: "Someone's been poisoned in the bar. Whatever clears it, please.",
-            specific_plea: "Someone's been poisoned in the bar. Dylovene, please.",
-        ),
-        (
             reagent: "inaprovaline",
             // Retagged from "trauma": the reagent's real category is
             // Airloss, and "crashing" reads as breathing trouble just as
@@ -437,13 +338,6 @@
             amounts: [30, 45],
             plea: "This one's crashing. Something to hold them steady while they breathe.",
             specific_plea: "This one's crashing. Inaprovaline to hold them steady.",
-        ),
-        (
-            reagent: "tricordrazine",
-            themes: ["trauma", "poison"],
-            amounts: [30, 40],
-            plea: "Bit of everything wrong with this patient. Anything that covers it all.",
-            specific_plea: "Bit of everything wrong with this patient. Doctor wants Tricordrazine specifically — don't substitute.",
         ),
         (
             reagent: "dexalin",
@@ -466,16 +360,6 @@
             amounts: [20, 30],
             plea: "Containment failure. This is a serious dose. Your strongest anti-rad, now.",
             specific_plea: "Containment failure. This is a serious dose. Arithrazine, now — nothing else touches it in time.",
-        ),
-        (
-            // The one order that comes in large. Saline-glucose overdoses at
-            // 60u where bicaridine does at 15, so medbay ask for a bag of it
-            // rather than a dose.
-            reagent: "saline_glucose",
-            themes: ["trauma", "burns"],
-            amounts: [30, 40, 50],
-            plea: "Two walking wounded and no beds. Send whatever you can spare, in bulk.",
-            specific_plea: "Two walking wounded and no beds. Send saline-glucose, as much as you can spare.",
         ),
         (
             reagent: "potassium_iodide",

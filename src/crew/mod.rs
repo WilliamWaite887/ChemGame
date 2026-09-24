@@ -1245,9 +1245,20 @@ fn handle_crew_collapse(
         &mut crew
     {
         let chemically_incapacitated = blood.is_some_and(|blood| blood.0.incapacitated());
-        let down = body.0.collapsed || (utility_agent && chemically_incapacitated);
+        // A visitor still reacts only to a genuine collapse: the non-utility
+        // branch below sends them home with `route.leave()`, and a customer who
+        // walked out over a burn would be a worse bug than the one being fixed.
+        // A utility resident reacts to being hurt at all, which is the whole
+        // point — an assault that stops short of unconsciousness used to reach
+        // nobody.
+        let down = body.0.collapsed
+            || (utility_agent && (chemically_incapacitated || wants_medical_attention(body, blood)));
         if !down {
-            if already_reported {
+            // Only forget the report once they are genuinely better, not the
+            // instant they fall under the trigger. The two thresholds form a
+            // hysteresis band so a body wobbling across one value cannot open
+            // and close a case on every `Changed<Body>` tick.
+            if already_reported && recovered_from_injury(body, blood) {
                 commands.entity(entity).remove::<CrewCollapseReported>();
             }
             continue;
@@ -1350,6 +1361,47 @@ fn handle_crew_collapse(
     }
 }
 
+/// Damage worth a doctor, whether or not the body has hit the floor.
+///
+/// `COLLAPSE` is 100 damage, so gating medical response on `collapsed` meant a
+/// resident could stand at 99 — badly burned, poisoned, bleeding — and the
+/// station considered them fine. Nothing ever reported an assault that stopped
+/// short of knocking someone out, because no incident was ever created.
+///
+/// Collapse and chemical incapacity still always qualify; this only widens the
+/// gate below them. Shared rather than inlined because the same question is
+/// asked in three places — here, at the collapse handler, and again when a
+/// witness report is turned into a case — and a threshold that disagrees with
+/// itself across those three is how the standing-casualty hole stayed open.
+pub(crate) fn wants_medical_attention(body: &Body, blood: Option<&Bloodstream>) -> bool {
+    body.0.collapsed
+        || blood.is_some_and(|blood| blood.0.incapacitated())
+        || body.0.total() >= NEEDS_TREATMENT
+}
+
+/// Damage at which a conscious resident is worth a doctor's time.
+///
+/// Well below `COLLAPSE` (100), because the point is to catch someone who is
+/// hurt and still walking. Not so low that every scrape opens a case: a
+/// station that sent a medic for a stubbed toe would keep Medical permanently
+/// busy and make a real casualty wait.
+const NEEDS_TREATMENT: chem_sim::body::Health = chem_sim::units::Units::whole(30);
+
+/// Damage at which a treated resident stops being Medical's problem.
+///
+/// Strictly below [`NEEDS_TREATMENT`] so the two form a hysteresis band. Equal
+/// thresholds would let damage oscillating on one value open and close a case
+/// every frame, and `handle_crew_collapse` runs on `Changed<Body>` — exactly
+/// the change detection such a wobble would retrigger.
+const RECOVERED_ENOUGH: chem_sim::body::Health = chem_sim::units::Units::whole(15);
+
+/// True once a previously hurt resident has healed past the recovery band.
+pub(crate) fn recovered_from_injury(body: &Body, blood: Option<&Bloodstream>) -> bool {
+    !body.0.collapsed
+        && !blood.is_some_and(|blood| blood.0.incapacitated())
+        && body.0.total() < RECOVERED_ENOUGH
+}
+
 pub(crate) fn utility_casualty_kind(
     body: &Body,
     blood: Option<&Bloodstream>,
@@ -1371,7 +1423,13 @@ pub(crate) fn utility_casualty_kind(
 
 pub(crate) fn utility_casualty_severity(body: &Body) -> crate::utility_ai::Normalized {
     let collapse = chem_sim::body::COLLAPSE.as_f32();
-    let severity = (body.0.total().as_f32() / (collapse * 2.0)).clamp(0.5, 1.0);
+    // The floor used to be 0.5, which was right while only collapsed bodies
+    // reached this: a fall is never minor. Now that a resident hurt short of
+    // collapse also opens a case, that floor would rank a walking burn level
+    // with someone face-down on the deck, and `medical_kind_priority` would
+    // have no way to send the medic to the worse one first. Graded from a low
+    // floor instead, so severity means what it says.
+    let severity = (body.0.total().as_f32() / (collapse * 2.0)).clamp(0.15, 1.0);
     crate::utility_ai::Normalized::new(severity)
         .expect("clamped utility casualty severity is normalized")
 }
@@ -5278,6 +5336,197 @@ mod tests {
         );
         assert_eq!(incidents[0].department, crate::utility_ai::JobDomain::Cargo);
         assert_eq!(incidents[0].location, Vec3::new(4.0, BODY_OFFSET, -2.0));
+    }
+
+    /// The bug this stage exists to fix: assault a resident with chemicals,
+    /// stop short of knocking them out, and nobody ever comes.
+    ///
+    /// `COLLAPSE` is 100 damage, so a resident at 60 used to be invisible to
+    /// Medical entirely — no incident, no case, no doctor. Falsified by
+    /// restoring the `body.0.collapsed` gate in `handle_crew_collapse`: the
+    /// ledger comes back empty.
+    #[test]
+    fn a_resident_hurt_short_of_collapse_still_gets_a_doctor() {
+        let mut app = collapse_app();
+        app.init_resource::<crate::utility_ai::IncidentLedger>();
+        let mut hurt = Body::default();
+        hurt.0.apply(Damage::of(DamageKind::Burn, Units::whole(60)));
+        assert!(
+            !hurt.0.collapsed,
+            "the whole point is a resident who is still on their feet",
+        );
+        let crew = app
+            .world_mut()
+            .spawn((
+                hurt,
+                Bloodstream::default(),
+                Transform::from_xyz(1.0, BODY_OFFSET, 2.0),
+                CrewMember {
+                    name: "Burned Not Down".into(),
+                    role: "Cargo".into(),
+                },
+                crate::utility_ai::UtilityAgent::new(29, 0),
+                crate::utility_ai::NpcJobProfile::new(
+                    crate::utility_ai::JobDomain::Cargo,
+                    crate::utility_ai::NarrativeTier::Support,
+                    [crate::utility_ai::JobCapability::new("cargo.sort")],
+                ),
+            ))
+            .id();
+
+        app.update();
+
+        let ledger = app.world().resource::<crate::utility_ai::IncidentLedger>();
+        let incidents: Vec<_> = ledger.active_for(crew).collect();
+        assert_eq!(
+            incidents.len(),
+            1,
+            "a resident burned to 60 damage is hurt enough to need a medic",
+        );
+        assert_eq!(incidents[0].kind, crate::utility_ai::IncidentKind::Burn);
+    }
+
+    /// The positive control for the test above: the threshold has to keep
+    /// something out, or it is just "always open a case" wearing a number.
+    #[test]
+    fn a_lightly_scratched_resident_is_not_worth_a_medic() {
+        let mut app = collapse_app();
+        app.init_resource::<crate::utility_ai::IncidentLedger>();
+        let mut scratched = Body::default();
+        scratched
+            .0
+            .apply(Damage::of(DamageKind::Brute, Units::whole(5)));
+        let crew = app
+            .world_mut()
+            .spawn((
+                scratched,
+                Bloodstream::default(),
+                Transform::default(),
+                CrewMember {
+                    name: "Barely Grazed".into(),
+                    role: "Cargo".into(),
+                },
+                crate::utility_ai::UtilityAgent::new(31, 0),
+                crate::utility_ai::NpcJobProfile::new(
+                    crate::utility_ai::JobDomain::Cargo,
+                    crate::utility_ai::NarrativeTier::Support,
+                    [crate::utility_ai::JobCapability::new("cargo.sort")],
+                ),
+            ))
+            .id();
+
+        app.update();
+
+        assert_eq!(
+            app.world()
+                .resource::<crate::utility_ai::IncidentLedger>()
+                .active_for(crew)
+                .count(),
+            0,
+            "a scrape must not summon a doctor, or Medical never stops moving",
+        );
+    }
+
+    /// `handle_crew_collapse` runs on `Changed<Body>`, so damage hovering on
+    /// the trigger would open and close a case every tick without the
+    /// recovery band. Falsified by making `recovered_from_injury` use
+    /// `NEEDS_TREATMENT` instead of `RECOVERED_ENOUGH`: the second incident
+    /// appears and the count reaches 2.
+    #[test]
+    fn damage_wobbling_across_the_threshold_opens_one_case() {
+        let mut app = collapse_app();
+        app.init_resource::<crate::utility_ai::IncidentLedger>();
+        let mut hurt = Body::default();
+        hurt.0.apply(Damage::of(DamageKind::Burn, Units::whole(32)));
+        let crew = app
+            .world_mut()
+            .spawn((
+                hurt,
+                Bloodstream::default(),
+                Transform::default(),
+                CrewMember {
+                    name: "Wobbler".into(),
+                    role: "Cargo".into(),
+                },
+                crate::utility_ai::UtilityAgent::new(37, 0),
+                crate::utility_ai::NpcJobProfile::new(
+                    crate::utility_ai::JobDomain::Cargo,
+                    crate::utility_ai::NarrativeTier::Support,
+                    [crate::utility_ai::JobCapability::new("cargo.sort")],
+                ),
+            ))
+            .id();
+        app.update();
+
+        // Dip just under the trigger and back over it, the way a body healing
+        // and taking another splash actually behaves.
+        for damage in [28, 33, 27, 34] {
+            app.world_mut()
+                .get_mut::<Body>(crew)
+                .unwrap()
+                .0
+                .damage
+                .burn = Units::whole(damage);
+            app.update();
+        }
+
+        assert_eq!(
+            app.world()
+                .resource::<crate::utility_ai::IncidentLedger>()
+                .active_for(crew)
+                .count(),
+            1,
+            "one injury is one case, however the damage number jitters",
+        );
+    }
+
+    /// Severity has to grade, or `medical_kind_priority` cannot send the medic
+    /// to the worse patient first. Falsified by restoring the `0.5` clamp
+    /// floor in `utility_casualty_severity`: both read 0.5 and the assert
+    /// fails on equality.
+    #[test]
+    fn a_walking_injury_ranks_below_a_collapse() {
+        let mut walking = Body::default();
+        walking
+            .0
+            .apply(Damage::of(DamageKind::Burn, Units::whole(35)));
+        let mut floored = Body::default();
+        floored
+            .0
+            .apply(Damage::of(DamageKind::Burn, Units::whole(140)));
+
+        assert!(
+            utility_casualty_severity(&walking).get() < utility_casualty_severity(&floored).get(),
+            "someone on their feet must not rank level with someone face-down",
+        );
+    }
+
+    /// A visitor who collapses is sent home by `route.leave()`. Widening the
+    /// gate must not start walking customers out of the bar over a burn.
+    #[test]
+    fn a_hurt_visitor_is_still_only_sent_home_by_a_real_collapse() {
+        let mut app = collapse_app();
+        let mut hurt = Body::default();
+        hurt.0.apply(Damage::of(DamageKind::Burn, Units::whole(60)));
+        let visitor = app
+            .world_mut()
+            .spawn((
+                hurt,
+                CrewMember {
+                    name: "Singed Customer".into(),
+                    role: "Visitor".into(),
+                },
+                CrewRoute::standing(),
+            ))
+            .id();
+
+        app.update();
+
+        assert_ne!(
+            app.world().get::<CrewRoute>(visitor).unwrap().phase,
+            CrewPhase::Leaving,
+            "a customer with a burn keeps drinking; only a collapse ends the visit",
+        );
     }
 
     #[test]

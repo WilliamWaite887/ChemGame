@@ -328,6 +328,30 @@ fn log_resolutions(
     }
 }
 
+/// One line per incident as it happens: what, where, to whom, how bad.
+/// Counting these per station day is how accident cadence is measured.
+fn log_incidents(
+    time: Res<Time>,
+    mut created: MessageReader<super::IncidentCreated>,
+    names: Query<&CrewMember>,
+    log: Option<Res<AiLog>>,
+) {
+    let Some(log) = log else {
+        created.clear();
+        return;
+    };
+    for incident in created.read() {
+        log.write(&format!(
+            "INCIDENT {:?} in {:?} to {} severity={:.2} at {:.0}s",
+            incident.kind,
+            incident.department,
+            name_of(&names, incident.subject),
+            incident.severity.get(),
+            time.elapsed_secs(),
+        ));
+    }
+}
+
 /// One line every [`SNAPSHOT_SECONDS`] describing the whole station.
 ///
 /// Answers the question a per-agent log cannot: did the station as a whole
@@ -337,6 +361,7 @@ fn log_station_snapshot(
     time: Res<Time>,
     board: Option<Res<JobBoard>>,
     incidents: Option<Res<super::IncidentLedger>>,
+    problems: Option<Res<super::DepartmentProblemDirector>>,
     controlled: Query<(&ControlOwner, Option<&CurrentAction>)>,
     bodies: Query<&Transform, With<CrewMember>>,
     log: Option<ResMut<AiLog>>,
@@ -439,12 +464,36 @@ fn log_station_snapshot(
         )
     };
 
+    // Session totals per department: accidents that happened, then each gate
+    // that stopped one. Whichever gate dominates is the one to tune.
+    let accidents = problems.map(|director| {
+        let mut per_domain: Vec<String> = JobDomain::ALL
+            .into_iter()
+            .filter_map(|domain| {
+                let (happened, missed) = director.outcomes(domain);
+                if happened == 0 && missed.is_empty() {
+                    return None;
+                }
+                let missed: Vec<String> = missed
+                    .iter()
+                    .map(|(reason, count)| format!("{reason:?}={count}"))
+                    .collect();
+                Some(format!("{domain:?} {happened} [{}]", missed.join(" ")))
+            })
+            .collect();
+        if per_domain.is_empty() {
+            per_domain.push("none".into());
+        }
+        per_domain.join("  ")
+    });
+
     log.write(&format!(
-        "STATION utility-controlled={utility} acting={acting} idle={} | crowding: {} | tickets(avail/claimed): {} | incidents(open/oldest): {}",
+        "STATION utility-controlled={utility} acting={acting} idle={} | crowding: {} | tickets(avail/claimed): {} | incidents(open/oldest): {} | accidents(happened [suppressed]): {}",
         utility.saturating_sub(acting),
         crowding,
         tickets.unwrap_or_else(|| "no board".into()),
         incidents.unwrap_or_else(|| "no ledger".into()),
+        accidents.unwrap_or_else(|| "no director".into()),
     ));
 }
 
@@ -455,7 +504,12 @@ pub(super) fn register(app: &mut App) {
     )
     .add_systems(
         Update,
-        (log_decisions, log_resolutions, log_station_snapshot)
+        (
+            log_decisions,
+            log_resolutions,
+            log_incidents,
+            log_station_snapshot,
+        )
             .chain()
             // After everything that could produce a decision or a resolution,
             // so a line never lands a frame before the thing it describes.

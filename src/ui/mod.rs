@@ -2265,6 +2265,26 @@ fn department_condition_strip(
                 TEXT_DIM,
             );
         }
+        // Shown before anything is donated too: "Burns: out" is exactly what
+        // tells a player what to make next.
+        for reading in status.aid.iter().flat_map(|aid| aid.stock.iter()) {
+            use crate::utility_ai::StockLevel;
+            fact_chip(
+                strip,
+                icons,
+                BookIcon::Inputs,
+                format!("{}: {}", reading.injury, reading.level.label()),
+                "Shelf stock",
+                "Doses on the department's shelf for this injury, counted from what \
+                 the labels say. Routine cases are treated from it without asking you; \
+                 severe ones still come to your counter.",
+                match reading.level {
+                    StockLevel::Stocked => GOOD_TEXT,
+                    StockLevel::Low => Color::srgb(0.92, 0.78, 0.36),
+                    StockLevel::Out => ERROR_TEXT,
+                },
+            );
+        }
     });
 }
 
@@ -10652,10 +10672,45 @@ mod tests {
                 department: Department::Medical,
                 state: Some(crate::utility_ai::AidState::Accepted),
                 claimed_label: Some("saline".into()),
+                stock: Vec::new(),
             }),
         })));
         assert!(visible.contains("Accepted"));
         assert!(visible.contains("saline"));
+    }
+
+    /// The shelf readiness the player stocks against must actually reach the
+    /// page, including when nothing has been donated yet — "Burns: out" is
+    /// the line that tells them what to make.
+    #[test]
+    fn medical_shelf_readiness_is_shown_per_injury_even_before_a_donation() {
+        use crate::utility_ai::{StockLevel, StockReading};
+        let visible = crew_menu_text(Some(FixtureStatus(DepartmentStatusSnapshot {
+            status: Some(crate::utility_ai::PublicDepartmentStatus {
+                department: Department::Medical,
+                condition: crate::utility_ai::DepartmentCondition::OnSchedule,
+                reason: crate::utility_ai::ConditionReason::WorkInProgress { count: 0 },
+                workers_present: 4,
+                workers_total: 4,
+            }),
+            aid: Some(crate::utility_ai::PublicAidStatus {
+                department: Department::Medical,
+                state: None,
+                claimed_label: None,
+                stock: vec![
+                    StockReading {
+                        injury: "Burns".into(),
+                        level: StockLevel::Stocked,
+                    },
+                    StockReading {
+                        injury: "Poison".into(),
+                        level: StockLevel::Out,
+                    },
+                ],
+            }),
+        })));
+        assert!(visible.contains("Burns: stocked"), "{visible}");
+        assert!(visible.contains("Poison: out"), "{visible}");
     }
 
     /// An app that can run `handle_panel_clicks`.

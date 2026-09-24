@@ -184,7 +184,7 @@ fn domain_order(domain: JobDomain) -> u8 {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProblemSuppression {
     UnconfiguredDomain,
     UnresolvedCap,
@@ -272,6 +272,10 @@ pub struct DepartmentProblemDirector {
     forced: HashMap<(JobDomain, String), u32>,
     pending: HashMap<u64, PendingProblemPermit>,
     next_permit: u64,
+    /// Every decision this session, per department: `None` is an accident that
+    /// happened, `Some` the reason one did not. Only read by the ailog, to
+    /// measure accident cadence and see which gate is holding it back.
+    outcomes: HashMap<(JobDomain, Option<ProblemSuppression>), u32>,
 }
 
 impl Default for DepartmentProblemDirector {
@@ -282,6 +286,7 @@ impl Default for DepartmentProblemDirector {
             forced: HashMap::new(),
             pending: HashMap::new(),
             next_permit: 1,
+            outcomes: HashMap::new(),
         }
     }
 }
@@ -333,9 +338,41 @@ impl DepartmentProblemDirector {
             .unwrap_or_default()
     }
 
+    /// This session's accident count and suppressions for one department,
+    /// suppressions sorted by reason so the log line is stable.
+    pub fn outcomes(&self, domain: JobDomain) -> (u32, Vec<(ProblemSuppression, u32)>) {
+        let mut happened = 0;
+        let mut missed = Vec::new();
+        for ((held, outcome), count) in &self.outcomes {
+            if *held != domain {
+                continue;
+            }
+            match outcome {
+                None => happened += count,
+                Some(reason) => missed.push((*reason, *count)),
+            }
+        }
+        missed.sort_by_key(|(reason, _)| format!("{reason:?}"));
+        (happened, missed)
+    }
+
     /// Applies shared policy and reserves capacity for one domain consequence.
     /// Stability is captured once and travels with a successful permit.
     pub fn request_permit(
+        &mut self,
+        candidate: DepartmentProblemCandidate,
+        stability: &crate::instability::StationStability,
+        incidents: &IncidentLedger,
+    ) -> ProblemPermitDecision {
+        let domain = candidate.domain;
+        let decision = self.decide_permit(candidate, stability, incidents);
+        if let ProblemPermitDecision::Suppressed(reason) = &decision {
+            *self.outcomes.entry((domain, Some(*reason))).or_default() += 1;
+        }
+        decision
+    }
+
+    fn decide_permit(
         &mut self,
         candidate: DepartmentProblemCandidate,
         stability: &crate::instability::StationStability,
@@ -467,6 +504,7 @@ impl DepartmentProblemDirector {
             .get_mut(&pending.domain)
             .expect("a pending permit retains its department policy");
         state.committed_this_shift = state.committed_this_shift.saturating_add(1);
+        *self.outcomes.entry((pending.domain, None)).or_default() += 1;
         state.domain_cooldown_remaining = state.policy.domain_cooldown;
         if state.policy.actor_cooldown > 0 {
             self.actor_cooldowns.insert(
@@ -518,7 +556,7 @@ pub struct IncidentRecord {
     pub status: IncidentStatus,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IncidentError {
     DuplicateActiveCase,
     CapacityReached,
@@ -917,6 +955,44 @@ mod tests {
             ProblemPermitDecision::Suppressed(ProblemSuppression::ShiftCap)
         ));
         assert_eq!(director.forced_count(JobDomain::Cargo, TEST_PROBLEM), 1);
+    }
+
+    #[test]
+    fn the_ailog_tally_counts_real_accidents_and_names_what_stopped_the_rest() {
+        let mut policy = test_policy();
+        policy.domain_cooldown = 0;
+        policy.actor_cooldown = 0;
+        policy.shift_cap = 1;
+        let mut director = DepartmentProblemDirector::default();
+        director.reset_domain(policy);
+        let ledger = IncidentLedger::default();
+        let stable = stability(100.0, crate::instability::StabilityBand::Stable);
+
+        director.force_next(JobDomain::Cargo, TEST_PROBLEM);
+        let ProblemPermitDecision::Permit(aborted) =
+            director.request_permit(candidate(Entity::from_bits(60)), &stable, &ledger)
+        else {
+            panic!("a forced outcome should receive a permit");
+        };
+        director.abort(aborted);
+        assert_eq!(
+            director.outcomes(JobDomain::Cargo),
+            (0, Vec::new()),
+            "an aborted permit is not an accident"
+        );
+
+        let ProblemPermitDecision::Permit(first) =
+            director.request_permit(candidate(Entity::from_bits(61)), &stable, &ledger)
+        else {
+            panic!("the forced outcome is still queued after an abort");
+        };
+        director.commit(first);
+        let _ = director.request_permit(candidate(Entity::from_bits(62)), &stable, &ledger);
+        assert_eq!(
+            director.outcomes(JobDomain::Cargo),
+            (1, vec![(ProblemSuppression::ShiftCap, 1)])
+        );
+        assert_eq!(director.outcomes(JobDomain::Botany), (0, Vec::new()));
     }
 
     #[test]

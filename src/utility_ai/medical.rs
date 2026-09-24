@@ -39,9 +39,14 @@ const MEDICAL_CORE: [&str; 2] = ["Dr. Vance", crate::social::OKONKWO];
 const MEDICAL_SUPPORT: [&str; 2] = crate::crew::fluff::MEDICAL_SUPPORT_NAMES;
 const MEDICAL_RESPONSE_CAPABILITY: &str = "medical.response";
 const MEDICAL_REQUEST_CAPABILITY: &str = "medical.request_treatment";
-const MEDICAL_CAPABILITIES: [&str; 3] = [
+/// Administering a dose from the shelf. Medical's own skill, deliberately not
+/// shared with the Cargo coworkers who may run a counter request: fetching a
+/// batch from Chemistry is an errand, dosing a patient is not.
+const MEDICAL_STOCK_CAPABILITY: &str = "medical.treat_from_stock";
+const MEDICAL_CAPABILITIES: [&str; 4] = [
     MEDICAL_RESPONSE_CAPABILITY,
     MEDICAL_REQUEST_CAPABILITY,
+    MEDICAL_STOCK_CAPABILITY,
     super::aid::assessment_capability(JobDomain::Medical),
 ];
 pub(super) const MEDICAL_ROSTER: DepartmentRoster = DepartmentRoster {
@@ -61,6 +66,7 @@ const TREATMENT_OBSERVATION_SECONDS: f32 = 45.0;
 const TREATMENT_ORDER_AMOUNT: i32 = 10;
 const TREATMENT_DOSE: i32 = 5;
 const MAX_TREATMENT_ATTEMPTS: u8 = 3;
+const STOCK_TREATMENT_SECONDS: f32 = 2.5;
 const TRANSPORT_REACH: f32 = 0.3;
 const TRANSPORT_INSTANCE_PREFIX: u64 = 0x4d45_4400_0000_0000;
 
@@ -241,7 +247,13 @@ struct PendingMedicalRequestStart {
 }
 
 pub(super) fn register(app: &mut App) {
-    app.init_resource::<MedicalCaseLedger>()
+    // `treat_from_stock` doses patients directly. Registering the message here
+    // too (it is idempotent) keeps the plugin standing on its own.
+    // Parse and validate `station.medical.ron` now, so a broken table stops the
+    // game at startup instead of leaving a casualty with nothing to ask for.
+    MedicalTreatments::authored();
+    app.add_message::<crate::chem_world::ChemicalExposure>()
+        .init_resource::<MedicalCaseLedger>()
         .add_systems(
             OnEnter(crate::AppState::Playing),
             reset_medical_response
@@ -297,7 +309,11 @@ pub(super) fn register(app: &mut App) {
         )
         .add_systems(
             Update,
-            (begin_medical_transport, capture_completed_treatment_request)
+            (
+                begin_medical_transport,
+                capture_completed_treatment_request,
+                treat_from_stock,
+            )
                 .chain()
                 .after(super::resolve_reference_actions)
                 .in_set(super::UtilityAiSet::Resolve)
@@ -443,7 +459,13 @@ fn open_cases_from_reports(
         // A report about someone who has since got up is stale, not a case.
         // The walk takes time, and a station that opened a case for every
         // recovered stumble would fill Medical with people who are fine.
-        if !body.0.collapsed && !blood.is_some_and(|blood| blood.0.incapacitated()) {
+        //
+        // "Got up" is the same question the collapse handler asks, so it uses
+        // the same predicate. Asking it as `!collapsed` here was the second
+        // half of the standing-casualty hole: a witness could cross the station
+        // to report a burned colleague and have the report thrown away on
+        // arrival because the victim was still on their feet.
+        if !crate::crew::wants_medical_attention(body, blood) {
             continue;
         }
         let kind = crate::crew::utility_casualty_kind(body, blood);
@@ -1252,13 +1274,265 @@ fn tick_inpatient_care(
     }
 }
 
-fn treatment_reagent(kind: IncidentKind) -> (&'static str, Route) {
-    match kind {
-        IncidentKind::Burn => ("kelotane", Route::Patched),
-        IncidentKind::BruteInjury => ("bicaridine", Route::Patched),
-        IncidentKind::Poisoning => ("dylovene", Route::Injected),
-        _ => ("inaprovaline", Route::Injected),
+/// The injuries a real accident can produce today, as `station.medical.ron`
+/// names them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+enum TreatedInjury {
+    Burn,
+    Trauma,
+    Poison,
+}
+
+impl TreatedInjury {
+    const ALL: [Self; 3] = [Self::Burn, Self::Trauma, Self::Poison];
+
+    fn of(kind: IncidentKind) -> Option<Self> {
+        match kind {
+            IncidentKind::Burn => Some(Self::Burn),
+            IncidentKind::BruteInjury => Some(Self::Trauma),
+            IncidentKind::Poisoning => Some(Self::Poison),
+            _ => None,
+        }
     }
+
+    /// The damage a treatment for this injury has to heal.
+    #[cfg(test)]
+    fn damage(self) -> chem_sim::DamageKind {
+        match self {
+            Self::Burn => chem_sim::DamageKind::Burn,
+            Self::Trauma => chem_sim::DamageKind::Brute,
+            Self::Poison => chem_sim::DamageKind::Toxin,
+        }
+    }
+}
+
+/// One thing Medical may ask Chemistry for. See `station.medical.ron`.
+#[derive(Clone, Debug, serde::Deserialize)]
+struct TreatmentTier {
+    reagent: String,
+    amount: i32,
+    #[serde(default)]
+    min_severity: f32,
+    #[serde(default)]
+    minimum_successes: u32,
+    #[serde(default)]
+    minimum_recipes_known: usize,
+    #[serde(default)]
+    exact: bool,
+    #[serde(default)]
+    minimum_purity: f32,
+    /// Multiplies the request's patience. A 95% synthesis through the
+    /// analyzer takes far longer than a starting recipe, and the fabricated
+    /// orders these tiers replaced already carried these same scales.
+    #[serde(default = "one")]
+    patience_scale: f32,
+    plea: String,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+/// How long a grounded request waits at the counter, before its tier's scale.
+/// Inside the ordinary orders' authored 135-230 s range.
+const TREATMENT_PATIENCE_SECONDS: f32 = 180.0;
+
+/// A read-only view of one grounded tier, for the order-pool content tests:
+/// medical demand is now split between `station.orders.ron` and
+/// `station.medical.ron`, and a test of "what the station asks for" has to
+/// see both halves.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct GroundedTreatment {
+    /// The forecast theme this injury answers to: burns, trauma, poison.
+    pub theme: &'static str,
+    pub reagent: String,
+    pub minimum_successes: u32,
+    pub minimum_recipes_known: usize,
+    pub exact: bool,
+    pub minimum_purity: f32,
+    pub amount: i32,
+    pub patience_scale: f32,
+}
+
+#[cfg(test)]
+pub(crate) fn grounded_treatments() -> Vec<GroundedTreatment> {
+    MedicalTreatments::authored()
+        .injuries
+        .iter()
+        .flat_map(|entry| {
+            let theme = match entry.injury {
+                TreatedInjury::Burn => "burns",
+                TreatedInjury::Trauma => "trauma",
+                TreatedInjury::Poison => "poison",
+            };
+            entry.tiers.iter().map(move |tier| GroundedTreatment {
+                theme,
+                reagent: tier.reagent.clone(),
+                minimum_successes: tier.minimum_successes,
+                minimum_recipes_known: tier.minimum_recipes_known,
+                exact: tier.exact,
+                minimum_purity: tier.minimum_purity,
+                amount: tier.amount,
+                patience_scale: tier.patience_scale,
+            })
+        })
+        .collect()
+}
+
+impl TreatmentTier {
+    /// A tier that asks for nothing in particular can come off the shelf. One
+    /// that names an exact reagent or a purity is made to spec at the counter.
+    fn shelf_may_serve(&self) -> bool {
+        !self.exact && self.minimum_purity <= 0.0
+    }
+
+    fn plea_for(&self, patient: &str) -> String {
+        self.plea.replace("{patient}", patient)
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+struct InjuryTreatment {
+    injury: TreatedInjury,
+    route: Route,
+    tiers: Vec<TreatmentTier>,
+}
+
+/// What Medical asks Chemistry for, per injury — `station.medical.ron`.
+#[derive(Clone, Debug, serde::Deserialize)]
+struct MedicalTreatments {
+    injuries: Vec<InjuryTreatment>,
+}
+
+impl MedicalTreatments {
+    /// Parsed once, validated, and cached. Embedded, so a broken file is a
+    /// startup failure rather than a medic asking for nothing.
+    fn authored() -> &'static Self {
+        static AUTHORED: std::sync::OnceLock<MedicalTreatments> = std::sync::OnceLock::new();
+        AUTHORED.get_or_init(|| {
+            let table: MedicalTreatments =
+                ron::from_str(include_str!("../../assets/data/station.medical.ron"))
+                    .expect("station.medical.ron is valid RON");
+            table
+                .validate()
+                .expect("station.medical.ron must describe treatable injuries");
+            table
+        })
+    }
+
+    /// Structure only; whether each reagent exists and heals the right damage
+    /// needs the chemistry data, and is pinned by a test instead.
+    fn validate(&self) -> Result<(), String> {
+        for injury in TreatedInjury::ALL {
+            let count = self.injuries.iter().filter(|entry| entry.injury == injury).count();
+            if count != 1 {
+                return Err(format!("{injury:?} is listed {count} times, not once"));
+            }
+        }
+        for entry in &self.injuries {
+            let Some(first) = entry.tiers.first() else {
+                return Err(format!("{:?} has no tiers", entry.injury));
+            };
+            if first.min_severity > 0.0
+                || first.minimum_successes > 0
+                || first.minimum_recipes_known > 0
+            {
+                return Err(format!(
+                    "{:?}'s first tier is gated; it is the fallback every casualty must reach",
+                    entry.injury
+                ));
+            }
+            let mut previous = 0.0;
+            for tier in &entry.tiers {
+                if !(0.0..=1.0).contains(&tier.min_severity) || tier.min_severity < previous {
+                    return Err(format!(
+                        "{}: min_severity must be within 0..1 and never decrease",
+                        tier.reagent
+                    ));
+                }
+                previous = tier.min_severity;
+                if tier.amount <= 0 || !(0.0..=1.0).contains(&tier.minimum_purity) {
+                    return Err(format!("{}: bad amount or purity", tier.reagent));
+                }
+                if !tier.plea.contains("{patient}") {
+                    return Err(format!("{}: the plea must name the patient", tier.reagent));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn injury(&self, kind: IncidentKind) -> Option<&InjuryTreatment> {
+        let injury = TreatedInjury::of(kind)?;
+        self.injuries.iter().find(|entry| entry.injury == injury)
+    }
+
+    /// The most serious tier this case and this career warrant.
+    ///
+    /// Walks the authored list and keeps the last tier the patient is hurt
+    /// enough for, the career has earned, and the chemist can make — so a late
+    /// career's severe burn asks for Lenturi while an early one's asks for
+    /// kelotane. Falls back to the first tier, ungated by construction: a real
+    /// casualty always produces a request.
+    fn tier_for(
+        &self,
+        kind: IncidentKind,
+        severity: f32,
+        succeeded: u32,
+        recipes_known: usize,
+        makeable: impl Fn(&str) -> bool,
+    ) -> Option<&TreatmentTier> {
+        let entry = self.injury(kind)?;
+        entry
+            .tiers
+            .iter()
+            .filter(|tier| {
+                severity >= tier.min_severity
+                    && succeeded >= tier.minimum_successes
+                    && recipes_known >= tier.minimum_recipes_known
+                    && makeable(&tier.reagent)
+            })
+            .last()
+            .or_else(|| entry.tiers.first())
+    }
+}
+
+/// The tier for one case, read against the live career.
+///
+/// Without a `Shift` or `Knowledge` (headless tests) the career counts as new
+/// and everything as makeable, so only severity and the ungated tiers decide.
+fn chosen_tier(
+    case: &MedicalCase,
+    shift: Option<&crate::orders::Shift>,
+    knowledge: Option<&crate::knowledge::Knowledge>,
+    db: Option<&crate::chem_data::ChemDb>,
+) -> Option<&'static TreatmentTier> {
+    let makeable = knowledge
+        .zip(db)
+        .map(|(knowledge, db)| knowledge.available_reagents(db));
+    MedicalTreatments::authored().tier_for(
+        case.kind,
+        case.severity.get(),
+        shift.map_or(0, |shift| shift.succeeded),
+        knowledge.map_or(0, crate::knowledge::Knowledge::known_count),
+        |reagent| {
+            makeable.as_ref().zip(db).is_none_or(|(makeable, db)| {
+                db.reagents
+                    .id_of(reagent)
+                    .is_some_and(|id| makeable.contains(&id))
+            })
+        },
+    )
+}
+
+/// The reference treatment for an injury — its first tier — and how it is
+/// given. What shelf stock is matched against, by category.
+fn treatment_reagent(kind: IncidentKind) -> (&'static str, Route) {
+    MedicalTreatments::authored()
+        .injury(kind)
+        .map(|entry| (entry.tiers[0].reagent.as_str(), entry.route))
+        .unwrap_or(("inaprovaline", Route::Injected))
 }
 
 fn treatment_damage(kind: IncidentKind, body: &crate::body::Body) -> Units {
@@ -1270,15 +1544,204 @@ fn treatment_damage(kind: IncidentKind, body: &crate::body::Body) -> Units {
     }
 }
 
+/// Whether a reagent named on a label treats this kind of injury.
+///
+/// Reads the **label**, never the contents — staff choose stock by what is
+/// written on the bottle, exactly as they judge a donation. A bottle labelled
+/// kelotane that holds something else is picked for a burn anyway, and the
+/// chemistry decides what happens next. Any reagent in the same category as
+/// the reference treatment qualifies, the same leniency a counter order grades
+/// with.
+pub(super) fn label_treats(
+    db: &crate::chem_data::ChemDb,
+    label: &str,
+    kind: IncidentKind,
+) -> bool {
+    let Some(reference) = db.reagents.id_of(treatment_reagent(kind).0) else {
+        return false;
+    };
+    let Some(category) = crate::orders::reference_category(db, reference) else {
+        return false;
+    };
+    let label = label.to_lowercase();
+    db.reagents.iter().any(|reagent| {
+        (label.contains(&reagent.name.to_lowercase())
+            || label.contains(&reagent.key.to_lowercase()))
+            && reagent.categories.contains(&category)
+    })
+}
+
+/// The oldest bottle on Medical's shelf whose label treats this injury.
+///
+/// Unlabelled stock never qualifies: staff do not dose a patient from a bottle
+/// when they cannot say what is in it.
+fn shelf_dose_for(
+    intakes: &super::aid::AidIntakes,
+    db: &crate::chem_data::ChemDb,
+    kind: IncidentKind,
+) -> Option<super::aid::AidBatchId> {
+    intakes
+        .shelf(JobDomain::Medical)
+        .find(|batch| {
+            !batch.contents.is_empty()
+                && batch
+                    .provenance
+                    .claimed_label
+                    .as_deref()
+                    .is_some_and(|label| label_treats(db, label, kind))
+        })
+        .map(|batch| batch.id)
+}
+
+/// The injuries Medical treats from its shelf, with the name the Crew menu
+/// shows. Only kinds a real accident can produce belong here — the page must
+/// never offer readiness for an injury the station cannot cause.
+const SHELF_INJURIES: [(IncidentKind, &str); 3] = [
+    (IncidentKind::Burn, "Burns"),
+    (IncidentKind::BruteInjury, "Trauma"),
+    (IncidentKind::Poisoning, "Poison"),
+];
+
+/// How ready the shelf is for each injury, counted the way a medic reaches for
+/// stock: by label, in whole doses. Shares [`label_treats`] and the dose size
+/// with [`treat_from_stock`] so the menu can never promise a dose the medics
+/// would not actually find.
+pub(super) fn shelf_readiness(
+    intakes: &super::aid::AidIntakes,
+    db: &crate::chem_data::ChemDb,
+) -> Vec<super::aid::StockReading> {
+    SHELF_INJURIES
+        .iter()
+        .map(|(kind, name)| {
+            let doses: u32 = intakes
+                .shelf(JobDomain::Medical)
+                .filter(|batch| {
+                    batch
+                        .provenance
+                        .claimed_label
+                        .as_deref()
+                        .is_some_and(|label| label_treats(db, label, *kind))
+                })
+                // Rounded up: a medic draws until the bottle is empty, so a
+                // 14u bottle is three draws (5, 5, 4), not two.
+                .map(|batch| {
+                    (batch.contents.total_volume().as_f32() / TREATMENT_DOSE as f32).ceil() as u32
+                })
+                .sum();
+            super::aid::StockReading {
+                injury: (*name).to_string(),
+                level: super::aid::StockLevel::from_doses(doses),
+            }
+        })
+        .collect()
+}
+
+/// Whether this case is routine enough to treat from the shelf at all.
+///
+/// Routine means the tier this case would ask for names nothing exact: any
+/// burn treatment will do, so a labelled bottle of one is enough. A case whose
+/// tier names a reagent or a purity needs a batch made for it, however much
+/// else is on the shelf.
+fn stock_can_treat(
+    case: &MedicalCase,
+    shift: Option<&crate::orders::Shift>,
+    knowledge: Option<&crate::knowledge::Knowledge>,
+    db: Option<&crate::chem_data::ChemDb>,
+) -> bool {
+    chosen_tier(case, shift, knowledge, db).is_some_and(TreatmentTier::shelf_may_serve)
+}
+
+fn stock_ticket_id(case: MedicalCaseId) -> JobTicketId {
+    JobTicketId(stable_text_key(&format!(
+        "medical.treat_from_stock.{}",
+        case.0
+    )))
+}
+
+/// Publishes the work of treating a case: a medic dosing the patient from the
+/// shelf when the shelf can cover it, otherwise a request to Chemistry.
+///
+/// The shelf is checked *first*. That is the point of stocking Medical — a
+/// player who keeps it supplied sees routine casualties handled without a
+/// counter visit, and only severe cases, or ones the shelf has nothing for,
+/// reach them.
 fn publish_treatment_request_jobs(
     time: Res<Time>,
     cases: Res<MedicalCaseLedger>,
     mut board: ResMut<JobBoard>,
+    intakes: Option<Res<super::aid::AidIntakes>>,
+    db: Option<Res<crate::chem_data::ChemDb>>,
+    shift: Option<Res<crate::orders::Shift>>,
+    knowledge: Option<Res<crate::knowledge::Knowledge>>,
 ) {
     let now = time.elapsed_secs();
-    for case in cases.active().filter(|case| {
-        case.status == MedicalCaseStatus::NeedsTreatment && now >= case.next_request_at
-    }) {
+    for case in cases.iter() {
+        let stock_ticket = stock_ticket_id(case.id);
+        let from_stock = case.status == MedicalCaseStatus::NeedsTreatment
+            && stock_can_treat(case, shift.as_deref(), knowledge.as_deref(), db.as_deref())
+            && intakes
+                .as_deref()
+                .zip(db.as_deref())
+                .is_some_and(|(intakes, db)| shelf_dose_for(intakes, db, case.kind).is_some());
+        // Withdraw shelf work nobody has started once it no longer applies —
+        // the shelf ran dry or the case moved on. A medic already walking over
+        // keeps their claim and finds out at the bedside.
+        if !from_stock
+            && board
+                .ticket(stock_ticket)
+                .is_some_and(|ticket| ticket.state == JobTicketState::Available)
+        {
+            board.cancel(stock_ticket);
+        }
+        if case.status != MedicalCaseStatus::NeedsTreatment || now < case.next_request_at {
+            continue;
+        }
+        if from_stock {
+            // Stock arrived after the counter request was posted. Switch to
+            // the shelf if nobody has set off for Chemistry yet; if someone
+            // has, let that errand finish rather than yank them back.
+            match board.ticket(case.request_ticket).map(|ticket| ticket.state) {
+                Some(JobTicketState::Available) => {
+                    board.cancel(case.request_ticket);
+                }
+                Some(_) => continue,
+                None => {}
+            }
+            if board.ticket(stock_ticket).is_none() {
+                board
+                    .publish(JobTicket {
+                        id: stock_ticket,
+                        domain: JobDomain::Medical,
+                        kind: format!("medical.treat_from_stock.{}", case.id.0),
+                        // Admission leaves the patient standing at the bed's
+                        // floor spot, so the body itself is a reachable target;
+                        // the kernel budgets body clearance for it.
+                        target: ActionTarget::Entity(case.patient),
+                        subject: None,
+                        reservation: ReservationKey(format!(
+                            "medical.treat_from_stock.{}",
+                            case.id.0
+                        )),
+                        reservation_capacity: 1,
+                        bucket: UtilityBucket::Important,
+                        urgency: Normalized::new(0.75 + case.severity.get() * 0.2)
+                            .expect("stock-treatment urgency is normalized"),
+                        required_capability: JobCapability::new(MEDICAL_STOCK_CAPABILITY),
+                        created_at: now,
+                        deadline: None,
+                        risk: Normalized::ZERO,
+                        perform_seconds: STOCK_TREATMENT_SECONDS,
+                        state: JobTicketState::Available,
+                    })
+                    .expect("the stock ticket id was just checked");
+            }
+            continue;
+        }
+        // A medic is already on their way with a dose. Sending somebody to the
+        // counter as well would make the player brew for a solved case.
+        if board.ticket(stock_ticket).is_some() {
+            continue;
+        }
         if board.ticket(case.request_ticket).is_some() {
             continue;
         }
@@ -1303,6 +1766,111 @@ fn publish_treatment_request_jobs(
                 state: JobTicketState::Available,
             })
             .expect("a Medical case publishes at most one treatment-request ticket");
+    }
+}
+
+/// A medic who reached the bedside doses the patient from the shelf.
+///
+/// The bottle is chosen *here*, at the bedside, not when the ticket was
+/// published: two medics can set off for two patients on the strength of one
+/// last dose, and only the first to arrive gets it. The second finds nothing,
+/// the case stays `NeedsTreatment`, and the next publish sends it to the
+/// counter. No reservation is needed because resolution is one system.
+///
+/// The dose goes through [`crate::orders::administer_dose`], the same judgement
+/// a counter delivery gets, and the case moves on through
+/// [`record_treatment_outcome`], the same rules. A bottle that fails its
+/// patient is thrown out so nobody reaches for it again, and the dose's harm is
+/// attributed to whoever donated it — staff acted on their label.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn treat_from_stock(
+    time: Res<Time>,
+    mut completed: MessageReader<UtilityActionResolved>,
+    mut board: ResMut<JobBoard>,
+    mut cases: ResMut<MedicalCaseLedger>,
+    intakes: Option<ResMut<super::aid::AidIntakes>>,
+    db: Option<Res<crate::chem_data::ChemDb>>,
+    mut exposures: MessageWriter<crate::chem_world::ChemicalExposure>,
+    mut patients: Query<
+        (&mut crate::body::Body, &mut crate::body::Bloodstream),
+        With<MedicalPatient>,
+    >,
+    chemists: Query<(), With<crate::player::Chemist>>,
+) {
+    let (Some(mut intakes), Some(db)) = (intakes, db) else {
+        return;
+    };
+    for result in completed.read() {
+        if result.key.action != UtilityActionId::PerformJob
+            || result.result != ActionResult::Completed
+        {
+            continue;
+        }
+        let ticket_id = JobTicketId(result.key.target_key);
+        let ours = board.ticket(ticket_id).is_some_and(|ticket| {
+            ticket.required_capability == JobCapability::new(MEDICAL_STOCK_CAPABILITY)
+                && ticket.state == JobTicketState::Completed(result.claim)
+        });
+        if !ours {
+            continue;
+        }
+        let _ = board.take_completed(ticket_id, result.claim);
+
+        let Some(case) = cases
+            .iter()
+            .find(|case| stock_ticket_id(case.id) == ticket_id)
+            .cloned()
+        else {
+            continue;
+        };
+        if case.status != MedicalCaseStatus::NeedsTreatment {
+            continue;
+        }
+        let Some(batch) = shelf_dose_for(&intakes, &db, case.kind) else {
+            continue;
+        };
+        let Ok((mut body, mut blood)) = patients.get_mut(case.patient) else {
+            continue;
+        };
+        // Only a donor still in the game can answer for a bad bottle. After a
+        // reload the recorded entity is a placeholder, and blaming whoever
+        // reused that id would be worse than blaming nobody.
+        let supplier = intakes
+            .get(batch)
+            .map(|batch| batch.provenance.contributor)
+            .filter(|contributor| chemists.contains(*contributor));
+        let Ok(dose) = intakes.take_dose(batch, Units::whole(TREATMENT_DOSE)) else {
+            continue;
+        };
+        let (_, route) = treatment_reagent(case.kind);
+        let outcome = crate::orders::administer_dose(
+            dose,
+            route,
+            supplier,
+            case.patient,
+            true,
+            &mut body,
+            &mut blood,
+            &db,
+            &mut exposures,
+        );
+        if !outcome.is_clean_help() {
+            // Already `Used` if that was the last of it, which is fine.
+            let _ = intakes.advance(batch, super::aid::AidState::Disposed);
+        }
+        let baseline = Some(treatment_damage(case.kind, &body));
+        let active_case = cases
+            .cases
+            .get_mut(&case.id)
+            .expect("the stock-treated case still exists");
+        active_case.treatment_attempts = active_case.treatment_attempts.saturating_add(1);
+        record_treatment_outcome(
+            active_case,
+            result.agent,
+            outcome.is_clean_help(),
+            baseline,
+            time.elapsed_secs(),
+        );
     }
 }
 
@@ -1364,6 +1932,8 @@ fn start_pending_medical_requests(
     mut residents: AvailableResidents,
     starts: Query<(Entity, &PendingMedicalRequestStart), Without<CurrentAction>>,
     patients: Query<(&Transform, &CrewMember), With<MedicalPatient>>,
+    shift: Option<Res<crate::orders::Shift>>,
+    knowledge: Option<Res<crate::knowledge::Knowledge>>,
 ) {
     for (selected_requester, start) in &starts {
         let Some(case) = cases.get(start.case).cloned() else {
@@ -1434,18 +2004,41 @@ fn start_pending_medical_requests(
             continue;
         }
 
-        let (reagent, route) = treatment_reagent(case.kind);
-        let order = Order {
-            reagent: db.reagent(reagent),
-            specific: false,
-            minimum_purity: 0.8,
-            amount: Units::whole(TREATMENT_ORDER_AMOUNT),
-            plea: format!(
-                "{} needs treatment in Medical. I will carry it back and use it on them.",
-                patient_member.name
-            ),
-            patience: 180.0,
-            waited: 0.0,
+        // What to ask for comes from `station.medical.ron`: the most serious
+        // tier this patient's injury and this career warrant. The request is
+        // grounded twice over — a real casualty, and a plea that names them.
+        let (_, route) = treatment_reagent(case.kind);
+        let order = match chosen_tier(&case, shift.as_deref(), knowledge.as_deref(), Some(&db)) {
+            Some(tier) => {
+                let reagent = db.reagent(&tier.reagent);
+                Order {
+                    reagent,
+                    specific: tier.exact,
+                    minimum_purity: tier.minimum_purity,
+                    amount: crate::orders::deliverable_amount(
+                        &db,
+                        reagent,
+                        Units::whole(tier.amount),
+                    ),
+                    plea: tier.plea_for(&patient_member.name),
+                    patience: TREATMENT_PATIENCE_SECONDS * tier.patience_scale.max(0.25),
+                    waited: 0.0,
+                }
+            }
+            // Only reachable for an injury kind the table does not cover,
+            // which `medical_incident` already keeps out of this path.
+            None => Order {
+                reagent: db.reagent(treatment_reagent(case.kind).0),
+                specific: false,
+                minimum_purity: 0.0,
+                amount: Units::whole(TREATMENT_ORDER_AMOUNT),
+                plea: format!(
+                    "{} needs treatment in Medical. I will carry it back and use it on them.",
+                    patient_member.name
+                ),
+                patience: 180.0,
+                waited: 0.0,
+            },
         };
         commands.entity(selected_requester).insert((
             PendingOrder::new(order, context),
@@ -1525,18 +2118,38 @@ fn observe_treatment_fulfillments(
             .cases
             .get_mut(&case_id)
             .expect("the treatment case still exists");
-        if clean_helpful_application {
-            active_case.status = MedicalCaseStatus::RecoveringFromTreatment {
-                requester: report.carrier,
-            };
-            active_case.treatment_baseline_damage = baseline;
-            active_case.treatment_observation_elapsed = 0.0;
-        } else if active_case.treatment_attempts >= MAX_TREATMENT_ATTEMPTS {
-            active_case.status = MedicalCaseStatus::Escalated;
-        } else {
-            active_case.status = MedicalCaseStatus::NeedsTreatment;
-            active_case.next_request_at = time.elapsed_secs() + TREATMENT_REQUEST_RETRY_SECONDS;
-        }
+        record_treatment_outcome(
+            active_case,
+            report.carrier,
+            clean_helpful_application,
+            baseline,
+            time.elapsed_secs(),
+        );
+    }
+}
+
+/// Moves a case on after one treatment attempt, however it was administered.
+///
+/// Shared by the counter delivery and the Medical shelf so both obey the same
+/// rules: a clean, helpful dose starts the observation window (the case only
+/// resolves once the damage actually falls), anything else retries, and the
+/// attempt cap escalates rather than looping forever.
+fn record_treatment_outcome(
+    case: &mut MedicalCase,
+    carrier: Entity,
+    clean_helpful_application: bool,
+    baseline: Option<Units>,
+    now: f32,
+) {
+    if clean_helpful_application {
+        case.status = MedicalCaseStatus::RecoveringFromTreatment { requester: carrier };
+        case.treatment_baseline_damage = baseline;
+        case.treatment_observation_elapsed = 0.0;
+    } else if case.treatment_attempts >= MAX_TREATMENT_ATTEMPTS {
+        case.status = MedicalCaseStatus::Escalated;
+    } else {
+        case.status = MedicalCaseStatus::NeedsTreatment;
+        case.next_request_at = now + TREATMENT_REQUEST_RETRY_SECONDS;
     }
 }
 
@@ -1705,6 +2318,7 @@ fn repair_interrupted_medical_cases(
             }
             board.cancel(snapshot.response_ticket);
             board.cancel(snapshot.request_ticket);
+            board.cancel(stock_ticket_id(snapshot.id));
             resolve_case_incidents(&snapshot, &mut incidents, &mut resolved);
             if let Ok(mut source) = commands.get_entity(snapshot.source_entity) {
                 source.despawn();
@@ -2349,6 +2963,11 @@ mod tests {
             .expect("the Cargo coworker should enter the normal conversation queue");
         assert_eq!(pending.context.source, RequestSource::MedicalCase);
         assert!(pending.order.plea.contains("Miner Sato"));
+        // A 0.65 burn on a new career asks for the deep-burn tier by name,
+        // from `station.medical.ron`, not a hardcoded kelotane.
+        let db = app.world().resource::<crate::chem_data::ChemDb>();
+        assert_eq!(pending.order.reagent, db.reagent("dermaline"));
+        assert!(!pending.order.specific, "an ungated tier is not an exact order");
         let use_context = app.world().get::<OrderUse>(requester).unwrap();
         assert_eq!(use_context.beneficiary, patient);
         assert_eq!(use_context.source, Some(source));
@@ -3587,5 +4206,532 @@ mod tests {
                 .knows_about(patient, now),
             "a body still lying in plain sight must be visible to whoever walks in"
         );
+    }
+
+    // ---- What a real casualty asks Chemistry for (`station.medical.ron`) ----
+
+    fn chemistry() -> chem_sim::ChemData {
+        chem_sim::ChemData::from_ron(
+            include_str!("../../assets/data/chem.reagents.ron"),
+            include_str!("../../assets/data/chem.reactions.ron"),
+        )
+        .unwrap()
+    }
+
+    /// A medic must never carry back a batch that cannot help. Every tier
+    /// names a reagent that exists and heals the damage of the injury it is
+    /// listed under. Falsified by listing, say, antihol under Burn.
+    #[test]
+    fn every_tier_heals_the_injury_it_is_listed_under() {
+        let chemistry = chemistry();
+        for entry in &MedicalTreatments::authored().injuries {
+            let damage = entry.injury.damage();
+            for tier in &entry.tiers {
+                let id = chemistry
+                    .reagents
+                    .id_of(&tier.reagent)
+                    .unwrap_or_else(|| panic!("{} is not a reagent", tier.reagent));
+                let heals = chemistry.reagents.get(id).effects.iter().any(|effect| {
+                    matches!(effect, chem_sim::ReagentEffect::Heal(kind, amount)
+                        if *kind == damage && amount.is_positive())
+                });
+                assert!(
+                    heals,
+                    "{} is a {:?} tier but does not heal {damage:?}",
+                    tier.reagent, entry.injury
+                );
+            }
+        }
+    }
+
+    /// The tier follows the patient and the career: a mild burn early on asks
+    /// for kelotane, a deep one for dermaline, and the same deep burn late in a
+    /// career for the mastery batch. A tier the chemist cannot make is passed
+    /// over for the best one they can.
+    ///
+    /// Falsified by returning the first tier always (the career never
+    /// matters), or by ignoring `makeable` (the last case asks for Lenturi).
+    #[test]
+    fn the_tier_follows_the_injury_and_the_career() {
+        let table = MedicalTreatments::authored();
+        let everything = |_: &str| true;
+        let tier = |severity, succeeded, recipes, makeable: &dyn Fn(&str) -> bool| {
+            table
+                .tier_for(IncidentKind::Burn, severity, succeeded, recipes, makeable)
+                .unwrap()
+                .reagent
+                .clone()
+        };
+        assert_eq!(tier(0.2, 0, 0, &everything), "kelotane");
+        assert_eq!(tier(0.9, 0, 0, &everything), "dermaline");
+        assert_eq!(tier(0.9, 60, 24, &everything), "lenturi");
+        assert_eq!(
+            tier(0.9, 60, 24, &|reagent: &str| reagent != "lenturi"),
+            "rezadone",
+            "a tier the chemist cannot make yet is passed over",
+        );
+    }
+
+    /// A real casualty always produces a request, even one the chemist cannot
+    /// make anything for yet: the first tier, ungated by construction.
+    #[test]
+    fn a_casualty_nobody_can_treat_yet_still_asks_for_the_first_tier() {
+        let asked = MedicalTreatments::authored()
+            .tier_for(IncidentKind::Poisoning, 1.0, 999, 999, |_| false)
+            .unwrap();
+        assert_eq!(asked.reagent, "dylovene");
+    }
+
+    /// The loaded table passes its own validation, and the validation
+    /// actually refuses something — a gated first tier would leave early
+    /// casualties with no request at all.
+    #[test]
+    fn a_gated_first_tier_is_refused_at_startup() {
+        assert!(MedicalTreatments::authored().validate().is_ok());
+        let mut broken = MedicalTreatments::authored().clone();
+        broken.injuries[0].tiers[0].minimum_successes = 5;
+        assert!(broken.validate().is_err());
+    }
+
+    // ---- Treating from Medical's shelf -------------------------------------
+
+    fn stock_app() -> App {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<MedicalCaseLedger>()
+            .init_resource::<JobBoard>()
+            .init_resource::<super::super::aid::AidIntakes>()
+            .add_message::<UtilityActionResolved>()
+            .add_message::<crate::chem_world::ChemicalExposure>()
+            .insert_resource(crate::chem_data::ChemDb(
+                chem_sim::ChemData::from_ron(
+                    include_str!("../../assets/data/chem.reagents.ron"),
+                    include_str!("../../assets/data/chem.reactions.ron"),
+                )
+                .unwrap(),
+            ))
+            .add_systems(
+                Update,
+                (publish_treatment_request_jobs, treat_from_stock).chain(),
+            );
+        app
+    }
+
+    /// An admitted, burned patient whose case is waiting on treatment.
+    fn burned_patient(app: &mut App, case: u64, severity: f32) -> Entity {
+        let mut body = Body::default();
+        body.0.damage.burn = Units::whole(40);
+        let patient = app
+            .world_mut()
+            .spawn((
+                CrewMember {
+                    name: format!("Patient {case}"),
+                    role: "Cargo".into(),
+                },
+                Transform::from_xyz(3.0, crate::crew::BODY_OFFSET, 0.0),
+                body,
+                Bloodstream::default(),
+                MedicalPatient {
+                    case: MedicalCaseId(case),
+                },
+            ))
+            .id();
+        let source = app
+            .world_mut()
+            .spawn(MedicalCaseSource(MedicalCaseId(case)))
+            .id();
+        app.world_mut().resource_mut::<MedicalCaseLedger>().cases.insert(
+            MedicalCaseId(case),
+            MedicalCase {
+                id: MedicalCaseId(case),
+                incident: super::super::IncidentId(case),
+                related_incidents: Vec::new(),
+                patient,
+                kind: IncidentKind::Burn,
+                severity: Normalized::new(severity).unwrap(),
+                opened_at: 0.0,
+                response_ticket: JobTicketId(case * 10),
+                request_ticket: JobTicketId(case * 10 + 1),
+                status: MedicalCaseStatus::NeedsTreatment,
+                source_entity: source,
+                bed_claim: None,
+                next_request_at: 0.0,
+                treatment_attempts: 0,
+                treatment_observation_elapsed: 0.0,
+                treatment_baseline_damage: None,
+            },
+        );
+        patient
+    }
+
+    /// Puts a bottle on Medical's shelf the way the live aid chain does:
+    /// offered, accepted, paid, shelved.
+    fn shelve(app: &mut App, label: Option<&str>, reagent: &str, units: i32) {
+        let id = app
+            .world()
+            .resource::<crate::chem_data::ChemDb>()
+            .reagents
+            .id_of(reagent)
+            .unwrap();
+        let mut contents = chem_sim::Solution::unbounded();
+        let _ = contents.add(id, Units::whole(units));
+        let mut intakes = app
+            .world_mut()
+            .resource_mut::<super::super::aid::AidIntakes>();
+        let batch = intakes
+            .offer(
+                JobDomain::Medical,
+                super::super::aid::AidProvenance {
+                    contributor: Entity::from_bits(1),
+                    claimed_label: label.map(str::to_string),
+                    offered_at: 0.0,
+                    domain: JobDomain::Medical,
+                },
+                contents,
+            )
+            .unwrap();
+        intakes.assess(batch, Ok(())).unwrap();
+        intakes.claim_payout(batch).unwrap();
+        intakes.shelve_settled();
+    }
+
+    /// Stands in for the kernel: a medic claimed the ticket, walked to the
+    /// bedside and performed.
+    fn medic_finishes(app: &mut App, ticket: JobTicketId, medic: Entity) {
+        let claim = ReservationOwner {
+            agent: medic,
+            action_instance: ticket.0,
+        };
+        let mut board = app.world_mut().resource_mut::<JobBoard>();
+        board.claim(ticket, claim).expect("the ticket was available");
+        board
+            .resolve(ticket, claim, ActionResult::Completed)
+            .unwrap();
+        app.world_mut().write_message(UtilityActionResolved {
+            agent: medic,
+            key: super::super::ActionKey {
+                action: UtilityActionId::PerformJob,
+                target_key: ticket.0,
+            },
+            claim,
+            result: ActionResult::Completed,
+        });
+        app.update();
+    }
+
+    fn case_status(app: &App, case: u64) -> MedicalCaseStatus {
+        app.world()
+            .resource::<MedicalCaseLedger>()
+            .get(MedicalCaseId(case))
+            .unwrap()
+            .status
+            .clone()
+    }
+
+    fn has_ticket(app: &App, ticket: JobTicketId) -> bool {
+        app.world().resource::<JobBoard>().ticket(ticket).is_some()
+    }
+
+    /// The point of stocking Medical: a routine casualty is dosed from the
+    /// shelf and nobody comes to the counter.
+    ///
+    /// Falsified by forcing `from_stock` to false in
+    /// `publish_treatment_request_jobs`: the counter request (ticket 11) is
+    /// published instead and the first assert fails.
+    #[test]
+    fn a_routine_burn_is_treated_from_stock_without_a_counter_visit() {
+        let mut app = stock_app();
+        let patient = burned_patient(&mut app, 1, 0.5);
+        shelve(&mut app, Some("Kelotane"), "kelotane", 15);
+        app.update();
+
+        assert!(has_ticket(&app, stock_ticket_id(MedicalCaseId(1))));
+        assert!(
+            !has_ticket(&app, JobTicketId(11)),
+            "a stocked shelf means no counter request for a routine case",
+        );
+
+        let medic = app.world_mut().spawn_empty().id();
+        medic_finishes(&mut app, stock_ticket_id(MedicalCaseId(1)), medic);
+
+        assert!(matches!(
+            case_status(&app, 1),
+            MedicalCaseStatus::RecoveringFromTreatment { requester } if requester == medic
+        ));
+        let kelotane = app
+            .world()
+            .resource::<crate::chem_data::ChemDb>()
+            .reagents
+            .id_of("kelotane")
+            .unwrap();
+        assert!(
+            app.world()
+                .get::<Bloodstream>(patient)
+                .unwrap()
+                .0
+                .contents()
+                .iter()
+                .any(|(id, units)| *id == kelotane && units.is_positive()),
+            "the dose went into the patient, not into a ledger",
+        );
+        let intakes = app.world().resource::<super::super::aid::AidIntakes>();
+        let bottle = intakes.shelf(JobDomain::Medical).next().unwrap();
+        assert_eq!(
+            bottle.contents.total_volume(),
+            Units::whole(10),
+            "one dose was drawn and the rest stays on the shelf",
+        );
+    }
+
+    /// The other half of "routine from stock, severe from you". Paired with
+    /// the test above, which is its positive control: same shelf, same
+    /// injury, only the severity and the career differ.
+    ///
+    /// "Severe" means the tier this case asks for names an exact reagent or a
+    /// purity (`station.medical.ron`), which a career has to have earned: at
+    /// 60 successes a 0.9 burn asks for clean Rezadone, and no labelled bottle
+    /// of kelotane on the shelf is that. A brand-new career has no such tier
+    /// yet, and would be treated from the shelf.
+    #[test]
+    fn a_severe_case_still_comes_to_the_counter_with_stock_on_the_shelf() {
+        let mut app = stock_app();
+        app.init_resource::<crate::orders::Shift>();
+        app.world_mut()
+            .resource_mut::<crate::orders::Shift>()
+            .succeeded = 60;
+        burned_patient(&mut app, 2, 0.9);
+        shelve(&mut app, Some("Kelotane"), "kelotane", 15);
+        app.update();
+
+        assert!(has_ticket(&app, JobTicketId(21)), "the counter is asked");
+        assert!(!has_ticket(&app, stock_ticket_id(MedicalCaseId(2))));
+    }
+
+    /// Staff never dose a patient from a bottle they cannot name. Falsified by
+    /// letting an unlabelled batch through `shelf_dose_for`: the stock ticket
+    /// appears.
+    #[test]
+    fn an_unlabelled_bottle_is_never_used_on_a_patient() {
+        let mut app = stock_app();
+        burned_patient(&mut app, 3, 0.5);
+        shelve(&mut app, None, "kelotane", 15);
+        app.update();
+
+        assert!(!has_ticket(&app, stock_ticket_id(MedicalCaseId(3))));
+        assert!(has_ticket(&app, JobTicketId(31)));
+    }
+
+    /// Stock is chosen by what the label says it treats, with the same
+    /// category leniency a counter order grades with — and a label naming
+    /// something for a different injury is not a burn treatment.
+    #[test]
+    fn a_label_is_read_for_its_category_not_its_exact_name() {
+        let app = stock_app();
+        let db = app.world().resource::<crate::chem_data::ChemDb>();
+        assert!(label_treats(db, "Dermaline (burns)", IncidentKind::Burn));
+        assert!(label_treats(db, "KELOTANE", IncidentKind::Burn));
+        assert!(!label_treats(db, "Bicaridine", IncidentKind::Burn));
+        assert!(!label_treats(db, "for burns", IncidentKind::Burn));
+    }
+
+    /// A bottle labelled kelotane that holds water: staff believe the label,
+    /// dose the patient, and it does nothing. That bottle is thrown out and
+    /// the case falls through to the counter. Falsified by removing the
+    /// disposal: the second publish finds the same bad bottle and sends a
+    /// medic back to it instead of asking the counter.
+    #[test]
+    fn a_mislabelled_bottle_fails_once_then_the_counter_is_asked() {
+        let mut app = stock_app();
+        burned_patient(&mut app, 4, 0.5);
+        shelve(&mut app, Some("Kelotane"), "water", 30);
+        app.update();
+
+        let medic = app.world_mut().spawn_empty().id();
+        medic_finishes(&mut app, stock_ticket_id(MedicalCaseId(4)), medic);
+        assert_eq!(case_status(&app, 4), MedicalCaseStatus::NeedsTreatment);
+        assert_eq!(
+            app.world()
+                .resource::<super::super::aid::AidIntakes>()
+                .shelf(JobDomain::Medical)
+                .count(),
+            0,
+            "the bad bottle is off the shelf",
+        );
+
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(
+                TREATMENT_REQUEST_RETRY_SECONDS + 0.1,
+            ));
+        app.update();
+        assert!(has_ticket(&app, JobTicketId(41)), "now the counter is asked");
+        assert!(!has_ticket(&app, stock_ticket_id(MedicalCaseId(4))));
+    }
+
+    /// Two patients, one last dose. Both medics set off; only the first to
+    /// the bedside gets it. The second patient is not charged an attempt for
+    /// an empty shelf, and goes to the counter.
+    #[test]
+    fn two_medics_never_draw_the_last_dose_twice() {
+        let mut app = stock_app();
+        burned_patient(&mut app, 5, 0.5);
+        burned_patient(&mut app, 6, 0.5);
+        shelve(&mut app, Some("Kelotane"), "kelotane", 5);
+        app.update();
+        assert!(has_ticket(&app, stock_ticket_id(MedicalCaseId(5))));
+        assert!(has_ticket(&app, stock_ticket_id(MedicalCaseId(6))));
+
+        // Claim both before either finishes, as two medics walking at once do.
+        let first = app.world_mut().spawn_empty().id();
+        let second = app.world_mut().spawn_empty().id();
+        let second_claim = ReservationOwner {
+            agent: second,
+            action_instance: 6,
+        };
+        app.world_mut()
+            .resource_mut::<JobBoard>()
+            .claim(stock_ticket_id(MedicalCaseId(6)), second_claim)
+            .unwrap();
+        medic_finishes(&mut app, stock_ticket_id(MedicalCaseId(5)), first);
+
+        {
+            let mut board = app.world_mut().resource_mut::<JobBoard>();
+            board
+                .resolve(
+                    stock_ticket_id(MedicalCaseId(6)),
+                    second_claim,
+                    ActionResult::Completed,
+                )
+                .unwrap();
+        }
+        app.world_mut().write_message(UtilityActionResolved {
+            agent: second,
+            key: super::super::ActionKey {
+                action: UtilityActionId::PerformJob,
+                target_key: stock_ticket_id(MedicalCaseId(6)).0,
+            },
+            claim: second_claim,
+            result: ActionResult::Completed,
+        });
+        app.update();
+
+        assert!(matches!(
+            case_status(&app, 5),
+            MedicalCaseStatus::RecoveringFromTreatment { .. }
+        ));
+        let late = app
+            .world()
+            .resource::<MedicalCaseLedger>()
+            .get(MedicalCaseId(6))
+            .unwrap()
+            .clone();
+        assert_eq!(late.status, MedicalCaseStatus::NeedsTreatment);
+        assert_eq!(late.treatment_attempts, 0, "an empty shelf is not a failed treatment");
+        app.update();
+        assert!(has_ticket(&app, JobTicketId(61)), "the second patient goes to the counter");
+    }
+
+    /// The tests above hand the ticket to a bare entity, which bypasses the
+    /// roster. This pins that the real staff — built from `MEDICAL_ROSTER`,
+    /// as the live game builds them — can actually claim shelf work. Without
+    /// it a missing capability would leave every stock ticket unclaimed with
+    /// no error. Falsified by dropping `MEDICAL_STOCK_CAPABILITY` from
+    /// `MEDICAL_CAPABILITIES`.
+    #[test]
+    fn every_real_medic_can_treat_from_the_shelf() {
+        let mut app = stock_app();
+        burned_patient(&mut app, 8, 0.5);
+        shelve(&mut app, Some("Kelotane"), "kelotane", 15);
+        app.update();
+        let ticket = app
+            .world()
+            .resource::<JobBoard>()
+            .ticket(stock_ticket_id(MedicalCaseId(8)))
+            .unwrap()
+            .clone();
+        for name in MEDICAL_CORE.iter().chain(MEDICAL_SUPPORT.iter()) {
+            let profile = medical_profile(name).expect("rostered");
+            assert!(ticket.available_to(&profile), "{name} cannot treat from stock");
+        }
+    }
+
+    fn readiness(app: &App) -> Vec<(String, super::super::aid::StockLevel)> {
+        shelf_readiness(
+            app.world().resource::<super::super::aid::AidIntakes>(),
+            app.world().resource::<crate::chem_data::ChemDb>(),
+        )
+        .into_iter()
+        .map(|reading| (reading.injury, reading.level))
+        .collect()
+    }
+
+    /// The menu must say what staff would say, and staff read labels. A bottle
+    /// of water labelled kelotane reads as burn stock; a bottle of real
+    /// dylovene with nothing written on it does not count for anything. Counting
+    /// contents instead would tell every client which bottle is fake.
+    ///
+    /// Falsified by counting unlabelled stock, or by reading contents instead
+    /// of `label_treats`: Poison stops reading "out".
+    #[test]
+    fn readiness_counts_what_staff_can_read_not_what_is_in_the_bottle() {
+        use super::super::aid::StockLevel;
+        let mut app = stock_app();
+        shelve(&mut app, Some("Kelotane"), "water", 10);
+        shelve(&mut app, None, "dylovene", 30);
+
+        assert_eq!(
+            readiness(&app),
+            vec![
+                ("Burns".to_string(), StockLevel::Stocked),
+                ("Trauma".to_string(), StockLevel::Out),
+                ("Poison".to_string(), StockLevel::Out),
+            ],
+        );
+    }
+
+    /// Readiness tracks the doses a medic would actually find, rounding a
+    /// part-bottle up because medics draw it too, and falls as doses are used.
+    #[test]
+    fn a_used_up_bottle_drops_readiness_to_out() {
+        use super::super::aid::StockLevel;
+        let mut app = stock_app();
+        shelve(&mut app, Some("Bicaridine"), "bicaridine", 6);
+        assert_eq!(readiness(&app)[1].1, StockLevel::Stocked, "6u is two draws: 5 and 1");
+
+        let bottle = app
+            .world()
+            .resource::<super::super::aid::AidIntakes>()
+            .shelf(JobDomain::Medical)
+            .next()
+            .unwrap()
+            .id;
+        let dose = Units::whole(TREATMENT_DOSE);
+        app.world_mut()
+            .resource_mut::<super::super::aid::AidIntakes>()
+            .take_dose(bottle, dose)
+            .unwrap();
+        assert_eq!(readiness(&app)[1].1, StockLevel::Low);
+
+        app.world_mut()
+            .resource_mut::<super::super::aid::AidIntakes>()
+            .take_dose(bottle, dose)
+            .unwrap();
+        assert_eq!(readiness(&app)[1].1, StockLevel::Out);
+    }
+
+    /// You stock Medical while a case is already waiting on the counter.
+    /// Nobody has set off yet, so Medical switches to the shelf and the
+    /// counter request is withdrawn.
+    #[test]
+    fn stock_arriving_mid_case_replaces_an_unclaimed_counter_request() {
+        let mut app = stock_app();
+        burned_patient(&mut app, 7, 0.5);
+        app.update();
+        assert!(has_ticket(&app, JobTicketId(71)));
+
+        shelve(&mut app, Some("Kelotane"), "kelotane", 15);
+        app.update();
+        assert!(!has_ticket(&app, JobTicketId(71)));
+        assert!(has_ticket(&app, stock_ticket_id(MedicalCaseId(7))));
     }
 }

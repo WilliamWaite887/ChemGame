@@ -2364,12 +2364,24 @@ mod tests {
 
     #[test]
     fn the_service_pool_includes_medicine_and_progressive_demolition_emergencies() {
+        // Nothing the station used to ask for is lost; burn, trauma and poison
+        // medicine moved from fabricated orders to `station.medical.ron`, where
+        // only a real casualty asks for it. So the pool is both halves.
         let base = config();
-        let actual: std::collections::BTreeSet<&str> = base
+        let grounded = crate::utility_ai::grounded_treatments();
+        let ordered: std::collections::BTreeSet<&str> = base
             .requests
             .iter()
             .map(|request| request.reagent.as_str())
             .collect();
+        let treated: std::collections::BTreeSet<&str> =
+            grounded.iter().map(|tier| tier.reagent.as_str()).collect();
+        assert!(
+            ordered.is_disjoint(&treated),
+            "a medicine is both a fabricated order and a grounded treatment: {:?}",
+            ordered.intersection(&treated).collect::<Vec<_>>()
+        );
+        let actual: std::collections::BTreeSet<&str> = ordered.union(&treated).copied().collect();
         let expected: std::collections::BTreeSet<&str> = [
             "inaprovaline",
             "dylovene",
@@ -2421,7 +2433,7 @@ mod tests {
 
         assert_eq!(actual, expected);
         assert_eq!(
-            base.requests.len(),
+            base.requests.len() + treated.len(),
             44,
             "order-facing medicines must be unique"
         );
@@ -2435,13 +2447,18 @@ mod tests {
             include_str!("../../assets/data/chem.reactions.ron"),
         )
         .expect("chemistry data should parse");
+        // Demand is ordinary orders plus grounded medical tiers — burn,
+        // trauma and poison medicine is now asked for by real casualties.
+        let grounded = crate::utility_ai::grounded_treatments();
         let demanded: std::collections::BTreeSet<chem_sim::Category> = orders
             .requests
             .iter()
-            .flat_map(|request| {
+            .map(|request| request.reagent.as_str())
+            .chain(grounded.iter().map(|tier| tier.reagent.as_str()))
+            .flat_map(|reagent| {
                 chemistry
                     .reagents
-                    .get(chemistry.reagent(&request.reagent))
+                    .get(chemistry.reagent(reagent))
                     .categories
                     .iter()
                     .copied()
@@ -2533,17 +2550,30 @@ mod tests {
 
     #[test]
     fn exact_purity_demands_form_a_staged_mastery_curve() {
+        // The curve is the station's whole demand, and half of it now comes
+        // from real casualties: the medical tiers in `station.medical.ron`
+        // replaced the fabricated medicine orders, Lenturi included.
         let base = config();
+        let grounded = crate::utility_ai::grounded_treatments();
         let maximum_quality_at = |successes: u32, recipes_known: usize| {
-            base.requests
+            let ordered = base
+                .requests
                 .iter()
                 .filter(|request| {
                     request.exact
                         && request.minimum_successes <= successes
                         && request.minimum_recipes_known <= recipes_known
                 })
-                .map(|request| request.minimum_purity)
-                .fold(0.0_f32, f32::max)
+                .map(|request| request.minimum_purity);
+            let treated = grounded
+                .iter()
+                .filter(|tier| {
+                    tier.exact
+                        && tier.minimum_successes <= successes
+                        && tier.minimum_recipes_known <= recipes_known
+                })
+                .map(|tier| tier.minimum_purity);
+            ordered.chain(treated).fold(0.0_f32, f32::max)
         };
 
         for (successes, expected) in [(0, 0.0), (10, 0.0), (15, 0.75), (30, 0.85), (45, 0.90)] {
@@ -2555,14 +2585,13 @@ mod tests {
         assert!((maximum_quality_at(60, 23) - 0.90).abs() < 0.001);
         assert!((maximum_quality_at(60, 24) - 0.95).abs() < 0.001);
 
-        let mastery = base
-            .requests
+        let mastery = grounded
             .iter()
-            .find(|request| request.reagent == "lenturi")
-            .unwrap();
+            .find(|tier| tier.reagent == "lenturi")
+            .expect("Lenturi is the burn mastery tier");
         assert!(mastery.patience_scale >= 2.0);
         assert_eq!(mastery.minimum_recipes_known, 24);
-        assert!(mastery.amounts.iter().all(|amount| amount % 4 == 0));
+        assert_eq!(mastery.amount % 4, 0);
     }
 
     // -- forecast weighting -----------------------------------------------
@@ -3387,14 +3416,21 @@ mod tests {
         // A forecast naming a theme nothing carries biases nothing: the
         // briefing promises something that never arrives, and there is no way
         // to notice from inside the game.
+        //
+        // A theme a real casualty can produce counts as carried: burns still
+        // arrive, from accidents. Known gap, tracked for M5: a forecast does
+        // not yet make those accidents more *likely*, so "Expect burns" no
+        // longer raises the burn rate the way it raised burn orders.
         let config = config();
+        let grounded = crate::utility_ai::grounded_treatments();
         for forecast in &config.forecasts {
             for theme in &forecast.themes {
                 assert!(
                     config
                         .requests
                         .iter()
-                        .any(|request| request.themes.contains(theme)),
+                        .any(|request| request.themes.contains(theme))
+                        || grounded.iter().any(|tier| tier.theme == theme),
                     "forecast '{}' promises '{theme}', which no request carries",
                     forecast.id
                 );

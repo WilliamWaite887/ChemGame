@@ -7540,3 +7540,89 @@ fn core_lanes_clear_the_authored_chemistry_furniture() {
         }
     }
 }
+
+/// Routable is not the same as walkable-to. Every spot above has a route on
+/// paper, and yet from the 2026-09-23 AFK run no medic could reach anyone
+/// hurt in Cargo: the Cargo room is long enough to read as a hallway, so the
+/// nav centerline dragged the door's crossing out of the doorway, and a walker
+/// stood on the waypoint before it — unable to see past the door post — until
+/// its errand expired. Eleven responders in a row, one case open all run, and
+/// with it every later Cargo accident suppressed.
+///
+/// So this walks a real body, with the real per-step containment and body
+/// spacing, from Medical to every utility spot on the station. Falsified by
+/// removing the hold check from `NavGraph::hallway_centerline`: every Cargo
+/// spot is left unreached at the doorway.
+#[test]
+fn every_utility_spot_can_be_walked_to_from_medical() {
+    use bevy::prelude::*;
+    let map = parse();
+    let spots: Vec<(String, Vec3)> = map
+        .iter()
+        .filter(|entity| classname(entity).as_deref() == Some("utility_spot"))
+        .map(|entity| {
+            let (x, z) = origin_xz(entity).expect("utility_spot has a valid origin");
+            (
+                property(entity, "id").unwrap_or_default(),
+                Vec3::new(x, crate::crew::BODY_OFFSET, z),
+            )
+        })
+        .collect();
+    let start = spots
+        .iter()
+        .find(|(id, _)| id == "medical.aid_intake")
+        .expect("Medical has an aid intake")
+        .1;
+
+    let areas = authored_walkable_areas();
+    let mut app = App::new();
+    app.init_resource::<Time>()
+        .init_resource::<crate::npc_motion::NpcMotion>()
+        .insert_resource(NavGraph::build(&areas, NAV_RADIUS))
+        .insert_resource(areas)
+        .add_message::<crate::crew::ErrandResolved>()
+        .add_systems(
+            Update,
+            (crate::npc_motion::snapshot, crate::crew::run_errands).chain(),
+        );
+    let walker = app
+        .world_mut()
+        .spawn((
+            crate::crew::CrewMember {
+                name: "Paramedic Hale".into(),
+                role: "Medical".into(),
+            },
+            Transform::from_translation(start),
+        ))
+        .id();
+
+    let mut unreached = Vec::new();
+    for (id, at) in &spots {
+        app.world_mut().get_mut::<Transform>(walker).unwrap().translation = start;
+        crate::crew::send_on_errand_with_reach(
+            &mut app.world_mut().commands(),
+            walker,
+            crate::crew::ErrandGoal::Point(*at),
+            0.3,
+        );
+        app.world_mut().flush();
+        // Well past the 45 s no-progress deadline, so a stall always ends.
+        for _ in 0..2400 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(0.05));
+            app.update();
+            if app.world().get::<crate::crew::Errand>(walker).is_none() {
+                break;
+            }
+        }
+        let ended = app.world().get::<Transform>(walker).unwrap().translation;
+        if crate::nav::flat_distance(ended, *at) > 0.3 {
+            unreached.push(format!("{id} (stopped at {ended:.1?})"));
+        }
+    }
+    assert!(
+        unreached.is_empty(),
+        "unreachable on foot from Medical: {unreached:#?}"
+    );
+}

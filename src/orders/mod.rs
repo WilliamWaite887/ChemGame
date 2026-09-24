@@ -2635,6 +2635,85 @@ fn complete_delivery(
     outcome
 }
 
+/// What happened when one dose went into one body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DoseOutcome {
+    pub result: FulfillmentApplicationResult,
+    pub helpful: bool,
+    pub harmful: bool,
+    pub illicit: bool,
+    pub overdose: bool,
+}
+
+impl DoseOutcome {
+    /// The only outcome that counts as treatment: something went in, it
+    /// helped, and nothing about it was bad.
+    pub fn is_clean_help(self) -> bool {
+        self.result == FulfillmentApplicationResult::Applied
+            && self.helpful
+            && !self.harmful
+            && !self.illicit
+            && !self.overdose
+    }
+}
+
+/// Puts one dose into a body and records the exposure — the single place a
+/// medical dose is judged, whoever administers it.
+///
+/// Shared by the counter delivery ([`apply_carried_fulfillments`]) and the
+/// Medical shelf, so a bottle handed over at the counter and the same bottle
+/// drawn from stock are assessed, attributed and graded identically. Two
+/// copies would drift, and the first difference would be an exploit.
+///
+/// `believed_label` is whether the administering staff acted on the label.
+/// When they did, a bad dose is *unauthorized* — the harm is the supplier's,
+/// not the medic's.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn administer_dose(
+    mut dose: Solution,
+    route: Route,
+    supplier: Option<Entity>,
+    beneficiary: Entity,
+    believed_label: bool,
+    body: &mut Body,
+    blood: &mut Bloodstream,
+    db: &ChemDb,
+    exposures: &mut MessageWriter<ChemicalExposure>,
+) -> DoseOutcome {
+    if !dose.total_volume().is_positive() {
+        return DoseOutcome {
+            result: FulfillmentApplicationResult::Empty,
+            helpful: false,
+            harmful: false,
+            illicit: false,
+            overdose: false,
+        };
+    }
+    let snapshot = dose.clone();
+    let assessment = assess_exposure(&snapshot, route, body, blood, db);
+    blood.0.receive(&mut dose, route, &mut body.0, db);
+    exposures.write(ChemicalExposure {
+        actor: supplier,
+        target: beneficiary,
+        route,
+        source: ExposureSource::Direct,
+        solution: snapshot,
+        authorized: !believed_label
+            || !(assessment.harmful || assessment.illicit || assessment.overdose),
+        helpful: assessment.helpful,
+        harmful: assessment.harmful,
+        illicit: assessment.illicit,
+        overdose: assessment.overdose,
+    });
+    DoseOutcome {
+        result: FulfillmentApplicationResult::Applied,
+        helpful: assessment.helpful,
+        harmful: assessment.harmful,
+        illicit: assessment.illicit,
+        overdose: assessment.overdose,
+    }
+}
+
 /// Carries a linked batch through the station and applies it only after the
 /// requester reaches the beneficiary. The first leg honors the incident's
 /// recorded use destination. If the beneficiary has moved, the carrier then
@@ -2819,59 +2898,29 @@ fn apply_carried_fulfillments(
         if let Some(mut activity) = activity {
             *activity = crate::utility_ai::NpcActivity::Treating;
         }
-        let (mut dose, _) = container.mutate(&db, |solution| solution.split(fulfillment.dose));
-        let (result, helpful, harmful, illicit, overdose) = if dose.total_volume().is_positive() {
-            let snapshot = dose.clone();
-            let assessment = assess_exposure(
-                &snapshot,
-                fulfillment.route,
-                &target_body,
-                &target_blood,
-                &db,
-            );
-            target_blood
-                .0
-                .receive(&mut dose, fulfillment.route, &mut target_body.0, &db);
-            exposures.write(ChemicalExposure {
-                actor: fulfillment.supplier,
-                target: fulfillment.beneficiary,
-                route: fulfillment.route,
-                source: ExposureSource::Direct,
-                solution: snapshot,
-                authorized: !fulfillment.believed_label
-                    || !(assessment.harmful || assessment.illicit || assessment.overdose),
-                helpful: assessment.helpful,
-                harmful: assessment.harmful,
-                illicit: assessment.illicit,
-                overdose: assessment.overdose,
-            });
-            (
-                FulfillmentApplicationResult::Applied,
-                assessment.helpful,
-                assessment.harmful,
-                assessment.illicit,
-                assessment.overdose,
-            )
-        } else {
-            (
-                FulfillmentApplicationResult::Empty,
-                false,
-                false,
-                false,
-                false,
-            )
-        };
+        let (dose, _) = container.mutate(&db, |solution| solution.split(fulfillment.dose));
+        let outcome = administer_dose(
+            dose,
+            fulfillment.route,
+            fulfillment.supplier,
+            fulfillment.beneficiary,
+            fulfillment.believed_label,
+            &mut target_body,
+            &mut target_blood,
+            &db,
+            &mut exposures,
+        );
 
         applied.write(FulfillmentApplied {
             carrier,
             beneficiary: fulfillment.beneficiary,
             source: fulfillment.source,
             container: fulfillment.container,
-            result,
-            helpful,
-            harmful,
-            illicit,
-            overdose,
+            result: outcome.result,
+            helpful: outcome.helpful,
+            harmful: outcome.harmful,
+            illicit: outcome.illicit,
+            overdose: outcome.overdose,
         });
         commands
             .entity(carrier)

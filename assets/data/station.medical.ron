@@ -1,0 +1,167 @@
+// What Medical asks Chemistry for, when a real resident is really hurt.
+//
+// Every medical request that reaches the counter now comes from an actual
+// casualty on the station. This file is what the medic asks for: one list of
+// tiers per injury, mildest first. The request uses the *last* tier that
+//   - the case is severe enough for (`min_severity`),
+//   - the career has earned (`minimum_successes`, `minimum_recipes_known`),
+//   - and the chemist can currently make.
+// If none qualifies, the first tier is asked for regardless — a real patient
+// is never left with no request at all.
+//
+// Severity is the casualty's damage over twice the collapse threshold, so 0.5
+// is someone who has just gone down and 1.0 is far past it.
+//
+// Two rules the tests enforce:
+//   - A reagent is either here (asked for only by a real casualty) or an
+//     ordinary order in `station.orders.ron`, never both. Moving a reagent
+//     here is what retires its fabricated order.
+//   - Every tier must actually heal the damage of the injury it is listed
+//     under — unconditionally, with a plain `Heal` — or a medic would carry
+//     back a batch that cannot help this particular patient.
+//
+// `exact` and `minimum_purity` are also what decides where treatment comes
+// from: a tier with neither can be treated from Medical's shelf, and one with
+// either always comes to the counter for a batch made to spec.
+//
+// `{patient}` in a plea is replaced with the casualty's name. Pleas are the
+// ones the fabricated orders used, reworded to be about somebody real.
+(
+    injuries: [
+        (
+            injury: Burn,
+            route: Patched,
+            tiers: [
+                (
+                    reagent: "kelotane",
+                    amount: 12,
+                    plea: "{patient} took a burn. Nothing dramatic. Something for it would sort them out.",
+                ),
+                (
+                    reagent: "dermaline",
+                    amount: 9,
+                    min_severity: 0.35,
+                    plea: "{patient}'s burns are deep. We need your best burn treatment.",
+                ),
+                (
+                    reagent: "hercuri",
+                    amount: 10,
+                    patience_scale: 1.75,
+                    min_severity: 0.5,
+                    minimum_successes: 35,
+                    exact: true,
+                    minimum_purity: 0.80,
+                    plea: "{patient}'s burns keep reigniting. We need clean Hercuri, a cold suppressant.",
+                ),
+                (
+                    reagent: "rezadone",
+                    amount: 12,
+                    patience_scale: 1.6,
+                    min_severity: 0.65,
+                    minimum_successes: 30,
+                    exact: true,
+                    minimum_purity: 0.80,
+                    plea: "{patient} is badly burned and the tissue damage runs deep. We need one clean batch of Rezadone.",
+                ),
+                (
+                    reagent: "lenturi",
+                    amount: 12,
+                    patience_scale: 2.25,
+                    min_severity: 0.8,
+                    minimum_successes: 60,
+                    minimum_recipes_known: 24,
+                    exact: true,
+                    minimum_purity: 0.95,
+                    plea: "{patient} needs a graft, and it needs Lenturi at no less than ninety-five percent purity.",
+                ),
+            ],
+        ),
+        (
+            injury: Trauma,
+            route: Patched,
+            tiers: [
+                (
+                    reagent: "bicaridine",
+                    amount: 12,
+                    plea: "{patient} is bleeding badly. Whatever stops it, quick as you can.",
+                ),
+                (
+                    reagent: "saline_glucose",
+                    amount: 30,
+                    min_severity: 0.3,
+                    plea: "{patient} has lost a lot of fluid. Send whatever you can spare, in bulk.",
+                ),
+                (
+                    reagent: "granibitaluri",
+                    amount: 15,
+                    patience_scale: 1.25,
+                    min_severity: 0.4,
+                    minimum_successes: 12,
+                    plea: "{patient} needs a steady treatment for a workshop injury.",
+                ),
+                (
+                    reagent: "libital",
+                    amount: 12,
+                    patience_scale: 1.5,
+                    min_severity: 0.55,
+                    minimum_successes: 30,
+                    exact: true,
+                    minimum_purity: 0.85,
+                    plea: "{patient} can't tolerate contaminants. We need Libital at no less than eighty-five percent purity.",
+                ),
+                // Pyroxadone heals only a patient who is on fire, and Penthrite
+                // only one still in the critical range when the dose lands, so
+                // neither is a tier yet — an accident has to guarantee that
+                // condition first. They stay ordinary orders until then.
+            ],
+        ),
+        (
+            injury: Poison,
+            route: Injected,
+            tiers: [
+                (
+                    reagent: "dylovene",
+                    amount: 12,
+                    plea: "{patient} has been poisoned. Whatever clears it, please.",
+                ),
+                (
+                    reagent: "tricordrazine",
+                    amount: 30,
+                    min_severity: 0.35,
+                    plea: "A bit of everything is wrong with {patient}. Anything that covers it all.",
+                ),
+                (
+                    reagent: "ammoniated_mercury",
+                    amount: 6,
+                    patience_scale: 1.75,
+                    min_severity: 0.5,
+                    minimum_successes: 35,
+                    exact: true,
+                    minimum_purity: 0.85,
+                    plea: "{patient} is deteriorating fast. We need a clean heavy-metal purge: Ammoniated Mercury, eighty-five percent.",
+                ),
+                (
+                    reagent: "syriniver",
+                    amount: 5,
+                    patience_scale: 1.9,
+                    min_severity: 0.65,
+                    minimum_successes: 40,
+                    exact: true,
+                    minimum_purity: 0.85,
+                    plea: "{patient} needs an aggressive blood purge. One five-unit batch of clean Syriniver concentrate.",
+                ),
+                (
+                    reagent: "regenerative_jelly",
+                    amount: 8,
+                    patience_scale: 2.2,
+                    min_severity: 0.85,
+                    minimum_successes: 65,
+                    minimum_recipes_known: 24,
+                    exact: true,
+                    minimum_purity: 0.95,
+                    plea: "{patient}'s whole system is failing. We need Regenerative Jelly at no less than ninety-five percent purity.",
+                ),
+            ],
+        ),
+    ],
+)

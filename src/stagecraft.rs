@@ -68,6 +68,16 @@ impl Performance {
         (!blood.incapacitated() && !blood.appears_dead() && self.remaining > 0.0)
             .then(|| self.kind.animation())
     }
+
+    /// A clip already playing, for tests that need to assert nothing queues a
+    /// second one on top of it.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            kind: ActionKind::Apply,
+            remaining: ActionKind::Apply.duration(),
+        }
+    }
 }
 #[derive(Component)]
 struct ItemGesture {

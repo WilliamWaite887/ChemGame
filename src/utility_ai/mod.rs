@@ -48,7 +48,7 @@ mod tuning;
 
 pub use aid::{
     AidBatch, AidBatchId, AidError, AidIntakes, AidProvenance, AidRecord, AidRefusal, AidState,
-    PublicAidStatus,
+    PublicAidStatus, StockLevel, StockReading,
 };
 pub use botany::{
     BotanyJobCompleted, BotanyPlot, BotanyPlotState, BotanyProduceProvenance, BotanyWorkState,
@@ -85,6 +85,8 @@ pub use jobs::{
     NpcJobProfile, UtilitySpotDef, UtilitySpots,
 };
 pub use medical::{MedicalCase, MedicalCaseId, MedicalCaseLedger, MedicalCaseStatus};
+#[cfg(test)]
+pub(crate) use medical::{grounded_treatments, GroundedTreatment};
 pub use perception::{
     can_see, MemoryFact, Modality, NpcMemory, Stimulus, StimulusKind, EARSHOT, EYE_HEIGHT,
     SIGHT_RANGE,
@@ -212,7 +214,8 @@ impl Plugin for UtilityAiPlugin {
             )
             .add_systems(
                 Update,
-                perform_reference_actions
+                (perform_reference_actions, play_action_gestures)
+                    .chain()
                     .in_set(UtilityAiSet::Perform)
                     .run_if(crate::net::is_authority),
             )
@@ -1511,6 +1514,41 @@ const DEPARTMENT_SPREAD_RADIUS: f32 = 1.6;
 /// that walks someone to a person must insert the resource or it is measuring a
 /// station where people can stand inside each other.
 const AT_BODY_DISTANCE: f32 = crate::npc_motion::CLEARANCE + AT_TARGET_DISTANCE;
+
+/// Whether anyone other than `me` is standing on `point`, or is already on the
+/// way to it.
+///
+/// The question two separate failures in one live run turned on. Botany sends
+/// workers for different plots to one shared workstation, and Cargo left a
+/// burned worker standing on the spot the next sorter was sent to: either way
+/// the second arrival was asked to reach a point somebody already occupied,
+/// which body spacing forbids, so they circled until `Unreachable`. And on the
+/// Bridge every unposted resident was sent to the same two duty posts at the
+/// dead end of a 1.8 m corridor, where they wedged each other in.
+///
+/// "Heading to" counts as taken, not only "standing on": decision clocks are
+/// staggered, so the second resident usually decides while the first is still
+/// walking there.
+fn point_is_taken(
+    me: Entity,
+    point: Vec3,
+    standing: &[(Entity, Vec3)],
+    heading: &[(Entity, Vec3)],
+) -> bool {
+    standing
+        .iter()
+        .chain(heading)
+        .any(|(who, at)| *who != me && crate::nav::flat_distance(*at, point) < AT_BODY_DISTANCE)
+}
+
+/// Every crew body's position, for [`point_is_taken`].
+fn standing_bodies(bodies: &Query<(Entity, &Transform), With<CrewMember>>) -> Vec<(Entity, Vec3)> {
+    bodies
+        .iter()
+        .map(|(entity, transform)| (entity, transform.translation))
+        .collect()
+}
+
 const IDLE_OBSERVE_SECONDS: f32 = 0.6;
 const MAINTAIN_POST_SECONDS: f32 = 1.2;
 
@@ -1623,6 +1661,23 @@ fn tick_current_actions(time: Res<Time>, mut actions: Query<&mut CurrentAction>)
         }
         action.elapsed += dt;
         action.phase_elapsed += dt;
+        // Walking does not spend the action's time budget. Travel already has
+        // its own, better limit — `crew::run_errands` gives up after a stretch
+        // with *no progress*, reported as `Unreachable` — while this timeout is
+        // a plain stopwatch. Counting travel against it meant any job far
+        // enough across the station ran out of time while its worker was still
+        // walking steadily toward it. Found in a live run: a Cargo burn 82 m
+        // from Medical, routed through the Service galley, timed out four
+        // medics in a row at exactly 62 s each (2 s of work + 60), none ever
+        // reached the patient, and the unresolved incident then blocked every
+        // further Cargo accident for the rest of the session.
+        //
+        // Extends the deadline rather than pausing `elapsed`, because
+        // `elapsed` also decides when a worker may be interrupted, and a long
+        // walk should still count toward that commitment.
+        if action.phase == ActionPhase::Traveling {
+            action.timeout += dt;
+        }
         if action.timed_out() {
             action.finish(ActionResult::TimedOut);
         }
@@ -2017,6 +2072,10 @@ fn select_reference_actions(
     reservations: Res<ReservationBook>,
     opportunities: Option<Res<UtilityOpportunityBuffer>>,
     mut log: ResMut<UtilityDecisionLog>,
+    // Who is standing where, and who is already walking where, so the duty
+    // fallback never sends a second resident to a post someone holds.
+    bodies: Query<(Entity, &Transform), With<CrewMember>>,
+    busy: Query<(Entity, &CurrentAction)>,
     mut agents: Query<
         (
             Entity,
@@ -2038,6 +2097,16 @@ fn select_reference_actions(
         ),
     >,
 ) {
+    let standing = standing_bodies(&bodies);
+    let heading: Vec<(Entity, Vec3)> = busy
+        .iter()
+        .filter_map(|(entity, action)| match action.target {
+            Some(ActionTarget::Point(point)) if action.phase != ActionPhase::Resolving => {
+                Some((entity, point))
+            }
+            _ => None,
+        })
+        .collect();
     for (entity, member, transform, mut agent, owner, body, blood, route, profile, clock, memory) in
         &mut agents
     {
@@ -2116,6 +2185,16 @@ fn select_reference_actions(
                             crate::nav::flat_distance(spot.at, *point) < AT_TARGET_DISTANCE
                         })
                     })
+                    // Never a post somebody already holds. Seed-indexing spreads
+                    // residents across the posts that exist, but it cannot make
+                    // more of them: the Bridge has only two usable duty posts,
+                    // 0.87 m apart at the dead end of a 1.8 m corridor, and every
+                    // unposted Bridge and Security resident was indexed onto
+                    // them. Four or five bodies wedged in there, timed out on
+                    // their posts, and trapped whoever stood deepest. With the
+                    // posts taken, the tier below spreads the rest on a ring
+                    // around the department point instead.
+                    .filter(|point| !point_is_taken(entity, *point, &standing, &heading))
                     .filter_map(|point| {
                         nav.nearest_reachable(transform.translation, [(point, point)])
                     })
@@ -2516,6 +2595,7 @@ fn begin_reference_actions(
     mut reservations: ResMut<ReservationBook>,
     jobs: Option<ResMut<JobBoard>>,
     targets: Query<(&Transform, Has<CrewMember>)>,
+    bodies: Query<(Entity, &Transform), With<CrewMember>>,
     mut agents: Query<(
         Entity,
         &Transform,
@@ -2526,6 +2606,16 @@ fn begin_reference_actions(
     )>,
 ) {
     let mut jobs = jobs;
+    let standing = standing_bodies(&bodies);
+    let heading: Vec<(Entity, Vec3)> = agents
+        .iter()
+        .filter_map(|(entity, .., action)| match action.target {
+            Some(ActionTarget::Point(point)) if action.phase != ActionPhase::Resolving => {
+                Some((entity, point))
+            }
+            _ => None,
+        })
+        .collect();
     for (entity, transform, owner, mut locomotion, mut activity, mut action) in &mut agents {
         if *owner != ControlOwner::UtilityAction || action.phase != ActionPhase::Selected {
             continue;
@@ -2606,6 +2696,18 @@ fn begin_reference_actions(
                 Err(_) => (None, AT_TARGET_DISTANCE),
             },
         };
+        // A capacity is not the only way a destination ends up shared, so
+        // whoever already stands there, or is walking there, counts too. Botany
+        // keys its reservation per *plot* at capacity 1 while several plots
+        // send their workers to one workstation; a casualty left standing on a
+        // spot shares it with the next worker sent there; and Service collects
+        // produce from Botany's output shelf, which is exactly where the
+        // botanist processing the harvest stands. Checked on the destination,
+        // not the target kind, because the produce case is an *object* target.
+        // For a person it changes nothing: they already get the body reach.
+        let shared_spot = shared_spot
+            || destination
+                .is_some_and(|point| point_is_taken(entity, point, &standing, &heading));
         // Whichever rule is more permissive wins: a shared spot and a body are
         // the same physical problem — something is already standing where this
         // worker was told to go.
@@ -2686,6 +2788,85 @@ fn perform_reference_actions(mut agents: Query<(&mut CurrentAction, &mut NpcActi
         if action.phase_elapsed >= action.perform_for {
             action.finish(ActionResult::Completed);
         }
+    }
+}
+
+/// Plays a visible gesture while a worker is actually performing.
+///
+/// Until this existed, the only thing separating a botanist harvesting from an
+/// engineer repairing was *where they stood*:
+/// `crew::post_presentation_animation` infers `Working` from proximity to a
+/// duty post, so two workers doing entirely different jobs were pixel-identical,
+/// and a worker performing away from a post — Medical at a bed, Cargo at a
+/// crate — read as idle while their action ran.
+///
+/// Nothing new is built here. `stagecraft::action` already writes both the
+/// local and the replicated cue, `Performance` already self-expires, and
+/// `drive_crew_animation` already feeds it to the resolver ahead of the idle
+/// fallback. Seven other modules were already calling it; this is the one that
+/// was missing.
+///
+/// `Performance` lasts about a second while a job runs for several, so the
+/// `Without<Performance>` filter re-fires it into a repeating gesture rather
+/// than a held pose. That is the right read for harvesting or repairing, and
+/// the clip durations in `stagecraft` are the knob if it looks wrong on the
+/// station.
+fn play_action_gestures(
+    mut commands: Commands,
+    board: Option<Res<JobBoard>>,
+    agents: Query<(Entity, &CurrentAction, &Transform), Without<crate::stagecraft::Performance>>,
+) {
+    for (entity, action, transform) in &agents {
+        if action.phase != ActionPhase::Performing {
+            continue;
+        }
+        let domain = (action.key.action == UtilityActionId::PerformJob)
+            .then_some(board.as_deref())
+            .flatten()
+            .and_then(|board| board.ticket(JobTicketId(action.key.target_key)))
+            .map(|ticket| ticket.domain);
+        let Some(kind) = gesture_for(action.key.action, domain) else {
+            continue;
+        };
+        crate::stagecraft::action(
+            &mut commands,
+            crate::stagecraft::ActionCue {
+                actor: entity,
+                item: None,
+                kind,
+                target: transform.translation,
+            },
+        );
+    }
+}
+
+/// Which gesture a performing worker plays, if any.
+///
+/// Only unambiguous work gets a verb; anything else falls through to the
+/// existing positional `Working` read rather than inventing a pose for it.
+///
+/// Covert acts are deliberately absent, and that is load-bearing for the same
+/// reason `activity_for` collapses them into `Working`: from the outside a
+/// tamperer is a body at a bench handling glassware. Giving `PoisonFood` its
+/// own gesture would broadcast the one thing that has to stay hidden. A
+/// tamperer standing at a counter gets whatever an honest worker there gets.
+fn gesture_for(
+    action: UtilityActionId,
+    domain: Option<jobs::JobDomain>,
+) -> Option<crate::stagecraft::ActionKind> {
+    use crate::stagecraft::ActionKind;
+    match action {
+        UtilityActionId::RespondToCasualty => return Some(ActionKind::Apply),
+        UtilityActionId::PerformJob => {}
+        _ => return None,
+    }
+    match domain? {
+        jobs::JobDomain::Medical => Some(ActionKind::Apply),
+        jobs::JobDomain::Botany | jobs::JobDomain::Service => Some(ActionKind::Pour),
+        jobs::JobDomain::Engineering | jobs::JobDomain::Cargo => Some(ActionKind::Charge),
+        // Security and Bridge work is standing a post and watching. The
+        // existing `Working` read is already the honest picture.
+        jobs::JobDomain::Security | jobs::JobDomain::Bridge => None,
     }
 }
 
@@ -3325,6 +3506,233 @@ mod tests {
             perform_seconds: 5.0,
             state: JobTicketState::Available,
         }
+    }
+
+    /// A worker mid-job, for the gesture tests.
+    fn performing_on(action: UtilityActionId, ticket: JobTicketId) -> CurrentAction {
+        CurrentAction {
+            key: ActionKey {
+                action,
+                target_key: ticket.0,
+            },
+            bucket: UtilityBucket::Routine,
+            phase: ActionPhase::Performing,
+            target: None,
+            reservation: None,
+            reservation_capacity: 1,
+            elapsed: 0.0,
+            phase_elapsed: 0.0,
+            perform_for: 8.0,
+            minimum_commitment: 0.0,
+            timeout: 30.0,
+            interrupt_policy: InterruptPolicy::AfterCommitment,
+            instance: 1,
+            result: None,
+        }
+    }
+
+    fn tick_for(app: &mut App, seconds: f32) {
+        for _ in 0..(seconds * 10.0).round() as usize {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(0.1));
+            app.update();
+        }
+    }
+
+    /// A long walk must not use up a job's time budget.
+    ///
+    /// From a live run: four medics in a row timed out at exactly 62 s on the
+    /// way to a Cargo casualty 82 m from Medical. Each was still walking and
+    /// still making progress, so the errand's own no-progress limit never
+    /// fired, and the casualty was never reached. Travel is bounded by that
+    /// errand limit; the action's stopwatch is for the work.
+    ///
+    /// Falsified by removing the `Traveling` deadline extension in
+    /// `tick_current_actions`: the walker times out at 5 s. The second half is
+    /// the positive control — the stopwatch still stops real work that runs
+    /// long, so the test cannot pass by the timeout never firing at all.
+    #[test]
+    fn a_long_walk_does_not_spend_the_jobs_time_budget() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .add_systems(Update, tick_current_actions);
+        let mut walking = performing_on(UtilityActionId::PerformJob, JobTicketId(1));
+        walking.phase = ActionPhase::Traveling;
+        walking.timeout = 5.0;
+        let walker = app.world_mut().spawn(walking).id();
+
+        tick_for(&mut app, 12.0);
+        assert_eq!(
+            app.world().get::<CurrentAction>(walker).unwrap().result,
+            None,
+            "twelve seconds of walking on a five-second job is not a timeout",
+        );
+
+        // Arrives and starts working: now the clock runs.
+        app.world_mut()
+            .get_mut::<CurrentAction>(walker)
+            .unwrap()
+            .advance(ActionPhase::Performing)
+            .unwrap();
+        tick_for(&mut app, 6.0);
+        assert_eq!(
+            app.world().get::<CurrentAction>(walker).unwrap().result,
+            Some(ActionResult::TimedOut),
+            "work that overruns its budget still times out",
+        );
+    }
+
+    fn gesture_app() -> App {
+        let mut app = App::new();
+        app.init_resource::<JobBoard>()
+            .init_resource::<Messages<crate::stagecraft::ActionCue>>()
+            .add_systems(Update, play_action_gestures);
+        app
+    }
+
+    fn cues_in(app: &mut App) -> Vec<crate::stagecraft::ActionCue> {
+        let messages = app
+            .world_mut()
+            .resource_mut::<Messages<crate::stagecraft::ActionCue>>();
+        let mut cursor = messages.get_cursor();
+        cursor.read(&messages).cloned().collect()
+    }
+
+    /// Two workers doing different jobs must not look identical.
+    ///
+    /// Before this, the only thing distinguishing a botanist from an engineer
+    /// was proximity to a post — `crew::post_presentation_animation` reads
+    /// position, not action, so every performing worker in the station played
+    /// the same clip.
+    ///
+    /// Falsified by collapsing the domain match in `gesture_for` to a single
+    /// arm: both cues become the same kind and the inequality fails.
+    #[test]
+    fn a_botanist_and_an_engineer_at_work_play_different_gestures() {
+        let mut app = gesture_app();
+        let botany = JobTicketId(1);
+        let engineering = JobTicketId(2);
+        {
+            let mut board = app.world_mut().resource_mut::<JobBoard>();
+            board
+                .publish(scale_ticket(
+                    botany.0,
+                    JobDomain::Botany,
+                    &JobCapability::new("botany.tend"),
+                ))
+                .expect("botany ticket publishes");
+            board
+                .publish(scale_ticket(
+                    engineering.0,
+                    JobDomain::Engineering,
+                    &JobCapability::new("engineering.repair"),
+                ))
+                .expect("engineering ticket publishes");
+        }
+        let grower = app
+            .world_mut()
+            .spawn((
+                performing_on(UtilityActionId::PerformJob, botany),
+                Transform::default(),
+            ))
+            .id();
+        let technician = app
+            .world_mut()
+            .spawn((
+                performing_on(UtilityActionId::PerformJob, engineering),
+                Transform::default(),
+            ))
+            .id();
+
+        app.update();
+
+        let cues = cues_in(&mut app);
+        let of = |who: Entity| {
+            cues.iter()
+                .find(|cue| cue.actor == who)
+                .unwrap_or_else(|| panic!("a performing worker plays a gesture"))
+                .kind
+        };
+        assert_ne!(
+            of(grower),
+            of(technician),
+            "tending a plot and repairing a fault must not read as the same act",
+        );
+    }
+
+    /// The secrecy guard, and the reason `gesture_for` has no covert arm.
+    ///
+    /// `activity_for` already collapses every covert act into `Working` because
+    /// from the outside a tamperer is a body at a bench handling glassware. A
+    /// distinct gesture would replicate, to every client, the one thing the
+    /// whole covert layer exists to hide.
+    ///
+    /// Falsified by giving `TamperContainer` its own arm in `gesture_for`: a
+    /// cue appears and the emptiness assert fails.
+    #[test]
+    fn a_tamperer_never_gives_themselves_away_with_a_gesture() {
+        let mut app = gesture_app();
+        app.world_mut().spawn((
+            performing_on(UtilityActionId::TamperContainer, JobTicketId(9)),
+            Transform::default(),
+        ));
+        app.world_mut().spawn((
+            performing_on(UtilityActionId::PoisonFood, JobTicketId(10)),
+            Transform::default(),
+        ));
+
+        app.update();
+
+        assert!(
+            cues_in(&mut app).is_empty(),
+            "a covert act must look exactly like whatever an honest worker does here",
+        );
+    }
+
+    /// `Performance` self-expires after about a second while a job runs for
+    /// several, so the gesture has to re-fire or the worker freezes mid-task.
+    /// The `Without<Performance>` filter is what does it — falsified by
+    /// removing the filter's effect, i.e. holding a `Performance`, which is
+    /// exactly what the second half of this test checks.
+    #[test]
+    fn a_gesture_repeats_while_the_job_runs_but_not_over_a_live_one() {
+        let mut app = gesture_app();
+        let ticket = JobTicketId(3);
+        app.world_mut()
+            .resource_mut::<JobBoard>()
+            .publish(scale_ticket(
+                ticket.0,
+                JobDomain::Medical,
+                &JobCapability::new("medical.treat"),
+            ))
+            .expect("medical ticket publishes");
+        let medic = app
+            .world_mut()
+            .spawn((
+                performing_on(UtilityActionId::PerformJob, ticket),
+                Transform::default(),
+            ))
+            .id();
+
+        app.update();
+        app.update();
+        assert!(
+            cues_in(&mut app).len() >= 2,
+            "a long job keeps gesturing rather than freezing after one clip",
+        );
+
+        // While a clip is genuinely playing, no second cue is queued on top.
+        let before = cues_in(&mut app).len();
+        app.world_mut()
+            .entity_mut(medic)
+            .insert(crate::stagecraft::Performance::for_test());
+        app.update();
+        assert_eq!(
+            cues_in(&mut app).len(),
+            before,
+            "a gesture already playing is never interrupted by a duplicate",
+        );
     }
 
     fn spawn_scale_worker(
@@ -4612,6 +5020,237 @@ mod tests {
                  never hold the action",
             );
         }
+    }
+
+    /// Where the duty fallback sends Ensign Park, with or without somebody
+    /// already standing on the only duty post.
+    fn duty_target(post_is_occupied: bool) -> Vec3 {
+        let mut app = App::new();
+        let areas = crate::lab::WalkableAreas::from_floor_plan();
+        app.init_resource::<Time>()
+            .init_resource::<CrewPosts>()
+            .init_resource::<crate::crew::Departments>()
+            .init_resource::<UtilitySpots>()
+            .init_resource::<ReservationBook>()
+            .init_resource::<UtilityDecisionLog>()
+            .init_resource::<JobBoard>()
+            .insert_resource(crate::nav::NavGraph::build(&areas, crate::nav::NAV_RADIUS))
+            .insert_resource(areas)
+            .add_message::<UtilityActionResolved>()
+            .add_systems(Update, (select_reference_actions, ApplyDeferred).chain());
+        let duty = Vec3::new(2.0, 0.0, 0.0);
+        app.world_mut()
+            .resource_mut::<CrewPosts>()
+            .add_duty(duty, Quat::IDENTITY);
+        app.world_mut()
+            .resource_mut::<crate::crew::Departments>()
+            .set("Bridge".into(), duty);
+        if post_is_occupied {
+            app.world_mut().spawn((
+                CrewMember {
+                    name: "Yeoman Sissel".into(),
+                    role: "Bridge".into(),
+                },
+                Transform::from_xyz(duty.x, crate::crew::BODY_OFFSET, duty.z),
+            ));
+        }
+        let resident = app
+            .world_mut()
+            .spawn((
+                CrewMember {
+                    name: "Ensign Park".into(),
+                    role: "Bridge".into(),
+                },
+                Transform::from_xyz(-2.0, crate::crew::BODY_OFFSET, 0.0),
+                Body::default(),
+                Bloodstream::default(),
+                CrewRoute::standing(),
+                UtilityControlBundle::new(UtilityAgent::new(23, 0)),
+            ))
+            .id();
+        for _ in 0..40 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(0.1));
+            app.update();
+            if let Some(action) = app.world().get::<CurrentAction>(resident) {
+                assert_eq!(action.key.action, UtilityActionId::MaintainPost);
+                match action.target {
+                    Some(ActionTarget::Point(point)) => return point,
+                    other => panic!("MaintainPost without a point target: {other:?}"),
+                }
+            }
+        }
+        panic!("Ensign Park never chose anything");
+    }
+
+    /// From a live run: the Bridge has two usable duty posts, 0.87 m apart at
+    /// the dead end of a 1.8 m corridor, and every unposted Bridge and Security
+    /// resident was sent to them. Four or five bodies wedged in there for the
+    /// whole session, timed out on their posts, and trapped whoever stood
+    /// deepest — Yeoman Sissel could not get out to reach `bridge.monitor`.
+    ///
+    /// A post somebody already holds is no longer offered; the resident falls
+    /// back to the ring around the department point. The first assert is the
+    /// positive control: the same resident, same post, nobody on it, takes it.
+    /// Falsified by removing the `point_is_taken` filter from the duty fallback.
+    #[test]
+    fn a_duty_post_someone_holds_is_not_given_to_a_second_resident() {
+        let duty = Vec3::new(2.0, 0.0, 0.0);
+        let free = duty_target(false);
+        assert!(
+            crate::nav::flat_distance(free, duty) < 0.01,
+            "a free post is taken: {free:?}",
+        );
+        let elsewhere = duty_target(true);
+        assert!(
+            crate::nav::flat_distance(elsewhere, duty) >= AT_BODY_DISTANCE,
+            "sent onto a post Yeoman Sissel is standing on: {elsewhere:?}",
+        );
+    }
+
+    /// From the same run: Botany sends workers for different plots to one
+    /// shared workstation (reservations are per plot, at capacity 1), and Cargo
+    /// left a burned worker standing on the spot the next sorter was sent to.
+    /// Either way a worker was told to reach a point somebody already stood on.
+    /// Body spacing forbids that, so they circled until `Unreachable` — five
+    /// times in a row on `botany.plot.workroom.toxin`.
+    ///
+    /// Uses the real walk and body spacing (`NpcMotion` inserted on purpose,
+    /// see the test below). Falsified by removing the `point_is_taken` clause
+    /// from `shared_spot` in `begin_reference_actions`: the result becomes
+    /// `Unreachable`.
+    #[test]
+    fn a_worker_sent_to_an_occupied_point_stops_beside_it_and_works() {
+        assert_eq!(work_at_an_occupied_place(false), Some(ActionResult::Completed));
+    }
+
+    /// The same failure through an *object* target. Service collects produce
+    /// from Botany's output shelf, and the output shelf is exactly where the
+    /// botanist processing the harvest stands — so Cook Navarro was sent to
+    /// within 0.3 m of an item a body was standing over, and circled until
+    /// `Unreachable`, three times in one run. Falsified by checking occupancy
+    /// only for `Point` targets: the result becomes `Unreachable`.
+    #[test]
+    fn a_worker_sent_for_an_item_someone_stands_over_still_collects_it() {
+        assert_eq!(work_at_an_occupied_place(true), Some(ActionResult::Completed));
+    }
+
+    /// A worker is sent to work at a place somebody is already standing on —
+    /// either the place itself or an item lying there — through the real walk
+    /// and body spacing. Returns how the job ended.
+    fn work_at_an_occupied_place(target_an_item: bool) -> Option<ActionResult> {
+        let mut app = App::new();
+        let areas = crate::lab::WalkableAreas::from_floor_plan();
+        app.init_resource::<Time>()
+            .init_resource::<CrewPosts>()
+            .init_resource::<crate::crew::Departments>()
+            .init_resource::<UtilitySpots>()
+            .init_resource::<ReservationBook>()
+            .init_resource::<UtilityDecisionLog>()
+            .init_resource::<ResolutionLog>()
+            .init_resource::<JobBoard>()
+            .init_resource::<crate::npc_motion::NpcMotion>()
+            .insert_resource(crate::nav::NavGraph::build(&areas, crate::nav::NAV_RADIUS))
+            .insert_resource(areas)
+            .add_message::<ErrandResolved>()
+            .add_message::<UtilityActionResolved>()
+            .add_systems(
+                Update,
+                (
+                    tick_current_actions,
+                    select_reference_actions,
+                    ApplyDeferred,
+                    begin_reference_actions,
+                    ApplyDeferred,
+                    crate::npc_motion::snapshot,
+                    crate::crew::run_errands,
+                    consume_utility_arrivals,
+                    perform_reference_actions,
+                    resolve_reference_actions,
+                    ApplyDeferred,
+                    record_resolutions,
+                )
+                    .chain(),
+            );
+        let workstation = Vec3::new(2.0, 0.0, 0.0);
+        // Somebody standing on the workstation and not moving: a casualty, or
+        // the worker for another plot.
+        app.world_mut().spawn((
+            CrewMember {
+                name: "Quartermaster Rhee".into(),
+                role: "Cargo".into(),
+            },
+            Transform::from_xyz(workstation.x, crate::crew::BODY_OFFSET, workstation.z),
+            Body::default(),
+            Bloodstream::default(),
+            CrewRoute::standing(),
+        ));
+        app.world_mut().spawn((
+            CrewMember {
+                name: "Clerk Nwosu".into(),
+                role: "Cargo".into(),
+            },
+            Transform::from_xyz(-2.0, crate::crew::BODY_OFFSET, 0.0),
+            Body::default(),
+            Bloodstream::default(),
+            CrewRoute::standing(),
+            UtilityControlBundle::new(UtilityAgent::new(23, 0)),
+            NpcJobProfile::new(
+                JobDomain::Cargo,
+                NarrativeTier::Support,
+                [JobCapability::new("cargo.sort")],
+            ),
+        ));
+        let target = if target_an_item {
+            // Produce lies a few centimetres off the spot, on the shelf.
+            let item = app
+                .world_mut()
+                .spawn(Transform::from_xyz(workstation.x + 0.11, 0.9, workstation.z))
+                .id();
+            ActionTarget::Entity(item)
+        } else {
+            ActionTarget::Point(workstation)
+        };
+        app.world_mut()
+            .resource_mut::<JobBoard>()
+            .publish(JobTicket {
+                id: JobTicketId(78),
+                domain: JobDomain::Cargo,
+                kind: "cargo.sort".into(),
+                target,
+                subject: None,
+                reservation: ReservationKey("utility.spot.cargo.sort".into()),
+                reservation_capacity: 1,
+                bucket: UtilityBucket::Routine,
+                urgency: Normalized::ONE,
+                required_capability: JobCapability::new("cargo.sort"),
+                created_at: 0.0,
+                deadline: None,
+                risk: Normalized::ZERO,
+                perform_seconds: 1.0,
+                state: JobTicketState::Available,
+            })
+            .unwrap();
+
+        let mut outcome = None;
+        for _ in 0..700 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(0.1));
+            app.update();
+            outcome = app
+                .world()
+                .resource::<ResolutionLog>()
+                .0
+                .iter()
+                .find(|resolution| resolution.key.action == UtilityActionId::PerformJob)
+                .map(|resolution| resolution.result);
+            if outcome.is_some() {
+                break;
+            }
+        }
+        outcome
     }
 
     /// A worker sent to another person must actually get there.

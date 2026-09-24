@@ -244,6 +244,9 @@ impl AidIntakes {
             (batch.state, next),
             (AidState::Accepted, AidState::Stored)
                 | (AidState::Stored, AidState::ReservedForUse)
+                // A shelved bottle that failed a patient is thrown out, so the
+                // next medic does not reach for the same bad stock.
+                | (AidState::Stored, AidState::Disposed)
                 | (AidState::ReservedForUse, AidState::Used)
                 | (AidState::Rejected, AidState::Returned)
                 | (AidState::Rejected, AidState::Disposed)
@@ -272,6 +275,98 @@ impl AidIntakes {
             &mut batch.contents,
             chem_sim::Solution::unbounded(),
         ))
+    }
+
+    /// Draws one dose off a shelved batch, leaving the rest on the shelf.
+    ///
+    /// The shelf's counterpart to [`Self::take_contents`]. A 30u bottle is
+    /// several patients' worth, and draining it into the first one would make
+    /// stocking Medical pointless. Split rather than taken, so the dose keeps
+    /// the batch's real composition — contaminants included — and a bad bottle
+    /// harms every patient it is used on, not just the first.
+    ///
+    /// The batch becomes `Used` once nothing is left, which is also what drops
+    /// it out of the save.
+    pub fn take_dose(
+        &mut self,
+        id: AidBatchId,
+        amount: chem_sim::Units,
+    ) -> Result<chem_sim::Solution, AidError> {
+        let batch = self.batches.get_mut(&id).ok_or(AidError::UnknownBatch)?;
+        if batch.state != AidState::Stored {
+            return Err(AidError::NotInState);
+        }
+        if batch.contents.is_empty() {
+            return Err(AidError::Empty);
+        }
+        let dose = batch.contents.split(amount);
+        if batch.contents.is_empty() {
+            batch.state = AidState::Used;
+        }
+        Ok(dose)
+    }
+
+    /// Shelves every accepted batch whose consequences have been paid, and
+    /// frees its department's intake for the next offer.
+    ///
+    /// Without this nothing in the game ever moved a batch past `Accepted`, so
+    /// the first donation a department took sat in its one intake slot for the
+    /// rest of the career and every later offer failed with `IntakeOccupied`.
+    /// You could help Medical exactly once.
+    ///
+    /// Waits for `consequences_applied` so the payout — which reads the
+    /// `Accepted` state — is never skipped by shelving in the same frame.
+    pub fn shelve_settled(&mut self) -> usize {
+        let settled: Vec<JobDomain> = self
+            .occupied
+            .iter()
+            .filter(|(_, id)| {
+                self.batches.get(id).is_some_and(|batch| {
+                    batch.state == AidState::Accepted && batch.consequences_applied
+                })
+            })
+            .map(|(domain, _)| *domain)
+            .collect();
+        for domain in &settled {
+            let id = self.occupied[domain];
+            self.batches
+                .get_mut(&id)
+                .expect("an occupied slot names a live batch")
+                .state = AidState::Stored;
+            self.occupied.remove(domain);
+        }
+        settled.len()
+    }
+
+    /// Every batch on a department's shelf, oldest first.
+    pub fn shelf(&self, domain: JobDomain) -> impl Iterator<Item = &AidBatch> {
+        let mut shelved: Vec<&AidBatch> = self
+            .batches
+            .values()
+            .filter(|batch| {
+                batch.provenance.domain == domain && batch.state == AidState::Stored
+            })
+            .collect();
+        shelved.sort_by(|a, b| {
+            a.provenance
+                .offered_at
+                .total_cmp(&b.provenance.offered_at)
+                .then(a.id.cmp(&b.id))
+        });
+        shelved.into_iter()
+    }
+
+    /// The newest batch a department has handled, whatever became of it.
+    fn latest(&self, domain: JobDomain) -> Option<&AidBatch> {
+        self.batches
+            .values()
+            .filter(|batch| batch.provenance.domain == domain)
+            .max_by(|a, b| {
+                a.provenance
+                    .offered_at
+                    .total_cmp(&b.provenance.offered_at)
+                    .then(a.id.cmp(&b.id))
+            })
     }
 
     /// Claims the one-time right to apply this batch's consequences.
@@ -376,7 +471,11 @@ impl AidIntakes {
     pub fn restore(&mut self, records: &[AidRecord], contributor: Entity) -> usize {
         *self = AidIntakes::default();
         for record in records {
-            if self.occupied.contains_key(&record.domain) {
+            // Shelved stock is not on the counter, so any number of batches
+            // can come back. Only something still at the intake competes for
+            // the one physical slot.
+            let on_shelf = record.state == AidState::Stored;
+            if !on_shelf && self.occupied.contains_key(&record.domain) {
                 continue;
             }
             self.next_id += 1;
@@ -397,7 +496,9 @@ impl AidIntakes {
                     consequences_applied: record.consequences_applied,
                 },
             );
-            self.occupied.insert(record.domain, id);
+            if !on_shelf {
+                self.occupied.insert(record.domain, id);
+            }
         }
         self.batches.len()
     }
@@ -413,6 +514,153 @@ pub struct PublicAidStatus {
     pub department: crate::orders::Department,
     pub state: Option<AidState>,
     pub claimed_label: Option<String>,
+    /// How ready the department's shelf is for each injury it treats from
+    /// stock. Empty for departments that keep no treatment shelf.
+    ///
+    /// Counted from **labels**, exactly as staff choose stock — never from
+    /// contents, or the menu would tell a client which bottle is really water.
+    #[serde(default)]
+    pub stock: Vec<StockReading>,
+}
+
+/// How many doses a shelf holds for one kind of injury, as staff would count
+/// them by reading the labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StockLevel {
+    Out,
+    Low,
+    Stocked,
+}
+
+impl StockLevel {
+    /// One dose left is "low": the next casualty empties it.
+    pub fn from_doses(doses: u32) -> Self {
+        match doses {
+            0 => StockLevel::Out,
+            1 => StockLevel::Low,
+            _ => StockLevel::Stocked,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StockLevel::Out => "out",
+            StockLevel::Low => "low",
+            StockLevel::Stocked => "stocked",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StockReading {
+    pub injury: String,
+    pub level: StockLevel,
+}
+
+/// Seconds a labelled bottle may sit unclaimed in Medical's delivery window
+/// before Medical takes it for the shelf.
+///
+/// The window is also where a player parks a finished batch for an order that
+/// has not walked in yet, and a matching order still takes the bottle first —
+/// this grace is what keeps that working. Long enough to cover a requester on
+/// their way; short enough that stocking Medical is simply "leave it there".
+const WINDOW_STOCK_GRACE_SECONDS: f32 = 30.0;
+
+/// Medical collects labelled bottles left in its delivery window for its shelf.
+///
+/// **Interim entry point.** The plan is a dedicated storage machine or a room
+/// shared between Chemistry and Medical. When that exists it replaces this one
+/// system; the shelf behind it (`AidIntakes::shelf`, `take_dose`, medical's
+/// `treat_from_stock` and `shelf_readiness`) does not care how bottles arrive.
+///
+/// This is how a player stocks Medical: put a labelled bottle in the window.
+/// It goes through the same intake as any donation — assessed by a medic,
+/// then shelved — so nothing here decides whether the bottle is any good.
+///
+/// Three rules, each deliberate:
+/// - **Labelled only.** Staff never dose from a bottle they cannot name, so an
+///   unlabelled one would sit on the shelf unused. It stays in the window,
+///   where an order can still take it.
+/// - **Anonymous.** The window is a drop box — window deliveries record no
+///   supplier either — so the donation names no contributor, and no witness
+///   memory is raised: a medic emptying a tray is not suspicious handling.
+/// - **One at a time.** The intake is a single slot. A second bottle waits in
+///   the window until the first has been assessed and shelved.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn collect_window_donations(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut waited: Local<std::collections::HashMap<Entity, f32>>,
+    mut intakes: ResMut<AidIntakes>,
+    db: Option<Res<crate::chem_data::ChemDb>>,
+    windows: Query<(
+        Entity,
+        &crate::machines::Machine,
+        Option<&crate::lab::DeliveryLane>,
+    )>,
+    slotted: Query<(Entity, &crate::containers::InSlot)>,
+    slotted_b: Query<(Entity, &crate::containers::InSlotB)>,
+    slotted_c: Query<(Entity, &crate::containers::InSlotC)>,
+    containers: Query<&crate::containers::Container>,
+    labels: Query<&crate::labels::Label>,
+) {
+    let mut in_window = Vec::new();
+    for (window, machine, lane) in &windows {
+        if machine.kind != crate::machines::MachineKind::DeliveryWindow
+            || lane.copied() != Some(crate::lab::DeliveryLane::Medical)
+        {
+            continue;
+        }
+        in_window.extend(
+            [
+                crate::machines::slotted_container(window, &slotted),
+                crate::machines::slotted_container_b(window, &slotted_b),
+                crate::machines::slotted_container_c(window, &slotted_c),
+            ]
+            .into_iter()
+            .flatten(),
+        );
+    }
+    // A bottle taken out of the window starts its grace over if it comes back.
+    waited.retain(|bottle, _| in_window.contains(bottle));
+
+    let now = time.elapsed_secs();
+    for bottle in in_window {
+        let Ok(label) = labels.get(bottle) else {
+            continue;
+        };
+        let Ok(container) = containers.get(bottle) else {
+            continue;
+        };
+        // A batch still reacting is not finished, and the window already
+        // refuses to hand one over for the same reason.
+        if db
+            .as_deref()
+            .is_some_and(|db| chem_sim::is_reacting(&container.solution, &db.reactions))
+        {
+            continue;
+        }
+        let sat = waited.entry(bottle).or_default();
+        *sat += time.delta_secs();
+        if *sat < WINDOW_STOCK_GRACE_SECONDS {
+            continue;
+        }
+        let provenance = AidProvenance {
+            contributor: Entity::PLACEHOLDER,
+            claimed_label: Some(label.0.clone()),
+            offered_at: now,
+            domain: JobDomain::Medical,
+        };
+        // Refused while the intake is still busy with the last bottle; this
+        // one simply waits in the window and is tried again next frame.
+        if intakes
+            .offer(JobDomain::Medical, provenance, container.solution.clone())
+            .is_ok()
+        {
+            commands.entity(bottle).despawn();
+            waited.remove(&bottle);
+        }
+    }
 }
 
 /// The authored intake spot for one department, by [`super::jobs::UtilitySpots`] id.
@@ -825,6 +1073,12 @@ fn pay_out_aid_outcomes(
     }
 }
 
+/// Moves paid-out accepted batches onto the shelf. Chained after
+/// [`pay_out_aid_outcomes`] so the payout always sees `Accepted` first.
+fn shelve_accepted_aid(mut intakes: ResMut<AidIntakes>) {
+    intakes.shelve_settled();
+}
+
 /// How loudly a handoff registers to anyone nearby. Moderate on purpose: this
 /// is somebody setting a container down on a counter, not a shout.
 const HANDOFF_STRENGTH: f32 = 0.55;
@@ -856,15 +1110,26 @@ fn reset_aid(mut intakes: ResMut<AidIntakes>) {
 /// Publishes each department's intake state for the Crew menu.
 fn publish_aid_status(
     intakes: Res<AidIntakes>,
+    db: Option<Res<crate::chem_data::ChemDb>>,
     mut rows: Query<(&super::public::DepartmentStatusRow, &mut PublicAidStatus)>,
 ) {
     for (row, mut status) in &mut rows {
         let domain = JobDomain::from_department(row.0);
-        let batch = intakes.in_intake(domain);
+        let stock = match (domain, db.as_deref()) {
+            (JobDomain::Medical, Some(db)) => super::medical::shelf_readiness(&intakes, db),
+            _ => Vec::new(),
+        };
+        // The intake empties the moment an accepted batch is shelved, so fall
+        // back to the newest batch. Otherwise a donation's "Stored" outcome
+        // would vanish from the menu the frame it happened.
+        let batch = intakes
+            .in_intake(domain)
+            .or_else(|| intakes.latest(domain));
         let next = PublicAidStatus {
             department: row.0,
             state: batch.map(|batch| batch.state),
             claimed_label: batch.and_then(|batch| batch.provenance.claimed_label.clone()),
+            stock,
         };
         if *status != next {
             *status = next;
@@ -888,10 +1153,12 @@ pub(super) fn register(app: &mut App) {
         .add_systems(
             Update,
             (
+                collect_window_donations,
                 handle_aid_offers,
                 witness_aid_offers,
                 apply_assessment_results,
                 pay_out_aid_outcomes,
+                shelve_accepted_aid,
                 publish_assessment_tickets,
             )
                 .chain()
@@ -1282,6 +1549,7 @@ mod tests {
                     witness_aid_offers,
                     apply_assessment_results,
                     pay_out_aid_outcomes,
+                    shelve_accepted_aid,
                     publish_assessment_tickets,
                 )
                     .chain(),
@@ -1400,9 +1668,14 @@ mod tests {
 
         worker_finishes_assessment(&mut app, worker);
 
+        // Accepted, paid, and moved off the counter onto the shelf — the end
+        // of the chain is stock Medical can use, not a batch left in the slot.
         let intakes = app.world().resource::<AidIntakes>();
-        let batch = intakes.in_intake(JobDomain::Medical).expect("still there");
-        assert_eq!(batch.state, AidState::Accepted);
+        assert!(intakes.in_intake(JobDomain::Medical).is_none());
+        let batch = intakes
+            .shelf(JobDomain::Medical)
+            .next()
+            .expect("the donation is on the shelf");
         assert!(batch.consequences_applied, "the outcome was paid out");
         assert_eq!(
             app.world()
@@ -1475,10 +1748,18 @@ mod tests {
         );
     }
 
+    /// The loop has to close, or aid is a one-shot for the whole career.
+    ///
+    /// This test used to advance the first batch to `Stored` and clear the
+    /// intake *by hand* — the one step no production system ever took. So it
+    /// passed while the real game jammed: the first accepted donation sat in
+    /// Medical's intake forever and every later offer failed silently with
+    /// `IntakeOccupied`. It now lets the real chain shelve the batch.
+    ///
+    /// Falsified by removing `shelve_accepted_aid` from the chain: the second
+    /// offer is refused and `len()` stays at 1.
     #[test]
-    fn a_second_donation_becomes_possible_once_the_first_is_stored_away() {
-        // The loop has to close, or aid is a one-shot per shift. Offer,
-        // assess, store, clear, offer again — all through the real systems.
+    fn a_second_donation_fits_once_the_first_is_shelved() {
         let mut app = end_to_end_app();
         let (player, container) = spawn_player(&mut app, SPOT);
         // Labelled, so the department accepts it — an unmarked container from
@@ -1491,16 +1772,13 @@ mod tests {
         request_offer(&mut app);
         worker_finishes_assessment(&mut app, worker);
 
-        let id = app
-            .world()
-            .resource::<AidIntakes>()
-            .in_intake(JobDomain::Medical)
-            .unwrap()
-            .id;
         {
-            let mut intakes = app.world_mut().resource_mut::<AidIntakes>();
-            intakes.advance(id, AidState::Stored).unwrap();
-            assert_eq!(intakes.clear_intake(JobDomain::Medical), Some(id));
+            let intakes = app.world().resource::<AidIntakes>();
+            assert!(
+                intakes.in_intake(JobDomain::Medical).is_none(),
+                "an accepted donation leaves the counter on its own",
+            );
+            assert_eq!(intakes.shelf(JobDomain::Medical).count(), 1);
         }
 
         // A fresh container in the same hand.
@@ -1586,6 +1864,215 @@ mod tests {
         let batch = restored.in_intake(JobDomain::Medical).unwrap();
         assert!(batch.consequences_applied);
         assert_eq!(restored.claim_payout(batch.id), Err(AidError::AlreadyPaid));
+    }
+
+    /// Offers, accepts, pays and shelves one batch, the way the live chain
+    /// does, and returns its id.
+    fn shelve_one(intakes: &mut AidIntakes, label: &str, units: i32) -> AidBatchId {
+        let id = intakes
+            .offer(JobDomain::Medical, provenance(Some(label)), solution(units))
+            .unwrap();
+        intakes.assess(id, Ok(())).unwrap();
+        intakes.claim_payout(id).unwrap();
+        assert_eq!(intakes.shelve_settled(), 1);
+        id
+    }
+
+    /// A stocked department is several bottles, and a reload must keep all of
+    /// them. `restore` used to route every record through the one-per-department
+    /// intake slot, which silently kept the first and dropped the rest.
+    ///
+    /// Falsified by removing the `on_shelf` exemption in `restore`: only one
+    /// batch comes back.
+    #[test]
+    fn a_shelf_of_three_batches_survives_a_reload() {
+        let mut intakes = AidIntakes::default();
+        for label in ["kelotane", "bicaridine", "dylovene"] {
+            shelve_one(&mut intakes, label, 15);
+        }
+
+        let text = ron::ser::to_string(&intakes.snapshot()).unwrap();
+        let decoded: Vec<AidRecord> = ron::from_str(&text).unwrap();
+        let mut restored = AidIntakes::default();
+        restored.restore(&decoded, Entity::PLACEHOLDER);
+
+        let labels: Vec<_> = restored
+            .shelf(JobDomain::Medical)
+            .filter_map(|batch| batch.provenance.claimed_label.clone())
+            .collect();
+        assert_eq!(labels.len(), 3, "every bottle on the shelf came back");
+        assert!(
+            restored.in_intake(JobDomain::Medical).is_none(),
+            "shelved stock is not sitting on the counter",
+        );
+    }
+
+    /// Careers saved before this fix hold an `Accepted`, already-paid batch
+    /// jammed in the intake. The shelving step has to free it on load, or those
+    /// players stay locked out of donating for good.
+    #[test]
+    fn a_batch_jammed_in_an_old_save_is_shelved_on_load() {
+        let (mut intakes, id) = offered();
+        intakes.assess(id, Ok(())).unwrap();
+        intakes.claim_payout(id).unwrap();
+        // What an old save wrote: accepted, paid, never moved.
+        let mut restored = AidIntakes::default();
+        restored.restore(&intakes.snapshot(), Entity::PLACEHOLDER);
+        assert!(restored.in_intake(JobDomain::Medical).is_some());
+
+        assert_eq!(restored.shelve_settled(), 1);
+        assert!(restored.in_intake(JobDomain::Medical).is_none());
+        assert!(restored
+            .offer(JobDomain::Medical, provenance(Some("saline")), solution(5))
+            .is_ok());
+    }
+
+    /// Stocking is only worth it if a bottle is several patients' worth.
+    /// `take_contents` drains a whole batch into one body; the shelf draws a
+    /// dose at a time. Falsified by making `take_dose` take everything: the
+    /// second draw finds the batch `Used`.
+    #[test]
+    fn one_bottle_treats_several_patients_then_is_used_up() {
+        let mut intakes = AidIntakes::default();
+        let id = shelve_one(&mut intakes, "kelotane", 15);
+        let dose = chem_sim::Units::whole(5);
+
+        for patient in 1..=3 {
+            let drawn = intakes
+                .take_dose(id, dose)
+                .unwrap_or_else(|error| panic!("patient {patient} got nothing: {error:?}"));
+            assert_eq!(drawn.total_volume(), dose);
+        }
+        assert_eq!(intakes.get(id).unwrap().state, AidState::Used);
+        assert_eq!(intakes.take_dose(id, dose), Err(AidError::NotInState));
+        assert!(
+            intakes.snapshot().is_empty(),
+            "an empty bottle is not written back into the save",
+        );
+    }
+
+    /// Only shelved stock is drawn from. A batch nobody has assessed yet could
+    /// be anything, and one waiting to be paid for is still on the counter.
+    #[test]
+    fn nothing_is_drawn_from_a_batch_that_is_not_on_the_shelf() {
+        let (mut intakes, id) = offered();
+        let dose = chem_sim::Units::whole(5);
+        assert_eq!(intakes.take_dose(id, dose), Err(AidError::NotInState));
+        intakes.assess(id, Ok(())).unwrap();
+        assert_eq!(intakes.take_dose(id, dose), Err(AidError::NotInState));
+    }
+
+    /// Shelving must never let a donation skip its standing. The payout reads
+    /// the `Accepted` state, so shelving before it has run would erase the only
+    /// state it pays on. Scheduled *before* the payout on purpose — the worst
+    /// order — so this holds whatever the chain does. Falsified by dropping the
+    /// `consequences_applied` requirement from `shelve_settled`: standing stays 0.
+    #[test]
+    fn shelving_a_donation_still_pays_its_standing_exactly_once() {
+        let mut app = payout_app();
+        app.add_systems(Update, shelve_accepted_aid.before(pay_out_aid_outcomes));
+        let id = {
+            let mut intakes = app.world_mut().resource_mut::<AidIntakes>();
+            let id = intakes
+                .offer(JobDomain::Medical, provenance(Some("saline")), solution(10))
+                .unwrap();
+            intakes.assess(id, Ok(())).unwrap();
+            id
+        };
+        for _ in 0..10 {
+            app.update();
+        }
+        assert_eq!(medical_standing(&app), ACCEPTED_STANDING);
+        assert_eq!(
+            app.world().resource::<AidIntakes>().get(id).unwrap().state,
+            AidState::Stored,
+        );
+    }
+
+    fn window_app() -> App {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<AidIntakes>()
+            .add_systems(Update, collect_window_donations);
+        app
+    }
+
+    /// A window, and one bottle sitting in its first tray slot.
+    fn bottle_in_window(
+        app: &mut App,
+        lane: crate::lab::DeliveryLane,
+        label: Option<&str>,
+    ) -> Entity {
+        let window = app
+            .world_mut()
+            .spawn((
+                crate::machines::Machine::new(crate::machines::MachineKind::DeliveryWindow),
+                lane,
+            ))
+            .id();
+        let mut bottle = app.world_mut().spawn((
+            crate::containers::Container {
+                kind: crate::containers::ContainerKind::Beaker,
+                solution: solution(15),
+            },
+            crate::containers::InSlot(window),
+        ));
+        if let Some(label) = label {
+            bottle.insert(crate::labels::Label(label.into()));
+        }
+        bottle.id()
+    }
+
+    fn wait(app: &mut App, seconds: f32) {
+        for _ in 0..(seconds * 4.0).round() as usize {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(0.25));
+            app.update();
+        }
+    }
+
+    /// Stocking Medical is "leave a labelled bottle in its window". It waits
+    /// out the grace first — so a batch parked for an incoming order is not
+    /// snatched — then goes to the intake for assessment like any donation.
+    ///
+    /// Falsified by dropping the grace check: the first assert fails because
+    /// the bottle is gone after five seconds.
+    #[test]
+    fn a_labelled_bottle_left_in_medicals_window_goes_to_the_shelf_intake() {
+        let mut app = window_app();
+        let bottle = bottle_in_window(&mut app, crate::lab::DeliveryLane::Medical, Some("Kelotane"));
+
+        wait(&mut app, 5.0);
+        assert!(
+            app.world().get_entity(bottle).is_ok(),
+            "a bottle is left alone while an order might still be coming for it",
+        );
+
+        wait(&mut app, WINDOW_STOCK_GRACE_SECONDS);
+        let intakes = app.world().resource::<AidIntakes>();
+        let batch = intakes
+            .in_intake(JobDomain::Medical)
+            .expect("the bottle reached Medical's intake");
+        assert_eq!(batch.state, AidState::AwaitingAssessment);
+        assert_eq!(batch.provenance.claimed_label.as_deref(), Some("Kelotane"));
+        assert!(app.world().get_entity(bottle).is_err(), "it left the window");
+    }
+
+    /// The test above is the positive control for both of these: same wait,
+    /// only the label or the window differs. Falsified by removing the label
+    /// check (the unlabelled bottle is taken) or the lane check (the public
+    /// window's bottle is taken).
+    #[test]
+    fn unlabelled_bottles_and_the_public_window_are_left_alone() {
+        let mut app = window_app();
+        let unlabelled = bottle_in_window(&mut app, crate::lab::DeliveryLane::Medical, None);
+        let public = bottle_in_window(&mut app, crate::lab::DeliveryLane::Public, Some("Kelotane"));
+
+        wait(&mut app, WINDOW_STOCK_GRACE_SECONDS + 5.0);
+        assert!(app.world().get_entity(unlabelled).is_ok());
+        assert!(app.world().get_entity(public).is_ok());
+        assert!(app.world().resource::<AidIntakes>().is_empty());
     }
 
     #[test]
