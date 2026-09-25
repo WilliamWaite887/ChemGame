@@ -2529,8 +2529,7 @@ pub(crate) fn walk_route(
             motion.advance(
                 entity,
                 walked_from,
-                target,
-                *route.waypoints.last().unwrap_or(&target),
+                route.waypoints.get(route.index..).unwrap_or(&[]),
                 step.length(),
                 if leaving_the_station {
                     None

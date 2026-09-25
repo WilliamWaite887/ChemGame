@@ -452,6 +452,7 @@ fn withdraw(commands: &mut Commands, entity: Entity, route: &mut CrewRoute) {
             crate::orders::HostileOrder,
             crate::orders::IllicitOrder,
             crate::orders::OrderUse,
+            crate::orders::RetainsDelivery,
             queue::QueuePosition,
         )>()
         .insert(Interactable::new("Crew member"));

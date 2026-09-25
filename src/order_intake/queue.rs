@@ -473,8 +473,7 @@ mod tests {
                         motion.advance(
                             incoming,
                             at,
-                            goal,
-                            goal,
+                            &[goal],
                             0.42,
                             Some(world.resource::<crate::lab::WalkableAreas>()),
                             crate::crew::BODY_OFFSET,
@@ -656,6 +655,186 @@ mod tests {
                     .reached
             );
         }
+    }
+
+    /// A shift of customers from every department, on the real map: in
+    /// through the Chemistry entrance, greeted, down the pickup line, served
+    /// slowly enough that the line backs up the entrance, and home again.
+    /// Nobody may stand still for long anywhere but their own queue place.
+    ///
+    /// Each of three bugs fails this on its own. A body sliding into the
+    /// entrance off the corridor jittered on the spot, far enough from the
+    /// door that it never opened (the stall William photographed). A walker
+    /// blocked on a long trip aimed its detour at the far end of the trip and
+    /// never found one. And the line stood 0.25 m off the entrance's east
+    /// edge, a strip nobody could leave once a customer walked into it.
+    #[test]
+    fn customers_pass_through_the_chemistry_entrance_all_shift_without_stalling() {
+        const SERVE_EVERY: f32 = 40.0;
+        const STALL: f32 = 8.0;
+        let areas = crate::lab::tb_map::authored_walkable_areas();
+        let roles = [
+            "Security",
+            "Engineering",
+            "Cargo",
+            "Botany",
+            "Service",
+            "Bridge",
+        ];
+        let mut departments = crate::crew::Departments::default();
+        for role in roles {
+            departments.set(
+                role.into(),
+                crate::lab::tb_map::authored_department_home(role),
+            );
+        }
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .insert_resource(departments)
+            .insert_resource(crate::lab::tb_map::authored_delivery_stations())
+            .init_resource::<PreparedQueues>()
+            .init_resource::<crate::npc_motion::NpcMotion>()
+            .insert_resource(NavGraph::build(&areas, crate::nav::NAV_RADIUS))
+            .insert_resource(areas)
+            .insert_resource(crate::lab::tb_map::authored_queue_paths())
+            .add_systems(
+                Update,
+                (
+                    crate::npc_motion::snapshot,
+                    assign_positions,
+                    crate::crew::walk_route,
+                )
+                    .chain(),
+            );
+
+        struct Customer {
+            entity: Entity,
+            served: bool,
+            greeted_at: Option<f32>,
+            last_at: Vec3,
+            last_moved: f32,
+        }
+        let mut customers: Vec<Customer> = Vec::new();
+        let mut spawned = 0_u64;
+        let mut last_served = 0.0;
+        let mut stalls = Vec::new();
+        for frame in 0..14_400 {
+            let now = frame as f32 * 0.05;
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(50));
+            app.update();
+            customers.retain(|c| app.world().get_entity(c.entity).is_ok());
+
+            // One arrival every 12 s, never more waiting to be greeted than
+            // the intake admits.
+            let waiting = customers
+                .iter()
+                .filter(|c| app.world().get::<PendingOrder>(c.entity).is_some())
+                .count();
+            if frame % 240 == 0 && waiting < super::super::WAITING_LIMIT {
+                let role = roles[spawned as usize % roles.len()];
+                let home = crate::lab::tb_map::authored_department_home(role);
+                let entity = app
+                    .world_mut()
+                    .spawn((
+                        CrewMember {
+                            name: format!("{role} {spawned}"),
+                            role: role.into(),
+                        },
+                        Transform::from_translation(home + Vec3::Y * crate::crew::BODY_OFFSET),
+                        CrewRoute::arrival_for(DeliveryLane::Public, 0.0),
+                        PendingOrder::new(
+                            super::super::tests::sample_order(),
+                            super::super::RequestContext {
+                                id: spawned,
+                                source: super::super::RequestSource::Ordinary,
+                                campaign: None,
+                                greeting: super::super::GreetingKind::Ordinary,
+                                step: None,
+                            },
+                        ),
+                    ))
+                    .id();
+                customers.push(Customer {
+                    entity,
+                    served: false,
+                    greeted_at: None,
+                    last_at: home,
+                    last_moved: now,
+                });
+                spawned += 1;
+            }
+
+            // Serve whoever is at the front of the pickup line.
+            if now - last_served > SERVE_EVERY {
+                let front = customers
+                    .iter()
+                    .filter(|c| {
+                        app.world()
+                            .get::<QueuePosition>(c.entity)
+                            .is_some_and(|q| q.pickup && q.reached)
+                    })
+                    .min_by_key(|c| app.world().get::<AcceptedOrder>(c.entity).unwrap().sequence)
+                    .map(|c| c.entity);
+                if let Some(entity) = front {
+                    last_served = now;
+                    app.world_mut()
+                        .entity_mut(entity)
+                        .remove::<(Order, AcceptedOrder)>();
+                    app.world_mut()
+                        .get_mut::<CrewRoute>(entity)
+                        .unwrap()
+                        .leave();
+                    let customer = customers.iter_mut().find(|c| c.entity == entity).unwrap();
+                    customer.served = true;
+                    customer.last_moved = now;
+                }
+            }
+
+            for customer in &mut customers {
+                let at = app
+                    .world()
+                    .get::<Transform>(customer.entity)
+                    .unwrap()
+                    .translation;
+                let place = app.world().get::<QueuePosition>(customer.entity).copied();
+                // Accept each order 3 s after its customer reaches the window.
+                if place.is_some_and(|q| q.reached && !q.pickup) {
+                    let greeted = *customer.greeted_at.get_or_insert(now);
+                    if now - greeted > 3.0 {
+                        app.world_mut()
+                            .entity_mut(customer.entity)
+                            .remove::<PendingOrder>()
+                            .insert((
+                                super::super::tests::sample_order(),
+                                AcceptedOrder {
+                                    sequence: frame as u64,
+                                },
+                            ));
+                    }
+                }
+                let settled = !customer.served && place.is_some_and(|q| q.reached);
+                if settled || crate::nav::flat_distance(at, customer.last_at) > 0.3 {
+                    customer.last_at = at;
+                    customer.last_moved = now;
+                } else if now - customer.last_moved > STALL {
+                    stalls.push(format!(
+                        "{:.0}s: {} stuck at {at:.2?} heading for {:?}",
+                        now,
+                        app.world().get::<CrewMember>(customer.entity).unwrap().name,
+                        place.map(|q| q.target),
+                    ));
+                    customer.last_moved = now;
+                }
+            }
+        }
+        assert!(spawned >= 30, "only {spawned} customers came");
+        assert!(
+            stalls.is_empty(),
+            "customers stalled:\n{}",
+            stalls.join("\n")
+        );
     }
 
     fn exercise_long_line(lane: DeliveryLane) {

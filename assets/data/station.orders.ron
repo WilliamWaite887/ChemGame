@@ -350,6 +350,8 @@
         (
             reagent: "hyronalin",
             themes: ["radiation"],
+            // The requester is the one exposed, so they take it at the window.
+            self_dose: true,
             amounts: [20, 30],
             plea: "Walked past a leaking container. Mild dose. Something for it should do.",
             specific_plea: "Walked past a leaking container. Mild dose. Hyronalin should do.",
@@ -357,6 +359,8 @@
         (
             reagent: "arithrazine",
             themes: ["radiation"],
+            // The requester is the one exposed, so they take it at the window.
+            self_dose: true,
             amounts: [20, 30],
             plea: "Containment failure. This is a serious dose. Your strongest anti-rad, now.",
             specific_plea: "Containment failure. This is a serious dose. Arithrazine, now — nothing else touches it in time.",

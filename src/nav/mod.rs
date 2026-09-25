@@ -806,8 +806,7 @@ impl Trail {
                 motion.advance(
                     *entity,
                     transform.translation,
-                    waypoint,
-                    *self.path.last().unwrap_or(&waypoint),
+                    &self.path[self.waypoint..],
                     walked,
                     areas,
                     body_offset,

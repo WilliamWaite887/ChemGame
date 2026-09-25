@@ -2082,6 +2082,7 @@ mod tests {
             exact: false,
             minimum_purity: 0.0,
             patience_scale: 1.0,
+            self_dose: false,
         }
     }
 

@@ -189,6 +189,12 @@ pub struct RequestDef {
     /// Per-request time allowance for unusually involved syntheses.
     #[serde(default = "default_request_patience_scale")]
     pub patience_scale: f32,
+    /// The requester is the patient and takes the dose at the window. Only
+    /// true when the plea says so ("Walked past a leaking container"): every
+    /// other request is for a drill, a machine or someone else's casualty, so
+    /// the batch leaves with the requester instead (see [`RetainsDelivery`]).
+    #[serde(default)]
+    pub self_dose: bool,
 }
 
 fn default_request_patience_scale() -> f32 {
@@ -1750,6 +1756,7 @@ fn generate_orders(
         ),
         crate::interaction::Interactable::new("Waiting to speak"),
     ));
+    retain_unless_self_dose(&mut commands, crew, request);
     if is_development {
         commands.entity(crew).insert(DevelopmentOrder {
             expiry_standing: station.config.ramp.stretch_expiry_standing.min(0),
@@ -1903,11 +1910,22 @@ fn generate_specific_orders(
         ),
         crate::interaction::Interactable::new("Waiting to speak"),
     ));
+    retain_unless_self_dose(&mut commands, crew, request);
 
     info!(
         "{} ({}) specifically wants {} {}",
         crew_def.name, crew_def.role, amount, reagent_name
     );
+}
+
+/// An ordinary request is used the way its plea says: drunk at the window only
+/// when the requester is the patient, carried off for the job otherwise.
+fn retain_unless_self_dose(commands: &mut Commands, crew: Entity, request: &RequestDef) {
+    if !request.self_dose {
+        commands.entity(crew).insert(RetainsDelivery {
+            request: request.reagent.clone(),
+        });
+    }
 }
 
 pub(crate) fn physical_reagent_inventory(
@@ -2063,7 +2081,8 @@ pub(crate) fn expire_orders(
             .remove::<crate::security_case::OrderHold>()
             .remove::<crate::order_intake::AcceptedOrder>()
             .remove::<DevelopmentOrder>()
-            .remove::<OrderUse>();
+            .remove::<OrderUse>()
+            .remove::<RetainsDelivery>();
         route.leave();
     }
 }
@@ -2642,6 +2661,7 @@ fn complete_delivery(
         .entity(crew)
         .remove::<Order>()
         .remove::<OrderUse>()
+        .remove::<RetainsDelivery>()
         .remove::<crate::security_case::OrderHold>()
         .remove::<crate::order_intake::AcceptedOrder>()
         .remove::<DevelopmentOrder>()
@@ -5238,6 +5258,32 @@ mod tests {
             0,
             "the bonus is spent, not banked indefinitely"
         );
+    }
+
+    /// Customers were drinking gunpowder briefs and a blinded technician's
+    /// eye drops at the window. Only a requester who is the patient drinks.
+    #[test]
+    fn a_requester_drinks_the_delivery_only_when_the_plea_says_they_are_the_patient() {
+        for self_dose in [false, true] {
+            let mut app = generate_orders_app();
+            for request in &mut app
+                .world_mut()
+                .resource_mut::<StationData>()
+                .config
+                .requests
+            {
+                request.self_dose = self_dose;
+            }
+            advance(&mut app, 1.0);
+            let mut orders = app
+                .world_mut()
+                .query_filtered::<Has<RetainsDelivery>, With<crate::order_intake::PendingOrder>>();
+            assert_eq!(
+                orders.single(app.world()).unwrap(),
+                !self_dose,
+                "self_dose {self_dose}: whether the requester keeps the batch"
+            );
+        }
     }
 
     #[test]

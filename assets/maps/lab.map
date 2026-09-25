@@ -7732,21 +7732,21 @@
 "classname" "queue_point"
 "lane" "public"
 "sequence" "2"
-"origin" "-244 -176 0"
+"origin" "-244 -180 0"
 }
 
 {
 "classname" "queue_point"
 "lane" "public"
 "sequence" "3"
-"origin" "-340 -176 0"
+"origin" "-340 -180 0"
 }
 
 {
 "classname" "queue_point"
 "lane" "public"
 "sequence" "4"
-"origin" "-552 -176 0"
+"origin" "-552 -180 0"
 }
 
 {

@@ -678,6 +678,7 @@ pub(super) fn open_cases_from_incidents(
             .remove::<super::SuspendedUtilityControl>()
             .remove::<Order>()
             .remove::<OrderUse>()
+            .remove::<crate::orders::RetainsDelivery>()
             .remove::<PendingOrder>()
             .remove::<AcceptedOrder>()
             .remove::<AwaitingConversation>()

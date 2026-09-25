@@ -139,6 +139,31 @@ fn flat(v: Vec3) -> Vec2 {
     Vec2::new(v.x, v.z)
 }
 
+/// How far along its own route a blocked walker aims its detour, in metres.
+///
+/// Far enough to get past a queue or a body in a doorway, near enough that the
+/// search stays local. Aiming at the route's final goal instead failed for any
+/// walk longer than the search box: a customer leaving the Chemistry entrance
+/// for a department 100 m away searched toward it, ran out of budget, and
+/// pushed into the pickup line forever.
+const DETOUR_LOOKAHEAD: f32 = 4.0;
+
+/// The point [`DETOUR_LOOKAHEAD`] metres along `route` from `from`, or the end
+/// of the route if it is shorter.
+fn lookahead(from: Vec3, route: &[Vec3]) -> Vec3 {
+    let mut left = DETOUR_LOOKAHEAD;
+    let mut at = from;
+    for &next in route {
+        let leg = flat(next - at).length();
+        if leg >= left && leg > 0.0 {
+            return at.lerp(next, left / leg);
+        }
+        left -= leg;
+        at = next;
+    }
+    at
+}
+
 /// A waypoint is only a routing aid. If its successor is visible across
 /// walkable floor, a passer can continue beside a body occupying that aid.
 pub(crate) fn walkable_segment(areas: &WalkableAreas, from: Vec3, to: Vec3, offset: f32) -> bool {
@@ -205,17 +230,20 @@ impl NpcMotion {
     /// Follow a short, collision-checked detour around a stationary group.
     /// Remembering the route prevents two equally good sidesteps from making
     /// an NPC oscillate at a doorway. The normal navigation goal is preserved.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// `route` is what is left of the walk, current waypoint first.
     pub fn advance(
         &mut self,
         entity: Entity,
         from: Vec3,
-        waypoint: Vec3,
-        goal: Vec3,
+        route: &[Vec3],
         distance: f32,
         areas: Option<&WalkableAreas>,
         offset: f32,
     ) -> Vec3 {
+        let (Some(&waypoint), Some(&goal)) = (route.first(), route.last()) else {
+            return from;
+        };
         let mut detour = self.detours.remove(&entity);
         if detour
             .as_ref()
@@ -246,7 +274,7 @@ impl NpcMotion {
             if let Some(areas) = areas {
                 detour = Some(Detour {
                     goal,
-                    path: self.find_detour(entity, result, goal, areas, offset),
+                    path: self.find_detour(entity, result, lookahead(result, route), areas, offset),
                     retry_at: self.now + 0.75,
                 });
             }
@@ -299,6 +327,9 @@ impl NpcMotion {
         ))]);
         let mut costs = HashMap::from([((0, 0), 0_u32)]);
         let mut came = HashMap::new();
+        // A goal somebody is standing on can never be stepped onto, so any
+        // cell beside it will do: the detour only has to get past the crowd.
+        let goal_free = clear(goal, goal);
         let mut examined = 0;
         while let Some(std::cmp::Reverse((_, cost, key))) = frontier.pop() {
             if costs.get(&key) != Some(&cost) {
@@ -309,8 +340,12 @@ impl NpcMotion {
                 break;
             }
             let at = position(key);
-            if flat(at - goal).length() <= 0.4 && clear(at, goal) {
-                let mut result = VecDeque::from([goal]);
+            let near = flat(at - goal).length();
+            if near <= 0.4 && clear(at, goal) || near <= 0.6 && !goal_free {
+                let mut result = VecDeque::new();
+                if goal_free {
+                    result.push_back(goal);
+                }
                 let mut current = key;
                 while current != (0, 0) {
                     result.push_front(position(current));
@@ -386,7 +421,14 @@ impl NpcMotion {
                 if flat(candidate - position).length() < stride * 0.3 {
                     continue;
                 }
-                if flat(candidate - position).length() > stride * 1.05 {
+                // Refuses a containment jump into another room, but not the
+                // few centimetres containment slides a body along a wall
+                // corner. Rejecting that slide at the throat of the
+                // Chemistry entrance made the fallback angles back away from
+                // it, and the walker jittered on the spot every frame.
+                // Rooms are at least a wall plus two body radii apart, so
+                // 0.1 m cannot cross one.
+                if flat(candidate - position).length() > stride * 1.05 + 0.1 {
                     continue;
                 }
                 let blocked = self.bodies.iter().any(|(&other, &at)| {
@@ -494,8 +536,8 @@ mod tests {
         motion.bodies.insert(incoming, b);
         for frame in 0..120 {
             motion.now = frame as f64 * 0.2;
-            a = motion.advance(outgoing, a, end_a, end_a, 0.42, Some(&areas), 0.93);
-            b = motion.advance(incoming, b, end_b, end_b, 0.42, Some(&areas), 0.93);
+            a = motion.advance(outgoing, a, &[end_a], 0.42, Some(&areas), 0.93);
+            b = motion.advance(incoming, b, &[end_b], 0.42, Some(&areas), 0.93);
             assert!(a.distance(b) >= CLEARANCE - 0.001);
             for p in [a, b] {
                 assert!((0.35..=1.65).contains(&p.x));
@@ -504,6 +546,32 @@ mod tests {
         assert!(
             a.z > 2.5 && b.z < -2.5,
             "opposing traffic deadlocked: {a:?} {b:?}"
+        );
+    }
+
+    /// The Chemistry entrance is narrower than the corridor it opens off, so
+    /// a body heading in from beside it is slid a few centimetres sideways
+    /// onto the entrance floor. Refusing that slide as a "jump" left a
+    /// customer jittering at this exact spot, too far from the door to open it.
+    #[test]
+    fn a_body_slides_round_the_chemistry_entrance_corner_instead_of_jittering() {
+        let areas = crate::lab::tb_map::authored_walkable_areas();
+        let mut motion = NpcMotion::default();
+        let body = Entity::from_bits(1);
+        let inside = Vec3::new(3.40, 0.93, 10.12);
+        let mut at = Vec3::new(3.16, 0.93, 10.35);
+        for _ in 0..40 {
+            at = motion.step(
+                body,
+                at,
+                at + (inside - at).normalize_or_zero() * 0.07,
+                Some(&areas),
+                0.93,
+            );
+        }
+        assert!(
+            flat(at - inside).length() < 0.1,
+            "stuck at {at:?} beside the entrance"
         );
     }
 
