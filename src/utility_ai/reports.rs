@@ -171,7 +171,7 @@ fn offer_reports(
 
 /// Delivers a completed report: the reporter speaks, and whoever it was walked
 /// to learns the fact as hearsay.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn deliver_reports(
     mut commands: Commands,
     time: Res<Time>,
@@ -182,6 +182,8 @@ fn deliver_reports(
     // writing to listeners are disjoint in time but not in the component set,
     // so two overlapping queries would be a `B0001` access conflict.
     mut crew: Query<(Entity, &Transform, &mut NpcMemory), With<UtilityAgent>>,
+    members: Query<&crate::crew::CrewMember>,
+    speech: Option<Res<crate::threat::Authored<crate::speech::SpeechScript>>>,
 ) {
     let now = time.elapsed_secs();
 
@@ -209,12 +211,11 @@ fn deliver_reports(
 
         // The report is spoken aloud, so the player hears the alarm being
         // raised rather than watching crew converge in silence.
-        crate::speech::say(
-            &mut commands,
-            result.agent,
-            spoken_line(fact.kind),
-            crate::speech::SpeechTone::Urgent,
-        );
+        if let Some((line, tone)) = members.get(result.agent).ok().and_then(|member| {
+            crate::speech::report_line(speech.as_ref().map(|script| &script.0), member, fact.kind)
+        }) {
+            crate::speech::say(&mut commands, result.agent, line, tone);
+        }
 
         // Whoever the reporter actually reached learns it. Proximity at the
         // moment of delivery is the test, so a listener who wandered off is
@@ -299,20 +300,6 @@ pub struct CasualtyReported {
 /// not earshot: a report is delivered to someone, and overhearing is handled
 /// separately by the perception layer.
 const CONVERSATION_RANGE: f32 = 3.0;
-
-/// What a reporter says. Deliberately vague about specifics — an NPC raising an
-/// alarm states what it saw, not a case file.
-fn spoken_line(kind: StimulusKind) -> &'static str {
-    match kind {
-        StimulusKind::Casualty => "Someone's down — get medical over there!",
-        StimulusKind::Hazard => "We've got a hazard back there, it needs sealing.",
-        StimulusKind::CallForHelp => "Someone was shouting for help.",
-        // Unreachable via `worth_reporting`, but stated rather than panicking:
-        // widening that filter should change a line, never crash a shift.
-        StimulusKind::SuspiciousHandling => "I saw something I didn't like.",
-        StimulusKind::Food => "The food's been sitting out.",
-    }
-}
 
 pub(super) fn register(app: &mut App) {
     app.add_message::<CasualtyReported>()

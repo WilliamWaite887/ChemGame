@@ -186,6 +186,86 @@
         (situation: Witnessed, tone: Wary, role: Some("Security"), text: "Nothing I could write up. Doesn't mean nothing."),
         (situation: Witnessed, tone: Wary, role: Some("Medical"), text: "I'd rather people didn't handle things they don't know."),
         (situation: Witnessed, tone: Wary, role: Some("Service"), text: "People wander through my kitchen like it's a corridor."),
+        (situation: Witnessed, tone: Wary, role: Some("Botany"), text: "Someone's been in the beds. Things aren't where I left them."),
+        (situation: Witnessed, tone: Wary, role: Some("Bridge"), text: "I log everything. Some of today doesn't log neatly."),
+
+        // ---- Shaken -------------------------------------------------------
+        // Saw somebody go down, or something catch, and hasn't shaken it off.
+        // Same rule as Witnessed, enforced by the same test: NO NAMES, NO
+        // DEPARTMENTS. They saw a body, not a culprit.
+        (situation: Shaken, tone: Wary, text: "I keep seeing it. Them just... going down."),
+        (situation: Shaken, tone: Wary, text: "My hands haven't stopped. Give them a minute."),
+        (situation: Shaken, tone: Wary, text: "One second fine, the next on the floor."),
+        (situation: Shaken, tone: Wary, text: "That smell's still in my clothes."),
+        (situation: Shaken, tone: Wary, text: "Nobody tells you how quiet it goes after."),
+        (situation: Shaken, text: "I'm alright. I'm alright. Ask me later."),
+        (situation: Shaken, tone: Wary, role: Some("Engineering"), text: "Seen worse. Not lately. Not up close."),
+        (situation: Shaken, tone: Wary, role: Some("Security"), text: "I should've been closer. I'll be closer next time."),
+        (situation: Shaken, tone: Wary, role: Some("Service"), text: "Went right past my counter. I didn't do anything."),
+        (situation: Shaken, tone: Wary, role: Some("Cargo"), text: "Crates don't fall over like that. People shouldn't."),
+        (situation: Shaken, tone: Wary, role: Some("Botany"), text: "I came down here for the quiet. So much for that."),
+        (situation: Shaken, tone: Wary, role: Some("Bridge"), text: "It's different when it's not a light on a board."),
+
+        // ---- Hungry -------------------------------------------------------
+        // Overdue a meal and still at it. Grumbling, not pleading.
+        (situation: Hungry, text: "When did I last eat? Honestly asking."),
+        (situation: Hungry, text: "If the mess is serving, I'm not there. Clearly."),
+        (situation: Hungry, text: "I could eat this bench."),
+        (situation: Hungry, text: "Is that your lunch? Never mind. Never mind."),
+        (situation: Hungry, text: "Skipped a meal. Then the next one."),
+        (situation: Hungry, role: Some("Service"), text: "Feeding everyone but me. Classic."),
+        (situation: Hungry, role: Some("Engineering"), text: "Running on coffee and spite. Mostly spite."),
+        (situation: Hungry, role: Some("Botany"), text: "Surrounded by food I'm not allowed to eat."),
+        (situation: Hungry, role: Some("Medical"), text: "I'd prescribe myself a sandwich if I had time."),
+
+        // ---- Exhausted ----------------------------------------------------
+        // Past the point they'd take a break if the station let them.
+        (situation: Exhausted, text: "I'm asleep. This is me asleep."),
+        (situation: Exhausted, text: "One more and then I'm sitting down."),
+        (situation: Exhausted, text: "My eyes are doing the thing again."),
+        (situation: Exhausted, text: "How long's this shift been? Don't answer."),
+        (situation: Exhausted, text: "Somebody cover me. Anybody."),
+        (situation: Exhausted, role: Some("Security"), text: "Awake. Alert. Mostly the first one."),
+        (situation: Exhausted, role: Some("Medical"), text: "I'm about to become a patient."),
+        (situation: Exhausted, role: Some("Cargo"), text: "My back's filed a complaint. Formally."),
+        (situation: Exhausted, role: Some("Bridge"), text: "Been staring at the same readout for an hour."),
+
+        // ---- ShortOfSupplies ----------------------------------------------
+        // Their department's Chemistry stock is low or out. This is the one
+        // the player can fix, so it names Chemistry — never a number.
+        (situation: ShortOfSupplies, tone: Wary, text: "We're scraping the bottom of what Chemistry sent."),
+        (situation: ShortOfSupplies, tone: Wary, text: "Doing this the slow way. No stock for the fast way."),
+        (situation: ShortOfSupplies, tone: Wary, text: "Can't do it right without supplies. Doing it anyway."),
+        (situation: ShortOfSupplies, tone: Wary, text: "Chemistry, if you're listening: we're nearly out."),
+        (situation: ShortOfSupplies, tone: Wary, text: "Rationing. On a station. Again."),
+        (situation: ShortOfSupplies, tone: Wary, role: Some("Medical"), text: "Treating people on fumes. Send something up."),
+        (situation: ShortOfSupplies, tone: Wary, role: Some("Engineering"), text: "Patching with the wrong compound. It'll hold. Ish."),
+        (situation: ShortOfSupplies, tone: Wary, role: Some("Security"), text: "Kit's empty. I'm a very stern person with no kit."),
+        (situation: ShortOfSupplies, tone: Wary, role: Some("Cargo"), text: "Nothing on the shelf with Chemistry's stamp on it."),
+        (situation: ShortOfSupplies, tone: Wary, role: Some("Service"), text: "Cleaner's gone. I'm scrubbing with good intentions."),
+        (situation: ShortOfSupplies, tone: Wary, role: Some("Botany"), text: "No nutrient mix. These beds are going hungry."),
+        (situation: ShortOfSupplies, tone: Wary, role: Some("Bridge"), text: "Bridge stores are dry. Nobody tells the Bridge anything."),
+
+        // ---- Botany + Bridge, everywhere else -----------------------------
+        (situation: Errand, role: Some("Botany"), text: "Checking your soil samples. We don't have soil samples."),
+        (situation: Errand, role: Some("Bridge"), text: "Inspection round. The captain likes a tidy log."),
+        (situation: Waiting, role: Some("Botany"), text: "The beds are wilting and I'm told it's chemistry's fault."),
+        (situation: Waiting, role: Some("Botany"), text: "Hydroponics. I'll wait by the window, it's got light."),
+        (situation: Waiting, role: Some("Bridge"), text: "Bridge business. I'm told it's urgent. It's always urgent."),
+        (situation: Waiting, role: Some("Bridge"), tone: Wary, text: "The Helm would like this yesterday."),
+        (situation: Passing, role: Some("Botany"), text: "Mind your boots, you've tracked soil in. Wait, that's me."),
+        (situation: Passing, role: Some("Botany"), text: "Lettuce is thriving. Nobody else is, but the lettuce is."),
+        (situation: Passing, role: Some("Bridge"), text: "Just walking the deck. Captain's orders."),
+        (situation: Passing, role: Some("Bridge"), text: "Nice to see the station from floor level for once."),
+        (situation: Working, role: Some("Botany"), text: "Pruning. Very slowly. Plants hate being rushed."),
+        (situation: Working, role: Some("Bridge"), text: "Course is steady. It's always steady. I check anyway."),
+        (situation: Working, role: Some("Bridge"), text: "Logging, cross-logging, then logging the log."),
+        (situation: Helping, role: Some("Bridge"), text: "Bridge crew, doing floor work. Don't tell anyone."),
+        (situation: Eating, role: Some("Botany"), text: "I grew this. I know exactly what's in it."),
+        (situation: Eating, role: Some("Bridge"), text: "Eating at my station. Well, near it."),
+        (situation: Resting, role: Some("Botany"), text: "Sitting with the plants. They don't ask questions."),
+        (situation: Resting, role: Some("Bridge"), text: "Stars are the same as an hour ago. Restful, that."),
+        (situation: Treating, role: Some("Bridge"), text: "First aid certificate. Never thought I'd use it."),
     ],
 
     // Said as the errand is set, before they start walking — so the line and
@@ -199,6 +279,8 @@
         (role: Some("Engineering"), text: "Won't touch anything. Much."),
         (role: Some("Cargo"), text: "I'll take an inventory while I'm down here."),
         (role: Some("Security"), text: "Then I'll have a look for myself."),
+        (role: Some("Botany"), text: "I'll just check what you're growing in there."),
+        (role: Some("Bridge"), text: "I'll log it myself, then."),
     ],
 
     // What they say about how it went, at the counter, before they turn
@@ -213,6 +295,13 @@
         (outcome: Success, role: Some("Engineering"), tone: Friendly, text: "Grand. That's deck two sorted."),
         (outcome: Success, role: Some("Cargo"), tone: Friendly, text: "Signed for. Pleasure doing business."),
         (outcome: Success, role: Some("Service"), tone: Friendly, text: "The bar thanks you. Sincerely."),
+        (outcome: Success, role: Some("Botany"), tone: Friendly, text: "The beds will love this. I'll tell them it was you."),
+        (outcome: Success, role: Some("Bridge"), tone: Friendly, text: "Logged and appreciated. Both, for once."),
+        (outcome: Short, role: Some("Bridge"), tone: Wary, text: "Short. The log will say short."),
+        (outcome: Impure, role: Some("Botany"), tone: Wary, text: "I'm not putting that anywhere near the roots."),
+        (outcome: Wrong, role: Some("Botany"), tone: Wary, text: "Plants can't use this. Neither can I."),
+        (outcome: Expired, role: Some("Botany"), tone: Wary, text: "Too late. Half the tray's already gone brown."),
+        (outcome: Expired, role: Some("Bridge"), tone: Wary, text: "The Bridge will remember this. It logs everything."),
 
         // ---- Short --------------------------------------------------------
         (outcome: Short, tone: Wary, text: "That's... less than I asked for."),
@@ -292,6 +381,100 @@
         (result: Unreachable, role: Some("Engineering"), tone: Wary, text: "You can't service what you can't stand next to."),
         (result: Unreachable, role: Some("Cargo"), tone: Wary, text: "Blocked. Again. I'll note it and nobody will read it."),
         (result: Unreachable, role: Some("Botany"), tone: Wary, text: "It's right there and I still can't reach it."),
+        (result: Unreachable, role: Some("Bridge"), tone: Wary, text: "Route's blocked. I'll note it on the deck plan."),
+        (result: Interrupted, role: Some("Botany"), tone: Wary, text: "Half-watered. The plants will remember this."),
+        (result: Interrupted, role: Some("Bridge"), tone: Wary, text: "Stopping. Logging that I stopped."),
+    ],
+
+    // What a resident says as they SET OFF on one of the few utility actions
+    // worth announcing. Everything else is either voiced by its activity pool
+    // already, or covert — and covert work is never announced at all
+    // (`SpokenAction::of` returns nothing for it).
+    //
+    // The cult acts ARE voiced, and that is the delicate part. A convert looks
+    // like anyone else; a bubble reaches every peer. So these read as ordinary
+    // piety or odd talk — never "cult", "ritual", "blood", "chapel" or a name.
+    // `a_cult_bark_never_says_cult` enforces it. The tell is that it's a bit
+    // strange, from someone who wasn't strange yesterday.
+    action_starts: [
+        // ---- SeekMedicalHelp: hurt, and heading for the ward --------------
+        (action: SeekMedicalHelp, tone: Urgent, text: "I need to get looked at. Now, I think."),
+        (action: SeekMedicalHelp, tone: Urgent, text: "Something's not right. I'm going to the ward."),
+        (action: SeekMedicalHelp, tone: Wary, text: "Don't mind me. Just... bleeding a bit."),
+        (action: SeekMedicalHelp, tone: Wary, text: "I'm fine. I'm going to medbay anyway."),
+        (action: SeekMedicalHelp, role: Some("Engineering"), tone: Wary, text: "Took a jolt. Getting it checked before it checks me."),
+        (action: SeekMedicalHelp, role: Some("Security"), tone: Wary, text: "Walking it off. Walking it to medbay, technically."),
+
+        // ---- RespondToCasualty: running to someone who's down -------------
+        (action: RespondToCasualty, tone: Urgent, text: "Someone's down — move!"),
+        (action: RespondToCasualty, tone: Urgent, text: "Coming through! Out of the way!"),
+        (action: RespondToCasualty, tone: Urgent, text: "Hang on, I'm coming!"),
+        (action: RespondToCasualty, tone: Urgent, text: "Where are they? Show me."),
+        (action: RespondToCasualty, role: Some("Medical"), tone: Urgent, text: "Medical, coming through. Clear the way."),
+        (action: RespondToCasualty, role: Some("Medical"), tone: Urgent, text: "Nobody move them. I'm on my way."),
+        (action: RespondToCasualty, role: Some("Security"), tone: Urgent, text: "Security responding. Keep back."),
+
+        // ---- TransportPatient: carrying someone to a bed ------------------
+        (action: TransportPatient, tone: Urgent, text: "Got them. Getting them to a bed."),
+        (action: TransportPatient, tone: Urgent, text: "Mind the doors, I've got a patient."),
+        (action: TransportPatient, text: "Easy. Easy. Nearly there."),
+        (action: TransportPatient, text: "Stay with me, we're going to medbay."),
+        (action: TransportPatient, role: Some("Medical"), tone: Urgent, text: "Moving a patient. Hold the doors."),
+        (action: TransportPatient, role: Some("Cargo"), text: "Heavier than a crate. Complaining less, though."),
+
+        // ---- RequestTreatment: at the ward, asking for help ---------------
+        (action: RequestTreatment, tone: Wary, text: "Can someone see me? It won't stop."),
+        (action: RequestTreatment, tone: Wary, text: "Is anyone on shift in here?"),
+        (action: RequestTreatment, text: "I'll wait. I'll just... sit here and wait."),
+        (action: RequestTreatment, role: Some("Security"), tone: Wary, text: "Need patching up. Quietly, if possible."),
+
+        // ---- ReportIncident: off to tell someone what they saw ------------
+        (action: ReportIncident, tone: Urgent, text: "I have to tell someone about this."),
+        (action: ReportIncident, tone: Wary, text: "Right. Somebody needs to hear about that."),
+        (action: ReportIncident, tone: Wary, text: "Stay here. I'm getting help."),
+        (action: ReportIncident, role: Some("Security"), tone: Urgent, text: "Calling it in. Stay where you are."),
+        (action: ReportIncident, role: Some("Engineering"), tone: Wary, text: "That needs reporting before it spreads."),
+
+        // ---- Recruit: a convert working on a listener ---------------------
+        // Warm, a little too warm. Never says what it is.
+        (action: Recruit, text: "Have you got a minute? Just a minute."),
+        (action: Recruit, text: "You look tired. I used to look tired."),
+        (action: Recruit, tone: Friendly, text: "There's somewhere quiet I go. You should come."),
+        (action: Recruit, tone: Friendly, text: "I've been sleeping so well lately. Ask me how."),
+        (action: Recruit, text: "Do you ever feel like the station's listening?"),
+        (action: Recruit, tone: Friendly, text: "Some of us meet after shift. It helps. It really helps."),
+
+        // ---- AttendRite: heading to a gathering ---------------------------
+        (action: AttendRite, text: "I'm needed somewhere. Excuse me."),
+        (action: AttendRite, text: "Can't stop. People are waiting for me."),
+        (action: AttendRite, tone: Friendly, text: "Evening prayers. I don't miss them any more."),
+        (action: AttendRite, text: "Back soon. Don't wait up."),
+        (action: AttendRite, tone: Wary, text: "It's starting. I can feel it starting."),
+
+        // ---- KeepVigil: standing watch instead of working -----------------
+        (action: KeepVigil, tone: Wary, text: "I'll stay here. Someone should."),
+        (action: KeepVigil, tone: Wary, text: "I'm not moving. Not tonight."),
+        (action: KeepVigil, text: "Somebody has to keep the quiet."),
+        (action: KeepVigil, tone: Wary, text: "My shift can wait. This can't."),
+    ],
+
+    // What a witness says on arriving to report what they saw — spoken as the
+    // report is delivered (`utility_ai::reports`). Vague on purpose: a person
+    // raising an alarm states what they saw, not a case file, and never names
+    // anyone.
+    reports: [
+        (kind: Casualty, tone: Urgent, text: "Someone's down — get medical over there!"),
+        (kind: Casualty, tone: Urgent, text: "There's someone on the floor back there!"),
+        (kind: Casualty, tone: Urgent, text: "They just dropped. I need someone who knows what to do."),
+        (kind: Casualty, tone: Urgent, text: "Somebody collapsed. Please, now."),
+        (kind: Casualty, role: Some("Security"), tone: Urgent, text: "Casualty reported. I need a medic, not a crowd."),
+        (kind: Hazard, tone: Urgent, text: "We've got a hazard back there, it needs sealing."),
+        (kind: Hazard, tone: Urgent, text: "Something's burning. Or leaking. Both, maybe."),
+        (kind: Hazard, tone: Urgent, text: "Don't go that way. Something's gone badly wrong."),
+        (kind: Hazard, role: Some("Engineering"), tone: Urgent, text: "Containment's gone back there. Get it shut."),
+        (kind: CallForHelp, tone: Urgent, text: "Someone was shouting for help."),
+        (kind: CallForHelp, tone: Urgent, text: "I heard screaming. Somebody check on it."),
+        (kind: CallForHelp, tone: Wary, text: "Someone was calling out. I couldn't tell who."),
     ],
 
     // On the way down. Short, because they are not finishing the sentence.
@@ -301,6 +484,9 @@
         (tone: Urgent, text: "What was in that—"),
         (role: Some("Security"), tone: Urgent, text: "You did this—"),
         (role: Some("Medical"), tone: Urgent, text: "Get Vance. Get Vance now—"),
+        (tone: Urgent, text: "Floor's... moving—"),
+        (role: Some("Botany"), tone: Urgent, text: "Who'll water the—"),
+        (role: Some("Bridge"), tone: Urgent, text: "Log it... someone log—"),
     ],
 
     // -----------------------------------------------------------------------
@@ -375,6 +561,63 @@
         (role: Some("Service"), when: [PlotStirring], weight: 58, tone: Wary,
          text: "Two of the regulars stopped coming in. Nobody's saying where they went."),
 
+        // ---- Botany: grows what Service cooks, hears the same talk ---------
+        (role: Some("Botany"), when: [AntagSuspected], weight: 84, tone: Urgent,
+         text: "Kitchen's stopped taking my produce without checking it twice."),
+        (role: Some("Botany"), when: [PlotStirring], weight: 59, tone: Wary,
+         text: "Half the crew have stopped coming down for their greens. Odd."),
+        (role: Some("Botany"), when: [PlotStirring], weight: 57, tone: Wary,
+         text: "Somebody's been picking herbs I never listed. At night."),
+
+        // ---- Bridge: reads the same fault board Engineering does -----------
+        (role: Some("Bridge"), when: [StationBreaking], weight: 91, tone: Urgent,
+         text: "Every light on the fault board is red. Every one."),
+        (role: Some("Bridge"), when: [StationFraying], weight: 63, tone: Wary,
+         text: "Fault board's lit up like a festival. Nobody's clearing it."),
+        (role: Some("Bridge"), when: [StationFraying], weight: 61, tone: Wary,
+         text: "Captain's asking why nothing's getting signed off. So am I."),
+
+        // ---- Supplies: every department knows its own cupboard -------------
+        // Weighted high: this is the thing the player can actually fix.
+        (when: [SuppliesLow], weight: 74, tone: Wary,
+         text: "We're running low on what you send us. Very low."),
+        (when: [SuppliesLow], weight: 72, tone: Wary,
+         text: "Everything's taking twice as long without proper stock."),
+        (role: Some("Medical"), when: [SuppliesLow], weight: 76, tone: Urgent,
+         text: "I'm treating people with whatever's left. Send stock up."),
+        (role: Some("Engineering"), when: [SuppliesLow], weight: 75, tone: Wary,
+         text: "No proper compound for the repairs. Things will start going wrong."),
+        (role: Some("Service"), when: [SuppliesLow], weight: 75, tone: Wary,
+         text: "Kitchen's out of the basics. Hygiene's next, then tempers."),
+        (role: Some("Botany"), when: [SuppliesLow], weight: 75, tone: Wary,
+         text: "No nutrient mix, no crop. No crop, no kitchen."),
+        (role: Some("Security"), when: [SuppliesLow], weight: 75, tone: Wary,
+         text: "Our kit's nearly empty. Makes a brawl a lot more personal."),
+        (role: Some("Cargo"), when: [SuppliesOutElsewhere], weight: 71, tone: Wary,
+         text: "One of the departments has run completely dry. I've no crates for them."),
+        (role: Some("Cargo"), when: [SuppliesOutElsewhere], weight: 69, tone: Wary,
+         text: "Requisitions from upstairs, stamped urgent. Nothing to send."),
+
+        // ---- Accidents still being dealt with -----------------------------
+        (role: Some("Engineering"), when: [IncidentOpen], weight: 82, tone: Urgent,
+         text: "There's an accident still open. I'm not done cleaning up after it."),
+        (role: Some("Engineering"), when: [IncidentOpen], weight: 80, tone: Wary,
+         text: "Equipment failed on somebody. It'll fail again if nobody fixes it."),
+        (role: Some("Medical"), when: [IncidentOpen], weight: 83, tone: Urgent,
+         text: "We had an accident. I'm still waiting to hear it's over."),
+        (role: Some("Medical"), when: [IncidentOpen], weight: 79, tone: Wary,
+         text: "Accidents come in threes. We're at one. I'm counting."),
+
+        // ---- Marks on the walls -------------------------------------------
+        (role: Some("Service"), when: [MarksOnTheWalls], weight: 86, tone: Urgent,
+         text: "Have you seen the walls? Nobody at the bar will talk about it."),
+        (role: Some("Service"), when: [MarksOnTheWalls], weight: 83, tone: Wary,
+         text: "Someone painted something by the mess. I scrubbed. It came back."),
+        (role: Some("Security"), when: [MarksOnTheWalls], weight: 86, tone: Urgent,
+         text: "There are marks going up around the station. Not graffiti. Worse."),
+        (role: Some("Security"), when: [MarksOnTheWalls], weight: 84, tone: Wary,
+         text: "Space cleaner shifts the marks. I'd keep some to hand."),
+
         // ---- Anyone: it's on the board now ---------------------------------
         (when: [AntagNamed], weight: 80, tone: Urgent,
          text: "It's on the board. Everyone knows now. Small comfort."),
@@ -422,6 +665,12 @@
         (role: Some("Engineering"), weight: 6, text: "Everything's held together with tape and optimism. As usual."),
         (role: Some("Cargo"), weight: 6, text: "Shuttle's late. Shuttle's always late."),
         (role: Some("Service"), weight: 6, text: "Bar's open, if you ever leave this room."),
+        (role: Some("Botany"), weight: 6, text: "Tomatoes are coming along. Don't tell the kitchen yet."),
+        (role: Some("Botany"), weight: 6, text: "Plants are better company than most of this crew."),
+        (role: Some("Bridge"), weight: 6, text: "Course steady, stars where we left them. Good shift so far."),
+        (role: Some("Bridge"), weight: 6, text: "The Bridge is very glamorous. It's mostly logging."),
+        (weight: 5, text: "Could do with a proper night's sleep. Could all do with one."),
+        (weight: 5, text: "Mess is serving that grey thing again. You'll smell it."),
     ],
 
     // Once they've told you everything they have. Deliberately a little flat:
@@ -435,6 +684,8 @@
         (role: Some("Engineering"), text: "Same as it was five minutes ago."),
         (role: Some("Cargo"), text: "Nothing else on the manifest."),
         (role: Some("Service"), text: "Same as I said. Come up to the bar if you want more."),
+        (role: Some("Botany"), text: "Nothing's grown since you last asked. Including news."),
+        (role: Some("Bridge"), text: "Nothing new in the log."),
     ],
 
     // Two residents standing together, for you to overhear. `when` is checked
@@ -483,6 +734,50 @@
         (lines: [
             (text: "What do you reckon they actually do in there?"),
             (text: "Chemistry, I assume. It's on the door."),
+        ]),
+        (when: [SuppliesLow], lines: [
+            (tone: Wary, text: "We're nearly out of the stuff from chemistry."),
+            (tone: Wary, text: "Then somebody go down there and ask nicely."),
+            (tone: Wary, text: "I did. Nicely. Twice."),
+        ]),
+        (role: Some("Cargo"), when: [SuppliesOutElsewhere], lines: [
+            (tone: Wary, text: "Another department's run dry. Upstairs is furious."),
+            (tone: Wary, text: "Upstairs is always furious. Is it our fault?"),
+            (tone: Wary, text: "Not yet."),
+        ]),
+        (role: Some("Engineering"), when: [IncidentOpen], lines: [
+            (tone: Wary, text: "Did you see what happened down there?"),
+            (tone: Wary, text: "Heard it. Didn't want to see it."),
+        ]),
+        (role: Some("Medical"), when: [IncidentOpen], lines: [
+            (tone: Wary, text: "Another accident. That's not a coincidence any more."),
+            (tone: Wary, text: "It's a station. Things break."),
+            (tone: Wary, text: "People aren't things."),
+        ]),
+        (role: Some("Service"), when: [MarksOnTheWalls], lines: [
+            (tone: Wary, text: "You've seen the markings, then."),
+            (tone: Wary, text: "Everyone has. Nobody's saying who's doing it."),
+        ]),
+        (role: Some("Security"), when: [MarksOnTheWalls], lines: [
+            (tone: Wary, text: "Found another mark on a wall by the stores."),
+            (tone: Wary, text: "Scrub it and write it up. Every one."),
+        ]),
+        (role: Some("Bridge"), when: [StationFraying], lines: [
+            (tone: Wary, text: "Fault board's worse than yesterday."),
+            (tone: Wary, text: "It's always worse than yesterday."),
+        ]),
+        (role: Some("Botany"), when: [PlotStirring], lines: [
+            (tone: Wary, text: "Someone's been in the beds after hours."),
+            (tone: Wary, text: "Picking what, though?"),
+            (tone: Wary, text: "That's what worries me."),
+        ]),
+        (lines: [
+            (text: "Did you eat today?"),
+            (text: "Define eat."),
+        ]),
+        (lines: [
+            (text: "You look shattered."),
+            (text: "I've been awake since the last shift. And the one before."),
         ]),
     ],
 )

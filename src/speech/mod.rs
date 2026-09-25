@@ -59,7 +59,8 @@ use crate::player::{Chemist, PlayerCamera};
 use crate::combat::Pursuit;
 use crate::threat;
 use crate::utility_ai::{
-    ActionResult, NpcActivity, NpcMemory, StimulusKind, UtilityActionResolved,
+    ActionPhase, ActionResult, CurrentAction, DepartmentSupplies, NeedsTuning, NpcActivity,
+    NpcMemory, NpcNeeds, StimulusKind, StockLevel, UtilityActionId, UtilityActionResolved,
 };
 use crate::AppState;
 
@@ -128,6 +129,13 @@ const EARSHOT: f32 = 14.0;
 /// the barks stop on their own without a second timer.
 const WORTH_MENTIONING: f32 = 0.2;
 
+/// Hunger at which someone at work starts mentioning it.
+///
+/// Well past `service::HUNGRY_ENOUGH_TO_EAT` (0.4) on purpose: a resident who
+/// is merely due a meal goes and gets one, and saying so would fire on every
+/// walk to the mess. This is someone who wanted to and could not.
+const OVERDUE_A_MEAL: f32 = 0.75;
+
 /// How many bubbles may be on screen at once, nearest first.
 ///
 /// A queue at the counter is three or four people deep, and every one of them
@@ -169,6 +177,8 @@ impl Plugin for SpeechPlugin {
                     // countdown this reads. Before `start_exchanges` for the
                     // same reason every bark is: a prompted line wins.
                     notice_action_results.run_if(crate::session::career_session),
+                    // Same cooldown reader, same reason to sit here.
+                    notice_action_starts.run_if(crate::session::career_session),
                     // Answering a question outranks every unprompted bark:
                     // last writer wins on one body, and a greeting landing on
                     // top of the answer you just asked for is the one ordering
@@ -402,6 +412,11 @@ pub struct SpeechScript {
     /// the station's own work, and the two pools would say very different
     /// things about the same word.
     pub action_results: Vec<ActionResultLineDef>,
+    /// What a resident says as they set off on one of the few utility actions
+    /// worth announcing — see [`SpokenAction`].
+    pub action_starts: Vec<ActionStartLineDef>,
+    /// What a witness says on delivering a report — see [`report_line`].
+    pub reports: Vec<ReportLineDef>,
     pub collapses: Vec<SpeechLineDef>,
     /// What they tell you when you walk up and ask — see the Conversation
     /// section below.
@@ -465,6 +480,113 @@ pub struct ActionResultLineDef {
     #[serde(default)]
     pub tone: SpeechTone,
     pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ActionStartLineDef {
+    pub action: SpokenAction,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub tone: SpeechTone,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ReportLineDef {
+    pub kind: ReportedKind,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub tone: SpeechTone,
+    pub text: String,
+}
+
+/// The [`StimulusKind`]s a witness walks across the station to report.
+///
+/// A separate enum rather than a `Deserialize` on `StimulusKind`, for the
+/// reason [`SpokenResult`] gives: the perception layer should not grow a
+/// serialization surface to serve a bark pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+pub enum ReportedKind {
+    Casualty,
+    Hazard,
+    CallForHelp,
+}
+
+impl ReportedKind {
+    fn of(kind: StimulusKind) -> Option<Self> {
+        match kind {
+            StimulusKind::Casualty => Some(Self::Casualty),
+            StimulusKind::Hazard => Some(Self::Hazard),
+            StimulusKind::CallForHelp => Some(Self::CallForHelp),
+            StimulusKind::SuspiciousHandling | StimulusKind::Food => None,
+        }
+    }
+}
+
+/// A utility action worth a line as it begins.
+///
+/// Same seam as [`SpokenResult`]: [`SpokenAction::of`] is an exhaustive match,
+/// so a new [`UtilityActionId`] is a compile error until someone decides
+/// whether a resident would announce it.
+///
+/// The cult acts are voiced, but only as deniable piety — a convert carries no
+/// visible label, and a bubble is replicated text, so a line that said *cult*
+/// would be the one place hidden allegiance leaked.
+/// `a_cult_bark_never_says_cult` holds that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+pub enum SpokenAction {
+    SeekMedicalHelp,
+    RespondToCasualty,
+    TransportPatient,
+    RequestTreatment,
+    ReportIncident,
+    Recruit,
+    AttendRite,
+    KeepVigil,
+}
+
+impl SpokenAction {
+    fn of(action: UtilityActionId) -> Option<Self> {
+        match action {
+            UtilityActionId::SeekMedicalHelp => Some(Self::SeekMedicalHelp),
+            UtilityActionId::RespondToCasualty => Some(Self::RespondToCasualty),
+            UtilityActionId::TransportPatient => Some(Self::TransportPatient),
+            UtilityActionId::RequestTreatment => Some(Self::RequestTreatment),
+            UtilityActionId::ReportIncident => Some(Self::ReportIncident),
+            UtilityActionId::Recruit => Some(Self::Recruit),
+            UtilityActionId::AttendRite => Some(Self::AttendRite),
+            UtilityActionId::KeepVigil => Some(Self::KeepVigil),
+            // A line would label a covert act. The tell is behaviour.
+            UtilityActionId::Sabotage
+            | UtilityActionId::PoisonFood
+            | UtilityActionId::ConcealEvidence
+            | UtilityActionId::TamperContainer
+            | UtilityActionId::Deface => None,
+            // Already voiced through their `NpcActivity` arrival pools, or
+            // bookkeeping nobody notices.
+            UtilityActionId::IdleObserve
+            | UtilityActionId::MaintainPost
+            | UtilityActionId::PerformJob
+            | UtilityActionId::ReturnTreatmentToCase
+            | UtilityActionId::Socialize
+            | UtilityActionId::EatFood
+            | UtilityActionId::Rest => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub const ALL: [SpokenAction; 8] = [
+        SpokenAction::SeekMedicalHelp,
+        SpokenAction::RespondToCasualty,
+        SpokenAction::TransportPatient,
+        SpokenAction::RequestTreatment,
+        SpokenAction::ReportIncident,
+        SpokenAction::Recruit,
+        SpokenAction::AttendRite,
+        SpokenAction::KeepVigil,
+    ];
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -629,6 +751,15 @@ pub enum Situation {
     /// confidence rules. This is the ambient half: unease, locally, from
     /// someone standing where it happened.
     Witnessed,
+    /// Saw a body go down or a hazard break out, recently enough to still be
+    /// rattled. Same rule as `Witnessed`: never names anyone.
+    Shaken,
+    /// Overdue a meal. Only overrides ordinary work, never eating itself.
+    Hungry,
+    /// Past the point they would take a break if they could.
+    Exhausted,
+    /// Working in a department whose Chemistry supply is low or out.
+    ShortOfSupplies,
 }
 
 impl Situation {
@@ -641,7 +772,7 @@ impl Situation {
     /// whole utility-controlled crew could be mute while the suite stayed
     /// green — a hardcoded list cannot notice a variant nobody added to it.
     #[cfg(test)]
-    pub const ALL: [Situation; 10] = [
+    pub const ALL: [Situation; 14] = [
         Situation::Errand,
         Situation::Waiting,
         Situation::Passing,
@@ -652,6 +783,10 @@ impl Situation {
         Situation::Resting,
         Situation::Treating,
         Situation::Witnessed,
+        Situation::Shaken,
+        Situation::Hungry,
+        Situation::Exhausted,
+        Situation::ShortOfSupplies,
     ];
 
     /// Exists so [`Situation::ALL`] cannot silently fall behind the enum.
@@ -673,6 +808,35 @@ impl Situation {
             Situation::Resting => "Resting",
             Situation::Treating => "Treating",
             Situation::Witnessed => "Witnessed",
+            Situation::Shaken => "Shaken",
+            Situation::Hungry => "Hungry",
+            Situation::Exhausted => "Exhausted",
+            Situation::ShortOfSupplies => "ShortOfSupplies",
+        }
+    }
+
+    /// What someone at ordinary work mentions instead, when something about
+    /// their own state is louder than the work.
+    ///
+    /// Only work and travel are refined: someone already eating is not hungry,
+    /// and someone resting is already doing something about being tired.
+    /// Supplies first because they are the one the player can fix.
+    fn refine(self, short_of_supplies: bool, needs: Option<&NpcNeeds>) -> Self {
+        if !matches!(self, Situation::Working | Situation::Helping | Situation::Passing) {
+            return self;
+        }
+        if short_of_supplies && self == Situation::Working {
+            return Situation::ShortOfSupplies;
+        }
+        let Some(needs) = needs else {
+            return self;
+        };
+        if needs.fatigue >= NeedsTuning::authored().thresholds.tired_enough_to_rest {
+            Situation::Exhausted
+        } else if needs.hunger >= OVERDUE_A_MEAL {
+            Situation::Hungry
+        } else {
+            self
         }
     }
 
@@ -766,8 +930,20 @@ fn fill(text: &str, member: &CrewMember) -> String {
 /// own deed, so a culprit never holds a memory of their own act to mutter
 /// about.
 fn unsettled(memory: Option<&NpcMemory>, now: f32) -> bool {
+    still_thinking_about(memory, StimulusKind::SuspiciousHandling, now)
+}
+
+/// Whether this person saw someone go down, or a hazard break out, recently
+/// enough to still be rattled. The trigger for [`Situation::Shaken`], under the
+/// same own-memory-only rule as [`unsettled`].
+fn shaken(memory: Option<&NpcMemory>, now: f32) -> bool {
+    still_thinking_about(memory, StimulusKind::Casualty, now)
+        || still_thinking_about(memory, StimulusKind::Hazard, now)
+}
+
+fn still_thinking_about(memory: Option<&NpcMemory>, kind: StimulusKind, now: f32) -> bool {
     memory
-        .and_then(|memory| memory.best(StimulusKind::SuspiciousHandling, now))
+        .and_then(|memory| memory.best(kind, now))
         .is_some_and(|fact| fact.confidence_at(now) >= WORTH_MENTIONING)
 }
 
@@ -788,6 +964,7 @@ fn notice_arrivals(
     time: Res<Time>,
     script: Option<Res<Script>>,
     memory: Res<RoomMemory>,
+    supplies: Option<Res<DepartmentSupplies>>,
     mut last_seen: Local<HashMap<Entity, String>>,
     chemists: Query<&Transform, (With<Chemist>, Without<CrewMember>)>,
     mut crew: Query<(
@@ -808,6 +985,7 @@ fn notice_arrivals(
         // whole decision half of this module runs `is_authority` and `Speech`
         // itself carries nothing but words.
         Option<&NpcMemory>,
+        Option<&NpcNeeds>,
     )>,
 ) {
     let Some(script) = script else {
@@ -818,8 +996,19 @@ fn notice_arrivals(
     let mut rng = rand::rng();
 
     let now = time.elapsed_secs();
-    for (entity, member, at, cooldown, errand, hostile, ambient, waiting, activity, witnessed) in
-        &mut crew
+    for (
+        entity,
+        member,
+        at,
+        cooldown,
+        errand,
+        hostile,
+        ambient,
+        waiting,
+        activity,
+        witnessed,
+        needs,
+    ) in &mut crew
     {
         // The *room* is what makes this an arrival rather than "is nearby":
         // a body already standing in the room the chemist walked into has not
@@ -871,10 +1060,16 @@ fn notice_arrivals(
             // person on an errand or holding an order is here for a reason,
             // and that reason still outranks it.
             Situation::Witnessed
+        } else if shaken(witnessed, now) {
+            Situation::Shaken
         } else if ambient {
             Situation::Passing
         } else if let Some(situation) = activity.copied().and_then(Situation::from_activity) {
-            situation
+            let short = supplies.as_ref().is_some_and(|supplies| {
+                crate::orders::Department::from_role(&member.role)
+                    .is_some_and(|department| supplies.reading(department) != StockLevel::Stocked)
+            });
+            situation.refine(short, needs)
         } else {
             continue;
         };
@@ -1058,6 +1253,100 @@ fn notice_action_results(
             rng.random_range(script.cooldown_seconds.0..=script.cooldown_seconds.1),
         ));
     }
+}
+
+/// What a resident says as they set off on a voiced utility action.
+///
+/// Reads the authority-only [`CurrentAction`], which is sound for the reason
+/// `notice_arrivals` gives for `NpcMemory`: this half of the module runs
+/// `is_authority`, and only the words cross the wire. [`SpokenAction::of`] is
+/// what keeps covert work silent.
+///
+/// Fires once per action instance, on the first frame it is under way
+/// (travelling or performing) — after the reservation, so a claim that was
+/// contended and abandoned says nothing. The instance is recorded whether or
+/// not the line lands, so walking into earshot halfway through a stretcher run
+/// does not produce a late "I've got them". Earshot is checked before the
+/// cooldown is spent, as in [`notice_action_results`].
+#[allow(clippy::type_complexity)]
+fn notice_action_starts(
+    mut commands: Commands,
+    script: Option<Res<Script>>,
+    mut announced: Local<HashMap<Entity, u64>>,
+    chemists: Query<&Transform, (With<Chemist>, Without<CrewMember>)>,
+    crew: Query<(
+        Entity,
+        &CrewMember,
+        &Transform,
+        &CurrentAction,
+        Option<&SpeechCooldown>,
+    )>,
+) {
+    let Some(script) = script else {
+        return;
+    };
+    let listeners: Vec<Vec3> = chemists.iter().map(|at| at.translation).collect();
+    let mut rng = rand::rng();
+
+    for (entity, member, at, action, cooldown) in &crew {
+        if !matches!(action.phase, ActionPhase::Traveling | ActionPhase::Performing) {
+            continue;
+        }
+        if announced.get(&entity) == Some(&action.instance) {
+            continue;
+        }
+        announced.insert(entity, action.instance);
+
+        let Some(spoken) = SpokenAction::of(action.key.action) else {
+            continue;
+        };
+        if cooldown.is_some_and(|cooldown| cooldown.0 > 0.0) {
+            continue;
+        }
+        let heard = listeners
+            .iter()
+            .any(|listener| listener.distance_squared(at.translation) <= EARSHOT * EARSHOT);
+        if !heard {
+            continue;
+        }
+        let Some(line) = pick(
+            script
+                .action_starts
+                .iter()
+                .filter(|line| line.action == spoken),
+            |line| line.role.as_deref(),
+            &member.role,
+            &mut rng,
+        ) else {
+            continue;
+        };
+        say(&mut commands, entity, fill(&line.text, member), line.tone);
+        commands.entity(entity).insert(SpeechCooldown(
+            rng.random_range(script.cooldown_seconds.0..=script.cooldown_seconds.1),
+        ));
+    }
+
+    announced.retain(|entity, _| crew.contains(*entity));
+}
+
+/// What a witness says on delivering a report, for
+/// [`crate::utility_ai::reports`] to speak. Exposed for the same reason as
+/// [`collapse_line`]: that module already owns the moment.
+pub(crate) fn report_line(
+    script: Option<&SpeechScript>,
+    member: &CrewMember,
+    kind: StimulusKind,
+) -> Option<(String, SpeechTone)> {
+    let script = script?;
+    let kind = ReportedKind::of(kind)?;
+    let mut rng = rand::rng();
+    let line = pick(
+        script.reports.iter().filter(|line| line.kind == kind),
+        |line| line.role.as_deref(),
+        &member.role,
+        &mut rng,
+    )?;
+    Some((fill(&line.text, member), line.tone))
 }
 
 /// One line for a body going down, for [`crate::crew::handle_crew_collapse`]
@@ -1381,6 +1670,16 @@ pub enum Knows {
     /// The lab has been shut long enough that the departments have started
     /// souring over it — see `shift::impatience`.
     LabHasBeenShut,
+    /// This speaker's own department is low on, or out of, Chemistry supply.
+    SuppliesLow,
+    /// Some *other* department has run out entirely. Cargo moves the stock,
+    /// so Cargo is who notices.
+    SuppliesOutElsewhere,
+    /// An accident is still open on the incident ledger.
+    IncidentOpen,
+    /// The Cult's marks are up somewhere on the station and nobody has
+    /// cleaned them off.
+    MarksOnTheWalls,
 }
 
 impl Knows {
@@ -1412,15 +1711,24 @@ impl Knows {
             | Knows::Withdrawing => None,
             // Everyone can see the sign, and everyone has been waiting on it.
             Knows::LabHasBeenShut => None,
+            // Every department knows its own cupboard.
+            Knows::SuppliesLow => None,
+            Knows::SuppliesOutElsewhere => Some(&["Cargo"]),
+            // Engineering fixes the thing, Medical treats the person.
+            Knows::IncidentOpen => Some(&["Engineering", "Medical"]),
+            // Service hears the mood; Security is who gets sent to scrub it.
+            Knows::MarksOnTheWalls => Some(&["Service", "Security"]),
             // On the standing board already — no longer a secret to keep.
             Knows::AntagNamed => None,
             Knows::SuspicionStirring | Knows::SuspicionHigh | Knows::UnderworldActive => {
                 Some(&["Security"])
             }
             Knows::CrewGettingHooked | Knows::CrisisActive => Some(&["Medical"]),
-            Knows::StationFraying | Knows::StationBreaking => Some(&["Engineering"]),
+            // The Bridge reads the same fault board Engineering works from.
+            Knows::StationFraying | Knows::StationBreaking => Some(&["Engineering", "Bridge"]),
             Knows::StockGoingMissing => Some(&["Cargo"]),
-            Knows::PlotStirring | Knows::AntagSuspected => Some(&["Service"]),
+            // Botany grows what Service cooks, and hears the same kitchen talk.
+            Knows::PlotStirring | Knows::AntagSuspected => Some(&["Service", "Botany"]),
         }
     }
 }
@@ -1459,6 +1767,10 @@ pub struct StationMood<'w, 's> {
     addictions: Option<Res<'w, crate::addiction::Addictions>>,
     addiction_script: Option<Res<'w, threat::Authored<crate::addiction::AddictionScript>>>,
     crises: Query<'w, 's, (), With<crate::orders::CrisisOrder>>,
+    supplies: Option<Res<'w, DepartmentSupplies>>,
+    incidents: Option<Res<'w, crate::utility_ai::IncidentLedger>>,
+    // Spent or live, a mark on the wall is a mark on the wall.
+    marks: Query<'w, 's, (), With<crate::cult::aftermath::CultResidue>>,
 }
 
 impl StationMood<'_, '_> {
@@ -1510,6 +1822,22 @@ impl StationMood<'_, '_> {
                 .shift
                 .as_ref()
                 .is_some_and(|shift| shift.closure_pressure > 0),
+            Knows::SuppliesLow => crate::orders::Department::from_role(&member.role)
+                .zip(self.supplies.as_ref())
+                .is_some_and(|(department, supplies)| {
+                    supplies.reading(department) != StockLevel::Stocked
+                }),
+            Knows::SuppliesOutElsewhere => self.supplies.as_ref().is_some_and(|supplies| {
+                let own = crate::orders::Department::from_role(&member.role);
+                crate::orders::Department::ALL.into_iter().any(|department| {
+                    Some(department) != own && supplies.reading(department) == StockLevel::Out
+                })
+            }),
+            Knows::IncidentOpen => self
+                .incidents
+                .as_ref()
+                .is_some_and(|ledger| ledger.active().next().is_some()),
+            Knows::MarksOnTheWalls => !self.marks.is_empty(),
         }
     }
 
@@ -2067,7 +2395,15 @@ mod tests {
         ron::from_str(include_str!("../../assets/data/station.speech.ron")).unwrap()
     }
 
-    const DEPARTMENTS: [&str; 5] = ["Medical", "Security", "Engineering", "Cargo", "Service"];
+    const DEPARTMENTS: [&str; 7] = [
+        "Medical",
+        "Security",
+        "Engineering",
+        "Cargo",
+        "Service",
+        "Botany",
+        "Bridge",
+    ];
 
     /// The speech cue must be local, and must agree with the bubble.
     ///
@@ -3334,11 +3670,11 @@ mod tests {
         .chain(["Tech Boyle".into(), "Grower Aleksy".into()])
         .collect();
 
-        for line in script
-            .arrivals
-            .iter()
-            .filter(|line| line.situation == Situation::Witnessed)
-        {
+        // `Shaken` is the same glimpse of a different thing, under the same
+        // rule: seeing someone fall is not seeing who made them fall.
+        for line in script.arrivals.iter().filter(|line| {
+            matches!(line.situation, Situation::Witnessed | Situation::Shaken)
+        }) {
             for name in &cast {
                 // Surnames as well as full names: "Boyle was seen…" is exactly
                 // the claim `station.saboteur.ron` had to have removed.
@@ -3781,5 +4117,256 @@ mod tests {
                 );
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Action starts, reports, and the new pools
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn every_spoken_action_has_a_role_agnostic_line() {
+        let script = script();
+        for action in SpokenAction::ALL {
+            let general = script
+                .action_starts
+                .iter()
+                .filter(|line| line.action == action && line.role.is_none())
+                .count();
+            assert!(general >= 2, "{action:?} needs two role-agnostic lines");
+        }
+    }
+
+    #[test]
+    fn every_reported_kind_has_a_role_agnostic_line() {
+        let script = script();
+        for kind in [
+            ReportedKind::Casualty,
+            ReportedKind::Hazard,
+            ReportedKind::CallForHelp,
+        ] {
+            let general = script
+                .reports
+                .iter()
+                .filter(|line| line.kind == kind && line.role.is_none())
+                .count();
+            assert!(general >= 2, "{kind:?} needs two role-agnostic lines");
+        }
+    }
+
+    /// Converts carry no visible label and a bubble is replicated text, so a
+    /// cult act voiced out loud must pass for ordinary talk. Hidden allegiance
+    /// leaking through the one channel every peer receives is the failure.
+    #[test]
+    fn a_cult_bark_never_says_cult() {
+        const TELLS: [&str; 8] = [
+            "cult", "convert", "recruit", "blood", "sacrific", "corwin", "ritual", "chapel",
+        ];
+        let script = script();
+        for line in script.action_starts.iter().filter(|line| {
+            matches!(
+                line.action,
+                SpokenAction::Recruit | SpokenAction::AttendRite | SpokenAction::KeepVigil
+            )
+        }) {
+            let text = line.text.to_lowercase();
+            for tell in TELLS {
+                assert!(
+                    !text.contains(tell),
+                    "a cult act announces itself ({tell:?}): {:?}",
+                    line.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_new_line_is_short_enough_to_read() {
+        let script = script();
+        for text in script
+            .action_starts
+            .iter()
+            .map(|line| &line.text)
+            .chain(script.reports.iter().map(|line| &line.text))
+            .chain(script.exhausted.iter().map(|line| &line.text))
+        {
+            assert!(!text.trim().is_empty());
+            assert!(
+                speech_seconds(text) < DWELL_SECONDS.1,
+                "{text:?} is long enough to hit the dwell ceiling — say it shorter"
+            );
+        }
+    }
+
+    #[test]
+    fn covert_work_is_never_announced() {
+        use crate::utility_ai::UtilityActionId as Id;
+        for action in [
+            Id::Sabotage,
+            Id::PoisonFood,
+            Id::ConcealEvidence,
+            Id::TamperContainer,
+            Id::Deface,
+        ] {
+            assert!(SpokenAction::of(action).is_none(), "{action:?} would be labelled");
+        }
+    }
+
+    fn an_action(action: UtilityActionId, phase: ActionPhase, instance: u64) -> CurrentAction {
+        CurrentAction {
+            key: crate::utility_ai::ActionKey {
+                action,
+                target_key: 1,
+            },
+            bucket: crate::utility_ai::UtilityBucket::Emergency,
+            phase,
+            target: None,
+            reservation: None,
+            reservation_capacity: 1,
+            elapsed: 0.0,
+            phase_elapsed: 0.0,
+            perform_for: 1.0,
+            minimum_commitment: 1.0,
+            timeout: 60.0,
+            interrupt_policy: crate::utility_ai::InterruptPolicy::Emergency,
+            instance,
+            result: None,
+        }
+    }
+
+    fn app_with_responder(action: CurrentAction) -> (App, Entity) {
+        let mut app = App::new();
+        app.insert_resource(threat::Authored(script()))
+            .add_systems(Update, notice_action_starts);
+        app.world_mut().spawn((
+            Chemist {
+                client: bevy_replicon::prelude::ClientId::Server,
+            },
+            Transform::from_translation(Vec3::ZERO),
+        ));
+        let responder = app
+            .world_mut()
+            .spawn((
+                CrewMember {
+                    name: "Nurse Okonkwo".into(),
+                    role: "Medical".into(),
+                },
+                Transform::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+                action,
+            ))
+            .id();
+        (app, responder)
+    }
+
+    /// The headline: a medic breaking into a run for a casualty says so, once.
+    #[test]
+    fn a_responder_announces_the_run_once() {
+        let (mut app, responder) = app_with_responder(an_action(
+            UtilityActionId::RespondToCasualty,
+            ActionPhase::Traveling,
+            7,
+        ));
+        app.update();
+        assert!(
+            app.world().get::<Speech>(responder).is_some(),
+            "a medic ran for a casualty in silence"
+        );
+
+        // Same instance, no cooldown in the way: still only once.
+        app.world_mut()
+            .entity_mut(responder)
+            .remove::<(Speech, SpeechTimer, SpeechCooldown)>();
+        app.world_mut()
+            .get_mut::<CurrentAction>(responder)
+            .unwrap()
+            .phase = ActionPhase::Performing;
+        app.update();
+        assert!(
+            app.world().get::<Speech>(responder).is_none(),
+            "one action instance announced itself twice"
+        );
+    }
+
+    #[test]
+    fn an_action_still_being_reserved_says_nothing_yet() {
+        let (mut app, responder) = app_with_responder(an_action(
+            UtilityActionId::RespondToCasualty,
+            ActionPhase::Reserving,
+            7,
+        ));
+        app.update();
+        assert!(app.world().get::<Speech>(responder).is_none());
+    }
+
+    #[test]
+    fn a_saboteur_setting_off_says_nothing() {
+        let (mut app, saboteur) = app_with_responder(an_action(
+            UtilityActionId::Sabotage,
+            ActionPhase::Traveling,
+            3,
+        ));
+        app.update();
+        assert!(app.world().get::<Speech>(saboteur).is_none());
+    }
+
+    /// Short supply is the one state the player can fix, so it wins over the
+    /// ordinary working pool — through the real `notice_arrivals`.
+    #[test]
+    fn a_department_out_of_supplies_says_so_at_work() {
+        let mut app = App::new();
+        let mut supplies = DepartmentSupplies::default();
+        supplies.restore(&HashMap::from([(crate::orders::Department::Engineering, 0.0)]));
+        app.init_resource::<Time>()
+            .init_resource::<RoomMemory>()
+            .insert_resource(supplies)
+            .insert_resource(threat::Authored(script()))
+            .add_systems(Update, notice_arrivals);
+        app.world_mut().spawn((
+            Chemist {
+                client: bevy_replicon::prelude::ClientId::Server,
+            },
+            Transform::from_translation(Vec3::ZERO),
+        ));
+        let worker = app
+            .world_mut()
+            .spawn((
+                CrewMember {
+                    name: "Tech Lindqvist".into(),
+                    role: "Engineering".into(),
+                },
+                Transform::from_translation(Vec3::new(1.0, 0.0, 0.0)),
+                NpcActivity::Working,
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<RoomMemory>()
+            .0
+            .insert(worker, "Engine Room".to_string());
+        app.update();
+
+        let said = app.world().get::<Speech>(worker).expect("they spoke").text.clone();
+        assert!(
+            script()
+                .arrivals
+                .iter()
+                .any(|line| line.situation == Situation::ShortOfSupplies && line.text == said),
+            "{said:?} is not a short-of-supplies line"
+        );
+    }
+
+    #[test]
+    fn someone_eating_is_never_hungry() {
+        let starving = NpcNeeds {
+            hunger: 1.0,
+            fatigue: 0.0,
+            social: 0.0,
+        };
+        assert_eq!(
+            Situation::Eating.refine(true, Some(&starving)),
+            Situation::Eating
+        );
+        assert_eq!(
+            Situation::Working.refine(false, Some(&starving)),
+            Situation::Hungry
+        );
     }
 }
