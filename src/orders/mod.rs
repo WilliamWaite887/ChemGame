@@ -1355,6 +1355,24 @@ pub fn reference_category(db: &ChemDb, reagent: ReagentId) -> Option<Category> {
     db.reagents.get(reagent).categories.first().copied()
 }
 
+/// How much of `solution` counts as `reference` under the lenient-order rule:
+/// any member of its category, or exactly it if it names no category. Shared
+/// by every "treat it with X or anything like it" target.
+pub fn category_units(db: &ChemDb, solution: &Solution, reference: ReagentId) -> Units {
+    let category = reference_category(db, reference);
+    solution
+        .iter()
+        .filter(|(id, amount)| {
+            amount.is_positive()
+                && match category {
+                    Some(category) => db.reagents.get(*id).categories.contains(&category),
+                    None => *id == reference,
+                }
+        })
+        .map(|(_, amount)| amount)
+        .sum()
+}
+
 /// What an order is graded against: exact for an [`IllicitOrder`] or a
 /// [`specific`](Order::specific) one, otherwise the category its reference
 /// reagent belongs to — falling back to exact only if that reagent somehow

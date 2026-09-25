@@ -113,6 +113,7 @@ pub(crate) fn clear_session_state(world: &mut World) {
     // inherit the last career's place in the story.
     reset::<crate::obsessed::ObsessedProgress>(world);
     reset::<crate::cult::CultProgress>(world);
+    reset::<crate::allegiance::AllegianceLedger>(world);
     reset::<crate::smuggler::SmugglerProgress>(world);
     reset::<crate::saboteur::SaboteurProgress>(world);
     reset::<crate::quack::QuackProgress>(world);

@@ -480,7 +480,7 @@ pub(super) struct CovertSight<'w, 's> {
 
 impl CovertSight<'_, '_> {
     /// The solid geometry, resolved once per use rather than per question.
-    fn boxes(&self) -> Vec<(Vec3, Vec3)> {
+    pub(super) fn boxes(&self) -> Vec<(Vec3, Vec3)> {
         self.solids
             .iter()
             .map(|(transform, solid)| (transform.translation, solid.half_extents))
@@ -498,7 +498,7 @@ impl CovertSight<'_, '_> {
     ///
     /// Full strength: this is an actor looking deliberately at a thing it is
     /// considering, not a bystander catching a glimpse.
-    fn can_see(&self, boxes: &[(Vec3, Vec3)], from: Vec3, point: Vec3) -> bool {
+    pub(super) fn can_see(&self, boxes: &[(Vec3, Vec3)], from: Vec3, point: Vec3) -> bool {
         let Some(areas) = self.areas.as_deref() else {
             return false;
         };
@@ -527,7 +527,7 @@ impl CovertSight<'_, '_> {
     /// Someone the actor failed to notice can still witness the act through
     /// ordinary sensing afterwards. That is not a contradiction: it is what
     /// getting caught looks like.
-    fn observed(&self, actor: Entity, from: Vec3, handling: Vec3) -> bool {
+    pub(super) fn observed(&self, actor: Entity, from: Vec3, handling: Vec3) -> bool {
         let Some(areas) = self.areas.as_deref() else {
             // No map to reason about. Refuse rather than assume privacy.
             return true;

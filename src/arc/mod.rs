@@ -215,15 +215,16 @@ pub struct CampaignArc {
     /// this only stops the arc systems and labels the save in the load list.
     pub outcome: Option<ArcOutcome>,
     pub mode: Mode,
-    /// Cult-only investigative incidents already neutralised. Kept here rather
-    /// than in the ephemeral lab entities so closing the game cannot erase a
-    /// ward the chemist earned.
-    #[serde(default)]
-    pub cult_incidents: Vec<bool>,
-    /// Which activated Cult objectives have received precise department intel.
-    /// Parallel to `cult_incidents`; old saves default to no reports.
-    #[serde(default)]
-    pub cult_reported: Vec<bool>,
+    /// Discoverable objectives (for the Cult: wards) already neutralised, one
+    /// slot per objective in the order they appeared. Kept here rather than in
+    /// the ephemeral lab entities so closing the game cannot erase a ward the
+    /// chemist earned. `alias` reads saves from when this was Cult-only.
+    #[serde(default, alias = "cult_incidents")]
+    pub objectives: Vec<bool>,
+    /// Which activated objectives have received precise department intel.
+    /// Parallel to `objectives`; old saves default to no reports.
+    #[serde(default, alias = "cult_reported")]
+    pub objective_intel: Vec<bool>,
     /// Whether `shift::record_thwarting` has already logged *this* arc's win
     /// to `saves/campaign.ron`. Lives here rather than as a session-global
     /// resource so it resets naturally with every new `Campaign` — including
@@ -238,6 +239,12 @@ pub struct CampaignArc {
     /// state.
     #[serde(default)]
     pub history: Vec<(AntagId, Mode, ArcOutcome)>,
+    /// Crew publicly identified as working for this antagonist — named by an
+    /// investigation or by someone freed from them. Public on purpose: the
+    /// standing board lists them so a chemist knows who to treat. Last field,
+    /// because the wire format is positional.
+    #[serde(default)]
+    pub exposed: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -316,10 +323,10 @@ impl<'de> Deserialize<'de> for CampaignRoster {
             outcome: Option<ArcOutcome>,
             #[serde(default)]
             mode: Mode,
-            #[serde(default)]
-            cult_incidents: Vec<bool>,
-            #[serde(default)]
-            cult_reported: Vec<bool>,
+            #[serde(default, alias = "cult_incidents")]
+            objectives: Vec<bool>,
+            #[serde(default, alias = "cult_reported")]
+            objective_intel: Vec<bool>,
             #[serde(default)]
             thwarting_recorded: bool,
             #[serde(default)]
@@ -348,10 +355,11 @@ impl<'de> Deserialize<'de> for CampaignRoster {
                 reveal: compat.reveal,
                 outcome: compat.outcome,
                 mode: compat.mode,
-                cult_incidents: compat.cult_incidents,
-                cult_reported: compat.cult_reported,
+                objectives: compat.objectives,
+                objective_intel: compat.objective_intel,
                 thwarting_recorded: compat.thwarting_recorded,
                 history: compat.history,
+                exposed: Vec::new(),
             }],
             max_active: 1,
             cult_aftermath: compat.cult_aftermath,
@@ -377,6 +385,31 @@ impl std::ops::DerefMut for CampaignRoster {
     }
 }
 
+impl CampaignArc {
+    /// How many discoverable objectives have been neutralised. Every
+    /// antagonist's showdown scales off this, so it is the one count.
+    pub fn resolved_objectives(&self) -> usize {
+        self.objectives.iter().filter(|done| **done).count()
+    }
+
+    /// Grows both parallel vectors to at least `len` slots, never shrinking.
+    pub fn reserve_objectives(&mut self, len: usize) {
+        if self.objectives.len() < len {
+            self.objectives.resize(len, false);
+        }
+        if self.objective_intel.len() < len {
+            self.objective_intel.resize(len, false);
+        }
+    }
+
+    /// Marks `index` neutralised. `true` only the first time, so a caller
+    /// prices its plot relief exactly once.
+    pub fn resolve_objective(&mut self, index: usize) -> bool {
+        self.reserve_objectives(index + 1);
+        !std::mem::replace(&mut self.objectives[index], true)
+    }
+}
+
 /// Existing callers keep the concise name while the serialized/resource
 /// shape is now explicitly a roster.
 pub type Campaign = CampaignRoster;
@@ -392,10 +425,11 @@ impl CampaignRoster {
                 reveal: Reveal::Hidden,
                 outcome: None,
                 mode,
-                cult_incidents: Vec::new(),
-                cult_reported: Vec::new(),
+                objectives: Vec::new(),
+                objective_intel: Vec::new(),
                 thwarting_recorded: false,
                 history: Vec::new(),
+                exposed: Vec::new(),
             }],
             max_active: 1,
             cult_aftermath: default(),
@@ -520,10 +554,16 @@ pub struct ShowdownTuning {
     /// Assailant: brute damage per hit. Well under the 100 that collapses a
     /// chemist, so the fight is a clock rather than a coin flip.
     pub hit_brute: i32,
-    /// Assailant: metres per second. Below the chemist's own walk speed on
-    /// purpose — you can back away from it, but not indefinitely, and not
-    /// while also standing at a ChemMaster 5000.
+    /// Pursuer metres per second. Below the chemist's own 4.2 m/s walk on
+    /// purpose — you can back away from it, and a sprint (~6.5) loses it,
+    /// but not while also standing at a ChemMaster 5000.
     pub speed: f32,
+    /// How far, walking the nav graph, a pursuer can still sense its target.
+    /// The target's concealment shrinks it. See `combat::run_pursuers`.
+    pub leash_metres: f32,
+    /// How long a pursuer stays lost before giving up and going home.
+    /// Showdown finale fighters are relentless and never do.
+    pub give_up_seconds: f32,
 }
 
 impl ArcScript {
@@ -592,8 +632,7 @@ pub struct CounterSupportApplied {
 /// name and a colour, and neither has any use for the other's.
 #[derive(Clone, Debug, Deserialize)]
 pub enum ShowdownForm {
-    /// The lab itself turns on you — and, if `guard_count` is authored above
-    /// zero, so does whoever it sent along with the breach.
+    /// The lab itself turns on you.
     Siege {
         /// Semantic map marker where the breach opens.
         spot: String,
@@ -602,16 +641,6 @@ pub enum ShowdownForm {
         /// The *reference* reagent for what stops it — any member of its
         /// category counts, the same leniency an ordinary order has.
         cure_reagent: String,
-        /// Hostile muscle spawned alongside the breach, on the ordinary
-        /// `CrewRoute` like any other showdown arrival. `#[serde(default)]`
-        /// so a siege-form antagonist with nothing to send (there is none
-        /// today, but the field is antagonist-agnostic) can simply omit it.
-        #[serde(default)]
-        guard_count: u32,
-        /// Kept off `station.crew.ron`, same reason the Assailant form's own
-        /// `name` is. Only meaningful when `guard_count > 0`.
-        #[serde(default)]
-        guard_name: String,
     },
     /// A chemically sealed objective at an antagonist's exposed base. It
     /// shares siege hazards but its defenders are preparation, never the win
@@ -1560,6 +1589,41 @@ mod tests {
     }
 
     #[test]
+    fn saves_from_before_objectives_were_generic_keep_their_wards() {
+        let mut campaign = Campaign::new(AntagId::Cult, Mode::Chemist, 4);
+        campaign.objectives = vec![true, false, true];
+        campaign.objective_intel = vec![false, true, false];
+        let current = ron::to_string(&campaign).unwrap();
+        let legacy = current
+            .replace("objectives:", "cult_incidents:")
+            .replace("objective_intel:", "cult_reported:");
+        assert_ne!(legacy, current);
+        let roster: CampaignRoster = ron::from_str(&legacy).unwrap();
+        assert_eq!(roster, campaign);
+
+        // The flat pre-roster shape reads the old names too.
+        let flat = ron::to_string(&campaign.active[0])
+            .unwrap()
+            .replace("objectives:", "cult_incidents:")
+            .replace("objective_intel:", "cult_reported:");
+        let roster: CampaignRoster = ron::from_str(&flat).unwrap();
+        assert_eq!(roster.objectives, vec![true, false, true]);
+        assert_eq!(roster.objective_intel, vec![false, true, false]);
+    }
+
+    #[test]
+    fn resolving_an_objective_counts_once_and_grows_both_slots() {
+        let mut campaign = Campaign::new(AntagId::Cult, Mode::Chemist, 4);
+        assert!(campaign.resolve_objective(3));
+        assert!(!campaign.resolve_objective(3));
+        assert_eq!(campaign.objectives, vec![false, false, false, true]);
+        assert_eq!(campaign.objective_intel.len(), 4);
+        assert_eq!(campaign.resolved_objectives(), 1);
+        campaign.reserve_objectives(2);
+        assert_eq!(campaign.objectives.len(), 4, "reserving never shrinks");
+    }
+
+    #[test]
     fn campaign_roster_round_trips_through_the_actual_wire_format() {
         // Pins the bug `CampaignSync` shipped with: this type's `Deserialize`
         // is hand-written to migrate old *save files* (self-describing RON,
@@ -1936,7 +2000,7 @@ mod tests {
         let aftermath = {
             let mut campaign = app.world_mut().resource_mut::<Campaign>();
             campaign
-                .cult_incidents
+                .objectives
                 .resize(cult.guard_ward_index(0) + 1, false);
             let arc = campaign.active[0].clone();
             campaign.cult_aftermath.advance(&arc, &cult);

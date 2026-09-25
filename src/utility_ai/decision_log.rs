@@ -357,6 +357,7 @@ fn log_incidents(
 /// Answers the question a per-agent log cannot: did the station as a whole
 /// stop. A run of snapshots with identical counts and nobody acting is the
 /// clearest possible statement that something deadlocked.
+#[allow(clippy::too_many_arguments)]
 fn log_station_snapshot(
     time: Res<Time>,
     board: Option<Res<JobBoard>>,

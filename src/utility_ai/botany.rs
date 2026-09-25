@@ -72,11 +72,11 @@ const OUTPUT_SHELF_RADIUS_SQUARED: f32 = 1.0;
 const BOTANY_TOXIC_EXPOSURE: &str = "botany.processing.toxic_exposure";
 const BOTANY_PROBLEM_POLICY: DepartmentProblemPolicy = DepartmentProblemPolicy {
     domain: JobDomain::Botany,
-    opening_grace: 8,
-    domain_cooldown: 8,
-    actor_cooldown: 8,
+    opening_grace: 60.0,
+    domain_cooldown: 120.0,
+    actor_cooldown: 300.0,
     unresolved_cap: 1,
-    shift_cap: 4,
+    window_cap: 3,
 };
 
 /// The lifecycle states that can create Botany work. These are deliberately
@@ -743,9 +743,12 @@ fn apply_botany_workplace_risk(
         let Ok((mut body, blood)) = workers.get_mut(subject) else {
             continue;
         };
-        let ProblemPermitDecision::Permit(permit) =
-            problems.request_permit(prepared.candidate, &stability, &incidents)
-        else {
+        let ProblemPermitDecision::Permit(permit) = problems.request_permit(
+            prepared.candidate,
+            &stability,
+            &incidents,
+            time.elapsed_secs(),
+        ) else {
             continue;
         };
         let snapshot = permit.stability();

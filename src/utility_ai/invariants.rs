@@ -9,7 +9,7 @@
 use bevy::prelude::*;
 
 use crate::crew::{CrewRoute, Errand};
-use crate::showdown::Pursuit;
+use crate::combat::Pursuit;
 
 use super::medical::{MedicalPatient, MedicalTransportTask, TransportedPatient};
 use super::{

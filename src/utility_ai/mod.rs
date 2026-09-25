@@ -27,6 +27,7 @@ mod bridge;
 mod capacity;
 mod cargo_pilot;
 mod covert;
+mod cult_acts;
 mod deals;
 mod decision_log;
 mod department;
@@ -238,6 +239,7 @@ impl Plugin for UtilityAiPlugin {
         reports::register(app);
         bridge::register(app);
         covert::register(app);
+        cult_acts::register(app);
         deals::register(app);
         security::register(app);
         social::register(app);
@@ -686,6 +688,14 @@ pub enum UtilityActionId {
     /// variant: this one names an exact piece of loose glassware, takes an
     /// exclusive reservation on it, and is defeated by picking it up.
     TamperContainer = 15,
+    /// A convert working on a listener, face to face. See `cult_acts`.
+    Recruit = 16,
+    /// A convert taking a pew while a rite is open. See `cult_acts`.
+    AttendRite = 17,
+    /// A Masked convert keeping watch in the Chapel instead of working.
+    KeepVigil = 18,
+    /// A convert putting one of the Cult's marks up by hand. See `cult_acts`.
+    Deface = 19,
 }
 
 /// True priority classes. Only candidates in the highest non-empty bucket are
@@ -2887,10 +2897,15 @@ fn activity_for(action: UtilityActionId) -> NpcActivity {
         | UtilityActionId::TransportPatient
         | UtilityActionId::RequestTreatment
         | UtilityActionId::ReturnTreatmentToCase => NpcActivity::Treating,
-        UtilityActionId::Socialize => NpcActivity::Socializing,
+        // From the outside, a recruitment pitch is two people talking.
+        UtilityActionId::Socialize | UtilityActionId::Recruit | UtilityActionId::AttendRite => {
+            NpcActivity::Socializing
+        }
         UtilityActionId::EatFood => NpcActivity::Eating,
         UtilityActionId::Rest => NpcActivity::Resting,
-        UtilityActionId::IdleObserve => NpcActivity::Idle,
+        // A vigil is standing very still in the Chapel. From outside that
+        // is exactly what it looks like.
+        UtilityActionId::IdleObserve | UtilityActionId::KeepVigil => NpcActivity::Idle,
         UtilityActionId::ReportIncident => NpcActivity::Helping,
         // Every covert act reads as ordinary work, because from the outside it
         // is: a body at a bench handling glassware. A distinct activity here
@@ -2898,7 +2913,8 @@ fn activity_for(action: UtilityActionId) -> NpcActivity {
         UtilityActionId::Sabotage
         | UtilityActionId::PoisonFood
         | UtilityActionId::ConcealEvidence
-        | UtilityActionId::TamperContainer => NpcActivity::Working,
+        | UtilityActionId::TamperContainer
+        | UtilityActionId::Deface => NpcActivity::Working,
     }
 }
 

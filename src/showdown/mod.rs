@@ -30,22 +30,21 @@
 
 use bevy::prelude::*;
 use bevy_replicon::prelude::*;
-use chem_sim::{Damage, DamageKind, Solution, Units};
+use chem_sim::{Solution, Units};
 use serde::{Deserialize, Serialize};
 
 use crate::arc::{ArcOutcome, Campaign, Script, ShowdownForm};
-use crate::audio::{EmitWorldSfx, Sfx};
-use crate::body::{Bloodstream, Body};
+use crate::combat::Pursuit;
+use crate::audio::EmitWorldSfx;
+use crate::body::Body;
 use crate::chem_data::ChemDb;
 use crate::containers::{active_hand_item, ActiveHand, Container, InventorySlot};
-use crate::crew::{spawn_crew_member, CrewDef, CrewPhase, CrewRoute, BODY_OFFSET};
-use crate::hazards::{HazardFelt, HazardKind, SmokeCloud, SmokePayload};
+use crate::crew::{spawn_crew_member, CrewDef, CrewPhase, CrewRoute};
+use crate::hazards::{SmokeCloud, SmokePayload};
 use crate::interaction::{InteractRequested, Interactable};
-use crate::lab::{CrisisSpots, MapReady, WalkableAreas};
+use crate::lab::{CrisisSpots, MapReady};
 use crate::machines::chemist_entity;
-use crate::nav::{NavGraph, Trail};
 use crate::net::is_authority;
-use crate::orders::reference_category;
 use crate::player::Chemist;
 use crate::radio::{RadioEntry, RadioLog};
 use crate::AppState;
@@ -53,10 +52,6 @@ use crate::AppState;
 /// How long a smoke cloud a breach vents lasts, relative to a reaction's own.
 const BREACH_SMOKE_RADIUS: f32 = 2.6;
 const BREACH_SMOKE_LIFETIME: f32 = 8.0;
-
-/// How close an assailant has to be to land a hit.
-const ASSAILANT_REACH: f32 = 1.2;
-const ASSAILANT_REPATH_SECONDS: f32 = 0.25;
 
 pub struct ShowdownPlugin;
 
@@ -72,7 +67,7 @@ impl Plugin for ShowdownPlugin {
                         run_siege.run_if(crate::session::career_session),
                         handle_breach_delivery.run_if(crate::session::career_session),
                         turn_hostile_on_arrival.run_if(crate::session::career_session),
-                        run_pursuers.run_if(crate::session::career_or_trailer_session),
+                        crate::combat::run_pursuers.run_if(crate::session::career_or_trailer_session),
                         resolve_showdown.run_if(crate::session::career_session),
                     )
                         .chain()
@@ -116,74 +111,6 @@ pub struct RequestShowdown {
     pub campaign: crate::arc::CampaignId,
 }
 
-/// Walks toward the nearest chemist. Replaces [`CrewRoute`] rather than
-/// coexisting with it — two systems writing one `Transform` would fight, and
-/// the waypoint route has nothing useful to say about a moving target.
-///
-/// Shared by every hostile-NPC thread in the game, not just the showdown's
-/// own [`Assailant`] — [`crate::cult::Cultist`] rides this exact component
-/// too. Nothing about walking toward the nearest chemist and hitting them is
-/// antagonist-specific; only what inserts `Pursuit` differs per caller.
-#[derive(Component)]
-pub struct Pursuit {
-    notice_remaining: f32,
-    telegraph_attacks: bool,
-    attack_announced: bool,
-    speed: f32,
-    /// Seconds until this one can land another hit.
-    cooldown: f32,
-    /// Seconds between hits once in reach — also what `cooldown` resets to.
-    hit_every: f32,
-    /// Brute damage dealt per hit.
-    hit_brute: i32,
-    /// The route to the target's last sampled position, and the walking of it.
-    /// Shared with `crate::crew::Errand`, which wants exactly this and none of
-    /// the hitting — see [`Trail`].
-    trail: Trail,
-    /// Whether the last tick actually closed any distance. See
-    /// [`Pursuit::is_moving`].
-    moving: bool,
-}
-
-impl Pursuit {
-    /// `cooldown` starts equal to `hit_every` — the "off cooldown the moment
-    /// it arrives" behaviour `turn_hostile_on_arrival` always had.
-    pub(crate) fn new(speed: f32, hit_every: f32, hit_brute: i32) -> Self {
-        Self {
-            notice_remaining: 0.0,
-            telegraph_attacks: false,
-            attack_announced: false,
-            speed,
-            cooldown: hit_every,
-            hit_every,
-            hit_brute,
-            // A default `Trail` is due for its first replan immediately, which
-            // is the "no route until the first tick" state this used to spell
-            // out with an explicit `repath_in: 0.0`.
-            trail: Trail::default(),
-            moving: false,
-        }
-    }
-
-    /// Cult guards first acknowledge the player, then telegraph each strike.
-    pub(crate) fn with_notice(mut self) -> Self {
-        self.notice_remaining = 1.0;
-        self.telegraph_attacks = true;
-        self
-    }
-
-    /// Whether they are actually closing on someone right now.
-    ///
-    /// `crew::drive_crew_animation` needs this because a `Pursuit` *replaces*
-    /// `CrewRoute`, and the walk cycle used to be chosen from `CrewRoute`
-    /// alone — so every assailant and every cultist has been sliding across
-    /// the floor in a standing pose. Nothing else about pursuit changed here;
-    /// it simply now says out loud what it was already doing.
-    pub fn is_moving(&self) -> bool {
-        self.moving
-    }
-}
-
 /// The live showdown. Absent means none is running.
 #[derive(Resource)]
 pub struct Showdown {
@@ -207,6 +134,71 @@ pub struct Showdown {
 // Arming
 // ---------------------------------------------------------------------------
 
+/// Seconds each Masked-or-deeper convert takes off the finale's clock.
+const CONVERT_HASTE_SECONDS: f32 = 6.0;
+const MAX_CONVERT_HASTE_SECONDS: f32 = 30.0;
+
+/// Residents who may be called to fight at the finale.
+type TurnedResidents<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static crate::crew::CrewMember,
+        &'static Body,
+        Option<&'static crate::utility_ai::CurrentAction>,
+        &'static mut crate::utility_ai::ControlOwner,
+        &'static mut crate::utility_ai::LocomotionOwner,
+    ),
+    (With<crate::utility_ai::UtilityAgent>, Without<Pursuit>),
+>;
+
+/// Hands every standing Bound member of this campaign to relentless pursuit.
+/// Returns how many answered.
+fn join_the_finale(
+    commands: &mut Commands,
+    script: &crate::arc::ArcScript,
+    campaign: &Campaign,
+    allegiance: Option<&crate::allegiance::AllegianceLedger>,
+    residents: &mut TurnedResidents,
+) -> usize {
+    let Some(ledger) = allegiance else {
+        return 0;
+    };
+    let mut joined = 0;
+    for (entity, member, body, action, mut owner, mut locomotion) in residents {
+        if body.0.collapsed
+            || ledger.rung(&member.name, campaign.antag, campaign.id)
+                != Some(crate::allegiance::Rung::Bound)
+        {
+            continue;
+        }
+        if crate::utility_ai::interrupt_utility_action(
+            commands,
+            entity,
+            action,
+            &mut owner,
+            &mut locomotion,
+            crate::utility_ai::ControlOwner::Pursuit,
+            crate::utility_ai::LocomotionOwner::Pursuit,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        commands.entity(entity).insert(
+            Pursuit::new(
+                script.showdown.speed,
+                script.showdown.hit_every_seconds,
+                script.showdown.hit_brute,
+            )
+            .relentless(),
+        );
+        joined += 1;
+    }
+    joined
+}
+
 /// Opens the confrontation once the plot has climbed far enough.
 ///
 /// Runs at most once per save: it refuses while a showdown is already live,
@@ -222,6 +214,8 @@ fn arm_showdown(
     spots: Res<CrisisSpots>,
     mut missing_spot_reported: Local<bool>,
     mut radio: ResMut<RadioLog>,
+    allegiance: Option<Res<crate::allegiance::AllegianceLedger>>,
+    mut residents: TurnedResidents,
 ) {
     let (Some(script), Some(campaign), None) = (script, campaign, live) else {
         return;
@@ -238,11 +232,7 @@ fn arm_showdown(
 
     match &def.showdown {
         ShowdownForm::Siege {
-            cure_reagent,
-            spot,
-            guard_count,
-            guard_name,
-            ..
+            cure_reagent, spot, ..
         } => {
             let Some(transform) = spots.get(spot) else {
                 if !*missing_spot_reported {
@@ -259,31 +249,6 @@ fn arm_showdown(
                 Replicated,
                 crate::until_we_leave_the_lab(),
             ));
-            // Cult-only in practice — every other siege-form antagonist ships
-            // `guard_count: 0` — but the check is on the count, not the
-            // identity, so any future siege-form antagonist gets this for
-            // free just by authoring one. Ward-scaled the same way the gas
-            // and the cure are, but `.max(1)`: however well the base was
-            // raided, the finale still has "someone to punch."
-            if *guard_count > 0 {
-                let wards = campaign.cult_incidents.iter().filter(|done| **done).count() as i32;
-                let count = (*guard_count as i32 - wards / 3).max(1);
-                for _ in 0..count {
-                    let guard_def = CrewDef {
-                        name: guard_name.clone(),
-                        role: "Cult".to_string(),
-                        color: [0.42, 0.05, 0.10],
-                    };
-                    let entity = spawn_crew_member(&mut commands, &guard_def, 0.0);
-                    commands.entity(entity).insert((
-                        crate::cult::Cultist {
-                            wards_incident: None,
-                            tier: crate::cult::CultistTier::Blooded,
-                        },
-                        Replicated,
-                    ));
-                }
-            }
         }
         ShowdownForm::Ritual {
             cure_reagent,
@@ -311,9 +276,22 @@ fn arm_showdown(
                 crate::until_we_leave_the_lab(),
             ));
 
-            let wards = campaign.cult_incidents.iter().filter(|done| **done).count();
+            // The antagonist's own Bound people come to the rite first; hired
+            // muscle only fills the gaps. Always at least one fighter.
+            let joined = join_the_finale(
+                &mut commands,
+                &script,
+                &campaign,
+                allegiance.as_deref(),
+                &mut residents,
+            );
+            let wards = campaign.resolved_objectives();
             let extra = wards.saturating_sub(crate::cult::FINALE_WARDS);
-            let count = guard_spots.len().saturating_sub(extra / 3).max(1);
+            let count = guard_spots
+                .len()
+                .saturating_sub(extra / 3)
+                .saturating_sub(joined)
+                .max(usize::from(joined == 0));
             for guard_spot in guard_spots.iter().take(count) {
                 let Some(guard_transform) = spots.get(guard_spot) else {
                     error!("ritual guard names missing crisis spot '{guard_spot}'; skipping guard");
@@ -335,7 +313,8 @@ fn arm_showdown(
                         script.showdown.speed,
                         script.showdown.hit_every_seconds,
                         script.showdown.hit_brute,
-                    ),
+                    )
+                    .relentless(),
                     Replicated,
                 ));
             }
@@ -356,15 +335,20 @@ fn arm_showdown(
     }
 
     let ritual = matches!(def.showdown, ShowdownForm::Ritual { .. });
-    let wards = campaign.cult_incidents.iter().filter(|done| **done).count();
+    let wards = campaign.resolved_objectives();
     let extra_wards = if ritual {
         wards.saturating_sub(crate::cult::FINALE_WARDS)
     } else {
         0
     };
+    // Every visible convert still standing makes the rite quicker to finish.
+    let congregation = allegiance.as_deref().map_or(0, |ledger| {
+        ledger.count_at_least(campaign.antag, campaign.id, crate::allegiance::Rung::Open)
+    });
+    let haste = (congregation as f32 * CONVERT_HASTE_SECONDS).min(MAX_CONVERT_HASTE_SECONDS);
     commands.insert_resource(Showdown {
         campaign: campaign.id,
-        deadline: script.showdown.deadline_seconds + extra_wards as f32 * 8.0,
+        deadline: script.showdown.deadline_seconds + extra_wards as f32 * 8.0 - haste,
         next_vent: script.showdown.gas_every_seconds + extra_wards as f32 * 1.5,
         treated: Units::whole(0),
         needed: Units::whole(
@@ -427,7 +411,7 @@ fn run_siege(
     if showdown.next_vent > 0.0 {
         return;
     }
-    let wards = campaign.cult_incidents.iter().filter(|done| **done).count();
+    let wards = campaign.resolved_objectives();
     let extra = if showdown.ritual {
         wards.saturating_sub(crate::cult::FINALE_WARDS)
     } else {
@@ -518,7 +502,7 @@ fn handle_breach_delivery(
             continue;
         };
 
-        let landed = cure_units(&db, &container.solution, cure);
+        let landed = crate::orders::category_units(&db, &container.solution, cure);
         if !landed.is_positive() {
             radio.push(
                 RadioEntry::new(crate::radio::RadioChannel::Lab, "That did nothing to it.")
@@ -544,24 +528,6 @@ fn handle_breach_delivery(
             .urgent(),
         );
     }
-}
-
-/// How much of `solution` counts toward a cure whose reference reagent is
-/// `cure` — any member of its category, the same leniency an ordinary lenient
-/// order grants.
-fn cure_units(db: &ChemDb, solution: &Solution, cure: chem_sim::ReagentId) -> Units {
-    let category = reference_category(db, cure);
-    solution
-        .iter()
-        .filter(|(id, amount)| {
-            amount.is_positive()
-                && match category {
-                    Some(category) => db.reagents.get(*id).categories.contains(&category),
-                    None => *id == cure,
-                }
-        })
-        .map(|(_, amount)| amount)
-        .sum()
 }
 
 // ---------------------------------------------------------------------------
@@ -604,160 +570,15 @@ fn turn_hostile_on_arrival(
         commands
             .entity(entity)
             .remove::<CrewRoute>()
-            .insert(Pursuit::new(
-                script.showdown.speed,
-                script.showdown.hit_every_seconds,
-                script.showdown.hit_brute,
-            ));
-    }
-}
-
-/// Walks every pursuer at whoever is nearest and hits them when it gets
-/// there. Shared by both [`Assailant`] and [`crate::cult::Cultist`] — nothing
-/// here is antagonist-specific; only what inserted the [`Pursuit`] differs.
-///
-/// The damage call is the second site of the pattern
-/// `rogue_security::expire_rogue_encounters` established — through the
-/// replicated [`Body`], with a `HazardFelt` alongside so `fx` kicks the
-/// victim's camera. Nothing about how a chemist takes damage is new here.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_pursuers(
-    mut commands: Commands,
-    time: Res<Time>,
-    nav: Option<Res<NavGraph>>,
-    areas: Option<Res<WalkableAreas>>,
-    mut pursuers: Query<(
-        Entity,
-        &mut Transform,
-        &mut Pursuit,
-        Option<&Body>,
-        Option<&Bloodstream>,
-        Has<crate::utility_ai::UtilityAgent>,
-        Option<&crate::utility_ai::ControlOwner>,
-        Option<&crate::utility_ai::LocomotionOwner>,
-    )>,
-    mut chemists: Query<(Entity, &Transform, &mut Body, &Chemist), Without<Pursuit>>,
-    mut felt: MessageWriter<ToClients<HazardFelt>>,
-    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
-    mut motion: Option<ResMut<crate::npc_motion::NpcMotion>>,
-) {
-    let dt = time.delta_secs();
-
-    for (entity, mut transform, mut pursuit, body, blood, utility_agent, owner, locomotion) in
-        &mut pursuers
-    {
-        if body.is_some_and(|body| body.0.collapsed)
-            || blood.is_some_and(|blood| {
-                blood.0.incapacitated()
-                    || blood.0.status(chem_sim::StatusKind::Pacified).intensity > 0.0
-            })
-            || (utility_agent
-                && (owner != Some(&crate::utility_ai::ControlOwner::Pursuit)
-                    || locomotion != Some(&crate::utility_ai::LocomotionOwner::Pursuit)))
-        {
-            pursuit.moving = false;
-            continue;
-        }
-        pursuit.cooldown -= dt;
-        if pursuit.notice_remaining > 0.0 {
-            pursuit.notice_remaining = (pursuit.notice_remaining - dt).max(0.0);
-            pursuit.moving = false;
-            continue;
-        }
-        // Cleared up front, so nobody to chase, no route, or standing in reach
-        // hitting all leave them still rather than holding last tick's stride.
-        pursuit.moving = false;
-
-        // Nearest by squared distance — the square root would only be needed
-        // to compare against `ASSAILANT_REACH`, which is cheaper to square.
-        let mut nearest: Option<(f32, Entity, Vec3)> = None;
-        for (entity, chemist_transform, _, _) in &chemists {
-            let offset = chemist_transform.translation - transform.translation;
-            let distance = offset.length_squared();
-            if nearest.is_none_or(|(best, _, _)| distance < best) {
-                nearest = Some((distance, entity, chemist_transform.translation));
-            }
-        }
-        let Some((distance, target_entity, target)) = nearest else {
-            continue;
-        };
-
-        if pursuit.trail.due_for_replan(dt, ASSAILANT_REPATH_SECONDS) {
-            pursuit
-                .trail
-                .plan(nav.as_deref(), transform.translation, target);
-        }
-
-        // Euclidean proximity alone is not enough: two people can be less
-        // than arm's reach apart on opposite sides of a wall. The cached route
-        // must both end at this sampled target and be short enough to hit.
-        let route_targets_chemist = pursuit.trail.ends_at(target);
-        let route_in_reach = pursuit
-            .trail
-            .remaining(transform.translation)
-            .is_some_and(|walk| walk <= ASSAILANT_REACH);
-        if distance > ASSAILANT_REACH * ASSAILANT_REACH || !route_targets_chemist || !route_in_reach
-        {
-            // Follow portal waypoints rather than walking straight through
-            // department walls. No route deliberately means no motion: a
-            // disconnected graph must not revive the old wall-phasing path.
-            let step = pursuit.speed * dt;
-            pursuit.moving = pursuit
-                .trail
-                .walk_avoiding(
-                    &mut transform,
-                    areas.as_deref(),
-                    step,
-                    BODY_OFFSET,
-                    motion.as_deref_mut().map(|m| (entity, m)),
+            .insert(
+                Pursuit::new(
+                    script.showdown.speed,
+                    script.showdown.hit_every_seconds,
+                    script.showdown.hit_brute,
                 )
-                .is_some();
-            continue;
-        }
-        if pursuit.telegraph_attacks && !pursuit.attack_announced && pursuit.cooldown <= 0.4 {
-            pursuit.attack_announced = true;
-            pursuit.cooldown = 0.4;
-            crate::stagecraft::action(
-                &mut commands,
-                crate::stagecraft::ActionCue {
-                    actor: entity,
-                    item: None,
-                    kind: crate::stagecraft::ActionKind::CultAttack,
-                    target,
-                },
+                // The finale cannot be walked away from.
+                .relentless(),
             );
-        }
-        if pursuit.cooldown > 0.0 {
-            continue;
-        }
-        pursuit.attack_announced = false;
-        pursuit.cooldown = pursuit.hit_every;
-
-        // In reach and off cooldown: hit whoever is in reach, once.
-        for (entity, chemist_transform, mut body, chemist) in &mut chemists {
-            if entity != target_entity {
-                continue;
-            }
-            let offset = chemist_transform.translation - transform.translation;
-            if offset.length_squared() > ASSAILANT_REACH * ASSAILANT_REACH {
-                continue;
-            }
-            body.0.apply(Damage::of(
-                DamageKind::Brute,
-                Units::whole(pursuit.hit_brute),
-            ));
-            felt.write(ToClients {
-                targets: SendTargets::Single(chemist.client),
-                message: HazardFelt {
-                    kind: HazardKind::Assault,
-                    strength: 0.9,
-                },
-            });
-            if let Some(sounds) = &mut sounds {
-                sounds.write(EmitWorldSfx::new(Sfx::AssaultImpact, transform.translation));
-            }
-            break;
-        }
     }
 }
 
@@ -791,6 +612,14 @@ fn resolve_showdown(
     >,
     chemists: Query<&Body, (With<Chemist>, Without<Assailant>)>,
     mut radio: ResMut<RadioLog>,
+    mut fighting_residents: Query<
+        (
+            Entity,
+            &mut crate::utility_ai::ControlOwner,
+            &mut crate::utility_ai::LocomotionOwner,
+        ),
+        (With<Pursuit>, Without<crate::cult::Cultist>, Without<Assailant>),
+    >,
 ) {
     let (Some(script), Some(mut campaign), Some(mut showdown)) = (script, campaign, showdown)
     else {
@@ -847,6 +676,11 @@ fn resolve_showdown(
     for entity in &ritual_entities {
         commands.entity(entity).despawn();
     }
+    // Crew who fought for them are people, not props: never despawned, only
+    // handed back to their own lives.
+    for (entity, mut owner, mut locomotion) in &mut fighting_residents {
+        crate::combat::stand_down(&mut commands, entity, Some(&mut owner), Some(&mut locomotion));
+    }
     commands.remove_resource::<Showdown>();
 }
 
@@ -881,7 +715,8 @@ fn dress_breach(
 mod tests {
     use super::*;
     use crate::arc::{AntagId, ArcScript, Mode};
-    use crate::lab::Bounds;
+    use crate::combat::run_pursuers;
+    use crate::hazards::HazardFelt;
     use crate::threat;
     use std::time::Duration;
 
@@ -945,13 +780,13 @@ mod tests {
         app.update();
     }
 
-    /// The Cult's showdown is a siege; the Syndicate's is an assailant.
-    const SIEGE: AntagId = AntagId::Cult;
+    /// The Cult's showdown is a ritual; the Syndicate's is an assailant.
+    const RITUAL: AntagId = AntagId::Cult;
     const ASSAILANT: AntagId = AntagId::Spy;
 
     #[test]
-    fn a_siege_opens_a_breach_the_chemist_can_reach() {
-        let mut app = showdown_app(SIEGE);
+    fn a_ritual_opens_a_breach_the_chemist_can_reach() {
+        let mut app = showdown_app(RITUAL);
         advance(&mut app, 0.1);
 
         let mut breaches = app
@@ -965,8 +800,8 @@ mod tests {
     }
 
     #[test]
-    fn a_siege_with_a_missing_spot_skips_until_the_map_supplies_it() {
-        let mut app = showdown_app(SIEGE);
+    fn a_ritual_with_a_missing_spot_skips_until_the_map_supplies_it() {
+        let mut app = showdown_app(RITUAL);
         app.insert_resource(CrisisSpots::default());
 
         advance(&mut app, 0.1);
@@ -988,10 +823,10 @@ mod tests {
     }
 
     #[test]
-    fn cult_wards_make_the_siege_more_survivable() {
-        let mut unwarded = showdown_app(SIEGE);
-        let mut warded = showdown_app(SIEGE);
-        warded.world_mut().resource_mut::<Campaign>().cult_incidents = vec![true; 6];
+    fn cult_wards_make_the_ritual_more_survivable() {
+        let mut unwarded = showdown_app(RITUAL);
+        let mut warded = showdown_app(RITUAL);
+        warded.world_mut().resource_mut::<Campaign>().objectives = vec![true; 6];
         advance(&mut unwarded, 0.1);
         advance(&mut warded, 0.1);
         let plain = unwarded.world().resource::<Showdown>();
@@ -1048,7 +883,7 @@ mod tests {
 
     #[test]
     fn the_showdown_arms_once_and_only_once() {
-        let mut app = showdown_app(SIEGE);
+        let mut app = showdown_app(RITUAL);
         advance(&mut app, 0.1);
         advance(&mut app, 5.0);
         advance(&mut app, 5.0);
@@ -1062,7 +897,7 @@ mod tests {
 
     #[test]
     fn nothing_arms_below_the_threshold() {
-        let mut app = showdown_app(SIEGE);
+        let mut app = showdown_app(RITUAL);
         app.world_mut().resource_mut::<Campaign>().plot = 0;
 
         advance(&mut app, 5.0);
@@ -1075,7 +910,7 @@ mod tests {
 
     #[test]
     fn a_campaign_owned_request_arms_the_ritual_below_the_threshold() {
-        let mut app = showdown_app(SIEGE);
+        let mut app = showdown_app(RITUAL);
         app.world_mut().resource_mut::<Campaign>().plot = 0;
         let campaign = app.world().resource::<Campaign>().id;
         app.world_mut().write_message(RequestShowdown { campaign });
@@ -1091,7 +926,7 @@ mod tests {
 
     #[test]
     fn a_siege_vents_on_its_beat() {
-        let mut app = showdown_app(SIEGE);
+        let mut app = showdown_app(RITUAL);
         advance(&mut app, 0.1);
         let every = app.world().resource::<Script>().showdown.gas_every_seconds;
 
@@ -1110,7 +945,7 @@ mod tests {
 
     #[test]
     fn running_out_of_time_hands_them_the_win() {
-        let mut app = showdown_app(SIEGE);
+        let mut app = showdown_app(RITUAL);
         advance(&mut app, 0.1);
         let deadline = app.world().resource::<Script>().showdown.deadline_seconds;
 
@@ -1145,10 +980,10 @@ mod tests {
     #[test]
     fn a_finished_showdown_never_leaves_anything_behind() {
         // The `RaidOfficer`-stuck-in-the-lab regression, guarded on both forms.
-        for antag in [SIEGE, ASSAILANT] {
+        for antag in [RITUAL, ASSAILANT] {
             let mut app = showdown_app(antag);
             advance(&mut app, 0.1);
-            if antag == SIEGE {
+            if antag == RITUAL {
                 app.world_mut().spawn(crate::cult::RitualFocus);
             }
             let deadline = app.world().resource::<Script>().showdown.deadline_seconds;
@@ -1195,7 +1030,7 @@ mod tests {
 
     #[test]
     fn only_cult_gets_a_finale_cultist() {
-        let mut cult_app = showdown_app(SIEGE);
+        let mut cult_app = showdown_app(RITUAL);
         advance(&mut cult_app, 0.1);
         assert!(
             cult_app
@@ -1204,7 +1039,7 @@ mod tests {
                 .iter(cult_app.world())
                 .count()
                 > 0,
-            "the Cult's own siege authors guard_count > 0"
+            "the Cult's ritual authors finale guard spots"
         );
 
         let mut assailant_app = showdown_app(ASSAILANT);
@@ -1216,13 +1051,13 @@ mod tests {
                 .iter(assailant_app.world())
                 .count(),
             0,
-            "an Assailant-form antagonist has no Siege block to author guard_count on"
+            "an Assailant-form antagonist has no ritual guards"
         );
     }
 
     #[test]
     fn putting_the_finale_cultists_down_does_not_replace_sealing_the_ritual() {
-        let mut app = showdown_app(SIEGE);
+        let mut app = showdown_app(RITUAL);
         advance(&mut app, 0.1);
 
         let cultists: Vec<Entity> = app
@@ -1243,7 +1078,7 @@ mod tests {
 
     #[test]
     fn completing_the_ritual_seal_stops_the_cult_directly() {
-        let mut app = showdown_app(SIEGE);
+        let mut app = showdown_app(RITUAL);
         advance(&mut app, 0.1);
         let needed = app.world().resource::<Showdown>().needed;
         app.world_mut().resource_mut::<Showdown>().treated = needed;
@@ -1257,9 +1092,9 @@ mod tests {
 
     #[test]
     fn wards_still_reduce_the_finale_cultist_count() {
-        let mut unwarded = showdown_app(SIEGE);
-        let mut warded = showdown_app(SIEGE);
-        warded.world_mut().resource_mut::<Campaign>().cult_incidents = vec![true; 10];
+        let mut unwarded = showdown_app(RITUAL);
+        let mut warded = showdown_app(RITUAL);
+        warded.world_mut().resource_mut::<Campaign>().objectives = vec![true; 10];
         advance(&mut unwarded, 0.1);
         advance(&mut warded, 0.1);
 
@@ -1290,8 +1125,6 @@ mod tests {
                     spot,
                     gas_reagent,
                     cure_reagent,
-                    guard_count,
-                    guard_name,
                 } => {
                     assert!(
                         !spot.trim().is_empty(),
@@ -1313,19 +1146,6 @@ mod tests {
                         gas, cure,
                         "a siege you cure with the thing it is gassing you with is a joke"
                     );
-                    if *guard_count > 0 {
-                        assert!(
-                            !guard_name.trim().is_empty(),
-                            "a siege with guards needs a name for them"
-                        );
-                        let roster: Vec<CrewDef> =
-                            ron::from_str(include_str!("../../assets/data/station.crew.ron"))
-                                .unwrap();
-                        assert!(
-                            roster.iter().all(|member| member.name != *guard_name),
-                            "'{guard_name}' is on the ordinary roster, so a legitimate order could pick it"
-                        );
-                    }
                 }
                 ShowdownForm::Ritual {
                     spot,
@@ -1381,332 +1201,90 @@ mod tests {
         assert!(showdown.speed > 0.0);
     }
 
-    fn pursuit_app(areas: WalkableAreas) -> App {
-        let graph = NavGraph::build(&areas, 0.0);
-        let mut app = App::new();
-        app.insert_resource(threat::Authored(script()))
-            .insert_resource(graph)
-            .insert_resource(areas)
-            .init_resource::<Time>()
-            .add_message::<ToClients<HazardFelt>>()
-            .add_systems(Update, run_pursuers);
-        app
-    }
 
-    fn spawn_pursuit_pair(app: &mut App, hunter: Vec3, target: Vec3) -> (Entity, Entity) {
-        let assailant = app
-            .world_mut()
-            .spawn((
-                Assailant,
-                Transform::from_translation(hunter),
-                Pursuit::new(3.0, 10.0, 8),
-            ))
-            .id();
-        let chemist = app
-            .world_mut()
-            .spawn((
-                Chemist {
-                    client: ClientId::Server,
-                },
-                Body::default(),
-                Transform::from_translation(target),
-            ))
-            .id();
-        (assailant, chemist)
-    }
-
-    #[test]
-    fn cult_notice_and_strike_cue_precede_real_damage() {
-        let mut areas = WalkableAreas::default();
-        areas.push(
-            Bounds {
-                min_x: -4.0,
-                max_x: 4.0,
-                min_z: -2.0,
-                max_z: 2.0,
-            },
-            None,
-        );
-        let mut app = pursuit_app(areas);
-        app.add_message::<crate::stagecraft::ActionCue>();
-        let (hunter, target) = spawn_pursuit_pair(&mut app, Vec3::ZERO, Vec3::X * 0.5);
-        app.world_mut()
-            .entity_mut(hunter)
-            .insert(Pursuit::new(1.6, 1.5, 5).with_notice());
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_secs_f32(0.1));
-        for _ in 0..10 {
-            app.update();
-        }
-        assert_eq!(
-            app.world().get::<Body>(target).unwrap().0.total(),
-            Units::ZERO
-        );
-        for _ in 0..2 {
-            app.update();
-        }
-        let cues: Vec<_> = app
-            .world_mut()
-            .resource_mut::<Messages<crate::stagecraft::ActionCue>>()
-            .drain()
-            .collect();
-        assert!(cues.iter().any(
-            |cue| cue.actor == hunter && cue.kind == crate::stagecraft::ActionKind::CultAttack
-        ));
-        assert_eq!(
-            app.world().get::<Body>(target).unwrap().0.total(),
-            Units::ZERO
-        );
-        for _ in 0..5 {
-            app.update();
-        }
-        assert_eq!(
-            app.world().get::<Body>(target).unwrap().0.total(),
-            Units::whole(5)
-        );
-    }
-
-    #[test]
-    fn pax_stops_hostile_pursuit_without_sedating_the_subject() {
-        let mut areas = WalkableAreas::default();
-        areas.push(
-            Bounds {
-                min_x: -4.0,
-                max_x: 4.0,
-                min_z: -2.0,
-                max_z: 2.0,
-            },
-            None,
-        );
-        let mut app = pursuit_app(areas);
-        let (assailant, chemist) =
-            spawn_pursuit_pair(&mut app, Vec3::ZERO, Vec3::new(3.0, 0.0, 0.0));
-        let mut blood = Bloodstream::default();
-        blood.0.add_status(chem_sim::StatusKind::Pacified, 8.0, 1.0);
-        app.world_mut().entity_mut(assailant).insert(blood);
-        let before = app.world().get::<Transform>(assailant).unwrap().translation;
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_secs_f32(2.0));
-
-        app.update();
-
-        assert_eq!(
-            app.world().get::<Transform>(assailant).unwrap().translation,
-            before,
-            "pacification should halt pursuit"
-        );
-        assert_eq!(
-            app.world().get::<Body>(chemist).unwrap().0.total(),
-            Units::ZERO,
-            "pacification prevents attacks without requiring sedation"
-        );
-        assert_eq!(
-            app.world()
-                .get::<Bloodstream>(assailant)
-                .unwrap()
-                .0
-                .status(chem_sim::StatusKind::Sedated)
-                .intensity,
-            0.0
-        );
-    }
-
-    #[test]
-    fn a_utility_pursuer_moves_only_with_exact_pursuit_ownership_and_while_conscious() {
-        let mut areas = WalkableAreas::default();
-        areas.push(
-            Bounds {
-                min_x: -4.0,
-                max_x: 8.0,
-                min_z: -2.0,
-                max_z: 2.0,
-            },
-            None,
-        );
-        let mut app = pursuit_app(areas);
-        let (assailant, chemist) =
-            spawn_pursuit_pair(&mut app, Vec3::ZERO, Vec3::new(6.0, 0.0, 0.0));
-        app.world_mut().entity_mut(assailant).insert((
-            Body::default(),
-            Bloodstream::default(),
-            crate::utility_ai::UtilityControlBundle::new(crate::utility_ai::UtilityAgent::new(
-                55, 0,
-            )),
-        ));
-        let start = app.world().get::<Transform>(assailant).unwrap().translation;
-
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_secs_f32(0.5));
-        app.update();
-        assert_eq!(
-            app.world().get::<Transform>(assailant).unwrap().translation,
-            start,
-            "a Pursuit component cannot bypass the utility locomotion owner",
-        );
-
-        *app.world_mut()
-            .get_mut::<crate::utility_ai::ControlOwner>(assailant)
-            .unwrap() = crate::utility_ai::ControlOwner::Pursuit;
-        *app.world_mut()
-            .get_mut::<crate::utility_ai::LocomotionOwner>(assailant)
-            .unwrap() = crate::utility_ai::LocomotionOwner::Pursuit;
-        app.world_mut()
-            .get_mut::<Body>(assailant)
-            .unwrap()
-            .0
-            .collapsed = true;
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_secs_f32(0.5));
-        app.update();
-        assert_eq!(
-            app.world().get::<Transform>(assailant).unwrap().translation,
-            start,
-            "collapse overrides a valid pursuit lease",
-        );
-        assert_eq!(
-            app.world().get::<Body>(chemist).unwrap().0.total(),
-            Units::ZERO,
-        );
-    }
-
-    #[test]
-    fn an_assailant_follows_portals_and_repaths_to_a_moving_chemist() {
-        let mut areas = WalkableAreas::default();
-        areas.push(
-            Bounds {
-                min_x: -1.0,
-                max_x: 2.0,
-                min_z: -1.0,
-                max_z: 1.0,
-            },
-            None,
-        );
-        areas.push(
-            Bounds {
-                min_x: 1.0,
-                max_x: 3.0,
-                min_z: -1.0,
-                max_z: 5.0,
-            },
-            None,
-        );
-        areas.push(
-            Bounds {
-                min_x: 1.0,
-                max_x: 7.0,
-                min_z: 4.0,
-                max_z: 6.0,
-            },
-            None,
-        );
-        let mut app = pursuit_app(areas);
-        let original_target = Vec3::new(6.0, 0.0, 5.0);
-        let moved_target = Vec3::new(5.0, 0.0, 5.0);
-        let (assailant, chemist) = spawn_pursuit_pair(&mut app, Vec3::ZERO, original_target);
-
-        advance(&mut app, 0.1);
-        let transform = app.world().get::<Transform>(assailant).unwrap();
-        assert!(transform.translation.x > 0.0);
-        assert_eq!(
-            transform.translation.z, 0.0,
-            "the first leg should aim for the corridor portal, not cut diagonally through the wall"
-        );
-        assert_eq!(
-            app.world().get::<Pursuit>(assailant).unwrap().trail.end(),
-            Some(original_target)
-        );
-
-        app.world_mut()
-            .get_mut::<Transform>(chemist)
-            .unwrap()
-            .translation = moved_target;
-        advance(&mut app, 0.1);
-        assert_eq!(
-            app.world().get::<Pursuit>(assailant).unwrap().trail.end(),
-            Some(original_target),
-            "the route should be cached between quarter-second samples"
-        );
-        advance(&mut app, 0.16);
-        assert_eq!(
-            app.world().get::<Pursuit>(assailant).unwrap().trail.end(),
-            Some(moved_target.with_y(0.93))
-        );
-    }
-
-    #[test]
-    fn an_assailant_stops_when_the_nav_graph_has_no_route() {
-        let mut areas = WalkableAreas::default();
-        for x in [0.0, 10.0] {
-            areas.push(
-                Bounds {
-                    min_x: x - 1.0,
-                    max_x: x + 1.0,
-                    min_z: -1.0,
-                    max_z: 1.0,
-                },
-                None,
-            );
-        }
-        let mut app = pursuit_app(areas);
-        let (assailant, _) = spawn_pursuit_pair(&mut app, Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0));
-
-        advance(&mut app, 0.5);
-
-        assert_eq!(
-            app.world().get::<Transform>(assailant).unwrap().translation,
-            Vec3::ZERO,
-            "no route must not fall back to walking through station walls"
-        );
-        assert!(app
+    /// A resident Bound to the Cult, standing about under utility control.
+    fn bound_resident(app: &mut App, name: &str) -> Entity {
+        let campaign = app.world().resource::<Campaign>().id;
+        if app
             .world()
-            .get::<Pursuit>(assailant)
-            .unwrap()
-            .trail
-            .is_empty());
+            .get_resource::<crate::allegiance::AllegianceLedger>()
+            .is_none()
+        {
+            app.init_resource::<crate::allegiance::AllegianceLedger>();
+        }
+        app.world_mut()
+            .resource_mut::<crate::allegiance::AllegianceLedger>()
+            .nudge(
+                name,
+                AntagId::Cult,
+                campaign,
+                0.95,
+                crate::allegiance::Caps {
+                    members: 5,
+                    bound: 5,
+                },
+            );
+        let mut bundle =
+            crate::utility_ai::UtilityControlBundle::new(crate::utility_ai::UtilityAgent::new(3, 0));
+        bundle.control = crate::utility_ai::ControlOwner::UtilityAction;
+        app.world_mut()
+            .spawn((
+                crate::crew::CrewMember {
+                    name: name.to_string(),
+                    role: "Service".to_string(),
+                },
+                Transform::from_xyz(20.0, 1.0, 0.0),
+                Body::default(),
+                crate::body::Bloodstream::default(),
+                bundle,
+            ))
+            .id()
+    }
+
+    fn synthetic_fighters(app: &mut App) -> usize {
+        app.world_mut()
+            .query::<&crate::cult::Cultist>()
+            .iter(app.world())
+            .count()
     }
 
     #[test]
-    fn an_assailant_cannot_hit_a_chemist_through_a_nearby_wall() {
-        let mut areas = WalkableAreas::default();
-        areas.push(
-            Bounds {
-                min_x: -1.0,
-                max_x: 0.0,
-                min_z: -1.0,
-                max_z: 1.0,
-            },
-            None,
-        );
-        areas.push(
-            Bounds {
-                min_x: 0.5,
-                max_x: 1.5,
-                min_z: -1.0,
-                max_z: 1.0,
-            },
-            None,
-        );
-        let mut app = pursuit_app(areas);
-        let (assailant, chemist) = spawn_pursuit_pair(
-            &mut app,
-            Vec3::new(-0.25, 0.0, 0.0),
-            Vec3::new(0.75, 0.0, 0.0),
-        );
-        app.world_mut()
-            .get_mut::<Pursuit>(assailant)
-            .unwrap()
-            .cooldown = 0.0;
+    fn the_cults_own_bound_people_come_to_the_finale_before_hired_muscle() {
+        let mut plain = showdown_app(RITUAL);
+        advance(&mut plain, 0.1);
+        let hired = synthetic_fighters(&mut plain);
 
+        let mut app = showdown_app(RITUAL);
+        let sato = bound_resident(&mut app, "Miner Sato");
+        advance(&mut app, 0.1);
+        assert_eq!(synthetic_fighters(&mut app), hired - 1);
+        assert!(app.world().get::<Pursuit>(sato).is_some());
+        assert_eq!(
+            app.world().get::<crate::utility_ai::ControlOwner>(sato),
+            Some(&crate::utility_ai::ControlOwner::Pursuit)
+        );
+        assert!(
+            app.world().resource::<Showdown>().deadline
+                < plain.world().resource::<Showdown>().deadline,
+            "a congregation makes the rite quicker"
+        );
+    }
+
+    #[test]
+    fn a_finished_finale_hands_turned_residents_back_rather_than_despawning_them() {
+        let mut app = showdown_app(RITUAL);
+        let sato = bound_resident(&mut app, "Miner Sato");
+        advance(&mut app, 0.1);
+        let needed = app.world().resource::<Showdown>().needed;
+        app.world_mut().resource_mut::<Showdown>().treated = needed;
         advance(&mut app, 0.1);
 
+        assert!(app.world().get_resource::<Showdown>().is_none());
+        assert!(app.world().get_entity(sato).is_ok(), "a crew member, not a prop");
+        assert!(app.world().get::<Pursuit>(sato).is_none());
         assert_eq!(
-            app.world().get::<Body>(chemist).unwrap().0.total(),
-            Units::ZERO,
-            "straight-line reach must not punch through a wall when navigation has no route"
+            app.world().get::<crate::utility_ai::ControlOwner>(sato),
+            Some(&crate::utility_ai::ControlOwner::UtilityAction)
         );
     }
 }

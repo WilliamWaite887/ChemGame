@@ -6263,6 +6263,13 @@ fn utility_spots_are_unique_walkable_and_routable() {
         "service.aid_intake",
         "botany.aid_intake",
         "bridge.aid_intake",
+        // Where Cult converts stand for a rite — see `utility_ai::cult_acts`.
+        "chapel.pew.1",
+        "chapel.pew.2",
+        "chapel.pew.3",
+        "chapel.pew.4",
+        "chapel.pew.5",
+        "chapel.pew.6",
     ];
     assert_eq!(spots.len(), expected.len());
 

@@ -62,20 +62,19 @@ const ENGINEERING_SPOTS: [&str; 4] = [
 /// Four assets on this cycle is roughly one job every 40 seconds, comparable to
 /// Cargo's throughput without making Engineering the busiest room on the
 /// station. Expect a second-order effect and do not mistake it for a bug:
-/// `opening_grace` counts *completed jobs*, and Engineering has never before
-/// completed enough to reach it, so renewable work means the department starts
-/// generating equipment faults for the first time. `ENGINEERING_PROBLEM_POLICY`
+/// renewable work means the department generates equipment faults, which it
+/// rarely did when its work ran out. `ENGINEERING_PROBLEM_POLICY`
 /// is what bounds them.
 const MAINTENANCE_INTERVAL_SECONDS: f32 = 160.0;
 
 const ENGINEERING_EQUIPMENT_FAULT: &str = "engineering.equipment_fault";
 const ENGINEERING_PROBLEM_POLICY: DepartmentProblemPolicy = DepartmentProblemPolicy {
     domain: JobDomain::Engineering,
-    opening_grace: 2,
-    domain_cooldown: 4,
-    actor_cooldown: 4,
+    opening_grace: 60.0,
+    domain_cooldown: 120.0,
+    actor_cooldown: 240.0,
     unresolved_cap: 1,
-    shift_cap: 2,
+    window_cap: 2,
 };
 
 /// The bounded world facts that can create Engineering work.
@@ -627,9 +626,12 @@ fn apply_engineering_workplace_risk(
             continue;
         }
         let subject = prepared.candidate.subject;
-        let ProblemPermitDecision::Permit(permit) =
-            problems.request_permit(prepared.candidate, &stability, &incidents)
-        else {
+        let ProblemPermitDecision::Permit(permit) = problems.request_permit(
+            prepared.candidate,
+            &stability,
+            &incidents,
+            time.elapsed_secs(),
+        ) else {
             continue;
         };
         let severity = engineering_fault_severity_from_snapshot(permit.stability());

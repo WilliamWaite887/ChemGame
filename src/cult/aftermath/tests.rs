@@ -12,7 +12,7 @@ fn wave(campaign: &mut Campaign, script: &CultScript, count: usize) {
     } else {
         script.guard_ward_index(count - 1) + 1
     };
-    campaign.cult_incidents.resize(slots, false);
+    campaign.objectives.resize(slots, false);
     let arc = campaign.active[0].clone();
     campaign.cult_aftermath.advance(&arc, script);
 }
@@ -40,8 +40,8 @@ fn stopping_preserves_spent_sites_and_only_unresolved_original_manifestations() 
     let mut campaign = Campaign::new(AntagId::Cult, Mode::Chemist, 4);
     wave(&mut campaign, &script, 2);
     campaign.cult_aftermath.sites[0].cleared = true;
-    campaign.cult_incidents[0] = true;
-    campaign.cult_incidents[script.stage_ward_base(0)] = true;
+    campaign.objectives[0] = true;
+    campaign.objectives[script.stage_ward_base(0)] = true;
     campaign.outcome = Some(ArcOutcome::StoppedDirectly);
     wave(&mut campaign, &script, 2);
     assert_eq!(campaign.cult_aftermath.pending(), 10); // 7 deposits + 3 original anchors
@@ -183,7 +183,7 @@ fn request(app: &mut App, target: Entity) {
 #[test]
 fn cleanup_uses_exact_cleaner_preserves_vessel_and_never_grants_wards() {
     let (mut app, target, _, bottle) = cleanup_app();
-    let wards = app.world().resource::<Campaign>().cult_incidents.clone();
+    let wards = app.world().resource::<Campaign>().objectives.clone();
     request(&mut app, target);
     request(&mut app, target);
     app.update();
@@ -197,7 +197,7 @@ fn cleanup_uses_exact_cleaner_preserves_vessel_and_never_grants_wards() {
         contents.volume_of(db.reagents.id_of("water").unwrap()),
         Units::whole(4)
     );
-    assert_eq!(app.world().resource::<Campaign>().cult_incidents, wards);
+    assert_eq!(app.world().resource::<Campaign>().objectives, wards);
     assert!(app.world().resource::<Campaign>().outcome.is_none());
     assert_eq!(
         app.world().resource::<Campaign>().cult_aftermath.pending(),
@@ -444,4 +444,103 @@ fn authored_sites_cover_every_new_asset_and_three_waves() {
             4
         );
     }
+}
+
+fn placement_app(converts: bool) -> App {
+    let mut app = App::new();
+    let mut ledger = crate::allegiance::AllegianceLedger::default();
+    let campaign = Campaign::new(AntagId::Cult, Mode::Chemist, 4);
+    if converts {
+        ledger.nudge(
+            "Chef Dubois",
+            AntagId::Cult,
+            campaign.id,
+            0.3,
+            crate::allegiance::Caps {
+                members: 5,
+                bound: 1,
+            },
+        );
+    }
+    app.insert_resource(crate::threat::Authored(script()))
+        .insert_resource(campaign)
+        .insert_resource(ledger)
+        .init_resource::<Time>()
+        .init_resource::<RadioLog>()
+        .add_systems(Update, (update_state, place_overdue_defacements).chain());
+    app
+}
+
+fn land_wave(app: &mut App, count: usize) {
+    let script = script();
+    let slots = script.guard_ward_index(count - 1) + 1;
+    app.world_mut()
+        .resource_mut::<Campaign>()
+        .objectives
+        .resize(slots, false);
+    app.update();
+}
+
+#[test]
+fn a_cult_with_converts_leaves_its_new_marks_for_them_to_put_up() {
+    let mut app = placement_app(true);
+    land_wave(&mut app, 1);
+    let campaign = app.world().resource::<Campaign>();
+    assert_eq!(campaign.cult_aftermath.sites.len(), 4);
+    assert_eq!(
+        campaign.cult_aftermath.pending(),
+        0,
+        "an unplaced mark is not on the station yet"
+    );
+    let owner = campaign.id;
+    let spot = campaign
+        .cult_aftermath
+        .unplaced(owner)
+        .next()
+        .unwrap()
+        .site
+        .spot
+        .clone();
+    let mut campaign = app.world_mut().resource_mut::<Campaign>();
+    assert!(campaign.cult_aftermath.place(&spot, owner));
+    assert!(!campaign.cult_aftermath.place(&spot, owner), "placed once");
+    assert_eq!(campaign.cult_aftermath.pending(), 1);
+}
+
+#[test]
+fn without_converts_a_wave_marks_the_station_at_once() {
+    let mut app = placement_app(false);
+    land_wave(&mut app, 1);
+    assert_eq!(app.world().resource::<Campaign>().cult_aftermath.pending(), 4);
+}
+
+#[test]
+fn marks_nobody_reached_appear_after_the_grace_period() {
+    let mut app = placement_app(true);
+    land_wave(&mut app, 1);
+    for _ in 0..5 {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(DEFACE_GRACE_SECONDS / 4.0));
+        app.update();
+    }
+    assert_eq!(app.world().resource::<Campaign>().cult_aftermath.pending(), 4);
+}
+
+#[test]
+fn a_saved_mark_from_before_converts_existed_is_already_up() {
+    let mut campaign = Campaign::new(AntagId::Cult, Mode::Chemist, 4);
+    let arc = campaign.active[0].clone();
+    campaign.objectives.resize(script().guard_ward_index(0) + 1, false);
+    let arc = CampaignArc {
+        objectives: campaign.objectives.clone(),
+        ..arc
+    };
+    campaign.cult_aftermath.advance(&arc, &script());
+    let text = ron::to_string(&campaign.cult_aftermath)
+        .unwrap()
+        .replace(",placed:true", "");
+    assert!(!text.contains("placed"));
+    let legacy: CultAftermath = ron::from_str(&text).unwrap();
+    assert_eq!(legacy.pending(), 4);
 }

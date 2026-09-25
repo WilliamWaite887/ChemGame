@@ -63,9 +63,15 @@
         // Survivable, and unmistakably losing.
         hit_every_seconds: 3.0,
         hit_brute: 12,
-        // Under the chemist's own 2.1 m/s: you can back away from it, but not
-        // while also standing at a ChemMaster 5000.
-        speed: 1.55,
+        // Under the chemist's own 4.2 m/s walk: you can back away from it,
+        // and a sprint (~6.5) loses it, but not while also standing at a
+        // ChemMaster 5000. First-pass numbers; tune in play.
+        speed: 3.4,
+        // Escaping: a pursuer that cannot reach you within this many metres
+        // of walking (shrunk by your concealment) for this many seconds gives
+        // up and goes home. Showdown finale fighters never do.
+        leash_metres: 14.0,
+        give_up_seconds: 6.0,
     ),
 
     antagonists: [
@@ -81,10 +87,10 @@
             // Department requests expose the ritual; the chemist still has
             // to go to the Chapel and stop it in person.
             counter_role: SupportOnly,
-            // The ritual completes in your lab, and it did not come alone:
-            // the breach is guarded. Ward count (`cult_incidents`) shrinks
-            // the guard count same as it shrinks the gas, but never to zero
-            // — there is always at least one to put down.
+            // The rite completes at the Chapel altar, and it is guarded.
+            // Wards past the finale threshold (`objectives`) shrink the guard
+            // count the same as they shrink the gas, but never to zero —
+            // there is always at least one to put down.
             showdown: Ritual(
                 spot: "cult.altar",
                 gas_reagent: "chloral_hydrate",
@@ -92,7 +98,7 @@
                 guard_spots: ["cult.finale_guard_1", "cult.finale_guard_2"],
                 guard_name: "A Masked Acolyte",
             ),
-            showdown_line: "It's HERE. The marks are burning through the lab wall and the air is going wrong.",
+            showdown_line: "It's the Chapel. The altar is burning and the air in there is going wrong. Chemistry, get down there.",
             suspected_line: "Chapel's reporting graffiti again. Third time this week, same symbol.",
             suspected_role: "Service",
             suspected_speaker: "Botanist Ivy",

@@ -355,6 +355,7 @@ fn run_incidents(
                 message: HazardFelt {
                     kind: HazardKind::Radiation,
                     strength: hazard.intensity,
+                    from: None,
                 },
             });
         }
@@ -429,6 +430,9 @@ pub struct SmokeVisual;
 pub struct HazardFelt {
     pub kind: HazardKind,
     pub strength: f32,
+    /// Where it came from, when that is a someone rather than a room: the
+    /// flash leans toward this side of the screen.
+    pub from: Option<Vec3>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -753,6 +757,7 @@ fn spawn_hazards(
                         message: HazardFelt {
                             kind: HazardKind::Blast,
                             strength: (1.0 - distance / reach).clamp(0.0, 1.0),
+                            from: None,
                         },
                     });
                 }
@@ -836,6 +841,7 @@ fn spawn_hazards(
                             message: HazardFelt {
                                 kind: HazardKind::Blast,
                                 strength,
+                                from: None,
                             },
                         });
                     }
@@ -936,6 +942,7 @@ fn apply_electrical_pulses(
                     message: HazardFelt {
                         kind: HazardKind::Blast,
                         strength: falloff,
+                        from: None,
                     },
                 });
             }
@@ -1060,6 +1067,7 @@ fn expose_to_smoke(
                 message: HazardFelt {
                     kind: HazardKind::Smoke,
                     strength: 0.5,
+                    from: None,
                 },
             });
         }

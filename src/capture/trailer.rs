@@ -286,7 +286,7 @@ fn start_action(
         if session.shot == 3 {
             commands
                 .entity(entity)
-                .insert(crate::showdown::Pursuit::new(1.6, 1.5, 5).with_notice());
+                .insert(crate::combat::Pursuit::new(1.6, 1.5, 5).with_notice());
             crate::stagecraft::action(
                 &mut commands,
                 crate::stagecraft::ActionCue {

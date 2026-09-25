@@ -64,7 +64,7 @@ impl Plugin for NpcMotionPlugin {
                 .after(crate::crew::start_crew_at_their_department)
                 .before(crate::crew::walk_route)
                 .before(crate::crew::run_errands)
-                .before(crate::showdown::run_pursuers)
+                .before(crate::combat::run_pursuers)
                 .run_if(crate::net::is_authority)
                 .run_if(in_state(AppState::Playing)),
         );

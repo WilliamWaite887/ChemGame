@@ -1446,6 +1446,14 @@ struct ProgressSave {
     cult_banked_intel: usize,
     #[serde(default)]
     cult_finale_started: bool,
+    /// How many landed waves have planted their convert. See
+    /// `cult::CultProgress::seeded`.
+    #[serde(default)]
+    cult_seeded: usize,
+    #[serde(default)]
+    cult_rite_remaining: f32,
+    #[serde(default)]
+    cult_sacrament: Vec<(String, u32)>,
     /// How far into each department minor's authored chain the career has
     /// reached — Cargo's, Engineering's and Medical's respectively. Same
     /// reasoning as `obsessed_progress`: an escalation the player is meant to
@@ -1496,6 +1504,10 @@ struct ProgressSave {
     /// See `orders::Shift::evacuated`.
     #[serde(default)]
     evacuated: bool,
+    /// Which residents have turned for the live antagonist. Keyed by name.
+    /// See `allegiance::AllegianceLedger`.
+    #[serde(default)]
+    allegiance: crate::allegiance::AllegianceLedger,
     /// Hidden personalities, personal favor progress, and the optional
     /// resident who replaced one department minor's outsider identity.
     #[serde(default)]
@@ -1739,6 +1751,9 @@ fn load_progress(
         progress.offered_stage = save.cult_offered_stage;
         progress.banked_intel = save.cult_banked_intel;
         progress.finale_started = save.cult_finale_started;
+        progress.seeded = save.cult_seeded;
+        progress.rite_remaining = save.cult_rite_remaining;
+        progress.sacrament = save.cult_sacrament.clone();
     }
     if let Some(mut progress) = smuggler_progress {
         progress.0 = save.smuggler_progress;
@@ -1771,6 +1786,9 @@ fn load_progress(
         };
         restored.migrate_resident_roster();
         *social = restored;
+    }
+    if let Some(ledger) = covert.allegiance.as_mut() {
+        **ledger = save.allegiance.clone();
     }
     if let Some(progress) = covert.progress.as_mut() {
         progress.refusals = save.botanist_refusals;
@@ -1860,6 +1878,8 @@ pub struct CovertPersistence<'w> {
     /// Each department's Chemistry supplies. Here for the same ceiling, and
     /// because a reload that refilled them would be a free restock.
     pub supplies: Option<ResMut<'w, crate::utility_ai::DepartmentSupplies>>,
+    /// Who has secretly turned. Same ceiling; a reload must not free them.
+    pub allegiance: Option<ResMut<'w, crate::allegiance::AllegianceLedger>>,
 }
 
 /// Maps a holder entity to the crew name custody is saved under, and back.
@@ -1931,6 +1951,15 @@ fn persist_progress(
             .as_ref()
             .map(|p| p.finale_started)
             .unwrap_or(false),
+        cult_seeded: cult_progress.as_ref().map(|p| p.seeded).unwrap_or(0),
+        cult_rite_remaining: cult_progress
+            .as_ref()
+            .map(|p| p.rite_remaining)
+            .unwrap_or(0.0),
+        cult_sacrament: cult_progress
+            .as_ref()
+            .map(|p| p.sacrament.clone())
+            .unwrap_or_default(),
         smuggler_progress: smuggler_progress.map(|p| p.0).unwrap_or(0),
         saboteur_progress: saboteur_progress.map(|p| p.0).unwrap_or(0),
         quack_progress: quack_progress.map(|p| p.0).unwrap_or(0),
@@ -1942,6 +1971,7 @@ fn persist_progress(
         instability: LegacyInstability::default(),
         station_stability: instability.map(|i| i.clone()).unwrap_or_default(),
         evacuated: shift.evacuated,
+        allegiance: covert.allegiance.as_ref().map(|l| (**l).clone()).unwrap_or_default(),
         social: social.map(|state| state.clone()).unwrap_or_default(),
         botanist_refusals: covert.progress.as_ref().map(|p| p.refusals).unwrap_or(0),
         botanist_supplied: covert

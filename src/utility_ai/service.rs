@@ -67,11 +67,11 @@ const MAX_SERVINGS_PER_BATCH: u8 = 12;
 const SERVICE_KITCHEN_BURN: &str = "service.kitchen.burn";
 const SERVICE_PROBLEM_POLICY: DepartmentProblemPolicy = DepartmentProblemPolicy {
     domain: JobDomain::Service,
-    opening_grace: 6,
-    domain_cooldown: 8,
-    actor_cooldown: 8,
+    opening_grace: 60.0,
+    domain_cooldown: 120.0,
+    actor_cooldown: 240.0,
     unresolved_cap: 1,
-    shift_cap: 3,
+    window_cap: 3,
 };
 
 /// Public recipe identity. It describes what diners can see, not the batch's
@@ -329,7 +329,8 @@ pub(super) fn register(app: &mut App) {
         )
         .add_systems(
             Update,
-            publish_service_tickets
+            (spoil_stale_meals, publish_service_tickets)
+                .chain()
                 .in_set(super::UtilityAiSet::BuildContext)
                 .run_if(crate::net::is_authority)
                 .run_if(in_state(crate::AppState::Playing))
@@ -357,6 +358,32 @@ pub(super) fn register(app: &mut App) {
                 .run_if(in_state(crate::AppState::Playing))
                 .run_if(crate::session::career_session),
         );
+}
+
+/// How long a served batch keeps before it goes off.
+///
+/// Without this the kitchen ran dry of work within a quarter of an hour. The
+/// whole station ate in the first wave (29 meals between minutes 5 and 10 of
+/// one run, 2 after minute 15), the four batch slots filled with food nobody
+/// was hungry for, and preparation stopped — then intake, then Botany behind
+/// it, whose shelf filled with produce Service no longer took. A spoiled batch
+/// is simply empty, so the existing cleanup job clears it and frees the slot.
+const MEAL_SHELF_LIFE_SECONDS: f32 = 600.0;
+
+/// Empties any served batch older than [`MEAL_SHELF_LIFE_SECONDS`].
+///
+/// Only `Served` batches: one still waiting at the kitchen is served within
+/// moments, and leaving it alone avoids stranding a claimed serving job.
+fn spoil_stale_meals(time: Res<Time>, mut meals: Query<(&mut MealBatch, &MealChemistry)>) {
+    let now = time.elapsed_secs();
+    for (mut batch, chemistry) in &mut meals {
+        if batch.stage == MealStage::Served
+            && now - chemistry.prepared_at >= MEAL_SHELF_LIFE_SECONDS
+        {
+            batch.servings_remaining = 0;
+            batch.stage = MealStage::Empty;
+        }
+    }
 }
 
 /// How much hunger one serving relieves.
@@ -1052,9 +1079,12 @@ fn apply_service_workplace_risk(
         let Ok((mut body, blood)) = workers.get_mut(subject) else {
             continue;
         };
-        let ProblemPermitDecision::Permit(permit) =
-            problems.request_permit(prepared.candidate, &stability, &incidents)
-        else {
+        let ProblemPermitDecision::Permit(permit) = problems.request_permit(
+            prepared.candidate,
+            &stability,
+            &incidents,
+            time.elapsed_secs(),
+        ) else {
             continue;
         };
         let snapshot = permit.stability();
@@ -1125,6 +1155,62 @@ mod tests {
         resolve_reference_actions, select_reference_actions, tick_current_actions, NarrativeTier,
         ReservationBook, UtilityControlBundle, UtilityDecisionLog,
     };
+
+    /// An uneaten served batch goes off after its shelf life and becomes an
+    /// ordinary empty batch, which the existing cleanup job clears to free its
+    /// slot. One still waiting at the kitchen is left alone. Falsified by
+    /// removing the stage change from `spoil_stale_meals`.
+    #[test]
+    fn an_uneaten_meal_spoils_and_is_left_for_cleanup() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .add_systems(Update, spoil_stale_meals);
+        let mut spawn = |stage| {
+            app.world_mut()
+                .spawn((
+                    MealBatch {
+                        id: 1,
+                        recipe: ServiceRecipe::GardenPlate,
+                        stage,
+                        servings_remaining: 12,
+                        hosted: true,
+                        quality_percent: 100,
+                    },
+                    MealChemistry {
+                        solution: chem_sim::Solution::unbounded(),
+                        ingredients: Vec::new(),
+                        prepared_by: Entity::from_bits(1),
+                        prepared_at: 0.0,
+                    },
+                ))
+                .id()
+        };
+        let served = spawn(MealStage::Served);
+        let waiting = spawn(MealStage::Prepared);
+        let stage_at = |app: &mut App, seconds: f32, batch: Entity| {
+            let now = app.world().resource::<Time>().elapsed_secs();
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(seconds - now));
+            app.update();
+            let batch = app.world().get::<MealBatch>(batch).unwrap();
+            (batch.stage, batch.servings_remaining)
+        };
+
+        assert_eq!(
+            stage_at(&mut app, MEAL_SHELF_LIFE_SECONDS - 1.0, served),
+            (MealStage::Served, 12),
+            "still fresh"
+        );
+        assert_eq!(
+            stage_at(&mut app, MEAL_SHELF_LIFE_SECONDS + 1.0, served),
+            (MealStage::Empty, 0),
+        );
+        assert_eq!(
+            app.world().get::<MealBatch>(waiting).unwrap().stage,
+            MealStage::Prepared
+        );
+    }
 
     #[derive(Resource, Default)]
     struct CompletionLog(Vec<ServiceJobCompleted>);

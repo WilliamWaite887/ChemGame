@@ -6526,6 +6526,44 @@
 "origin" "-1820 1020 40"
 "id" "cult.finale_guard_2"
 }
+// Where converts stand for a rite: behind each of the six front pews,
+// facing the altar. Capacity one each so attendees never stack.
+{
+"classname" "utility_spot"
+"origin" "-1975 1120 0"
+"id" "chapel.pew.1"
+"capacity" "1"
+}
+{
+"classname" "utility_spot"
+"origin" "-1825 1120 0"
+"id" "chapel.pew.2"
+"capacity" "1"
+}
+{
+"classname" "utility_spot"
+"origin" "-1975 1184 0"
+"id" "chapel.pew.3"
+"capacity" "1"
+}
+{
+"classname" "utility_spot"
+"origin" "-1825 1184 0"
+"id" "chapel.pew.4"
+"capacity" "1"
+}
+{
+"classname" "utility_spot"
+"origin" "-1975 1248 0"
+"id" "chapel.pew.5"
+"capacity" "1"
+}
+{
+"classname" "utility_spot"
+"origin" "-1825 1248 0"
+"id" "chapel.pew.6"
+"capacity" "1"
+}
 // entity 237
 {
 "classname" "light_point"

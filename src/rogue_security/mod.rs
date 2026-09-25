@@ -433,6 +433,7 @@ fn expire_rogue_encounters(
                         message: HazardFelt {
                             kind: HazardKind::Assault,
                             strength: 0.8,
+                            from: None,
                         },
                     });
                     if let (Some(sounds), Some(transform)) = (&mut sounds, transform) {

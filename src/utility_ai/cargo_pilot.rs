@@ -42,11 +42,11 @@ const MAX_REQUISITIONS: u32 = 4;
 const CARGO_BURN_PROBLEM: &str = "cargo.workplace.burn";
 const CARGO_PROBLEM_POLICY: DepartmentProblemPolicy = DepartmentProblemPolicy {
     domain: JobDomain::Cargo,
-    opening_grace: 6,
-    domain_cooldown: 8,
-    actor_cooldown: 8,
+    opening_grace: 60.0,
+    domain_cooldown: 90.0,
+    actor_cooldown: 240.0,
     unresolved_cap: 1,
-    shift_cap: 4,
+    window_cap: 4,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -457,9 +457,12 @@ fn apply_cargo_workplace_risk(
         let Ok((mut body, blood)) = workers.get_mut(subject) else {
             continue;
         };
-        let ProblemPermitDecision::Permit(permit) =
-            problems.request_permit(prepared.candidate, &stability, &incidents)
-        else {
+        let ProblemPermitDecision::Permit(permit) = problems.request_permit(
+            prepared.candidate,
+            &stability,
+            &incidents,
+            time.elapsed_secs(),
+        ) else {
             continue;
         };
         let snapshot = permit.stability();

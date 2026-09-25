@@ -837,6 +837,8 @@ pub(crate) struct ArcHeadline {
     cult_pending: usize,
     cult_spent: usize,
     cult_next: Option<String>,
+    /// Crew publicly named as working for them. See `CampaignArc::exposed`.
+    exposed: Vec<String>,
     cleanup_only: bool,
     support_only: bool,
     resolved: Option<bool>,
@@ -852,7 +854,8 @@ pub(crate) fn arc_headline(campaign: &Campaign, script: Option<&ArcScript>) -> O
     // the player has seen it would make the new investigation unreadable.
     if campaign.reveal == Reveal::Hidden
         && campaign.outcome.is_none()
-        && campaign.cult_incidents.is_empty()
+        && campaign.objectives.is_empty()
+        && campaign.exposed.is_empty()
         && campaign.cult_aftermath.pending() == 0
     {
         return None;
@@ -869,20 +872,26 @@ pub(crate) fn arc_headline(campaign: &Campaign, script: Option<&ArcScript>) -> O
         }),
         countered: campaign.countered.iter().filter(|done| **done).count(),
         total: campaign.countered.len(),
-        incidents: campaign.cult_incidents.len(),
-        treated_incidents: campaign.cult_incidents.iter().filter(|done| **done).count(),
-        cult_sites: campaign.cult_aftermath.sites.len(),
+        incidents: campaign.objectives.len(),
+        treated_incidents: campaign.resolved_objectives(),
+        cult_sites: campaign
+            .cult_aftermath
+            .sites
+            .iter()
+            .filter(|site| site.placed)
+            .count(),
         cult_pending: campaign.cult_aftermath.pending(),
         cult_spent: campaign.cult_aftermath.spent_pending(),
         cult_next: campaign
             .cult_aftermath
-            .sites
-            .iter()
-            .find(|site| !site.cleared)
+            .visible()
+            .next()
             .map(|site| site.site.name.clone()),
+        exposed: campaign.exposed.clone(),
         cleanup_only: campaign.reveal == Reveal::Hidden
             && campaign.outcome.is_none()
-            && campaign.cult_incidents.is_empty(),
+            && campaign.objectives.is_empty()
+            && campaign.exposed.is_empty(),
         support_only: script
             .and_then(|script| script.antagonist(campaign.antag))
             .is_some_and(|def| def.counter_role == crate::arc::CounterTrackRole::SupportOnly),
@@ -3073,7 +3082,16 @@ fn draw_arc_notice(panel: &mut ChildSpawnerCommands, arc: &ArcHeadline) {
         } else {
             "Ritual signs documented - none neutralised yet."
         };
-        panel.spawn(label(format!("Cult case file: {status}"), 12.0, TEXT_DIM));
+        panel.spawn(label(format!("Case file: {status}"), 12.0, TEXT_DIM));
+    }
+    if !arc.exposed.is_empty() && arc.resolved.is_none() {
+        // Named, and not yet freed. The board says who; the chemist decides
+        // what to do about it.
+        panel.spawn(label(
+            format!("Persons of interest: {}.", arc.exposed.join(", ")),
+            12.0,
+            TEXT_DIM,
+        ));
     }
     draw_cult_cleanup(panel, arc);
 }
@@ -3081,9 +3099,9 @@ fn draw_arc_notice(panel: &mut ChildSpawnerCommands, arc: &ArcHeadline) {
 fn draw_cult_cleanup(panel: &mut ChildSpawnerCommands, arc: &ArcHeadline) {
     if arc.cult_sites > 0 {
         let cleanup = if arc.cult_pending == 0 {
-            "Cult cleanup: all known sites cleared.".to_string()
+            "Cleanup: all known sites cleared.".to_string()
         } else {
-            format!("Cult cleanup: {} sites remain ({} spent). Space Cleaner for residue; empty hands for spent shrines, caches and banners.", arc.cult_pending, arc.cult_spent)
+            format!("Cleanup: {} sites remain ({} spent). Space Cleaner for residue; empty hands for spent shrines, caches and banners.", arc.cult_pending, arc.cult_spent)
         };
         panel.spawn(label(cleanup, 12.0, TEXT_DIM));
         if let Some(site) = &arc.cult_next {
@@ -11877,9 +11895,9 @@ mod tests {
             ron::from_str(include_str!("../../assets/data/station.cult.ron")).unwrap();
         let mut campaign = campaign_at(Reveal::Hidden);
         campaign
-            .cult_incidents
+            .objectives
             .resize(script.guard_ward_index(0) + 1, false);
-        campaign.cult_incidents[0] = true;
+        campaign.objectives[0] = true;
         campaign.outcome = Some(crate::arc::ArcOutcome::StoppedDirectly);
         let arc = campaign.active[0].clone();
         campaign.cult_aftermath.advance(&arc, &script);

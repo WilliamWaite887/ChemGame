@@ -4,7 +4,10 @@
 //! a responder or prescribe an action, which keeps Medical, Security, and
 //! witness behavior on the same utility/ticket path as ordinary work.
 
-use std::{cmp::Ordering, collections::HashMap};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, VecDeque},
+};
 
 use bevy::prelude::*;
 
@@ -106,24 +109,48 @@ pub enum IncidentKind {
     Contamination,
 }
 
+/// How far back [`DepartmentProblemPolicy::window_cap`] looks.
+pub const ACCIDENT_WINDOW_SECONDS: f32 = 600.0;
+
 /// Shared safety policy for one problem-producing department.
 ///
-/// The director owns these counters. Department adapters still own candidate
+/// The director owns these limits. Department adapters still own candidate
 /// facts and world consequences, but they must not implement parallel grace,
-/// cooldown, active-case, or per-shift counters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// cooldown, active-case, or rate limits.
+///
+/// Every limit is station time, not a count of hazardous completions. Counting
+/// completions starved the departments that do little hazardous work: in a
+/// 26-minute run Botany produced four candidates and an eight-candidate grace
+/// spent all of them, Service's eight-candidate cooldown outlasted most of the
+/// session, and a per-shift cap that only reset on load left Cargo quiet for
+/// good after its fourth accident.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DepartmentProblemPolicy {
     pub domain: JobDomain,
-    pub opening_grace: u32,
-    pub domain_cooldown: u32,
-    pub actor_cooldown: u32,
+    /// Seconds from the department's first hazardous work before any of it can
+    /// go wrong. Runs faster on an unstable station
+    /// ([`WorkplaceRiskPressure::grace_cost`]).
+    pub opening_grace: f32,
+    /// Seconds after an accident before the department can have another.
+    pub domain_cooldown: f32,
+    /// Seconds after an accident before the same worker can have another.
+    pub actor_cooldown: f32,
     pub unresolved_cap: usize,
-    pub shift_cap: u32,
+    /// Accidents allowed in any [`ACCIDENT_WINDOW_SECONDS`].
+    pub window_cap: u32,
 }
 
 impl DepartmentProblemPolicy {
     fn is_valid(self) -> bool {
-        self.unresolved_cap > 0 && self.shift_cap > 0
+        self.unresolved_cap > 0
+            && self.window_cap > 0
+            && [
+                self.opening_grace,
+                self.domain_cooldown,
+                self.actor_cooldown,
+            ]
+            .iter()
+            .all(|seconds| seconds.is_finite() && *seconds >= 0.0)
     }
 }
 
@@ -188,7 +215,7 @@ fn domain_order(domain: JobDomain) -> u8 {
 pub enum ProblemSuppression {
     UnconfiguredDomain,
     UnresolvedCap,
-    ShiftCap,
+    WindowCap,
     Ledger(IncidentError),
     OpeningGrace,
     DomainCooldown,
@@ -208,6 +235,8 @@ pub struct DepartmentProblemPermit {
     candidate: DepartmentProblemCandidate,
     stability: ProblemStabilitySnapshot,
     forced: bool,
+    /// Station time the permit was granted; cooldowns start from here.
+    at: f32,
 }
 
 impl DepartmentProblemPermit {
@@ -234,9 +263,14 @@ pub enum ProblemPermitDecision {
 struct DepartmentProblemState {
     policy: DepartmentProblemPolicy,
     candidates_seen: u64,
-    grace_remaining: u32,
-    domain_cooldown_remaining: u32,
-    committed_this_shift: u32,
+    /// When the last candidate arrived. `None` until the first one, which is
+    /// what starts the opening grace.
+    last_seen: Option<f32>,
+    /// Grace run so far: station time, scaled by how unstable it was.
+    grace_elapsed: f32,
+    cooldown_until: f32,
+    /// When each accident inside the current window happened.
+    recent: VecDeque<f32>,
 }
 
 impl DepartmentProblemState {
@@ -244,9 +278,10 @@ impl DepartmentProblemState {
         Self {
             policy,
             candidates_seen: 0,
-            grace_remaining: policy.opening_grace,
-            domain_cooldown_remaining: 0,
-            committed_this_shift: 0,
+            last_seen: None,
+            grace_elapsed: 0.0,
+            cooldown_until: f32::NEG_INFINITY,
+            recent: VecDeque::new(),
         }
     }
 }
@@ -268,7 +303,8 @@ struct PendingProblemPermit {
 #[derive(Resource)]
 pub struct DepartmentProblemDirector {
     domains: HashMap<JobDomain, DepartmentProblemState>,
-    actor_cooldowns: HashMap<(JobDomain, Entity), u32>,
+    /// Station time each worker's cooldown ends.
+    actor_cooldowns: HashMap<(JobDomain, Entity), f32>,
     forced: HashMap<(JobDomain, String), u32>,
     pending: HashMap<u64, PendingProblemPermit>,
     next_permit: u64,
@@ -367,14 +403,19 @@ impl DepartmentProblemDirector {
 
     /// Applies shared policy and reserves capacity for one domain consequence.
     /// Stability is captured once and travels with a successful permit.
+    ///
+    /// `now` is station time from the adapter's own clock. Passed in rather
+    /// than ticked by a system of the director's, so a harness that runs an
+    /// adapter cannot forget the tick and silently freeze every limit.
     pub fn request_permit(
         &mut self,
         candidate: DepartmentProblemCandidate,
         stability: &crate::instability::StationStability,
         incidents: &IncidentLedger,
+        now: f32,
     ) -> ProblemPermitDecision {
         let domain = candidate.domain;
-        let decision = self.decide_permit(candidate, stability, incidents);
+        let decision = self.decide_permit(candidate, stability, incidents, now);
         if let ProblemPermitDecision::Suppressed(reason) = &decision {
             *self.outcomes.entry((domain, Some(*reason))).or_default() += 1;
         }
@@ -386,6 +427,7 @@ impl DepartmentProblemDirector {
         candidate: DepartmentProblemCandidate,
         stability: &crate::instability::StationStability,
         incidents: &IncidentLedger,
+        now: f32,
     ) -> ProblemPermitDecision {
         let scale = self
             .risk_scale
@@ -395,26 +437,30 @@ impl DepartmentProblemDirector {
         let risk = Normalized::new((candidate.base_risk.get() * scale).min(1.0))
             .unwrap_or(candidate.base_risk);
         let snapshot = ProblemStabilitySnapshot::capture(risk, stability);
-        let Some(current) = self.domains.get(&candidate.domain) else {
-            return ProblemPermitDecision::Suppressed(ProblemSuppression::UnconfiguredDomain);
-        };
-        let policy = current.policy;
         let pending_in_domain = self
             .pending
             .values()
             .filter(|permit| permit.domain == candidate.domain)
             .count();
+        let Some(current) = self.domains.get_mut(&candidate.domain) else {
+            return ProblemPermitDecision::Suppressed(ProblemSuppression::UnconfiguredDomain);
+        };
+        // Time passes whether or not this candidate becomes anything.
+        if let Some(last) = current.last_seen {
+            current.grace_elapsed += (now - last).max(0.0) * snapshot.pressure.grace_cost as f32;
+        }
+        current.last_seen = Some(now);
+        current
+            .recent
+            .retain(|at| now - *at < ACCIDENT_WINDOW_SECONDS);
+        let policy = current.policy;
         if incidents.active_in_domain(candidate.domain).count() + pending_in_domain
             >= policy.unresolved_cap
         {
             return ProblemPermitDecision::Suppressed(ProblemSuppression::UnresolvedCap);
         }
-        if current
-            .committed_this_shift
-            .saturating_add(pending_in_domain as u32)
-            >= policy.shift_cap
-        {
-            return ProblemPermitDecision::Suppressed(ProblemSuppression::ShiftCap);
+        if current.recent.len() + pending_in_domain >= policy.window_cap as usize {
+            return ProblemPermitDecision::Suppressed(ProblemSuppression::WindowCap);
         }
         if let Err(error) = incidents.can_create(candidate.incident_kind, candidate.subject) {
             return ProblemPermitDecision::Suppressed(ProblemSuppression::Ledger(error));
@@ -450,32 +496,17 @@ impl DepartmentProblemDirector {
         state.candidates_seen = state.candidates_seen.wrapping_add(1);
 
         if !forced {
-            if state.grace_remaining > 0 {
-                state.grace_remaining = state
-                    .grace_remaining
-                    .saturating_sub(snapshot.pressure.grace_cost);
+            if state.grace_elapsed < policy.opening_grace {
                 return ProblemPermitDecision::Suppressed(ProblemSuppression::OpeningGrace);
             }
-
-            let domain_on_cooldown = state.domain_cooldown_remaining > 0;
-            state.domain_cooldown_remaining = state.domain_cooldown_remaining.saturating_sub(1);
-            let actor_key = (candidate.domain, candidate.subject);
-            let actor_on_cooldown = self
-                .actor_cooldowns
-                .get(&actor_key)
-                .copied()
-                .unwrap_or_default()
-                > 0;
-            if let Some(remaining) = self.actor_cooldowns.get_mut(&actor_key) {
-                *remaining = remaining.saturating_sub(1);
-                if *remaining == 0 {
-                    self.actor_cooldowns.remove(&actor_key);
-                }
-            }
-            if domain_on_cooldown {
+            if now < state.cooldown_until {
                 return ProblemPermitDecision::Suppressed(ProblemSuppression::DomainCooldown);
             }
-            if actor_on_cooldown {
+            if self
+                .actor_cooldowns
+                .get(&(candidate.domain, candidate.subject))
+                .is_some_and(|until| now < *until)
+            {
                 return ProblemPermitDecision::Suppressed(ProblemSuppression::ActorCooldown);
             }
 
@@ -503,6 +534,7 @@ impl DepartmentProblemDirector {
             candidate,
             stability: snapshot,
             forced,
+            at: now,
         })
     }
 
@@ -519,13 +551,14 @@ impl DepartmentProblemDirector {
             .domains
             .get_mut(&pending.domain)
             .expect("a pending permit retains its department policy");
-        state.committed_this_shift = state.committed_this_shift.saturating_add(1);
         *self.outcomes.entry((pending.domain, None)).or_default() += 1;
-        state.domain_cooldown_remaining = state.policy.domain_cooldown;
-        if state.policy.actor_cooldown > 0 {
+        state.recent.push_back(permit.at);
+        state.cooldown_until = permit.at + state.policy.domain_cooldown;
+        self.actor_cooldowns.retain(|_, until| *until > permit.at);
+        if state.policy.actor_cooldown > 0.0 {
             self.actor_cooldowns.insert(
                 (pending.domain, pending.subject),
-                state.policy.actor_cooldown,
+                permit.at + state.policy.actor_cooldown,
             );
         }
         if pending.forced {
@@ -749,11 +782,11 @@ mod tests {
     fn test_policy() -> DepartmentProblemPolicy {
         DepartmentProblemPolicy {
             domain: JobDomain::Cargo,
-            opening_grace: 0,
-            domain_cooldown: 2,
-            actor_cooldown: 2,
+            opening_grace: 0.0,
+            domain_cooldown: 2.0,
+            actor_cooldown: 4.0,
             unresolved_cap: 1,
-            shift_cap: 3,
+            window_cap: 3,
         }
     }
 
@@ -817,7 +850,7 @@ mod tests {
         let stable = stability(100.0, crate::instability::StabilityBand::Stable);
 
         let ProblemPermitDecision::Permit(first) =
-            director.request_permit(candidate(subject), &stable, &ledger)
+            director.request_permit(candidate(subject), &stable, &ledger, 0.0)
         else {
             panic!("the forced candidate should receive a permit");
         };
@@ -827,7 +860,7 @@ mod tests {
 
         assert_eq!(director.forced_count(JobDomain::Cargo, TEST_PROBLEM), 1);
         let ProblemPermitDecision::Permit(retry) =
-            director.request_permit(candidate(subject), &stable, &ledger)
+            director.request_permit(candidate(subject), &stable, &ledger, 0.0)
         else {
             panic!("abort must leave the same forced outcome immediately retryable");
         };
@@ -844,7 +877,7 @@ mod tests {
         let subject = Entity::from_bits(11);
         let stable = stability(100.0, crate::instability::StabilityBand::Stable);
         let ProblemPermitDecision::Permit(permit) =
-            director.request_permit(candidate(subject), &stable, &ledger)
+            director.request_permit(candidate(subject), &stable, &ledger, 0.0)
         else {
             panic!("the forced candidate should receive a permit");
         };
@@ -877,7 +910,7 @@ mod tests {
 
         ledger.resolve(competing).unwrap();
         let ProblemPermitDecision::Permit(retry) =
-            director.request_permit(candidate(subject), &stable, &ledger)
+            director.request_permit(candidate(subject), &stable, &ledger, 0.0)
         else {
             panic!("the forced outcome should remain retryable after apply failure");
         };
@@ -904,14 +937,14 @@ mod tests {
         let stable = stability(100.0, crate::instability::StabilityBand::Stable);
 
         assert!(matches!(
-            director.request_permit(candidate(Entity::from_bits(21)), &stable, &ledger),
+            director.request_permit(candidate(Entity::from_bits(21)), &stable, &ledger, 0.0),
             ProblemPermitDecision::Suppressed(ProblemSuppression::UnresolvedCap)
         ));
         assert_eq!(director.forced_count(JobDomain::Cargo, TEST_PROBLEM), 1);
 
         ledger.resolve(active).unwrap();
         let ProblemPermitDecision::Permit(retry) =
-            director.request_permit(candidate(Entity::from_bits(21)), &stable, &ledger)
+            director.request_permit(candidate(Entity::from_bits(21)), &stable, &ledger, 0.0)
         else {
             panic!("resolving the active case should make the forced outcome eligible");
         };
@@ -927,39 +960,119 @@ mod tests {
         let subject = Entity::from_bits(30);
         let stable = stability(100.0, crate::instability::StabilityBand::Stable);
         let ProblemPermitDecision::Permit(permit) =
-            director.request_permit(candidate(subject), &stable, &ledger)
+            director.request_permit(candidate(subject), &stable, &ledger, 0.0)
         else {
             panic!("the forced candidate should receive a permit");
         };
         director.commit(permit);
 
+        // Seconds, not candidates: the department is off limits for 2 s and
+        // the same worker for 4 s, however many completions arrive meanwhile.
+        for other in 31..34 {
+            assert!(matches!(
+                director.request_permit(candidate(Entity::from_bits(other)), &stable, &ledger, 1.0),
+                ProblemPermitDecision::Suppressed(ProblemSuppression::DomainCooldown)
+            ));
+        }
         assert!(matches!(
-            director.request_permit(candidate(Entity::from_bits(31)), &stable, &ledger),
-            ProblemPermitDecision::Suppressed(ProblemSuppression::DomainCooldown)
+            director.request_permit(candidate(subject), &stable, &ledger, 3.0),
+            ProblemPermitDecision::Suppressed(ProblemSuppression::ActorCooldown)
         ));
-        assert!(matches!(
-            director.request_permit(candidate(Entity::from_bits(32)), &stable, &ledger),
-            ProblemPermitDecision::Suppressed(ProblemSuppression::DomainCooldown)
+        assert!(!matches!(
+            director.request_permit(candidate(Entity::from_bits(34)), &stable, &ledger, 3.0),
+            ProblemPermitDecision::Suppressed(
+                ProblemSuppression::DomainCooldown | ProblemSuppression::ActorCooldown
+            )
         ));
-        assert!(matches!(
-            director.request_permit(candidate(subject), &stable, &ledger),
+        assert!(!matches!(
+            director.request_permit(candidate(subject), &stable, &ledger, 5.0),
             ProblemPermitDecision::Suppressed(ProblemSuppression::ActorCooldown)
         ));
     }
 
+    /// The opening grace is time from a department's first hazardous work,
+    /// and an unstable station runs through it faster. It used to count
+    /// candidates, so a department with little hazardous work could spend a
+    /// whole session inside it. Falsified by never accruing `grace_elapsed`.
     #[test]
-    fn forced_outcomes_cannot_bypass_the_per_shift_cap() {
+    fn the_opening_grace_is_time_and_runs_faster_on_an_unstable_station() {
         let mut policy = test_policy();
-        policy.domain_cooldown = 0;
-        policy.actor_cooldown = 0;
-        policy.shift_cap = 1;
+        policy.opening_grace = 60.0;
+        let ledger = IncidentLedger::default();
+        let in_grace = |band, value, at: &[f32]| {
+            let mut director = DepartmentProblemDirector::default();
+            director.reset_domain(policy);
+            let station = stability(value, band);
+            at.iter()
+                .map(|now| {
+                    matches!(
+                        director.request_permit(
+                            candidate(Entity::from_bits(80)),
+                            &station,
+                            &ledger,
+                            *now
+                        ),
+                        ProblemPermitDecision::Suppressed(ProblemSuppression::OpeningGrace)
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        use crate::instability::StabilityBand::{Critical, Stable};
+        // The first candidate starts the clock; 50 s later it is still quiet.
+        assert_eq!(
+            in_grace(Stable, 100.0, &[10.0, 60.0, 71.0]),
+            [true, true, false]
+        );
+        // Three times as fast when critical: 21 s is 63 s of grace.
+        assert_eq!(in_grace(Critical, 10.0, &[10.0, 31.0]), [true, false]);
+    }
+
+    /// The cap is a rolling window, so a busy department is quiet for a while
+    /// after a run of accidents rather than for the rest of the session.
+    /// Falsified by never dropping old accidents from `recent`.
+    #[test]
+    fn the_accident_cap_frees_up_once_the_window_has_passed() {
+        let mut policy = test_policy();
+        policy.domain_cooldown = 0.0;
+        policy.actor_cooldown = 0.0;
+        policy.window_cap = 1;
+        let mut director = DepartmentProblemDirector::default();
+        director.reset_domain(policy);
+        let ledger = IncidentLedger::default();
+        let stable = stability(100.0, crate::instability::StabilityBand::Stable);
+        let forced_at = |director: &mut DepartmentProblemDirector, now: f32, who: u64| {
+            director.force_next(JobDomain::Cargo, TEST_PROBLEM);
+            director.request_permit(candidate(Entity::from_bits(who)), &stable, &ledger, now)
+        };
+        let ProblemPermitDecision::Permit(first) = forced_at(&mut director, 0.0, 90) else {
+            panic!("the first accident should be allowed");
+        };
+        director.commit(first);
+        assert!(matches!(
+            forced_at(&mut director, ACCIDENT_WINDOW_SECONDS - 1.0, 91),
+            ProblemPermitDecision::Suppressed(ProblemSuppression::WindowCap)
+        ));
+        let ProblemPermitDecision::Permit(later) =
+            forced_at(&mut director, ACCIDENT_WINDOW_SECONDS + 1.0, 92)
+        else {
+            panic!("the window passed, so the cap should have freed up");
+        };
+        director.abort(later);
+    }
+
+    #[test]
+    fn forced_outcomes_cannot_bypass_the_window_cap() {
+        let mut policy = test_policy();
+        policy.domain_cooldown = 0.0;
+        policy.actor_cooldown = 0.0;
+        policy.window_cap = 1;
         let mut director = DepartmentProblemDirector::default();
         director.reset_domain(policy);
         director.force_next(JobDomain::Cargo, TEST_PROBLEM);
         let ledger = IncidentLedger::default();
         let stable = stability(100.0, crate::instability::StabilityBand::Stable);
         let ProblemPermitDecision::Permit(first) =
-            director.request_permit(candidate(Entity::from_bits(40)), &stable, &ledger)
+            director.request_permit(candidate(Entity::from_bits(40)), &stable, &ledger, 0.0)
         else {
             panic!("the first forced outcome should receive a permit");
         };
@@ -967,8 +1080,8 @@ mod tests {
 
         director.force_next(JobDomain::Cargo, TEST_PROBLEM);
         assert!(matches!(
-            director.request_permit(candidate(Entity::from_bits(41)), &stable, &ledger),
-            ProblemPermitDecision::Suppressed(ProblemSuppression::ShiftCap)
+            director.request_permit(candidate(Entity::from_bits(41)), &stable, &ledger, 0.0),
+            ProblemPermitDecision::Suppressed(ProblemSuppression::WindowCap)
         ));
         assert_eq!(director.forced_count(JobDomain::Cargo, TEST_PROBLEM), 1);
     }
@@ -987,7 +1100,7 @@ mod tests {
             let mut work = candidate(Entity::from_bits(70));
             work.entropy_key = key;
             matches!(
-                director.request_permit(work, &stable, &ledger),
+                director.request_permit(work, &stable, &ledger, 0.0),
                 ProblemPermitDecision::Permit(_)
             )
         };
@@ -1006,9 +1119,9 @@ mod tests {
     #[test]
     fn the_ailog_tally_counts_real_accidents_and_names_what_stopped_the_rest() {
         let mut policy = test_policy();
-        policy.domain_cooldown = 0;
-        policy.actor_cooldown = 0;
-        policy.shift_cap = 1;
+        policy.domain_cooldown = 0.0;
+        policy.actor_cooldown = 0.0;
+        policy.window_cap = 1;
         let mut director = DepartmentProblemDirector::default();
         director.reset_domain(policy);
         let ledger = IncidentLedger::default();
@@ -1016,7 +1129,7 @@ mod tests {
 
         director.force_next(JobDomain::Cargo, TEST_PROBLEM);
         let ProblemPermitDecision::Permit(aborted) =
-            director.request_permit(candidate(Entity::from_bits(60)), &stable, &ledger)
+            director.request_permit(candidate(Entity::from_bits(60)), &stable, &ledger, 0.0)
         else {
             panic!("a forced outcome should receive a permit");
         };
@@ -1028,15 +1141,15 @@ mod tests {
         );
 
         let ProblemPermitDecision::Permit(first) =
-            director.request_permit(candidate(Entity::from_bits(61)), &stable, &ledger)
+            director.request_permit(candidate(Entity::from_bits(61)), &stable, &ledger, 0.0)
         else {
             panic!("the forced outcome is still queued after an abort");
         };
         director.commit(first);
-        let _ = director.request_permit(candidate(Entity::from_bits(62)), &stable, &ledger);
+        let _ = director.request_permit(candidate(Entity::from_bits(62)), &stable, &ledger, 0.0);
         assert_eq!(
             director.outcomes(JobDomain::Cargo),
-            (1, vec![(ProblemSuppression::ShiftCap, 1)])
+            (1, vec![(ProblemSuppression::WindowCap, 1)])
         );
         assert_eq!(director.outcomes(JobDomain::Botany), (0, Vec::new()));
     }
@@ -1044,8 +1157,8 @@ mod tests {
     #[test]
     fn one_forced_outcome_cannot_back_two_outstanding_permits() {
         let mut policy = test_policy();
-        policy.domain_cooldown = 0;
-        policy.actor_cooldown = 0;
+        policy.domain_cooldown = 0.0;
+        policy.actor_cooldown = 0.0;
         policy.unresolved_cap = 2;
         let mut director = DepartmentProblemDirector::default();
         director.reset_domain(policy);
@@ -1055,14 +1168,14 @@ mod tests {
         let mut first_candidate = candidate(Entity::from_bits(50));
         first_candidate.base_risk = Normalized::ZERO;
         let ProblemPermitDecision::Permit(first) =
-            director.request_permit(first_candidate, &stable, &ledger)
+            director.request_permit(first_candidate, &stable, &ledger, 0.0)
         else {
             panic!("the queued forced outcome should back the first permit");
         };
         let mut second_candidate = candidate(Entity::from_bits(51));
         second_candidate.base_risk = Normalized::ZERO;
         assert!(matches!(
-            director.request_permit(second_candidate, &stable, &ledger),
+            director.request_permit(second_candidate, &stable, &ledger, 0.0),
             ProblemPermitDecision::Suppressed(ProblemSuppression::RollMiss)
         ));
         director.abort(first);

@@ -1035,7 +1035,10 @@ fn register_replication(app: &mut App) {
         // Same reasoning as `Assailant`: without this a guest watches an
         // ordinary-looking crew member idle in the chapel or take chemical
         // damage for no visible reason.
-        .replicate::<Cultist>();
+        .replicate::<Cultist>()
+        // Only the visible rungs. Who is secretly on which side stays on the
+        // authority, in `allegiance::AllegianceLedger`.
+        .replicate::<crate::allegiance::Vested>();
 }
 
 fn start_hosting(mut commands: Commands, channels: Res<RepliconChannels>) {

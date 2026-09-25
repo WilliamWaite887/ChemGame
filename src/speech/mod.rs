@@ -56,7 +56,7 @@ use crate::lab::{Solid, WalkableAreas};
 use crate::net::is_authority;
 use crate::orders::{Order, OrderResolved, Outcome};
 use crate::player::{Chemist, PlayerCamera};
-use crate::showdown::Pursuit;
+use crate::combat::Pursuit;
 use crate::threat;
 use crate::utility_ai::{
     ActionResult, NpcActivity, NpcMemory, StimulusKind, UtilityActionResolved,

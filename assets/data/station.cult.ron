@@ -184,6 +184,32 @@
             wave: 3, cleanup: Cleaner, amount: 5,
         ),
     ],
+    // How the Cult takes ordinary crew. Every landed wave plants one resident;
+    // converts then talk others round face to face. A resident with
+    // Stimulants-family chemistry in their blood (mannitol, synaptizine,
+    // psicodine...) cannot be recruited, and 4u absorbed frees a Sympathizer
+    // or a Masked one. Blooded converts have to be put on the floor.
+    conversion: (
+        cap_by_wave: [2, 4, 6],
+        max_bound: 2,
+        // The people the station's response depends on.
+        immune: ["Warden Bex", "Helmsman Odera", "Dr. Vance"],
+        seed_devotion: 0.3,
+        recruit_gain: 0.12,
+        suggestible_multiplier: 2.0,
+        break_treatment: "mannitol",
+        break_amount: 4,
+        break_plot: -3,
+        // Rites: once two or more have turned, the Chapel fills every four to
+        // six minutes. Converts who reach a pew in time deepen; a rite that
+        // closes with fewer than two present does nothing at all.
+        rite_every: (240.0, 360.0),
+        rite_seconds: 150.0,
+        rite_gain: 0.15,
+        rite_plot: 2,
+        // Illicit product sold to Corwin is served at the rites.
+        sacrament_dose: 5,
+    ),
     altar: (
         name: "The Chapel altar",
         visual: OuterAltarWard,

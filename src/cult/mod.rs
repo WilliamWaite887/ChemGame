@@ -70,6 +70,13 @@ impl Plugin for CultPlugin {
                 handle_incident_delivery,
                 aggro_cultists,
                 credit_defeated_guards,
+                arm_hold_breaker,
+                seed_converts,
+                handle_freed_converts,
+                expose_identified_converts,
+                post_bound_converts,
+                aggro_bound_converts,
+                run_rites,
                 expose_finale,
                 start_finale,
                 remember_started_finale,
@@ -112,6 +119,14 @@ pub struct CultProgress {
     /// Once true, reloading may restart the confrontation but never return to
     /// the investigation phase.
     pub finale_started: bool,
+    /// How many landed waves have already planted their convert. Behind
+    /// `next_stage` only while no eligible resident has been found yet.
+    pub seeded: usize,
+    /// Countdown to the next rite; zero means not yet rolled.
+    pub rite_remaining: f32,
+    /// Illicit product the player sold Corwin, banked as physical units the
+    /// Cult doses into its rites. `(reagent key, units)`, oldest first.
+    pub sacrament: Vec<(String, u32)>,
 }
 
 impl Default for CultProgress {
@@ -123,6 +138,9 @@ impl Default for CultProgress {
             campaign: None,
             banked_intel: 0,
             finale_started: false,
+            seeded: 0,
+            rite_remaining: 0.0,
+            sacrament: Vec::new(),
         }
     }
 }
@@ -148,12 +166,99 @@ pub struct CultScript {
     /// Secondary station contamination, introduced by the existing waves.
     #[serde(default)]
     pub defacements: Vec<aftermath::DefacementDef>,
+    /// How the Cult takes ordinary crew. See [`ConversionDef`].
+    #[serde(default)]
+    pub conversion: ConversionDef,
+}
+
+/// How far, how fast, and how reversibly the Cult pulls residents in.
+///
+/// Every number here is content. `crate::allegiance` keeps the ladder; this
+/// says what feeds it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct ConversionDef {
+    /// Most live members the Cult may have once `index + 1` waves have
+    /// landed. Before the first wave it has none. Past the end, the last
+    /// entry holds.
+    pub cap_by_wave: Vec<usize>,
+    /// Most Bound members at once.
+    pub max_bound: usize,
+    /// Residents who never turn — the people the station's response depends on.
+    pub immune: Vec<String>,
+    /// Devotion a wave plants in one resident, so a wave always leaves the
+    /// Cult someone on the inside.
+    pub seed_devotion: f32,
+    /// Devotion one completed recruitment conversation adds, before the
+    /// listener's own mood scales it.
+    pub recruit_gain: f32,
+    /// How much a listener already swimming in euphoria or hallucination
+    /// multiplies that.
+    pub suggestible_multiplier: f32,
+    /// The reference reagent whose chemical family breaks a hold. Any member
+    /// of its family counts.
+    pub break_treatment: String,
+    /// Absorbed units of that family it takes.
+    pub break_amount: u32,
+    /// Plot pressure relieved each time someone is freed.
+    pub break_plot: i32,
+    /// Seconds between rites, rolled in this range, while the Cult has a
+    /// congregation of at least two.
+    pub rite_every: (f32, f32),
+    /// How long a rite stays open for converts to reach the Chapel.
+    pub rite_seconds: f32,
+    /// Devotion each attendee gains when a rite closes with enough of them.
+    pub rite_gain: f32,
+    /// Plot pressure a completed rite adds.
+    pub rite_plot: i32,
+    /// Units of banked sacrament each attendee is dosed with at a rite.
+    pub sacrament_dose: u32,
+}
+
+impl Default for ConversionDef {
+    fn default() -> Self {
+        Self {
+            cap_by_wave: vec![2, 4, 6],
+            max_bound: 2,
+            immune: Vec::new(),
+            seed_devotion: 0.3,
+            recruit_gain: 0.12,
+            suggestible_multiplier: 2.0,
+            break_treatment: "mannitol".to_string(),
+            break_amount: 4,
+            break_plot: -3,
+            rite_every: (240.0, 360.0),
+            rite_seconds: 150.0,
+            rite_gain: 0.15,
+            rite_plot: 2,
+            sacrament_dose: 5,
+        }
+    }
+}
+
+impl ConversionDef {
+    /// The allegiance caps once `waves` stages have landed.
+    pub fn caps(&self, waves: usize) -> crate::allegiance::Caps {
+        let members = match waves {
+            0 => 0,
+            landed => self
+                .cap_by_wave
+                .get(landed - 1)
+                .or(self.cap_by_wave.last())
+                .copied()
+                .unwrap_or(0),
+        };
+        crate::allegiance::Caps {
+            members,
+            bound: self.max_bound,
+        }
+    }
 }
 
 impl CultScript {
     /// Every discoverable manifestation of the ritual — anchors, guards, and
     /// the altar alike — has one persistent slot in
-    /// [`crate::arc::Campaign::cult_incidents`], indexed so the vector always
+    /// [`crate::arc::Campaign::objectives`], indexed so the vector always
     /// grows in exactly the order things actually appear for the player. The
     /// standing board reads its raw length as "how many have been found so
     /// far" (see `ui::arc_headline`), so an index scheme that reserved a
@@ -350,13 +455,13 @@ pub enum CultistTier {
     Blooded,
 }
 
-/// A hostile cult member. Reuses `showdown::Pursuit` wholesale for
+/// A hostile cult member. Reuses `combat::Pursuit` wholesale for
 /// movement/combat — there is nothing cult-specific to duplicate there, so
 /// defeating one is exactly like defeating `showdown::Assailant`: any dose
 /// that flips `Body.collapsed` wins.
 #[derive(Component, Serialize, Deserialize)]
 pub struct Cultist {
-    /// `Some(index)` credits `Campaign.cult_incidents[index]` as a ward on
+    /// `Some(index)` credits `Campaign.objectives[index]` as a ward on
     /// collapse — a base guard defending Chapel/Quiet Room. `None` marks
     /// finale muscle, scored directly by `showdown::resolve_showdown` instead.
     pub wards_incident: Option<usize>,
@@ -365,7 +470,7 @@ pub struct Cultist {
 }
 
 /// This thread's authored script, once loaded.
-type Script = threat::Authored<CultScript>;
+pub(crate) type Script = threat::Authored<CultScript>;
 
 #[derive(Resource)]
 struct CultSpawner {
@@ -391,6 +496,7 @@ fn restore_incidents(
     spots: Res<CrisisSpots>,
     anchors: Query<&RitualAnchor>,
     guards: Query<&Cultist>,
+    ledger: Res<crate::allegiance::AllegianceLedger>,
     mut restored: ResMut<CultIncidentsRestored>,
     mut radio: ResMut<RadioLog>,
 ) {
@@ -408,7 +514,7 @@ fn restore_incidents(
         let base = script.stage_ward_base(stage_index);
         for (offset, incident) in stage.incidents.iter().enumerate() {
             let index = base + offset;
-            if campaign.cult_incidents.get(index) != Some(&false)
+            if campaign.objectives.get(index) != Some(&false)
                 || anchors.iter().any(|anchor| anchor.index == index)
             {
                 continue;
@@ -438,7 +544,7 @@ fn restore_incidents(
             radio.push(
                 RadioEntry::new(
                     crate::radio::RadioChannel::Lab,
-                    if campaign.cult_reported.get(index) == Some(&true) {
+                    if campaign.objective_intel.get(index) == Some(&true) {
                         objective_intel(&db, &script, index).unwrap_or_else(|| {
                             format!("The {} is still waiting for intervention.", incident.name)
                         })
@@ -459,10 +565,11 @@ fn restore_incidents(
     // skipped rather than restored early.
     for (stage_index, stage) in script.stages.iter().enumerate() {
         let index = script.guard_ward_index(stage_index);
-        if campaign.cult_incidents.get(index) != Some(&false)
+        if campaign.objectives.get(index) != Some(&false)
             || guards
                 .iter()
                 .any(|cultist| cultist.wards_incident == Some(index))
+            || posted_convert(&ledger, campaign.id, index).is_some()
         {
             continue;
         }
@@ -477,7 +584,7 @@ fn restore_incidents(
         radio.push(
             RadioEntry::new(
                 crate::radio::RadioChannel::Lab,
-                if campaign.cult_reported.get(index) == Some(&true) {
+                if campaign.objective_intel.get(index) == Some(&true) {
                     objective_intel(&db, &script, index).unwrap_or_else(|| stage.guard.clue.clone())
                 } else {
                     "An unresolved Cult defender remains somewhere beyond the lab.".to_string()
@@ -492,7 +599,7 @@ fn restore_incidents(
     // Some(&true)` deliberately accepts `None` (a fresh save, vector not yet
     // grown that far) as "should exist", unlike the stage-gated checks above.
     let altar_index = CultScript::altar_ward_index();
-    if campaign.cult_incidents.get(altar_index) != Some(&true)
+    if campaign.objectives.get(altar_index) != Some(&true)
         && !anchors.iter().any(|anchor| anchor.index == altar_index)
     {
         if let Some(transform) = spots.get(&script.altar.spot) {
@@ -514,7 +621,7 @@ fn restore_incidents(
             radio.push(
                 RadioEntry::new(
                     crate::radio::RadioChannel::Lab,
-                    if campaign.cult_reported.get(altar_index) == Some(&true) {
+                    if campaign.objective_intel.get(altar_index) == Some(&true) {
                         objective_intel(&db, &script, altar_index)
                             .unwrap_or_else(|| script.altar.clue.clone())
                     } else {
@@ -628,7 +735,7 @@ fn tick_wave_clock(remaining: &mut f32, delta_seconds: f32, accepting_orders: bo
 }
 
 fn enough_wards(campaign: &crate::arc::Campaign) -> bool {
-    campaign.cult_incidents.iter().filter(|done| **done).count() >= FINALE_WARDS
+    campaign.resolved_objectives() >= FINALE_WARDS
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -738,6 +845,7 @@ fn handle_cult_resolution(
         if progress.offered_stage != Some(stage_index) || !report.outcome.is_good() {
             continue;
         }
+        bank_sacrament(&db, &script, stage_index, &mut progress);
         activate_stage(
             &mut commands,
             &db,
@@ -815,13 +923,10 @@ fn spawn_stage_consequences(
     let guard_index = script.guard_ward_index(stage_index);
     // The guard's slot is always the last of this stage's three, so reserving
     // up to it also reserves the two anchors — one resize covers the block.
-    if campaign.cult_incidents.len() < guard_index + 1 {
-        campaign.cult_incidents.resize(guard_index + 1, false);
-        campaign.cult_reported.resize(guard_index + 1, false);
-    }
+    campaign.reserve_objectives(guard_index + 1);
     for (offset, incident) in stage.incidents.iter().enumerate() {
         let index = base + offset;
-        if campaign.cult_incidents.get(index) == Some(&true) {
+        if campaign.objectives.get(index) == Some(&true) {
             continue;
         }
         let Some(transform) = spots.get(&incident.spot) else {
@@ -886,6 +991,7 @@ fn handle_counter_support(
     script: Option<Res<Script>>,
     campaign: Option<ResMut<crate::arc::Campaign>>,
     mut progress: ResMut<CultProgress>,
+    mut ledger: ResMut<crate::allegiance::AllegianceLedger>,
     mut support: MessageReader<crate::arc::CounterSupportApplied>,
     mut radio: ResMut<RadioLog>,
 ) {
@@ -897,17 +1003,26 @@ fn handle_counter_support(
         if applied.antag != crate::arc::AntagId::Cult || applied.campaign != campaign.id {
             continue;
         }
-        if !reveal_next_objective(&db, &script, &mut campaign, &mut radio) {
-            progress.banked_intel += 1;
-            radio.push(
-                RadioEntry::new(
-                    crate::radio::RadioChannel::Common,
-                    "The department has banked its analysis. The next ritual sign will be easier to identify."
-                        .to_string(),
-                )
-                .positive(),
-            );
+        if reveal_next_objective(&db, &script, &mut campaign, &mut radio) {
+            continue;
         }
+        // No sign left to read: the department's report names a person instead.
+        if let Some(named) = deepest_unexposed(&ledger, campaign.id) {
+            let line = format!(
+                "The department's report keeps coming back to one name: {named}. They have been seen at the Chapel at odd hours."
+            );
+            expose(&mut ledger, &mut campaign, &mut radio, &named, line);
+            continue;
+        }
+        progress.banked_intel += 1;
+        radio.push(
+            RadioEntry::new(
+                crate::radio::RadioChannel::Common,
+                "The department has banked its analysis. The next ritual sign will be easier to identify."
+                    .to_string(),
+            )
+            .positive(),
+        );
     }
 }
 
@@ -917,18 +1032,18 @@ fn reveal_next_objective(
     campaign: &mut crate::arc::Campaign,
     radio: &mut RadioLog,
 ) -> bool {
-    let active = campaign.cult_incidents.len();
-    campaign.cult_reported.resize(active, false);
+    let active = campaign.objectives.len();
+    campaign.objective_intel.resize(active, false);
     let Some(index) = campaign
-        .cult_incidents
+        .objectives
         .iter()
         .enumerate()
-        .find(|(index, resolved)| !**resolved && !campaign.cult_reported[*index])
+        .find(|(index, resolved)| !**resolved && !campaign.objective_intel[*index])
         .map(|(index, _)| index)
     else {
         return false;
     };
-    campaign.cult_reported[index] = true;
+    campaign.objective_intel[index] = true;
     let line = objective_intel(db, script, index).unwrap_or_else(|| {
         "A department report confirms another active ritual sign, but its analysis is incomplete."
             .to_string()
@@ -983,7 +1098,7 @@ fn spawn_stage_guard(
     campaign: &crate::arc::Campaign,
     radio: &mut RadioLog,
 ) {
-    if campaign.cult_incidents.get(ward_index) == Some(&true) {
+    if campaign.objectives.get(ward_index) == Some(&true) {
         return;
     }
     let Some(transform) = spots.get(&guard.spot) else {
@@ -1046,8 +1161,17 @@ fn place_guard(
 const GUARD_AGGRO_RADIUS: f32 = 6.0;
 
 /// A cultist that has not noticed anyone yet.
-type IdleCultists<'w, 's> =
-    Query<'w, 's, (Entity, &'static Transform), (With<Cultist>, Without<crate::showdown::Pursuit>)>;
+type IdleCultists<'w, 's> = Query<
+    'w,
+    's,
+    (Entity, &'static Transform),
+    (
+        With<Cultist>,
+        Without<crate::combat::Pursuit>,
+        // Just gave up on someone; do not re-notice them on the next tick.
+        Without<crate::combat::AggroCooldown>,
+    ),
+>;
 
 pub(crate) fn aggro_cultists(
     mut commands: Commands,
@@ -1069,7 +1193,7 @@ pub(crate) fn aggro_cultists(
         });
         if noticed {
             commands.entity(entity).insert(
-                crate::showdown::Pursuit::new(
+                crate::combat::Pursuit::new(
                     tuning.speed,
                     tuning.hit_every_seconds,
                     tuning.hit_brute,
@@ -1118,14 +1242,9 @@ fn credit_defeated_guards(
         if !body.0.collapsed {
             continue;
         }
-        if campaign.cult_incidents.len() <= index {
-            campaign.cult_incidents.resize(index + 1, false);
-        }
-        if campaign.cult_incidents[index] {
+        if !campaign.resolve_objective(index) {
             continue;
         }
-        campaign.cult_incidents[index] = true;
-        campaign.cult_reported.resize(index + 1, false);
         crate::arc::nudge_plot(campaign, WARD_RELIEF);
         commands.entity(entity).despawn();
         radio.push(
@@ -1239,6 +1358,7 @@ fn handle_incident_delivery(
     inventory: Query<(Entity, &InventorySlot)>,
     chemists: Query<(Entity, &Chemist)>,
     mut radio: ResMut<RadioLog>,
+    mut progress: ResMut<CultProgress>,
 ) {
     let Some(campaign) = campaign.as_mut() else {
         requests.clear();
@@ -1276,7 +1396,7 @@ fn handle_incident_delivery(
         let Some(treatment) = db.reagents.id_of(&anchor.treatment) else {
             continue;
         };
-        let landed = incident_units(&db, &container.solution, treatment);
+        let landed = crate::orders::category_units(&db, &container.solution, treatment);
         if landed < anchor.amount {
             let hint = reference_category(&db, treatment)
                 .map(|category| category.label())
@@ -1293,14 +1413,13 @@ fn handle_incident_delivery(
             );
             continue;
         }
-        if campaign.cult_incidents.len() <= anchor.index {
-            campaign.cult_incidents.resize(anchor.index + 1, false);
-        }
-        if campaign.cult_incidents[anchor.index] {
+        if !campaign.resolve_objective(anchor.index) {
             continue;
         }
-        campaign.cult_incidents[anchor.index] = true;
-        campaign.cult_reported.resize(anchor.index + 1, false);
+        if anchor.index == CultScript::altar_ward_index() {
+            // The altar is where the sacrament is kept.
+            progress.sacrament.clear();
+        }
         crate::arc::nudge_plot(campaign, WARD_RELIEF);
         commands.entity(container_entity).despawn();
         commands.entity(request.target).despawn();
@@ -1318,23 +1437,613 @@ fn handle_incident_delivery(
     }
 }
 
-fn incident_units(
-    db: &ChemDb,
-    solution: &chem_sim::Solution,
-    treatment: chem_sim::ReagentId,
-) -> Units {
-    let category = reference_category(db, treatment);
-    solution
-        .iter()
-        .filter(|(id, amount)| {
-            amount.is_positive()
-                && match category {
-                    Some(category) => db.reagents.get(*id).categories.contains(&category),
-                    None => *id == treatment,
-                }
+/// Whether `name` may ever be drawn in. Component-level exclusions — a
+/// personal favour in progress, a private goal of their own — are the
+/// caller's query filters; these are the ones that need content.
+pub(crate) fn may_convert(
+    script: &CultScript,
+    social: Option<&crate::social::SocialState>,
+    name: &str,
+) -> bool {
+    name != script.name
+        && !script.conversion.immune.iter().any(|immune| immune == name)
+        && !social
+            .and_then(|social| social.resident_antagonist)
+            .is_some_and(|resident| resident.resident() == name)
+}
+
+/// Keeps the generic hold-breaker pointed at this campaign's treatment.
+fn arm_hold_breaker(
+    mut commands: Commands,
+    db: Res<ChemDb>,
+    script: Option<Res<Script>>,
+    campaign: Option<Res<crate::arc::Campaign>>,
+    current: Option<Res<crate::allegiance::HoldBreaker>>,
+) {
+    let (Some(script), Some(campaign)) = (script, campaign) else {
+        return;
+    };
+    if current.is_some_and(|breaker| breaker.campaign == campaign.id) {
+        return;
+    }
+    let Some(treatment) = db.reagents.id_of(&script.conversion.break_treatment) else {
+        warn!(
+            "cult conversion names unknown break treatment '{}'",
+            script.conversion.break_treatment
+        );
+        return;
+    };
+    commands.insert_resource(crate::allegiance::HoldBreaker {
+        faction: crate::arc::AntagId::Cult,
+        campaign: campaign.id,
+        treatment,
+        amount: Units::whole(script.conversion.break_amount as i32),
+    });
+}
+
+/// Crew the Cult could plant a first seed in.
+type Seedable<'w, 's> = Query<
+    'w,
+    's,
+    &'static CrewMember,
+    (
+        With<crate::utility_ai::UtilityAgent>,
+        With<crate::utility_ai::NpcJobProfile>,
+        Without<crate::social::NpcCommitment>,
+        Without<crate::utility_ai::CovertGoal>,
+    ),
+>;
+
+/// Each landed wave leaves the Cult one person on the inside.
+///
+/// Counted against `next_stage` rather than fired from `activate_stage`, so a
+/// wave that lands before any resident is embodied — or a reload between the
+/// two — still seeds exactly once.
+fn seed_converts(
+    script: Option<Res<Script>>,
+    campaign: Option<Res<crate::arc::Campaign>>,
+    social: Option<Res<crate::social::SocialState>>,
+    mut progress: ResMut<CultProgress>,
+    mut ledger: ResMut<crate::allegiance::AllegianceLedger>,
+    crew: Seedable,
+) {
+    let (Some(script), Some(campaign)) = (script, campaign) else {
+        return;
+    };
+    if campaign.outcome.is_some() || progress.finale_started {
+        return;
+    }
+    let caps = script.conversion.caps(progress.next_stage);
+    while progress.seeded < progress.next_stage {
+        let mut candidates: Vec<&str> = crew
+            .iter()
+            .map(|member| member.name.as_str())
+            .filter(|name| may_convert(&script, social.as_deref(), name))
+            .filter(|name| {
+                let broken = ledger
+                    .get(name)
+                    .is_some_and(|entry| entry.campaign == campaign.id && entry.broken);
+                !broken
+                    && ledger
+                        .rung(name, crate::arc::AntagId::Cult, campaign.id)
+                        .is_none()
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        // Deterministic per campaign and wave, but not the same resident in
+        // every save.
+        candidates.sort_unstable();
+        let pick = (campaign.id.0 as usize + progress.seeded * 7) % candidates.len();
+        let name = candidates[pick].to_string();
+        ledger.nudge(
+            &name,
+            crate::arc::AntagId::Cult,
+            campaign.id,
+            script.conversion.seed_devotion,
+            caps,
+        );
+        info!("cult seeded a convert: {name}");
+        progress.seeded += 1;
+    }
+}
+
+/// Publicly names `name` as a convert: the ledger remembers it, the standing
+/// board lists it, and the station hears it once.
+fn expose(
+    ledger: &mut crate::allegiance::AllegianceLedger,
+    campaign: &mut crate::arc::Campaign,
+    radio: &mut RadioLog,
+    name: &str,
+    line: String,
+) {
+    if let Some(entry) = ledger.get_mut(name) {
+        entry.exposed = true;
+    }
+    if !campaign.exposed.iter().any(|known| known == name) {
+        campaign.exposed.push(name.to_string());
+    }
+    radio.push(
+        RadioEntry::new(crate::radio::RadioChannel::Common, line)
+            .positive()
+            .urgent(),
+    );
+}
+
+/// The unexposed convert someone on the inside would know best: whoever is
+/// deepest in.
+fn deepest_unexposed(
+    ledger: &crate::allegiance::AllegianceLedger,
+    campaign: crate::arc::CampaignId,
+) -> Option<String> {
+    ledger
+        .active(crate::arc::AntagId::Cult, campaign)
+        .filter(|(_, entry, _)| !entry.exposed)
+        .max_by(|(a_name, a, _), (b_name, b, _)| {
+            a.devotion
+                .total_cmp(&b.devotion)
+                .then_with(|| b_name.cmp(a_name))
         })
-        .map(|(_, amount)| amount)
-        .sum()
+        .map(|(name, _, _)| name.clone())
+}
+
+/// An investigation that named someone who really has turned exposes them.
+///
+/// The first reader of `IncidentRecord::source` — the seam
+/// `utility_ai::interviews` left for exactly this. The station only acts on a
+/// name the witnesses produced; a wrongly named bystander is simply not a
+/// convert, and nothing happens to them here.
+fn expose_identified_converts(
+    script: Option<Res<Script>>,
+    campaign: Option<ResMut<crate::arc::Campaign>>,
+    incidents: Option<Res<crate::utility_ai::IncidentLedger>>,
+    mut ledger: ResMut<crate::allegiance::AllegianceLedger>,
+    crew: Query<&CrewMember>,
+    mut radio: ResMut<RadioLog>,
+) {
+    let (Some(_), Some(mut campaign), Some(incidents)) = (script, campaign, incidents) else {
+        return;
+    };
+    let named: Vec<String> = incidents
+        .active()
+        .filter_map(|incident| incident.source)
+        .filter_map(|source| crew.get(source).ok())
+        .map(|member| member.name.clone())
+        .filter(|name| {
+            ledger
+                .rung(name, crate::arc::AntagId::Cult, campaign.id)
+                .is_some()
+                && ledger.get(name).is_some_and(|entry| !entry.exposed)
+        })
+        .collect();
+    for name in named {
+        expose(
+            &mut ledger,
+            &mut campaign,
+            &mut radio,
+            &name,
+            format!("Security's canvass points at {name}. Several witnesses saw them at the marks."),
+        );
+    }
+}
+
+/// Who, if anyone, is Bound and holding objective slot `post`.
+fn posted_convert(
+    ledger: &crate::allegiance::AllegianceLedger,
+    campaign: crate::arc::CampaignId,
+    post: usize,
+) -> Option<&String> {
+    ledger
+        .active(crate::arc::AntagId::Cult, campaign)
+        .find(|(_, entry, rung)| {
+            *rung == crate::allegiance::Rung::Bound && entry.post == Some(post)
+        })
+        .map(|(name, _, _)| name)
+}
+
+/// A Bound convert takes over a stage's guard post.
+///
+/// Stages are guarded by a synthetic acolyte from the moment they land; the
+/// first time one of the Cult's own people is Bound, they relieve it. The
+/// masked stranger in the Chapel becomes someone the chemist knows. A
+/// synthetic guard mid-chase is left to finish first.
+#[allow(clippy::too_many_arguments)]
+fn post_bound_converts(
+    mut commands: Commands,
+    script: Option<Res<Script>>,
+    campaign: Option<ResMut<crate::arc::Campaign>>,
+    progress: Res<CultProgress>,
+    mut ledger: ResMut<crate::allegiance::AllegianceLedger>,
+    crew: Query<&CrewMember, With<crate::utility_ai::UtilityAgent>>,
+    guards: Query<(Entity, &Cultist, Has<crate::combat::Pursuit>)>,
+    mut radio: ResMut<RadioLog>,
+) {
+    let (Some(script), Some(mut campaign)) = (script, campaign) else {
+        return;
+    };
+    if campaign.outcome.is_some() || progress.finale_started {
+        return;
+    }
+    for stage in 0..progress.next_stage.min(script.stages.len()) {
+        let post = script.guard_ward_index(stage);
+        if campaign.objectives.get(post) != Some(&false)
+            || posted_convert(&ledger, campaign.id, post).is_some()
+        {
+            continue;
+        }
+        let Some(name) = ledger
+            .active(crate::arc::AntagId::Cult, campaign.id)
+            .filter(|(_, entry, rung)| *rung == crate::allegiance::Rung::Bound && entry.post.is_none())
+            .map(|(name, _, _)| name.clone())
+            .find(|name| crew.iter().any(|member| member.name == *name))
+        else {
+            return;
+        };
+        let synthetic = guards
+            .iter()
+            .find(|(_, cultist, _)| cultist.wards_incident == Some(post));
+        if synthetic.is_some_and(|(_, _, chasing)| chasing) {
+            continue;
+        }
+        if let Some((entity, _, _)) = synthetic {
+            commands.entity(entity).despawn();
+        }
+        if let Some(entry) = ledger.get_mut(&name) {
+            entry.post = Some(post);
+        }
+        let line = format!(
+            "{} {name} has taken the guard's place. They are not answering to their own name.",
+            script.stages[stage].guard.clue
+        );
+        expose(&mut ledger, &mut campaign, &mut radio, &name, line);
+    }
+}
+
+/// Posted Bound converts notice a chemist the way a synthetic guard does,
+/// and hand their body to [`crate::combat::Pursuit`] through the utility
+/// ownership contract. The combat leash hands it back; their vigil walks them
+/// back to their post.
+#[allow(clippy::type_complexity)]
+fn aggro_bound_converts(
+    mut commands: Commands,
+    script: Option<Res<Script>>,
+    arc_script: Option<Res<crate::arc::Script>>,
+    campaign: Option<Res<crate::arc::Campaign>>,
+    ledger: Res<crate::allegiance::AllegianceLedger>,
+    spots: Res<CrisisSpots>,
+    mut sentries: Query<
+        (
+            Entity,
+            &CrewMember,
+            &Transform,
+            Option<&crate::utility_ai::CurrentAction>,
+            &mut crate::utility_ai::ControlOwner,
+            &mut crate::utility_ai::LocomotionOwner,
+        ),
+        (
+            With<crate::utility_ai::UtilityAgent>,
+            Without<crate::combat::Pursuit>,
+            Without<crate::combat::AggroCooldown>,
+        ),
+    >,
+    chemists: Query<(&Transform, &crate::body::Bloodstream), With<Chemist>>,
+) {
+    let (Some(script), Some(arc_script), Some(campaign)) = (script, arc_script, campaign) else {
+        return;
+    };
+    let tuning = arc_script.showdown;
+    for (entity, member, at, action, mut owner, mut locomotion) in &mut sentries {
+        let Some(post) = ledger
+            .get(&member.name)
+            .filter(|entry| entry.campaign == campaign.id)
+            .and_then(|entry| entry.post)
+        else {
+            continue;
+        };
+        if ledger.rung(&member.name, crate::arc::AntagId::Cult, campaign.id)
+            != Some(crate::allegiance::Rung::Bound)
+        {
+            continue;
+        }
+        // Only at their post: a Bound convert walking back from a chase is
+        // not standing guard yet.
+        let Some(post_at) = guard_spot_for(&script, post).and_then(|spot| spots.get(spot)) else {
+            continue;
+        };
+        if at.translation.distance(post_at.translation) > POST_RADIUS {
+            continue;
+        }
+        let noticed = chemists.iter().any(|(chemist, blood)| {
+            let radius = GUARD_AGGRO_RADIUS * (1.0 - blood.0.concealment());
+            at.translation.distance_squared(chemist.translation) <= radius * radius
+        });
+        if !noticed {
+            continue;
+        }
+        if crate::utility_ai::interrupt_utility_action(
+            &mut commands,
+            entity,
+            action,
+            &mut owner,
+            &mut locomotion,
+            crate::utility_ai::ControlOwner::Pursuit,
+            crate::utility_ai::LocomotionOwner::Pursuit,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        commands.entity(entity).insert(
+            crate::combat::Pursuit::new(tuning.speed, tuning.hit_every_seconds, tuning.hit_brute)
+                .with_notice(),
+        );
+        crate::stagecraft::action(
+            &mut commands,
+            crate::stagecraft::ActionCue {
+                actor: entity,
+                item: None,
+                kind: crate::stagecraft::ActionKind::CultNotice,
+                target: at.translation,
+            },
+        );
+    }
+}
+
+/// How near its post a Bound convert must be to count as standing guard.
+const POST_RADIUS: f32 = 2.5;
+
+/// The authored map spot for objective slot `post`, when it is a guard's.
+pub(crate) fn guard_spot_for(script: &CultScript, post: usize) -> Option<&str> {
+    (0..script.stages.len())
+        .find(|stage| script.guard_ward_index(*stage) == post)
+        .map(|stage| script.stages[stage].guard.spot.as_str())
+}
+
+/// What a freed resident is worth: a name, or failing that a lead.
+#[allow(clippy::too_many_arguments)]
+fn handle_freed_converts(
+    mut commands: Commands,
+    db: Res<ChemDb>,
+    script: Option<Res<Script>>,
+    campaign: Option<ResMut<crate::arc::Campaign>>,
+    mut progress: ResMut<CultProgress>,
+    mut ledger: ResMut<crate::allegiance::AllegianceLedger>,
+    mut freed: MessageReader<crate::allegiance::HoldBroken>,
+    mut radio: ResMut<RadioLog>,
+) {
+    let (Some(script), Some(mut campaign)) = (script, campaign) else {
+        freed.clear();
+        return;
+    };
+    for broken in freed.read() {
+        if broken.faction != crate::arc::AntagId::Cult || broken.campaign != campaign.id {
+            continue;
+        }
+        if let Some(post) = broken.post {
+            // A Bound defender on the floor is a guard down, exactly like a
+            // synthetic one — minus the despawn: this is a crew member, and
+            // Medical will come for them.
+            if campaign.resolve_objective(post) {
+                crate::arc::nudge_plot(&mut campaign, WARD_RELIEF);
+                radio.push(
+                    RadioEntry::new(
+                        crate::radio::RadioChannel::Lab,
+                        format!(
+                            "{} goes down. Whatever they were guarding is exposed now.",
+                            broken.name
+                        ),
+                    )
+                    .positive()
+                    .urgent(),
+                );
+            }
+        }
+        if broken.was != crate::allegiance::Rung::Bound {
+            crate::speech::say(
+                &mut commands,
+                broken.entity,
+                "...What was I doing in there? Who have I been talking to?",
+                crate::speech::SpeechTone::Wary,
+            );
+        }
+        crate::arc::nudge_plot(&mut campaign, script.conversion.break_plot);
+        // Free now; no longer a person of interest.
+        campaign.exposed.retain(|name| *name != broken.name);
+
+        // The one they would know best is whoever is deepest in.
+        if let Some(named) = deepest_unexposed(&ledger, campaign.id) {
+            let line = format!(
+                "{} is coming out of it. They say {named} has been going to the Chapel too.",
+                broken.name
+            );
+            expose(&mut ledger, &mut campaign, &mut radio, &named, line);
+            info!("cult convert freed: {} (was {:?})", broken.name, broken.was);
+            continue;
+        }
+        let line = if reveal_next_objective(&db, &script, &mut campaign, &mut radio) {
+            format!(
+                "{} is coming out of it, and remembers where the others have been working.",
+                broken.name
+            )
+        } else {
+            progress.banked_intel += 1;
+            format!(
+                "{} is coming out of it. What they remember will make the next sign easier to read.",
+                broken.name
+            )
+        };
+        radio.push(
+            RadioEntry::new(crate::radio::RadioChannel::Common, line)
+                .positive()
+                .urgent(),
+        );
+        info!("cult convert freed: {} (was {:?})", broken.name, broken.was);
+    }
+}
+
+/// Whether this body is swimming in something that makes it easy to talk
+/// round — the chemistry the Cult feeds its congregation.
+pub(crate) fn suggestible(blood: &crate::body::Bloodstream) -> bool {
+    use chem_sim::StatusKind;
+    [StatusKind::Euphoric, StatusKind::Hallucinating]
+        .into_iter()
+        .any(|kind| blood.0.status(kind).intensity > 0.0)
+}
+
+/// Fewest converts a rite needs in the pews to count.
+const RITE_QUORUM: usize = 2;
+
+/// A rite in progress. Authority-only and deliberately unsaved: a reload
+/// mid-rite simply loses that gathering, the same as a fire drill.
+#[derive(Resource, Debug, Default)]
+pub struct RiteOpen {
+    pub remaining: f32,
+    /// Who reached a pew, by crew name.
+    pub attendees: Vec<String>,
+}
+
+/// Banks a delivered stage's product as sacrament, when it is the kind of
+/// thing a congregation takes. Flash powder is a component, not a sacrament.
+fn bank_sacrament(db: &ChemDb, script: &CultScript, stage: usize, progress: &mut CultProgress) {
+    let Some(stage) = script.stages.get(stage) else {
+        return;
+    };
+    let illicit = db
+        .reagents
+        .id_of(&stage.reagent)
+        .is_some_and(|id| {
+            db.reagents
+                .get(id)
+                .categories
+                .contains(&chem_sim::Category::Illicit)
+        });
+    if illicit {
+        progress.sacrament.push((stage.reagent.clone(), stage.amount));
+    }
+}
+
+/// Opens a rite on the Cult's own clock, and settles it when it closes.
+///
+/// The clock only runs while there is a congregation to call. Attendance is
+/// recorded by `utility_ai::cult_acts` as converts actually reach a pew;
+/// this system only reads it.
+#[allow(clippy::too_many_arguments)]
+fn run_rites(
+    mut commands: Commands,
+    time: Res<Time>,
+    db: Res<ChemDb>,
+    script: Option<Res<Script>>,
+    campaign: Option<ResMut<crate::arc::Campaign>>,
+    mut progress: ResMut<CultProgress>,
+    mut ledger: ResMut<crate::allegiance::AllegianceLedger>,
+    rite: Option<ResMut<RiteOpen>>,
+    mut crew: Query<(&CrewMember, &mut crate::body::Bloodstream, &mut Body)>,
+    mut radio: ResMut<RadioLog>,
+) {
+    let (Some(script), Some(mut campaign)) = (script, campaign) else {
+        return;
+    };
+    let def = &script.conversion;
+    if campaign.outcome.is_some() || progress.finale_started {
+        if rite.is_some() {
+            commands.remove_resource::<RiteOpen>();
+        }
+        return;
+    }
+    let Some(mut rite) = rite else {
+        let congregation = ledger.count_at_least(
+            crate::arc::AntagId::Cult,
+            campaign.id,
+            crate::allegiance::Rung::Hidden,
+        );
+        if congregation < RITE_QUORUM {
+            return;
+        }
+        if progress.rite_remaining <= 0.0 {
+            progress.rite_remaining = rand::rng().random_range(def.rite_every.0..=def.rite_every.1);
+            return;
+        }
+        progress.rite_remaining -= time.delta_secs();
+        if progress.rite_remaining > 0.0 {
+            return;
+        }
+        progress.rite_remaining = 0.0;
+        commands.insert_resource(RiteOpen {
+            remaining: def.rite_seconds,
+            attendees: Vec::new(),
+        });
+        radio.push(
+            RadioEntry::new(
+                crate::radio::RadioChannel::Lab,
+                "Service reports the Chapel lights are on and the door is shut. Nobody booked it.",
+            )
+            .negative(),
+        );
+        info!("cult rite opened");
+        return;
+    };
+
+    rite.remaining -= time.delta_secs();
+    if rite.remaining > 0.0 {
+        return;
+    }
+    let attendees = std::mem::take(&mut rite.attendees);
+    commands.remove_resource::<RiteOpen>();
+    if attendees.len() < RITE_QUORUM {
+        info!("cult rite closed without a quorum ({})", attendees.len());
+        return;
+    }
+
+    let caps = def.caps(progress.next_stage);
+    for (member, mut blood, mut body) in &mut crew {
+        if !attendees.contains(&member.name) {
+            continue;
+        }
+        let multiplier = if suggestible(&blood) {
+            def.suggestible_multiplier
+        } else {
+            1.0
+        };
+        ledger.nudge(
+            &member.name,
+            crate::arc::AntagId::Cult,
+            campaign.id,
+            def.rite_gain * multiplier,
+            caps,
+        );
+        // Served from the oldest stock first. Real volume: what one attendee
+        // takes, the next cannot.
+        let Some((key, units)) = progress.sacrament.first_mut() else {
+            continue;
+        };
+        let Some(reagent) = db.reagents.id_of(key) else {
+            progress.sacrament.remove(0);
+            continue;
+        };
+        let served = (*units).min(def.sacrament_dose);
+        *units -= served;
+        if *units == 0 {
+            progress.sacrament.remove(0);
+        }
+        let mut dose = chem_sim::Solution::unbounded();
+        let _ = dose.add(reagent, Units::whole(served as i32));
+        let blood = &mut blood.0;
+        blood.receive(&mut dose, chem_sim::Route::Ingested, &mut body.0, &db);
+    }
+    crate::arc::nudge_plot(&mut campaign, def.rite_plot);
+    radio.push(
+        RadioEntry::new(
+            crate::radio::RadioChannel::Lab,
+            format!(
+                "Service: {} people came out of the Chapel together just now. None of them will say what it was.",
+                attendees.len()
+            ),
+        )
+        .negative()
+        .urgent(),
+    );
+    info!("cult rite closed with {} attendees", attendees.len());
 }
 
 /// Attach the authored GLB as a child so the replicated gameplay transform
@@ -1452,6 +2161,21 @@ mod tests {
         assert!(data.reagents.id_of(&script.altar.treatment).is_some());
         assert!(script.altar.amount > 0);
 
+        let conversion = &script.conversion;
+        assert!(
+            data.reagents.id_of(&conversion.break_treatment).is_some(),
+            "'{}' names no real reagent, so no convert could ever be freed",
+            conversion.break_treatment
+        );
+        assert!(conversion.break_amount > 0);
+        assert!(!conversion.cap_by_wave.is_empty());
+        for immune in &conversion.immune {
+            assert!(
+                roster.iter().any(|member| &member.name == immune),
+                "'{immune}' is not on the roster; the immunity protects nobody"
+            );
+        }
+
         let expected_visuals = [
             CultVisualId::WetChalkSigil,
             CultVisualId::WhisperingResidue,
@@ -1556,6 +2280,7 @@ mod tests {
             .insert_resource(CrisisSpots::default())
             .init_resource::<CultProgress>()
             .init_resource::<RadioLog>()
+            .init_resource::<crate::allegiance::AllegianceLedger>()
             .add_message::<OrderResolved>()
             .add_systems(Update, handle_cult_resolution);
         app
@@ -1720,7 +2445,7 @@ mod tests {
         assert_eq!(
             app.world()
                 .resource::<crate::arc::Campaign>()
-                .cult_incidents,
+                .objectives,
             // Index 0 is the altar's reserved slot — see
             // `CultScript::stage_ward_base` — resized-into alongside stage
             // 0's own two anchors and guard even though nothing has spawned
@@ -1754,7 +2479,7 @@ mod tests {
         assert_eq!(
             app.world()
                 .resource::<crate::arc::Campaign>()
-                .cult_incidents,
+                .objectives,
             vec![false, false, false, false],
             "the skipped flag stays unresolved so a later session can restore it"
         );
@@ -1795,7 +2520,7 @@ mod tests {
         // shipped content's. The guard slot of the last stage is always the
         // highest index in the whole scheme.
         let vector_len = content.guard_ward_index(content.stages.len() - 1) + 1;
-        campaign.cult_incidents = vec![false; vector_len];
+        campaign.objectives = vec![false; vector_len];
 
         let mut app = App::new();
         app.insert_resource(threat::Authored(content))
@@ -1804,6 +2529,7 @@ mod tests {
             .insert_resource(spots)
             .init_resource::<CultIncidentsRestored>()
             .init_resource::<RadioLog>()
+            .init_resource::<crate::allegiance::AllegianceLedger>()
             .add_systems(
                 Update,
                 restore_incidents.run_if(resource_exists::<MapReady>),
@@ -1845,8 +2571,8 @@ mod tests {
         let mut invalid = chem_sim::Solution::unbounded();
         let _ = valid.add(tricordrazine, Units::whole(10));
         let _ = invalid.add(water, Units::whole(10));
-        assert_eq!(incident_units(&db, &valid, cure), Units::whole(10));
-        assert!(!incident_units(&db, &invalid, cure).is_positive());
+        assert_eq!(crate::orders::category_units(&db, &valid, cure), Units::whole(10));
+        assert!(!crate::orders::category_units(&db, &invalid, cure).is_positive());
     }
 
     #[test]
@@ -1875,9 +2601,9 @@ mod tests {
     fn five_direct_interventions_expose_the_finale_but_four_do_not() {
         let mut campaign =
             crate::arc::Campaign::new(crate::arc::AntagId::Cult, crate::arc::Mode::Chemist, 4);
-        campaign.cult_incidents = vec![true; FINALE_WARDS - 1];
+        campaign.objectives = vec![true; FINALE_WARDS - 1];
         assert!(!enough_wards(&campaign));
-        campaign.cult_incidents.push(true);
+        campaign.objectives.push(true);
         assert!(enough_wards(&campaign));
     }
 
@@ -1887,7 +2613,7 @@ mod tests {
         let script = script();
         let mut campaign =
             crate::arc::Campaign::new(crate::arc::AntagId::Cult, crate::arc::Mode::Chemist, 4);
-        campaign.cult_incidents = vec![false, false, false];
+        campaign.objectives = vec![false, false, false];
         let mut radio = RadioLog::default();
 
         assert!(reveal_next_objective(
@@ -1896,14 +2622,14 @@ mod tests {
             &mut campaign,
             &mut radio
         ));
-        assert_eq!(campaign.cult_reported, vec![true, false, false]);
+        assert_eq!(campaign.objective_intel, vec![true, false, false]);
         assert!(reveal_next_objective(
             &db,
             &script,
             &mut campaign,
             &mut radio
         ));
-        assert_eq!(campaign.cult_reported, vec![true, true, false]);
+        assert_eq!(campaign.objective_intel, vec![true, true, false]);
     }
 
     // -- guards and the altar -----------------------------------------------
@@ -1959,7 +2685,7 @@ mod tests {
         assert_eq!(
             app.world()
                 .resource::<crate::arc::Campaign>()
-                .cult_incidents
+                .objectives
                 .get(guard_index),
             Some(&false),
             "the skipped guard's ward stays unresolved so a later session can restore it"
@@ -1973,7 +2699,7 @@ mod tests {
         let index = app.world().resource::<Script>().0.guard_ward_index(0);
         app.world_mut()
             .resource_mut::<crate::arc::Campaign>()
-            .cult_incidents = vec![false; index + 1];
+            .objectives = vec![false; index + 1];
         let entity = app
             .world_mut()
             .spawn((
@@ -1991,7 +2717,7 @@ mod tests {
         assert!(
             app.world()
                 .resource::<crate::arc::Campaign>()
-                .cult_incidents[index]
+                .objectives[index]
         );
         assert_eq!(
             app.world_mut()
@@ -2038,11 +2764,11 @@ mod tests {
         app.update();
 
         assert!(
-            app.world().get::<crate::showdown::Pursuit>(near).is_some(),
+            app.world().get::<crate::combat::Pursuit>(near).is_some(),
             "a chemist standing right next to it should be noticed"
         );
         assert!(
-            app.world().get::<crate::showdown::Pursuit>(far).is_none(),
+            app.world().get::<crate::combat::Pursuit>(far).is_none(),
             "nothing should chase from clear across the map"
         );
     }
@@ -2076,7 +2802,7 @@ mod tests {
         app.update();
 
         assert!(
-            app.world().get::<crate::showdown::Pursuit>(guard).is_none(),
+            app.world().get::<crate::combat::Pursuit>(guard).is_none(),
             "a concealed chemist beyond the shortened radius should remain unnoticed"
         );
     }
@@ -2164,7 +2890,7 @@ mod tests {
         assert!(
             app.world()
                 .resource::<crate::arc::Campaign>()
-                .cult_incidents[altar_index],
+                .objectives[altar_index],
             "a properly-dosed altar should credit its ward exactly like any other incident"
         );
     }
@@ -2194,5 +2920,460 @@ mod tests {
 
     fn cult_runs(campaign: Option<Res<crate::arc::Campaign>>) -> bool {
         crate::arc::is_active(crate::arc::AntagId::Cult)(campaign)
+    }
+
+    fn conversion_app() -> App {
+        let mut app = App::new();
+        app.insert_resource(threat::Authored(script()))
+            .insert_resource(crate::arc::Campaign::new(
+                crate::arc::AntagId::Cult,
+                crate::arc::Mode::Chemist,
+                4,
+            ))
+            .insert_resource(ChemDb(data()))
+            .init_resource::<CultProgress>()
+            .init_resource::<RadioLog>()
+            .init_resource::<crate::allegiance::AllegianceLedger>()
+            .add_message::<crate::allegiance::HoldBroken>()
+            .add_systems(Update, (seed_converts, handle_freed_converts).chain());
+        app
+    }
+
+    fn resident(app: &mut App, name: &str) -> Entity {
+        app.world_mut()
+            .spawn((
+                CrewMember {
+                    name: name.to_string(),
+                    role: "Service".to_string(),
+                },
+                crate::utility_ai::UtilityControlBundle::new(crate::utility_ai::UtilityAgent::new(
+                    name.len() as u64,
+                    0,
+                )),
+                crate::utility_ai::NpcJobProfile::new(
+                    crate::utility_ai::JobDomain::Service,
+                    crate::utility_ai::NarrativeTier::Support,
+                    [],
+                ),
+            ))
+            .id()
+    }
+
+    fn members(app: &App) -> Vec<String> {
+        let campaign = app.world().resource::<crate::arc::Campaign>().id;
+        app.world()
+            .resource::<crate::allegiance::AllegianceLedger>()
+            .active(crate::arc::AntagId::Cult, campaign)
+            .map(|(name, _, _)| name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn each_landed_wave_plants_exactly_one_eligible_convert() {
+        let mut app = conversion_app();
+        resident(&mut app, "Warden Bex");
+        app.update();
+        assert!(members(&app).is_empty(), "no wave has landed yet");
+
+        app.world_mut().resource_mut::<CultProgress>().next_stage = 1;
+        app.update();
+        assert!(
+            members(&app).is_empty(),
+            "the only resident is immune, so the seed waits"
+        );
+        assert_eq!(app.world().resource::<CultProgress>().seeded, 0);
+
+        resident(&mut app, "Steward Amari");
+        resident(&mut app, "Chef Dubois");
+        app.update();
+        app.update();
+        assert_eq!(members(&app).len(), 1);
+        assert_eq!(app.world().resource::<CultProgress>().seeded, 1);
+
+        app.world_mut().resource_mut::<CultProgress>().next_stage = 2;
+        app.update();
+        assert_eq!(members(&app).len(), 2, "the second wave plants someone new");
+        assert!(!members(&app).contains(&"Warden Bex".to_string()));
+    }
+
+    fn rite_app() -> App {
+        let mut app = conversion_app();
+        app.init_resource::<Time>()
+            .add_systems(Update, run_rites.after(handle_freed_converts));
+        app
+    }
+
+    fn tick(app: &mut App, seconds: f32) {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(seconds));
+        app.update();
+    }
+
+    fn turn(app: &mut App, name: &str, devotion: f32) {
+        let campaign = app.world().resource::<crate::arc::Campaign>().id;
+        app.world_mut()
+            .resource_mut::<crate::allegiance::AllegianceLedger>()
+            .nudge(
+                name,
+                crate::arc::AntagId::Cult,
+                campaign,
+                devotion,
+                crate::allegiance::Caps {
+                    members: 10,
+                    bound: 10,
+                },
+            );
+    }
+
+    fn devotion(app: &App, name: &str) -> f32 {
+        app.world()
+            .resource::<crate::allegiance::AllegianceLedger>()
+            .get(name)
+            .map_or(0.0, |entry| entry.devotion)
+    }
+
+    fn open_rite(app: &mut App) {
+        // Roll, then run the clock out.
+        tick(app, 0.1);
+        let remaining = app.world().resource::<CultProgress>().rite_remaining;
+        assert!(remaining > 0.0, "a congregation of two starts the rite clock");
+        tick(app, remaining + 0.1);
+        assert!(app.world().get_resource::<RiteOpen>().is_some());
+    }
+
+    #[test]
+    fn no_rite_is_called_without_a_congregation() {
+        let mut app = rite_app();
+        turn(&mut app, "Ada", 0.3);
+        tick(&mut app, 0.1);
+        tick(&mut app, 10_000.0);
+        assert!(app.world().get_resource::<RiteOpen>().is_none());
+        assert_eq!(app.world().resource::<CultProgress>().rite_remaining, 0.0);
+    }
+
+    #[test]
+    fn a_rite_with_a_quorum_deepens_its_attendees_once() {
+        let mut app = rite_app();
+        for name in ["Ada", "Bo", "Cy"] {
+            let entity = resident(&mut app, name);
+            app.world_mut().entity_mut(entity).insert((
+                crate::body::Bloodstream::default(),
+                Body::default(),
+            ));
+            turn(&mut app, name, 0.3);
+        }
+        open_rite(&mut app);
+        app.world_mut()
+            .resource_mut::<RiteOpen>()
+            .attendees
+            .extend(["Ada".to_string(), "Bo".to_string()]);
+        let plot = app.world().resource::<crate::arc::Campaign>().plot;
+        let seconds = script().conversion.rite_seconds;
+        tick(&mut app, seconds + 0.1);
+
+        assert!(app.world().get_resource::<RiteOpen>().is_none());
+        let gain = script().conversion.rite_gain;
+        assert!((devotion(&app, "Ada") - (0.3 + gain)).abs() < 1e-4);
+        assert!((devotion(&app, "Bo") - (0.3 + gain)).abs() < 1e-4);
+        assert!((devotion(&app, "Cy") - 0.3).abs() < 1e-4, "absent is absent");
+        assert_eq!(
+            app.world().resource::<crate::arc::Campaign>().plot,
+            plot + script().conversion.rite_plot
+        );
+    }
+
+    #[test]
+    fn a_rite_without_a_quorum_does_nothing() {
+        let mut app = rite_app();
+        turn(&mut app, "Ada", 0.3);
+        turn(&mut app, "Bo", 0.3);
+        open_rite(&mut app);
+        app.world_mut()
+            .resource_mut::<RiteOpen>()
+            .attendees
+            .push("Ada".to_string());
+        let plot = app.world().resource::<crate::arc::Campaign>().plot;
+        tick(&mut app, script().conversion.rite_seconds + 0.1);
+        assert!((devotion(&app, "Ada") - 0.3).abs() < 1e-4);
+        assert_eq!(app.world().resource::<crate::arc::Campaign>().plot, plot);
+    }
+
+    #[test]
+    fn only_illicit_deliveries_become_sacrament_served_at_rites() {
+        let db = ChemDb(data());
+        let script = script();
+        let mut progress = CultProgress::default();
+        for stage in 0..script.stages.len() {
+            bank_sacrament(&db, &script, stage, &mut progress);
+        }
+        assert!(
+            progress
+                .sacrament
+                .iter()
+                .all(|(key, _)| key != "flash_powder"),
+            "the finale component is not a sacrament"
+        );
+        assert_eq!(progress.sacrament.first().map(|(key, _)| key.as_str()), Some("space_drugs"));
+
+        let mut app = rite_app();
+        app.world_mut().resource_mut::<CultProgress>().sacrament =
+            vec![("space_drugs".to_string(), 7)];
+        let mut bodies = Vec::new();
+        for name in ["Ada", "Bo"] {
+            let entity = resident(&mut app, name);
+            app.world_mut().entity_mut(entity).insert((
+                crate::body::Bloodstream::default(),
+                Body::default(),
+            ));
+            bodies.push(entity);
+            turn(&mut app, name, 0.3);
+        }
+        open_rite(&mut app);
+        app.world_mut()
+            .resource_mut::<RiteOpen>()
+            .attendees
+            .extend(["Ada".to_string(), "Bo".to_string()]);
+        tick(&mut app, script.conversion.rite_seconds + 0.1);
+
+        assert!(
+            app.world().resource::<CultProgress>().sacrament.is_empty(),
+            "seven units serve one full dose and one partial one, then run out"
+        );
+        for entity in bodies {
+            assert!(!app
+                .world()
+                .get::<crate::body::Bloodstream>(entity)
+                .unwrap()
+                .0
+                .is_empty());
+        }
+    }
+
+    /// A save with stage one landed and its synthetic guard at post.
+    fn posting_app() -> (App, Entity, usize) {
+        let mut app = conversion_app();
+        let post = script().guard_ward_index(0);
+        app.world_mut().resource_mut::<CultProgress>().next_stage = 1;
+        app.world_mut().resource_mut::<CultProgress>().seeded = 1;
+        app.world_mut()
+            .resource_mut::<crate::arc::Campaign>()
+            .reserve_objectives(post + 1);
+        let guard = app
+            .world_mut()
+            .spawn(Cultist {
+                wards_incident: Some(post),
+                tier: CultistTier::Watching,
+            })
+            .id();
+        app.add_systems(Update, post_bound_converts);
+        (app, guard, post)
+    }
+
+    #[test]
+    fn a_bound_convert_relieves_the_masked_stranger_at_a_guard_post() {
+        let (mut app, guard, post) = posting_app();
+        resident(&mut app, "Miner Sato");
+        app.update();
+        assert!(
+            app.world().get_entity(guard).is_ok(),
+            "nobody Bound yet, so the synthetic guard stays"
+        );
+
+        turn(&mut app, "Miner Sato", 0.95);
+        app.update();
+        assert!(app.world().get_entity(guard).is_err(), "relieved");
+        let ledger = app.world().resource::<crate::allegiance::AllegianceLedger>();
+        assert_eq!(ledger.get("Miner Sato").unwrap().post, Some(post));
+        assert_eq!(
+            app.world().resource::<crate::arc::Campaign>().exposed,
+            vec!["Miner Sato".to_string()],
+            "the chemist can see who it is"
+        );
+    }
+
+    #[test]
+    fn a_guard_mid_chase_is_not_relieved_until_it_stops() {
+        let (mut app, guard, _) = posting_app();
+        resident(&mut app, "Miner Sato");
+        turn(&mut app, "Miner Sato", 0.95);
+        app.world_mut()
+            .entity_mut(guard)
+            .insert(crate::combat::Pursuit::new(1.0, 1.0, 1));
+        app.update();
+        assert!(app.world().get_entity(guard).is_ok());
+    }
+
+    #[test]
+    fn a_posted_convert_going_down_breaks_their_ward_without_vanishing() {
+        let (mut app, _, post) = posting_app();
+        let sato = resident(&mut app, "Miner Sato");
+        turn(&mut app, "Miner Sato", 0.95);
+        let campaign = app.world().resource::<crate::arc::Campaign>().id;
+        app.world_mut()
+            .write_message(crate::allegiance::HoldBroken {
+                name: "Miner Sato".to_string(),
+                entity: sato,
+                faction: crate::arc::AntagId::Cult,
+                campaign,
+                was: crate::allegiance::Rung::Bound,
+                post: Some(post),
+            });
+        app.update();
+        assert_eq!(
+            app.world().resource::<crate::arc::Campaign>().objectives.get(post),
+            Some(&true)
+        );
+        assert!(
+            app.world().get_entity(sato).is_ok(),
+            "a crew member is carried to Medical, never despawned"
+        );
+    }
+
+    #[test]
+    fn a_posted_convert_at_their_post_notices_a_chemist_and_gives_chase() {
+        use crate::utility_ai::{ControlOwner, LocomotionOwner};
+        let mut app = conversion_app();
+        let arc_script: crate::arc::ArcScript =
+            ron::from_str(include_str!("../../assets/data/station.arc.ron")).unwrap();
+        let post = script().guard_ward_index(0);
+        let spot = script().stages[0].guard.spot.clone();
+        let mut spots = CrisisSpots::default();
+        spots.insert(spot, Transform::from_xyz(0.0, 1.0, 0.0));
+        app.insert_resource(threat::Authored(arc_script))
+            .insert_resource(spots)
+            .add_message::<crate::stagecraft::ActionCue>()
+            .add_systems(Update, aggro_bound_converts);
+        let sato = resident(&mut app, "Miner Sato");
+        app.world_mut()
+            .entity_mut(sato)
+            .insert(Transform::from_xyz(0.5, 1.0, 0.0));
+        *app.world_mut().get_mut::<ControlOwner>(sato).unwrap() = ControlOwner::UtilityAction;
+        turn(&mut app, "Miner Sato", 0.95);
+        app.world_mut()
+            .resource_mut::<crate::allegiance::AllegianceLedger>()
+            .get_mut("Miner Sato")
+            .unwrap()
+            .post = Some(post);
+        app.update();
+        assert!(app.world().get::<crate::combat::Pursuit>(sato).is_none(), "nobody near");
+
+        app.world_mut().spawn((
+            Chemist {
+                client: bevy_replicon::prelude::ClientId::Server,
+            },
+            Transform::from_xyz(3.0, 1.0, 0.0),
+            crate::body::Bloodstream::default(),
+        ));
+        app.update();
+        assert!(app.world().get::<crate::combat::Pursuit>(sato).is_some());
+        assert_eq!(
+            app.world().get::<ControlOwner>(sato),
+            Some(&ControlOwner::Pursuit)
+        );
+        assert_eq!(
+            app.world().get::<LocomotionOwner>(sato),
+            Some(&LocomotionOwner::Pursuit)
+        );
+    }
+
+    #[test]
+    fn with_no_sign_left_to_read_a_department_report_names_a_convert() {
+        let mut app = conversion_app();
+        app.add_message::<crate::arc::CounterSupportApplied>()
+            .add_systems(Update, handle_counter_support);
+        turn(&mut app, "Miner Sato", 0.3);
+        let campaign = app.world().resource::<crate::arc::Campaign>().id;
+        app.world_mut()
+            .write_message(crate::arc::CounterSupportApplied {
+                campaign,
+                antag: crate::arc::AntagId::Cult,
+                step: 0,
+            });
+        app.update();
+        assert_eq!(
+            app.world().resource::<crate::arc::Campaign>().exposed,
+            vec!["Miner Sato".to_string()]
+        );
+        assert_eq!(app.world().resource::<CultProgress>().banked_intel, 0);
+    }
+
+    #[test]
+    fn an_investigation_that_names_a_convert_exposes_them_and_no_one_else() {
+        let mut app = conversion_app();
+        app.init_resource::<crate::utility_ai::IncidentLedger>()
+            .add_systems(Update, expose_identified_converts);
+        let convert = resident(&mut app, "Miner Sato");
+        let bystander = resident(&mut app, "Chef Dubois");
+        turn(&mut app, "Miner Sato", 0.3);
+        {
+            let mut incidents = app
+                .world_mut()
+                .resource_mut::<crate::utility_ai::IncidentLedger>();
+            for (subject, culprit) in [(convert, convert), (bystander, bystander)] {
+                let id = incidents
+                    .create(
+                        crate::utility_ai::IncidentKind::Tampering,
+                        crate::utility_ai::JobDomain::Service,
+                        subject,
+                        None,
+                        Vec3::ZERO,
+                        crate::utility_ai::Normalized::new(0.4).unwrap(),
+                        0.0,
+                    )
+                    .unwrap();
+                incidents.attribute(id, culprit).unwrap();
+            }
+        }
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world().resource::<crate::arc::Campaign>().exposed,
+            vec!["Miner Sato".to_string()],
+            "a wrongly named bystander is not a convert, and is left alone"
+        );
+    }
+
+    #[test]
+    fn a_freed_convert_gives_up_the_deepest_hidden_name() {
+        let mut app = conversion_app();
+        let freed = resident(&mut app, "Chef Dubois");
+        let campaign = app.world().resource::<crate::arc::Campaign>().id;
+        {
+            let mut ledger = app
+                .world_mut()
+                .resource_mut::<crate::allegiance::AllegianceLedger>();
+            let caps = crate::allegiance::Caps {
+                members: 10,
+                bound: 10,
+            };
+            ledger.nudge("Steward Amari", crate::arc::AntagId::Cult, campaign, 0.3, caps);
+            ledger.nudge("Miner Sato", crate::arc::AntagId::Cult, campaign, 0.7, caps);
+        }
+        app.world_mut().resource_mut::<crate::arc::Campaign>().plot = 40;
+        app.world_mut()
+            .write_message(crate::allegiance::HoldBroken {
+                name: "Chef Dubois".to_string(),
+                entity: freed,
+                faction: crate::arc::AntagId::Cult,
+                campaign,
+                was: crate::allegiance::Rung::Hidden,
+                post: None,
+            });
+        app.update();
+
+        let ledger = app.world().resource::<crate::allegiance::AllegianceLedger>();
+        assert!(ledger.get("Miner Sato").unwrap().exposed);
+        assert!(!ledger.get("Steward Amari").unwrap().exposed);
+        assert_eq!(
+            app.world().resource::<crate::arc::Campaign>().plot,
+            40 + script().conversion.break_plot
+        );
+        assert!(app
+            .world()
+            .resource::<RadioLog>()
+            .entries
+            .iter()
+            .any(|entry| entry.text.contains("Miner Sato")));
     }
 }

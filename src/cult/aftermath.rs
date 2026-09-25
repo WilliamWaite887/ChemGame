@@ -41,7 +41,21 @@ pub struct ResidueRecord {
     pub owner: CampaignId,
     pub cleared: bool,
     pub spent: bool,
+    /// Whether it is on the wall yet. A wave that lands while the Cult has
+    /// converts leaves its sites for them to put there by hand; until then a
+    /// site is invisible, off the board, and cannot be cleaned. Saves from
+    /// before converts existed were all placed.
+    #[serde(default = "already_placed")]
+    pub placed: bool,
 }
+
+fn already_placed() -> bool {
+    true
+}
+
+/// How long a site waits for a convert to put it up before it simply
+/// appears, so content never stalls on a Cult with nobody able to reach it.
+const DEFACE_GRACE_SECONDS: f32 = 240.0;
 
 /// Saved and carried by CampaignSync, including when another antagonist starts.
 /// One record per physical location bounds the history; a later Cult campaign
@@ -55,15 +69,37 @@ pub struct CultAftermath {
 }
 
 impl CultAftermath {
+    /// Sites physically on the station and not yet cleaned.
+    pub fn visible(&self) -> impl Iterator<Item = &ResidueRecord> {
+        self.sites.iter().filter(|site| site.placed && !site.cleared)
+    }
+
     pub fn pending(&self) -> usize {
-        self.sites.iter().filter(|site| !site.cleared).count()
+        self.visible().count()
     }
 
     pub fn spent_pending(&self) -> usize {
+        self.visible().filter(|site| site.spent).count()
+    }
+
+    /// Sites this campaign still has to put up, in authored order.
+    pub(crate) fn unplaced(&self, owner: CampaignId) -> impl Iterator<Item = &ResidueRecord> {
         self.sites
             .iter()
-            .filter(|site| !site.cleared && site.spent)
-            .count()
+            .filter(move |site| site.owner == owner && !site.placed && !site.cleared)
+    }
+
+    /// Puts `spot` up. `true` only if it was waiting to be.
+    pub(crate) fn place(&mut self, spot: &str, owner: CampaignId) -> bool {
+        let Some(record) = self
+            .sites
+            .iter_mut()
+            .find(|site| site.site.spot == spot && site.owner == owner && !site.placed)
+        else {
+            return false;
+        };
+        record.placed = true;
+        true
     }
 
     fn introduce(&mut self, site: DefacementDef, owner: CampaignId, spent: bool) {
@@ -78,6 +114,7 @@ impl CultAftermath {
                     owner,
                     cleared: false,
                     spent,
+                    placed: true,
                 };
             }
         } else {
@@ -86,6 +123,7 @@ impl CultAftermath {
                 owner,
                 cleared: false,
                 spent,
+                placed: true,
             });
         }
     }
@@ -112,7 +150,7 @@ impl CultAftermath {
             .iter()
             .enumerate()
             .take_while(|(index, _)| {
-                script.guard_ward_index(*index) < campaign.cult_incidents.len()
+                script.guard_ward_index(*index) < campaign.objectives.len()
             })
             .count();
         for site in &script.defacements {
@@ -128,13 +166,13 @@ impl CultAftermath {
         // Showdown removes its combat entities. Reconstruct only unresolved
         // physical manifestations, using the same named map locations/models.
         let mut remains = Vec::new();
-        if campaign.cult_incidents.first() != Some(&true) {
+        if campaign.objectives.first() != Some(&true) {
             remains.push(&script.altar);
         }
         for (stage, definition) in script.stages.iter().enumerate() {
             for (offset, incident) in definition.incidents.iter().enumerate() {
                 if campaign
-                    .cult_incidents
+                    .objectives
                     .get(script.stage_ward_base(stage) + offset)
                     == Some(&false)
                 {
@@ -183,6 +221,7 @@ pub(super) fn register(app: &mut App) {
             Update,
             (
                 update_state,
+                place_overdue_defacements,
                 remove_ended_ritual,
                 reconcile_entities,
                 clean_residue,
@@ -207,6 +246,7 @@ pub(super) fn register(app: &mut App) {
 fn update_state(
     campaign: Option<ResMut<Campaign>>,
     script: Option<Res<Script>>,
+    ledger: Option<Res<crate::allegiance::AllegianceLedger>>,
     mut radio: ResMut<RadioLog>,
 ) {
     let (Some(mut campaign), Some(script)) = (campaign, script) else {
@@ -220,6 +260,22 @@ fn update_state(
     };
     let mut next = campaign.cult_aftermath.clone();
     next.advance(arc, &script);
+    // A live Cult with people on the inside puts its new marks up by hand
+    // (`utility_ai::cult_acts`); without them the wave's marks simply appear.
+    let hands = arc.outcome.is_none()
+        && ledger.is_some_and(|ledger| {
+            ledger.count_at_least(AntagId::Cult, arc.id, crate::allegiance::Rung::Hidden) > 0
+        });
+    if hands {
+        for record in &mut next.sites {
+            let fresh = !campaign.cult_aftermath.sites.iter().any(|old| {
+                old.site.spot == record.site.spot && old.owner == record.owner
+            });
+            if fresh && !record.spent {
+                record.placed = false;
+            }
+        }
+    }
     if next == campaign.cult_aftermath {
         return;
     }
@@ -236,6 +292,34 @@ fn update_state(
         ).negative());
     }
     campaign.cult_aftermath = next;
+}
+
+/// Puts up whatever no convert got to in time.
+fn place_overdue_defacements(
+    time: Res<Time>,
+    campaign: Option<ResMut<Campaign>>,
+    mut waited: Local<f32>,
+) {
+    let Some(mut campaign) = campaign else {
+        return;
+    };
+    let Some(owner) = campaign.active.first().map(|arc| arc.id) else {
+        return;
+    };
+    if campaign.cult_aftermath.unplaced(owner).next().is_none() {
+        *waited = 0.0;
+        return;
+    }
+    *waited += time.delta_secs();
+    if *waited < DEFACE_GRACE_SECONDS {
+        return;
+    }
+    *waited = 0.0;
+    for record in &mut campaign.cult_aftermath.sites {
+        if record.owner == owner {
+            record.placed = true;
+        }
+    }
 }
 
 fn prompt(record: &ResidueRecord) -> String {
@@ -280,18 +364,13 @@ pub(crate) fn reconcile_entities(
 ) {
     let Some(campaign) = campaign else { return };
     for (entity, residue) in &existing {
-        if !campaign.cult_aftermath.sites.iter().any(|record| {
-            record.site.spot == residue.spot && record.owner == residue.owner && !record.cleared
+        if !campaign.cult_aftermath.visible().any(|record| {
+            record.site.spot == residue.spot && record.owner == residue.owner
         }) {
             commands.entity(entity).despawn();
         }
     }
-    for record in campaign
-        .cult_aftermath
-        .sites
-        .iter()
-        .filter(|record| !record.cleared)
-    {
+    for record in campaign.cult_aftermath.visible() {
         let residue = CultResidue {
             spot: record.site.spot.clone(),
             owner: record.owner,

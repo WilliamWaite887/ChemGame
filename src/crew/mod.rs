@@ -128,6 +128,7 @@ impl Plugin for CrewPlugin {
                     // spawned locally.
                     (
                         dress_crew,
+                        redress_vested.after(dress_crew),
                         configure_crew_faces.after(dress_crew),
                         tag_crew_surfaces.after(dress_crew),
                         attach_crew_animation.after(dress_crew),
@@ -689,7 +690,9 @@ impl CrewAssets {
         role: &str,
         herald: bool,
         cultist: Option<&crate::cult::Cultist>,
+        vested: Option<&crate::allegiance::Vested>,
     ) -> (usize, &CrewModelAsset) {
+        use crate::allegiance::Rung;
         let theme = if herald {
             5
         } else if let Some(cultist) = cultist {
@@ -697,6 +700,13 @@ impl CrewAssets {
                 crate::cult::CultistTier::Watching => 6,
                 crate::cult::CultistTier::Silent => 7,
                 crate::cult::CultistTier::Blooded => 8,
+            }
+        } else if let Some(vested) = vested {
+            // A resident who has turned wears the acolyte look for their
+            // rung. Hidden members never carry `Vested` at all.
+            match vested.rung {
+                Rung::Hidden | Rung::Open => 7,
+                Rung::Bound => 8,
             }
         } else {
             Self::theme_for(role)
@@ -896,6 +906,7 @@ fn dress_crew(
             &CrewAppearance,
             Has<crate::cult::CultHerald>,
             Option<&crate::cult::Cultist>,
+            Option<&crate::allegiance::Vested>,
         ),
         Added<CrewAppearance>,
     >,
@@ -904,28 +915,82 @@ fn dress_crew(
         return;
     };
 
-    for (entity, member, appearance, herald, cultist) in &crew {
+    for (entity, member, appearance, herald, cultist, vested) in &crew {
         // A replicated crew member arrives without `Visibility` — presentation
         // is not on the wire — and a parent with none cannot propagate it to
         // the children below. Mirrors `player::dress_chemists`'s identical fix.
         commands.entity(entity).insert_if_new(Visibility::default());
 
-        let body_rest = Vec3::ZERO;
-        let (theme, model) = assets.model_for(&member.role, herald, cultist);
-        commands.spawn((
-            Name::new(format!("{} department character", member.role)),
-            WorldAssetRoot(model.scene.clone()),
-            Transform::from_translation(body_rest),
-            Visibility::default(),
-            CrewBody {
-                crew: entity,
-                rest: body_rest,
-                rest_rotation: Quat::IDENTITY,
-                face_variant: appearance.face_variant.min(2),
-                theme,
-            },
-            ChildOf(entity),
-        ));
+        let (theme, model) = assets.model_for(&member.role, herald, cultist, vested);
+        spawn_crew_body(&mut commands, entity, member, appearance, theme, model);
+    }
+}
+
+fn spawn_crew_body(
+    commands: &mut Commands,
+    entity: Entity,
+    member: &CrewMember,
+    appearance: &CrewAppearance,
+    theme: usize,
+    model: &CrewModelAsset,
+) {
+    let body_rest = Vec3::ZERO;
+    commands.spawn((
+        Name::new(format!("{} department character", member.role)),
+        WorldAssetRoot(model.scene.clone()),
+        Transform::from_translation(body_rest),
+        Visibility::default(),
+        CrewBody {
+            crew: entity,
+            rest: body_rest,
+            rest_rotation: Quat::IDENTITY,
+            face_variant: appearance.face_variant.min(2),
+            theme,
+        },
+        ChildOf(entity),
+    ));
+}
+
+/// Swaps a resident's body when they turn, or are freed, mid-session.
+///
+/// `dress_crew` dresses once, on arrival. This only ever *replaces* a body
+/// that already exists with the wrong theme — never adds one — so a crew
+/// member whose `Vested` arrives on the same frame as its appearance is left
+/// to `dress_crew`, which already reads `Vested`. Runs on every peer: the
+/// input is the replicated component, not the authority's ledger.
+#[allow(clippy::type_complexity)]
+fn redress_vested(
+    mut commands: Commands,
+    assets: Option<Res<CrewAssets>>,
+    mut removed: RemovedComponents<crate::allegiance::Vested>,
+    changed: Query<Entity, Changed<crate::allegiance::Vested>>,
+    crew: Query<(
+        &CrewMember,
+        &CrewAppearance,
+        Has<crate::cult::CultHerald>,
+        Option<&crate::cult::Cultist>,
+        Option<&crate::allegiance::Vested>,
+        &Children,
+    )>,
+    bodies: Query<&CrewBody>,
+) {
+    let Some(assets) = assets else {
+        removed.clear();
+        return;
+    };
+    for entity in removed.read().chain(changed.iter()) {
+        let Ok((member, appearance, herald, cultist, vested, children)) = crew.get(entity) else {
+            continue;
+        };
+        let (theme, model) = assets.model_for(&member.role, herald, cultist, vested);
+        let Some(old) = children
+            .iter()
+            .find(|child| bodies.get(*child).is_ok_and(|body| body.theme != theme))
+        else {
+            continue;
+        };
+        commands.entity(old).despawn();
+        spawn_crew_body(&mut commands, entity, member, appearance, theme, model);
     }
 }
 
@@ -1015,7 +1080,7 @@ fn drive_crew_animation(
     bloods: Query<(&Bloodstream, Option<&crate::body::Body>)>,
     routes: Query<&CrewRoute>,
     errands: Query<&Errand>,
-    pursuits: Query<&crate::showdown::Pursuit>,
+    pursuits: Query<&crate::combat::Pursuit>,
     postures: Query<&crate::utility_ai::NpcPosture>,
     members: Query<&CrewMember>,
     transforms: Query<&Transform>,
@@ -1033,7 +1098,7 @@ fn drive_crew_animation(
             continue;
         };
         // All three ways a body can be walking, not just the ordinary one.
-        // `Errand` and `showdown::Pursuit` both *replace* `CrewRoute` — that
+        // `Errand` and `combat::Pursuit` both *replace* `CrewRoute` — that
         // is deliberate, since two systems writing one `Transform` fight — so
         // reading the route alone meant anyone on an errand or a pursuit was
         // animated as standing still while gliding across the floor. That had
@@ -1056,7 +1121,7 @@ fn drive_crew_animation(
             || errands.get(controller.crew).is_ok_and(Errand::is_moving)
             || pursuits
                 .get(controller.crew)
-                .is_ok_and(crate::showdown::Pursuit::is_moving);
+                .is_ok_and(crate::combat::Pursuit::is_moving);
         let posture = match postures.get(controller.crew).copied() {
             Ok(crate::utility_ai::NpcPosture::Lying) => CharacterPosture::Lying,
             Ok(crate::utility_ai::NpcPosture::Sitting) if !moving => CharacterPosture::Sitting,
@@ -1214,9 +1279,10 @@ fn tag_crew_surfaces(
 ///
 /// Dinged against Medical, same as a chemist's own collapse — it is a medical
 /// mishap regardless of whose lab it happened in.
-fn handle_crew_collapse(
+pub(crate) fn handle_crew_collapse(
     mut commands: Commands,
     mut shift: ResMut<Shift>,
+    allegiance: Option<Res<crate::allegiance::AllegianceLedger>>,
     mut radio: ResMut<RadioLog>,
     time: Option<Res<Time>>,
     mut incidents: Option<ResMut<crate::utility_ai::IncidentLedger>>,
@@ -1339,6 +1405,19 @@ fn handle_crew_collapse(
         // reaches anyone. `speech` owns the pool and the picking; this system
         // owns *when* someone falls over, and there is deliberately only one
         // query watching for that.
+        // Someone Bound to an antagonist who goes down was a fight the chemist
+        // won, not a colleague they failed. Medical still treats them — the
+        // case above is opened either way — but it is not a mishap.
+        let hostile = allegiance.as_deref().is_some_and(|ledger| {
+            ledger
+                .get(&member.name)
+                .and_then(crate::allegiance::Allegiance::rung)
+                == Some(crate::allegiance::Rung::Bound)
+        });
+        if hostile {
+            commands.entity(entity).insert(CrewCollapseReported);
+            continue;
+        }
         if let Some((line, tone)) =
             crate::speech::collapse_line(speech.as_ref().map(|script| &script.0), member)
         {
@@ -1437,7 +1516,7 @@ pub(crate) fn utility_casualty_severity(body: &Body) -> crate::utility_ai::Norma
 /// Suppresses repeated collapse consequences while a body remains down. It is
 /// removed on recovery so a later, distinct collapse is reported normally.
 #[derive(Component)]
-struct CrewCollapseReported;
+pub(crate) struct CrewCollapseReported;
 
 /// Legacy idle/wander eligibility for a resident who is not currently recalled
 /// or committed to another activity. Permanent identity lives on
@@ -2425,7 +2504,7 @@ pub(crate) fn walk_route(
             heading * (WALK_SPEED * chemistry * stumble * time.delta_secs()).min(flat.length());
         // Confined to the walkable floor, exactly like the chemist
         // (`player::apply_movement`) and a hostile pursuer
-        // (`showdown::run_pursuers`). Following waypoints is not on its own
+        // (`combat::run_pursuers`). Following waypoints is not on its own
         // enough to stay inside the station: `NavGraph::locate` falls back to
         // the *nearest* region when a point is in none, so the first leg of a
         // route out of the spawn point and the last leg onto a destination
@@ -2579,7 +2658,7 @@ pub enum ErrandGoal {
 ///
 /// The verb the station's NPCs were missing. Until this, a body could stand at
 /// the counter holding an [`crate::orders::Order`], chase the chemist
-/// (`showdown::Pursuit`), or wander ([`Ambient`]) — so any antagonist whose
+/// (`combat::Pursuit`), or wander ([`Ambient`]) — so any antagonist whose
 /// payoff was neither of those three had nowhere to put it and reached for a
 /// global query instead, acting on the far side of the station without ever
 /// walking there.
@@ -2703,7 +2782,7 @@ pub fn send_on_errand_with_reach(
 /// Walks everyone who is on an errand, and reports the ones that ended.
 ///
 /// The locomotion itself is [`crate::nav::Trail`], shared with
-/// `showdown::run_pursuers` — including the three-part arrival test, which is
+/// `combat::run_pursuers` — including the three-part arrival test, which is
 /// not paranoia: Euclidean proximity alone counts a body as having arrived at
 /// something on the far side of a wall it is standing against.
 pub(crate) fn run_errands(
@@ -5203,6 +5282,45 @@ mod tests {
             .0
             .apply(Damage::of(DamageKind::Brute, Units::whole(120)));
         app.update();
+    }
+
+    #[test]
+    fn putting_down_someone_bound_to_the_cult_costs_no_standing() {
+        let mut app = collapse_app();
+        let mut ledger = crate::allegiance::AllegianceLedger::default();
+        ledger.nudge(
+            "Chef Dubois",
+            crate::arc::AntagId::Cult,
+            crate::arc::CampaignId(1),
+            0.95,
+            crate::allegiance::Caps {
+                members: 5,
+                bound: 5,
+            },
+        );
+        app.insert_resource(ledger);
+        let crew = app
+            .world_mut()
+            .spawn((
+                Body::default(),
+                CrewMember {
+                    name: "Chef Dubois".to_string(),
+                    role: "Service".to_string(),
+                },
+                CrewRoute::standing(),
+            ))
+            .id();
+
+        flatten(&mut app, crew);
+
+        assert_eq!(
+            app.world()
+                .resource::<Shift>()
+                .standing(Department::Medical),
+            0,
+            "a hostile going down is a fight won, not a Medical mishap"
+        );
+        assert!(app.world().get::<CrewCollapseReported>(crew).is_some());
     }
 
     #[test]

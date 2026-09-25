@@ -324,6 +324,7 @@ fn record_testimony(
     mut board: ResMut<JobBoard>,
     mut ledger: ResMut<InvestigationLedger>,
     tampered: Option<Res<super::TamperedMeals>>,
+    incidents: Option<Res<IncidentLedger>>,
     crew: Query<(&Transform, &NpcMemory), With<UtilityAgent>>,
     positions: Query<&Transform, With<UtilityAgent>>,
 ) {
@@ -368,6 +369,12 @@ fn record_testimony(
             .as_deref()
             .and_then(|tampered| tampered.exposure_for(incident))
             .map(|(meal, _culprit)| meal);
+        // Otherwise the incident's own subject — a defaced wall, a tampered
+        // beaker. Same rule: it narrows the question, never the answer.
+        let own_subject = incidents
+            .as_deref()
+            .and_then(|incidents| incidents.get(incident))
+            .map(|record| record.subject);
 
         let Some(case) = ledger.get_mut(incident) else {
             continue;
@@ -408,7 +415,11 @@ fn record_testimony(
         if let Ok((_, memory)) = crew.get(witness) {
             let fact = match subject {
                 Some(subject) => memory.best_about(subject, StimulusKind::SuspiciousHandling, now),
-                None => memory.best(StimulusKind::SuspiciousHandling, now),
+                None => own_subject
+                    .and_then(|own| {
+                        memory.best_about(own, StimulusKind::SuspiciousHandling, now)
+                    })
+                    .or_else(|| memory.best(StimulusKind::SuspiciousHandling, now)),
             };
             if let Some(fact) = fact {
                 case.testimony.push(Testimony {

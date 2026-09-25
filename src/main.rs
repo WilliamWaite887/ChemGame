@@ -1,6 +1,7 @@
 //! ChemGame — a focused recreation of the Space Station 13/14 chemist.
 
 mod addiction;
+mod allegiance;
 mod analysis_reports;
 mod antagonist;
 mod arc;
@@ -16,6 +17,7 @@ mod capture;
 mod character_animation;
 mod character_lab;
 mod chem_data;
+mod combat;
 mod chem_world;
 mod containers;
 mod crew;
@@ -261,10 +263,15 @@ fn main() {
             // A main antagonist, not a minor: gated on the save having
             // drawn the Cult. Cargo's minor is `smuggler`, above.
             cult::CultPlugin,
+            // Who has turned. Generic to every main antagonist; the Cult is
+            // its first user.
+            allegiance::AllegiancePlugin,
             // The arc's third ending. After `arc`, which owns the meter it
             // arms off, and after `hazards`-adjacent threads since a siege
             // vents through the ordinary smoke pipeline.
             showdown::ShowdownPlugin,
+            // Hostile pursuit, shared by the showdown and the Cult.
+            combat::CombatPlugin,
         ),
         // The chemist themselves: who they are, what they are looking at,
         // and what the chemistry is doing to them.

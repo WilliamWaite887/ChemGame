@@ -647,7 +647,7 @@ impl ProgressWatch {
 
 /// A cached portal route and the walking of it.
 ///
-/// Extracted from `showdown::Pursuit`, which had the only copy: a path, an
+/// Extracted from `combat::Pursuit`, which had the only copy: a path, an
 /// index into it, and a repath clock, plus the loop that follows waypoints
 /// while staying on the walkable floor. `crate::crew::Errand` needs all four
 /// and none of the hitting, so the four move here.

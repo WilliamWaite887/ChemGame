@@ -66,12 +66,20 @@ struct ScreenFx {
     shake: f32,
     flash_color: Color,
     flash_alpha: f32,
+    /// Where the last blow came from, and how strongly to point at it.
+    hit_from: Option<Vec3>,
+    hit_alpha: f32,
 }
 
 /// Marks the full-screen overlay `apply_camera_fx` paints flashes and
 /// status vignettes onto.
 #[derive(Component)]
 struct ScreenOverlay;
+
+/// A red band along whichever screen edge a blow came from. Separate from
+/// the full-screen flash so the flash stays exactly as it was.
+#[derive(Component)]
+struct HitIndicator;
 
 /// Plain-language local status list. Colour and camera language make a drug
 /// felt; this label makes it unambiguous which state the player is actually in.
@@ -97,6 +105,16 @@ fn build_overlay(mut commands: Commands) {
         // Fully transparent until something actually happens to you.
         BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.0)),
         ScreenOverlay,
+        GlobalZIndex(1000),
+        crate::until_we_leave_the_lab(),
+    ));
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            ..default()
+        },
+        BackgroundColor(Color::NONE),
+        HitIndicator,
         GlobalZIndex(1000),
         crate::until_we_leave_the_lab(),
     ));
@@ -239,6 +257,68 @@ fn apply_hazard_felt(mut fx: ResMut<ScreenFx>, mut felt: MessageReader<HazardFel
             // or a baton, not an explosion.
             HazardKind::Assault => Color::srgb(0.75, 0.08, 0.10),
         };
+        if let Some(from) = message.from {
+            fx.hit_from = Some(from);
+            fx.hit_alpha = strength;
+        }
+    }
+}
+
+/// Which screen edge a point lies toward, seen from `camera`: left, right,
+/// ahead (top) or behind (bottom). Flattened onto the floor plane, because
+/// "above you" is never where a punch comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScreenEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+fn edge_toward(camera: &Transform, point: Vec3) -> ScreenEdge {
+    let offset = point - camera.translation;
+    let right = offset.dot(*camera.right());
+    let ahead = offset.dot(*camera.forward());
+    if right.abs() > ahead.abs() {
+        if right > 0.0 {
+            ScreenEdge::Right
+        } else {
+            ScreenEdge::Left
+        }
+    } else if ahead > 0.0 {
+        ScreenEdge::Top
+    } else {
+        ScreenEdge::Bottom
+    }
+}
+
+fn place_hit_indicator(node: &mut Node, edge: ScreenEdge) {
+    const BAND: f32 = 7.0;
+    *node = Node {
+        position_type: PositionType::Absolute,
+        ..default()
+    };
+    match edge {
+        ScreenEdge::Left | ScreenEdge::Right => {
+            node.top = px(0);
+            node.width = Val::Percent(BAND);
+            node.height = Val::Percent(100.0);
+            if edge == ScreenEdge::Left {
+                node.left = px(0);
+            } else {
+                node.right = px(0);
+            }
+        }
+        ScreenEdge::Top | ScreenEdge::Bottom => {
+            node.left = px(0);
+            node.width = Val::Percent(100.0);
+            node.height = Val::Percent(BAND * 1.4);
+            if edge == ScreenEdge::Top {
+                node.top = px(0);
+            } else {
+                node.bottom = px(0);
+            }
+        }
     }
 }
 
@@ -327,7 +407,8 @@ fn apply_camera_fx(
     capture: Option<Res<crate::capture::CaptureState>>,
     local: Query<&Bloodstream, With<LocalPlayer>>,
     mut cameras: Query<(&mut Transform, &mut Projection), With<PlayerCamera>>,
-    mut overlay: Query<&mut BackgroundColor, With<ScreenOverlay>>,
+    mut overlay: Query<&mut BackgroundColor, (With<ScreenOverlay>, Without<HitIndicator>)>,
+    mut indicator: Query<(&mut Node, &mut BackgroundColor), (With<HitIndicator>, Without<ScreenOverlay>)>,
 ) {
     let dt = time.delta_secs();
     let t = time.elapsed_secs();
@@ -335,6 +416,19 @@ fn apply_camera_fx(
     // Hazard kick decays fast — it is a jolt, not a mood.
     fx.shake = (fx.shake - fx.shake.max(0.3) * 3.5 * dt).max(0.0);
     fx.flash_alpha = (fx.flash_alpha - 1.4 * dt).max(0.0);
+    fx.hit_alpha = (fx.hit_alpha - 1.1 * dt).max(0.0);
+    // Placed from the camera before this frame's shake is added to it.
+    if let (Ok((mut node, mut color)), Some((camera, _))) =
+        (indicator.single_mut(), cameras.iter().next())
+    {
+        match fx.hit_from {
+            Some(from) if fx.hit_alpha > 0.0 => {
+                place_hit_indicator(&mut node, edge_toward(camera, from));
+                color.0 = Color::srgb(0.85, 0.06, 0.08).with_alpha(fx.hit_alpha * 0.7);
+            }
+            _ => color.0 = Color::NONE,
+        }
+    }
 
     if crate::capture::clean_camera(capture.as_deref()) {
         for (_, mut projection) in &mut cameras {
@@ -343,6 +437,9 @@ fn apply_camera_fx(
             }
         }
         for mut color in &mut overlay {
+            color.0 = Color::NONE;
+        }
+        for (_, mut color) in &mut indicator {
             color.0 = Color::NONE;
         }
         return;
@@ -1017,5 +1114,22 @@ mod tests {
         assert_eq!(Some(cue), hallucination_cue(&blood, at));
         assert_eq!(hallucination_cue(&blood, period * 0.2), None);
         assert_eq!(hallucination_cue(&ChemBloodstream::default(), at), None);
+    }
+
+    #[test]
+    fn a_blow_lights_the_edge_it_came_from() {
+        // Default camera: looking down -Z, right is +X.
+        let camera = Transform::from_xyz(0.0, 1.6, 0.0);
+        assert_eq!(edge_toward(&camera, Vec3::new(3.0, 1.0, 0.5)), ScreenEdge::Right);
+        assert_eq!(edge_toward(&camera, Vec3::new(-3.0, 1.0, 0.5)), ScreenEdge::Left);
+        assert_eq!(edge_toward(&camera, Vec3::new(0.5, 1.0, -3.0)), ScreenEdge::Top);
+        assert_eq!(edge_toward(&camera, Vec3::new(0.5, 1.0, 3.0)), ScreenEdge::Bottom);
+
+        let turned = camera.looking_to(Vec3::X, Vec3::Y);
+        assert_eq!(
+            edge_toward(&turned, Vec3::new(0.0, 1.0, 3.0)),
+            ScreenEdge::Right,
+            "the edge follows the view, not the world axes"
+        );
     }
 }
