@@ -1487,6 +1487,12 @@ struct ProgressSave {
     /// The authoritative hidden station health and its persistent age.
     #[serde(default)]
     station_stability: crate::instability::StationStability,
+    /// How much of what Chemistry supplies each department has left. Saved so
+    /// reloading cannot restock the station; a department missing here, as
+    /// in every save from before supplies existed, starts full. See
+    /// `utility_ai::supply`.
+    #[serde(default)]
+    department_supply: HashMap<Department, f32>,
     /// See `orders::Shift::evacuated`.
     #[serde(default)]
     evacuated: bool,
@@ -1787,6 +1793,9 @@ fn load_progress(
     if let Some(aid) = covert.aid.as_mut() {
         aid.restore(&save.department_aid, Entity::PLACEHOLDER);
     }
+    if let Some(supplies) = covert.supplies.as_mut() {
+        supplies.restore(&save.department_supply);
+    }
     info!(
         "resuming with {} delivered, {} botched",
         shift.succeeded, shift.botched
@@ -1848,6 +1857,9 @@ pub struct CovertPersistence<'w> {
     /// the same parameter-ceiling reason as `slot`, and because it is the same
     /// concern: authority-only physical stock that a reload must not lose.
     pub aid: Option<ResMut<'w, crate::utility_ai::AidIntakes>>,
+    /// Each department's Chemistry supplies. Here for the same ceiling, and
+    /// because a reload that refilled them would be a free restock.
+    pub supplies: Option<ResMut<'w, crate::utility_ai::DepartmentSupplies>>,
 }
 
 /// Maps a holder entity to the crew name custody is saved under, and back.
@@ -1949,6 +1961,11 @@ fn persist_progress(
             .aid
             .as_ref()
             .map(|aid| aid.snapshot())
+            .unwrap_or_default(),
+        department_supply: covert
+            .supplies
+            .as_ref()
+            .map(|supplies| supplies.snapshot())
             .unwrap_or_default(),
     };
     if written.0.as_ref() == Some(&save) {
@@ -3582,6 +3599,29 @@ mod tests {
             record.contents.volume_of(chem_sim::ReagentId(3)),
             chem_sim::Units::whole(24),
             "the real contents crossed the file, not just the claim",
+        );
+    }
+
+    /// Reloading must not restock the station, and a department the file does
+    /// not mention, as in every save from before supplies, starts full.
+    #[test]
+    fn department_supplies_survive_a_save_round_trip() {
+        let save = ProgressSave {
+            department_supply: HashMap::from([(Department::Engineering, 0.2)]),
+            ..default()
+        };
+        let text = ron::ser::to_string(&save).unwrap();
+        let restored: ProgressSave = ron::from_str(&text).unwrap();
+
+        let mut supplies = crate::utility_ai::DepartmentSupplies::default();
+        supplies.restore(&restored.department_supply);
+        assert_eq!(
+            supplies.reading(Department::Engineering),
+            crate::utility_ai::StockLevel::Low
+        );
+        assert_eq!(
+            supplies.reading(Department::Cargo),
+            crate::utility_ai::StockLevel::Stocked
         );
     }
 

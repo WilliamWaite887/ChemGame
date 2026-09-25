@@ -44,6 +44,7 @@ mod scripted_residents;
 mod security;
 mod service;
 mod social;
+mod supply;
 mod tuning;
 
 pub use aid::{
@@ -86,7 +87,7 @@ pub use jobs::{
 };
 pub use medical::{MedicalCase, MedicalCaseId, MedicalCaseLedger, MedicalCaseStatus};
 #[cfg(test)]
-pub(crate) use medical::{grounded_treatments, GroundedTreatment};
+pub(crate) use medical::grounded_treatments;
 pub use perception::{
     can_see, MemoryFact, Modality, NpcMemory, Stimulus, StimulusKind, EARSHOT, EYE_HEIGHT,
     SIGHT_RANGE,
@@ -101,6 +102,7 @@ pub use service::{
     SERVICE_SECOND_CORE,
 };
 pub use social::{RoomAppeal, RoomAppealReason, SocialCooldowns};
+pub use supply::DepartmentSupplies;
 pub use tuning::{
     ActionTuning, AppealWeights, BreakThresholds, NeedRates, NeedsTuning, StartingNeeds,
     TuningError,
@@ -242,6 +244,7 @@ impl Plugin for UtilityAiPlugin {
         public::register(app);
         decision_log::register(app);
         aid::register(app);
+        supply::register(app);
         scripted_residents::register(app);
         #[cfg(any(debug_assertions, test))]
         invariants::register(app);
@@ -2071,6 +2074,8 @@ fn select_reference_actions(
     // not quietly change the physics it is testing.
     reservations: Res<ReservationBook>,
     opportunities: Option<Res<UtilityOpportunityBuffer>>,
+    // A department short of Chemistry supplies works slower. See `supply`.
+    supplies: Option<Res<DepartmentSupplies>>,
     mut log: ResMut<UtilityDecisionLog>,
     // Who is standing where, and who is already walking where, so the duty
     // fallback never sends a second resident to a post someone holds.
@@ -2490,12 +2495,16 @@ fn select_reference_actions(
                         }
                         target @ ActionTarget::Entity(_) => target,
                     };
+                    let perform_for = job.perform_seconds
+                        * supplies
+                            .as_deref()
+                            .map_or(1.0, |supplies| supplies.pace_scale(job.domain.department()));
                     (
                         Some(target),
                         Some(job.reservation.clone()),
                         job.reservation_capacity,
-                        job.perform_seconds,
-                        job.perform_seconds + 60.0,
+                        perform_for,
+                        perform_for + 60.0,
                     )
                 }
                 _ => continue,
@@ -5024,6 +5033,90 @@ mod tests {
 
     /// Where the duty fallback sends Ensign Park, with or without somebody
     /// already standing on the only duty post.
+    /// A department out of Chemistry supplies works slower. Falsified by
+    /// dropping the `pace_scale` from `select_reference_actions`: both lengths
+    /// come out the same.
+    #[test]
+    fn a_department_out_of_supplies_takes_longer_over_the_same_job() {
+        let stocked = job_length_with_cargo_supplies(1.0);
+        assert_eq!(stocked, 4.0, "a stocked department works at the authored pace");
+        let mut empty = DepartmentSupplies::default();
+        empty.restore(&HashMap::from([(crate::orders::Department::Cargo, 0.0)]));
+        let expected = 4.0 * empty.pace_scale(crate::orders::Department::Cargo);
+        assert!(expected > 4.0);
+        assert_eq!(job_length_with_cargo_supplies(0.0), expected);
+    }
+
+    /// How long a Cargo worker commits to a 4-second job, given Cargo's supply.
+    fn job_length_with_cargo_supplies(level: f32) -> f32 {
+        let mut app = App::new();
+        let areas = crate::lab::WalkableAreas::from_floor_plan();
+        let mut supplies = DepartmentSupplies::default();
+        supplies.restore(&HashMap::from([(crate::orders::Department::Cargo, level)]));
+        app.init_resource::<Time>()
+            .init_resource::<CrewPosts>()
+            .init_resource::<crate::crew::Departments>()
+            .init_resource::<UtilitySpots>()
+            .init_resource::<ReservationBook>()
+            .init_resource::<UtilityDecisionLog>()
+            .init_resource::<JobBoard>()
+            .insert_resource(supplies)
+            .insert_resource(crate::nav::NavGraph::build(&areas, crate::nav::NAV_RADIUS))
+            .insert_resource(areas)
+            .add_message::<UtilityActionResolved>()
+            .add_systems(Update, (select_reference_actions, ApplyDeferred).chain());
+        app.world_mut()
+            .resource_mut::<JobBoard>()
+            .publish(JobTicket {
+                id: JobTicketId(91),
+                domain: JobDomain::Cargo,
+                kind: "cargo.sort".into(),
+                target: ActionTarget::Point(Vec3::new(2.0, 0.0, 0.0)),
+                subject: None,
+                reservation: ReservationKey("utility.spot.cargo.sort".into()),
+                reservation_capacity: 1,
+                bucket: UtilityBucket::Routine,
+                urgency: Normalized::ONE,
+                required_capability: JobCapability::new("cargo.sort"),
+                created_at: 0.0,
+                deadline: None,
+                risk: Normalized::ZERO,
+                perform_seconds: 4.0,
+                state: JobTicketState::Available,
+            })
+            .unwrap();
+        let worker = app
+            .world_mut()
+            .spawn((
+                CrewMember {
+                    name: "Clerk Nwosu".into(),
+                    role: "Cargo".into(),
+                },
+                Transform::from_xyz(-2.0, crate::crew::BODY_OFFSET, 0.0),
+                Body::default(),
+                Bloodstream::default(),
+                CrewRoute::standing(),
+                UtilityControlBundle::new(UtilityAgent::new(23, 0)),
+                NpcJobProfile::new(
+                    JobDomain::Cargo,
+                    NarrativeTier::Support,
+                    [JobCapability::new("cargo.sort")],
+                ),
+            ))
+            .id();
+        for _ in 0..40 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(0.1));
+            app.update();
+            if let Some(action) = app.world().get::<CurrentAction>(worker) {
+                assert_eq!(action.key.action, UtilityActionId::PerformJob);
+                return action.perform_for;
+            }
+        }
+        panic!("Clerk Nwosu never took the job");
+    }
+
     fn duty_target(post_is_occupied: bool) -> Vec3 {
         let mut app = App::new();
         let areas = crate::lab::WalkableAreas::from_floor_plan();

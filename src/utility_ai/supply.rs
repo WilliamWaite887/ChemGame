@@ -1,0 +1,367 @@
+//! Departments running on what Chemistry supplies them.
+//!
+//! Until this, leaving the station alone cost nothing while the lab was shut.
+//! Orders only expire at an open counter, impatience only arms once the sign has
+//! been up this session, and nothing a department did depended on the chemist
+//! at all. A 39-minute AFK run with the lab never opened left every department
+//! "Good" and every condition "On schedule".
+//!
+//! So each department now draws down a store of what Chemistry sends it,
+//! whether or not the lab is open, and only a completed order from its own crew
+//! puts any back. Running low slows its work and makes its accidents more
+//! likely, which is also how neglect reaches Medical: an accident is the only
+//! thing that puts a patient on Medical's list. Running out costs standing with
+//! that department and the station's stability, and a department running low
+//! asks for more (`orders::generate_orders` weights its requester draw by
+//! [`DepartmentSupplies::order_weight`]).
+//!
+//! Lighter than Medical's shelf on purpose: one number per department, no
+//! batches and no labels. Only orders refill it for now; restocking through a
+//! department's window can come with the planned shared storage room.
+
+use std::collections::HashMap;
+
+use bevy::prelude::*;
+
+use super::aid::StockLevel;
+use super::jobs::JobDomain;
+use crate::instability::StabilityEvent;
+use crate::orders::{Department, OrderKind, OrderResolved, Shift};
+use crate::radio::{RadioEntry, RadioLog};
+
+/// Seconds after entering the station before anything runs down, so a co-op
+/// group can gather before the first cost lands.
+const GRACE_SECONDS: f32 = 180.0;
+/// How often supplies are drawn down. Stepped rather than per frame so the
+/// saved levels, and therefore `progress.ron`, change at most this often.
+const TICK_SECONDS: f32 = 10.0;
+/// How long a full store lasts with nothing delivered.
+const FULL_TO_EMPTY_SECONDS: f32 = 15.0 * 60.0;
+/// What one good delivery from a department's own crew puts back.
+const REFILL_PER_ORDER: f32 = 0.4;
+/// Below this a department reads "low" and starts working slower and less
+/// safely. Both effects grow linearly to their worst at empty.
+const LOW: f32 = 0.35;
+/// How much longer a job takes at empty: 0.6 is 60% longer.
+const EMPTY_PACE_COST: f32 = 0.6;
+/// How much likelier an accident is at empty: 1.5 is two and a half times.
+const EMPTY_RISK_BONUS: f32 = 1.5;
+/// Seconds spent out of supplies per point of standing, and of stability, lost.
+const OUT_PENALTY_SECONDS: f32 = 120.0;
+/// How much harder an empty department leans on the order draw: 3.0 makes it
+/// four times as likely to be the one asking as a fully stocked one.
+const NEED_BOOST: f32 = 3.0;
+/// Same slowdown `shift::impatience` gives a called shift: stopping to read
+/// the debrief is legitimate, but a career parked for an hour still finds the
+/// station has got on without it.
+const DEBRIEF_SLOWDOWN: f32 = 3.0;
+
+#[derive(Resource, Clone, Debug, Default)]
+pub struct DepartmentSupplies {
+    /// Missing means full: a fresh career, or a save from before supplies.
+    levels: HashMap<Department, f32>,
+    /// Session scratch, never saved. Reloading gives a fresh grace period for
+    /// the reason `shift::impatience` gives one.
+    session_age: f32,
+    tick: f32,
+    out_for: HashMap<Department, f32>,
+}
+
+impl DepartmentSupplies {
+    pub fn level(&self, department: Department) -> f32 {
+        self.levels.get(&department).copied().unwrap_or(1.0)
+    }
+
+    fn set(&mut self, department: Department, level: f32) {
+        self.levels.insert(department, level.clamp(0.0, 1.0));
+    }
+
+    /// `0` at or above [`LOW`], `1` when empty.
+    fn shortage(&self, department: Department) -> f32 {
+        ((LOW - self.level(department)) / LOW).clamp(0.0, 1.0)
+    }
+
+    /// Multiplier on how long a job takes.
+    pub fn pace_scale(&self, department: Department) -> f32 {
+        1.0 + EMPTY_PACE_COST * self.shortage(department)
+    }
+
+    /// Multiplier on a job's authored accident risk.
+    pub fn risk_scale(&self, department: Department) -> f32 {
+        1.0 + EMPTY_RISK_BONUS * self.shortage(department)
+    }
+
+    /// Relative chance this department's crew is the next to place an order.
+    pub fn order_weight(&self, department: Department) -> f32 {
+        1.0 + NEED_BOOST * (1.0 - self.level(department))
+    }
+
+    pub fn reading(&self, department: Department) -> StockLevel {
+        let level = self.level(department);
+        if level <= 0.0 {
+            StockLevel::Out
+        } else if level < LOW {
+            StockLevel::Low
+        } else {
+            StockLevel::Stocked
+        }
+    }
+
+    pub fn snapshot(&self) -> HashMap<Department, f32> {
+        self.levels.clone()
+    }
+
+    pub fn restore(&mut self, levels: &HashMap<Department, f32>) {
+        for (department, level) in levels {
+            self.set(*department, *level);
+        }
+    }
+}
+
+fn reset_supplies(mut supplies: ResMut<DepartmentSupplies>) {
+    *supplies = DepartmentSupplies::default();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_supplies(
+    time: Res<Time>,
+    mut resolved: MessageReader<OrderResolved>,
+    mut supplies: ResMut<DepartmentSupplies>,
+    mut problems: ResMut<super::DepartmentProblemDirector>,
+    mut stability: MessageWriter<StabilityEvent>,
+    mut shift: Option<ResMut<Shift>>,
+    mut radio: Option<ResMut<RadioLog>>,
+) {
+    let before = Department::ALL.map(|department| supplies.reading(department));
+
+    // Only honest, completed work for the department's own crew: an illicit
+    // or antagonist order is not the department being supplied.
+    for report in resolved.read() {
+        if report.kind != OrderKind::Normal || !report.outcome.is_good() {
+            continue;
+        }
+        let Some(department) = Department::from_role(&report.role) else {
+            continue;
+        };
+        let level = supplies.level(department);
+        supplies.set(department, level + REFILL_PER_ORDER);
+        supplies.out_for.remove(&department);
+    }
+
+    let dt = time.delta_secs();
+    supplies.session_age += dt;
+    supplies.tick += dt;
+    if supplies.tick >= TICK_SECONDS {
+        let elapsed = std::mem::take(&mut supplies.tick);
+        if supplies.session_age >= GRACE_SECONDS {
+            let debrief = shift.as_ref().is_some_and(|shift| shift.called);
+            let elapsed = if debrief {
+                elapsed / DEBRIEF_SLOWDOWN
+            } else {
+                elapsed
+            };
+            for department in Department::ALL {
+                let level = supplies.level(department);
+                supplies.set(department, level - elapsed / FULL_TO_EMPTY_SECONDS);
+                if supplies.level(department) > 0.0 {
+                    supplies.out_for.remove(&department);
+                    continue;
+                }
+                let out_for = supplies.out_for.entry(department).or_default();
+                *out_for += elapsed;
+                while *out_for >= OUT_PENALTY_SECONDS {
+                    *out_for -= OUT_PENALTY_SECONDS;
+                    if let Some(shift) = shift.as_mut() {
+                        shift.adjust(department, -1);
+                    }
+                    stability.write(StabilityEvent::SupplyShortage);
+                }
+            }
+        }
+    }
+
+    // Said on the radio as it gets worse, never as it recovers, so the player
+    // hears about a shortage without being told the same thing twice.
+    for (department, was) in Department::ALL.into_iter().zip(before) {
+        let now = supplies.reading(department);
+        if now >= was {
+            continue;
+        }
+        let text = match now {
+            StockLevel::Low => "we're running low on what Chemistry sends us. Work's slowing down.",
+            StockLevel::Out => {
+                "we're out of Chemistry supplies. Everything's taking longer and people are getting careless."
+            }
+            StockLevel::Stocked => continue,
+        };
+        if let Some(radio) = radio.as_mut() {
+            radio.push(
+                RadioEntry::new(
+                    crate::radio::channel_for(department.label()),
+                    format!("{}: {text}", department.label()),
+                )
+                .speaker(format!("{} Desk", department.label()))
+                .negative(),
+            );
+        }
+    }
+
+    for department in Department::ALL {
+        problems.set_risk_scale(
+            JobDomain::from_department(department),
+            supplies.risk_scale(department),
+        );
+    }
+}
+
+pub(super) fn register(app: &mut App) {
+    app.init_resource::<DepartmentSupplies>()
+        .add_message::<OrderResolved>()
+        .add_message::<StabilityEvent>()
+        .add_systems(
+            OnEnter(crate::AppState::Playing),
+            reset_supplies
+                .in_set(super::UtilityResetSet)
+                .run_if(crate::net::is_authority),
+        )
+        .add_systems(
+            Update,
+            run_supplies
+                .run_if(crate::net::is_authority)
+                .run_if(in_state(crate::AppState::Playing))
+                .run_if(crate::session::career_session),
+        );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Resource, Default)]
+    struct Charged(usize);
+
+    fn count_stability(mut events: MessageReader<StabilityEvent>, mut charged: ResMut<Charged>) {
+        charged.0 += events
+            .read()
+            .filter(|event| matches!(event, StabilityEvent::SupplyShortage))
+            .count();
+    }
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<DepartmentSupplies>()
+            .init_resource::<super::super::DepartmentProblemDirector>()
+            .init_resource::<Shift>()
+            .init_resource::<Charged>()
+            .add_message::<OrderResolved>()
+            .add_message::<StabilityEvent>()
+            .add_systems(Update, (run_supplies, count_stability).chain());
+        app
+    }
+
+    fn run_for(app: &mut App, seconds: u32) {
+        for _ in 0..seconds {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs(1));
+            app.update();
+        }
+    }
+
+    fn delivered(role: &str, kind: OrderKind) -> OrderResolved {
+        OrderResolved {
+            name: format!("someone in {role}"),
+            role: role.into(),
+            reagent: None,
+            category: None,
+            outcome: crate::orders::Outcome::Success,
+            kind,
+            quality: None,
+            development: false,
+            campaign: None,
+            counter_step: None,
+        }
+    }
+
+    /// The AFK run that asked for this: nothing delivered, lab never opened.
+    /// Falsified by removing the drain, or the penalty loop.
+    #[test]
+    fn a_department_nobody_supplies_runs_out_then_costs_standing_and_stability() {
+        let mut app = app();
+        let standing = app.world().resource::<Shift>().standing(Department::Cargo);
+
+        run_for(&mut app, GRACE_SECONDS as u32 - 10);
+        let supplies = app.world().resource::<DepartmentSupplies>();
+        assert_eq!(
+            supplies.level(Department::Cargo),
+            1.0,
+            "the grace was spent"
+        );
+
+        run_for(&mut app, 10 + FULL_TO_EMPTY_SECONDS as u32 + 10);
+        let supplies = app.world().resource::<DepartmentSupplies>();
+        for department in Department::ALL {
+            assert_eq!(supplies.reading(department), StockLevel::Out);
+        }
+        assert_eq!(
+            app.world().resource::<Charged>().0,
+            0,
+            "charged before any wait"
+        );
+
+        run_for(&mut app, 2 * OUT_PENALTY_SECONDS as u32);
+        assert_eq!(
+            app.world().resource::<Shift>().standing(Department::Cargo),
+            standing - 2,
+        );
+        assert_eq!(
+            app.world().resource::<Charged>().0,
+            2 * Department::ALL.len(),
+            "each department out of supplies costs the station",
+        );
+    }
+
+    /// Falsified by refilling every department, or by counting illicit work.
+    #[test]
+    fn a_completed_order_refills_only_the_department_whose_crew_placed_it() {
+        let mut app = app();
+        let low: HashMap<_, _> = Department::ALL.map(|department| (department, 0.1)).into();
+        app.world_mut()
+            .resource_mut::<DepartmentSupplies>()
+            .restore(&low);
+        app.world_mut()
+            .write_message(delivered("Engineering", OrderKind::Normal));
+        app.world_mut()
+            .write_message(delivered("Cargo", OrderKind::Illicit));
+        app.update();
+
+        let supplies = app.world().resource::<DepartmentSupplies>();
+        assert!((supplies.level(Department::Engineering) - 0.5).abs() < 1e-5);
+        assert!((supplies.level(Department::Cargo) - 0.1).abs() < 1e-5);
+        assert!((supplies.level(Department::Botany) - 0.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_stocked_department_is_untouched_and_an_empty_one_pays_in_full() {
+        let mut supplies = DepartmentSupplies::default();
+        supplies.restore(&HashMap::from([
+            (Department::Cargo, LOW),
+            (Department::Service, 0.0),
+        ]));
+        for stocked in [Department::Botany, Department::Cargo] {
+            assert_eq!(supplies.pace_scale(stocked), 1.0);
+            assert_eq!(supplies.risk_scale(stocked), 1.0);
+        }
+        assert_eq!(
+            supplies.pace_scale(Department::Service),
+            1.0 + EMPTY_PACE_COST
+        );
+        assert_eq!(
+            supplies.risk_scale(Department::Service),
+            1.0 + EMPTY_RISK_BONUS
+        );
+        assert_eq!(supplies.order_weight(Department::Service), 1.0 + NEED_BOOST);
+        assert_eq!(supplies.order_weight(Department::Botany), 1.0);
+    }
+}

@@ -225,6 +225,9 @@ pub enum StabilityEvent {
     ClosureNeglect {
         pressure: u32,
     },
+    /// A department has been out of Chemistry supplies for another stretch.
+    /// See `utility_ai::supply`.
+    SupplyShortage,
 }
 
 /// Pure pricing for the ledger. Positive values can only be produced by a
@@ -303,6 +306,7 @@ pub fn event_delta(event: &StabilityEvent) -> f32 {
         StabilityEvent::ClosureNeglect { pressure } => {
             -((1 + (pressure.saturating_sub(1) / 3).min(2)) as f32)
         }
+        StabilityEvent::SupplyShortage => -1.0,
     }
 }
 

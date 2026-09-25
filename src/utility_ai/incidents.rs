@@ -276,6 +276,10 @@ pub struct DepartmentProblemDirector {
     /// happened, `Some` the reason one did not. Only read by the ailog, to
     /// measure accident cadence and see which gate is holding it back.
     outcomes: HashMap<(JobDomain, Option<ProblemSuppression>), u32>,
+    /// How much likelier a department's work is to go wrong than its authored
+    /// risk says. Written by `supply` from how short of Chemistry supplies the
+    /// department is; missing means 1.
+    risk_scale: HashMap<JobDomain, f32>,
 }
 
 impl Default for DepartmentProblemDirector {
@@ -287,6 +291,7 @@ impl Default for DepartmentProblemDirector {
             pending: HashMap::new(),
             next_permit: 1,
             outcomes: HashMap::new(),
+            risk_scale: HashMap::new(),
         }
     }
 }
@@ -338,6 +343,10 @@ impl DepartmentProblemDirector {
             .unwrap_or_default()
     }
 
+    pub fn set_risk_scale(&mut self, domain: JobDomain, scale: f32) {
+        self.risk_scale.insert(domain, scale.max(0.0));
+    }
+
     /// This session's accident count and suppressions for one department,
     /// suppressions sorted by reason so the log line is stable.
     pub fn outcomes(&self, domain: JobDomain) -> (u32, Vec<(ProblemSuppression, u32)>) {
@@ -378,7 +387,14 @@ impl DepartmentProblemDirector {
         stability: &crate::instability::StationStability,
         incidents: &IncidentLedger,
     ) -> ProblemPermitDecision {
-        let snapshot = ProblemStabilitySnapshot::capture(candidate.base_risk, stability);
+        let scale = self
+            .risk_scale
+            .get(&candidate.domain)
+            .copied()
+            .unwrap_or(1.0);
+        let risk = Normalized::new((candidate.base_risk.get() * scale).min(1.0))
+            .unwrap_or(candidate.base_risk);
+        let snapshot = ProblemStabilitySnapshot::capture(risk, stability);
         let Some(current) = self.domains.get(&candidate.domain) else {
             return ProblemPermitDecision::Suppressed(ProblemSuppression::UnconfiguredDomain);
         };
@@ -955,6 +971,36 @@ mod tests {
             ProblemPermitDecision::Suppressed(ProblemSuppression::ShiftCap)
         ));
         assert_eq!(director.forced_count(JobDomain::Cargo, TEST_PROBLEM), 1);
+    }
+
+    /// A department short of Chemistry supplies has more accidents from the
+    /// same work, and never fewer. Falsified by dropping `risk_scale` from
+    /// `decide_permit`: no roll changes.
+    #[test]
+    fn a_department_short_of_supplies_has_more_accidents_from_the_same_work() {
+        let stable = stability(100.0, crate::instability::StabilityBand::Stable);
+        let ledger = IncidentLedger::default();
+        let happens = |scale: f32, key: u64| {
+            let mut director = DepartmentProblemDirector::default();
+            director.reset_domain(test_policy());
+            director.set_risk_scale(JobDomain::Cargo, scale);
+            let mut work = candidate(Entity::from_bits(70));
+            work.entropy_key = key;
+            matches!(
+                director.request_permit(work, &stable, &ledger),
+                ProblemPermitDecision::Permit(_)
+            )
+        };
+        let (mut only_when_short, mut only_when_stocked) = (0, 0);
+        for key in 0..500 {
+            match (happens(1.0, key), happens(2.5, key)) {
+                (false, true) => only_when_short += 1,
+                (true, false) => only_when_stocked += 1,
+                _ => {}
+            }
+        }
+        assert!(only_when_short > 0, "a shortage changed no outcome");
+        assert_eq!(only_when_stocked, 0, "a shortage prevented an accident");
     }
 
     #[test]

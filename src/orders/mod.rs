@@ -1561,6 +1561,7 @@ fn generate_orders(
     containers: Query<&Container>,
     produce: Query<&Produce>,
     produce_catalog: Option<Res<ProduceCatalog>>,
+    supplies: Option<Res<crate::utility_ai::DepartmentSupplies>>,
 ) {
     let Some(knowledge) = knowledge else {
         return;
@@ -1596,7 +1597,14 @@ fn generate_orders(
         .iter()
         .filter(|p| intake.available(&p.name))
         .collect();
-    let Some(&crew_def) = eligible.choose(&mut rng) else {
+    // A department running short of what Chemistry supplies it is the one
+    // most likely to be asking.
+    let Ok(&crew_def) = eligible.choose_weighted(&mut rng, |crew| {
+        match (supplies.as_deref(), Department::from_role(&crew.role)) {
+            (Some(supplies), Some(department)) => supplies.order_weight(department),
+            _ => 1.0,
+        }
+    }) else {
         return;
     };
 

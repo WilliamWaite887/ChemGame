@@ -525,7 +525,8 @@ pub struct PublicAidStatus {
 
 /// How many doses a shelf holds for one kind of injury, as staff would count
 /// them by reading the labels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Ordered worst first, so `now < was` reads as "got worse".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum StockLevel {
     Out,
     Low,

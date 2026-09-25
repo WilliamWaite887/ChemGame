@@ -2246,6 +2246,25 @@ fn department_condition_strip(
             "Crew currently able to work, out of the department's roster.",
             TEXT,
         );
+        {
+            use crate::utility_ai::StockLevel;
+            fact_chip(
+                strip,
+                icons,
+                BookIcon::Inputs,
+                format!("Supplies: {}", public.supply.label()),
+                "Chemistry supplies",
+                "What the department has left of what you supply it. It runs down \
+                 as they work, and only your completed orders for its crew refill it. \
+                 Low, they work slower and have more accidents; out, your standing \
+                 and the station's stability start to slip.",
+                match public.supply {
+                    StockLevel::Stocked => GOOD_TEXT,
+                    StockLevel::Low => Color::srgb(0.92, 0.78, 0.36),
+                    StockLevel::Out => ERROR_TEXT,
+                },
+            );
+        }
         if let Some(aid) = status.aid.as_ref().filter(|aid| aid.state.is_some()) {
             let state = aid.state.expect("filtered to Some");
             fact_chip(
@@ -10583,6 +10602,7 @@ mod tests {
                 reason,
                 workers_present: 2,
                 workers_total: 3,
+                supply: crate::utility_ai::StockLevel::Stocked,
             }),
             aid: None,
         })
@@ -10667,6 +10687,7 @@ mod tests {
                 reason: crate::utility_ai::ConditionReason::WorkInProgress { count: 1 },
                 workers_present: 2,
                 workers_total: 3,
+                supply: crate::utility_ai::StockLevel::Stocked,
             }),
             aid: Some(crate::utility_ai::PublicAidStatus {
                 department: Department::Medical,
@@ -10692,6 +10713,7 @@ mod tests {
                 reason: crate::utility_ai::ConditionReason::WorkInProgress { count: 0 },
                 workers_present: 4,
                 workers_total: 4,
+                supply: crate::utility_ai::StockLevel::Stocked,
             }),
             aid: Some(crate::utility_ai::PublicAidStatus {
                 department: Department::Medical,

@@ -209,6 +209,9 @@ pub struct PublicDepartmentStatus {
     /// Headcount the player could take by standing in the room and looking.
     pub workers_present: usize,
     pub workers_total: usize,
+    /// How much of what Chemistry supplies it the department has left, only
+    /// as stocked, low or out. See `supply`.
+    pub supply: super::StockLevel,
 }
 
 impl PublicDepartmentStatus {
@@ -219,6 +222,7 @@ impl PublicDepartmentStatus {
             reason: ConditionReason::WorkInProgress { count: 0 },
             workers_present: 0,
             workers_total: 0,
+            supply: super::StockLevel::Stocked,
         }
     }
 }
@@ -317,6 +321,7 @@ fn spawn_department_rows(mut commands: Commands, existing: Query<&DepartmentStat
 fn project_department_status(
     board: Res<JobBoard>,
     ledger: Res<IncidentLedger>,
+    supplies: Option<Res<super::DepartmentSupplies>>,
     workers: Query<(&NpcJobProfile, &NpcActivity)>,
     mut rows: Query<(&DepartmentStatusRow, &mut PublicDepartmentStatus)>,
 ) {
@@ -351,6 +356,9 @@ fn project_department_status(
             reason,
             workers_present: state.workers_available,
             workers_total: state.workers_total,
+            supply: supplies
+                .as_deref()
+                .map_or(super::StockLevel::Stocked, |supplies| supplies.reading(row.0)),
         };
         // Change detection drives replication, so only write on a real change.
         if *status != next {
@@ -625,6 +633,7 @@ mod tests {
                 reason: ConditionReason::QueuedWork { count: 3 },
                 workers_present: 1,
                 workers_total: 4,
+                supply: super::super::StockLevel::Low,
             },
             PublicCrewStatus {
                 activity: PublicActivity::Working,

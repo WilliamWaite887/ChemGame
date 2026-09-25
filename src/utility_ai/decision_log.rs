@@ -362,6 +362,7 @@ fn log_station_snapshot(
     board: Option<Res<JobBoard>>,
     incidents: Option<Res<super::IncidentLedger>>,
     problems: Option<Res<super::DepartmentProblemDirector>>,
+    supplies: Option<Res<super::DepartmentSupplies>>,
     controlled: Query<(&ControlOwner, Option<&CurrentAction>)>,
     bodies: Query<&Transform, With<CrewMember>>,
     log: Option<ResMut<AiLog>>,
@@ -487,13 +488,30 @@ fn log_station_snapshot(
         per_domain.join("  ")
     });
 
+    // Each department's Chemistry supplies, as a percentage, so a run can show
+    // them draining and refilling.
+    let supplies = supplies.map(|supplies| {
+        crate::orders::Department::ALL
+            .into_iter()
+            .map(|department| {
+                format!(
+                    "{} {:.0}%",
+                    department.label(),
+                    supplies.level(department) * 100.0
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("  ")
+    });
+
     log.write(&format!(
-        "STATION utility-controlled={utility} acting={acting} idle={} | crowding: {} | tickets(avail/claimed): {} | incidents(open/oldest): {} | accidents(happened [suppressed]): {}",
+        "STATION utility-controlled={utility} acting={acting} idle={} | crowding: {} | tickets(avail/claimed): {} | incidents(open/oldest): {} | accidents(happened [suppressed]): {} | supplies: {}",
         utility.saturating_sub(acting),
         crowding,
         tickets.unwrap_or_else(|| "no board".into()),
         incidents.unwrap_or_else(|| "no ledger".into()),
         accidents.unwrap_or_else(|| "no director".into()),
+        supplies.unwrap_or_else(|| "none".into()),
     ));
 }
 
