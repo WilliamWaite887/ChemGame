@@ -19,7 +19,7 @@ mod strike;
 
 pub use intervention::{force_permitted, InterventionGrounds};
 pub use melee::{spawn_melee_weapon, Assaulted, MeleeKind, MeleeWeapon};
-pub use strike::{CommittedStrike, StrikePhase, MIN_STRIKE_WARNING};
+pub use strike::CommittedStrike;
 
 use bevy::prelude::*;
 use bevy_replicon::prelude::*;

@@ -360,18 +360,19 @@ fn a_seized_transmitter_strands_the_carrier_without_a_loss() {
 
 #[test]
 fn a_reload_rebuilds_the_operative_without_healing_or_refilling() {
-    let mut app = app();
-    to_carrying(&mut app);
-    chemist(&mut app, LOCKER + Vec3::new(-6.0, crate::crew::BODY_OFFSET, 0.0));
-    step(&mut app, 0.5);
-    let carrier = operative(&mut app).unwrap();
-    app.world_mut()
+    let mut first = app();
+    to_carrying(&mut first);
+    chemist(&mut first, LOCKER + Vec3::new(-6.0, crate::crew::BODY_OFFSET, 0.0));
+    step(&mut first, 0.5);
+    let carrier = operative(&mut first).unwrap();
+    first
+        .world_mut()
         .get_mut::<Body>(carrier)
         .unwrap()
         .0
         .apply(Damage::of(chem_sim::DamageKind::Brute, chem_sim::Units::whole(20)));
-    step(&mut app, 0.5);
-    let saved = ron::to_string(&op(&app)).unwrap();
+    step(&mut first, 0.5);
+    let saved = ron::to_string(&op(&first)).unwrap();
 
     let mut restored = app();
     restored.world_mut().resource_mut::<SpyState>().0 = Some(ron::from_str(&saved).unwrap());
@@ -383,8 +384,8 @@ fn a_reload_rebuilds_the_operative_without_healing_or_refilling() {
     assert!(world.get::<CommittedStrike>(again).is_some());
     assert!(world.get::<Body>(again).unwrap().0.damage.brute >= chem_sim::Units::whole(20));
     let reloaded = op(&restored);
-    assert_eq!(reloaded.disruption_stock, op(&app).disruption_stock);
-    assert_eq!(reloaded.tamper_stock, op(&app).tamper_stock);
+    assert_eq!(reloaded.disruption_stock, op(&first).disruption_stock);
+    assert_eq!(reloaded.tamper_stock, op(&first).tamper_stock);
     assert_eq!(cartridges(&mut restored), 0, "a carried cartridge is not re-created loose");
 }
 

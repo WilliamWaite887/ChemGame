@@ -1092,7 +1092,7 @@ fn dress_spy_devices(
     for (device, children) in &changed {
         for child in children.iter() {
             if let Ok(visual) = visuals.get(child) {
-                if let Some(material) = materials.get_mut(&visual.0) {
+                if let Some(mut material) = materials.get_mut(&visual.0) {
                     material.base_color = device.color();
                 }
             }
