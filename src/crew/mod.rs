@@ -2645,10 +2645,8 @@ const ERRAND_PROGRESS_EPSILON: f32 = 0.05;
 /// beating the saboteur to the beaker, and the errand has to be able to say so.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ErrandGoal {
-    /// Somewhere on the station. No consumer yet — `saboteur`, the first
-    /// thread migrated onto errands, is aimed at an object — but `security`'s
-    /// sweep is a walk to a *place*, and the tests below cover this arm today.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Somewhere on the station — a hunter walking back to its post after
+    /// `combat::stand_down`, for one.
     Point(Vec3),
     Target(Entity),
 }

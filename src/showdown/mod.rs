@@ -130,6 +130,14 @@ pub struct Showdown {
     ritual: bool,
 }
 
+impl Showdown {
+    /// Seconds left, and the cure landed against the cure needed. Read-only,
+    /// for diagnostics (`cult::debug_log`).
+    pub(crate) fn status(&self) -> (f32, Units, Units) {
+        (self.deadline, self.treated, self.needed)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Arming
 // ---------------------------------------------------------------------------
@@ -679,7 +687,13 @@ fn resolve_showdown(
     // Crew who fought for them are people, not props: never despawned, only
     // handed back to their own lives.
     for (entity, mut owner, mut locomotion) in &mut fighting_residents {
-        crate::combat::stand_down(&mut commands, entity, Some(&mut owner), Some(&mut locomotion));
+        crate::combat::stand_down(
+            &mut commands,
+            entity,
+            Some(&mut owner),
+            Some(&mut locomotion),
+            None,
+        );
     }
     commands.remove_resource::<Showdown>();
 }

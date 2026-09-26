@@ -10,6 +10,7 @@
 //! spill. Nothing here reaches into hazards or special-cases the ritual ask.
 
 pub mod aftermath;
+mod debug_log;
 
 use bevy::gltf::GltfAssetLabel;
 use bevy::prelude::*;
@@ -48,6 +49,7 @@ pub struct CultPlugin;
 impl Plugin for CultPlugin {
     fn build(&self, app: &mut App) {
         aftermath::register(app);
+        debug_log::register(app);
         app.add_plugins(threat::ScriptPlugin::<CultScript>::new(
             "data/station.cult.ron",
             "cult.ron",
@@ -1150,6 +1152,8 @@ fn place_guard(
             tier: guard.tier,
         },
         Ambient::new(0.0),
+        // Where it walks back to after a chase ends.
+        crate::combat::Home(transform.translation),
     ));
     entity
 }
@@ -1170,6 +1174,8 @@ type IdleCultists<'w, 's> = Query<
         Without<crate::combat::Pursuit>,
         // Just gave up on someone; do not re-notice them on the next tick.
         Without<crate::combat::AggroCooldown>,
+        // Still walking back to its post; it stands guard once it is there.
+        Without<crate::crew::Errand>,
     ),
 >;
 
@@ -1704,7 +1710,7 @@ fn post_bound_converts(
 /// and hand their body to [`crate::combat::Pursuit`] through the utility
 /// ownership contract. The combat leash hands it back; their vigil walks them
 /// back to their post.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn aggro_bound_converts(
     mut commands: Commands,
     script: Option<Res<Script>>,

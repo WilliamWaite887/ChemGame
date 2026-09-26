@@ -43,6 +43,15 @@ impl Plugin for CombatPlugin {
     }
 }
 
+/// Where a hunter goes back to when it stops hunting. Authority-only.
+///
+/// A utility agent does not need one — its own utility work walks it
+/// somewhere sensible — but a stationed body with no route of its own (a
+/// Cult guard) otherwise stands wherever it gave up: in the chemist's lab,
+/// waiting for them to get back up.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct Home(pub Vec3);
+
 /// A hunter that recently gave up. Proximity aggro skips anything carrying
 /// this until it runs out.
 #[derive(Component, Debug)]
@@ -152,7 +161,7 @@ impl Pursuit {
 /// `rogue_security::expire_rogue_encounters` established — through the
 /// replicated [`Body`], with a `HazardFelt` alongside so `fx` kicks the
 /// victim's camera. Nothing about how a chemist takes damage is new here.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn run_pursuers(
     mut commands: Commands,
     time: Res<Time>,
@@ -167,6 +176,7 @@ pub(crate) fn run_pursuers(
         Has<crate::utility_ai::UtilityAgent>,
         Option<&mut crate::utility_ai::ControlOwner>,
         Option<&mut crate::utility_ai::LocomotionOwner>,
+        Option<&Home>,
     )>,
     mut chemists: Query<
         (
@@ -201,6 +211,7 @@ pub(crate) fn run_pursuers(
         utility_agent,
         mut owner,
         mut locomotion,
+        home,
     ) in &mut pursuers
     {
         if body.is_some_and(|body| body.0.collapsed)
@@ -228,7 +239,13 @@ pub(crate) fn run_pursuers(
         // Nearest by squared distance — the square root would only be needed
         // to compare against `REACH`, which is cheaper to square.
         let mut nearest: Option<(f32, Entity, Vec3, f32)> = None;
-        for (entity, chemist_transform, _, _, chemist_blood) in &chemists {
+        for (entity, chemist_transform, chemist_body, _, chemist_blood) in &chemists {
+            // Someone on the floor is not a target. A hunter that kept
+            // standing over them would still be there, swinging, the moment
+            // Medical got them back on their feet.
+            if chemist_body.0.collapsed {
+                continue;
+            }
             let offset = chemist_transform.translation - transform.translation;
             let distance = offset.length_squared();
             if nearest.is_none_or(|(best, _, _, _)| distance < best) {
@@ -237,6 +254,18 @@ pub(crate) fn run_pursuers(
             }
         }
         let Some((distance, target_entity, target, hidden)) = nearest else {
+            // Nobody left standing: the hunt is over, and they walk away. A
+            // relentless finale fighter stays — the showdown resolves on its
+            // own when every chemist is down.
+            if pursuit.leashed {
+                stand_down(
+                    &mut commands,
+                    entity,
+                    owner.as_deref_mut(),
+                    locomotion.as_deref_mut(),
+                    home.copied(),
+                );
+            }
             continue;
         };
 
@@ -267,6 +296,7 @@ pub(crate) fn run_pursuers(
                         entity,
                         owner.as_deref_mut(),
                         locomotion.as_deref_mut(),
+                        home.copied(),
                     );
                     continue;
                 }
@@ -286,18 +316,24 @@ pub(crate) fn run_pursuers(
             // department walls. No route deliberately means no motion: a
             // disconnected graph must not revive the old wall-phasing path.
             let step = pursuit.speed * dt;
-            pursuit.moving = pursuit
-                .trail
-                .walk_avoiding(
-                    &mut transform,
-                    areas.as_deref(),
-                    step,
-                    BODY_OFFSET,
-                    motion.as_deref_mut().map(|m| (entity, m)),
-                )
-                .is_some();
+            let heading = pursuit.trail.walk_avoiding(
+                &mut transform,
+                areas.as_deref(),
+                step,
+                BODY_OFFSET,
+                motion.as_deref_mut().map(|m| (entity, m)),
+            );
+            // Face the way they are going, the same as `crew::walk_route` and
+            // errands. Without this a hunter slid toward you back-first.
+            if let Some(heading) = heading {
+                face(&mut transform, heading);
+            }
+            pursuit.moving = heading.is_some();
             continue;
         }
+        // In reach: square up to whoever is about to be hit.
+        let toward = target - transform.translation;
+        face(&mut transform, toward);
         if pursuit.telegraph_attacks && !pursuit.attack_announced && pursuit.cooldown <= 0.4 {
             pursuit.attack_announced = true;
             pursuit.cooldown = 0.4;
@@ -346,6 +382,15 @@ pub(crate) fn run_pursuers(
     }
 }
 
+/// Turns a body to look along `direction` on the floor plane, with the same
+/// convention `crew::walk_route` uses. A zero direction leaves it alone.
+fn face(transform: &mut Transform, direction: Vec3) {
+    let flat = Vec3::new(direction.x, 0.0, direction.z);
+    if flat.length_squared() > 1e-6 {
+        transform.rotation = Quat::from_rotation_y(flat.x.atan2(flat.z));
+    }
+}
+
 /// Stops hunting and goes back to whatever it was doing. A utility agent is
 /// handed back through the same compare-and-swap every other controller
 /// uses — `utility_ai::invariants` panics on a `Pursuit` owner with no
@@ -355,11 +400,17 @@ pub(crate) fn stand_down(
     entity: Entity,
     owner: Option<&mut crate::utility_ai::ControlOwner>,
     locomotion: Option<&mut crate::utility_ai::LocomotionOwner>,
+    home: Option<Home>,
 ) {
     commands
         .entity(entity)
         .remove::<Pursuit>()
         .insert(AggroCooldown(AGGRO_COOLDOWN_SECONDS));
+    if owner.is_none() {
+        if let Some(Home(at)) = home {
+            crate::crew::send_on_errand(commands, entity, crate::crew::ErrandGoal::Point(at));
+        }
+    }
     if let (Some(owner), Some(locomotion)) = (owner, locomotion) {
         if crate::utility_ai::try_handoff(
             owner,
@@ -860,6 +911,100 @@ mod tests {
         assert_eq!(
             app.world().get::<LocomotionOwner>(hunter),
             Some(&LocomotionOwner::None)
+        );
+    }
+
+    /// The direction a crew model faces, under `walk_route`'s convention.
+    fn facing(app: &App, entity: Entity) -> Vec3 {
+        app.world().get::<Transform>(entity).unwrap().rotation * Vec3::Z
+    }
+
+    #[test]
+    fn a_hunter_faces_the_way_it_walks_and_squares_up_to_its_target() {
+        let mut areas = WalkableAreas::default();
+        areas.push(corridor(-1.0, 20.0), None);
+        let mut app = pursuit_app(areas);
+        let (hunter, target) = spawn_pursuit_pair(&mut app, Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0));
+        // Spawned facing away from its target, the way the screenshot showed.
+        app.world_mut()
+            .get_mut::<Transform>(hunter)
+            .unwrap()
+            .rotation = Quat::from_rotation_y(std::f32::consts::PI);
+        advance(&mut app, 0.1);
+        assert!(
+            facing(&app, hunter).x > 0.99,
+            "walking +X must face +X, got {:?}",
+            facing(&app, hunter)
+        );
+
+        // Put the target in reach off to one side; it turns to face them.
+        let beside =
+            app.world().get::<Transform>(hunter).unwrap().translation + Vec3::new(0.0, 0.0, 0.8);
+        app.world_mut()
+            .get_mut::<Transform>(target)
+            .unwrap()
+            .translation = beside;
+        advance(&mut app, 0.3);
+        assert!(
+            facing(&app, hunter).z > 0.9,
+            "got {:?}",
+            facing(&app, hunter)
+        );
+    }
+
+    #[test]
+    fn downing_the_chemist_ends_the_hunt_and_sends_a_guard_home() {
+        let mut areas = WalkableAreas::default();
+        areas.push(corridor(-1.0, 20.0), None);
+        let mut app = pursuit_app(areas);
+        let post = Vec3::new(15.0, 0.0, 0.0);
+        let (hunter, chemist) = spawn_pursuit_pair(&mut app, Vec3::ZERO, Vec3::X * 0.8);
+        let (finale, _) = spawn_pursuit_pair(&mut app, Vec3::X * 2.0, Vec3::X * 0.8);
+        app.world_mut().entity_mut(hunter).insert(Home(post));
+        *app.world_mut().get_mut::<Pursuit>(finale).unwrap() =
+            Pursuit::new(3.0, 10.0, 8).relentless();
+        advance(&mut app, 0.1);
+        assert!(
+            app.world().get::<Pursuit>(hunter).is_some(),
+            "still up: still hunted"
+        );
+
+        // Every chemist in this fixture goes down.
+        let mut bodies = app.world_mut().query_filtered::<&mut Body, With<Chemist>>();
+        for mut body in bodies.iter_mut(app.world_mut()) {
+            body.0.collapsed = true;
+        }
+        let hits_before = app.world().get::<Body>(chemist).unwrap().0.total();
+        advance(&mut app, 0.1);
+
+        assert!(
+            app.world().get::<Pursuit>(hunter).is_none(),
+            "the hunt is over"
+        );
+        assert!(app.world().get::<AggroCooldown>(hunter).is_some());
+        assert!(
+            app.world().get::<crate::crew::Errand>(hunter).is_some(),
+            "a stationed guard walks back to its post"
+        );
+        app.add_message::<crate::crew::ErrandResolved>()
+            .add_systems(Update, crate::crew::run_errands);
+        let quit_at = app.world().get::<Transform>(hunter).unwrap().translation;
+        for _ in 0..10 {
+            advance(&mut app, 0.1);
+        }
+        let walked = app.world().get::<Transform>(hunter).unwrap().translation;
+        assert!(
+            walked.x > quit_at.x + 0.5,
+            "heading home toward {post}: {quit_at} -> {walked}"
+        );
+        assert!(
+            app.world().get::<Pursuit>(finale).is_some(),
+            "a relentless finale fighter stays; the showdown resolves itself"
+        );
+        assert_eq!(
+            app.world().get::<Body>(chemist).unwrap().0.total(),
+            hits_before,
+            "nobody keeps hitting someone who is already down"
         );
     }
 }
