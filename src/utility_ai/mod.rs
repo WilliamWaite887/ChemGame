@@ -86,6 +86,7 @@ pub use jobs::{
     JobBoard, JobCapability, JobDomain, JobTicket, JobTicketId, JobTicketState, NarrativeTier,
     NpcJobProfile, UtilitySpotDef, UtilitySpots,
 };
+pub(crate) use medical::CONFIDENT_ENOUGH_TO_FILE;
 pub use medical::{MedicalCase, MedicalCaseId, MedicalCaseLedger, MedicalCaseStatus};
 #[cfg(test)]
 pub(crate) use medical::grounded_treatments;

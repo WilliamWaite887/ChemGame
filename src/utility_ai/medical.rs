@@ -404,7 +404,7 @@ fn medical_incident(kind: IncidentKind) -> bool {
 /// Above `reports::WORTH_REPORTING` (0.35) on purpose: a witness may cross the
 /// room to mention something they half-saw, and that is worth other crew
 /// hearing, but it should not by itself commit Medical to a patient.
-const CONFIDENT_ENOUGH_TO_FILE: f32 = 0.5;
+pub(crate) const CONFIDENT_ENOUGH_TO_FILE: f32 = 0.5;
 
 /// Opens an incident from a witness who walked over and said so.
 ///
@@ -675,6 +675,9 @@ pub(super) fn open_cases_from_incidents(
             .entity(incident.subject)
             .remove::<CrewRoute>()
             .remove::<Errand>()
+            // Kept through incapacity so a hunter can resume; a patient
+            // cannot, and `invariants` forbids it under MedicalTransport.
+            .remove::<crate::combat::Pursuit>()
             .remove::<super::SuspendedUtilityControl>()
             .remove::<Order>()
             .remove::<OrderUse>()
@@ -3032,6 +3035,57 @@ mod tests {
                 .get::<MedicalPatient>(patient)
                 .map(|patient| patient.case),
             Some(case.id),
+        );
+    }
+
+    /// A hunter that goes down keeps its `Pursuit` through incapacity so it can
+    /// resume. Admission is where that hunt ends: a Medical patient carrying
+    /// one trips `invariants`' "Medical-owned actor carries unrelated action
+    /// state" the frame after a Bound convert is knocked out.
+    #[test]
+    fn admitting_a_downed_pursuer_ends_its_pursuit() {
+        let mut app = App::new();
+        app.init_resource::<IncidentLedger>()
+            .init_resource::<MedicalCaseLedger>()
+            .init_resource::<ReservationBook>()
+            .add_message::<crate::utility_ai::Stimulus>()
+            .add_systems(Update, (open_cases_from_incidents, ApplyDeferred).chain());
+        let mut control = UtilityControlBundle::new(UtilityAgent::new(45, 0));
+        control.control = ControlOwner::Incapacitated;
+        control.locomotion = LocomotionOwner::None;
+        let hunter = app
+            .world_mut()
+            .spawn((
+                control,
+                crate::combat::Pursuit::new(3.0, 1.5, 5),
+                super::super::SuspendedUtilityControl {
+                    owner: ControlOwner::Pursuit,
+                    locomotion: LocomotionOwner::Pursuit,
+                },
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<IncidentLedger>()
+            .create(
+                IncidentKind::BruteInjury,
+                JobDomain::Security,
+                hunter,
+                None,
+                Vec3::ZERO,
+                Normalized::new(0.5).unwrap(),
+                0.0,
+            )
+            .unwrap();
+
+        app.update();
+
+        assert_eq!(
+            app.world().get::<ControlOwner>(hunter),
+            Some(&ControlOwner::MedicalTransport)
+        );
+        assert!(
+            app.world().get::<crate::combat::Pursuit>(hunter).is_none(),
+            "a Medical patient must not still be hunting"
         );
     }
 

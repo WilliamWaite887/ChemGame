@@ -27,6 +27,8 @@ use crate::lab::{self, Solid};
 use crate::net::{is_authority, AccountId, ConnectedAccount, LocalAccount};
 use crate::AppState;
 
+pub(crate) mod viewmodel;
+
 pub const EYE_HEIGHT: f32 = 1.7;
 
 const PLAYER_RADIUS: f32 = 0.35;
@@ -47,6 +49,7 @@ pub struct PlayerPlugin;
 
 impl Plugin for PlayerPlugin {
     fn build(&self, app: &mut App) {
+        viewmodel::register(app);
         app.add_mapped_server_message::<YouAreChemist>(Channel::Ordered)
             .add_client_message::<MoveInput>(Channel::Unreliable)
             .add_systems(
@@ -709,6 +712,10 @@ fn drive_chemist_animation(
     bloods: Query<(&Bloodstream, Option<&crate::body::Body>)>,
     intents: Query<&MoveIntent>,
     transforms: Query<&Transform>,
+    held: Query<(
+        &crate::containers::HeldBy,
+        Option<&crate::containers::InventorySlot>,
+    )>,
     mut players: Query<(
         &mut AnimationPlayer,
         &mut AnimationTransitions,
@@ -777,6 +784,14 @@ fn drive_chemist_animation(
         } else if let Some(active) = player.animation_mut(node) {
             active.set_speed(speed);
         }
+        crate::character_animation::drive_holds(
+            &mut player,
+            &assets.animation_nodes,
+            [CharacterAnimation::HoldR, CharacterAnimation::HoldL],
+            crate::character_animation::hands_full(controller.chemist, held.iter()),
+            controller.current,
+            time.delta_secs(),
+        );
     }
 }
 

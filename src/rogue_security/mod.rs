@@ -584,16 +584,18 @@ fn dress_deterrent(
         // round — the whole baton reads as one gunmetal-and-grip skin rather
         // than a flat painted color.
         let texture: Handle<Image> = asset_server.load("textures/items/deterrent.png");
-        commands.entity(entity).insert((
-            Mesh3d(meshes.add(Cuboid::new(0.10, 0.045, 0.20))),
-            MeshMaterial3d(materials.add(StandardMaterial {
+        crate::containers::dress_item_visual(
+            &mut commands,
+            entity,
+            meshes.add(Cuboid::new(0.10, 0.045, 0.20)),
+            materials.add(StandardMaterial {
                 base_color_texture: Some(texture),
                 perceptual_roughness: 0.35,
                 metallic: 0.6,
                 ..default()
-            })),
-            Interactable::new("Security-issue deterrent"),
-        ));
+            }),
+            "Security-issue deterrent",
+        );
     }
 }
 

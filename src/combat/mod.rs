@@ -8,6 +8,18 @@
 //! within the leash for long enough gives up and goes back to what it was
 //! doing — so corners, distance and concealment drugs are real tactics — unless
 //! it was made [`Pursuit::relentless`], as a showdown's finale fighters are.
+//!
+//! The chemist's own blows live in [`melee`]; Security's answer to them in
+//! [`security`].
+
+mod intervention;
+mod melee;
+mod security;
+mod strike;
+
+pub use intervention::{force_permitted, InterventionGrounds};
+pub use melee::{spawn_melee_weapon, Assaulted, MeleeKind, MeleeWeapon};
+pub use strike::{CommittedStrike, StrikePhase, MIN_STRIKE_WARNING};
 
 use bevy::prelude::*;
 use bevy_replicon::prelude::*;
@@ -28,16 +40,35 @@ const REPATH_SECONDS: f32 = 0.25;
 /// proximity aggro re-notices the same chemist on the very next tick.
 pub(crate) const AGGRO_COOLDOWN_SECONDS: f32 = 4.0;
 
+/// How fast chemistry lets a body fight: the same multiplier that sets its
+/// walking pace (`chem_sim::Bloodstream::movement_multiplier`), so a
+/// stimulant that speeds your stride speeds your swing, and a sedative slows
+/// both — for a chemist and for whoever is fighting them alike. Heavy
+/// sedation stops a fight outright elsewhere (`incapacitated`); this is the
+/// range short of that. The floor keeps a cooldown finite.
+pub(crate) fn combat_tempo(blood: Option<&Bloodstream>) -> f32 {
+    blood.map_or(1.0, |blood| blood.0.movement_multiplier().clamp(0.25, 1.8))
+}
+
 pub struct CombatPlugin;
 
 impl Plugin for CombatPlugin {
     fn build(&self, app: &mut App) {
         // `run_pursuers` itself stays in `showdown`'s chain, which orders it
         // after arrivals turn hostile and before the showdown resolves.
-        app.add_systems(
+        app.add_message::<Assaulted>().add_systems(
             Update,
-            tick_aggro_cooldowns
-                .run_if(crate::net::is_authority)
+            (
+                (
+                    tick_aggro_cooldowns,
+                    (melee::handle_melee, security::security_responds).chain(),
+                    strike::run_committed_strikes
+                        .run_if(resource_exists::<crate::lab::MapReady>),
+                )
+                    .run_if(crate::net::is_authority),
+                // Spawn on the authority, dress everywhere.
+                melee::dress_melee_weapons,
+            )
                 .run_if(in_state(crate::AppState::Playing)),
         );
     }
@@ -103,6 +134,9 @@ pub struct Pursuit {
     /// Seconds this one has been unable to sense its target. Cleared every
     /// tick it has a short enough route; past `give_up_seconds` it gives up.
     lost_seconds: f32,
+    /// The one chemist this hunt is about, when it is about someone. See
+    /// [`Pursuit::at`].
+    target: Option<Entity>,
 }
 
 impl Pursuit {
@@ -124,7 +158,15 @@ impl Pursuit {
             moving: false,
             leashed: true,
             lost_seconds: 0.0,
+            target: None,
         }
+    }
+
+    /// Hunts this chemist and nobody else: Security goes after whoever threw
+    /// the punch, not whichever player happens to be standing closer.
+    pub(crate) fn at(mut self, chemist: Entity) -> Self {
+        self.target = Some(chemist);
+        self
     }
 
     /// Never gives up. For a showdown's finale fighters: the confrontation
@@ -226,7 +268,9 @@ pub(crate) fn run_pursuers(
             pursuit.moving = false;
             continue;
         }
-        pursuit.cooldown -= dt;
+        // A stimulated hunter closes and strikes faster; a sedated one drags.
+        let tempo = combat_tempo(blood);
+        pursuit.cooldown -= dt * tempo;
         if pursuit.notice_remaining > 0.0 {
             pursuit.notice_remaining = (pursuit.notice_remaining - dt).max(0.0);
             pursuit.moving = false;
@@ -240,6 +284,9 @@ pub(crate) fn run_pursuers(
         // to compare against `REACH`, which is cheaper to square.
         let mut nearest: Option<(f32, Entity, Vec3, f32)> = None;
         for (entity, chemist_transform, chemist_body, _, chemist_blood) in &chemists {
+            if pursuit.target.is_some_and(|target| target != entity) {
+                continue;
+            }
             // Someone on the floor is not a target. A hunter that kept
             // standing over them would still be there, swinging, the moment
             // Medical got them back on their feet.
@@ -315,7 +362,7 @@ pub(crate) fn run_pursuers(
             // Follow portal waypoints rather than walking straight through
             // department walls. No route deliberately means no motion: a
             // disconnected graph must not revive the old wall-phasing path.
-            let step = pursuit.speed * dt;
+            let step = pursuit.speed * tempo * dt;
             let heading = pursuit.trail.walk_avoiding(
                 &mut transform,
                 areas.as_deref(),
@@ -825,6 +872,53 @@ mod tests {
         *app.world_mut().get_mut::<Pursuit>(hunter).unwrap() = Pursuit::new(0.0, 10.0, 8);
         wait(&mut app, give_up_seconds() + 2.0);
         assert!(app.world().get::<Pursuit>(hunter).is_some());
+    }
+
+    #[test]
+    fn a_targeted_hunt_ignores_the_closer_chemist() {
+        let mut areas = WalkableAreas::default();
+        areas.push(corridor(-10.0, 10.0), None);
+        let mut app = pursuit_app(areas);
+        let (hunter, _closer) = spawn_pursuit_pair(&mut app, Vec3::ZERO, Vec3::new(2.0, 0.0, 0.0));
+        let wanted = app
+            .world_mut()
+            .spawn((
+                Chemist {
+                    client: ClientId::Server,
+                },
+                Body::default(),
+                Transform::from_xyz(-8.0, 0.0, 0.0),
+            ))
+            .id();
+        *app.world_mut().get_mut::<Pursuit>(hunter).unwrap() =
+            Pursuit::new(3.0, 10.0, 8).at(wanted);
+        advance(&mut app, 0.3);
+        assert!(
+            app.world().get::<Transform>(hunter).unwrap().translation.x < 0.0,
+            "walks toward whoever it is after, not whoever is nearest"
+        );
+    }
+
+    #[test]
+    fn stimulants_speed_a_hunter_up_and_sedatives_slow_it_down() {
+        let ground_covered = |status: Option<(chem_sim::StatusKind, f32)>| {
+            let mut areas = WalkableAreas::default();
+            areas.push(corridor(-1.0, 20.0), None);
+            let mut app = pursuit_app(areas);
+            let (hunter, _) = spawn_pursuit_pair(&mut app, Vec3::ZERO, Vec3::new(15.0, 0.0, 0.0));
+            let mut blood = Bloodstream::default();
+            if let Some((kind, intensity)) = status {
+                blood.0.add_status(kind, 30.0, intensity);
+            }
+            app.world_mut().entity_mut(hunter).insert(blood);
+            advance(&mut app, 0.5);
+            app.world().get::<Transform>(hunter).unwrap().translation.x
+        };
+        let sober = ground_covered(None);
+        let stimulated = ground_covered(Some((chem_sim::StatusKind::Hastened, 2.0)));
+        let sedated = ground_covered(Some((chem_sim::StatusKind::Sedated, 1.0)));
+        assert!(stimulated > sober * 1.3, "{stimulated} vs {sober}");
+        assert!(sedated < sober * 0.8, "{sedated} vs {sober}");
     }
 
     #[test]

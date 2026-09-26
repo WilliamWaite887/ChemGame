@@ -46,6 +46,7 @@ pub struct ChemWorldPlugin;
 impl Plugin for ChemWorldPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<ChemicalExposure>()
+            .add_message::<crate::combat::Assaulted>()
             .add_message::<EmitWorldSfx>()
             .add_systems(
                 Update,
@@ -980,13 +981,27 @@ fn age_puddles(
     }
 }
 
-/// Consequences for deliberately dosing an ordinary resident without a valid
-/// treatment context. A useful, non-overdose treatment on an injured resident
-/// is tolerated but deliberately unrewarded.
+/// One act of harm against a resident, however it was done.
+struct Harm {
+    actor: Option<Entity>,
+    target: Entity,
+    /// Before the witness bonus.
+    severity: i32,
+    /// Reads after "reports being": "splashed with 10u X", "assaulted".
+    what: String,
+    /// A blow rather than a dose. Security answers a blow in kind
+    /// (`combat::security`) instead of leaving.
+    blow: bool,
+}
+
+/// Consequences for deliberately dosing — or hitting — an ordinary resident
+/// without a valid treatment context. A useful, non-overdose treatment on an
+/// injured resident is tolerated but deliberately unrewarded.
 #[allow(clippy::too_many_arguments)]
 fn respond_to_unwanted_exposure(
     mut commands: Commands,
     mut exposures: MessageReader<ChemicalExposure>,
+    mut assaults: MessageReader<crate::combat::Assaulted>,
     db: Option<Res<ChemDb>>,
     mut shift: Option<ResMut<Shift>>,
     mut suspicion: Option<ResMut<crate::antagonist::SecuritySuspicion>>,
@@ -1003,98 +1018,21 @@ fn respond_to_unwanted_exposure(
         Option<&crate::utility_ai::CurrentAction>,
         Option<&mut crate::utility_ai::ControlOwner>,
         Option<&mut crate::utility_ai::LocomotionOwner>,
+        Option<&Body>,
+        Option<&crate::combat::InterventionGrounds>,
     )>,
-    witnesses: Query<(Entity, &Transform), With<CrewMember>>,
+    witnesses: Query<(Entity, &Transform, Option<&Body>), With<CrewMember>>,
 ) {
-    let mut reported_this_frame = HashSet::new();
-    for exposure in exposures.read() {
-        if exposure.authorized {
-            continue;
-        }
-        let Ok((
-            victim_entity,
-            victim,
-            mut route,
-            victim_transform,
-            blood,
-            reported,
-            utility_agent,
-            action,
-            owner,
-            locomotion,
-        )) = victims.get_mut(exposure.target)
-        else {
-            continue;
-        };
-        if exposure.helpful && !exposure.harmful && !exposure.illicit && !exposure.overdose {
-            continue;
-        }
-        if reported.is_some() || !reported_this_frame.insert(exposure.target) {
-            continue;
-        }
-
-        let room = areas
-            .as_ref()
-            .and_then(|areas| areas.room_at(victim_transform.translation));
-        let witnessed = witnesses.iter().any(|(entity, transform)| {
-            entity != exposure.target
-                && horizontal_distance(transform.translation, victim_transform.translation) <= 8.0
-                && room.is_some_and(|room| {
-                    areas
-                        .as_ref()
-                        .and_then(|areas| areas.room_at(transform.translation))
-                        == Some(room)
-                })
-        });
-        let muted = blood.0.communication_suppression() >= 0.5;
-        if muted && !witnessed {
-            // The victim still recognizes the attack and leaves, but cannot
-            // identify it over the radio while the status is active. Mark the
-            // exposure handled so one lingering puddle cannot repeatedly try
-            // to manufacture a report from the same event.
-            send_exposed_victim_away(
-                &mut commands,
-                victim_entity,
-                route.as_deref_mut(),
-                utility_agent,
-                action,
-                owner,
-                locomotion,
-            );
-            commands
-                .entity(exposure.target)
-                .insert(ReportedChemicalIncident);
-            continue;
-        }
-        let severity = if exposure.illicit || exposure.overdose {
-            3
-        } else if exposure.harmful {
-            2
-        } else {
-            1
-        } + i32::from(witnessed);
-
-        send_exposed_victim_away(
-            &mut commands,
-            victim_entity,
-            route.as_deref_mut(),
-            utility_agent,
-            action,
-            owner,
-            locomotion,
-        );
-        commands
-            .entity(exposure.target)
-            .insert(ReportedChemicalIncident);
-        if let Some(shift) = shift.as_deref_mut() {
-            if let Some(department) = Department::from_role(&victim.role) {
-                shift.adjust(department, -severity);
-            }
-        }
-        if let Some(suspicion) = suspicion.as_deref_mut() {
-            crate::antagonist::nudge_suspicion(suspicion, severity);
-        }
-        if let Some(radio) = radio.as_deref_mut() {
+    let doses = exposures
+        .read()
+        .filter(|exposure| {
+            !exposure.authorized
+                && !(exposure.helpful
+                    && !exposure.harmful
+                    && !exposure.illicit
+                    && !exposure.overdose)
+        })
+        .map(|exposure| {
             let composition = db
                 .as_ref()
                 .map(|db| {
@@ -1107,15 +1045,135 @@ fn respond_to_unwanted_exposure(
                 })
                 .filter(|line| !line.is_empty())
                 .unwrap_or_else(|| "an unknown chemical".to_string());
-            let attribution = if exposure.actor.is_some() {
-                " The source was identified."
-            } else {
-                ""
-            };
             let action = match exposure.source {
                 ExposureSource::Direct => exposure.route.label(),
                 ExposureSource::Smoke => "exposed to chemical smoke",
                 ExposureSource::Puddle => "exposed through a chemical spill",
+            };
+            Harm {
+                actor: exposure.actor,
+                target: exposure.target,
+                severity: if exposure.illicit || exposure.overdose {
+                    3
+                } else if exposure.harmful {
+                    2
+                } else {
+                    1
+                },
+                what: format!("{action} with {composition}"),
+                blow: false,
+            }
+        });
+    let blows = assaults.read().map(|assault| Harm {
+        actor: Some(assault.actor),
+        target: assault.target,
+        severity: if assault.armed { 3 } else { 2 },
+        what: if assault.armed {
+            "assaulted with a weapon".to_string()
+        } else {
+            "assaulted".to_string()
+        },
+        blow: true,
+    });
+    let harms: Vec<Harm> = doses.chain(blows).collect();
+
+    let mut reported_this_frame = HashSet::new();
+    for harm in harms {
+        let Ok((
+            victim_entity,
+            victim,
+            mut route,
+            victim_transform,
+            blood,
+            reported,
+            utility_agent,
+            action,
+            owner,
+            locomotion,
+            body,
+            grounds,
+        )) = victims.get_mut(harm.target)
+        else {
+            continue;
+        };
+        // Justified force against an exposed or attacking actor is not a
+        // mishap, whether it was a blow or a dose.
+        if crate::combat::force_permitted(grounds) {
+            continue;
+        }
+        if reported.is_some() || !reported_this_frame.insert(harm.target) {
+            continue;
+        }
+
+        let room = areas
+            .as_ref()
+            .and_then(|areas| areas.room_at(victim_transform.translation));
+        let witnessed = crate::crew::seen_by_crew(
+            areas.as_deref(),
+            harm.target,
+            victim_transform.translation,
+            witnesses
+                .iter()
+                .filter(|(_, _, body)| !body.is_some_and(|body| body.0.collapsed))
+                .map(|(entity, transform, _)| (entity, transform.translation)),
+        );
+        // Knocked out by the very blow: nobody is calling this in themselves.
+        let muted = blood.0.communication_suppression() >= 0.5
+            || body.is_some_and(|body| body.0.collapsed);
+        // An officer who is hit stays and fights; `combat::security` takes
+        // them. Everyone else gets out.
+        let stays =
+            harm.blow && Department::from_role(&victim.role) == Some(Department::Security);
+        if muted && !witnessed {
+            // The victim still recognizes the attack and leaves, but cannot
+            // identify it over the radio while the status is active. Mark the
+            // exposure handled so one lingering puddle cannot repeatedly try
+            // to manufacture a report from the same event.
+            if !stays {
+                send_exposed_victim_away(
+                    &mut commands,
+                    victim_entity,
+                    route.as_deref_mut(),
+                    utility_agent,
+                    action,
+                    owner,
+                    locomotion,
+                );
+            }
+            commands
+                .entity(harm.target)
+                .insert(ReportedChemicalIncident);
+            continue;
+        }
+        let severity = harm.severity + i32::from(witnessed);
+
+        if !stays {
+            send_exposed_victim_away(
+                &mut commands,
+                victim_entity,
+                route.as_deref_mut(),
+                utility_agent,
+                action,
+                owner,
+                locomotion,
+            );
+        }
+        commands
+            .entity(harm.target)
+            .insert(ReportedChemicalIncident);
+        if let Some(shift) = shift.as_deref_mut() {
+            if let Some(department) = Department::from_role(&victim.role) {
+                shift.adjust(department, -severity);
+            }
+        }
+        if let Some(suspicion) = suspicion.as_deref_mut() {
+            crate::antagonist::nudge_suspicion(suspicion, severity);
+        }
+        if let Some(radio) = radio.as_deref_mut() {
+            let attribution = if harm.actor.is_some() {
+                " The source was identified."
+            } else {
+                ""
             };
             let reporter = if muted {
                 format!("A witness reports {} being", victim.name)
@@ -1126,10 +1184,10 @@ fn respond_to_unwanted_exposure(
                 RadioEntry::new(
                     crate::radio::RadioChannel::Security,
                     format!(
-                        "{} {} with {} in the lab{}.{}",
+                        "{} {} {}{}.{}",
                         reporter,
-                        action,
-                        composition,
+                        harm.what,
+                        crate::crew::in_room(room),
                         if witnessed { " with witnesses" } else { "" },
                         attribution
                     ),
@@ -1985,6 +2043,7 @@ mod tests {
             .init_resource::<crate::antagonist::SecuritySuspicion>()
             .init_resource::<RadioLog>()
             .add_message::<ChemicalExposure>()
+            .add_message::<crate::combat::Assaulted>()
             .add_systems(Update, respond_to_unwanted_exposure);
         let actor = app.world_mut().spawn_empty().id();
         let victim = app
@@ -2072,6 +2131,61 @@ mod tests {
             2
         );
         assert_eq!(app.world().resource::<RadioLog>().entries.len(), 1);
+    }
+
+    #[test]
+    fn a_hit_officer_reports_it_and_stays_to_fight() {
+        let (mut app, actor, victim) = abuse_app(false);
+        app.world_mut().get_mut::<CrewMember>(victim).unwrap().role = "Security".into();
+        app.world_mut().write_message(crate::combat::Assaulted {
+            actor,
+            target: victim,
+            armed: false,
+        });
+        app.update();
+
+        assert_eq!(app.world().resource::<RadioLog>().entries.len(), 1);
+        assert_ne!(
+            app.world().get::<CrewRoute>(victim).unwrap().phase,
+            CrewPhase::Leaving,
+            "Security does not run from a punch"
+        );
+    }
+
+    #[test]
+    fn a_blow_is_reported_like_a_bad_dose() {
+        let (mut app, actor, victim) = abuse_app(true);
+        app.world_mut().write_message(crate::combat::Assaulted {
+            actor,
+            target: victim,
+            armed: true,
+        });
+        app.update();
+
+        // Armed is 3, witnessed is +1.
+        assert_eq!(
+            app.world()
+                .resource::<crate::antagonist::SecuritySuspicion>()
+                .level(),
+            4
+        );
+        assert_eq!(
+            app.world()
+                .resource::<Shift>()
+                .standing(Department::Engineering),
+            -4
+        );
+        let radio = &app.world().resource::<RadioLog>().entries;
+        assert_eq!(radio.len(), 1);
+        assert!(
+            radio[0].text.contains("assaulted with a weapon"),
+            "{}",
+            radio[0].text
+        );
+        assert_eq!(
+            app.world().get::<CrewRoute>(victim).unwrap().phase,
+            CrewPhase::Leaving
+        );
     }
 
     #[test]

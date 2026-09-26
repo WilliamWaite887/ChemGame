@@ -21,8 +21,25 @@ pub(crate) enum ActionKind {
     CultNotice,
     Pour,
     Stagger,
+    // Appended: the enum crosses the wire by position.
+    Punch,
+    Splash,
+    Inject,
+    PunchL,
+    SplashL,
+    InjectL,
 }
 impl ActionKind {
+    /// The one-handed gestures, made with the hand that acted: the hand you
+    /// have selected, which is also the hand holding what you act with.
+    pub(crate) fn with_hand(self, hand: crate::containers::Hand) -> Self {
+        match (self, hand) {
+            (Self::Punch, crate::containers::Hand::Left) => Self::PunchL,
+            (Self::Splash, crate::containers::Hand::Left) => Self::SplashL,
+            (Self::Inject, crate::containers::Hand::Left) => Self::InjectL,
+            (kind, _) => kind,
+        }
+    }
     fn animation(self) -> CharacterAnimation {
         match self {
             Self::Apply => CharacterAnimation::Apply,
@@ -31,6 +48,25 @@ impl ActionKind {
             Self::CultNotice => CharacterAnimation::CultNotice,
             Self::Pour => CharacterAnimation::Pour,
             Self::Stagger => CharacterAnimation::Stagger,
+            Self::Punch => CharacterAnimation::Punch,
+            Self::Splash => CharacterAnimation::Splash,
+            Self::Inject => CharacterAnimation::Inject,
+            Self::PunchL => CharacterAnimation::PunchL,
+            Self::SplashL => CharacterAnimation::SplashL,
+            Self::InjectL => CharacterAnimation::InjectL,
+        }
+    }
+    /// The same gesture as seen from behind your own eyes, for the ones the
+    /// viewmodel has a take of. The rest keep its hold and move the item.
+    pub(crate) fn first_person(self) -> Option<CharacterAnimation> {
+        match self {
+            Self::Punch => Some(CharacterAnimation::FpPunch),
+            Self::Splash => Some(CharacterAnimation::FpSplash),
+            Self::Inject => Some(CharacterAnimation::FpInject),
+            Self::PunchL => Some(CharacterAnimation::FpPunchL),
+            Self::SplashL => Some(CharacterAnimation::FpSplashL),
+            Self::InjectL => Some(CharacterAnimation::FpInjectL),
+            _ => None,
         }
     }
     fn duration(self) -> f32 {
@@ -41,6 +77,10 @@ impl ActionKind {
             Self::CultNotice => 1.0,
             Self::Pour => 1.05,
             Self::Stagger => 1.2,
+            // Matching `build_chemistry_actions.py`.
+            Self::Punch | Self::PunchL => 0.5,
+            Self::Splash | Self::SplashL => 0.7,
+            Self::Inject | Self::InjectL => 0.6,
         }
     }
 }
@@ -67,6 +107,11 @@ impl Performance {
     pub(crate) fn animation(&self, blood: &chem_sim::Bloodstream) -> Option<CharacterAnimation> {
         (!blood.incapacitated() && !blood.appears_dead() && self.remaining > 0.0)
             .then(|| self.kind.animation())
+    }
+
+    /// The first-person viewmodel's take of this, if it has one.
+    pub(crate) fn first_person(&self, blood: &chem_sim::Bloodstream) -> Option<CharacterAnimation> {
+        self.animation(blood).and(self.kind.first_person())
     }
 
     /// A clip already playing, for tests that need to assert nothing queues a
@@ -204,6 +249,30 @@ fn expire_performances(
         }
     }
 }
+/// How far along the hand, from the wrist, the middle of the palm is.
+const PALM_ALONG: f32 = 0.07;
+/// Air between an item's side and the palm, so it rests against the hand
+/// rather than inside it.
+const PALM_GAP: f32 = 0.012;
+/// For a held thing with no `Container` to say how wide it is.
+const HELD_ITEM_RADIUS: f32 = 0.04;
+/// A weapon's handle sits in the fist, not beside it.
+const WEAPON_GRIP_RADIUS: f32 = 0.015;
+
+/// Where a held item's centre sits in its hand joint's space: against the
+/// middle of the palm, pushed out by its own radius. The palm faces the hand
+/// joint's -X on the right and +X on the left (measured on the rig: with the
+/// arms hanging, those face the thighs). The hold clips turn that palm in
+/// toward the item with the fingers forward around it.
+fn palm_seat(hand: crate::containers::Hand, radius: f32) -> Vec3 {
+    let inward = match hand {
+        crate::containers::Hand::Right => -1.0,
+        crate::containers::Hand::Left => 1.0,
+    };
+    Vec3::new(inward * (radius + PALM_GAP), PALM_ALONG, 0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn animate_items(
     mut commands: Commands,
     time: Res<Time>,
@@ -223,6 +292,9 @@ fn animate_items(
     hands: Query<(&HandAnchor, &GlobalTransform)>,
     local: Query<Entity, With<crate::player::LocalPlayer>>,
     capture: Option<Res<crate::capture::CaptureState>>,
+    weapons: Query<&crate::combat::MeleeWeapon>,
+    viewmodel_hands: Query<(&crate::player::viewmodel::ViewmodelHand, &GlobalTransform)>,
+    sizes: Query<&Container>,
 ) {
     for (e, visual, mut t, gesture) in &mut visuals {
         *t = Transform::default();
@@ -230,21 +302,46 @@ fn animate_items(
         if let Ok((holder, slot, root)) = held.get(visual.0) {
             let first_person = local.single().ok() == Some(holder.0)
                 && !capture.as_ref().is_some_and(|s| s.free_camera);
-            if !first_person {
-                // Anchor to the hand this item is actually in. An item with
-                // `HeldBy` but no slot yet is mid-pickup; the right hand is
-                // the better guess than no hand at all.
-                let wanted = slot
-                    .and_then(|slot| slot.slot.hand())
-                    .unwrap_or(crate::containers::Hand::Right);
-                if let Some((_, hand)) = hands
+            // Anchor to the hand this item is actually in. An item with
+            // `HeldBy` but no slot yet is mid-pickup; the right hand is the
+            // better guess than no hand at all.
+            let wanted = slot
+                .and_then(|slot| slot.slot.hand())
+                .unwrap_or(crate::containers::Hand::Right);
+            // Your own item goes in your viewmodel's hand; until that has
+            // loaded it stays where `carry_held_containers` hung it.
+            let hand = if first_person {
+                viewmodel_hands
+                    .iter()
+                    .find(|(hand, _)| hand.0 == wanted)
+                    .map(|(_, at)| at)
+            } else {
+                hands
                     .iter()
                     .find(|(anchor, _)| anchor.actor == holder.0 && anchor.hand == wanted)
-                {
-                    let point = hand.transform_point(Vec3::new(0.0, 0.035, 0.0));
-                    t.translation = root.affine().inverse().transform_point3(point);
-                    anchored = true;
+                    .map(|(_, at)| at)
+            };
+            if let Some(hand) = hand {
+                let weapon = weapons.get(visual.0).ok();
+                let radius = if weapon.is_some() {
+                    WEAPON_GRIP_RADIUS
+                } else {
+                    sizes
+                        .get(visual.0)
+                        .map_or(HELD_ITEM_RADIUS, |item| item.kind.dimensions().0)
+                };
+                let point = hand.transform_point(palm_seat(wanted, radius));
+                t.translation = root.affine().inverse().transform_point3(point);
+                // A beaker stays upright whatever the wrist does; a weapon is
+                // gripped, so it turns with the hand. The hand joint's +Z is
+                // the model's forward with the arm hanging, which is where a
+                // held weapon's length points.
+                if let Some(weapon) = weapon {
+                    let grip = root.rotation().inverse() * hand.rotation();
+                    t.rotation = grip;
+                    t.translation += grip * Vec3::Z * weapon.0.reach_past_grip();
                 }
+                anchored = true;
             }
         }
         if let Some(mut g) = gesture {
@@ -252,13 +349,13 @@ fn animate_items(
             let phase = (g.elapsed / g.kind.duration()).clamp(0.0, 1.0);
             let weight = (phase * std::f32::consts::PI).sin();
             match g.kind {
-                ActionKind::Apply => {
+                ActionKind::Apply | ActionKind::Inject | ActionKind::InjectL => {
                     if !anchored {
                         t.translation += Vec3::new(-0.10, 0.045, -0.16) * weight;
                     }
                     t.rotation = Quat::from_rotation_x(1.57 * weight);
                 }
-                ActionKind::Pour => {
+                ActionKind::Pour | ActionKind::Splash | ActionKind::SplashL => {
                     if !anchored {
                         t.translation += Vec3::new(-0.07, 0.04, -0.08) * weight;
                     }
@@ -589,6 +686,75 @@ mod tests {
             );
         app
     }
+    /// A joining client sees the other player as `Player` without `Chemist`,
+    /// which never leaves the server. Their beaker must still sit in their
+    /// hand, not float at the carry offset; a weapon also turns with it.
+    #[test]
+    fn a_remote_players_items_are_held_in_their_hands() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .add_systems(Update, (tag_hand_anchors, animate_items).chain());
+        let holder = app
+            .world_mut()
+            .spawn((crate::player::Player, GlobalTransform::default()))
+            .id();
+        let grip = Transform::from_xyz(-0.3, -1.0, 0.1)
+            .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2));
+        app.world_mut().spawn((
+            Name::new("hand.R"),
+            GlobalTransform::from(grip),
+            ChildOf(holder),
+        ));
+        let item_at = |app: &mut App, weapon: bool| {
+            let mut item = app.world_mut().spawn((
+                crate::containers::HeldBy(holder),
+                crate::containers::InventorySlot {
+                    owner: holder,
+                    slot: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
+                },
+                GlobalTransform::default(),
+            ));
+            if weapon {
+                item.insert(crate::combat::MeleeWeapon(crate::combat::MeleeKind::Wrench));
+            }
+            let item = item.id();
+            app.world_mut()
+                .spawn((ContainerVisual(item), Transform::default(), ChildOf(item)))
+                .id()
+        };
+        let beaker = item_at(&mut app, false);
+        let wrench = item_at(&mut app, true);
+        app.update();
+        app.update();
+
+        let beaker = app.world().get::<Transform>(beaker).unwrap();
+        let in_hand =
+            grip.transform_point(palm_seat(crate::containers::Hand::Right, HELD_ITEM_RADIUS));
+        assert!(beaker.translation.distance(in_hand) < 1e-4, "{beaker:?}");
+        assert_eq!(beaker.rotation, Quat::IDENTITY, "a beaker stays upright");
+        let wrench = app.world().get::<Transform>(wrench).unwrap();
+        assert!(
+            wrench.rotation.abs_diff_eq(grip.rotation, 1e-5),
+            "{wrench:?}"
+        );
+    }
+
+    /// Each hand holds on its own palm side, and a wider item sits further
+    /// out so its side, not its middle, meets the hand.
+    #[test]
+    fn an_item_rests_against_the_palm_of_the_hand_holding_it() {
+        use crate::containers::Hand;
+        let right = palm_seat(Hand::Right, 0.055);
+        let left = palm_seat(Hand::Left, 0.055);
+        assert!(right.x < 0.0 && left.x > 0.0);
+        assert_eq!(right.y, left.y);
+        assert!(
+            palm_seat(Hand::Right, 0.07).x < right.x,
+            "a large beaker sits wider"
+        );
+        assert!((right.x.abs() - (0.055 + PALM_GAP)).abs() < 1e-6);
+    }
+
     #[test]
     fn accepted_action_animates_child_without_moving_authoritative_root() {
         let mut app = app();
@@ -700,7 +866,10 @@ fn tag_hand_anchors(
     mut commands: Commands,
     new: Query<(Entity, &Name), Added<Name>>,
     parents: Query<&ChildOf>,
-    actors: Query<(), Or<(With<crate::player::Chemist>, With<crate::crew::CrewMember>)>>,
+    // `Player`, not `Chemist`: `Chemist` never leaves the server, so on a
+    // joining client nobody's hands were tagged and every other player's
+    // beaker floated at the carry offset in front of them.
+    actors: Query<(), Or<(With<crate::player::Player>, With<crate::crew::CrewMember>)>>,
     alive: Query<()>,
     mut pending: Local<Vec<(Entity, crate::containers::Hand)>>,
 ) {

@@ -1,0 +1,87 @@
+// The Syndicate spy replacement arc — see `src/spy/mod.rs` and
+// `docs/antagonist-expansion-plan.md` section 5.
+//
+// One embodied operative under a service cover, one assay cartridge in a
+// restricted Bridge locker, one tamper module to open it, one extraction
+// transmitter in Cargo. Every step is physical: walk there, work visibly,
+// and stop the moment they are interrupted. Greybox numbers, not playtested.
+(
+    // A synthetic visitor, never on `station.crew.ron`, so the ordinary
+    // roster can never pick this identity for anything else.
+    operative: (
+        name: "Technician Hale",
+        role: "Engineering",
+        color: (0.78, 0.55, 0.20),
+    ),
+
+    sites: [
+        (
+            role: Transmitter,
+            spot: "spy.transmitter",
+        ),
+        (
+            role: Tamper,
+            spot: "spy.tamper",
+        ),
+        (
+            role: Locker,
+            spot: "spy.locker",
+        ),
+        (
+            role: Cache,
+            spot: "spy.cache",
+        ),
+    ],
+
+    // Quiet time after the arc starts before the operative walks on. Enough
+    // for several ordinary orders first.
+    begin_after_seconds: 120.0,
+
+    // Seconds of visible work at each site, solo. Co-op shortens them (rule
+    // 4G.3 in the plan), sampled when each step starts.
+    work: (
+        plant: 8.0,
+        install: 14.0,
+        restock: 10.0,
+        theft: 10.0,
+        extraction: 30.0,
+    ),
+
+    // Modules in total, including the first. A cut module costs a trip to
+    // the cache for the next; with none left the operation is abandoned.
+    tamper_modules: 2,
+    // Black smoke, no chemistry. Bought space, not a weapon.
+    disruption_charges: 1,
+    disruption_trigger_metres: 3.0,
+    disruption_radius: 2.4,
+    disruption_seconds: 7.0,
+
+    // Only once exposed. At least one full second of warning is enforced in
+    // code whatever this says.
+    strike: (
+        brute: 9,
+        reach: 1.4,
+        warning: 1.2,
+        recovery: 1.6,
+        every: 3.5,
+    ),
+
+    // Damage past which an exposed operative gives up rather than fighting on.
+    surrender_damage: 45.0,
+    // How far a chemist can see illicit work, with nothing solid between.
+    witness_metres: 9.0,
+
+    lines: (
+        tamper_report_role: "Engineering",
+        tamper_report_speaker: "Engineer Petrov",
+        tamper_report: "Someone's had the service cover off by the Bridge assay locker. There's a clamp on the contacts that isn't one of ours.",
+        exposed: "That technician isn't doing maintenance. They're working the Bridge locker — stop them.",
+        extraction_warning: "Cargo here. Some kind of relay just unfolded by the loading bay and it's transmitting.",
+        stranded: "Their relay's gone. Whoever has that cartridge has nowhere to send it.",
+        replacement: "The technician went back toward Engineering maintenance. Looks like they're fetching another clamp.",
+        surrendered: "Alright! Alright. I'm done.",
+        secured: "Operative secured and the cartridge accounted for. Security is taking them off your hands.",
+        withdrawn: "The technician walked off through Cargo and hasn't come back. Whatever they were after, they didn't get it.",
+        extracted: "The Cargo relay went quiet a second ago. The assay cartridge is gone, and so is whoever sent it.",
+    ),
+)

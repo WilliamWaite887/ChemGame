@@ -665,8 +665,36 @@ pub struct LiquidVisual {
 }
 
 /// Animated locally; the replicated interaction root never moves for a gesture.
+///
+/// Not only a container's: every pickable item draws through one (see
+/// [`dress_item_visual`]), because it is what `stagecraft::animate_items`
+/// moves into the holder's hand.
 #[derive(Component)]
 pub(crate) struct ContainerVisual(pub Entity);
+
+/// Dresses a non-container pickable the way `dress_containers` dresses a
+/// beaker: the name on the replicated root, the mesh on a [`ContainerVisual`]
+/// child. A mesh on the root itself could never be put in a hand without
+/// moving — and re-replicating — the root every frame.
+pub(crate) fn dress_item_visual(
+    commands: &mut Commands,
+    item: Entity,
+    mesh: Handle<Mesh>,
+    material: Handle<StandardMaterial>,
+    label: impl Into<String>,
+) {
+    commands
+        .entity(item)
+        .insert((Interactable::new(label), Visibility::Inherited));
+    commands.spawn((
+        ContainerVisual(item),
+        Mesh3d(mesh),
+        MeshMaterial3d(material),
+        Transform::default(),
+        Visibility::Inherited,
+        ChildOf(item),
+    ));
+}
 
 pub(crate) fn model_path(kind: ContainerKind) -> Option<&'static str> {
     Some(match kind {
@@ -930,6 +958,8 @@ type Pickable<'w, 's> = Query<
         With<crate::social::SocialParcel>,
         With<crate::analysis_reports::AnalysisReport>,
         With<crate::machines::Overclock>,
+        With<crate::combat::MeleeWeapon>,
+        With<crate::spy::AssayCartridge>,
     )>,
 >;
 

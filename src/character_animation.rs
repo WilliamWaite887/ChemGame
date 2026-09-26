@@ -1,6 +1,11 @@
 //! Shared, local character presentation. Chemistry and navigation own the body;
 //! this module only chooses and loads the clips played by its visual children.
-use bevy::{asset::LoadState, gltf::Gltf, prelude::*};
+use bevy::{
+    animation::{graph::AnimationMask, AnimationTargetId},
+    asset::LoadState,
+    gltf::{Gltf, GltfNode},
+    prelude::*,
+};
 use chem_sim::{Bloodstream, StatusKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,10 +40,29 @@ pub(crate) enum CharacterAnimation {
     WalkCough,
     WalkStimulated,
     WalkSedated,
+    // One arm each, layered over whatever else is playing: see `HOLD_NODES`.
+    HoldR,
+    HoldL,
+    Punch,
+    Splash,
+    Inject,
+    // The first-person viewmodel's own takes, posed to be seen from the eye.
+    FpHoldR,
+    FpHoldL,
+    FpPunch,
+    FpSplash,
+    FpInject,
+    // The same gestures made with the left hand.
+    PunchL,
+    SplashL,
+    InjectL,
+    FpPunchL,
+    FpSplashL,
+    FpInjectL,
 }
 
 impl CharacterAnimation {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 45] = [
         Self::Idle,
         Self::Stimulated,
         Self::Sedated,
@@ -68,6 +92,22 @@ impl CharacterAnimation {
         Self::WalkCough,
         Self::WalkStimulated,
         Self::WalkSedated,
+        Self::HoldR,
+        Self::HoldL,
+        Self::Punch,
+        Self::Splash,
+        Self::Inject,
+        Self::FpHoldR,
+        Self::FpHoldL,
+        Self::FpPunch,
+        Self::FpSplash,
+        Self::FpInject,
+        Self::PunchL,
+        Self::SplashL,
+        Self::InjectL,
+        Self::FpPunchL,
+        Self::FpSplashL,
+        Self::FpInjectL,
     ];
     pub const COUNT: usize = Self::ALL.len();
 
@@ -102,6 +142,22 @@ impl CharacterAnimation {
             Self::WalkCough => "WalkCough",
             Self::WalkStimulated => "WalkStimulated",
             Self::WalkSedated => "WalkSedated",
+            Self::HoldR => "HoldR",
+            Self::HoldL => "HoldL",
+            Self::Punch => "Punch",
+            Self::Splash => "Splash",
+            Self::Inject => "Inject",
+            Self::FpHoldR => "FpHoldR",
+            Self::FpHoldL => "FpHoldL",
+            Self::FpPunch => "FpPunch",
+            Self::FpSplash => "FpSplash",
+            Self::FpInject => "FpInject",
+            Self::PunchL => "PunchL",
+            Self::SplashL => "SplashL",
+            Self::InjectL => "InjectL",
+            Self::FpPunchL => "FpPunchL",
+            Self::FpSplashL => "FpSplashL",
+            Self::FpInjectL => "FpInjectL",
         }
     }
 
@@ -112,7 +168,23 @@ impl CharacterAnimation {
             | Self::CultAttack
             | Self::CultNotice
             | Self::Pour
-            | Self::Stagger => 1,
+            | Self::Stagger
+            | Self::HoldR
+            | Self::HoldL
+            | Self::Punch
+            | Self::Splash
+            | Self::Inject
+            | Self::FpHoldR
+            | Self::FpHoldL
+            | Self::FpPunch
+            | Self::FpSplash
+            | Self::FpInject
+            | Self::PunchL
+            | Self::SplashL
+            | Self::InjectL
+            | Self::FpPunchL
+            | Self::FpSplashL
+            | Self::FpInjectL => 1,
             Self::Shiver
             | Self::WalkShiver
             | Self::Suspicious
@@ -164,6 +236,150 @@ impl CharacterAnimation {
             Self::Unsteady | Self::WalkDrunk => Some(StatusKind::Drunk),
             _ => None,
         }
+    }
+}
+
+/// The hold layer's mask groups. A target in no group is never masked, so the
+/// rest of the body needs a group of its own for a hold to leave it alone.
+const RIGHT_ARM: u32 = 0;
+const LEFT_ARM: u32 = 1;
+const BODY: u32 = 2;
+const ARM_BONES: [&str; 5] = ["clavicle", "upper_arm", "forearm", "wrist", "hand"];
+
+fn mask_group(joint: &str) -> u32 {
+    match joint.rsplit_once('.') {
+        Some((bone, "R")) if ARM_BONES.contains(&bone) => RIGHT_ARM,
+        Some((bone, "L")) if ARM_BONES.contains(&bone) => LEFT_ARM,
+        _ => BODY,
+    }
+}
+
+/// What each hold clip may touch: its own arm, and nothing else. Played at a
+/// heavy weight beside the main clip, a hold then wins that arm outright —
+/// blending normalises weights — and never reaches the walking legs.
+const HOLD_NODES: [(CharacterAnimation, u32); 4] = [
+    (CharacterAnimation::HoldR, RIGHT_ARM),
+    (CharacterAnimation::HoldL, LEFT_ARM),
+    (CharacterAnimation::FpHoldR, RIGHT_ARM),
+    (CharacterAnimation::FpHoldL, LEFT_ARM),
+];
+
+/// Every joint under the rig's root, named the way `bevy_gltf` names an
+/// animation target: the path of node names down from the animation root.
+fn rig_targets(gltf: &Gltf, nodes: &Assets<GltfNode>) -> Vec<(AnimationTargetId, u32)> {
+    let Some(root) = gltf
+        .named_nodes
+        .get("CharacterRig")
+        .and_then(|root| nodes.get(root))
+    else {
+        return Vec::new();
+    };
+    let mut targets = Vec::new();
+    let mut open = vec![(root, vec![Name::new(root.name.clone())])];
+    while let Some((node, path)) = open.pop() {
+        targets.push((
+            AnimationTargetId::from_names(path.iter()),
+            mask_group(&node.name),
+        ));
+        for child in node.children.iter().filter_map(|child| nodes.get(child)) {
+            let mut path = path.clone();
+            path.push(Name::new(child.name.clone()));
+            open.push((child, path));
+        }
+    }
+    targets
+}
+
+/// How hard a hold clip leans on its arm. Blending normalises weights, so a
+/// hold this much heavier than the one main clip all but owns the arm.
+const HOLD_WEIGHT: f32 = 25.0;
+/// Weight per second: a hold eases in and out over a fifth of a second.
+const HOLD_EASE: f32 = HOLD_WEIGHT * 5.0;
+
+impl CharacterAnimation {
+    /// The arm a one-off gesture uses, `0` right and `1` left, which lets go
+    /// of its hold for it while the other keeps its grip. Only punch, splash
+    /// and inject come in both hands; every other gesture is right-handed.
+    fn acting_arm(self) -> Option<usize> {
+        match self {
+            Self::PunchL
+            | Self::SplashL
+            | Self::InjectL
+            | Self::FpPunchL
+            | Self::FpSplashL
+            | Self::FpInjectL => Some(1),
+            Self::Apply
+            | Self::Charge
+            | Self::CultAttack
+            | Self::CultNotice
+            | Self::Pour
+            | Self::Stagger
+            | Self::Punch
+            | Self::Splash
+            | Self::Inject
+            | Self::FpPunch
+            | Self::FpSplash
+            | Self::FpInject => Some(0),
+            _ => None,
+        }
+    }
+}
+
+/// Which of `owner`'s hands hold something, `[right, left]`. An item held
+/// with no slot yet — mid-pickup, or in a crew member's arms — is in the
+/// right, the same guess `stagecraft::animate_items` makes.
+pub(crate) fn hands_full<'a>(
+    owner: Entity,
+    held: impl IntoIterator<
+        Item = (
+            &'a crate::containers::HeldBy,
+            Option<&'a crate::containers::InventorySlot>,
+        ),
+    >,
+) -> [bool; 2] {
+    let mut full = [false; 2];
+    for (holder, slot) in held {
+        if holder.0 != owner {
+            continue;
+        }
+        match slot.and_then(|slot| slot.slot.hand()) {
+            Some(crate::containers::Hand::Left) => full[1] = true,
+            _ => full[0] = true,
+        }
+    }
+    full
+}
+
+/// Keeps both hold clips running beside the main clip, each easing up to full
+/// weight while its hand is full and the body is free to hold it, and down to
+/// nothing otherwise. `holds` is `[right, left]`: the third-person pair for a
+/// body, the `Fp` pair for the first-person viewmodel.
+pub(crate) fn drive_holds(
+    player: &mut AnimationPlayer,
+    nodes: &CharacterNodes,
+    holds: [CharacterAnimation; 2],
+    full: [bool; 2],
+    main: CharacterAnimation,
+    dt: f32,
+) {
+    let free = !matches!(
+        main,
+        CharacterAnimation::Collapsed | CharacterAnimation::Sitting
+    );
+    for (arm, clip) in holds.into_iter().enumerate() {
+        let holding = full[arm] && free && main.acting_arm() != Some(arm);
+        let target = if holding { HOLD_WEIGHT } else { 0.0 };
+        let node = nodes[clip as usize];
+        if !player.is_playing_animation(node) {
+            // A freshly started clip weighs 1.0; from nothing, it eases in.
+            player.play(node).repeat().set_weight(0.0);
+        }
+        let Some(active) = player.animation_mut(node) else {
+            continue;
+        };
+        let step = HOLD_EASE * dt;
+        let weight = active.weight() + (target - active.weight()).clamp(-step, step);
+        active.set_weight(weight);
     }
 }
 
@@ -253,6 +469,7 @@ fn finish_character_graphs(
     mut commands: Commands,
     server: Res<AssetServer>,
     gltfs: Res<Assets<Gltf>>,
+    gltf_nodes: Res<Assets<GltfNode>>,
     mut graphs: ResMut<Assets<AnimationGraph>>,
     pending: Query<(Entity, &PendingCharacterGraph)>,
 ) {
@@ -281,7 +498,22 @@ fn finish_character_graphs(
         });
         if let Some(mut graph) = graphs.get_mut(&pending.graph) {
             let mild = CharacterAnimation::ALL.map(|animation| mild_clip(animation, &sources));
-            *graph = AnimationGraph::from_clips(clips.into_iter().chain(mild)).0;
+            let (mut built, nodes) = AnimationGraph::from_clips(clips.into_iter().chain(mild));
+            let targets = sources[0].map_or_else(Vec::new, |gltf| rig_targets(gltf, &gltf_nodes));
+            if !targets.iter().any(|(_, group)| *group == RIGHT_ARM) {
+                warn!(
+                    "No arm joints under CharacterRig in {:?}; held items will not raise an arm",
+                    pending.sources[0].path()
+                );
+            }
+            for (target, group) in targets {
+                built.add_target_to_mask_group(target, group);
+            }
+            for (hold, arm) in HOLD_NODES {
+                let everything: AnimationMask = (1 << RIGHT_ARM) | (1 << LEFT_ARM) | (1 << BODY);
+                built[nodes[hold as usize]].mask = everything & !(1 << arm);
+            }
+            *graph = built;
         }
         commands.entity(entity).despawn();
     }
@@ -529,6 +761,80 @@ pub(crate) fn symptom_start_time(actor: Entity, animation: CharacterAnimation) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hold_owns_one_arm_eases_in_and_lets_go_when_it_must() {
+        assert_eq!(mask_group("upper_arm.R"), RIGHT_ARM);
+        assert_eq!(mask_group("hand.L"), LEFT_ARM);
+        assert_eq!(mask_group("chest"), BODY);
+        assert_eq!(mask_group("thigh.R"), BODY, "legs keep walking");
+
+        let (_, nodes) = AnimationGraph::from_clips(
+            (0..CharacterAnimation::COUNT * 2).map(|_| Handle::<AnimationClip>::default()),
+        );
+        let nodes: CharacterNodes = nodes.try_into().unwrap();
+        let mut player = AnimationPlayer::default();
+        let holds = [CharacterAnimation::HoldR, CharacterAnimation::HoldL];
+        let weight = |player: &AnimationPlayer, clip: CharacterAnimation| {
+            player.animation(nodes[clip as usize]).unwrap().weight()
+        };
+
+        drive_holds(
+            &mut player,
+            &nodes,
+            holds,
+            [true, true],
+            CharacterAnimation::Walk,
+            0.1,
+        );
+        let eased = weight(&player, CharacterAnimation::HoldR);
+        assert!(eased > 0.0 && eased < HOLD_WEIGHT, "eases in: {eased}");
+        drive_holds(
+            &mut player,
+            &nodes,
+            holds,
+            [true, true],
+            CharacterAnimation::Walk,
+            1.0,
+        );
+        assert_eq!(weight(&player, CharacterAnimation::HoldR), HOLD_WEIGHT);
+
+        // Only the punching arm lets go; the other keeps its grip.
+        drive_holds(
+            &mut player,
+            &nodes,
+            holds,
+            [true, true],
+            CharacterAnimation::Punch,
+            1.0,
+        );
+        assert_eq!(weight(&player, CharacterAnimation::HoldR), 0.0);
+        assert_eq!(weight(&player, CharacterAnimation::HoldL), HOLD_WEIGHT);
+        drive_holds(
+            &mut player,
+            &nodes,
+            holds,
+            [true, true],
+            CharacterAnimation::PunchL,
+            1.0,
+        );
+        assert_eq!(weight(&player, CharacterAnimation::HoldR), HOLD_WEIGHT);
+        assert_eq!(weight(&player, CharacterAnimation::HoldL), 0.0);
+
+        drive_holds(
+            &mut player,
+            &nodes,
+            holds,
+            [true, true],
+            CharacterAnimation::Collapsed,
+            1.0,
+        );
+        assert_eq!(
+            weight(&player, CharacterAnimation::HoldL),
+            0.0,
+            "nobody holds a pose on the floor"
+        );
+    }
 
     fn blood(status: StatusKind, intensity: f32) -> Bloodstream {
         let mut blood = Bloodstream::default();

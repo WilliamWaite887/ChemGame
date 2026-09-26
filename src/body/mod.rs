@@ -658,6 +658,15 @@ fn handle_apply_held(
                     });
                     if let Ok(transform) = transforms.get(target) {
                         emit_world_sfx(&mut sounds, Sfx::Splash, transform.translation);
+                        crate::stagecraft::action(
+                            &mut commands,
+                            crate::stagecraft::ActionCue {
+                                actor: player,
+                                item: Some(held_entity),
+                                kind: crate::stagecraft::ActionKind::Splash.with_hand(request.hand),
+                                target: transform.translation,
+                            },
+                        );
                     }
                     continue;
                 }
@@ -774,7 +783,7 @@ fn handle_apply_held(
                 crate::stagecraft::ActionCue {
                     actor: player,
                     item: Some(held_entity),
-                    kind: crate::stagecraft::ActionKind::Apply,
+                    kind: crate::stagecraft::ActionKind::Inject.with_hand(request.hand),
                     target: transform.translation,
                 },
             );

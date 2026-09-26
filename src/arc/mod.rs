@@ -245,6 +245,44 @@ pub struct CampaignArc {
     /// because the wire format is positional.
     #[serde(default)]
     pub exposed: Vec<String>,
+    /// Who owns this arc's pressure and ending. Last field, because the wire
+    /// format is positional; old saves read as [`ArcLifecycle::Legacy`].
+    #[serde(default)]
+    pub lifecycle: ArcLifecycle,
+}
+
+/// Whether the shared spine or the antagonist's own module ends this arc.
+///
+/// A replacement module (`docs/antagonist-expansion-plan.md`) resolves its arc
+/// from physical events, so the generic plot threshold must neither arm the old
+/// showdown nor resolve it, and the old counter-track must not run beside it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArcLifecycle {
+    /// Plot threshold, generic showdown and counter-track, as before.
+    #[default]
+    Legacy,
+    /// The antagonist's own module writes the outcome through [`finish`].
+    Module,
+}
+
+/// Replacement arcs that exist but have not passed their playtest gate. Only
+/// the debug antagonist test save can force one; random selection still gets
+/// the legacy arc.
+const REPLACEMENTS_IN_DEVELOPMENT: &[AntagId] = &[AntagId::Spy];
+
+/// Replacement arcs accepted for ordinary chemist careers.
+const REPLACEMENTS_READY: &[AntagId] = &[];
+
+/// Which lifecycle a new arc gets. Antagonist mode keeps its current
+/// behaviour until it is migrated separately.
+fn lifecycle_for(antag: AntagId, mode: Mode, forced: bool) -> ArcLifecycle {
+    let replaced = REPLACEMENTS_READY.contains(&antag)
+        || (forced && REPLACEMENTS_IN_DEVELOPMENT.contains(&antag));
+    if mode == Mode::Chemist && replaced {
+        ArcLifecycle::Module
+    } else {
+        ArcLifecycle::Legacy
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -360,6 +398,7 @@ impl<'de> Deserialize<'de> for CampaignRoster {
                 thwarting_recorded: compat.thwarting_recorded,
                 history: compat.history,
                 exposed: Vec::new(),
+                lifecycle: ArcLifecycle::Legacy,
             }],
             max_active: 1,
             cult_aftermath: compat.cult_aftermath,
@@ -390,6 +429,11 @@ impl CampaignArc {
     /// antagonist's showdown scales off this, so it is the one count.
     pub fn resolved_objectives(&self) -> usize {
         self.objectives.iter().filter(|done| **done).count()
+    }
+
+    /// Whether a replacement module, not the shared spine, ends this arc.
+    pub fn module_owned(&self) -> bool {
+        self.lifecycle == ArcLifecycle::Module
     }
 
     /// Grows both parallel vectors to at least `len` slots, never shrinking.
@@ -430,6 +474,7 @@ impl CampaignRoster {
                 thwarting_recorded: false,
                 history: Vec::new(),
                 exposed: Vec::new(),
+                lifecycle: ArcLifecycle::Legacy,
             }],
             max_active: 1,
             cult_aftermath: default(),
@@ -740,11 +785,15 @@ fn assign_campaign(
         .antagonist(antag)
         .map(|def| def.counter_steps.len())
         .unwrap_or(0);
-    commands.insert_resource(Campaign::new(antag, mode, steps));
+    let forced = choice.is_some_and(|c| c.antag.is_some());
+    let mut campaign = Campaign::new(antag, mode, steps);
+    campaign.lifecycle = lifecycle_for(antag, mode, forced);
+    let lifecycle = campaign.lifecycle;
+    commands.insert_resource(campaign);
     // Logged, not aired: the radio must not know this yet. It goes to the
     // console because a developer needs to be able to see what a save rolled
     // without opening the save file.
-    info!("campaign: {:?} ({:?} run)", antag, mode);
+    info!("campaign: {:?} ({:?} run, {:?})", antag, mode, lifecycle);
 }
 
 /// How long a resolved campaign sits quiet before a fresh one rolls in.
@@ -806,6 +855,9 @@ fn reroll_campaign(
     campaign.cult_aftermath = aftermath;
     campaign.id = next_id;
     campaign.history = history;
+    // A re-roll is never forced, so an in-development replacement is not
+    // carried into the career's next arc.
+    campaign.lifecycle = lifecycle_for(antag, mode, false);
     *cooldown = None;
 
     info!("campaign re-rolled: {:?} ({:?} run)", antag, mode);
@@ -922,7 +974,7 @@ fn apply_counter_report(
         }
     };
     *campaign.countered.get_mut(index)? = true;
-    if def.counter_role == CounterTrackRole::DepartmentVictory {
+    if def.counter_role == CounterTrackRole::DepartmentVictory && !campaign.module_owned() {
         campaign.plot = (campaign.plot + script.plot_per_counter_step).clamp(0, PLOT_MAX);
     }
     Some((
@@ -1000,6 +1052,11 @@ fn generate_counter_orders(
     // The track only exists once the station has worked out enough to know
     // what to ask for, and stops the moment the arc is over either way.
     if campaign.reveal < Reveal::Suspected || campaign.outcome.is_some() {
+        return;
+    }
+    // A replacement module asks for its own support; the legacy steps' prose
+    // describes a storyline that no longer runs.
+    if campaign.module_owned() {
         return;
     }
     // Never two at once — the track is a sequence, not a queue.
@@ -1163,6 +1220,10 @@ fn update_reveal(
         Reveal::Named => return,
     };
     campaign.reveal = next;
+    // A replacement module airs its own world-driven lines.
+    if campaign.module_owned() {
+        return;
+    }
 
     // The reveal itself climbs whether or not the antagonist is authored —
     // same reasoning as `advance_plot`'s: a missing entry in `station.arc.ron`
@@ -1213,6 +1274,10 @@ fn resolve_campaign(
         return;
     }
 
+    // Only a replacement module's validated physical outcome ends its arc.
+    if campaign.module_owned() {
+        return;
+    }
     let Some(def) = script.antagonist(campaign.antag) else {
         return;
     };
@@ -1238,6 +1303,18 @@ pub fn finish(
     outcome: ArcOutcome,
     radio: &mut RadioLog,
 ) {
+    finish_with_line(script, campaign, outcome, radio, None);
+}
+
+/// [`finish`], airing a replacement module's own closing line instead of the
+/// legacy one when it has one.
+pub fn finish_with_line(
+    script: &ArcScript,
+    campaign: &mut Campaign,
+    outcome: ArcOutcome,
+    radio: &mut RadioLog,
+    line: Option<&str>,
+) {
     if campaign.outcome.is_some() {
         return;
     }
@@ -1252,10 +1329,10 @@ pub fn finish(
         return;
     };
     let won = campaign.player_won().unwrap_or(false);
-    let text = if outcome == ArcOutcome::PlotSucceeded {
-        def.victory_line.clone()
-    } else {
-        def.thwarted_line.clone()
+    let text = match line {
+        Some(line) => line.to_string(),
+        None if outcome == ArcOutcome::PlotSucceeded => def.victory_line.clone(),
+        None => def.thwarted_line.clone(),
     };
     let entry = RadioEntry::new(crate::radio::RadioChannel::Bridge, text)
         .speaker("Duty Officer")
@@ -2316,5 +2393,123 @@ mod tests {
             assert_eq!(AntagId::from_key(id.key()), Some(id));
         }
         assert_eq!(AntagId::from_key("Nobody"), None);
+    }
+
+    // -- replacement lifecycle ---------------------------------------------
+
+    fn module_owned_app(antag: AntagId) -> App {
+        let mut app = arc_app(antag);
+        app.world_mut().resource_mut::<Campaign>().lifecycle = ArcLifecycle::Module;
+        app
+    }
+
+    #[test]
+    fn only_a_forced_chemist_run_enters_an_unfinished_replacement() {
+        assert_eq!(
+            lifecycle_for(AntagId::Spy, Mode::Chemist, true),
+            ArcLifecycle::Module
+        );
+        assert_eq!(
+            lifecycle_for(AntagId::Spy, Mode::Chemist, false),
+            ArcLifecycle::Legacy,
+            "ordinary selection must not enter an incomplete replacement"
+        );
+        assert_eq!(
+            lifecycle_for(AntagId::Spy, Mode::Antagonist, true),
+            ArcLifecycle::Legacy,
+            "antagonist mode keeps its current behaviour"
+        );
+        assert_eq!(
+            lifecycle_for(AntagId::Cult, Mode::Chemist, true),
+            ArcLifecycle::Legacy
+        );
+    }
+
+    #[test]
+    fn a_forced_test_save_gets_the_replacement_lifecycle() {
+        let mut app = App::new();
+        app.insert_resource(threat::Authored(script()))
+            .init_resource::<ThwartedAntags>()
+            .insert_resource(CampaignChoice {
+                mode: Mode::Chemist,
+                antag: Some(AntagId::Spy),
+            })
+            .add_systems(Update, assign_campaign);
+        app.update();
+        assert!(app.world().resource::<Campaign>().module_owned());
+    }
+
+    #[test]
+    fn a_re_roll_never_carries_an_unfinished_replacement_forward() {
+        let mut app = module_owned_app(AntagId::Spy);
+        app.world_mut().resource_mut::<Campaign>().outcome = Some(ArcOutcome::StoppedDirectly);
+        app.update();
+        advance(&mut app, REROLL_COOLDOWN_SECONDS + 1.0);
+        let campaign = app.world().resource::<Campaign>();
+        assert_eq!(campaign.id, CampaignId(2));
+        assert_eq!(campaign.lifecycle, ArcLifecycle::Legacy);
+    }
+
+    #[test]
+    fn plot_maximum_cannot_end_a_module_owned_arc() {
+        let mut app = module_owned_app(AntagId::Spy);
+        app.world_mut().resource_mut::<Campaign>().plot = PLOT_MAX;
+        app.update();
+        assert_eq!(app.world().resource::<Campaign>().outcome, None);
+    }
+
+    #[test]
+    fn department_support_cannot_end_a_module_owned_arc() {
+        let mut app = module_owned_app(AntagId::Spy);
+        app.world_mut().resource_mut::<Campaign>().plot = 40;
+        for flag in app
+            .world_mut()
+            .resource_mut::<Campaign>()
+            .countered
+            .iter_mut()
+        {
+            *flag = true;
+        }
+        resolve(&mut app, "Security", OrderKind::Counter, Outcome::Success);
+        let campaign = app.world().resource::<Campaign>();
+        assert_eq!(campaign.outcome, None);
+        assert!(campaign.plot >= 40, "support must not also cut the plot");
+    }
+
+    #[test]
+    fn a_module_owned_arc_climbs_the_reveal_without_legacy_lines() {
+        let mut app = module_owned_app(AntagId::Spy);
+        let named_at = app.world().resource::<Script>().named_at;
+        app.world_mut().resource_mut::<Campaign>().plot = named_at;
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<Campaign>().reveal, Reveal::Named);
+        assert!(app.world().resource::<RadioLog>().entries.is_empty());
+    }
+
+    #[test]
+    fn a_module_owned_arc_gets_no_legacy_counter_requests() {
+        let mut app = counter_app(AntagId::Spy);
+        app.world_mut().resource_mut::<Campaign>().lifecycle = ArcLifecycle::Module;
+        open_the_track(&mut app);
+        advance(&mut app, 600.0);
+        let mut orders = app.world_mut().query::<&crate::orders::CounterOrder>();
+        assert_eq!(orders.iter(app.world()).count(), 0);
+    }
+
+    #[test]
+    fn the_lifecycle_survives_the_wire_and_old_saves_read_as_legacy() {
+        let mut campaign = Campaign::new(AntagId::Spy, Mode::Chemist, 2);
+        campaign.lifecycle = ArcLifecycle::Module;
+        let bytes = postcard::to_allocvec(&campaign).unwrap();
+        let roster: CampaignRoster = postcard::from_bytes(&bytes).unwrap();
+        assert!(roster.module_owned());
+
+        let text = ron::to_string(&Campaign::new(AntagId::Spy, Mode::Chemist, 2))
+            .unwrap()
+            .replace(",lifecycle:Legacy", "");
+        assert!(!text.contains("lifecycle"));
+        let old: CampaignRoster = ron::from_str(&text).unwrap();
+        assert!(!old.module_owned());
     }
 }

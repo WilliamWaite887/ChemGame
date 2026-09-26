@@ -769,6 +769,10 @@ pub enum NpcRequisitionKind {
     /// his glassware flavor — rather than Lindqvist, so the two Engineering
     /// items stay the pricier, more deliberate purchase.
     SatoWaterGun,
+    /// A melee weapon from Engineering's own tool board.
+    LindqvistWrench,
+    /// Security's only sale: a baton, off the Warden's own trust.
+    BexBaton,
 }
 
 impl NpcRequisitionKind {
@@ -780,7 +784,9 @@ impl NpcRequisitionKind {
             NpcRequisitionKind::SatoPack(_) | NpcRequisitionKind::SatoWaterGun => "Miner Sato",
             NpcRequisitionKind::LindqvistOverclock
             | NpcRequisitionKind::LindqvistSyringeGun
-            | NpcRequisitionKind::LindqvistPressureSprayer => "Tech Lindqvist",
+            | NpcRequisitionKind::LindqvistPressureSprayer
+            | NpcRequisitionKind::LindqvistWrench => "Tech Lindqvist",
+            NpcRequisitionKind::BexBaton => crate::social::BEX,
         }
     }
 }
@@ -798,6 +804,9 @@ pub(crate) const OVERCLOCK_COST: i32 = 5;
 pub(crate) const SYRINGE_GUN_COST: i32 = 10;
 pub(crate) const PRESSURE_SPRAYER_COST: i32 = 6;
 pub(crate) const WATER_GUN_COST: i32 = 2;
+/// The melee weapons, on the same scale. First pass, not playtested.
+pub(crate) const WRENCH_COST: i32 = 4;
+pub(crate) const BATON_COST: i32 = 6;
 
 /// Books a purchase from one NPC's own shop, or does nothing at all — the
 /// individual-standing sibling of [`apply_requisition`], with the same
@@ -880,6 +889,26 @@ pub fn apply_npc_requisition(
         NpcRequisitionKind::SatoWaterGun => {
             shift.spend_npc_goodwill(owner, WATER_GUN_COST);
             spawn_purchased_item(commands, ContainerKind::WaterGun, delivery_station, 0.6);
+            true
+        }
+        NpcRequisitionKind::LindqvistWrench => {
+            shift.spend_npc_goodwill(owner, WRENCH_COST);
+            crate::combat::spawn_melee_weapon(
+                commands,
+                crate::combat::MeleeKind::Wrench,
+                delivery_station,
+                0.3,
+            );
+            true
+        }
+        NpcRequisitionKind::BexBaton => {
+            shift.spend_npc_goodwill(owner, BATON_COST);
+            crate::combat::spawn_melee_weapon(
+                commands,
+                crate::combat::MeleeKind::Baton,
+                delivery_station,
+                0.3,
+            );
             true
         }
     }
@@ -1474,6 +1503,9 @@ struct ProgressSave {
     /// fresh one, instead of resuming a career against a Cult it never met.
     #[serde(default)]
     campaign: Option<crate::arc::Campaign>,
+    /// The replacement Spy arc's private operation. See `spy::SpyState`.
+    #[serde(default)]
+    spy_operation: Option<crate::spy::SpyOperation>,
     /// Who on the station has a habit. A career fact like the rest of this
     /// file: an addict is a person who remembers you, and forgetting them
     /// between sessions would quietly delete the only reason dealing pays.
@@ -1790,6 +1822,9 @@ fn load_progress(
     if let Some(ledger) = covert.allegiance.as_mut() {
         **ledger = save.allegiance.clone();
     }
+    if let Some(spy) = covert.spy.as_mut() {
+        spy.0 = save.spy_operation.clone();
+    }
     if let Some(progress) = covert.progress.as_mut() {
         progress.refusals = save.botanist_refusals;
         progress.supplied = save.botanist_supplied;
@@ -1880,6 +1915,8 @@ pub struct CovertPersistence<'w> {
     pub supplies: Option<ResMut<'w, crate::utility_ai::DepartmentSupplies>>,
     /// Who has secretly turned. Same ceiling; a reload must not free them.
     pub allegiance: Option<ResMut<'w, crate::allegiance::AllegianceLedger>>,
+    /// The Spy's private operation. Same ceiling; a reload must not refill it.
+    pub spy: Option<ResMut<'w, crate::spy::SpyState>>,
 }
 
 /// Maps a holder entity to the crew name custody is saved under, and back.
@@ -1965,6 +2002,7 @@ fn persist_progress(
         quack_progress: quack_progress.map(|p| p.0).unwrap_or(0),
         bent_guard_progress: bent_guard_progress.map(|p| p.0).unwrap_or(0),
         campaign: campaign.map(|c| c.clone()),
+        spy_operation: covert.spy.as_ref().and_then(|spy| spy.0.clone()),
         addictions: addictions.clone(),
         estranged: estranged.map(|e| e.0.clone()).unwrap_or_default(),
         defeated_count: shift.defeated_count,
@@ -2906,6 +2944,37 @@ mod tests {
                     .iter(world)
                     .any(|container| container.kind == spawned_kind),
                 "buying {spawned_kind:?} from {seller} should spawn one"
+            );
+        }
+    }
+
+    #[test]
+    fn each_melee_weapon_is_bought_from_the_right_seller_at_the_right_price() {
+        use crate::combat::{MeleeKind, MeleeWeapon};
+        let cases = [
+            (
+                NpcRequisitionKind::LindqvistWrench,
+                "Tech Lindqvist",
+                WRENCH_COST,
+                MeleeKind::Wrench,
+            ),
+            (
+                NpcRequisitionKind::BexBaton,
+                crate::social::BEX,
+                BATON_COST,
+                MeleeKind::Baton,
+            ),
+        ];
+        for (kind, seller, cost, weapon) in cases {
+            let (mut app, board) = with_npc_standing(seller, cost);
+            npc_requisition(&mut app, board, kind);
+
+            assert_eq!(app.world().resource::<Shift>().npc_standing(seller), 0);
+            let world = app.world_mut();
+            let mut query = world.query::<&MeleeWeapon>();
+            assert!(
+                query.iter(world).any(|bought| bought.0 == weapon),
+                "buying {weapon:?} from {seller} should spawn one"
             );
         }
     }

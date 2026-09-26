@@ -172,6 +172,7 @@ type Items<'w, 's> = Query<
         Option<&'static crate::rogue_security::Deterrent>,
         Option<&'static crate::machines::Overclock>,
         Option<&'static crate::social::SocialParcel>,
+        Option<&'static crate::combat::MeleeWeapon>,
     ),
 >;
 
@@ -207,7 +208,17 @@ fn draw(
     let description = inspected
         .and_then(|e| items.get(e).ok())
         .map(
-            |(label, container, interactable, report, produce, deterrent, overclock, parcel)| {
+            |(
+                label,
+                container,
+                interactable,
+                report,
+                produce,
+                deterrent,
+                overclock,
+                parcel,
+                weapon,
+            )| {
                 if let Some(description) =
                     chemical_or_document_description(label, container, report)
                 {
@@ -238,6 +249,9 @@ fn draw(
                         "Overclock cartridge\n\nAccelerates compatible equipment.\n{} charges",
                         tool.charges
                     );
+                }
+                if let Some(weapon) = weapon {
+                    return format!("{}\n\n{}", weapon.0.label(), weapon.0.description());
                 }
                 if let Some(parcel) = parcel {
                     return format!(

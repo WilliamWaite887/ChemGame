@@ -24,7 +24,7 @@ use crate::containers::{
 #[cfg(test)]
 use crate::containers::Hand;
 use crate::interaction::{
-    InteractRequested, Interactable, InteractionMode, LeaveMachineRequested, MachineOpened,
+    InteractRequested, InteractionMode, LeaveMachineRequested, MachineOpened,
 };
 use crate::knowledge::Knowledge;
 use crate::lab::{DeliveryStation, Solid};
@@ -392,16 +392,18 @@ fn dress_overclock(
     added: Query<Entity, Added<Overclock>>,
 ) {
     for entity in &added {
-        commands.entity(entity).insert((
-            Mesh3d(meshes.add(Cuboid::new(0.09, 0.06, 0.16))),
-            MeshMaterial3d(materials.add(StandardMaterial {
+        crate::containers::dress_item_visual(
+            &mut commands,
+            entity,
+            meshes.add(Cuboid::new(0.09, 0.06, 0.16)),
+            materials.add(StandardMaterial {
                 base_color: Color::srgb(0.85, 0.55, 0.10),
                 perceptual_roughness: 0.3,
                 metallic: 0.7,
                 ..default()
-            })),
-            Interactable::new("Thermal overclock coil"),
-        ));
+            }),
+            "Thermal overclock coil",
+        );
     }
 }
 
@@ -759,7 +761,9 @@ fn handle_machine_interact(
     chemists: Query<(Entity, &Chemist)>,
     active: Query<&ActiveHand>,
     inventory: Query<(Entity, &InventorySlot)>,
-    produce: Query<&Produce>,
+    // One query for both questions, not two: this system is at Bevy's
+    // sixteen-parameter limit.
+    carried: Query<(Option<&Produce>, Has<Container>)>,
     slotted: Query<(Entity, &InSlot)>,
     slotted_b: Query<(Entity, &InSlotB)>,
     slotted_c: Query<(Entity, &InSlotC)>,
@@ -826,7 +830,7 @@ fn handle_machine_interact(
         // parked in the machine, so the hopper is a list of kinds and nothing
         // has to track entities the player can no longer reach.
         if let Some(item) = carrying {
-            if let Ok(kind) = produce.get(item) {
+            if let Ok((Some(kind), _)) = carried.get(item) {
                 if let Ok(mut hopper) = hoppers.get_mut(request.target) {
                     hopper.0.push(kind.0);
                     commands.entity(item).despawn();
@@ -835,7 +839,9 @@ fn handle_machine_interact(
             }
         }
 
-        let loading = carrying.filter(|item| !produce.contains(*item));
+        // Only a vessel goes in a vessel slot. A wrench, a coil or a report
+        // in hand falls through to opening the panel instead.
+        let loading = carrying.filter(|item| carried.get(*item).is_ok_and(|(_, vessel)| vessel));
 
         // Reserve immediately as the command buffer is deferred: simultaneous
         // interactions must see A, B, then C rather than all choosing A.

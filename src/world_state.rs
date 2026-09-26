@@ -293,6 +293,12 @@ enum ItemSave {
     Overclock {
         charges: u32,
     },
+    MeleeWeapon(crate::combat::MeleeKind),
+    /// The replacement Spy's objective, once loose. The world snapshot is its
+    /// sole owner from then on; `spy::SpyState` only records that it is here.
+    AssayCartridge {
+        campaign: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -760,6 +766,12 @@ fn spawn_item(
         ItemSave::Overclock { charges } => {
             entity.insert(Overclock { charges });
         }
+        ItemSave::MeleeWeapon(kind) => {
+            entity.insert(crate::combat::MeleeWeapon(kind));
+        }
+        ItemSave::AssayCartridge { campaign } => {
+            entity.insert(crate::spy::AssayCartridge { campaign });
+        }
     }
     entity.id()
 }
@@ -802,6 +814,8 @@ type ItemQuery<'w, 's> = Query<
         With<Produce>,
         With<Deterrent>,
         With<Overclock>,
+        With<crate::combat::MeleeWeapon>,
+        With<crate::spy::AssayCartridge>,
         With<SocialParcel>,
         With<EvidenceItem>,
         With<crate::analysis_reports::AnalysisReport>,
@@ -814,6 +828,10 @@ struct SnapshotSource<'w, 's> {
     items: ItemQuery<'w, 's>,
     slot_c: Query<'w, 's, &'static InSlotC>,
     reports: Query<'w, 's, &'static crate::analysis_reports::AnalysisReport>,
+    // Beside `items` rather than in it: that tuple is at Bevy's 15-element
+    // limit.
+    weapons: Query<'w, 's, &'static crate::combat::MeleeWeapon>,
+    cartridges: Query<'w, 's, &'static crate::spy::AssayCartridge>,
     samples: Query<'w, 's, &'static crate::analysis_reports::SampleId>,
     case_samples: Query<'w, 's, &'static crate::security_case::CaseSample>,
     custody: Query<'w, 's, &'static crate::security_case::CaseCustody>,
@@ -922,6 +940,22 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
             .ok()
             .cloned()
             .map(ItemSave::Report)
+            .or_else(|| {
+                source
+                    .weapons
+                    .get(_entity)
+                    .ok()
+                    .map(|weapon| ItemSave::MeleeWeapon(weapon.0))
+            })
+            .or_else(|| {
+                source
+                    .cartridges
+                    .get(_entity)
+                    .ok()
+                    .map(|cartridge| ItemSave::AssayCartridge {
+                        campaign: cartridge.campaign,
+                    })
+            })
             .or_else(|| {
                 item_save(
                     container, produce, deterrent, overclock, label, parcel, payload, evidence, db,
@@ -1307,6 +1341,35 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn a_melee_weapon_survives_save_and_restore() {
+        let saved = vec![PlacedItemSave {
+            transform: TransformSave::from_transform(&Transform::default()),
+            placement: PlacementSave::World,
+            item: ItemSave::MeleeWeapon(crate::combat::MeleeKind::Wrench),
+        }];
+        let mut world = World::new();
+        world.insert_resource(db());
+        world.insert_resource(PendingWorldState {
+            placed: saved.clone(),
+            ..default()
+        });
+        world.run_system_once(restore_placed_items).unwrap();
+        assert_eq!(
+            world
+                .query::<&crate::combat::MeleeWeapon>()
+                .single(&world)
+                .unwrap()
+                .0,
+            crate::combat::MeleeKind::Wrench
+        );
+
+        world.insert_resource(CachedWorldState::default());
+        world.run_system_once(capture_world_cache).unwrap();
+        let captured = world.resource::<CachedWorldState>().0.as_ref().unwrap();
+        assert_eq!(captured.placed, saved);
     }
 
     /// The bug this covers: quitting used to drop every accepted order and the

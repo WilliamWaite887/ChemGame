@@ -855,6 +855,7 @@ fn update_prompt(
     written: Query<&crate::labels::Label>,
     prompt: Single<&mut Text, With<InteractionPrompt>>,
     pending: Query<&crate::order_intake::AwaitingConversation>,
+    weapons: Query<&crate::combat::MeleeWeapon>,
 ) {
     let mut text = prompt.into_inner();
     let interact = crate::local_input::presentation::binding_label(
@@ -881,9 +882,21 @@ fn update_prompt(
     let message = players
         .iter()
         .find_map(|(player, focus)| {
-            let carrying = active_hand_item(player, &active, &inventory)
-                .and_then(|item| held_containers.get(item).ok());
-            let empty_handed = carrying.is_none();
+            let held = active_hand_item(player, &active, &inventory);
+            let carrying = held.and_then(|item| held_containers.get(item).ok());
+            // Anything in hand, not only a vessel: `speech::handle_talk`
+            // refuses a full hand, so a wrench must not read as "speak to".
+            let empty_handed = held.is_none();
+            // `combat::melee` claims the click whenever nothing chemical does.
+            let blow = focus
+                .target
+                .filter(|target| bodies.contains(*target))
+                .and_then(|_| match held {
+                    None => Some(format!("[{apply}]  punch")),
+                    Some(item) => weapons.get(item).ok().map(|weapon| {
+                        format!("[{apply}]  swing {}", weapon.0.label().to_lowercase())
+                    }),
+                });
             let looking_at = focus.target.and_then(|target| {
                 let label = &interactables.get(target).ok()?.label;
                 if let Ok(waiting) = pending.get(target) {
@@ -983,7 +996,8 @@ fn update_prompt(
                                 })
                             }
                         }
-                    });
+                    })
+                .or(blow);
 
             match (looking_at, carrying) {
                 (Some(target), Some(hand)) => Some(format!("{target}      {hand}")),

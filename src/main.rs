@@ -68,6 +68,7 @@ mod showdown;
 mod smuggler;
 mod social;
 mod speech;
+mod spy;
 mod stagecraft;
 mod textbook;
 mod threat;
@@ -269,7 +270,8 @@ fn main() {
             // The arc's third ending. After `arc`, which owns the meter it
             // arms off, and after `hazards`-adjacent threads since a siege
             // vents through the ordinary smoke pipeline.
-            showdown::ShowdownPlugin,
+            // The first replacement arc; gated on a module-owned Spy campaign.
+            (showdown::ShowdownPlugin, spy::SpyPlugin),
             // Hostile pursuit, shared by the showdown and the Cult.
             combat::CombatPlugin,
         ),

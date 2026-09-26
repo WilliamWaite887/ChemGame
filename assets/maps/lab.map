@@ -8548,3 +8548,27 @@
 "origin" "200 352 0"
 "id" "cleanup"
 }
+// Replacement Syndicate spy operation (src/spy, station.spy.ron). Greybox
+// sites beside existing work spots: the restricted assay locker and its
+// service cover on the Bridge, the extraction relay by Cargo's requisition
+// bay, and the operative's equipment cache in Engineering maintenance.
+{
+"classname" "crisis_spot"
+"origin" "-176 2310 40"
+"id" "spy.locker"
+}
+{
+"classname" "crisis_spot"
+"origin" "-300 2450 40"
+"id" "spy.tamper"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1580 3300 40"
+"id" "spy.transmitter"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1120 3720 40"
+"id" "spy.cache"
+}

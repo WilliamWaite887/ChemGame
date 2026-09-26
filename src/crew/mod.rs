@@ -61,6 +61,9 @@ impl Plugin for CrewPlugin {
         app.init_resource::<Departments>()
             .init_resource::<CrewPosts>()
             .add_message::<ErrandResolved>()
+            // Owned by `utility_ai::reports`; read here to announce a
+            // casualty someone only found later.
+            .add_message::<crate::utility_ai::reports::CasualtyReported>()
             .add_systems(OnEnter(AppState::Playing), load_crew_assets)
             .add_systems(
                 Update,
@@ -89,6 +92,7 @@ impl Plugin for CrewPlugin {
                             .in_set(crate::utility_ai::UtilityAiSet::Navigate)
                             .run_if(crate::session::career_or_trailer_session),
                         handle_crew_collapse.run_if(crate::session::career_session),
+                        announce_found_casualties.run_if(crate::session::career_session),
                     )
                         .chain()
                         .run_if(is_authority)
@@ -1084,6 +1088,10 @@ fn drive_crew_animation(
     postures: Query<&crate::utility_ai::NpcPosture>,
     members: Query<&CrewMember>,
     transforms: Query<&Transform>,
+    held: Query<(
+        &crate::containers::HeldBy,
+        Option<&crate::containers::InventorySlot>,
+    )>,
     mut players: Query<(
         &mut AnimationPlayer,
         &mut AnimationTransitions,
@@ -1190,6 +1198,15 @@ fn drive_crew_animation(
         } else if let Some(active) = player.animation_mut(node) {
             active.set_speed(speed);
         }
+        // A delivered order carried out of the lab is carried, not dangled.
+        crate::character_animation::drive_holds(
+            &mut player,
+            &model.animation_nodes,
+            [CharacterAnimation::HoldR, CharacterAnimation::HoldL],
+            crate::character_animation::hands_full(controller.crew, held.iter()),
+            controller.current,
+            time.delta_secs(),
+        );
     }
 }
 
@@ -1278,12 +1295,17 @@ fn tag_crew_surfaces(
 /// out via `.leave()`.
 ///
 /// Dinged against Medical, same as a chemist's own collapse — it is a medical
-/// mishap regardless of whose lab it happened in.
+/// mishap regardless of whose lab it happened in. But only once Medical could
+/// know: a fall nobody saw is [`UnannouncedCasualty`] until someone finds the
+/// body and reports it ([`announce_found_casualties`]).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn handle_crew_collapse(
     mut commands: Commands,
     mut shift: ResMut<Shift>,
     allegiance: Option<Res<crate::allegiance::AllegianceLedger>>,
     mut radio: ResMut<RadioLog>,
+    areas: Option<Res<crate::lab::WalkableAreas>>,
+    witnesses: Query<(Entity, &Transform, &Body), With<CrewMember>>,
     time: Option<Res<Time>>,
     mut incidents: Option<ResMut<crate::utility_ai::IncidentLedger>>,
     mut incident_created: Option<ResMut<Messages<crate::utility_ai::IncidentCreated>>>,
@@ -1299,7 +1321,7 @@ pub(crate) fn handle_crew_collapse(
             Option<&crate::utility_ai::NpcJobProfile>,
             Option<&mut CrewRoute>,
             Has<crate::utility_ai::UtilityAgent>,
-            Has<CrewCollapseReported>,
+            Option<&CrewCollapseReported>,
         ),
         (
             Or<(Changed<Body>, Changed<Bloodstream>)>,
@@ -1307,10 +1329,12 @@ pub(crate) fn handle_crew_collapse(
         ),
     >,
 ) {
-    for (entity, body, blood, member, transform, profile, route, utility_agent, already_reported) in
-        &mut crew
+    for (entity, body, blood, member, transform, profile, route, utility_agent, reported) in &mut crew
     {
+        let already_reported = reported.is_some();
         let chemically_incapacitated = blood.is_some_and(|blood| blood.0.incapacitated());
+        // Actually on the floor, as opposed to hurt enough for a doctor.
+        let fell = body.0.collapsed || chemically_incapacitated;
         // A visitor still reacts only to a genuine collapse: the non-utility
         // branch below sends them home with `route.leave()`, and a customer who
         // walked out over a burn would be a worse bug than the one being fixed.
@@ -1325,15 +1349,62 @@ pub(crate) fn handle_crew_collapse(
             // hysteresis band so a body wobbling across one value cannot open
             // and close a case on every `Changed<Body>` tick.
             if already_reported && recovered_from_injury(body, blood) {
-                commands.entity(entity).remove::<CrewCollapseReported>();
+                // Got up before anyone found them: nothing left to announce.
+                commands
+                    .entity(entity)
+                    .remove::<CrewCollapseReported>()
+                    .remove::<UnannouncedCasualty>();
             }
             continue;
         }
-        if already_reported
-            || (!utility_agent
-                && route
-                    .as_deref()
-                    .is_some_and(|route| route.phase == CrewPhase::Leaving))
+        // Someone Bound to an antagonist who goes down was a fight the chemist
+        // won, not a colleague they failed. Medical still treats them — the
+        // case below is opened either way — but it is not a mishap.
+        let hostile = allegiance.as_deref().is_some_and(|ledger| {
+            ledger
+                .get(&member.name)
+                .and_then(crate::allegiance::Allegiance::rung)
+                == Some(crate::allegiance::Rung::Bound)
+        });
+        let at = transform.map_or(Vec3::ZERO, |transform| transform.translation);
+        let seen = || {
+            seen_by_crew(
+                areas.as_deref(),
+                entity,
+                at,
+                witnesses
+                    .iter()
+                    .filter(|(_, _, body)| !body.0.collapsed)
+                    .map(|(witness, transform, _)| (witness, transform.translation)),
+            )
+        };
+        if let Some(reported) = reported {
+            // Reported hurt, kept fighting, and now actually down: the case
+            // is open and Medical has already answered for it, so this is only
+            // the fall itself, said in the room and called in if seen.
+            if fell && !reported.fell {
+                commands
+                    .entity(entity)
+                    .insert(CrewCollapseReported { fell: true });
+                if !hostile {
+                    if let Some((line, tone)) = crate::speech::collapse_line(
+                        speech.as_ref().map(|script| &script.0),
+                        member,
+                    ) {
+                        crate::speech::say(&mut commands, entity, line, tone);
+                    }
+                    if seen() {
+                        let room = areas.as_deref().and_then(|areas| areas.room_at(at));
+                        radio.push(casualty_call(&member.name, room, true));
+                    }
+                }
+            }
+            continue;
+        }
+        if !utility_agent
+            && route
+                .as_deref()
+                .is_some_and(|route| route.phase == CrewPhase::Leaving)
         {
             continue;
         }
@@ -1401,43 +1472,116 @@ pub(crate) fn handle_crew_collapse(
                 }
             }
         }
-        // Said in the room, on the way down, before the radio's report of it
-        // reaches anyone. `speech` owns the pool and the picking; this system
-        // owns *when* someone falls over, and there is deliberately only one
-        // query watching for that.
-        // Someone Bound to an antagonist who goes down was a fight the chemist
-        // won, not a colleague they failed. Medical still treats them — the
-        // case above is opened either way — but it is not a mishap.
-        let hostile = allegiance.as_deref().is_some_and(|ledger| {
-            ledger
-                .get(&member.name)
-                .and_then(crate::allegiance::Allegiance::rung)
-                == Some(crate::allegiance::Rung::Bound)
-        });
+        commands.entity(entity).insert(CrewCollapseReported { fell });
         if hostile {
-            commands.entity(entity).insert(CrewCollapseReported);
             continue;
         }
-        if let Some((line, tone)) =
-            crate::speech::collapse_line(speech.as_ref().map(|script| &script.0), member)
-        {
-            crate::speech::say(&mut commands, entity, line, tone);
+        // Said in the room, on the way down, before the radio's report of it
+        // reaches anyone. Only on the way *down*: someone merely hurt is still
+        // on their feet, and may well still be hitting you.
+        if fell {
+            if let Some((line, tone)) =
+                crate::speech::collapse_line(speech.as_ref().map(|script| &script.0), member)
+            {
+                crate::speech::say(&mut commands, entity, line, tone);
+            }
         }
-        shift.adjust(Department::Medical, COLLAPSE_PENALTY);
-        radio.push(
-            RadioEntry::new(
-                crate::radio::RadioChannel::Medical,
-                format!(
-                    "{} just went down in the chem lab. Get them out of there.",
-                    member.name
-                ),
-            )
-            .speaker("Nurse Okonkwo")
-            .negative()
-            .urgent(),
-        );
-        commands.entity(entity).insert(CrewCollapseReported);
+        if seen() {
+            let room = areas.as_deref().and_then(|areas| areas.room_at(at));
+            announce_casualty(&mut shift, &mut radio, &member.name, room, fell);
+        } else {
+            commands.entity(entity).insert(UnannouncedCasualty);
+        }
     }
+}
+
+/// Medical's side of a casualty: the standing it costs and the call it makes.
+fn announce_casualty(
+    shift: &mut Shift,
+    radio: &mut RadioLog,
+    name: &str,
+    room: Option<&str>,
+    fell: bool,
+) {
+    shift.adjust(Department::Medical, COLLAPSE_PENALTY);
+    radio.push(casualty_call(name, room, fell));
+}
+
+/// "Went down" only for someone on the floor. A resident hurt badly enough to
+/// need a doctor is reported at that point, standing, and used to be called
+/// down while still throwing punches.
+fn casualty_call(name: &str, room: Option<&str>, fell: bool) -> RadioEntry {
+    let text = if fell {
+        format!("{name} just went down {}. Get them out of there.", in_room(room))
+    } else {
+        format!("{name} is hurt {}. Someone needs to look at them.", in_room(room))
+    };
+    RadioEntry::new(crate::radio::RadioChannel::Medical, text)
+        .speaker("Nurse Okonkwo")
+        .negative()
+        .urgent()
+}
+
+/// A casualty nobody saw fall. Cleared when a witness report reaches Medical
+/// or when they get up unfound.
+#[derive(Component)]
+pub(crate) struct UnannouncedCasualty;
+
+/// The call [`handle_crew_collapse`] held back, made once somebody walks in,
+/// sees the body and files it — `utility_ai::reports`' spoken report, the same
+/// route that opens the Medical case.
+fn announce_found_casualties(
+    mut commands: Commands,
+    mut reports: MessageReader<crate::utility_ai::reports::CasualtyReported>,
+    mut shift: ResMut<Shift>,
+    mut radio: ResMut<RadioLog>,
+    areas: Option<Res<crate::lab::WalkableAreas>>,
+    unannounced: Query<(&CrewMember, &Body, Option<&Bloodstream>), With<UnannouncedCasualty>>,
+) {
+    let mut announced = HashSet::new();
+    for report in reports.read() {
+        if report.confidence < crate::utility_ai::CONFIDENT_ENOUGH_TO_FILE
+            || !announced.insert(report.subject)
+        {
+            continue;
+        }
+        let Ok((member, body, blood)) = unannounced.get(report.subject) else {
+            continue;
+        };
+        commands.entity(report.subject).remove::<UnannouncedCasualty>();
+        let room = areas.as_deref().and_then(|areas| areas.room_at(report.at));
+        let fell = body.0.collapsed || blood.is_some_and(|blood| blood.0.incapacitated());
+        announce_casualty(&mut shift, &mut radio, &member.name, room, fell);
+    }
+}
+
+/// How far away a crew member can see what happens to someone else, when
+/// they are in the same room.
+const WITNESS_RANGE: f32 = 8.0;
+
+/// Whether anyone in `crew` other than `subject` is close enough, in the same
+/// room, to have seen what happened to them. Shared by a collapse and by
+/// `chem_world::respond_to_unwanted_exposure`, so "a witness" means one thing.
+/// No map, or standing in a doorway, sees nothing.
+pub(crate) fn seen_by_crew(
+    areas: Option<&crate::lab::WalkableAreas>,
+    subject: Entity,
+    at: Vec3,
+    crew: impl IntoIterator<Item = (Entity, Vec3)>,
+) -> bool {
+    let Some((areas, room)) = areas.and_then(|areas| Some((areas, areas.room_at(at)?))) else {
+        return false;
+    };
+    crew.into_iter().any(|(witness, position)| {
+        witness != subject
+            && Vec2::new(position.x - at.x, position.z - at.z).length() <= WITNESS_RANGE
+            && areas.room_at(position) == Some(room)
+    })
+}
+
+/// "in Security", for a radio line about somewhere on the station.
+pub(crate) fn in_room(room: Option<&str>) -> String {
+    room.map_or_else(|| "in a doorway".to_string(), |room| format!("in {room}"))
 }
 
 /// Damage worth a doctor, whether or not the body has hit the floor.
@@ -1516,7 +1660,11 @@ pub(crate) fn utility_casualty_severity(body: &Body) -> crate::utility_ai::Norma
 /// Suppresses repeated collapse consequences while a body remains down. It is
 /// removed on recovery so a later, distinct collapse is reported normally.
 #[derive(Component)]
-pub(crate) struct CrewCollapseReported;
+pub(crate) struct CrewCollapseReported {
+    /// Whether the report was of someone on the floor, or only hurt. A hurt
+    /// report still owes the room its "went down" when they do fall.
+    fell: bool,
+}
 
 /// Legacy idle/wander eligibility for a resident who is not currently recalled
 /// or committed to another activity. Permanent identity lives on
@@ -2963,11 +3111,31 @@ mod tests {
     use super::*;
     use chem_sim::{Damage, DamageKind, Units};
 
+    /// A collapse somebody sees: a bystander stands beside the origin, where
+    /// every subject below falls.
     fn collapse_app() -> App {
+        let mut app = unseen_collapse_app();
+        app.world_mut().spawn((
+            CrewMember {
+                name: "Bystander".into(),
+                role: "Service".into(),
+            },
+            Body::default(),
+            Transform::from_xyz(0.5, 0.0, 0.0),
+        ));
+        app
+    }
+
+    fn unseen_collapse_app() -> App {
         let mut app = App::new();
         app.init_resource::<Shift>()
             .init_resource::<RadioLog>()
-            .add_systems(Update, handle_crew_collapse);
+            .insert_resource(crate::lab::WalkableAreas::from_floor_plan())
+            .add_message::<crate::utility_ai::reports::CasualtyReported>()
+            .add_systems(
+                Update,
+                (handle_crew_collapse, announce_found_casualties).chain(),
+            );
         app
     }
 
@@ -5320,6 +5488,66 @@ mod tests {
         assert!(app.world().get::<CrewCollapseReported>(crew).is_some());
     }
 
+    /// Knocked out in an empty room, nobody radios it in — until someone finds
+    /// the body and files it, and then the call names where they are.
+    #[test]
+    fn an_unseen_collapse_is_announced_only_once_someone_reports_it() {
+        let mut app = unseen_collapse_app();
+        let crew = app
+            .world_mut()
+            .spawn((
+                Body::default(),
+                CrewMember {
+                    name: "Officer Reyes".to_string(),
+                    role: "Security".to_string(),
+                },
+                CrewRoute::standing(),
+            ))
+            .id();
+
+        flatten(&mut app, crew);
+
+        assert!(app.world().resource::<RadioLog>().entries.is_empty());
+        assert_eq!(
+            app.world()
+                .resource::<Shift>()
+                .standing(Department::Medical),
+            0,
+            "Medical cannot answer for a fall it does not know about"
+        );
+
+        let reporter = app.world_mut().spawn_empty().id();
+        for _ in 0..2 {
+            app.world_mut()
+                .write_message(crate::utility_ai::reports::CasualtyReported {
+                    reporter,
+                    subject: crew,
+                    at: Vec3::ZERO,
+                    confidence: 0.9,
+                });
+        }
+        app.update();
+        app.update();
+
+        let radio = &app.world().resource::<RadioLog>().entries;
+        assert_eq!(radio.len(), 1, "two reports, one call");
+        let room = crate::lab::WalkableAreas::from_floor_plan()
+            .room_at(Vec3::ZERO)
+            .unwrap()
+            .to_string();
+        assert!(
+            radio[0].text.contains(&format!("in {room}")),
+            "{}",
+            radio[0].text
+        );
+        assert_eq!(
+            app.world()
+                .resource::<Shift>()
+                .standing(Department::Medical),
+            COLLAPSE_PENALTY
+        );
+    }
+
     #[test]
     fn a_collapsed_crew_member_leaves_early_and_costs_medical_standing() {
         let mut app = collapse_app();
@@ -5460,6 +5688,56 @@ mod tests {
     /// Medical entirely — no incident, no case, no doctor. Falsified by
     /// restoring the `body.0.collapsed` gate in `handle_crew_collapse`: the
     /// ledger comes back empty.
+    #[test]
+    fn a_resident_is_called_hurt_while_standing_and_down_only_when_they_fall() {
+        let mut app = collapse_app();
+        let officer = app
+            .world_mut()
+            .spawn((
+                Body::default(),
+                Bloodstream::default(),
+                Transform::default(),
+                CrewMember {
+                    name: "Officer Reyes".into(),
+                    role: "Security".into(),
+                },
+                crate::utility_ai::UtilityAgent::new(41, 0),
+            ))
+            .id();
+        let hit = |app: &mut App, brute: i32| {
+            app.world_mut()
+                .get_mut::<Body>(officer)
+                .unwrap()
+                .0
+                .apply(Damage::of(DamageKind::Brute, Units::whole(brute)));
+            app.update();
+        };
+        let calls = |app: &App| -> Vec<String> {
+            app.world()
+                .resource::<RadioLog>()
+                .entries
+                .iter()
+                .map(|entry| entry.text.clone())
+                .collect()
+        };
+
+        hit(&mut app, 40);
+        assert_eq!(calls(&app).len(), 1);
+        assert!(calls(&app)[0].contains("is hurt"), "{:?}", calls(&app));
+        assert!(!calls(&app)[0].contains("went down"), "still on their feet");
+
+        hit(&mut app, 70);
+        assert_eq!(calls(&app).len(), 2, "the fall itself is still called in");
+        assert!(calls(&app)[1].contains("just went down"), "{:?}", calls(&app));
+        assert_eq!(
+            app.world()
+                .resource::<Shift>()
+                .standing(Department::Medical),
+            COLLAPSE_PENALTY,
+            "one casualty, one penalty"
+        );
+    }
+
     #[test]
     fn a_resident_hurt_short_of_collapse_still_gets_a_doctor() {
         let mut app = collapse_app();

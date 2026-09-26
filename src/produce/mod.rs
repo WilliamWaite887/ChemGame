@@ -25,7 +25,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::chem_data::ChemDb;
 use crate::crew::{spawn_crew_member, CrewMember, CrewPhase, CrewRoute};
-use crate::interaction::Interactable;
 use crate::lab::{DeliveryLane, DeliveryStations, COUNTER_TOP};
 use crate::net::is_authority;
 use crate::orders::StationData;
@@ -365,11 +364,13 @@ fn dress_produce(
 
     for (entity, produce) in &items {
         let kind = produce.0;
-        commands.entity(entity).insert((
-            Mesh3d(assets.mesh.clone()),
-            MeshMaterial3d(assets.materials[kind.index()].clone()),
-            Interactable::new(catalog.get(kind).name.clone()),
-        ));
+        crate::containers::dress_item_visual(
+            &mut commands,
+            entity,
+            assets.mesh.clone(),
+            assets.materials[kind.index()].clone(),
+            catalog.get(kind).name.clone(),
+        );
     }
 }
 

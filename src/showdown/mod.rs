@@ -231,7 +231,12 @@ fn arm_showdown(
     let forced = requested
         .read()
         .any(|request| request.campaign == campaign.id);
-    if campaign.outcome.is_some() || (campaign.plot < script.showdown_at && !forced) {
+    // A replacement module owns its own confrontation; the generic one must
+    // never run beside it for the same arc.
+    if campaign.outcome.is_some()
+        || campaign.module_owned()
+        || (campaign.plot < script.showdown_at && !forced)
+    {
         return;
     }
     let Some(def) = script.antagonist(campaign.antag) else {
@@ -919,6 +924,23 @@ mod tests {
         assert_eq!(
             app.world_mut().query::<&Breach>().iter(app.world()).count(),
             0
+        );
+    }
+
+    #[test]
+    fn a_module_owned_arc_never_gets_the_generic_showdown() {
+        let mut app = showdown_app(ASSAILANT);
+        app.world_mut().resource_mut::<Campaign>().lifecycle = crate::arc::ArcLifecycle::Module;
+        let campaign = app.world().resource::<Campaign>().id;
+        app.world_mut().write_message(RequestShowdown { campaign });
+
+        advance(&mut app, 0.1);
+
+        assert!(app.world().get_resource::<Showdown>().is_none());
+        assert_eq!(
+            app.world_mut().query::<&Assailant>().iter(app.world()).count(),
+            0,
+            "no legacy assailant may spawn beside the replacement"
         );
     }
 

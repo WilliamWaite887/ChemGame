@@ -42,7 +42,8 @@ use crate::radio::{RadioChannel, RadioEntry, RadioLog, RadioPriority, RadioTone}
 use crate::shift::{
     can_call_it, shift_report, CallItAShift, CareerStage, ConditionChange, NpcRequisitionKind,
     NpcRequisitionRequested, OpenUpAgain, RequisitionKind, RequisitionRequested, ShiftReport,
-    ToggleAcceptingOrders, OVERCLOCK_COST, PRESSURE_SPRAYER_COST, SYRINGE_GUN_COST, WATER_GUN_COST,
+    ToggleAcceptingOrders, BATON_COST, OVERCLOCK_COST, PRESSURE_SPRAYER_COST, SYRINGE_GUN_COST,
+    WATER_GUN_COST, WRENCH_COST,
 };
 use crate::social::{
     resident_department, ConversationHistory, FavorOutcome, PersonalHistory, PublicRelationship,
@@ -2790,7 +2791,7 @@ fn draw_department_sellers(
             panel,
             "Tech Lindqvist",
             shift.npc_standing("Tech Lindqvist"),
-            "Sells a coil that overclocks the Reaction Chamber, and a pair of longer-reach confrontation tools.",
+            "Sells a coil that overclocks the Reaction Chamber, a pair of longer-reach confrontation tools, and a wrench.",
             &[
                 (
                     "Overclock Coil".to_string(),
@@ -2813,14 +2814,29 @@ fn draw_department_sellers(
                     PRESSURE_SPRAYER_COST,
                     PanelAction::NpcPack(NpcRequisitionKind::LindqvistPressureSprayer),
                 ),
+                (
+                    "Wrench".to_string(),
+                    "Heavy steel. A slow swing that lands hard.".to_string(),
+                    WRENCH_COST,
+                    PanelAction::NpcPack(NpcRequisitionKind::LindqvistWrench),
+                ),
             ],
         ),
+        Department::Security => draw_seller_section(
+            panel,
+            crate::social::BEX,
+            shift.npc_standing(crate::social::BEX),
+            "Issues a baton to a chemist the Warden trusts to use it.",
+            &[(
+                "Security Baton".to_string(),
+                "Light and quick, with a little more reach than a fist.".to_string(),
+                BATON_COST,
+                PanelAction::NpcPack(NpcRequisitionKind::BexBaton),
+            )],
+        ),
         // Bridge trades in information, not supplies, so it has no shop —
-        // the same as Medical, Security, and Service.
-        Department::Medical
-        | Department::Security
-        | Department::Service
-        | Department::Bridge => {}
+        // the same as Medical and Service.
+        Department::Medical | Department::Service | Department::Bridge => {}
     }
 }
 
