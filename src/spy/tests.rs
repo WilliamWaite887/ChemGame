@@ -3,7 +3,8 @@ use crate::arc::{AntagId, ArcLifecycle, Mode};
 use std::time::Duration;
 
 fn script() -> SpyScript {
-    ron::from_str(include_str!("../../assets/data/station.spy.ron")).expect("station.spy.ron parses")
+    ron::from_str(include_str!("../../assets/data/station.spy.ron"))
+        .expect("station.spy.ron parses")
 }
 
 fn arc_script() -> crate::arc::ArcScript {
@@ -59,7 +60,11 @@ fn step(app: &mut App, seconds: f32) {
 }
 
 fn op(app: &App) -> SpyOperation {
-    app.world().resource::<SpyState>().0.clone().expect("an operation")
+    app.world()
+        .resource::<SpyState>()
+        .0
+        .clone()
+        .expect("an operation")
 }
 
 fn operative(app: &mut App) -> Option<Entity> {
@@ -71,8 +76,10 @@ fn operative(app: &mut App) -> Option<Entity> {
 
 fn teleport(app: &mut App, site: Vec3) {
     let entity = operative(app).expect("operative on station");
-    app.world_mut().get_mut::<Transform>(entity).unwrap().translation =
-        Vec3::new(site.x, crate::crew::BODY_OFFSET, site.z);
+    app.world_mut()
+        .get_mut::<Transform>(entity)
+        .unwrap()
+        .translation = Vec3::new(site.x, crate::crew::BODY_OFFSET, site.z);
     app.world_mut().entity_mut(entity).remove::<Errand>();
 }
 
@@ -115,7 +122,12 @@ fn cartridges(app: &mut App) -> usize {
 /// Brings the operative on station, walking to plant the transmitter.
 fn start(app: &mut App) {
     app.update();
-    app.world_mut().resource_mut::<SpyState>().0.as_mut().unwrap().begin_in = 0.0;
+    app.world_mut()
+        .resource_mut::<SpyState>()
+        .0
+        .as_mut()
+        .unwrap()
+        .begin_in = 0.0;
     step(app, 0.5);
     assert_eq!(op(app).phase, SpyPhase::PlantTransmitter);
     assert!(operative(app).is_some());
@@ -175,13 +187,20 @@ fn an_uninterrupted_operation_extracts_the_cartridge_and_is_lost_once() {
     teleport(&mut app, TRANSMITTER);
     step(&mut app, 1.0);
     assert_eq!(op(&app).phase, SpyPhase::Extracting);
-    step(&mut app, 40.0);
+    step(&mut app, 90.0);
+    assert_eq!(app.world().resource::<Campaign>().outcome, None);
+    assert_eq!(op(&app).phase, SpyPhase::Extracting);
+    step(&mut app, 62.0);
 
     let campaign = app.world().resource::<Campaign>();
     assert_eq!(campaign.outcome, Some(ArcOutcome::PlotSucceeded));
     assert_eq!(op(&app).cartridge, CartridgeCustody::Extracted);
     assert!(operative(&mut app).is_none());
-    assert_eq!(cartridges(&mut app), 0, "an extracted cartridge is not in the world");
+    assert_eq!(
+        cartridges(&mut app),
+        0,
+        "an extracted cartridge is not in the world"
+    );
 }
 
 #[test]
@@ -203,7 +222,10 @@ fn cutting_the_tamper_costs_a_restock_and_the_last_one_ends_the_operation() {
     step(&mut app, 1.0);
     assert_eq!(op(&app).tamper, TamperState::Installing);
 
-    chemist(&mut app, TAMPER + Vec3::new(-1.0, crate::crew::BODY_OFFSET, 0.0));
+    chemist(
+        &mut app,
+        TAMPER + Vec3::new(-1.0, crate::crew::BODY_OFFSET, 0.0),
+    );
     let tamper = device(&mut app, |d| matches!(d, SpyDevice::Tamper(_)));
     interact(&mut app, tamper);
     interact(&mut app, tamper);
@@ -249,7 +271,11 @@ fn the_locker_opens_for_the_player_only_once_the_tampering_is_known() {
     interact(&mut app, locker);
     interact(&mut app, locker);
     assert_eq!(op(&app).cartridge, CartridgeCustody::World);
-    assert_eq!(cartridges(&mut app), 1, "duplicate requests must not clone it");
+    assert_eq!(
+        cartridges(&mut app),
+        1,
+        "duplicate requests must not clone it"
+    );
     step(&mut app, 0.5);
     assert_eq!(op(&app).phase, SpyPhase::Withdrawing);
 }
@@ -265,6 +291,25 @@ fn a_remote_request_cannot_touch_the_operation() {
 }
 
 #[test]
+fn a_nearby_interaction_cannot_cut_a_spy_device_through_a_wall() {
+    let mut app = app();
+    to_theft(&mut app);
+    chemist(
+        &mut app,
+        TAMPER + Vec3::new(-1.5, crate::crew::BODY_OFFSET, 0.0),
+    );
+    app.world_mut().spawn((
+        Transform::from_xyz(TAMPER.x - 0.75, 1.0, TAMPER.z),
+        Solid {
+            half_extents: Vec3::new(0.15, 1.0, 0.8),
+        },
+    ));
+    let tamper = device(&mut app, |d| matches!(d, SpyDevice::Tamper(_)));
+    interact(&mut app, tamper);
+    assert_eq!(op(&app).tamper, TamperState::Armed);
+}
+
+#[test]
 fn a_witnessed_carrier_is_exposed_and_fair_game() {
     let mut app = app();
     to_carrying(&mut app);
@@ -272,7 +317,10 @@ fn a_witnessed_carrier_is_exposed_and_fair_game() {
     assert!(!op(&app).exposed);
     assert!(app.world().get::<InterventionGrounds>(carrier).is_none());
 
-    chemist(&mut app, LOCKER + Vec3::new(-6.0, crate::crew::BODY_OFFSET, 0.0));
+    chemist(
+        &mut app,
+        LOCKER + Vec3::new(-6.0, crate::crew::BODY_OFFSET, 0.0),
+    );
     step(&mut app, 0.5);
     assert!(op(&app).exposed);
     assert!(crate::combat::force_permitted(
@@ -285,13 +333,20 @@ fn a_witnessed_carrier_is_exposed_and_fair_game() {
 fn a_downed_carrier_drops_one_cartridge_and_is_secured_exactly_once() {
     let mut app = app();
     to_carrying(&mut app);
-    chemist(&mut app, LOCKER + Vec3::new(-1.0, crate::crew::BODY_OFFSET, 0.0));
+    chemist(
+        &mut app,
+        LOCKER + Vec3::new(-1.0, crate::crew::BODY_OFFSET, 0.0),
+    );
     step(&mut app, 0.5);
     assert!(op(&app).exposed);
     assert_eq!(op(&app).disruption_stock, 0, "they threw their one charge");
 
     let carrier = operative(&mut app).unwrap();
-    app.world_mut().get_mut::<Body>(carrier).unwrap().0.collapsed = true;
+    app.world_mut()
+        .get_mut::<Body>(carrier)
+        .unwrap()
+        .0
+        .collapsed = true;
     step(&mut app, 0.5);
     step(&mut app, 0.5);
     assert_eq!(op(&app).cartridge, CartridgeCustody::World);
@@ -315,7 +370,10 @@ fn an_unexposed_casualty_is_not_a_hidden_species_scanner() {
     teleport(&mut app, TRANSMITTER);
     let body = operative(&mut app).unwrap();
     app.world_mut().get_mut::<Body>(body).unwrap().0.collapsed = true;
-    chemist(&mut app, TRANSMITTER + Vec3::new(-1.0, crate::crew::BODY_OFFSET, 0.0));
+    chemist(
+        &mut app,
+        TRANSMITTER + Vec3::new(-1.0, crate::crew::BODY_OFFSET, 0.0),
+    );
     step(&mut app, 0.5);
     assert!(app.world().get::<Interactable>(body).is_none());
     interact(&mut app, body);
@@ -327,14 +385,20 @@ fn an_unexposed_casualty_is_not_a_hidden_species_scanner() {
 fn a_beaten_exposed_operative_surrenders_and_stops_fighting() {
     let mut app = app();
     to_carrying(&mut app);
-    chemist(&mut app, LOCKER + Vec3::new(-6.0, crate::crew::BODY_OFFSET, 0.0));
+    chemist(
+        &mut app,
+        LOCKER + Vec3::new(-6.0, crate::crew::BODY_OFFSET, 0.0),
+    );
     step(&mut app, 0.5);
     let carrier = operative(&mut app).unwrap();
     app.world_mut()
         .get_mut::<Body>(carrier)
         .unwrap()
         .0
-        .apply(Damage::of(chem_sim::DamageKind::Brute, chem_sim::Units::whole(50)));
+        .apply(Damage::of(
+            chem_sim::DamageKind::Brute,
+            chem_sim::Units::whole(50),
+        ));
     step(&mut app, 0.5);
     assert_eq!(op(&app).custody, OperativeCustody::Surrendered);
     assert_eq!(op(&app).cartridge, CartridgeCustody::World);
@@ -349,7 +413,10 @@ fn a_beaten_exposed_operative_surrenders_and_stops_fighting() {
 fn a_seized_transmitter_strands_the_carrier_without_a_loss() {
     let mut app = app();
     to_carrying(&mut app);
-    chemist(&mut app, TRANSMITTER + Vec3::new(-1.0, crate::crew::BODY_OFFSET, 0.0));
+    chemist(
+        &mut app,
+        TRANSMITTER + Vec3::new(-1.0, crate::crew::BODY_OFFSET, 0.0),
+    );
     let relay = device(&mut app, |d| matches!(d, SpyDevice::Transmitter(_)));
     interact(&mut app, relay);
     teleport(&mut app, TRANSMITTER);
@@ -362,7 +429,10 @@ fn a_seized_transmitter_strands_the_carrier_without_a_loss() {
 fn a_reload_rebuilds_the_operative_without_healing_or_refilling() {
     let mut first = app();
     to_carrying(&mut first);
-    chemist(&mut first, LOCKER + Vec3::new(-6.0, crate::crew::BODY_OFFSET, 0.0));
+    chemist(
+        &mut first,
+        LOCKER + Vec3::new(-6.0, crate::crew::BODY_OFFSET, 0.0),
+    );
     step(&mut first, 0.5);
     let carrier = operative(&mut first).unwrap();
     first
@@ -370,7 +440,10 @@ fn a_reload_rebuilds_the_operative_without_healing_or_refilling() {
         .get_mut::<Body>(carrier)
         .unwrap()
         .0
-        .apply(Damage::of(chem_sim::DamageKind::Brute, chem_sim::Units::whole(20)));
+        .apply(Damage::of(
+            chem_sim::DamageKind::Brute,
+            chem_sim::Units::whole(20),
+        ));
     step(&mut first, 0.5);
     let saved = ron::to_string(&op(&first)).unwrap();
 
@@ -386,7 +459,11 @@ fn a_reload_rebuilds_the_operative_without_healing_or_refilling() {
     let reloaded = op(&restored);
     assert_eq!(reloaded.disruption_stock, op(&first).disruption_stock);
     assert_eq!(reloaded.tamper_stock, op(&first).tamper_stock);
-    assert_eq!(cartridges(&mut restored), 0, "a carried cartridge is not re-created loose");
+    assert_eq!(
+        cartridges(&mut restored),
+        0,
+        "a carried cartridge is not re-created loose"
+    );
 }
 
 #[test]

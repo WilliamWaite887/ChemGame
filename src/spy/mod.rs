@@ -64,7 +64,11 @@ impl Plugin for SpyPlugin {
                     .run_if(is_authority)
                     .run_if(resource_exists::<MapReady>)
                     .run_if(spy_active),
-                (dress_spy_devices, dress_cartridges, dress_carried_cartridges),
+                (
+                    dress_spy_devices,
+                    dress_cartridges,
+                    dress_carried_cartridges,
+                ),
             )
                 .run_if(in_state(AppState::Playing))
                 .run_if(crate::session::career_session),
@@ -143,7 +147,13 @@ pub struct StrikeDef {
 
 impl StrikeDef {
     fn component(self) -> CommittedStrike {
-        CommittedStrike::new(self.brute, self.reach, self.warning, self.recovery, self.every)
+        CommittedStrike::new(
+            self.brute,
+            self.reach,
+            self.warning,
+            self.recovery,
+            self.every,
+        )
     }
 }
 
@@ -726,16 +736,20 @@ fn drive_operation(
                 if !op.extraction_warned {
                     op.extraction_warned = true;
                     radio.push(
-                        RadioEntry::new(RadioChannel::Cargo, script.lines.extraction_warning.clone())
-                            .speaker("Miner Sato")
-                            .negative()
-                            .urgent(),
+                        RadioEntry::new(
+                            RadioChannel::Cargo,
+                            script.lines.extraction_warning.clone(),
+                        )
+                        .speaker("Miner Sato")
+                        .negative()
+                        .urgent(),
                     );
                 }
             }
             _ => {}
         }
-        op.work_left = Some(work_seconds(script, op.phase) * pressure_scale(chemists.iter().count()));
+        op.work_left =
+            Some(work_seconds(script, op.phase) * pressure_scale(chemists.iter().count()));
         crate::stagecraft::action(
             &mut commands,
             crate::stagecraft::ActionCue {
@@ -806,6 +820,7 @@ fn handle_spy_interactions(
     mut radio: ResMut<RadioLog>,
     chemists: Query<(Entity, &Chemist)>,
     chemist_bodies: Query<(&Transform, &Body), With<Chemist>>,
+    solids: Query<(&Transform, &Solid)>,
     devices: Query<(&SpyDevice, &Transform)>,
     operatives: Query<(&Transform, &Body, Option<&Bloodstream>), With<SpyOperative>>,
 ) {
@@ -830,7 +845,7 @@ fn handle_spy_interactions(
                 player_at,
                 target,
                 crate::interaction::REACH,
-            )
+            ) && clear_line(player_at, target, &solids)
         };
 
         if let Ok((device, transform)) = devices.get(request.target) {
@@ -847,9 +862,10 @@ fn handle_spy_interactions(
                             .positive(),
                     );
                 }
-                SpyDevice::Transmitter(TransmitterState::Planted | TransmitterState::Transmitting)
-                    if op.transmitter != TransmitterState::Seized
-                        && op.cartridge != CartridgeCustody::Extracted =>
+                SpyDevice::Transmitter(
+                    TransmitterState::Planted | TransmitterState::Transmitting,
+                ) if op.transmitter != TransmitterState::Seized
+                    && op.cartridge != CartridgeCustody::Extracted =>
                 {
                     op.transmitter = TransmitterState::Seized;
                     radio.push(
@@ -954,7 +970,8 @@ fn sync_world(
         want.push(SpyDevice::Transmitter(op.transmitter));
     }
     for wanted in want {
-        let same_kind = |device: &SpyDevice| std::mem::discriminant(device) == std::mem::discriminant(&wanted);
+        let same_kind =
+            |device: &SpyDevice| std::mem::discriminant(device) == std::mem::discriminant(&wanted);
         if let Some((_, mut device, mut interactable)) =
             devices.iter_mut().find(|(_, device, _)| same_kind(device))
         {

@@ -47,6 +47,8 @@ use crate::shift::current_rules;
 use crate::threat;
 use crate::AppState;
 
+mod debug_log;
+
 /// The top of the plot meter: the antagonist has what they wanted.
 pub const PLOT_MAX: i32 = 100;
 
@@ -57,6 +59,7 @@ pub struct ArcPlugin;
 
 impl Plugin for ArcPlugin {
     fn build(&self, app: &mut App) {
+        debug_log::register(app);
         app.add_plugins(threat::ScriptPlugin::<ArcScript>::new(
             "data/station.arc.ron",
             "arc.ron",
@@ -268,7 +271,7 @@ pub enum ArcLifecycle {
 /// Replacement arcs that exist but have not passed their playtest gate. Only
 /// the debug antagonist test save can force one; random selection still gets
 /// the legacy arc.
-const REPLACEMENTS_IN_DEVELOPMENT: &[AntagId] = &[AntagId::Spy];
+const REPLACEMENTS_IN_DEVELOPMENT: &[AntagId] = &[AntagId::Spy, AntagId::Blob];
 
 /// Replacement arcs accepted for ordinary chemist careers.
 const REPLACEMENTS_READY: &[AntagId] = &[];
@@ -2437,6 +2440,13 @@ mod tests {
             .add_systems(Update, assign_campaign);
         app.update();
         assert!(app.world().resource::<Campaign>().module_owned());
+    }
+
+    #[test]
+    fn blob_replacement_is_debug_forced_only() {
+        assert_eq!(lifecycle_for(AntagId::Blob, Mode::Chemist, true), ArcLifecycle::Module);
+        assert_eq!(lifecycle_for(AntagId::Blob, Mode::Chemist, false), ArcLifecycle::Legacy);
+        assert_eq!(lifecycle_for(AntagId::Blob, Mode::Antagonist, true), ArcLifecycle::Legacy);
     }
 
     #[test]

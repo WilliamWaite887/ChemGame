@@ -28,7 +28,7 @@ use super::InterventionGrounds;
 pub const MIN_STRIKE_WARNING: f32 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum StrikePhase {
+enum StrikePhase {
     Ready { cooldown: f32 },
     WindingUp { left: f32, target: Entity },
     Recovering { left: f32 },
@@ -56,15 +56,14 @@ impl CommittedStrike {
         }
     }
 
-    pub fn phase(&self) -> StrikePhase {
-        self.phase
-    }
-
     /// Winding up or recovering: the actor must not walk.
     pub fn busy(&self) -> bool {
         !matches!(self.phase, StrikePhase::Ready { .. })
     }
 }
+
+/// Walls, disjoint from the strikers' own mutable `Transform`.
+type Solids<'w, 's> = Query<'w, 's, (&'static Transform, &'static Solid), Without<CommittedStrike>>;
 
 fn can_act(body: Option<&Body>, blood: Option<&Bloodstream>) -> bool {
     !body.is_some_and(|body| body.0.collapsed)
@@ -73,7 +72,7 @@ fn can_act(body: Option<&Body>, blood: Option<&Bloodstream>) -> bool {
         })
 }
 
-fn clear_line(from: Vec3, to: Vec3, solids: &Query<(&Transform, &Solid)>) -> bool {
+fn clear_line(from: Vec3, to: Vec3, solids: &Solids) -> bool {
     !solids.iter().any(|(transform, solid)| {
         crate::interaction::authority_segment_blocked(
             from,
@@ -96,7 +95,7 @@ pub(crate) fn run_committed_strikes(
         Option<&Bloodstream>,
     )>,
     mut chemists: Query<(Entity, &Transform, &mut Body, &Chemist), Without<CommittedStrike>>,
-    solids: Query<(&Transform, &Solid)>,
+    solids: Solids,
     mut felt: MessageWriter<ToClients<HazardFelt>>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
@@ -193,7 +192,9 @@ pub(crate) fn run_committed_strikes(
                     }
                 }
             }
-            StrikePhase::Recovering { left } if left > dt => StrikePhase::Recovering { left: left - dt },
+            StrikePhase::Recovering { left } if left > dt => {
+                StrikePhase::Recovering { left: left - dt }
+            }
             StrikePhase::Recovering { .. } => StrikePhase::Ready {
                 cooldown: strike.every,
             },
@@ -259,13 +260,17 @@ mod tests {
 
         step(&mut app, 0.05);
         assert!(matches!(
-            app.world().get::<CommittedStrike>(striker).unwrap().phase(),
+            app.world().get::<CommittedStrike>(striker).unwrap().phase,
             StrikePhase::WindingUp { .. }
         ));
         for _ in 0..9 {
             step(&mut app, 0.1);
         }
-        assert_eq!(brute(&app, player), Units::ZERO, "no impact inside one second");
+        assert_eq!(
+            brute(&app, player),
+            Units::ZERO,
+            "no impact inside one second"
+        );
         step(&mut app, 0.2);
         assert_eq!(brute(&app, player), Units::whole(10));
         assert_eq!(
@@ -279,8 +284,10 @@ mod tests {
     fn stepping_out_of_reach_after_commitment_makes_it_miss() {
         let mut app = app();
         let player = chemist(&mut app, Vec3::new(0.0, 0.0, 1.0));
-        app.world_mut()
-            .spawn((Transform::default(), CommittedStrike::new(10, 1.5, 1.0, 1.0, 2.0)));
+        app.world_mut().spawn((
+            Transform::default(),
+            CommittedStrike::new(10, 1.5, 1.0, 1.0, 2.0),
+        ));
         step(&mut app, 0.05);
         app.world_mut()
             .get_mut::<Transform>(player)
@@ -303,7 +310,11 @@ mod tests {
             ))
             .id();
         step(&mut app, 0.05);
-        app.world_mut().get_mut::<Body>(striker).unwrap().0.collapsed = true;
+        app.world_mut()
+            .get_mut::<Body>(striker)
+            .unwrap()
+            .0
+            .collapsed = true;
         step(&mut app, 1.5);
         assert_eq!(brute(&app, player), Units::ZERO);
         assert!(!app.world().get::<CommittedStrike>(striker).unwrap().busy());
@@ -315,12 +326,15 @@ mod tests {
         chemist(&mut app, Vec3::new(0.0, 0.0, 1.0));
         let striker = app
             .world_mut()
-            .spawn((Transform::default(), CommittedStrike::new(10, 1.5, 1.0, 1.2, 2.0)))
+            .spawn((
+                Transform::default(),
+                CommittedStrike::new(10, 1.5, 1.0, 1.2, 2.0),
+            ))
             .id();
         step(&mut app, 0.05);
         step(&mut app, 1.05);
         assert!(matches!(
-            app.world().get::<CommittedStrike>(striker).unwrap().phase(),
+            app.world().get::<CommittedStrike>(striker).unwrap().phase,
             StrikePhase::Recovering { .. }
         ));
     }

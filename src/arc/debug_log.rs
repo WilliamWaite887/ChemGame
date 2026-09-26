@@ -1,0 +1,266 @@
+//! Comparable authority-only playtest logs for the four expansion antagonists.
+//!
+//! Cult keeps its established `cultlog.txt`. These files use the same EVENT /
+//! periodic-snapshot shape and live beside `saves/`. A legacy arc is labeled
+//! explicitly so its results cannot be mistaken for a replacement prototype.
+
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::time::Instant;
+
+use bevy::prelude::*;
+
+use super::{AntagId, Campaign};
+
+const SNAPSHOT_SECONDS: f32 = 20.0;
+
+pub(super) fn register(app: &mut App) {
+    app.init_resource::<AntagLog>().add_systems(
+        PostUpdate,
+        log_antag
+            .run_if(crate::net::is_authority)
+            .run_if(in_state(crate::AppState::Playing))
+            .run_if(crate::session::career_session),
+    );
+}
+
+fn filename(antag: AntagId) -> Option<&'static str> {
+    match antag {
+        AntagId::Cult => None, // already has cultlog.txt
+        AntagId::Spy => Some("spylog.txt"),
+        AntagId::Blob => Some("bloblog.txt"),
+        AntagId::Ai => Some("rogueailog.txt"),
+        AntagId::Changeling => Some("changelinglog.txt"),
+    }
+}
+
+#[derive(Resource, Default)]
+struct AntagLog {
+    file: Option<File>,
+    antag: Option<AntagId>,
+    opened: HashSet<AntagId>,
+    started: Option<Instant>,
+    snapshot_due: f32,
+    seen: Option<Seen>,
+}
+
+impl AntagLog {
+    fn open(&mut self, antag: AntagId, now: f32, slot: Option<&crate::saves::SaveSlot>) {
+        self.file = None;
+        self.antag = Some(antag);
+        self.seen = None;
+        self.snapshot_due = now;
+        let Some(name) = filename(antag) else { return };
+        let dir = crate::saves::data_root();
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            warn!(
+                "could not create antagonist log directory {}: {error}",
+                dir.display()
+            );
+            return;
+        }
+        let path = dir.join(name);
+        let first_open = self.opened.insert(antag);
+        let result = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(!first_open)
+            .truncate(first_open)
+            .open(&path);
+        match result {
+            Ok(file) => {
+                self.file = Some(file);
+                self.started.get_or_insert_with(Instant::now);
+                self.write(&format!(
+                    "=== ChemGame {antag:?} playtest log | slot={} ===",
+                    slot.map_or("unknown", crate::saves::SaveSlot::name)
+                ));
+                self.write("EVENT = state changed. SNAP = periodic state. t is game seconds; +time is process wall time. Module/Legacy identifies which implementation ran.");
+                info!("antagonist playtest log: {}", path.display());
+            }
+            Err(error) => warn!("could not open {}: {error}", path.display()),
+        }
+    }
+
+    fn write(&mut self, line: &str) {
+        let Some(file) = &mut self.file else { return };
+        let stamp = self
+            .started
+            .map_or(0.0, |start| start.elapsed().as_secs_f64());
+        let _ = writeln!(file, "+{stamp:>8.3}s {line}");
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Seen {
+    campaign: u64,
+    lifecycle: super::ArcLifecycle,
+    mode: super::Mode,
+    plot: i32,
+    countered: Vec<bool>,
+    objectives: Vec<bool>,
+    exposed_count: usize,
+    reveal: super::Reveal,
+    outcome: Option<super::ArcOutcome>,
+    stability_band: Option<crate::instability::StabilityBand>,
+    evacuated: bool,
+    operation: Option<String>,
+}
+
+fn spy_status(spy: Option<&crate::spy::SpyState>, campaign: u64) -> Option<String> {
+    let op = spy?.0.as_ref()?;
+    if op.campaign.0 != campaign {
+        return None;
+    }
+    Some(format!(
+        "phase={:?} tamper={:?} relay={:?} cartridge={:?} custody={:?} exposed={} kit={} smoke={} tamper_clue={} extraction_warning={}",
+        op.phase, op.tamper, op.transmitter, op.cartridge, op.custody,
+        op.exposed, op.tamper_stock, op.disruption_stock,
+        op.tamper_reported, op.extraction_warned,
+    ))
+}
+
+fn blob_status(blob: Option<&crate::blob::BlobProgress>, campaign: u64) -> Option<String> {
+    let blob = blob?;
+    if blob.campaign?.0 != campaign {
+        return None;
+    }
+    let run = blob.run.as_ref()?;
+    let sites: Vec<_> = run
+        .sites
+        .iter()
+        .enumerate()
+        .map(|(i, state)| {
+            let stage = match state.stage {
+                crate::blob::SiteStage::Dormant => "dormant",
+                crate::blob::SiteStage::Budding { .. } => "budding",
+                crate::blob::SiteStage::Active => "active",
+                crate::blob::SiteStage::Suppressed { .. } => "open",
+                crate::blob::SiteStage::SuppressedBud { .. } => "suppressed_bud",
+                crate::blob::SiteStage::Recovering { .. } => "recovering",
+                crate::blob::SiteStage::Withering { .. } => "withering",
+                crate::blob::SiteStage::Spent => "spent",
+            };
+            format!("{i}:{stage}/{}", state.rupture)
+        })
+        .collect();
+    Some(format!(
+        "sites=[{}] resolved={} chemical={}/{} melee={}/{} pulses={}",
+        sites.join(","),
+        run.resolved,
+        run.effective_doses,
+        run.chemical_attempts,
+        run.effective_hits,
+        run.melee_attempts,
+        run.core_pulses,
+    ))
+}
+
+fn log_antag(
+    time: Res<Time>,
+    mut log: ResMut<AntagLog>,
+    campaign: Option<Res<Campaign>>,
+    slot: Option<Res<crate::saves::SaveSlot>>,
+    shift: Option<Res<crate::orders::Shift>>,
+    stability: Option<Res<crate::instability::Instability>>,
+    spy: Option<Res<crate::spy::SpyState>>,
+    blob: Option<Res<crate::blob::BlobProgress>>,
+) {
+    let Some(campaign) = campaign else { return };
+    if campaign.antag == AntagId::Cult {
+        return;
+    }
+    let now = time.elapsed_secs();
+    if log.antag != Some(campaign.antag) || log.file.is_none() {
+        log.open(campaign.antag, now, slot.as_deref());
+    }
+    let operation = match campaign.antag {
+        AntagId::Spy if campaign.module_owned() => spy_status(spy.as_deref(), campaign.id.0),
+        AntagId::Blob if campaign.module_owned() => blob_status(blob.as_deref(), campaign.id.0),
+        _ => None,
+    };
+    let seen = Seen {
+        campaign: campaign.id.0,
+        lifecycle: campaign.lifecycle,
+        mode: campaign.mode,
+        plot: campaign.plot,
+        countered: campaign.countered.clone(),
+        objectives: campaign.objectives.clone(),
+        exposed_count: campaign.exposed.len(),
+        reveal: campaign.reveal,
+        outcome: campaign.outcome,
+        stability_band: stability.as_deref().map(|s| s.band),
+        evacuated: shift.as_deref().is_some_and(|s| s.evacuated),
+        operation,
+    };
+    if log.seen.as_ref() != Some(&seen) {
+        log.write(&format!(
+            "EVENT t={now:.1}s campaign=#{} antag={:?} mode={:?} lifecycle={:?} plot={} countered={:?} objectives={:?} exposed={} reveal={:?} outcome={:?} stability={:?} evacuated={} {}",
+            seen.campaign, campaign.antag, seen.mode, seen.lifecycle, seen.plot,
+            seen.countered, seen.objectives, seen.exposed_count, seen.reveal, seen.outcome, seen.stability_band, seen.evacuated,
+            seen.operation.as_deref().unwrap_or("operation=legacy/unimplemented"),
+        ));
+        log.seen = Some(seen.clone());
+    }
+    if now < log.snapshot_due {
+        return;
+    }
+    log.snapshot_due = now + SNAPSHOT_SECONDS;
+    let spy_work = spy
+        .as_deref()
+        .and_then(|spy| spy.0.as_ref())
+        .filter(|op| op.campaign.0 == campaign.id.0)
+        .map(|op| {
+            format!(
+                " begin_in={:.0}s work_left={:?} location={:?}",
+                op.begin_in.max(0.0),
+                op.work_left.map(|v| v.max(0.0)),
+                op.operative_at
+            )
+        })
+        .unwrap_or_default();
+    let blob_clocks = blob
+        .as_deref()
+        .and_then(|blob| {
+            blob.run
+                .as_ref()
+                .filter(|_| blob.campaign == Some(campaign.id))
+        })
+        .map(|run| {
+            format!(
+                " growth_left={:.1}s overrun_left={:?} core_attack_left={:.1}s",
+                run.growth_left, run.overrun_left, run.core_attack_left
+            )
+        })
+        .unwrap_or_default();
+    log.write(&format!(
+        "SNAP t={now:.1}s | {:?} {:?} {:?} campaign #{} | stability {} | plot {} reveal {:?} outcome {:?} | shop {} | {}{}",
+        campaign.antag, campaign.mode, campaign.lifecycle, campaign.id.0,
+        stability.as_deref().map_or("?".to_string(), |s| format!("{:.0} {:?}", s.value, s.band)),
+        campaign.plot, campaign.reveal, campaign.outcome,
+        if shift.as_deref().is_some_and(|s| s.accepting_orders) { "OPEN" } else { "CLOSED" },
+        seen.operation.as_deref().unwrap_or("operation=legacy/unimplemented"), format!("{spy_work}{blob_clocks}"),
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_expansion_antagonist_has_a_distinct_log_and_cult_keeps_its_own() {
+        assert_eq!(filename(AntagId::Cult), None);
+        let names: HashSet<_> = [
+            AntagId::Spy,
+            AntagId::Blob,
+            AntagId::Ai,
+            AntagId::Changeling,
+        ]
+        .into_iter()
+        .map(|id| filename(id).unwrap())
+        .collect();
+        assert_eq!(names.len(), 4);
+        assert!(!names.contains("ailog.txt")); // utility AI owns that name
+    }
+}

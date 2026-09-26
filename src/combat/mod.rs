@@ -62,8 +62,7 @@ impl Plugin for CombatPlugin {
                 (
                     tick_aggro_cooldowns,
                     (melee::handle_melee, security::security_responds).chain(),
-                    strike::run_committed_strikes
-                        .run_if(resource_exists::<crate::lab::MapReady>),
+                    strike::run_committed_strikes.run_if(resource_exists::<crate::lab::MapReady>),
                 )
                     .run_if(crate::net::is_authority),
                 // Spawn on the authority, dress everywhere.

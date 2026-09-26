@@ -12,6 +12,10 @@
 //! Drawn by the one world camera, so room lighting and ambient occlusion fall
 //! on it exactly as on the station. Like a held item before it, it can clip
 //! into a wall you stand against.
+//!
+//! Arms and held items hang in a [`ViewmodelSpace`] stretched across the view
+//! as the FOV widens, so they fill the corner of the screen as they do at
+//! 45° instead of shrinking toward the crosshair.
 
 use std::time::Duration;
 
@@ -28,7 +32,17 @@ use crate::containers::Hand;
 /// the camera.
 const EYES: Vec3 = Vec3::new(0.0, 0.655, 0.09);
 
-/// The viewmodel's root. A child of the local player's camera.
+/// The vertical FOV the first-person poses were framed for.
+const FRAMED_FOV: f32 = std::f32::consts::FRAC_PI_4;
+
+/// Between the local camera and everything first-person: the viewmodel and
+/// your held items. Scaled across the view (x and y, never depth) by how much
+/// wider the FOV is than [`FRAMED_FOV`], which cancels the projection exactly:
+/// every point lands on the same pixel it would at 45°.
+#[derive(Component)]
+pub(crate) struct ViewmodelSpace;
+
+/// The viewmodel's root. A child of [`ViewmodelSpace`].
 #[derive(Component)]
 pub(crate) struct Viewmodel;
 
@@ -60,7 +74,7 @@ pub(super) fn register(app: &mut App) {
     )
     .add_systems(
         PostUpdate,
-        shrink_viewmodel_head
+        (shrink_viewmodel_head, fit_viewmodel_to_fov)
             .after(bevy::app::AnimationSystems)
             .before(bevy::transform::TransformSystems::Propagate),
     );
@@ -75,6 +89,15 @@ fn spawn_viewmodel(
         return;
     };
     for camera in &cameras {
+        let space = commands
+            .spawn((
+                Name::new("first-person space"),
+                ViewmodelSpace,
+                Transform::default(),
+                Visibility::Inherited,
+                ChildOf(camera),
+            ))
+            .id();
         // Turned to face the camera's -Z, as `dress_chemists` turns a body.
         let turn = Quat::from_rotation_y(std::f32::consts::PI);
         commands.spawn((
@@ -83,8 +106,31 @@ fn spawn_viewmodel(
             WorldAssetRoot(assets.model.clone()),
             Transform::from_translation(-(turn * EYES)).with_rotation(turn),
             Visibility::Inherited,
-            ChildOf(camera),
+            ChildOf(space),
         ));
+    }
+}
+
+/// How far to stretch first-person space across the view at this vertical FOV.
+fn fov_stretch(fov: f32) -> Vec3 {
+    let k = (fov * 0.5).tan() / (FRAMED_FOV * 0.5).tan();
+    Vec3::new(k, k, 1.0)
+}
+
+/// After `fx` has set this frame's FOV (the slider, and the stimulant and
+/// sedative widening and narrowing on top), so the arms hold still through it.
+fn fit_viewmodel_to_fov(
+    cameras: Query<&Projection, With<PlayerCamera>>,
+    mut spaces: Query<(&ChildOf, &mut Transform), With<ViewmodelSpace>>,
+) {
+    for (camera, mut space) in &mut spaces {
+        let Ok(Projection::Perspective(projection)) = cameras.get(camera.parent()) else {
+            continue;
+        };
+        let stretch = fov_stretch(projection.fov);
+        if space.scale != stretch {
+            space.scale = stretch;
+        }
     }
 }
 
@@ -269,6 +315,38 @@ mod tests {
         );
     }
 
+    /// At any FOV, a hand in stretched first-person space lands on the pixel
+    /// it would at 45°, instead of drifting in toward the crosshair.
+    #[test]
+    fn the_arms_keep_their_place_on_screen_at_any_fov() {
+        use bevy::camera::CameraProjection;
+        let on_screen = |fov: f32, point: Vec3| {
+            let projection = PerspectiveProjection {
+                fov,
+                aspect_ratio: 16.0 / 9.0,
+                ..default()
+            };
+            projection
+                .get_clip_from_view()
+                .project_point3(point)
+                .truncate()
+        };
+        let hand = Vec3::new(0.17, -0.14, -0.46);
+        let framed = on_screen(FRAMED_FOV, hand);
+        for degrees in [30.0_f32, 60.0, 90.0] {
+            let fov = degrees.to_radians();
+            let stretched = on_screen(fov, fov_stretch(fov) * hand);
+            assert!(
+                stretched.abs_diff_eq(framed, 1e-4),
+                "{degrees}°: {stretched} vs {framed}"
+            );
+        }
+        assert!(
+            on_screen(90f32.to_radians(), hand).x < framed.x * 0.5,
+            "unstretched, it drifts in"
+        );
+    }
+
     #[test]
     fn only_your_camera_gets_arms_and_they_never_cross_the_wire() {
         let mut app = App::new();
@@ -288,7 +366,9 @@ mod tests {
             );
         let found: Vec<_> = roots.iter(app.world()).collect();
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].0.parent(), camera);
+        let space = found[0].0.parent();
+        assert!(app.world().get::<ViewmodelSpace>(space).is_some());
+        assert_eq!(app.world().get::<ChildOf>(space).unwrap().parent(), camera);
         assert!(!found[0].1, "presentation only");
 
         // A hand joint spawned under it is tagged as the viewmodel's.

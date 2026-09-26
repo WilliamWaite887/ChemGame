@@ -8572,3 +8572,67 @@
 "origin" "-1120 3720 40"
 "id" "spy.cache"
 }
+
+// Blob P3. The core begins in the lower maintenance tunnel, rises by the
+// east stair to the outer maintenance hall, climbs the wall and ceiling,
+// then reaches Bridge and Medical through their maintenance airlocks.
+{
+"classname" "crisis_spot"
+"origin" "-180 1604 -104"
+"id" "blob.core"
+}
+{
+"classname" "crisis_spot"
+"origin" "-20 1604 -104"
+"id" "blob.lower_feed"
+}
+{
+"classname" "crisis_spot"
+"origin" "90 1604 -87"
+"id" "blob.stair_foot"
+}
+{
+"classname" "crisis_spot"
+"origin" "230 1604 -25"
+"id" "blob.stair_rise"
+}
+{
+"classname" "crisis_spot"
+"origin" "420 1604 40"
+"id" "blob.rim"
+}
+{
+"classname" "crisis_spot"
+"origin" "420 1850 110"
+"id" "blob.north_ceiling"
+}
+{
+"classname" "crisis_spot"
+"origin" "470 2110 70"
+"id" "blob.north_wall"
+}
+{
+"classname" "crisis_spot"
+"origin" "420 2390 40"
+"id" "blob.bridge_gate"
+}
+{
+"classname" "crisis_spot"
+"origin" "250 2400 40"
+"id" "blob.bridge_inside"
+}
+{
+"classname" "crisis_spot"
+"origin" "470 1350 70"
+"id" "blob.south_wall"
+}
+{
+"classname" "crisis_spot"
+"origin" "420 1090 40"
+"id" "blob.medical_gate"
+}
+{
+"classname" "crisis_spot"
+"origin" "240 1080 40"
+"id" "blob.medical_inside"
+}

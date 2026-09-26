@@ -1344,6 +1344,130 @@ mod tests {
     }
 
     #[test]
+    fn a_loose_spy_cartridge_round_trips_through_the_world_snapshot_once() {
+        let mut world = World::new();
+        world.insert_resource(db());
+        world.insert_resource(PendingWorldState::default());
+        world.insert_resource(CachedWorldState::default());
+        world.spawn((
+            crate::spy::AssayCartridge { campaign: 42 },
+            Transform::from_xyz(3.0, 0.1, -7.0),
+        ));
+
+        world.run_system_once(capture_world_cache).unwrap();
+        let saved = world.resource::<CachedWorldState>().0.clone().unwrap();
+        assert_eq!(saved.placed.len(), 1);
+        assert!(matches!(
+            saved.placed[0].item,
+            ItemSave::AssayCartridge { campaign: 42 }
+        ));
+        let serialized = ron::to_string(&saved).unwrap();
+        let restored: WorldSave = ron::from_str(&serialized).unwrap();
+
+        let mut reloaded = World::new();
+        reloaded.insert_resource(db());
+        reloaded.insert_resource(PendingWorldState {
+            placed: restored.placed,
+            ..default()
+        });
+        reloaded.insert_resource(CachedWorldState::default());
+        reloaded.run_system_once(restore_placed_items).unwrap();
+        reloaded.run_system_once(capture_world_cache).unwrap();
+
+        let cartridges: Vec<_> = reloaded
+            .query::<(&crate::spy::AssayCartridge, &Transform)>()
+            .iter(&reloaded)
+            .map(|(cartridge, transform)| (cartridge.campaign, transform.translation))
+            .collect();
+        assert_eq!(cartridges, vec![(42, Vec3::new(3.0, 0.1, -7.0))]);
+        assert_eq!(
+            reloaded
+                .resource::<CachedWorldState>()
+                .0
+                .as_ref()
+                .unwrap()
+                .placed
+                .len(),
+            1,
+            "a subsequent save must not clone the loose objective"
+        );
+    }
+
+    #[test]
+    fn a_player_held_spy_cartridge_returns_to_the_same_hand_once() {
+        let account = AccountId::from_bytes([7; 16]);
+        let mut world = World::new();
+        world.insert_resource(db());
+        world.insert_resource(PendingWorldState::default());
+        world.insert_resource(CachedWorldState::default());
+        let holder = world
+            .spawn((
+                PlayerAccount(account),
+                Chemist {
+                    client: ClientId::Server,
+                },
+                Transform::from_xyz(1.0, 1.7, 2.0),
+                Look {
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+            ))
+            .id();
+        world.spawn((
+            crate::spy::AssayCartridge { campaign: 42 },
+            Transform::default(),
+            InventorySlot {
+                owner: holder,
+                slot: CarrySlot::Hand(Hand::Left),
+            },
+            HeldBy(holder),
+        ));
+
+        world.run_system_once(capture_world_cache).unwrap();
+        let saved = world.resource::<CachedWorldState>().0.clone().unwrap();
+        assert!(saved.placed.is_empty());
+        assert_eq!(saved.players.len(), 1);
+        assert_eq!(saved.players[0].items.len(), 1);
+        let serialized = ron::to_string(&saved).unwrap();
+        let restored: WorldSave = ron::from_str(&serialized).unwrap();
+
+        let mut reloaded = World::new();
+        reloaded.insert_resource(db());
+        reloaded.insert_resource(PendingWorldState {
+            players: restored.players.into(),
+            ..default()
+        });
+        reloaded.insert_resource(CachedWorldState::default());
+        let new_holder = reloaded
+            .spawn((
+                PlayerAccount(account),
+                Chemist {
+                    client: ClientId::Server,
+                },
+                Transform::default(),
+                Look {
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+            ))
+            .id();
+        reloaded.run_system_once(restore_lobby_players).unwrap();
+        let items: Vec<_> = reloaded
+            .query::<(&crate::spy::AssayCartridge, &InventorySlot, &HeldBy)>()
+            .iter(&reloaded)
+            .map(|(cartridge, slot, held)| (cartridge.campaign, slot.owner, slot.slot, held.0))
+            .collect();
+        assert_eq!(
+            items,
+            vec![(42, new_holder, CarrySlot::Hand(Hand::Left), new_holder)]
+        );
+        reloaded.run_system_once(capture_world_cache).unwrap();
+        let recaptured = reloaded.resource::<CachedWorldState>().0.as_ref().unwrap();
+        assert!(recaptured.placed.is_empty());
+        assert_eq!(recaptured.players[0].items.len(), 1);
+    }
+
+    #[test]
     fn a_melee_weapon_survives_save_and_restore() {
         let saved = vec![PlacedItemSave {
             transform: TransformSave::from_transform(&Transform::default()),

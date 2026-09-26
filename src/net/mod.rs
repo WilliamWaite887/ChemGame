@@ -1021,6 +1021,7 @@ fn register_replication(app: &mut App) {
         // cartridge, and whether the operative is visibly carrying it. The
         // operation itself (`spy::SpyState`) never leaves the host.
         .replicate::<crate::spy::SpyDevice>()
+        .replicate::<crate::blob::BlobSite>()
         .replicate::<crate::spy::AssayCartridge>()
         .replicate::<crate::spy::CarriesCartridge>()
         // The showdown, both forms. A breach needs its own marker because it

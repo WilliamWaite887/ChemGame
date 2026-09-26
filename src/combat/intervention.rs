@@ -19,10 +19,8 @@ pub enum InterventionGrounds {
     ExposedFleeing,
     /// Attacking someone right now: self-defence.
     ActivelyHostile,
-    /// Gave up. Protected again.
+    /// Gave up, or in custody. Protected again.
     Surrendered,
-    /// In custody. Protected again.
-    Secured,
 }
 
 impl InterventionGrounds {
@@ -47,6 +45,5 @@ mod tests {
         assert!(force_permitted(Some(&InterventionGrounds::ExposedFleeing)));
         assert!(force_permitted(Some(&InterventionGrounds::ActivelyHostile)));
         assert!(!force_permitted(Some(&InterventionGrounds::Surrendered)));
-        assert!(!force_permitted(Some(&InterventionGrounds::Secured)));
     }
 }

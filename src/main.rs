@@ -10,6 +10,7 @@ mod asset_pack_format;
 mod audio;
 mod bent_guard;
 mod body;
+mod blob;
 mod botanist;
 /// Screenshot-capture dev tool: HUD hide + free camera. See its own doc
 /// comment for why this is safe to toggle mid-session.
@@ -271,7 +272,7 @@ fn main() {
             // arms off, and after `hazards`-adjacent threads since a siege
             // vents through the ordinary smoke pipeline.
             // The first replacement arc; gated on a module-owned Spy campaign.
-            (showdown::ShowdownPlugin, spy::SpyPlugin),
+            (showdown::ShowdownPlugin, spy::SpyPlugin, blob::BlobPlugin),
             // Hostile pursuit, shared by the showdown and the Cult.
             combat::CombatPlugin,
         ),

@@ -1,0 +1,30 @@
+// Blob P3: a lower-maintenance core climbs the east stair, crosses the
+// maintenance wall/ceiling, and presses through Bridge and Medical airlocks.
+(
+    treatment: "space_cleaner",
+    treatment_units: 1.0,
+    overrun_seconds: 180.0,
+    core_attack_seconds: 10.0,
+    core_warning_seconds: 2.0,
+    core_attack_brute: 8,
+    growth_seconds: 15.0,
+    bud_seconds: 5.0,
+    suppression_seconds: 18.0,
+    wither_seconds: 8.0,
+    joint_strikes: 2,
+    core_strikes: 3,
+    sites: [
+        (id: "core", spot: "blob.core", role: Core, mount: Floor, parent: None, door_bridge: None, initially_active: true),
+        (id: "lower_feed", spot: "blob.lower_feed", role: Supply, mount: Floor, parent: Some("core"), door_bridge: None, initially_active: true),
+        (id: "stair_foot", spot: "blob.stair_foot", role: Joint, mount: Floor, parent: Some("lower_feed"), door_bridge: None, initially_active: false),
+        (id: "stair_rise", spot: "blob.stair_rise", role: Joint, mount: Floor, parent: Some("stair_foot"), door_bridge: None, initially_active: false),
+        (id: "rim", spot: "blob.rim", role: Supply, mount: Floor, parent: Some("stair_rise"), door_bridge: None, initially_active: false),
+        (id: "north_ceiling", spot: "blob.north_ceiling", role: Joint, mount: Ceiling, parent: Some("rim"), door_bridge: None, initially_active: false),
+        (id: "north_wall", spot: "blob.north_wall", role: Joint, mount: Wall, parent: Some("north_ceiling"), door_bridge: None, initially_active: false),
+        (id: "bridge_gate", spot: "blob.bridge_gate", role: Joint, mount: Floor, parent: Some("north_wall"), door_bridge: None, initially_active: false),
+        (id: "bridge_inside", spot: "blob.bridge_inside", role: Surface, mount: Floor, parent: Some("bridge_gate"), door_bridge: Some("bridge.maintenance"), initially_active: false),
+        (id: "south_wall", spot: "blob.south_wall", role: Joint, mount: Wall, parent: Some("rim"), door_bridge: None, initially_active: false),
+        (id: "medical_gate", spot: "blob.medical_gate", role: Joint, mount: Floor, parent: Some("south_wall"), door_bridge: None, initially_active: false),
+        (id: "medical_inside", spot: "blob.medical_inside", role: Surface, mount: Floor, parent: Some("medical_gate"), door_bridge: Some("medical.maintenance"), initially_active: false),
+    ],
+)

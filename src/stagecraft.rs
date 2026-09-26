@@ -337,7 +337,11 @@ fn animate_items(
                 // the model's forward with the arm hanging, which is where a
                 // held weapon's length points.
                 if let Some(weapon) = weapon {
-                    let grip = root.rotation().inverse() * hand.rotation();
+                    // Relative to the item's root, not from the hand alone:
+                    // in first person both share the FOV stretch, which skews
+                    // the hand's own global rotation but cancels out here.
+                    let (_, grip, _) = (root.affine().inverse() * hand.affine())
+                        .to_scale_rotation_translation();
                     t.rotation = grip;
                     t.translation += grip * Vec3::Z * weapon.0.reach_past_grip();
                 }

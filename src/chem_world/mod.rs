@@ -997,7 +997,7 @@ struct Harm {
 /// Consequences for deliberately dosing — or hitting — an ordinary resident
 /// without a valid treatment context. A useful, non-overdose treatment on an
 /// injured resident is tolerated but deliberately unrewarded.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn respond_to_unwanted_exposure(
     mut commands: Commands,
     mut exposures: MessageReader<ChemicalExposure>,

@@ -938,7 +938,10 @@ mod tests {
 
         assert!(app.world().get_resource::<Showdown>().is_none());
         assert_eq!(
-            app.world_mut().query::<&Assailant>().iter(app.world()).count(),
+            app.world_mut()
+                .query::<&Assailant>()
+                .iter(app.world())
+                .count(),
             0,
             "no legacy assailant may spawn beside the replacement"
         );

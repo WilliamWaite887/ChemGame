@@ -1301,6 +1301,7 @@ fn carry_held_containers(
     mut dropped: RemovedComponents<HeldBy>,
     local: Query<Entity, With<LocalPlayer>>,
     cameras: Query<(Entity, &PlayerCamera)>,
+    first_person_space: Query<(Entity, &ChildOf), With<crate::player::viewmodel::ViewmodelSpace>>,
     capture: Option<Res<crate::capture::CaptureState>>,
 ) {
     let Ok(me) = local.single() else {
@@ -1309,6 +1310,12 @@ fn carry_held_containers(
     let Some((camera, _)) = cameras.iter().find(|(_, camera)| camera.chemist == me) else {
         return;
     };
+    // Your items share the arms' stretch with the FOV, so a beaker stays the
+    // size of the hand holding it.
+    let camera = first_person_space
+        .iter()
+        .find(|(_, parent)| parent.parent() == camera)
+        .map_or(camera, |(space, _)| space);
 
     for (container, holder, slot, parent, transform) in &newly_held {
         let first_person = holder.0 == me && !capture.as_ref().is_some_and(|s| s.free_camera);

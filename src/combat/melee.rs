@@ -132,6 +132,8 @@ pub(crate) fn handle_melee(
     solids: Query<(&Transform, &Solid)>,
     inventory: Query<(Entity, &InventorySlot)>,
     weapons: Query<&MeleeWeapon>,
+    blob_sites: Query<(), With<crate::blob::BlobSite>>,
+    mut blob_hits: Option<ResMut<Messages<crate::blob::BlobHit>>>,
     mut bodies: Query<(
         &mut Body,
         Option<&Bloodstream>,
@@ -193,7 +195,24 @@ pub(crate) fn handle_melee(
         {
             continue;
         }
-        let Ok((mut body, blood, pursuing, assailant, cultist, grounds)) = bodies.get_mut(target) else {
+        if blob_sites.get(target).is_ok() {
+            next_swing.insert(player, now + swing.every / tempo);
+            if let Some(hits) = blob_hits.as_mut() {
+                hits.write(crate::blob::BlobHit { target });
+            }
+            crate::stagecraft::action(
+                &mut commands,
+                ActionCue {
+                    actor: player,
+                    item: held,
+                    kind: ActionKind::Punch.with_hand(request.hand),
+                    target: to,
+                },
+            );
+            continue;
+        }
+        let Ok((mut body, blood, pursuing, assailant, cultist, grounds)) = bodies.get_mut(target)
+        else {
             continue;
         };
         // Same rule `run_pursuers` keeps: nobody on the floor is a target.
