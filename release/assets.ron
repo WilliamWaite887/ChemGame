@@ -39,6 +39,24 @@
         (root: "sounds", extensions: ["ogg"]),
     ],
 
+    // These antagonist visuals are loaded by name at runtime. Directory rules
+    // above pack them, while this list makes a missing export fail the build.
+    required_files: [
+        "3dassets/glb/spy_assay_locker.glb",
+        "3dassets/glb/spy_tamper.glb",
+        "3dassets/glb/spy_relay.glb",
+        "3dassets/glb/spy_assay_cartridge.glb",
+        "3dassets/glb/blob_core.glb",
+        "3dassets/glb/blob_joint.glb",
+        "3dassets/glb/blob_surface.glb",
+        "textures/blob_feeding_trace.png",
+        "textures/blob_feeding_trace_1.png",
+        "textures/blob_feeding_trace_2.png",
+        "textures/blob_feeding_trace_3.png",
+        "textures/blob_goo_pool.png",
+        "textures/blob_goo_pool_1.png",
+    ],
+
     // These have runtime-looking extensions but are authoring output or
     // deliberately unused alternatives. Keeping them explicit makes a newly
     // added PNG/GLB fail the packaging audit until its intent is reviewed.
@@ -47,6 +65,16 @@
         (root: "3dassets/station_starter_kit/textures", extensions: ["png"]),
     ],
     ignored_files: [
+        // Antagonist contact sheets and Blob decal previews are authoring
+        // references; the GLBs and six runtime textures are packed above.
+        "3dassets/antagonist_props_preview.png",
+        "3dassets/blob_props_preview.png",
+        "3dassets/blob_feeding_trace_preview.png",
+        "3dassets/blob_feeding_trace_1_preview.png",
+        "3dassets/blob_feeding_trace_2_preview.png",
+        "3dassets/blob_feeding_trace_3_preview.png",
+        "3dassets/blob_goo_pool_0_preview.png",
+        "3dassets/blob_goo_pool_1_preview.png",
         // Cult expansion contact sheet. Runtime Cult GLBs use content_01.
         "3dassets/station_starter_kit/preview_expansion_cult.png",
         // These two are compiled into the executable with include_str! and do

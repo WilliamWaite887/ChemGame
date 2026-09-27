@@ -19,6 +19,8 @@ const RUNTIME_EXTENSIONS: &[&str] = &["glb", "map", "ogg", "png", "ron"];
 struct Manifest {
     packs: Vec<PackSpec>,
     public: Vec<Rule>,
+    #[serde(default)]
+    required_files: Vec<String>,
     ignored: Vec<Rule>,
     ignored_files: Vec<String>,
 }
@@ -85,6 +87,8 @@ fn run() -> Result<(), String> {
     )
     .map_err(|error| error.to_string())?;
 
+    // Preview/authoring files can be absent from a clean checkout. Their
+    // classification applies if present; only required_files must exist.
     let ignored_files: HashSet<_> = manifest
         .ignored_files
         .iter()
@@ -126,6 +130,8 @@ fn run() -> Result<(), String> {
         pack_entries.push((pack, paths));
     }
 
+    check_required_files(&asset_root, &manifest.required_files, &classification)?;
+
     let all_files = walk_files(&asset_root)?;
     let unclassified: Vec<_> = all_files
         .iter()
@@ -145,18 +151,6 @@ fn run() -> Result<(), String> {
             "runtime-shaped assets are not classified in {}:\n  {}",
             manifest_path.display(),
             unclassified.join("\n  ")
-        ));
-    }
-
-    let missing_ignored: Vec<_> = ignored
-        .iter()
-        .filter(|path| !asset_root.join(path).is_file())
-        .cloned()
-        .collect();
-    if !missing_ignored.is_empty() {
-        return Err(format!(
-            "ignored_files contains paths that no longer exist:\n  {}",
-            missing_ignored.join("\n  ")
         ));
     }
 
@@ -257,6 +251,24 @@ fn run() -> Result<(), String> {
         public.len(),
         source_only + ignored.len()
     );
+    Ok(())
+}
+
+fn check_required_files(
+    asset_root: &Path,
+    required_files: &[String],
+    classification: &HashMap<String, String>,
+) -> Result<(), String> {
+    for path in required_files {
+        let path = normalize_manifest_path(path)?;
+        if !asset_root.join(&path).is_file() {
+            return Err(format!("required runtime asset is missing: {path}"));
+        }
+        match classification.get(&path).map(String::as_str) {
+            Some(pack) if pack.ends_with(".cgp") => {}
+            _ => return Err(format!("required runtime asset is not packed: {path}")),
+        }
+    }
     Ok(())
 }
 

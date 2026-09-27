@@ -934,7 +934,7 @@ fn advance_plot(
         }
     }
 
-    for line in delivered_lines {
+    for line in delivered_lines.into_iter().filter(|line| !line.is_empty()) {
         radio.push(RadioEntry::new(crate::radio::RadioChannel::Common, line).positive());
     }
 
@@ -980,8 +980,15 @@ fn apply_counter_report(
     if def.counter_role == CounterTrackRole::DepartmentVictory && !campaign.module_owned() {
         campaign.plot = (campaign.plot + script.plot_per_counter_step).clamp(0, PLOT_MAX);
     }
+    // A replacement module airs its own acknowledgement; the legacy line
+    // describes a storyline that no longer runs.
+    let line = if campaign.module_owned() {
+        String::new()
+    } else {
+        def.counter_steps[index].delivered_line.clone()
+    };
     Some((
-        def.counter_steps[index].delivered_line.clone(),
+        line,
         CounterSupportApplied {
             campaign: campaign.id,
             antag: campaign.antag,
@@ -2484,6 +2491,20 @@ mod tests {
         let campaign = app.world().resource::<Campaign>();
         assert_eq!(campaign.outcome, None);
         assert!(campaign.plot >= 40, "support must not also cut the plot");
+    }
+
+    #[test]
+    fn module_owned_support_is_reported_without_the_legacy_line() {
+        let mut app = module_owned_app(AntagId::Spy);
+        resolve(&mut app, "Security", OrderKind::Counter, Outcome::Success);
+        assert!(app.world().resource::<Campaign>().countered[0]);
+        assert!(app.world().resource::<RadioLog>().entries.is_empty());
+        let applied = app
+            .world()
+            .resource::<Messages<CounterSupportApplied>>()
+            .iter_current_update_messages()
+            .count();
+        assert_eq!(applied, 1, "the module still hears about it");
     }
 
     #[test]

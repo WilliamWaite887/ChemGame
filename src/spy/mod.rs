@@ -57,8 +57,9 @@ impl Plugin for SpyPlugin {
             "spy.ron",
         ))
         .init_resource::<SpyState>()
-        .add_systems(OnEnter(AppState::Playing), load_spy_visuals)
-        .add_systems(
+        .add_systems(OnEnter(AppState::Playing), load_spy_visuals);
+        support::register(app);
+        app.add_systems(
             Update,
             (
                 (handle_spy_interactions, drive_operation, sync_world)
@@ -106,6 +107,7 @@ pub struct SpyScript {
     pub surrender_damage: f32,
     pub witness_metres: f32,
     pub lines: SpyLines,
+    pub support: support::SupportDef,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -268,6 +270,9 @@ pub struct SpyOperation {
     pub operative_damage: Damage,
     pub tamper_reported: bool,
     pub extraction_warned: bool,
+    /// What Security can do on the chemist's behalf (rule 4G.2).
+    #[serde(default)]
+    pub support: support::SecuritySupport,
 }
 
 impl SpyOperation {
@@ -288,6 +293,7 @@ impl SpyOperation {
             operative_damage: Damage::default(),
             tamper_reported: false,
             extraction_warned: false,
+            support: support::SecuritySupport::default(),
         }
     }
 
@@ -1229,6 +1235,8 @@ fn dress_carried_cartridges(
         }
     }
 }
+
+mod support;
 
 #[cfg(test)]
 mod tests;

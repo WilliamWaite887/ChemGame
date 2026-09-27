@@ -482,3 +482,169 @@ fn replan_never_revives_a_finished_or_withdrawing_operation() {
     op.replan();
     assert_eq!(op.phase, SpyPhase::Withdrawing);
 }
+
+// -- Security support: the order window as a remote control (rule 4G.2) ----
+
+fn support_app(success: f64) -> App {
+    let mut app = app();
+    let data = chem_sim::ChemData::from_ron(
+        include_str!("../../assets/data/chem.reagents.ron"),
+        include_str!("../../assets/data/chem.reactions.ron"),
+    )
+    .unwrap();
+    let crew: Vec<CrewDef> =
+        ron::from_str(include_str!("../../assets/data/station.crew.ron")).unwrap();
+    let config: crate::orders::OrderConfig =
+        ron::from_str(include_str!("../../assets/data/station.orders.ron")).unwrap();
+    app.insert_resource(crate::chem_data::ChemDb(data))
+        .insert_resource(crate::orders::StationData { crew, config })
+        .add_message::<crate::arc::CounterSupportApplied>()
+        .add_systems(
+            Update,
+            (
+                support::bank_support,
+                support::request_support,
+                support::run_officer,
+            )
+                .chain()
+                .run_if(spy_active),
+        );
+    app.world_mut()
+        .resource_mut::<threat::Authored<SpyScript>>()
+        .0
+        .support
+        .success_chance = success;
+    app
+}
+
+fn requests(app: &mut App) -> Vec<(crate::orders::Order, crate::orders::CounterOrder)> {
+    app.world_mut()
+        .query::<(
+            &crate::order_intake::PendingOrder,
+            &crate::orders::CounterOrder,
+        )>()
+        .iter(app.world())
+        .map(|(pending, counter)| (pending.order.clone(), *counter))
+        .collect()
+}
+
+fn deliver_support(app: &mut App) {
+    let campaign = app.world().resource::<Campaign>().id;
+    app.world_mut()
+        .write_message(crate::arc::CounterSupportApplied {
+            campaign,
+            antag: AntagId::Spy,
+            step: 0,
+        });
+    app.update();
+}
+
+fn officer(app: &mut App) -> Option<Entity> {
+    app.world_mut()
+        .query_filtered::<Entity, With<support::SupportOfficer>>()
+        .iter(app.world())
+        .next()
+}
+
+/// Delivered support, the operative carrying at a transmitting relay, and
+/// the officer standing beside them.
+fn officer_at_the_relay(app: &mut App) -> Entity {
+    to_carrying(app);
+    deliver_support(app);
+    assert_eq!(op(app).support.doses, 2);
+    teleport(app, TRANSMITTER);
+    step(app, 0.5);
+    assert_eq!(op(app).phase, SpyPhase::Extracting);
+    let dunn = officer(app).expect("Security answers a transmitting relay");
+    assert!(
+        op(app).exposed,
+        "Security acting in person names the operative"
+    );
+    app.world_mut()
+        .get_mut::<Transform>(dunn)
+        .unwrap()
+        .translation = Vec3::new(TRANSMITTER.x + 1.0, crate::crew::BODY_OFFSET, TRANSMITTER.z);
+    app.world_mut().entity_mut(dunn).remove::<Errand>();
+    dunn
+}
+
+#[test]
+fn security_asks_for_a_sedative_only_once_the_tampering_is_known() {
+    let mut app = support_app(1.0);
+    start(&mut app);
+    step(&mut app, 40.0);
+    assert!(requests(&mut app).is_empty(), "nobody knows anything yet");
+
+    teleport(&mut app, TRANSMITTER);
+    step(&mut app, 10.0);
+    teleport(&mut app, TAMPER);
+    step(&mut app, 1.0);
+    assert!(op(&app).tamper_reported);
+    step(&mut app, 25.0);
+    let asked = requests(&mut app);
+    assert_eq!(asked.len(), 1);
+    let chloral = app
+        .world()
+        .resource::<crate::chem_data::ChemDb>()
+        .reagent("chloral_hydrate");
+    assert_eq!(asked[0].0.reagent, chloral);
+    assert!(asked[0].0.specific, "a lookalike is not a sedative");
+    assert_eq!(asked[0].1.campaign, op(&app).campaign);
+    step(&mut app, 120.0);
+    assert_eq!(requests(&mut app).len(), 1, "never two at once");
+}
+
+#[test]
+fn undelivered_support_never_sends_anyone() {
+    let mut app = support_app(1.0);
+    to_carrying(&mut app);
+    teleport(&mut app, TRANSMITTER);
+    step(&mut app, 5.0);
+    assert!(officer(&mut app).is_none());
+}
+
+#[test]
+fn a_supplied_officer_sedates_and_secures_the_operative() {
+    let mut app = support_app(1.0);
+    officer_at_the_relay(&mut app);
+    step(&mut app, 3.0);
+    let campaign = app.world().resource::<Campaign>();
+    assert_eq!(campaign.outcome, Some(ArcOutcome::StoppedDirectly));
+    assert_eq!(campaign.player_won(), Some(true));
+    assert_eq!(op(&app).custody, OperativeCustody::Secured);
+    assert_eq!(op(&app).cartridge, CartridgeCustody::World);
+    assert_eq!(cartridges(&mut app), 1);
+    assert!(operative(&mut app).is_none());
+    assert!(officer(&mut app).is_none());
+}
+
+#[test]
+fn missed_attempts_spend_the_doses_and_leave_it_to_the_chemist() {
+    let mut app = support_app(0.0);
+    officer_at_the_relay(&mut app);
+    step(&mut app, 6.0);
+    assert_eq!(op(&app).support.doses, 0);
+    assert!(
+        officer(&mut app).is_none(),
+        "an officer with nothing left goes home"
+    );
+    assert_eq!(app.world().resource::<Campaign>().outcome, None);
+    let dry = script().support.dry_line;
+    assert!(app
+        .world()
+        .resource::<RadioLog>()
+        .entries
+        .iter()
+        .any(|entry| entry.text == dry));
+}
+
+#[test]
+fn support_is_banked_once_and_survives_a_save() {
+    let mut app = support_app(1.0);
+    start(&mut app);
+    deliver_support(&mut app);
+    deliver_support(&mut app);
+    assert_eq!(op(&app).support.doses, 2, "one delivery, one allotment");
+    let saved: SpyOperation = ron::from_str(&ron::to_string(&op(&app)).unwrap()).unwrap();
+    assert_eq!(saved.support, op(&app).support);
+}
