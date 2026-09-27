@@ -412,8 +412,12 @@ fn sample(
             keyboard |= Action::SwitchHand.bit();
         }
     }
+    // Anything still held across a context switch waits for its release. Not
+    // just what was held before: a panel never records the mouse, so the click
+    // on a button that closes it (Accept) would otherwise arrive in roaming as
+    // a fresh UseHand and punch the customer.
     if frame.initialized && frame.context != context {
-        frame.suppressed_keyboard |= keyboard & frame.previous_keyboard;
+        frame.suppressed_keyboard |= keyboard;
     }
     frame.suppressed_keyboard &= keyboard;
     frame.previous_keyboard = keyboard;
@@ -696,6 +700,42 @@ mod tests {
         assert!(!frame.take(Action::UseHand));
         assert!(!frame.take(Action::SwitchHand));
         assert!(!frame.take(Action::CombineHands));
+    }
+
+    /// Clicking Accept closes the conversation while the button is still down;
+    /// that click must not land in the world as a punch.
+    #[test]
+    fn the_click_that_closes_a_panel_does_not_act_in_the_world() {
+        let mut app = roaming_app();
+        let set_mode = |app: &mut App, to: InteractionMode| {
+            let mut modes = app.world_mut().query::<&mut InteractionMode>();
+            *modes.single_mut(app.world_mut()).unwrap() = to;
+        };
+        set_mode(&mut app, InteractionMode::ReadingBook(None));
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        set_mode(&mut app, InteractionMode::Roaming);
+        app.update();
+        assert!(!app
+            .world_mut()
+            .resource_mut::<LocalInputFrame>()
+            .take(Action::UseHand));
+        // Released and pressed again, it is an ordinary click.
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert!(app
+            .world_mut()
+            .resource_mut::<LocalInputFrame>()
+            .take(Action::UseHand));
     }
 
     #[test]

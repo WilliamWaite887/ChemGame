@@ -1233,7 +1233,12 @@ fn apply_infestation(
                         .as_deref()
                         .and_then(crate::orders::Department::from_role)?;
                     let share = covered.get(&department).copied()?;
-                    Some((spots.get(&site.spot)?.translation, share))
+                    // Measured at floor-marker height over the floor under the
+                    // site, so wall and ceiling growth reaches the crew below it.
+                    let spot = spots.get(&site.spot)?;
+                    let floor = footing(&spot, site.mount).foot.y;
+                    let at = spot.translation.with_y(floor + FLOOR_BELOW_MARKER);
+                    Some((at, share))
                 })
                 .collect();
             for (at, mut body) in &mut crew {
@@ -2683,5 +2688,51 @@ mod tests {
             .damage
             .toxin
             .is_positive());
+    }
+
+    /// Wall and ceiling markers sit metres above the floor. A worker on the
+    /// floor under ceiling growth is still beside it.
+    #[test]
+    fn ceiling_growth_hurts_crew_on_the_floor_below() {
+        let mut app = infestation_app();
+        for id in ["a_botany", "a_botany_1", "a_botany_2"] {
+            set_stage(&mut app, id, SiteStage::Active);
+        }
+        let overhead = {
+            let script = &app.world().resource::<Script>().0;
+            let spot = &script.sites[at(script, "a_botany_2")].spot;
+            app.world()
+                .resource::<CrisisSpots>()
+                .get(spot)
+                .unwrap()
+                .translation
+        };
+        let worker = app
+            .world_mut()
+            .spawn((
+                crate::crew::CrewMember {
+                    name: "Grower Chen".into(),
+                    role: "Botany".into(),
+                },
+                // Standing on the floor, 2.5 m under the ceiling marker.
+                Transform::from_translation(overhead - Vec3::Y * 2.5),
+                Body::default(),
+            ))
+            .id();
+        // Several ticks: exposure is a roll against coverage share.
+        let injury = app.world().resource::<Script>().0.infestation_injury_seconds;
+        for _ in 0..8 {
+            step(&mut app, injury + 0.5);
+        }
+        assert!(
+            app.world()
+                .get::<Body>(worker)
+                .unwrap()
+                .0
+                .damage
+                .toxin
+                .is_positive(),
+            "growth on the ceiling reaches whoever works underneath it"
+        );
     }
 }

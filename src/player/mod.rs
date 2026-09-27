@@ -721,6 +721,7 @@ fn drive_chemist_animation(
         Option<&crate::containers::InventorySlot>,
     )>,
     mut players: Query<(
+        Entity,
         &mut AnimationPlayer,
         &mut AnimationTransitions,
         &mut ChemistAnimationController,
@@ -729,7 +730,7 @@ fn drive_chemist_animation(
     let Some(assets) = assets else {
         return;
     };
-    for (mut player, mut transitions, mut controller) in &mut players {
+    for (rig, mut player, mut transitions, mut controller) in &mut players {
         let Ok((blood, body, agitating)) = bloods.get(controller.chemist) else {
             continue;
         };
@@ -784,6 +785,12 @@ fn drive_chemist_animation(
             commands
                 .entity(controller.chemist)
                 .insert(PresentedSymptom(desired.authored_symptom()));
+            crate::character_animation::update_ragdoll(
+                &mut commands,
+                rig,
+                controller.current,
+                desired,
+            );
             controller.current = desired;
         } else if let Some(active) = player.animation_mut(node) {
             active.set_speed(speed);

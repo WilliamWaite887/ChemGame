@@ -42,6 +42,8 @@ const ARRIVE_EPSILON: f32 = 0.12;
 /// `drive_crew_animation`'s own work-post check, and by
 /// `ambient_behaviour`'s "already standing there" crisis check.
 const POST_PROXIMITY: f32 = 1.5;
+/// How far a patient lying down may be from a bed's mattress to be laid on it.
+const BED_REACH: f32 = 3.0;
 /// Distance from the floor a crew member is standing on to their entity
 /// origin — the `body_offset` [`crate::lab::WalkableAreas::contain_on_surface`]
 /// wants, and the height [`spawn_crew_member`] starts them at.
@@ -1092,16 +1094,19 @@ fn drive_crew_animation(
         &crate::containers::HeldBy,
         Option<&crate::containers::InventorySlot>,
     )>,
+    decorations: Query<(&crate::lab::tb::DecorationSpot, &GlobalTransform)>,
     mut players: Query<(
+        Entity,
         &mut AnimationPlayer,
         &mut AnimationTransitions,
         &mut CrewAnimationController,
+        Option<&mut crate::character_animation::Ragdoll>,
     )>,
 ) {
     let Some(assets) = assets else {
         return;
     };
-    for (mut player, mut transitions, mut controller) in &mut players {
+    for (rig, mut player, mut transitions, mut controller, ragdoll) in &mut players {
         let Ok((blood, body)) = bloods.get(controller.crew) else {
             continue;
         };
@@ -1135,6 +1140,25 @@ fn drive_crew_animation(
             Ok(crate::utility_ai::NpcPosture::Sitting) if !moving => CharacterPosture::Sitting,
             _ => CharacterPosture::Standing,
         };
+        // An admitted patient is parked on the bed's floor access spot; the
+        // body goes on the nearest bed's mattress instead.
+        if let Some(mut ragdoll) = ragdoll {
+            let bed = (posture == CharacterPosture::Lying)
+                .then(|| transforms.get(controller.crew).ok())
+                .flatten()
+                .and_then(|at| {
+                    decorations
+                        .iter()
+                        .filter(|(spot, _)| spot.kind.trim() == "med.patient_bay")
+                        .map(|(_, bay)| crate::character_animation::bed_pelvis(bay))
+                        .filter(|bed| bed.translation.distance(at.translation) < BED_REACH)
+                        .min_by(|a, b| {
+                            let d = |bed: &Transform| bed.translation.distance(at.translation);
+                            d(a).total_cmp(&d(b))
+                        })
+                });
+            ragdoll.rest_on(bed);
+        }
         let post_animation = if !moving {
             members
                 .get(controller.crew)
@@ -1194,6 +1218,12 @@ fn drive_crew_animation(
             commands
                 .entity(controller.crew)
                 .insert(PresentedSymptom(desired.authored_symptom()));
+            crate::character_animation::update_ragdoll(
+                &mut commands,
+                rig,
+                controller.current,
+                desired,
+            );
             controller.current = desired;
         } else if let Some(active) = player.animation_mut(node) {
             active.set_speed(speed);

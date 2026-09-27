@@ -272,10 +272,24 @@ pub enum ArcLifecycle {
 /// Replacement arcs that exist but have not passed their playtest gate. Only
 /// the debug antagonist test save can force one; random selection still gets
 /// the legacy arc.
-const REPLACEMENTS_IN_DEVELOPMENT: &[AntagId] = &[AntagId::Spy, AntagId::Blob];
+const REPLACEMENTS_IN_DEVELOPMENT: &[AntagId] = &[];
 
 /// Replacement arcs accepted for ordinary chemist careers.
-const REPLACEMENTS_READY: &[AntagId] = &[];
+const REPLACEMENTS_READY: &[AntagId] = &[AntagId::Spy, AntagId::Blob];
+
+/// The only antagonists a release build rolls. Debug builds roll the whole
+/// script so unfinished ones stay testable.
+const RELEASE_ROSTER: &[AntagId] = &[AntagId::Cult, AntagId::Spy, AntagId::Blob];
+
+/// What a new or re-rolled campaign may draw from.
+fn rollable(script: &Script) -> Vec<AntagId> {
+    script
+        .antagonists
+        .iter()
+        .map(|def| def.id)
+        .filter(|id| cfg!(debug_assertions) || RELEASE_ROSTER.contains(id))
+        .collect()
+}
 
 /// Which lifecycle a new arc gets. Antagonist mode keeps its current
 /// behaviour until it is migrated separately.
@@ -771,7 +785,7 @@ fn assign_campaign(
         return;
     };
 
-    let available: Vec<AntagId> = script.antagonists.iter().map(|def| def.id).collect();
+    let available = rollable(&script);
     let choice = choice.map(|c| *c);
     let antag = match choice.and_then(|c| c.antag) {
         Some(forced) => forced,
@@ -836,7 +850,7 @@ fn reroll_campaign(
         return;
     }
 
-    let available: Vec<AntagId> = script.antagonists.iter().map(|def| def.id).collect();
+    let available = rollable(&script);
     let Some(antag) = pick_antag(&available, &thwarted.0, &mut rand::rng()) else {
         warn!("station.arc.ron lists no antagonists — cannot re-roll a campaign");
         return;
@@ -2415,15 +2429,14 @@ mod tests {
     }
 
     #[test]
-    fn only_a_forced_chemist_run_enters_an_unfinished_replacement() {
+    fn spy_replacement_runs_in_ordinary_careers() {
         assert_eq!(
             lifecycle_for(AntagId::Spy, Mode::Chemist, true),
             ArcLifecycle::Module
         );
         assert_eq!(
             lifecycle_for(AntagId::Spy, Mode::Chemist, false),
-            ArcLifecycle::Legacy,
-            "ordinary selection must not enter an incomplete replacement"
+            ArcLifecycle::Module
         );
         assert_eq!(
             lifecycle_for(AntagId::Spy, Mode::Antagonist, true),
@@ -2451,21 +2464,24 @@ mod tests {
     }
 
     #[test]
-    fn blob_replacement_is_debug_forced_only() {
+    fn blob_replacement_runs_in_ordinary_careers() {
         assert_eq!(lifecycle_for(AntagId::Blob, Mode::Chemist, true), ArcLifecycle::Module);
-        assert_eq!(lifecycle_for(AntagId::Blob, Mode::Chemist, false), ArcLifecycle::Legacy);
+        assert_eq!(lifecycle_for(AntagId::Blob, Mode::Chemist, false), ArcLifecycle::Module);
         assert_eq!(lifecycle_for(AntagId::Blob, Mode::Antagonist, true), ArcLifecycle::Legacy);
     }
 
     #[test]
-    fn a_re_roll_never_carries_an_unfinished_replacement_forward() {
+    fn a_re_roll_gets_the_lifecycle_of_what_it_drew() {
         let mut app = module_owned_app(AntagId::Spy);
         app.world_mut().resource_mut::<Campaign>().outcome = Some(ArcOutcome::StoppedDirectly);
         app.update();
         advance(&mut app, REROLL_COOLDOWN_SECONDS + 1.0);
         let campaign = app.world().resource::<Campaign>();
         assert_eq!(campaign.id, CampaignId(2));
-        assert_eq!(campaign.lifecycle, ArcLifecycle::Legacy);
+        assert_eq!(
+            campaign.lifecycle,
+            lifecycle_for(campaign.antag, Mode::Chemist, false)
+        );
     }
 
     #[test]

@@ -31,6 +31,7 @@ mod estrangement;
 #[cfg(feature = "trenchbroom")]
 mod freight;
 mod fx;
+mod game_log;
 mod hazards;
 mod inspection;
 mod instability;
@@ -273,6 +274,8 @@ fn main() {
             // vents through the ordinary smoke pipeline.
             // The first replacement arc; gated on a module-owned Spy campaign.
             (showdown::ShowdownPlugin, spy::SpyPlugin, blob::BlobPlugin),
+            // Whole-session text log beside `saves/` (gamelog.txt).
+            game_log::GameLogPlugin,
             // Hostile pursuit, shared by the showdown and the Cult.
             combat::CombatPlugin,
         ),

@@ -54,6 +54,23 @@ const ALREADY_KNOWS: f32 = 0.5;
 /// hardening into fact by circulating.
 const HEARSAY_RETENTION: f32 = 0.6;
 
+/// How much better than what a listener already holds a telling must be.
+///
+/// Without this a reporter below `ALREADY_KNOWS / HEARSAY_RETENTION` (0.83)
+/// could never lift a listener past `ALREADY_KNOWS`, so it re-told the same
+/// person every few seconds for the rest of the shift. The margin also stops a
+/// witness still looking at the body, whose memory keeps refreshing, re-telling
+/// the moment the listener's copy decays at all.
+const RETELL_GAIN: f32 = 0.1;
+
+/// Whether telling a listener who holds `held` would teach them anything, from
+/// a reporter who is `certainty` sure. Shared by the offer and the delivery so
+/// the two can never disagree about who still needs telling.
+fn would_learn(held: Option<f32>, certainty: f32) -> bool {
+    let told = certainty * HEARSAY_RETENTION;
+    held.is_none_or(|held| held < ALREADY_KNOWS && held + RETELL_GAIN < told)
+}
+
 /// How far a reporter will walk to tell someone, in metres. Beyond this it is
 /// not worth abandoning a post for.
 const REPORT_RANGE: f32 = 20.0;
@@ -120,9 +137,12 @@ fn offer_reports(
                 .iter()
                 .filter(|(other, _, _, _)| other != reporter && *other != subject)
                 .filter(|(_, _, _, their_memory)| {
-                    their_memory
-                        .best_about(subject, fact.kind, now)
-                        .is_none_or(|held| held.confidence_at(now) < ALREADY_KNOWS)
+                    would_learn(
+                        their_memory
+                            .best_about(subject, fact.kind, now)
+                            .map(|held| held.confidence_at(now)),
+                        certainty,
+                    )
                 })
                 .filter(|(_, _, their_at, _)| their_at.distance(*at) <= REPORT_RANGE)
                 .map(|(entity, other, their_at, _)| (*entity, *other, *their_at))
@@ -228,10 +248,12 @@ fn deliver_reports(
             if listener_at.translation.distance(here) > CONVERSATION_RANGE {
                 continue;
             }
-            if their_memory
-                .best_about(fact.subject.expect("filtered above"), fact.kind, now)
-                .is_some_and(|held| held.confidence_at(now) >= ALREADY_KNOWS)
-            {
+            if !would_learn(
+                their_memory
+                    .best_about(fact.subject.expect("filtered above"), fact.kind, now)
+                    .map(|held| held.confidence_at(now)),
+                fact.confidence_at(now),
+            ) {
                 continue;
             }
             their_memory.remember(MemoryFact {
@@ -695,6 +717,47 @@ mod tests {
             buffer.for_agent(uninformed).next().is_none(),
             "a crew member who knows nothing has nothing to report"
         );
+    }
+
+    /// The ReportIncident loop from a playtest: Miner Sato, 0.36 sure of a
+    /// casualty, told the same listener every ~3.5s for five minutes, because
+    /// hearsay at 0.36 × 0.6 never reached `ALREADY_KNOWS`. Once told, the
+    /// listener must stop being offered.
+    #[test]
+    fn a_vague_witness_does_not_retell_the_same_listener() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<UtilityOpportunityBuffer>()
+            .add_systems(Update, offer_reports);
+
+        let victim = app.world_mut().spawn(Transform::default()).id();
+        let witness = crew_at(&mut app, 1, 0.0);
+        let listener = crew_at(&mut app, 2, 1.0);
+        app.world_mut()
+            .get_mut::<NpcMemory>(witness)
+            .unwrap()
+            .remember(seen(victim, 0.36, 0.0));
+        // What one delivery leaves behind: the witness's certainty as hearsay.
+        app.world_mut()
+            .get_mut::<NpcMemory>(listener)
+            .unwrap()
+            .remember(MemoryFact {
+                modality: Modality::Told,
+                source: Some(witness),
+                confidence: 0.36 * HEARSAY_RETENTION,
+                ..seen(victim, 0.36, 0.0)
+            });
+        app.update();
+
+        assert!(
+            app.world()
+                .resource::<UtilityOpportunityBuffer>()
+                .for_agent(witness)
+                .next()
+                .is_none(),
+            "a listener already told everything this witness knows is not told again"
+        );
+        assert!(would_learn(None, 0.36), "someone who knows nothing still is");
     }
 
     /// A half-glimpsed thing is not worth abandoning a post for. Without this

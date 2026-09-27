@@ -10,8 +10,9 @@
     treatment: "space_cleaner",
     treatment_units: 1.0,
     // One stability hit per fully covered department per this many seconds;
-    // half a department covered costs half as often.
-    infestation_drain_seconds: 60.0,
+    // half a department covered costs half as often. (Playtest 2026-09-27:
+    // 60 took an unattended station from 100 to 65 in six minutes.)
+    infestation_drain_seconds: 90.0,
     // Every this many seconds, each crew member working right beside live
     // growth inside a department may be hurt by it, likelier the more of the
     // department is covered. The injury goes to Medical like any other.
@@ -21,10 +22,14 @@
     core_warning_seconds: 2.0,
     core_attack_brute: 8,
     // A new bud starts at most this often, once its parent is fully grown.
-    growth_seconds: 30.0,
+    // Together with `bud_seconds` this is about 90-100 s per site, so the
+    // first department falls roughly 8 minutes after spawn. (Playtest
+    // 2026-09-27: 30/40 reached Botany in 4 minutes.)
+    growth_seconds: 60.0,
     // How long a bud takes to creep from its parent. Sites are up to 20 m
-    // apart, so this is the visible crawl speed (about half a metre a second).
-    bud_seconds: 40.0,
+    // apart, so this is the visible crawl speed (about a third of a metre a
+    // second).
+    bud_seconds: 60.0,
     suppression_seconds: 18.0,
     wither_seconds: 8.0,
     joint_strikes: 2,
