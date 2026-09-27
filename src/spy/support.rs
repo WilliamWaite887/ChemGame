@@ -18,7 +18,7 @@ use chem_sim::{StatusKind, Units};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    able, spawn_cartridge, spy_active, CartridgeCustody, OperativeCustody, OperativeDef, Script,
+    spawn_cartridge, spy_active, CartridgeCustody, OperativeCustody, OperativeDef, Script,
     SpyOperative, SpyPhase, SpyState,
 };
 use crate::arc::{ArcOutcome, Campaign, CounterSupportApplied};
@@ -212,6 +212,7 @@ type Operatives<'w, 's> = Query<
         &'static Transform,
         &'static Body,
         Option<&'static mut Bloodstream>,
+        Has<crate::utility_ai::ReturnedOnDischarge>,
     ),
     (With<SpyOperative>, Without<SupportOfficer>),
 >;
@@ -238,10 +239,13 @@ pub(super) fn run_officer(
 
     // Security only moves on what the station can see: an exposed operative,
     // or a relay already transmitting.
-    let called = matches!(op.phase, SpyPhase::Extracting | SpyPhase::Stranded) || op.exposed;
-    let down = operative
-        .as_ref()
-        .is_some_and(|(_, _, body, blood)| !able(body, blood.as_deref()));
+    // Security only moves on what the station has seen or heard: an exposed
+    // operative, or a relay someone heard transmitting.
+    let called = op.exposed
+        || (op.extraction_warned && op.transmitter == super::TransmitterState::Transmitting);
+    let down = operative.as_ref().is_some_and(|(_, _, body, blood, in_medical)| {
+        super::helpless(body, blood.as_deref(), *in_medical)
+    });
     let useful = op.support.doses > 0 || (down && op.exposed);
     let wanted = op.support.delivered
         && called
@@ -288,7 +292,7 @@ pub(super) fn run_officer(
         commands.entity(officer).despawn();
         return;
     }
-    let Some((operative, target_at, _, blood)) = operative else {
+    let Some((operative, target_at, _, blood, _)) = operative else {
         return;
     };
     let from = officer_at.translation;

@@ -1506,6 +1506,10 @@ struct ProgressSave {
     /// The replacement Spy arc's private operation. See `spy::SpyState`.
     #[serde(default)]
     spy_operation: Option<crate::spy::SpyOperation>,
+    /// Cult disturbances a crew member has already seen and reported.
+    /// See `cult::sightings`.
+    #[serde(default)]
+    cult_reported: Vec<usize>,
     /// Authority-owned Blob graph and timers, rebuilt into world sites on load.
     #[serde(default)]
     blob_progress: crate::blob::BlobProgress,
@@ -1789,6 +1793,7 @@ fn load_progress(
         progress.seeded = save.cult_seeded;
         progress.rite_remaining = save.cult_rite_remaining;
         progress.sacrament = save.cult_sacrament.clone();
+        progress.reported = save.cult_reported.clone();
     }
     if let Some(mut progress) = smuggler_progress {
         progress.0 = save.smuggler_progress;
@@ -2010,6 +2015,10 @@ fn persist_progress(
         bent_guard_progress: bent_guard_progress.map(|p| p.0).unwrap_or(0),
         campaign: campaign.map(|c| c.clone()),
         spy_operation: covert.spy.as_ref().and_then(|spy| spy.0.clone()),
+        cult_reported: cult_progress
+            .as_ref()
+            .map(|p| p.reported.clone())
+            .unwrap_or_default(),
         blob_progress: covert.blob.as_ref().map(|blob| (**blob).clone()).unwrap_or_default(),
         addictions: addictions.clone(),
         estranged: estranged.map(|e| e.0.clone()).unwrap_or_default(),

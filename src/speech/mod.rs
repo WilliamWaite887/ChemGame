@@ -760,6 +760,9 @@ pub enum Situation {
     Exhausted,
     /// Working in a department whose Chemistry supply is low or out.
     ShortOfSupplies,
+    /// Their own department has the Blob growing in it. Louder than supplies:
+    /// it is on the floor they are standing on.
+    Overgrown,
 }
 
 impl Situation {
@@ -772,7 +775,7 @@ impl Situation {
     /// whole utility-controlled crew could be mute while the suite stayed
     /// green — a hardcoded list cannot notice a variant nobody added to it.
     #[cfg(test)]
-    pub const ALL: [Situation; 14] = [
+    pub const ALL: [Situation; 15] = [
         Situation::Errand,
         Situation::Waiting,
         Situation::Passing,
@@ -787,6 +790,7 @@ impl Situation {
         Situation::Hungry,
         Situation::Exhausted,
         Situation::ShortOfSupplies,
+        Situation::Overgrown,
     ];
 
     /// Exists so [`Situation::ALL`] cannot silently fall behind the enum.
@@ -812,6 +816,7 @@ impl Situation {
             Situation::Hungry => "Hungry",
             Situation::Exhausted => "Exhausted",
             Situation::ShortOfSupplies => "ShortOfSupplies",
+            Situation::Overgrown => "Overgrown",
         }
     }
 
@@ -1065,11 +1070,23 @@ fn notice_arrivals(
         } else if ambient {
             Situation::Passing
         } else if let Some(situation) = activity.copied().and_then(Situation::from_activity) {
-            let short = supplies.as_ref().is_some_and(|supplies| {
-                crate::orders::Department::from_role(&member.role)
-                    .is_some_and(|department| supplies.reading(department) != StockLevel::Stocked)
+            let department = crate::orders::Department::from_role(&member.role);
+            let short = supplies.as_ref().zip(department).is_some_and(|(supplies, department)| {
+                supplies.reading(department) != StockLevel::Stocked
             });
-            situation.refine(short, needs)
+            let overgrown = supplies.as_ref().zip(department).is_some_and(
+                |(supplies, department)| supplies.infestation(department) > 0.0,
+            );
+            if overgrown
+                && matches!(
+                    situation,
+                    Situation::Working | Situation::Helping | Situation::Passing
+                )
+            {
+                Situation::Overgrown
+            } else {
+                situation.refine(short, needs)
+            }
         } else {
             continue;
         };
@@ -1680,6 +1697,17 @@ pub enum Knows {
     /// The Cult's marks are up somewhere on the station and nobody has
     /// cleaned them off.
     MarksOnTheWalls,
+    /// Someone has seen the Blob and said so on the radio, and it is still
+    /// alive.
+    GrowthReported,
+    /// It is growing inside this speaker's own department.
+    GrowthInOurDepartment,
+    /// A crew member has found and reported the Spy's handiwork, and the
+    /// operation is still running.
+    TamperingReported,
+    /// A crew member has seen and reported one of the Cult's wards or
+    /// guards, and the Cult is still active.
+    CultSighted,
 }
 
 impl Knows {
@@ -1718,6 +1746,10 @@ impl Knows {
             Knows::IncidentOpen => Some(&["Engineering", "Medical"]),
             // Service hears the mood; Security is who gets sent to scrub it.
             Knows::MarksOnTheWalls => Some(&["Service", "Security"]),
+            // It went out on the radio; and everyone knows their own floor.
+            Knows::GrowthReported | Knows::GrowthInOurDepartment => None,
+            // Both went out on the radio when a crew member found them.
+            Knows::TamperingReported | Knows::CultSighted => None,
             // On the standing board already — no longer a secret to keep.
             Knows::AntagNamed => None,
             Knows::SuspicionStirring | Knows::SuspicionHigh | Knows::UnderworldActive => {
@@ -1771,6 +1803,9 @@ pub struct StationMood<'w, 's> {
     incidents: Option<Res<'w, crate::utility_ai::IncidentLedger>>,
     // Spent or live, a mark on the wall is a mark on the wall.
     marks: Query<'w, 's, (), With<crate::cult::aftermath::CultResidue>>,
+    blob: Option<Res<'w, crate::blob::BlobProgress>>,
+    spy: Option<Res<'w, crate::spy::SpyState>>,
+    cult: Option<Res<'w, crate::cult::CultProgress>>,
 }
 
 impl StationMood<'_, '_> {
@@ -1838,7 +1873,40 @@ impl StationMood<'_, '_> {
                 .as_ref()
                 .is_some_and(|ledger| ledger.active().next().is_some()),
             Knows::MarksOnTheWalls => !self.marks.is_empty(),
+            Knows::GrowthReported => {
+                self.blob_live() && self.blob.as_ref().is_some_and(|blob| blob.announced)
+            }
+            Knows::GrowthInOurDepartment => crate::orders::Department::from_role(&member.role)
+                .zip(self.supplies.as_ref())
+                .is_some_and(|(department, supplies)| supplies.infestation(department) > 0.0),
+            Knows::TamperingReported => {
+                self.live(crate::arc::AntagId::Spy)
+                    && self
+                        .spy
+                        .as_ref()
+                        .and_then(|spy| spy.0.as_ref())
+                        .is_some_and(|op| {
+                            op.tamper_reported || op.case.clamp_read || op.case.relay_read
+                        })
+            }
+            Knows::CultSighted => {
+                self.live(crate::arc::AntagId::Cult)
+                    && self
+                        .cult
+                        .as_ref()
+                        .is_some_and(|cult| !cult.reported.is_empty())
+            }
         }
+    }
+
+    fn live(&self, antag: crate::arc::AntagId) -> bool {
+        self.campaign
+            .as_ref()
+            .is_some_and(|campaign| campaign.antag == antag && campaign.outcome.is_none())
+    }
+
+    fn blob_live(&self) -> bool {
+        self.live(crate::arc::AntagId::Blob)
     }
 
     fn tier(&self) -> crate::instability::StabilityBand {

@@ -55,6 +55,11 @@ const NEED_BOOST: f32 = 3.0;
 /// the debrief is legitimate, but a career parked for an hour still finds the
 /// station has got on without it.
 const DEBRIEF_SLOWDOWN: f32 = 3.0;
+/// How much longer a job takes in a department the Blob has fully covered:
+/// 3.0 is four times as long. Grows linearly with how much is covered.
+const INFESTED_PACE_COST: f32 = 3.0;
+/// How much likelier an accident is in a fully covered department.
+const INFESTED_RISK_BONUS: f32 = 3.0;
 
 #[derive(Resource, Clone, Debug, Default)]
 pub struct DepartmentSupplies {
@@ -65,6 +70,10 @@ pub struct DepartmentSupplies {
     session_age: f32,
     tick: f32,
     out_for: HashMap<Department, f32>,
+    /// How much of each department something hostile has physically covered
+    /// (the Blob), 0 to 1. Work slows and accidents rise with it. Session
+    /// state, rewritten every tick by whoever owns the growth; never saved.
+    infestation: HashMap<Department, f32>,
 }
 
 impl DepartmentSupplies {
@@ -83,12 +92,14 @@ impl DepartmentSupplies {
 
     /// Multiplier on how long a job takes.
     pub fn pace_scale(&self, department: Department) -> f32 {
-        1.0 + EMPTY_PACE_COST * self.shortage(department)
+        (1.0 + EMPTY_PACE_COST * self.shortage(department))
+            * (1.0 + INFESTED_PACE_COST * self.infestation(department))
     }
 
     /// Multiplier on a job's authored accident risk.
     pub fn risk_scale(&self, department: Department) -> f32 {
-        1.0 + EMPTY_RISK_BONUS * self.shortage(department)
+        (1.0 + EMPTY_RISK_BONUS * self.shortage(department))
+            * (1.0 + INFESTED_RISK_BONUS * self.infestation(department))
     }
 
     /// Relative chance this department's crew is the next to place an order.
@@ -104,6 +115,23 @@ impl DepartmentSupplies {
             StockLevel::Low
         } else {
             StockLevel::Stocked
+        }
+    }
+
+    /// How much of this department is covered by hostile growth, 0 to 1.
+    pub fn infestation(&self, department: Department) -> f32 {
+        self.infestation.get(&department).copied().unwrap_or(0.0)
+    }
+
+    /// Replaces every department's coverage. Missing means clear.
+    pub fn set_infestation(&mut self, coverage: HashMap<Department, f32>) {
+        let coverage: HashMap<Department, f32> = coverage
+            .into_iter()
+            .filter(|(_, share)| *share > 0.0)
+            .map(|(department, share)| (department, share.min(1.0)))
+            .collect();
+        if self.infestation != coverage {
+            self.infestation = coverage;
         }
     }
 

@@ -1160,6 +1160,62 @@ fn abort_medical_transport(
 }
 
 #[allow(clippy::type_complexity)]
+/// A patient some other system lent to Medical — an antagonist's operative,
+/// say, who is not a station resident. On discharge they go back to that
+/// system (marked [`Discharged`]) instead of joining the utility AI.
+#[derive(Component)]
+pub struct ReturnedOnDischarge;
+
+/// Treated and released; the system that lent them to Medical takes them
+/// back and removes this.
+#[derive(Component)]
+pub struct Discharged;
+
+/// Hands a treated patient back: to the utility AI, or to whichever system
+/// lent them to Medical.
+#[allow(clippy::too_many_arguments)]
+fn discharge(
+    commands: &mut Commands,
+    entity: Entity,
+    member: Option<&CrewMember>,
+    returned: bool,
+    owner: &mut ControlOwner,
+    locomotion: &mut LocomotionOwner,
+    activity: &mut NpcActivity,
+    posture: &mut NpcPosture,
+) {
+    commands
+        .entity(entity)
+        .remove::<MedicalPatient>()
+        .remove::<InpatientCare>()
+        .remove::<TransportedPatient>();
+    if returned {
+        commands
+            .entity(entity)
+            .remove::<(UtilityControlBundle, ReturnedOnDischarge)>()
+            .insert(Discharged);
+        return;
+    }
+    if *owner == ControlOwner::MedicalTransport {
+        let _ = try_handoff(
+            owner,
+            ControlOwner::MedicalTransport,
+            ControlOwner::UtilityAction,
+        );
+    }
+    *locomotion = LocomotionOwner::None;
+    *activity = NpcActivity::Idle;
+    *posture = NpcPosture::Standing;
+    commands.entity(entity).insert(CrewRoute::standing());
+    if let Some(member) = member {
+        commands.entity(entity).insert(Interactable::new(format!(
+            "{} — {}",
+            member.name, member.role
+        )));
+    }
+}
+
+#[allow(clippy::type_complexity)]
 fn tick_inpatient_care(
     mut commands: Commands,
     time: Res<Time>,
@@ -1178,6 +1234,7 @@ fn tick_inpatient_care(
         &mut LocomotionOwner,
         &mut NpcActivity,
         &mut NpcPosture,
+        Has<ReturnedOnDischarge>,
     )>,
 ) {
     for (
@@ -1191,6 +1248,7 @@ fn tick_inpatient_care(
         mut locomotion,
         mut activity,
         mut posture,
+        returned,
     ) in &mut patients
     {
         care.elapsed += time.delta_secs();
@@ -1253,28 +1311,16 @@ fn tick_inpatient_care(
         reservations.release_owner(care.bed_claim);
         commands.entity(case.source_entity).despawn();
 
-        if *owner == ControlOwner::MedicalTransport {
-            let _ = try_handoff(
-                &mut owner,
-                ControlOwner::MedicalTransport,
-                ControlOwner::UtilityAction,
-            );
-        }
-        *locomotion = LocomotionOwner::None;
-        *activity = NpcActivity::Idle;
-        *posture = NpcPosture::Standing;
-        commands
-            .entity(entity)
-            .remove::<MedicalPatient>()
-            .remove::<InpatientCare>()
-            .remove::<TransportedPatient>()
-            .insert(CrewRoute::standing());
-        if let Some(member) = member {
-            commands.entity(entity).insert(Interactable::new(format!(
-                "{} — {}",
-                member.name, member.role
-            )));
-        }
+        discharge(
+            &mut commands,
+            entity,
+            member,
+            returned,
+            &mut owner,
+            &mut locomotion,
+            &mut activity,
+            &mut posture,
+        );
     }
 }
 
@@ -2176,6 +2222,7 @@ fn recover_linked_treatments(
         &mut LocomotionOwner,
         &mut NpcActivity,
         &mut NpcPosture,
+        Has<ReturnedOnDischarge>,
     )>,
 ) {
     for (
@@ -2189,6 +2236,7 @@ fn recover_linked_treatments(
         mut locomotion,
         mut activity,
         mut posture,
+        returned,
     ) in &mut patients
     {
         let Some(snapshot) = cases.get(patient.case).cloned() else {
@@ -2249,28 +2297,16 @@ fn recover_linked_treatments(
         active_case.bed_claim = None;
         reservations.release_owner(care.bed_claim);
         commands.entity(snapshot.source_entity).despawn();
-        if *owner == ControlOwner::MedicalTransport {
-            let _ = try_handoff(
-                &mut owner,
-                ControlOwner::MedicalTransport,
-                ControlOwner::UtilityAction,
-            );
-        }
-        *locomotion = LocomotionOwner::None;
-        *activity = NpcActivity::Idle;
-        *posture = NpcPosture::Standing;
-        commands
-            .entity(entity)
-            .remove::<MedicalPatient>()
-            .remove::<InpatientCare>()
-            .remove::<TransportedPatient>()
-            .insert(CrewRoute::standing());
-        if let Some(member) = member {
-            commands.entity(entity).insert(Interactable::new(format!(
-                "{} — {}",
-                member.name, member.role
-            )));
-        }
+        discharge(
+            &mut commands,
+            entity,
+            member,
+            returned,
+            &mut owner,
+            &mut locomotion,
+            &mut activity,
+            &mut posture,
+        );
     }
 }
 
@@ -3588,6 +3624,47 @@ mod tests {
             0,
         );
         assert!(app.world().get_entity(source).is_err());
+    }
+
+    #[test]
+    fn a_lent_patient_goes_back_to_its_owner_not_to_the_utility_ai() {
+        let (mut app, patient, requester, source, _) = treatment_outcome_app(1);
+        app.world_mut().entity_mut(patient).insert((
+            super::super::UtilityAgent::new(1, 0),
+            super::super::NpcNeeds::default(),
+            ReturnedOnDischarge,
+        ));
+        app.world_mut().write_message(FulfillmentApplied {
+            carrier: requester,
+            beneficiary: patient,
+            source: Some(source),
+            container: Entity::from_bits(503),
+            result: FulfillmentApplicationResult::Applied,
+            helpful: true,
+            harmful: false,
+            illicit: false,
+            overdose: false,
+        });
+        app.update();
+        app.world_mut()
+            .get_mut::<Body>(patient)
+            .unwrap()
+            .0
+            .damage
+            .burn = Units::whole(29);
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(0.1));
+        app.update();
+
+        let world = app.world();
+        assert!(world.get::<MedicalPatient>(patient).is_none());
+        assert!(world.get::<Discharged>(patient).is_some(), "handed back");
+        assert!(world.get::<ReturnedOnDischarge>(patient).is_none());
+        assert!(world.get::<super::super::UtilityAgent>(patient).is_none());
+        assert!(world.get::<ControlOwner>(patient).is_none());
+        assert!(world.get::<CrewRoute>(patient).is_none(), "no resident's route");
+        assert!(world.get::<Interactable>(patient).is_none());
     }
 
     #[test]

@@ -88,6 +88,17 @@ These are acceptance rules for the four replacement designs. They do not authori
 
 ### A. The player can understand and change events
 
+**Hints, not instructions (user decision, 2026-09-27).**
+- **When:** a report goes out only when an NPC actually perceives the thing (sight with nothing solid between, or hearing for a noisy device). Never at spawn or when a phase starts.
+- **What:** it says what that person perceived and roughly where (a room or department, not a marker), in their own voice.
+- **Never:** it never names the exact reagent recipe, the exact fixture or the solution sequence.
+- **Everywhere else too:** board lines, prompts and close-up inspection text follow the same rule. Inspection may hint at a chemical family or behaviour ("it shrinks from cleaning fluid"), never give a walkthrough.
+- **Shared code:** `src/arc/discovery.rs` holds the shared witness check.
+- **Applied to:**
+  - the Spy (`src/spy/case.rs`);
+  - the Blob (`report_sightings`);
+  - the Cult (`src/cult/sightings.rs`), where spawn-time announcements are replaced, reload reminders only mention what was seen, and `CultProgress::reported` is saved.
+
 Every consequential act has an opportunity to discover preparation, an observable execution, an immediate intervention, and an aftermath. A radio announcement may explain an event, but cannot substitute for its physical occurrence. Failed or interrupted acts do not produce the same injury/reward as successful ones.
 
 For each encounter, author these fields before coding: actor/source, goal, location, prerequisites, advance cue, commit moment, finite cost, interruption behavior, victim/object affected, evidence left, repeat limit, resolution, and recovery. If an implementer cannot fill them in, the encounter is not ready.
@@ -565,12 +576,16 @@ Dependencies: P0. Owner: integrator coordinated with the active melee, Security/
 - [x] Confirm current hand/tool selection, range/obstruction/cooldown validation, chemical tempo and public cue interfaces. Record working capabilities versus remaining extensions; consume the shared player combat path without replacing ongoing work. *Done: recorded in ledger.*
 - [x] Add the narrow new-antagonist intervention policy shared by melee, harmful chemistry and casualty handling. Prove innocent/suspected, publicly exposed fleeing, active self-defense, surrendered and secured cases; hidden assignment and mere weapon possession are not proof. *Done: `combat::InterventionGrounds`, read by melee and `chem_world`. "Secured" folds into surrendered, because a secured operative is removed.*
 - [x] Establish a solo on-site "Secure the operative" action and durable Spy custody; securing removes the operative from objective work.
-- [ ] Define and exercise ordinary Medical ownership and recovery transitions for the operative; the current synthetic non-resident is not admitted.
+- [x] Define and exercise ordinary Medical ownership and recovery transitions for the operative; the current synthetic non-resident is not admitted.
+  - *Done (2026-09-27): a down operative opens an ordinary casualty incident. They are lent Medical's control state for the stay (`utility_ai::ReturnedOnDischarge`), and Medical collects, beds and treats them like anyone else.*
+  - *Treatment is not capture. While Medical has them, the operation cannot advance and the escape strike is withheld. "Secure the operative" still works on the ward, and Medical closes the case when the patient is removed.*
+  - *On discharge, Medical hands them back to the operation (`Discharged`), not to the utility AI. They pause for 6 seconds (`SpyOperation::recovering`, saved). An exposed operative first says a warning line (`lines.recovered`) and only then can strike again.*
+  - *Automated only: `src/spy/tests.rs` (admission, frozen operation, securing a patient, warned recovery) and `a_lent_patient_goes_back_to_its_owner_not_to_the_utility_ai` in `utility_ai/medical.rs`.*
 - [x] Add the opt-in enemy anticipation/commit/impact/recovery contract required by the Spy escape strike. Preserve a minimum one simulation second of warning at maximum tempo, actual incapacity cancellation, committed target validation and neutral cues; leave Cult profiles unchanged. *Done: `combat::CommittedStrike`.*
 - [x] Resolve requested-hand versus presented-action consistency for the assets this slice uses and specify the body/object receiver boundary. *Hand-aware player actions (`ActionKind::with_hand`) came from the melee work; Blob object receivers are recorded in P3.*
 - [x] Run focused shared-combat/consequence tests and relevant Cult regressions. Document any upstream dependency that is still in flight rather than duplicating it. *Done: 1973 tests pass.*
 
-Exit: a new actor can be intercepted with the existing melee system, produce coherent consequences and be secured. Ordinary Medical ownership for the synthetic Spy operative remains a separate open gate.
+Exit: a new actor can be intercepted with the existing melee system, produce coherent consequences and be secured. Ordinary Medical ownership for the Spy operative is now built; it still needs a live run.
 
 ### P1 — Spy physical operation
 
@@ -581,7 +596,7 @@ Dependencies: P0 and P0A. Primary files: proposed `src/spy/`, authored Spy data,
 - [x] Implement and automate early prevention, dropped-cartridge recovery, secure capture, extraction and cleanup in the greybox Spy operation. The ordinary Spy has no mandatory chemical armor gate.
 - [ ] Prove real first-person melee, chemical slowdown and combined interceptions in a live run.
 - [x] Implement the warned escape strike, exposure-based justified interception and surrendered/secured protection through the shared combat path.
-- [ ] Exercise actual recovery and decide/implement ordinary Medical treatment ownership for the operative; the current synthetic non-resident is not admitted.
+- [ ] Exercise actual recovery and decide/implement ordinary Medical treatment ownership for the operative; the current synthetic non-resident is not admitted. *Implemented and automated-tested (see P0A); a live run with real Medical responders is still needed.*
 - [x] Round-trip loose and carried cartridges through world save/restore and test duplicate requests against objective cloning.
 - [ ] Verify every other custody state and attack/capture save boundary in a live continuation.
 
@@ -591,7 +606,12 @@ Exit: one full physical operation can be prevented, fought, won and lost with ac
 
 Dependencies: P1.
 
-- [ ] Add one real evidence chain, one witness/support route and clear public progress text. Verify an innocent worker doing superficially similar work is not automatically implicated.
+- [x] Add one real evidence chain, one witness/support route and clear public progress text. Verify an innocent worker doing superficially similar work is not automatically implicated. *Done in `src/spy/case.rs`; automated-tested only.*
+  - *The chain: Engineering's clamp report (witness) → cutting the clamp reads its pairing tag, which leads to the Cargo relay → seizing the relay reads its kit tag, which publicly names the operative.*
+  - *Witnessing illicit work, or Security acting in person, also names them.*
+  - *A name goes into `campaign.exposed` once, so the board shows "Persons of interest".*
+  - *The board now shows a "Case file:" line (what is wrong, where, and one lead) from the replicated `SpyLead` on the locker. It uses only discovered facts, and a lead makes the notice public before the reveal tiers climb.*
+  - *Test: an Engineering technician standing by the locker through the whole chain gets no intervention grounds and no board entry. `PROTOCOL_REVISION` is now 25.*
 - [ ] Remote-control support (rule 4G): a delivered Security request (e.g. a sedative) lets Security attempt the interception themselves, slower and less reliably than a player in person. Verify a solo player can win without leaving the lab, and that doing it in person is clearly better. *Partial: built in `src/spy/support.rs`.*
   - *Once the tampering is reported, a Security officer asks at the window for 5u of chloral hydrate. The request is exact, and its text gives the recipe.*
   - *The delivery rides the ordinary `CounterOrder` → `CounterSupportApplied` path. It banks 2 doses once, and they are saved with the operation.*
@@ -629,6 +649,22 @@ Dependencies: P3.
 - [x] Implement a debug-forced core encounter that teaches Space Cleaner and requires chemical exposure followed by validated melee rupture; topology tests cover chemistry-only and protected-melee failures.
 - [ ] Demonstrate an alternate tactical approach and guarantee tool, initial counter stock and resupply when a vendor is unavailable.
 - [x] Add a warned, bounded 180-second department-breach overrun clock; model tests preserve partial physical damage across a missed suppression window and RON round-trip.
+  - *Superseded 2026-09-27 (user decision): there is no overrun clock, no loss timer, and no on/off takeover. Reaching a department is gradual.*
+  - *Behind each department's door the Blob plants a foothold (a joint), then spreads two patches (surfaces) across the room.*
+  - *Coverage is the share of a department's sites that have taken hold, from 0 to 1. The more covered, the worse:*
+    - *work is slower (`DepartmentSupplies::pace_scale`, up to 4× at full coverage);*
+    - *accidents are likelier (`risk_scale`, fed to `DepartmentProblemDirector`);*
+    - *crew within 2.5 m of live growth may take toxin injuries that go to Medical like any other;*
+    - *stability drains faster (one `StabilityEvent::DepartmentOverrun` (−3) per department-interval of full coverage).*
+  - *Clearing patches gives ground back a piece at a time. Severing the foothold (chemistry then melee) withers the rest of the room.*
+  - *The Blob can be in several departments at once, and ending the arc clears everything.*
+  - *The Blob no longer causes a loss directly; station stability is the pressure.*
+- [x] Multiple spawns and public-only maintenance access (user request, 2026-09-27).
+  - *Map: the 8 department doors into maintenance are walled up, leaving 4 public entrances (both ends of the main corridor, and the south ends of both public side corridors).*
+  - *The Blob graph is four trees (spawns A–D, one picked at random and saved in `BlobRun::core`). Every department is reached only after a public hallway, enforced by tests.*
+  - *`tb_map::maintenance_opens_only_onto_public_hallways` replaces the old back-room-shortcut test.*
+  - *Trails are drawn from each site's replicated parent (`BlobSite::parent`), and stair crossings are left unpainted. `PROTOCOL_REVISION` is now 26.*
+  - *Not yet seen in game: rendered trails in the new corridors, whether overrun crew visibly stop working, and reachability of every site by a first-person player.*
 - [ ] Prove retreat/replenishment, useful supply-node benefit, complete overrun recovery and fair timing in a live run.
 - [x] Integrate original core, joint and surface GLBs with floor/wall/ceiling mounts, state indicators and restrained client-side budding, pulse, warning, contraction/recovery and withering animation.
 - [x] Connect the front with pixel-painted infestation: four broad branching tissue variants and two irregular goo pools, spreading across floors, stair treads/risers, walls, ceiling and airlock thresholds. These are flat surface decals; the connection should read as infection covering the station, not a straight cable or a new 3D prop. Correct the TrenchBroom-to-world conversion, surface normals and ceiling underside placement. *Co-op readability and growth timing still need live confirmation.*

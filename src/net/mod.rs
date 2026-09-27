@@ -63,7 +63,7 @@ pub mod steam;
 /// Explicit revision for replicated Rust types that are not represented by
 /// the authored chemistry catalogs below. Bump it when one of those wire
 /// shapes changes incompatibly.
-const PROTOCOL_REVISION: u64 = 24;
+const PROTOCOL_REVISION: u64 = 27;
 
 /// FNV-1a is deliberately small and `const`: the protocol id is derived at
 /// compile time from every catalog whose list position crosses the wire.
@@ -1024,6 +1024,8 @@ fn register_replication(app: &mut App) {
         .replicate::<crate::blob::BlobSite>()
         .replicate::<crate::spy::AssayCartridge>()
         .replicate::<crate::spy::CarriesCartridge>()
+        // The Spy's public case line, on the locker. Discovered facts only.
+        .replicate::<crate::spy::SpyLead>()
         // The showdown, both forms. A breach needs its own marker because it
         // is not crew and `dress_crew` cannot draw it; the assailant needs one
         // so a guest is not watching an ordinary-looking crew member walk

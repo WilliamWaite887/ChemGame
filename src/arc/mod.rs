@@ -48,6 +48,7 @@ use crate::threat;
 use crate::AppState;
 
 mod debug_log;
+pub mod discovery;
 
 /// The top of the plot meter: the antagonist has what they wanted.
 pub const PLOT_MAX: i32 = 100;

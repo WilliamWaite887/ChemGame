@@ -1,7 +1,7 @@
 //! Finite, connected Blob territory with an authority-owned run, replicated
 //! world sites, chemistry openings, and validated melee rupture.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bevy::gltf::GltfAssetLabel;
 use bevy::prelude::*;
@@ -46,12 +46,16 @@ impl Plugin for BlobPlugin {
                     apply_chemistry,
                     receive_strikes,
                     drive_front,
+                    report_sightings,
                     sync_world,
                 )
                     .chain()
                     .run_if(crate::net::is_authority)
                     .run_if(resource_exists::<MapReady>)
                     .run_if(blob_active),
+                apply_infestation
+                    .run_if(crate::net::is_authority)
+                    .run_if(resource_exists::<MapReady>),
                 (dress_sites, animate_sites, animate_trace_pieces).chain(),
             )
                 .run_if(in_state(crate::AppState::Playing))
@@ -91,10 +95,27 @@ pub struct SiteDef {
     /// The one feeding site closer to the core. This first slice is a tree;
     /// two fronts branch from the supply node without wall-crossing shortcuts.
     pub parent: Option<String>,
-    /// A child on the far side of this actual maintenance airlock may bud
-    /// only while the door is open; its parent presses the leaves apart.
+    /// A child on the far side of this actual door may bud only while the
+    /// door is open; its parent presses the leaves apart.
     pub door_bridge: Option<String>,
+    /// The department this site is growing inside (a role name,
+    /// `orders::Department::from_role`). A department's share of live sites
+    /// is how badly it is affected. The foothold is the one behind the
+    /// department's door; the rest grow from it across the room.
+    #[serde(default)]
+    pub infests: Option<String>,
     pub initially_active: bool,
+    /// Wall and ceiling sites: which way the wall they grow on faces, in
+    /// degrees about +Y (0 faces world +Z). A ceiling site hugs that wall so
+    /// its trail can climb it.
+    #[serde(default)]
+    pub facing: f32,
+}
+
+impl SiteDef {
+    fn placed(&self, at: Vec3) -> Transform {
+        Transform::from_translation(at).with_rotation(Quat::from_rotation_y(self.facing.to_radians()))
+    }
 }
 
 #[derive(Asset, TypePath, Clone, Debug, Deserialize)]
@@ -102,7 +123,11 @@ pub struct BlobScript {
     pub sites: Vec<SiteDef>,
     pub treatment: String,
     pub treatment_units: f32,
-    pub overrun_seconds: f32,
+    /// One stability hit per fully covered department per this many seconds.
+    pub infestation_drain_seconds: f32,
+    /// How often crew beside live growth in a department may be hurt by it.
+    pub infestation_injury_seconds: f32,
+    pub infestation_injury_toxin: i32,
     pub core_attack_seconds: f32,
     pub core_warning_seconds: f32,
     pub core_attack_brute: i32,
@@ -116,8 +141,9 @@ pub struct BlobScript {
 
 impl BlobScript {
     pub fn validate(&self) -> Result<(), String> {
-        if self.sites.len() < 4 || self.sites.len() > 12 {
-            return Err("Blob greybox needs 4..=12 finite sites".into());
+        // Bitmasks in `BlobProgress` and the replicated `u8` index bound this.
+        if self.sites.len() < 4 || self.sites.len() > 64 {
+            return Err("Blob graph needs 4..=64 finite sites".into());
         }
         if [
             self.growth_seconds,
@@ -125,7 +151,8 @@ impl BlobScript {
             self.suppression_seconds,
             self.wither_seconds,
             self.treatment_units,
-            self.overrun_seconds,
+            self.infestation_drain_seconds,
+            self.infestation_injury_seconds,
             self.core_attack_seconds,
             self.core_warning_seconds,
         ]
@@ -134,6 +161,7 @@ impl BlobScript {
             || self.joint_strikes == 0
             || self.core_strikes == 0
             || self.core_attack_brute <= 0
+            || self.infestation_injury_toxin <= 0
             || self.core_warning_seconds >= self.core_attack_seconds
             || self.treatment.trim().is_empty()
         {
@@ -148,15 +176,27 @@ impl BlobScript {
             if site.spot.trim().is_empty() || !spots.insert(site.spot.as_str()) {
                 return Err(format!("duplicate or empty Blob map spot: {}", site.spot));
             }
+            if let Some(department) = &site.infests {
+                // Either the foothold behind the department's own door, or
+                // growth spreading from inside that same department.
+                let from_inside = site
+                    .parent
+                    .as_ref()
+                    .and_then(|parent| self.sites.iter().find(|other| &other.id == parent))
+                    .is_some_and(|parent| parent.infests.as_ref() == Some(department));
+                if crate::orders::Department::from_role(department).is_none()
+                    || !matches!(site.role, SiteRole::Joint | SiteRole::Surface)
+                    || (site.door_bridge.is_none() && !from_inside)
+                {
+                    return Err(format!(
+                        "{} infests `{department}` without being behind its door or inside it",
+                        site.id
+                    ));
+                }
+            }
         }
-        if self
-            .sites
-            .iter()
-            .filter(|site| site.role == SiteRole::Core)
-            .count()
-            != 1
-        {
-            return Err("Blob graph must have exactly one core".into());
+        if self.cores().is_empty() {
+            return Err("Blob graph needs at least one core".into());
         }
         for (index, site) in self.sites.iter().enumerate() {
             if site.role == SiteRole::Core {
@@ -199,10 +239,10 @@ impl BlobScript {
                 return Err(format!("{} begins active without a live parent", site.id));
             }
             if site.door_bridge.is_some()
-                && (site.role != SiteRole::Surface || site.initially_active)
+                && (site.role == SiteRole::Supply || site.initially_active)
             {
                 return Err(format!(
-                    "{} must be a dormant surface beyond a door",
+                    "{} must begin dormant beyond its door and cannot be a supply node",
                     site.id
                 ));
             }
@@ -213,6 +253,26 @@ impl BlobScript {
     fn parent_index(&self, index: usize) -> Option<usize> {
         let parent = self.sites[index].parent.as_ref()?;
         self.sites.iter().position(|site| &site.id == parent)
+    }
+
+    /// Every spawn: one core per tree.
+    pub fn cores(&self) -> Vec<usize> {
+        (0..self.sites.len())
+            .filter(|&index| self.sites[index].role == SiteRole::Core)
+            .collect()
+    }
+
+    /// The core whose tree this site belongs to.
+    fn root_of(&self, mut index: usize) -> usize {
+        let mut steps = 0;
+        while let Some(parent) = self.parent_index(index) {
+            index = parent;
+            steps += 1;
+            if steps > self.sites.len() {
+                break;
+            }
+        }
+        index
     }
 }
 
@@ -270,6 +330,10 @@ pub struct BlobRun {
     pub overrun_left: Option<f32>,
     pub core_attack_left: f32,
     pub core_warned: bool,
+    /// Which spawn this run grew from. Only that core's tree is ever alive
+    /// or present in the world.
+    #[serde(default)]
+    pub core: usize,
     #[serde(default)]
     pub chemical_attempts: u32,
     #[serde(default)]
@@ -283,14 +347,18 @@ pub struct BlobRun {
 }
 
 impl BlobRun {
-    pub fn new(script: &BlobScript) -> Result<Self, String> {
+    pub fn new(script: &BlobScript, core: usize) -> Result<Self, String> {
         script.validate()?;
+        if script.sites.get(core).map(|site| site.role) != Some(SiteRole::Core) {
+            return Err(format!("site {core} is not a Blob core"));
+        }
         Ok(Self {
             sites: script
                 .sites
                 .iter()
-                .map(|site| SiteState {
-                    stage: if site.initially_active {
+                .enumerate()
+                .map(|(index, site)| SiteState {
+                    stage: if site.initially_active && script.root_of(index) == core {
                         SiteStage::Active
                     } else {
                         SiteStage::Dormant
@@ -305,6 +373,7 @@ impl BlobRun {
             overrun_left: None,
             core_attack_left: script.core_attack_seconds,
             core_warned: false,
+            core,
             chemical_attempts: 0,
             effective_doses: 0,
             melee_attempts: 0,
@@ -379,6 +448,11 @@ impl BlobRun {
             self.disconnect(script);
         }
         true
+    }
+
+    /// Whether this site belongs to the tree that spawned this run.
+    pub fn in_play(&self, script: &BlobScript, index: usize) -> bool {
+        script.root_of(index) == self.core
     }
 
     pub fn tick(&mut self, script: &BlobScript, dt: f32) {
@@ -478,9 +552,18 @@ pub struct BlobProgress {
     pub campaign: Option<CampaignId>,
     pub run: Option<BlobRun>,
     pub announced: bool,
-    pub overrun_warned: bool,
+    /// Sites whose door-pressing has been reported, one bit per site.
     #[serde(default)]
-    pub door_warnings: u16,
+    pub door_warnings: u64,
+    /// Department takeovers already reported, one bit per site.
+    #[serde(default)]
+    pub infest_reports: u64,
+    /// Accumulated department-seconds of coverage toward the next stability hit.
+    #[serde(default)]
+    pub drain_clock: f32,
+    /// Time toward the next chance for growth to injure nearby crew.
+    #[serde(default)]
+    pub injury_clock: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -513,26 +596,46 @@ impl From<SiteStage> for BlobVisualStage {
 pub struct BlobSite {
     pub campaign: u64,
     pub index: u8,
+    /// The site feeding this one, so every peer can paint the connection
+    /// from replicated positions alone.
+    pub parent: Option<u8>,
     pub role: SiteRole,
     pub mount: SiteMount,
     pub stage: BlobVisualStage,
     pub warning: bool,
     /// Coarse public art density, not a per-frame age replication stream.
     pub spread: u8,
+    /// How far a bud has crept from its parent, 0 to [`GROWN`]. Coarse, so a
+    /// long bud replicates a handful of times rather than every frame.
+    pub grown: u8,
+}
+
+/// A fully grown site's `BlobSite::grown`.
+const GROWN: u8 = 20;
+
+fn grown(stage: SiteStage, bud_seconds: f32) -> u8 {
+    match stage {
+        // A suppressed bud starts over, so it shows pulled back.
+        SiteStage::Dormant | SiteStage::SuppressedBud { .. } => 0,
+        SiteStage::Budding { left } => {
+            ((1.0 - left / bud_seconds).clamp(0.0, 1.0) * f32::from(GROWN)) as u8
+        }
+        _ => GROWN,
+    }
 }
 
 impl BlobSite {
     fn label(self) -> &'static str {
         match (self.role, self.stage) {
-            (_, BlobVisualStage::Dormant | BlobVisualStage::Spent) => "Inert blob residue",
-            (_, BlobVisualStage::Budding) => "Budding blob growth — apply Space Cleaner",
-            (SiteRole::Surface, _) => "Blob surface — apply Space Cleaner",
-            (SiteRole::Core, BlobVisualStage::Open) => "Exposed blob core — strike it now",
+            (_, BlobVisualStage::Dormant | BlobVisualStage::Spent) => "Dry, grey residue",
+            (_, BlobVisualStage::Budding) => "Swelling growth",
+            (SiteRole::Surface, _) => "Thin growth",
+            (SiteRole::Core, BlobVisualStage::Open) => "Heaving mass, its skin peeled back",
             (SiteRole::Joint | SiteRole::Supply, BlobVisualStage::Open) => {
-                "Exposed blob joint — strike it now"
+                "Knot of growth, its skin peeled back"
             }
-            (SiteRole::Core, _) => "Blob core — open with Space Cleaner, then strike",
-            _ => "Blob joint — open with Space Cleaner, then strike",
+            (SiteRole::Core, _) => "Heaving mass",
+            _ => "Knot of growth",
         }
     }
 }
@@ -589,11 +692,11 @@ fn inspect_sites(
             continue;
         }
         let description = match (site.role, site.stage) {
-            (_, BlobVisualStage::Dormant) => "Dormant tissue. Watch for budding before applying cleaner.",
-            (_, BlobVisualStage::Spent | BlobVisualStage::Withering) => "This tissue is inert and no longer feeds the Blob.",
-            (SiteRole::Surface, _) => "Surface growth. A full Space Cleaner splash clears it permanently.",
-            (_, BlobVisualStage::Open) => "The sheath is open. Strike this structural tissue before it reseals.",
-            _ => "Structural tissue. Splash it with Space Cleaner, then strike the opening. Reapply after it closes.",
+            (_, BlobVisualStage::Dormant) => "Dull, dry tissue. Nothing is moving in it yet.",
+            (_, BlobVisualStage::Spent | BlobVisualStage::Withering) => "Grey and brittle. Whatever fed it has stopped.",
+            (SiteRole::Surface, _) => "A thin skin of growth, barely rooted. It shrinks from anything that smells of cleaning fluid.",
+            (_, BlobVisualStage::Open) => "The rubbery skin has shrunk back. Underneath, something soft is pumping.",
+            _ => "A thick knot under a rubbery skin, pumping something along the vein. It shrinks from anything that smells of cleaning fluid.",
         };
         radio.push(RadioEntry::new(RadioChannel::Lab, description));
     }
@@ -687,15 +790,15 @@ fn apply_chemistry(
             radio.push(
                 RadioEntry::new(
                     RadioChannel::Lab,
-                    format!(
-                        "{} opens under Space Cleaner. Strike the exposed tissue before it seals.",
-                        script.0.sites[index].id
-                    ),
+                    "The skin shrinks back from the splash, baring something soft underneath.",
                 )
                 .positive(),
             );
         } else {
-            radio.push(RadioEntry::new(RadioChannel::Lab, "That splash did not open the growth. Use a full dose of Space Cleaner on active tissue."));
+            radio.push(RadioEntry::new(
+                RadioChannel::Lab,
+                "The growth barely notices that.",
+            ));
         }
     }
 }
@@ -728,16 +831,17 @@ fn receive_strikes(
             radio.push(
                 RadioEntry::new(
                     RadioChannel::Lab,
-                    format!(
-                        "{} ruptured: {}/{} strikes.",
-                        script.0.sites[index].id,
-                        state.rupture,
-                        if site.role == SiteRole::Core {
+                    if state.rupture
+                        >= if site.role == SiteRole::Core {
                             script.0.core_strikes
                         } else {
                             script.0.joint_strikes
                         }
-                    ),
+                    {
+                        "It tears apart."
+                    } else {
+                        "It tears, but it's still pumping."
+                    },
                 )
                 .positive(),
             );
@@ -748,7 +852,10 @@ fn receive_strikes(
             run.sites[index].stage,
             SiteStage::Spent | SiteStage::Withering { .. }
         ) {
-            radio.push(RadioEntry::new(RadioChannel::Lab, "The sheath absorbs the blow. Open it with Space Cleaner, then strike while it is exposed."));
+            radio.push(RadioEntry::new(
+                RadioChannel::Lab,
+                "The blow sinks into the rubbery skin and does nothing.",
+            ));
         }
     }
 }
@@ -789,24 +896,20 @@ fn drive_front(
             .as_ref()
             .is_none_or(|run| run.sites.len() != script.sites.len())
     {
+        let cores = script.cores();
+        let core = cores[rand::random_range(0..cores.len())];
         progress.campaign = Some(campaign.id);
-        progress.run = BlobRun::new(script).ok();
+        progress.run = BlobRun::new(script, core).ok();
         progress.announced = false;
-        progress.overrun_warned = false;
         progress.door_warnings = 0;
+        progress.infest_reports = 0;
+        progress.drain_clock = 0.0;
+        progress.injury_clock = 0.0;
+        info!("blob: spawned at {}", script.sites[core].id);
     }
-    let BlobProgress {
-        run,
-        announced,
-        overrun_warned,
-        door_warnings,
-        ..
-    } = &mut *progress;
-    let Some(run) = run.as_mut() else { return };
-    if !*announced {
-        radio.push(RadioEntry::new(RadioChannel::Engineering, "Biological growth below the east maintenance stair! Mix ammonia and water to make Space Cleaner. Follow it up the stair, splash structural tissue, then strike exposed joints and the core. Watch the Bridge and Medical maintenance doors.").station_wide());
-        *announced = true;
-    }
+    let Some(run) = progress.run.as_mut() else {
+        return;
+    };
     let dt = time.delta_secs().min(0.25).max(0.0);
     let mut open = vec![true; script.sites.len()];
     for (index, site) in script.sites.iter().enumerate() {
@@ -828,15 +931,6 @@ fn drive_front(
             open[index] = door.open;
             break;
         }
-        if pressing && *door_warnings & (1 << index) == 0 {
-            let department = match bridge {
-                "bridge.maintenance" => "Bridge",
-                "medical.maintenance" => "Medical",
-                _ => "department",
-            };
-            radio.push(RadioEntry::new(RadioChannel::Engineering, format!("The Blob is pressing the {department} maintenance airlock. Cut the feeding joint before it gets inside!")).station_wide());
-            *door_warnings |= 1 << index;
-        }
     }
     run.tick_with_gates(script, dt, &open);
     if campaign.outcome.is_some() {
@@ -854,42 +948,10 @@ fn drive_front(
         }
         return;
     }
-    let threatening = script.sites.iter().enumerate().any(|(index, site)| {
-        site.role == SiteRole::Surface
-            && matches!(
-                run.sites[index].stage,
-                SiteStage::Active | SiteStage::Recovering { .. }
-            )
-    });
-    if threatening {
-        let left = run.overrun_left.get_or_insert(script.overrun_seconds);
-        *left -= dt;
-        if !*overrun_warned {
-            radio.push(RadioEntry::new(RadioChannel::Bridge, "The Blob has leaked through a maintenance airlock into a department. Clear its interior growth with Space Cleaner before it spreads through occupied rooms!").station_wide());
-            *overrun_warned = true;
-        }
-        if *left <= 0.0 {
-            if let Some(arc) = arc {
-                crate::arc::finish_with_line(
-                    &arc.0,
-                    &mut campaign,
-                    ArcOutcome::PlotSucceeded,
-                    &mut radio,
-                    Some(
-                        "The Blob has overrun occupied departments from the maintenance passages.",
-                    ),
-                );
-            }
-        }
-    } else {
-        run.overrun_left = None;
-        *overrun_warned = false;
-    }
-    let core = script
-        .sites
-        .iter()
-        .position(|site| site.role == SiteRole::Core);
-    let Some(core) = core else { return };
+    // Reaching a department is not a loss by itself: it takes that department
+    // over (`apply_infestation`), and the station's stability pays for it.
+    run.overrun_left = None;
+    let core = run.core;
     if !matches!(run.sites[core].stage, SiteStage::Active) {
         run.core_attack_left = script.core_attack_seconds;
         run.core_warned = false;
@@ -923,7 +985,7 @@ fn drive_front(
         radio.push(
             RadioEntry::new(
                 RadioChannel::Security,
-                "The Blob core is convulsing. Back away or open it with Space Cleaner!",
+                "The mass heaves and tightens. Something is building inside it.",
             )
             .station_wide(),
         );
@@ -955,6 +1017,253 @@ fn drive_front(
     }
 }
 
+/// How often the crew get a chance to notice something.
+const SIGHTING_SECONDS: f32 = 0.5;
+
+/// Reports go out when a crew member actually sees the growth, in their own
+/// words. They say what was seen and roughly where, never what to do.
+#[allow(clippy::too_many_arguments)]
+fn report_sightings(
+    time: Res<Time>,
+    script: Option<Res<Script>>,
+    spots: Res<CrisisSpots>,
+    areas: Option<Res<crate::lab::WalkableAreas>>,
+    campaign: Res<Campaign>,
+    mut progress: ResMut<BlobProgress>,
+    mut radio: ResMut<RadioLog>,
+    crew: Query<(&crate::crew::CrewMember, &Transform, Option<&Body>)>,
+    solids: Query<(&Transform, &Solid)>,
+    mut clock: Local<f32>,
+) {
+    use crate::arc::discovery::{crew_sighting, report, where_seen, SIGHT_METRES};
+    *clock += time.delta_secs();
+    if *clock < SIGHTING_SECONDS || campaign.outcome.is_some() {
+        return;
+    }
+    *clock = 0.0;
+    let Some(script) = script else { return };
+    let script = &script.0;
+    let BlobProgress {
+        run,
+        announced,
+        infest_reports,
+        door_warnings,
+        ..
+    } = &mut *progress;
+    let Some(run) = run.as_ref() else { return };
+    let spot = |index: usize| spots.get(&script.sites[index].spot).map(|t| t.translation);
+    let standing = || {
+        crew.iter()
+            .filter(|(_, _, body)| !body.is_some_and(|body| body.0.collapsed))
+            .map(|(member, transform, _)| (member, transform.translation))
+    };
+    let seen = |index: usize| {
+        spot(index)
+            .and_then(|at| crew_sighting(at, SIGHT_METRES, standing(), &solids).map(|w| (w, at)))
+    };
+
+    // First sighting of any living growth.
+    if !*announced {
+        let living = (0..script.sites.len()).filter(|&index| {
+            !matches!(
+                run.sites[index].stage,
+                SiteStage::Dormant | SiteStage::Spent
+            )
+        });
+        for index in living {
+            if let Some((witness, at)) = seen(index) {
+                radio.push(report(
+                    &witness,
+                    format!(
+                        "There's something growing {}. It's warm, it's moving, and it stinks. The only patch that looked sorry for itself was where somebody's mop bucket slopped on it.",
+                        where_seen(areas.as_deref(), at)
+                    ),
+                ));
+                *announced = true;
+                break;
+            }
+        }
+    }
+
+    for (index, site) in script.sites.iter().enumerate() {
+        let (Some(bridge), Some(parent)) =
+            (site.door_bridge.as_deref(), script.parent_index(index))
+        else {
+            continue;
+        };
+        // A door being forced from the far side, seen from the department.
+        if run.sites[parent].stage.conducts() && *door_warnings & (1 << index) == 0 {
+            if let Some((witness, _)) = seen(index) {
+                // A department's own door, or a maintenance hatch off a hallway.
+                let door = match &site.infests {
+                    Some(department) => format!("{department} door"),
+                    None if bridge.ends_with(".maintenance") => "maintenance door".to_string(),
+                    None => "door".to_string(),
+                };
+                radio.push(
+                    report(
+                        &witness,
+                        format!("Something is leaning on the {door} from the other side. It keeps jerking open on its own."),
+                    )
+                    .urgent(),
+                );
+                *door_warnings |= 1 << index;
+            }
+        }
+        // It got into a department.
+        if site.infests.is_some()
+            && site.door_bridge.is_some()
+            && infesting(run.sites[index].stage)
+            && *infest_reports & (1 << index) == 0
+        {
+            if let Some((witness, at)) = seen(index) {
+                radio.push(
+                    report(
+                        &witness,
+                        format!(
+                            "It's in here now, {}, creeping across the floor. It's spreading faster than I can back away from it.",
+                            where_seen(areas.as_deref(), at)
+                        ),
+                    )
+                    .station_wide(),
+                );
+                *infest_reports |= 1 << index;
+            }
+        }
+    }
+}
+
+/// A department site that has taken hold. A suppressed foothold is still
+/// there; only severing or clearing it hands the ground back.
+fn infesting(stage: SiteStage) -> bool {
+    matches!(
+        stage,
+        SiteStage::Active | SiteStage::Recovering { .. } | SiteStage::Suppressed { .. }
+    )
+}
+
+/// How much of each department the live tree covers, 0 to 1: the share of
+/// that department's sites that have taken hold.
+fn coverage(script: &BlobScript, run: &BlobRun) -> HashMap<crate::orders::Department, f32> {
+    let mut held: HashMap<crate::orders::Department, (u32, u32)> = HashMap::new();
+    for (index, site) in script.sites.iter().enumerate() {
+        let Some(department) = site
+            .infests
+            .as_deref()
+            .and_then(crate::orders::Department::from_role)
+        else {
+            continue;
+        };
+        if !run.in_play(script, index) {
+            continue;
+        }
+        let entry = held.entry(department).or_default();
+        entry.1 += 1;
+        if infesting(run.sites[index].stage) {
+            entry.0 += 1;
+        }
+    }
+    held.into_iter()
+        .filter(|(_, (live, _))| *live > 0)
+        .map(|(department, (live, total))| (department, live as f32 / total as f32))
+        .collect()
+}
+
+/// The more of a department the Blob covers, the slower it works and the more
+/// accidents it has (`DepartmentSupplies`), the more its crew are hurt by the
+/// growth itself, and the faster station stability drains. Clears itself when
+/// the Blob is gone.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn apply_infestation(
+    time: Res<Time>,
+    script: Option<Res<Script>>,
+    campaign: Option<Res<Campaign>>,
+    spots: Res<CrisisSpots>,
+    mut progress: ResMut<BlobProgress>,
+    supplies: Option<ResMut<crate::utility_ai::DepartmentSupplies>>,
+    mut stability: MessageWriter<crate::instability::StabilityEvent>,
+    mut crew: Query<(&Transform, &mut Body), (With<crate::crew::CrewMember>, Without<Chemist>)>,
+) {
+    let Some(mut supplies) = supplies else {
+        return;
+    };
+    let live = campaign.as_deref().is_some_and(|campaign| {
+        campaign.antag == AntagId::Blob && campaign.module_owned() && campaign.outcome.is_none()
+    });
+    let covered = match (live, script.as_deref(), progress.run.as_ref()) {
+        (true, Some(script), Some(run)) if run.sites.len() == script.0.sites.len() => {
+            coverage(&script.0, run)
+        }
+        _ => HashMap::new(),
+    };
+    let Some(script) = script.as_deref().map(|script| &script.0) else {
+        supplies.set_infestation(covered);
+        return;
+    };
+    let dt = time.delta_secs();
+
+    // Stability: one hit per department-interval of full coverage.
+    let total: f32 = covered.values().sum();
+    if total > 0.0 {
+        progress.drain_clock += dt * total;
+        while progress.drain_clock >= script.infestation_drain_seconds {
+            progress.drain_clock -= script.infestation_drain_seconds;
+            stability.write(crate::instability::StabilityEvent::DepartmentOverrun);
+        }
+    } else {
+        progress.drain_clock = 0.0;
+    }
+
+    // Injuries: crew working right beside live growth get hurt by it. A real
+    // body takes the damage, so Medical hears about it the ordinary way.
+    progress.injury_clock += dt;
+    if progress.injury_clock >= script.infestation_injury_seconds {
+        progress.injury_clock = 0.0;
+        if let Some(run) = progress.run.as_ref().filter(|_| live) {
+            let growth: Vec<(Vec3, f32)> = script
+                .sites
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| {
+                    run.in_play(script, *index) && infesting(run.sites[*index].stage)
+                })
+                .filter_map(|(_, site)| {
+                    let department = site
+                        .infests
+                        .as_deref()
+                        .and_then(crate::orders::Department::from_role)?;
+                    let share = covered.get(&department).copied()?;
+                    Some((spots.get(&site.spot)?.translation, share))
+                })
+                .collect();
+            for (at, mut body) in &mut crew {
+                if body.0.collapsed {
+                    continue;
+                }
+                let exposure = growth
+                    .iter()
+                    .filter(|(site, _)| {
+                        Vec2::new(site.x - at.translation.x, site.z - at.translation.z).length()
+                            <= INJURY_METRES
+                            && (site.y - at.translation.y).abs() < 1.5
+                    })
+                    .map(|(_, share)| *share)
+                    .fold(0.0_f32, f32::max);
+                if exposure > 0.0 && rand::random::<f32>() < exposure {
+                    body.0.apply(chem_sim::Damage::of(
+                        chem_sim::DamageKind::Toxin,
+                        chem_sim::Units::whole(script.infestation_injury_toxin),
+                    ));
+                }
+            }
+        }
+    }
+    supplies.set_infestation(covered);
+}
+
+/// How close to live growth a crew member must be working to be hurt by it.
+const INJURY_METRES: f32 = 2.5;
+
 fn sync_world(
     mut commands: Commands,
     script: Option<Res<Script>>,
@@ -970,17 +1279,22 @@ fn sync_world(
         return;
     }
     for (index, def) in script.0.sites.iter().enumerate() {
+        if !run.in_play(&script.0, index) {
+            continue;
+        }
         let Some(at) = spots.get(&def.spot) else {
             continue;
         };
         let wanted = BlobSite {
             campaign: campaign.id.0,
             index: index as u8,
+            parent: script.0.parent_index(index).map(|parent| parent as u8),
             role: def.role,
             mount: def.mount,
             stage: run.sites[index].stage.into(),
             warning: def.role == SiteRole::Core && run.core_warned,
             spread: spread_tier(run.sites[index].established_seconds),
+            grown: grown(run.sites[index].stage, script.0.bud_seconds),
         };
         if let Some((_, mut site, mut prompt)) = sites
             .iter_mut()
@@ -995,14 +1309,17 @@ fn sync_world(
         commands.spawn((
             wanted,
             Interactable::new(wanted.label()),
-            Transform::from_translation(at.translation),
+            def.placed(at.translation),
             Visibility::default(),
             Replicated,
             crate::until_we_leave_the_lab(),
         ));
     }
     for (entity, site, _) in &mut sites {
-        if site.campaign != campaign.id.0 || usize::from(site.index) >= script.0.sites.len() {
+        if site.campaign != campaign.id.0
+            || usize::from(site.index) >= script.0.sites.len()
+            || !run.in_play(&script.0, usize::from(site.index))
+        {
             commands.entity(entity).despawn();
         }
     }
@@ -1022,7 +1339,7 @@ struct BlobVisualMotion {
     base: Transform,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct TraceSegment {
     from: Vec3,
     to: Vec3,
@@ -1041,15 +1358,6 @@ struct BlobTracePiece {
     base: Transform,
     stage: BlobVisualStage,
     age: f32,
-}
-
-// The same map-space coordinates as lab.map. The route is deliberately
-// explicit: a straight line between spots would cut through stair risers,
-// empty air, and closed maintenance doors.
-fn trace_point(x: f32, y: f32, height: f32) -> Vec3 {
-    // Match TrenchBroomConfig::to_bevy_space: map +X is world -Z,
-    // map +Y is world -X, and map +Z is world +Y.
-    Vec3::new(-y, height, -x) / crate::lab::TB_SCALE
 }
 
 fn spread_tier(age: f32) -> u8 {
@@ -1072,158 +1380,164 @@ fn spread_extent(tier: u8, layer: u8) -> f32 {
     }
 }
 
-fn trace(from: (f32, f32, f32), to: (f32, f32, f32), normal: Vec3) -> TraceSegment {
-    TraceSegment {
-        from: trace_point(from.0, from.1, from.2),
-        to: trace_point(to.0, to.1, to.2),
-        normal,
-    }
+/// Where each mount's marker sits relative to the surface it grows on. These
+/// match the offsets `dress_sites` gives the scene, and the heights markers
+/// are authored at in lab.map (floor +40, wall +70, ceiling 10 below the
+/// 120-unit ceiling).
+const FLOOR_BELOW_MARKER: f32 = 1.0;
+const WALL_ABOVE_FLOOR: f32 = 1.75;
+const WALL_STANDOFF: f32 = 0.225;
+const ROOM_HEIGHT: f32 = 3.0;
+/// How far a ceiling site sits out from the wall it climbed.
+const CEILING_STANDOFF: f32 = 0.5;
+/// Paint sits this far off its surface so it never z-fights.
+const LIFT: f32 = 0.01;
+
+/// The surface a site grows on, and the path from it down to the floor.
+struct Footing {
+    /// On the surface, beside the site.
+    anchor: Vec3,
+    /// Where it grows on, as a unit normal out of that surface.
+    normal: Vec3,
+    /// From the anchor down to the floor, painted in this order.
+    descent: Vec<TraceSegment>,
+    /// Where the descent reaches the floor.
+    foot: Vec3,
+    ceiling: f32,
 }
 
-fn stair_height(x: f32) -> f32 {
-    if x < 60.0 {
-        -144.0
-    } else if x >= 324.0 {
-        0.0
-    } else {
-        -132.0 + 12.0 * ((x - 60.0) / 22.0).floor()
-    }
-}
-
-fn stair_trace(start: f32, finish: f32) -> Vec<TraceSegment> {
-    let mut path = Vec::new();
-    let mut x = start;
-    let mut height = stair_height(x);
-    while x < finish - 0.001 {
-        let edge = if x < 60.0 {
-            60.0
-        } else if x < 324.0 {
-            60.0 + 22.0 * (((x - 60.0) / 22.0).floor() + 1.0)
-        } else {
-            finish
-        };
-        let next_x = edge.min(finish);
-        path.push(trace(
-            (x, 1604.0, height),
-            (next_x, 1604.0, height),
-            Vec3::Y,
-        ));
-        x = next_x;
-        if x < finish - 0.001 && x >= 60.0 && x <= 324.0 {
-            let next_height = stair_height(x);
-            if next_height > height {
-                path.push(trace(
-                    (x, 1604.0, height),
-                    (x, 1604.0, next_height),
-                    Vec3::Z,
-                ));
-                height = next_height;
+fn footing(at: &Transform, mount: SiteMount) -> Footing {
+    let out = at.rotation * Vec3::Z;
+    let marker = at.translation;
+    match mount {
+        SiteMount::Floor => {
+            let anchor = marker - Vec3::Y * (FLOOR_BELOW_MARKER - LIFT);
+            Footing {
+                anchor,
+                normal: Vec3::Y,
+                descent: Vec::new(),
+                foot: anchor,
+                ceiling: anchor.y + ROOM_HEIGHT,
+            }
+        }
+        SiteMount::Wall => {
+            let anchor = marker - out * (WALL_STANDOFF - LIFT);
+            let floor = marker.y - WALL_ABOVE_FLOOR + LIFT;
+            let foot = Vec3::new(anchor.x, floor, anchor.z);
+            Footing {
+                anchor,
+                normal: out,
+                descent: vec![TraceSegment {
+                    from: anchor,
+                    to: foot,
+                    normal: out,
+                }],
+                foot,
+                ceiling: floor + ROOM_HEIGHT,
+            }
+        }
+        SiteMount::Ceiling => {
+            let ceiling = marker.y + 0.25 - crate::lab::CEILING_PANEL_DROP - LIFT;
+            let anchor = Vec3::new(marker.x, ceiling, marker.z);
+            let corner = anchor - out * (CEILING_STANDOFF - LIFT);
+            let floor = ceiling - ROOM_HEIGHT + 2.0 * LIFT;
+            let foot = Vec3::new(corner.x, floor, corner.z);
+            Footing {
+                anchor,
+                normal: Vec3::NEG_Y,
+                descent: vec![
+                    TraceSegment {
+                        from: anchor,
+                        to: corner,
+                        normal: Vec3::NEG_Y,
+                    },
+                    TraceSegment {
+                        from: corner,
+                        to: foot,
+                        normal: out,
+                    },
+                ],
+                foot,
+                ceiling,
             }
         }
     }
+}
+
+/// The painted trail from the parent site to this one, over whichever
+/// surfaces join them: straight across a shared floor, wall or ceiling;
+/// otherwise down the parent's wall, across the floor and up the child's. A
+/// change of floor height (a stair) is left unpainted rather than floating
+/// across the steps.
+fn connection(
+    (parent, parent_mount): (&Transform, SiteMount),
+    (child, child_mount): (&Transform, SiteMount),
+) -> Vec<TraceSegment> {
+    let from = footing(parent, parent_mount);
+    let to = footing(child, child_mount);
+    let flat = |a: &Footing, b: &Footing| {
+        a.normal.dot(b.normal) > 0.99 && a.normal.dot(a.anchor - b.anchor).abs() < 0.1
+    };
+    if flat(&from, &to) {
+        return vec![TraceSegment {
+            from: from.anchor,
+            to: to.anchor,
+            normal: from.normal,
+        }];
+    }
+    // Up a wall straight onto the ceiling the wall holds up.
+    for (wall, ceiling, reversed) in [(&from, &to, false), (&to, &from, true)] {
+        if parent_mount == child_mount
+            || !matches!(
+                (wall.normal.y.abs() < 0.5, ceiling.normal == Vec3::NEG_Y),
+                (true, true)
+            )
+            || (wall.ceiling - ceiling.anchor.y).abs() > 0.2
+        {
+            continue;
+        }
+        let top = Vec3::new(wall.anchor.x, ceiling.anchor.y, wall.anchor.z);
+        let mut path = vec![
+            TraceSegment {
+                from: wall.anchor,
+                to: top,
+                normal: wall.normal,
+            },
+            TraceSegment {
+                from: top + wall.normal * LIFT,
+                to: ceiling.anchor,
+                normal: Vec3::NEG_Y,
+            },
+        ];
+        if reversed {
+            path = reverse(path);
+        }
+        return path;
+    }
+    if (from.foot.y - to.foot.y).abs() > 0.5 {
+        return Vec::new();
+    }
+    let mut path = from.descent;
+    path.push(TraceSegment {
+        from: from.foot,
+        to: to.foot,
+        normal: Vec3::Y,
+    });
+    path.extend(reverse(to.descent));
+    path.retain(|part| part.from.distance(part.to) > 0.01);
     path
 }
 
-fn trace_route(id: &str) -> Vec<TraceSegment> {
-    let floor = Vec3::Y;
-    let wall = Vec3::Z;
-    let ceiling = Vec3::NEG_Y;
-    let roof = 120.0 - crate::lab::CEILING_PANEL_DROP * crate::lab::TB_SCALE;
-    match id {
-        "lower_feed" => vec![trace(
-            (-180.0, 1604.0, -144.0),
-            (-20.0, 1604.0, -144.0),
-            floor,
-        )],
-        "stair_foot" => stair_trace(-20.0, 90.0),
-        "stair_rise" => stair_trace(90.0, 230.0),
-        "rim" => stair_trace(230.0, 420.0),
-        "north_ceiling" => vec![
-            trace((420.0, 1604.0, 0.0), (479.0, 1604.0, 0.0), floor),
-            trace((479.0, 1604.0, 0.0), (479.0, 1604.0, roof), wall),
-            trace((479.0, 1604.0, roof), (420.0, 1604.0, roof), ceiling),
-            trace((420.0, 1604.0, roof), (420.0, 1850.0, roof), ceiling),
-        ],
-        "north_wall" => vec![
-            trace((420.0, 1850.0, roof), (479.0, 1850.0, roof), ceiling),
-            trace((479.0, 1850.0, roof), (479.0, 1850.0, 70.0), wall),
-            trace((479.0, 1850.0, 70.0), (479.0, 2110.0, 70.0), wall),
-        ],
-        "bridge_gate" => vec![
-            trace((479.0, 2110.0, 70.0), (479.0, 2390.0, 70.0), wall),
-            trace((479.0, 2390.0, 70.0), (479.0, 2390.0, 0.0), wall),
-            trace((479.0, 2390.0, 0.0), (420.0, 2390.0, 0.0), floor),
-        ],
-        "bridge_inside" => vec![
-            trace((420.0, 2390.0, 0.0), (360.0, 2400.0, 0.0), floor),
-            trace((360.0, 2400.0, 0.0), (250.0, 2400.0, 0.0), floor),
-        ],
-        "south_wall" => vec![
-            trace((420.0, 1604.0, 0.0), (479.0, 1604.0, 0.0), floor),
-            trace((479.0, 1604.0, 0.0), (479.0, 1604.0, 70.0), wall),
-            trace((479.0, 1604.0, 70.0), (479.0, 1350.0, 70.0), wall),
-        ],
-        "medical_gate" => vec![
-            trace((479.0, 1350.0, 70.0), (479.0, 1090.0, 70.0), wall),
-            trace((479.0, 1090.0, 70.0), (479.0, 1090.0, 0.0), wall),
-            trace((479.0, 1090.0, 0.0), (420.0, 1090.0, 0.0), floor),
-        ],
-        "medical_inside" => vec![
-            trace((420.0, 1090.0, 0.0), (360.0, 1080.0, 0.0), floor),
-            trace((360.0, 1080.0, 0.0), (240.0, 1080.0, 0.0), floor),
-        ],
-        _ => Vec::new(),
-    }
+fn reverse(path: Vec<TraceSegment>) -> Vec<TraceSegment> {
+    path.into_iter()
+        .rev()
+        .map(|part| TraceSegment {
+            from: part.to,
+            to: part.from,
+            normal: part.normal,
+        })
+        .collect()
 }
-
-/// Local infection offshoots wrap the tunnel floor onto both nearby walls.
-/// They share their source site's age and fade, without adding combat targets.
-fn surrounding_spread(id: &str) -> Vec<TraceSegment> {
-    let x = match id {
-        "core" => -180.0,
-        "lower_feed" => -20.0,
-        _ => return Vec::new(),
-    };
-    vec![
-        trace(
-            (x - 20.0, 1604.0, -144.0),
-            (x - 20.0, 1549.0, -144.0),
-            Vec3::Y,
-        ),
-        trace(
-            (x - 20.0, 1549.0, -144.0),
-            (x - 20.0, 1549.0, -65.0),
-            Vec3::NEG_X,
-        ),
-        trace(
-            (x + 15.0, 1604.0, -144.0),
-            (x + 15.0, 1659.0, -144.0),
-            Vec3::Y,
-        ),
-        trace(
-            (x + 15.0, 1659.0, -144.0),
-            (x + 15.0, 1659.0, -42.0),
-            Vec3::X,
-        ),
-    ]
-}
-
-// Visual-only IDs follow the authored site order. BlobSite::index is replicated,
-// whereas Script is authority-only, so clients can dress the same trace routes.
-const TRACE_SITE_IDS: [&str; 12] = [
-    "core",
-    "lower_feed",
-    "stair_foot",
-    "stair_rise",
-    "rim",
-    "north_ceiling",
-    "north_wall",
-    "bridge_gate",
-    "bridge_inside",
-    "south_wall",
-    "medical_gate",
-    "medical_inside",
-];
 
 #[derive(Resource)]
 struct BlobVisualAssets {
@@ -1287,6 +1601,7 @@ fn dress_sites(
     assets: Option<Res<BlobVisualAssets>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     added: Query<(Entity, &BlobSite, &Transform), Without<BlobDressed>>,
+    all_sites: Query<(&BlobSite, &Transform), Without<BlobTracePiece>>,
     changed: Query<(&BlobSite, &Children), Changed<BlobSite>>,
     mut scenes: Query<&mut Visibility, With<BlobSceneVisual>>,
 ) {
@@ -1294,8 +1609,17 @@ fn dress_sites(
         return;
     };
     for (entity, site, root) in &added {
-        let Some(id) = TRACE_SITE_IDS.get(usize::from(site.index)) else {
-            continue;
+        // Painted from the parent's replicated position. If the parent has not
+        // reached this peer yet, dress next frame rather than paint nothing.
+        let parent_root = match site.parent {
+            None => None,
+            Some(parent) => match all_sites
+                .iter()
+                .find(|(other, _)| other.campaign == site.campaign && other.index == parent)
+            {
+                Some((parent, at)) => Some((*at, parent.mount)),
+                None => continue,
+            },
         };
         // Keep fading local to this colony. Shared source materials must never
         // make a healthy branch disappear when a different branch is severed.
@@ -1342,9 +1666,7 @@ fn dress_sites(
             ChildOf(entity),
         ));
         // Pools are pixel art on the station surface, not extra 3D masses.
-        // Stair nodes use the tread/riser mats; a broad horizontal pool there
-        // would clip through the neighbouring steps.
-        if !matches!(*id, "stair_foot" | "stair_rise") {
+        {
             let normal = scene_transform.rotation * Vec3::Y;
             let base = Transform::from_translation(scene_transform.translation + normal * 0.008)
                 .with_rotation(
@@ -1377,13 +1699,11 @@ fn dress_sites(
                 ChildOf(entity),
             ));
         }
-        let route: Vec<_> = trace_route(id)
+        let route: Vec<(TraceSegment, u8)> = parent_root
+            .map(|(from, mount)| connection((&from, mount), (root, site.mount)))
+            .unwrap_or_default()
             .into_iter()
             .map(|part| (part, 0))
-            .chain(surrounding_spread(id).into_iter().map(|part| {
-                let layer = if part.normal == Vec3::Y { 1 } else { 2 };
-                (part, layer)
-            }))
             .collect();
         let total: f32 = route
             .iter()
@@ -1403,8 +1723,46 @@ fn dress_sites(
             let cell = distance / count as f32;
             let tangent = (part.to - part.from).normalize();
             let side = part.normal.cross(tangent).normalize();
-            let rotation = Quat::from_mat3(&Mat3::from_cols(tangent, side, part.normal));
+            // Pieces are children of a site that may itself be turned to face
+            // its wall, so everything is placed in the site's own frame.
+            let inverse = root.rotation.inverse();
+            let rotation = inverse * Quat::from_mat3(&Mat3::from_cols(tangent, side, part.normal));
+            let hidden = matches!(
+                site.stage,
+                BlobVisualStage::Dormant | BlobVisualStage::Spent
+            );
             for tile in 0..count {
+                // The connecting vein: one continuous strip down the middle,
+                // overlapping its neighbours, that creeps out from the parent
+                // and never shrinks with spread.
+                {
+                    let length = (cell * 1.35).min(distance);
+                    let along = ((tile as f32 + 0.5) * cell).clamp(length * 0.5, distance - length * 0.5);
+                    let base = Transform::from_translation(
+                        inverse * (part.from + tangent * along + part.normal * 0.009 - root.translation),
+                    )
+                    .with_rotation(rotation)
+                    .with_scale(Vec3::new(length, 0.5 / 1.6, 1.0));
+                    commands.spawn((
+                        BlobTracePiece {
+                            pool: false,
+                            spread: 1.0,
+                            layer: 0,
+                            opacity: if hidden { 0.0 } else { 1.0 },
+                            start: (walked + distance * tile as f32 / count as f32) / total,
+                            end: (walked + distance * (tile + 1) as f32 / count as f32) / total,
+                            tangent: inverse * tangent,
+                            base,
+                            stage: site.stage,
+                            age: 0.0,
+                        },
+                        Mesh3d(assets.trace_mesh.clone()),
+                        MeshMaterial3d(trace_materials[(usize::from(site.index) + tile) % 4].clone()),
+                        base,
+                        if hidden { Visibility::Hidden } else { Visibility::Inherited },
+                        ChildOf(entity),
+                    ));
+                }
                 let variant = usize::from(site.index) * 17 + segment * 11 + tile * 13;
                 let length = (cell * 1.8).min(1.55).min(distance);
                 let width = [1.15, 1.45, 1.8, 1.3][variant % 4];
@@ -1426,8 +1784,9 @@ fn dress_sites(
                     let along = ((tile as f32 + if offshoot { 0.75 } else { 0.5 }) * cell)
                         .clamp(length * 0.5, distance - length * 0.5);
                     let base = Transform::from_translation(
-                        part.from + tangent * along + side * lateral + part.normal * 0.006
-                            - root.translation,
+                        inverse
+                            * (part.from + tangent * along + side * lateral + part.normal * 0.006
+                                - root.translation),
                     )
                     .with_rotation(
                         rotation
@@ -1553,12 +1912,17 @@ fn animate_trace_pieces(
         }
         let revealed = match site.stage {
             BlobVisualStage::Dormant | BlobVisualStage::Spent => 0.0,
-            BlobVisualStage::Budding => (piece.age / 5.0).clamp(0.0, 1.0),
-            _ => 1.0,
+            _ => f32::from(site.grown) / f32::from(GROWN),
         };
         let fraction = ((revealed - piece.start) / (piece.end - piece.start)).clamp(0.0, 1.0);
         let target_spread = spread_extent(site.spread, piece.layer);
         piece.spread += (target_spread - piece.spread) * (dt * 0.8).min(1.0);
+        // The vein keeps its length and only thickens as the area matures.
+        let spread = if piece.pool {
+            piece.spread
+        } else {
+            0.6 + 0.4 * piece.spread
+        };
         *visibility = if fraction < 0.01 || piece.spread < 0.005 {
             Visibility::Hidden
         } else {
@@ -1566,8 +1930,8 @@ fn animate_trace_pieces(
         };
         *transform = piece.base;
         transform.translation -= piece.tangent * (piece.base.scale.x * (1.0 - fraction) * 0.5);
-        transform.scale.x *= fraction * piece.spread;
-        transform.scale.y *= piece.spread;
+        transform.scale.x *= fraction * if piece.pool { spread } else { 1.0 };
+        transform.scale.y *= spread;
         if piece.pool {
             transform.scale.y *= fraction;
         } else if site.stage == BlobVisualStage::Budding {
@@ -1609,7 +1973,7 @@ fn animate_sites(
         let growth = match site.stage {
             BlobVisualStage::Dormant | BlobVisualStage::Spent => 0.05,
             BlobVisualStage::Budding => {
-                let progress = (t / 5.0).clamp(0.0, 1.0);
+                let progress = f32::from(site.grown) / f32::from(GROWN);
                 0.16 + 0.84 * progress * progress * (3.0 - 2.0 * progress)
             }
             BlobVisualStage::Open => 0.69,
@@ -1643,6 +2007,15 @@ mod tests {
         ron::from_str(include_str!("../../assets/data/station.blob.ron")).unwrap()
     }
 
+    fn at(script: &BlobScript, id: &str) -> usize {
+        script.sites.iter().position(|site| site.id == id).unwrap()
+    }
+
+    /// A run grown from the lower-tunnel spawn, the tree most tests use.
+    fn tunnel_run(script: &BlobScript) -> BlobRun {
+        BlobRun::new(script, at(script, "a_core")).unwrap()
+    }
+
     #[test]
     fn authored_front_is_a_finite_connected_tree_with_nonconducting_surface_leaves() {
         script().validate().unwrap();
@@ -1651,7 +2024,7 @@ mod tests {
     #[test]
     fn infestation_ages_while_established_survives_reload_and_stops_when_cut() {
         let script = script();
-        let mut run = BlobRun::new(&script).unwrap();
+        let mut run = tunnel_run(&script);
         run.tick(&script, 31.0);
         assert_eq!(spread_tier(run.sites[0].established_seconds), 1);
         assert_eq!(
@@ -1696,11 +2069,13 @@ mod tests {
                 .spawn(BlobSite {
                     campaign: 1,
                     index,
+                    parent: None,
                     role: SiteRole::Core,
                     mount: SiteMount::Floor,
                     stage: BlobVisualStage::Active,
                     warning: false,
                     spread: 3,
+                    grown: GROWN,
                 })
                 .id();
             let material = app
@@ -1804,245 +2179,120 @@ mod tests {
     }
 
     #[test]
-    fn painted_routes_follow_every_authored_edge_without_gaps() {
-        let script = script();
-        assert_eq!(script.sites.len(), TRACE_SITE_IDS.len());
-        for (index, site) in script.sites.iter().enumerate() {
-            assert_eq!(site.id, TRACE_SITE_IDS[index]);
-            let route = trace_route(&site.id);
-            if site.parent.is_some() {
-                assert!(!route.is_empty(), "{} has no painted connection", site.id);
-            }
-            for pair in route.windows(2) {
-                assert!(
-                    pair[0].to.distance(pair[1].from) < 0.001,
-                    "{} has a gap in its painted connection",
-                    site.id
-                );
+    fn a_connection_climbs_walls_and_ceilings_but_never_crosses_a_stair() {
+        let floor = |x: f32, y: f32, z: f32| (Transform::from_xyz(x, y, z), SiteMount::Floor);
+        // A wall 0.225 m behind the marker, facing +Z, like lab.map's.
+        let wall = (
+            Transform::from_xyz(0.0, 1.75, 5.0).with_rotation(Quat::from_rotation_y(0.0)),
+            SiteMount::Wall,
+        );
+        let ceiling = (Transform::from_xyz(4.0, 2.75, 5.2), SiteMount::Ceiling);
+        fn on(site: &(Transform, SiteMount)) -> (&Transform, SiteMount) {
+            (&site.0, site.1)
+        }
+
+        let flat = connection(on(&floor(0.0, 1.0, 0.0)), on(&floor(0.0, 1.0, 10.0)));
+        assert_eq!(flat.len(), 1);
+        assert!(flat[0].from.y.abs() < 0.02, "painted on the floor");
+        assert_eq!(flat[0].normal, Vec3::Y);
+
+        let up = connection(on(&floor(0.0, 1.0, 12.0)), on(&wall));
+        assert_eq!(up.last().unwrap().normal, Vec3::Z, "ends climbing the wall");
+        assert!((up.last().unwrap().to.y - 1.75).abs() < 0.02);
+
+        let over = connection(on(&wall), on(&ceiling));
+        assert_eq!(over.len(), 2, "straight up the wall and across the ceiling");
+        assert_eq!(over[1].normal, Vec3::NEG_Y);
+
+        let down = connection(on(&ceiling), on(&floor(8.0, 1.0, 12.0)));
+        assert_eq!(down[0].normal, Vec3::NEG_Y);
+        assert_eq!(down[1].normal, Vec3::Z, "back down the wall it clings to");
+        assert_eq!(down[2].normal, Vec3::Y);
+
+        // Every piece joins the last: no gaps in the painted line.
+        for path in [&up, &over, &down] {
+            for pair in path.windows(2) {
+                assert!(pair[0].to.distance(pair[1].from) < 0.05, "{path:?}");
             }
         }
-        for (parent, child) in [
-            ("lower_feed", "stair_foot"),
-            ("stair_foot", "stair_rise"),
-            ("stair_rise", "rim"),
-            ("rim", "north_ceiling"),
-            ("north_ceiling", "north_wall"),
-            ("north_wall", "bridge_gate"),
-            ("bridge_gate", "bridge_inside"),
-            ("rim", "south_wall"),
-            ("south_wall", "medical_gate"),
-            ("medical_gate", "medical_inside"),
-        ] {
-            let a = trace_route(parent);
-            let b = trace_route(child);
-            assert!(
-                a.last().unwrap().to.distance(b.first().unwrap().from) < 0.001,
-                "{parent} and {child} do not meet"
-            );
-        }
+
+        assert!(connection(on(&floor(0.0, -2.6, 40.0)), on(&floor(0.0, 1.0, 52.5))).is_empty());
     }
 
-    #[cfg(feature = "trenchbroom")]
     #[test]
-    fn painted_routes_land_on_the_loaded_maps_sites_and_face_their_surfaces() {
-        use bevy_trenchbroom::prelude::TrenchBroomConfig;
-        let config = TrenchBroomConfig::new("blob-route-test").scale(crate::lab::TB_SCALE);
-        let source = include_bytes!("../../assets/maps/lab.map");
-        let map = quake_map::parse(&mut source.as_slice()).unwrap();
+    fn each_spawn_grows_only_its_own_tree() {
         let script = script();
-        let root = |index: usize| {
-            let spot = &script.sites[index].spot;
-            let entity = map
-                .entities
-                .iter()
-                .find(|entity| {
-                    entity.edict.iter().any(|(key, value)| {
-                        key.to_string_lossy() == "id" && value.to_string_lossy() == *spot
-                    })
-                })
-                .unwrap();
-            let origin = entity
-                .edict
-                .iter()
-                .find(|(key, _)| key.to_string_lossy() == "origin")
-                .unwrap()
-                .1
-                .to_string_lossy();
-            let xyz: Vec<f32> = origin
-                .split_whitespace()
-                .map(|n| n.parse().unwrap())
-                .collect();
-            // Use the actual loader conversion, independent of trace_point.
-            config.to_bevy_space(Vec3::new(xyz[0], xyz[1], xyz[2]))
-        };
-        let anchor = |index: usize| {
-            root(index)
-                + match script.sites[index].mount {
-                    SiteMount::Floor => Vec3::NEG_Y,
-                    SiteMount::Wall => Vec3::NEG_Z * 0.225,
-                    SiteMount::Ceiling => Vec3::Y * (0.25 - crate::lab::CEILING_PANEL_DROP),
+        let cores = script.cores();
+        assert_eq!(cores.len(), 4, "four spawns");
+        for &core in &cores {
+            let run = BlobRun::new(&script, core).unwrap();
+            for (index, state) in run.sites.iter().enumerate() {
+                if !run.in_play(&script, index) {
+                    assert_eq!(
+                        state.stage,
+                        SiteStage::Dormant,
+                        "{}",
+                        script.sites[index].id
+                    );
                 }
-        };
-        for (index, site) in script.sites.iter().enumerate().skip(1) {
-            let route = trace_route(&site.id);
-            let parent = script.parent_index(index).unwrap();
-            assert!(
-                route.first().unwrap().from.distance(anchor(parent)) < 0.001,
-                "{} trace starts away from its loaded parent",
-                site.id
-            );
-            assert!(
-                route.last().unwrap().to.distance(anchor(index)) < 0.001,
-                "{} trace ends away from its loaded site",
-                site.id
-            );
-            for segment in route.into_iter().chain(surrounding_spread(&site.id)) {
-                let tangent = (segment.to - segment.from).normalize();
-                assert!(
-                    tangent.dot(segment.normal).abs() < 0.001,
-                    "{} trace is not parallel to its surface",
-                    site.id
-                );
-                assert!(
-                    segment.normal == Vec3::Y
-                        || segment.normal == Vec3::NEG_Y
-                        || segment.normal == Vec3::Z
-                        || segment.normal == Vec3::X
-                        || segment.normal == Vec3::NEG_X
-                );
-                // A connected route can still be buried in a ceiling slab.
-                // Match each segment against an actual rendered brush face.
-                let middle = (segment.from + segment.to) * 0.5;
-                let on_surface = map.entities[0].brushes.iter().any(|brush| {
-                    let mut low = Vec3::splat(f32::INFINITY);
-                    let mut high = Vec3::splat(f32::NEG_INFINITY);
-                    for face in brush {
-                        for point in face.half_space {
-                            let point = config.to_bevy_space(Vec3::new(
-                                point[0] as f32,
-                                point[1] as f32,
-                                point[2] as f32,
-                            ));
-                            low = low.min(point);
-                            high = high.max(point);
-                        }
-                    }
-                    if brush
-                        .iter()
-                        .all(|face| face.texture.to_string_lossy() == "ceiling")
-                    {
-                        low.y -= crate::lab::CEILING_PANEL_DROP;
-                    }
-                    let plane_distance = if segment.normal == Vec3::Y {
-                        middle.y - high.y
-                    } else if segment.normal == Vec3::NEG_Y {
-                        low.y - middle.y
-                    } else if segment.normal == Vec3::Z {
-                        middle.z - high.z
-                    } else if segment.normal == Vec3::X {
-                        middle.x - high.x
-                    } else {
-                        low.x - middle.x
-                    };
-                    plane_distance >= -0.001
-                        && plane_distance <= 0.03
-                        && middle.cmpge(low - Vec3::splat(0.03)).all()
-                        && middle.cmple(high + Vec3::splat(0.03)).all()
-                });
-                assert!(
-                    on_surface,
-                    "{} trace floats away from rendered geometry at {middle:?}",
-                    site.id
-                );
+            }
+            assert_eq!(run.sites[core].stage, SiteStage::Active);
+        }
+        let mut run = tunnel_run(&script);
+        for _ in 0..200 {
+            run.tick(&script, script.growth_seconds);
+        }
+        for (index, state) in run.sites.iter().enumerate() {
+            if !run.in_play(&script, index) {
+                assert_eq!(state.stage, SiteStage::Dormant, "other trees never grow");
             }
         }
     }
 
     #[test]
-    fn maintenance_route_climbs_the_stair_and_crosses_two_real_airlocks() {
+    fn every_spawn_crosses_a_public_hallway_before_any_department() {
         let script = script();
         let map = include_str!("../../assets/maps/lab.map");
-        let at = |spot: &str| {
-            let marker = format!("\"id\" \"{spot}\"");
-            let before = map
-                .split(&marker)
-                .next()
-                .filter(|_| map.contains(&marker))
-                .unwrap();
-            let origin = before
-                .lines()
-                .rev()
-                .find(|line| line.starts_with("\"origin\""))
-                .unwrap();
-            let values: Vec<f32> = origin
-                .split('"')
-                .nth(3)
-                .unwrap()
-                .split_whitespace()
-                .map(|part| part.parse().unwrap())
+        for core in script.cores() {
+            let tree: Vec<usize> = (0..script.sites.len())
+                .filter(|&index| script.root_of(index) == core)
                 .collect();
-            assert_eq!(values.len(), 3);
-            (values[0], values[1], values[2])
-        };
-        let (x, z, height) = at("blob.core");
-        assert!((-1256.0..=60.0).contains(&x) && (1548.0..=1660.0).contains(&z));
-        assert!(
-            height < -80.0,
-            "core must begin on the lower maintenance deck"
-        );
-        assert_eq!(at("blob.stair_foot").2, -80.0);
-        assert_eq!(at("blob.stair_rise").2, -8.0);
-        assert_eq!(
-            script
-                .sites
+            let infests: Vec<usize> = tree
                 .iter()
-                .filter(|site| site.mount == SiteMount::Ceiling)
-                .count(),
-            1
-        );
-        assert_eq!(
-            script
-                .sites
-                .iter()
-                .filter(|site| site.mount == SiteMount::Wall)
-                .count(),
-            2
-        );
-        for site in &script.sites {
-            let (x, y, height) = at(&site.spot);
-            if let Some(parent) = script
-                .sites
-                .iter()
-                .find(|other| Some(&other.id) == site.parent.as_ref())
-            {
-                let (px, py, ph) = at(&parent.spot);
-                let distance = ((x - px).powi(2) + (y - py).powi(2) + (height - ph).powi(2)).sqrt();
+                .copied()
+                .filter(|&index| script.sites[index].infests.is_some())
+                .collect();
+            assert!(
+                infests.len() >= 2,
+                "{} threatens too few departments",
+                script.sites[core].id
+            );
+            for index in infests {
+                // Walk back to the core: a department is only ever reached after
+                // crossing one of the public maintenance entrances.
+                let mut cursor = script.parent_index(index);
+                let mut crossed_public = false;
+                while let Some(up) = cursor {
+                    crossed_public |= script.sites[up]
+                        .door_bridge
+                        .as_deref()
+                        .is_some_and(|bridge| bridge.ends_with("_hall.maintenance"));
+                    cursor = script.parent_index(up);
+                }
                 assert!(
-                    distance <= 300.0,
-                    "{} -> {} jumps across unconnected space",
-                    parent.id,
-                    site.id
+                    crossed_public,
+                    "{} reaches a department without crossing a public hallway",
+                    script.sites[index].id
                 );
             }
-            if let Some(bridge) = site.door_bridge.as_deref() {
-                let (door_x, door_z) = match bridge {
-                    "bridge.maintenance" => (360.0, 2400.0),
-                    "medical.maintenance" => (360.0, 1080.0),
-                    other => panic!("unexpected Blob door {other}"),
-                };
-                let parent = &script.sites[script
-                    .parent_index(script.sites.iter().position(|s| s.id == site.id).unwrap())
-                    .unwrap()];
-                let (px, pz, _) = at(&parent.spot);
-                assert!(
-                    x < door_x
-                        && px > door_x
-                        && (y - door_z).abs() < 80.0
-                        && (pz - door_z).abs() < 80.0,
-                    "{} does not cross the authored airlock",
-                    site.id
-                );
-                assert!(map.contains(&format!("\"bridge_id\" \"{bridge}\"")));
+            for &index in &tree {
+                if let Some(bridge) = &script.sites[index].door_bridge {
+                    assert!(
+                        map.contains(&format!("\"bridge_id\" \"{bridge}\"")),
+                        "{} names door `{bridge}`, which the map does not have",
+                        script.sites[index].id
+                    );
+                }
             }
         }
     }
@@ -2050,17 +2300,9 @@ mod tests {
     #[test]
     fn suppressant_alone_cannot_sever_but_opened_joint_strikes_disconnect_a_branch() {
         let script = script();
-        let mut run = BlobRun::new(&script).unwrap();
-        let joint = script
-            .sites
-            .iter()
-            .position(|site| site.id == "lower_feed")
-            .unwrap();
-        let child = script
-            .sites
-            .iter()
-            .position(|site| site.id == "stair_foot")
-            .unwrap();
+        let mut run = tunnel_run(&script);
+        let joint = at(&script, "a_feed");
+        let child = at(&script, "a_tunnel");
         run.sites[child].stage = SiteStage::Active;
         assert!(!run.strike(&script, joint));
         assert!(run.suppress(&script, joint));
@@ -2087,17 +2329,9 @@ mod tests {
     #[test]
     fn surface_cleanup_does_not_disconnect_its_structural_parent() {
         let script = script();
-        let mut run = BlobRun::new(&script).unwrap();
-        let leaf = script
-            .sites
-            .iter()
-            .position(|site| site.id == "bridge_inside")
-            .unwrap();
-        let joint = script
-            .sites
-            .iter()
-            .position(|site| site.id == "bridge_gate")
-            .unwrap();
+        let mut run = tunnel_run(&script);
+        let leaf = at(&script, "a_botany_1");
+        let joint = at(&script, "a_botany");
         run.sites[joint].stage = SiteStage::Active;
         run.sites[leaf].stage = SiteStage::Active;
         assert!(run.suppress(&script, leaf));
@@ -2108,14 +2342,10 @@ mod tests {
     #[test]
     fn interior_growth_waits_for_the_real_airlock_to_open() {
         let script = script();
-        let mut run = BlobRun::new(&script).unwrap();
-        let inside = script
-            .sites
-            .iter()
-            .position(|site| site.id == "bridge_inside")
-            .unwrap();
+        let mut run = tunnel_run(&script);
+        let inside = at(&script, "a_botany");
         for (index, site) in run.sites.iter_mut().enumerate() {
-            if index != inside {
+            if index != inside && script.root_of(index) == run.core {
                 site.stage = SiteStage::Active;
             }
         }
@@ -2129,50 +2359,37 @@ mod tests {
     }
 
     #[test]
-    fn growth_telegraphs_one_dormant_site_and_never_uses_a_cut_parent() {
+    fn growth_never_uses_a_cut_parent() {
         let script = script();
-        let mut run = BlobRun::new(&script).unwrap();
-        let west_joint = script
-            .sites
-            .iter()
-            .position(|site| site.id == "north_wall")
-            .unwrap();
-        let west_tip = script
-            .sites
-            .iter()
-            .position(|site| site.id == "bridge_gate")
-            .unwrap();
-        for id in [
-            "stair_foot",
-            "stair_rise",
-            "rim",
-            "north_ceiling",
-            "north_wall",
-        ] {
-            let index = script.sites.iter().position(|site| site.id == id).unwrap();
-            run.sites[index].stage = SiteStage::Active;
+        let mut run = tunnel_run(&script);
+        for id in ["a_tunnel", "a_rim", "a_ring", "a_gate", "a_hall1"] {
+            run.sites[at(&script, id)].stage = SiteStage::Active;
         }
-        run.suppress(&script, west_joint);
+        let cut = at(&script, "a_hall1");
+        run.suppress(&script, cut);
         for _ in 0..script.joint_strikes {
-            run.strike(&script, west_joint);
+            run.strike(&script, cut);
         }
-        run.tick(&script, script.growth_seconds);
-        assert_eq!(run.sites[west_tip].stage, SiteStage::Dormant);
-        assert_eq!(
+        for _ in 0..10 {
+            run.tick(&script, script.growth_seconds);
+        }
+        for id in ["a_botany", "a_hall2"] {
+            assert_eq!(run.sites[at(&script, id)].stage, SiteStage::Dormant, "{id}");
+        }
+        assert!(
             run.sites
                 .iter()
                 .filter(|site| matches!(site.stage, SiteStage::Budding { .. }))
-                .count(),
-            1
+                .count()
+                <= 1,
+            "growth telegraphs one site at a time"
         );
-        run.tick(&script, script.bud_seconds);
-        assert_eq!(run.sites[west_tip].stage, SiteStage::Dormant);
     }
 
     #[test]
     fn core_requires_both_opening_and_committed_strikes() {
         let script = script();
-        let mut run = BlobRun::new(&script).unwrap();
+        let mut run = tunnel_run(&script);
         let core = script
             .sites
             .iter()
@@ -2199,16 +2416,272 @@ mod tests {
     #[test]
     fn save_round_trip_keeps_damage_and_growth_cursor() {
         let script = script();
-        let mut run = BlobRun::new(&script).unwrap();
-        let joint = script
-            .sites
-            .iter()
-            .position(|site| site.id == "lower_feed")
-            .unwrap();
+        let mut run = tunnel_run(&script);
+        let joint = at(&script, "a_feed");
         run.suppress(&script, joint);
         run.strike(&script, joint);
         run.tick(&script, 2.0);
         let saved = ron::to_string(&run).unwrap();
         assert_eq!(ron::from_str::<BlobRun>(&saved).unwrap(), run);
+    }
+
+    // -- Discovery: reported by whoever sees it, as a hint ------------------
+
+    fn sighting_app() -> App {
+        let script = script();
+        let mut spots = CrisisSpots::default();
+        for (index, site) in script.sites.iter().enumerate() {
+            spots.insert(
+                site.spot.clone(),
+                Transform::from_xyz(index as f32 * 30.0, 0.0, 0.0),
+            );
+        }
+        let mut campaign = Campaign::new(AntagId::Blob, crate::arc::Mode::Chemist, 4);
+        campaign.lifecycle = crate::arc::ArcLifecycle::Module;
+        let progress = BlobProgress {
+            campaign: Some(campaign.id),
+            run: Some(tunnel_run(&script)),
+            ..default()
+        };
+        let mut app = App::new();
+        app.insert_resource(threat::Authored(script))
+            .insert_resource(spots)
+            .insert_resource(campaign)
+            .insert_resource(progress)
+            .init_resource::<RadioLog>()
+            .init_resource::<Time>()
+            .add_systems(Update, report_sightings);
+        app
+    }
+
+    fn step(app: &mut App, seconds: f32) {
+        for _ in 0..(seconds / 0.25) as usize {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(0.25));
+            app.update();
+        }
+    }
+
+    #[test]
+    fn growth_nobody_has_seen_is_never_announced() {
+        let mut app = sighting_app();
+        step(&mut app, 5.0);
+        assert!(!app.world().resource::<BlobProgress>().announced);
+        assert!(app.world().resource::<RadioLog>().entries.is_empty());
+    }
+
+    #[test]
+    fn the_first_witness_reports_a_hint_not_a_walkthrough() {
+        let mut app = sighting_app();
+        app.world_mut().spawn((
+            crate::crew::CrewMember {
+                name: "Engineer Petrov".into(),
+                role: "Engineering".into(),
+            },
+            Transform::from_xyz(2.0, crate::crew::BODY_OFFSET, 0.0),
+        ));
+        step(&mut app, 1.0);
+        assert!(app.world().resource::<BlobProgress>().announced);
+        let entries = &app.world().resource::<RadioLog>().entries;
+        assert_eq!(entries.len(), 1, "one report, once");
+        assert_eq!(entries[0].speaker.as_deref(), Some("Engineer Petrov"));
+        for spoiler in [
+            "Space Cleaner",
+            "ammonia",
+            "strike",
+            "splash",
+            "stair",
+            "core",
+        ] {
+            assert!(!entries[0].text.contains(spoiler), "{}", entries[0].text);
+        }
+    }
+
+    // -- Infestation: a department the Blob holds cannot do its job -------
+
+    fn infestation_app() -> App {
+        let script = script();
+        let mut campaign = Campaign::new(AntagId::Blob, crate::arc::Mode::Chemist, 4);
+        campaign.lifecycle = crate::arc::ArcLifecycle::Module;
+        let mut spots = CrisisSpots::default();
+        for (index, site) in script.sites.iter().enumerate() {
+            spots.insert(
+                site.spot.clone(),
+                Transform::from_xyz(index as f32 * 30.0, 1.0, 0.0),
+            );
+        }
+        let progress = BlobProgress {
+            campaign: Some(campaign.id),
+            run: Some(tunnel_run(&script)),
+            ..default()
+        };
+        let mut app = App::new();
+        app.insert_resource(threat::Authored(script))
+            .insert_resource(campaign)
+            .insert_resource(spots)
+            .insert_resource(progress)
+            .init_resource::<crate::utility_ai::DepartmentSupplies>()
+            .init_resource::<Time>()
+            .add_message::<crate::instability::StabilityEvent>()
+            .add_systems(Update, apply_infestation);
+        app
+    }
+
+    fn set_stage(app: &mut App, id: &str, stage: SiteStage) {
+        let index = at(&app.world().resource::<Script>().0, id);
+        app.world_mut()
+            .resource_mut::<BlobProgress>()
+            .run
+            .as_mut()
+            .unwrap()
+            .sites[index]
+            .stage = stage;
+    }
+
+    fn covered(app: &App, department: crate::orders::Department) -> f32 {
+        app.world()
+            .resource::<crate::utility_ai::DepartmentSupplies>()
+            .infestation(department)
+    }
+
+    fn pace(app: &App, department: crate::orders::Department) -> f32 {
+        app.world()
+            .resource::<crate::utility_ai::DepartmentSupplies>()
+            .pace_scale(department)
+    }
+
+    #[test]
+    fn a_department_gets_worse_the_more_of_it_is_covered() {
+        use crate::orders::Department;
+        let mut app = infestation_app();
+        step(&mut app, 1.0);
+        assert_eq!(covered(&app, Department::Botany), 0.0);
+        let clean = pace(&app, Department::Botany);
+
+        set_stage(&mut app, "a_botany", SiteStage::Active);
+        step(&mut app, 0.5);
+        let foothold = covered(&app, Department::Botany);
+        let slowed = pace(&app, Department::Botany);
+        assert!(
+            foothold > 0.0 && foothold < 1.0,
+            "a foothold is not the whole room"
+        );
+        assert!(slowed > clean);
+
+        set_stage(&mut app, "a_botany_1", SiteStage::Active);
+        set_stage(&mut app, "a_botany_2", SiteStage::Active);
+        step(&mut app, 0.5);
+        assert_eq!(covered(&app, Department::Botany), 1.0);
+        assert!(
+            pace(&app, Department::Botany) > slowed,
+            "worse as it spreads"
+        );
+        assert!(
+            app.world()
+                .resource::<crate::utility_ai::DepartmentSupplies>()
+                .risk_scale(Department::Botany)
+                > 1.0,
+            "more accidents"
+        );
+        assert_eq!(covered(&app, Department::Medical), 0.0);
+
+        // Clearing patches gives ground back a piece at a time.
+        set_stage(&mut app, "a_botany_2", SiteStage::Spent);
+        step(&mut app, 0.5);
+        assert!(covered(&app, Department::Botany) < 1.0);
+
+        // Once the arc is over, nothing stays covered.
+        app.world_mut().resource_mut::<Campaign>().outcome = Some(ArcOutcome::StoppedDirectly);
+        step(&mut app, 0.5);
+        assert_eq!(covered(&app, Department::Botany), 0.0);
+    }
+
+    #[test]
+    fn stability_drains_in_proportion_to_coverage() {
+        let mut app = infestation_app();
+        set_stage(&mut app, "a_botany", SiteStage::Active);
+        set_stage(&mut app, "a_botany_1", SiteStage::Active);
+        set_stage(&mut app, "a_botany_2", SiteStage::Active);
+        let drain = app.world().resource::<Script>().0.infestation_drain_seconds;
+        let mut hits = 0;
+        for _ in 0..((drain * 2.0 + 1.0) / 0.25) as usize {
+            step(&mut app, 0.25);
+            hits += app
+                .world_mut()
+                .resource_mut::<Messages<crate::instability::StabilityEvent>>()
+                .drain()
+                .filter(|event| {
+                    matches!(event, crate::instability::StabilityEvent::DepartmentOverrun)
+                })
+                .count();
+        }
+        assert_eq!(
+            hits, 2,
+            "a fully covered department costs one hit per interval"
+        );
+    }
+
+    #[test]
+    fn crew_working_beside_live_growth_get_hurt() {
+        let mut app = infestation_app();
+        for id in ["a_botany", "a_botany_1", "a_botany_2"] {
+            set_stage(&mut app, id, SiteStage::Active);
+        }
+        let beside = {
+            let script = &app.world().resource::<Script>().0;
+            let spot = &script.sites[at(script, "a_botany_1")].spot;
+            app.world()
+                .resource::<CrisisSpots>()
+                .get(spot)
+                .unwrap()
+                .translation
+        };
+        let worker = app
+            .world_mut()
+            .spawn((
+                crate::crew::CrewMember {
+                    name: "Botanist Ivy".into(),
+                    role: "Botany".into(),
+                },
+                Transform::from_translation(beside + Vec3::new(1.0, 0.0, 0.0)),
+                Body::default(),
+            ))
+            .id();
+        let far = app
+            .world_mut()
+            .spawn((
+                crate::crew::CrewMember {
+                    name: "Chef Oda".into(),
+                    role: "Service".into(),
+                },
+                Transform::from_xyz(-500.0, 1.0, 0.0),
+                Body::default(),
+            ))
+            .id();
+        let injury = app
+            .world()
+            .resource::<Script>()
+            .0
+            .infestation_injury_seconds;
+        step(&mut app, injury + 0.5);
+        assert!(
+            app.world()
+                .get::<Body>(worker)
+                .unwrap()
+                .0
+                .damage
+                .toxin
+                .is_positive(),
+            "full coverage hurts whoever works beside it"
+        );
+        assert!(!app
+            .world()
+            .get::<Body>(far)
+            .unwrap()
+            .0
+            .damage
+            .toxin
+            .is_positive());
     }
 }

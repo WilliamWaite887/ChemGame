@@ -73,18 +73,20 @@
     // How far a chemist can see illicit work, with nothing solid between.
     witness_metres: 9.0,
 
+    // Reports hint; they never say exactly where or what to do. Crew lines
+    // are spoken by whoever actually noticed, and `{where}` is filled from the
+    // room they saw it in.
     lines: (
-        tamper_report_role: "Engineering",
-        tamper_report_speaker: "Engineer Petrov",
-        tamper_report: "Bridge assay locker has an unfamiliar clamp on its contacts. Chemistry, please check it now: cut the clamp or move the cartridge to safety.",
-        exposed: "That technician isn't doing maintenance. They're working the Bridge locker — stop them.",
-        extraction_warning: "Cargo here. An unauthorized relay by the loading bay is transmitting. Seize it now to stop the cartridge leaving the station.",
-        stranded: "Their relay's gone. Whoever has that cartridge has nowhere to send it.",
-        replacement: "The technician went back toward Engineering maintenance. Looks like they're fetching another clamp.",
+        tamper_report: "Someone's had a panel open {where}. There's a clamp on the contacts, and nobody signed for the work.",
+        exposed: "You watch the technician work at the locker. That isn't maintenance.",
+        extraction_warning: "There's a thin whine coming from somewhere {where}. Sounds like something pushing a lot of data out.",
         surrendered: "Alright! Alright. I'm done.",
+        recovered: "Back off. I'm not finished here.",
         secured: "Operative secured and the cartridge accounted for. Security is taking them off your hands.",
         withdrawn: "The technician walked off through Cargo and hasn't come back. Whatever they were after, they didn't get it.",
         extracted: "The Cargo relay went quiet a second ago. The assay cartridge is gone, and so is whoever sent it.",
+        clamp_tag: "The dead clamp has a pairing tag on it, still warm. Whatever it was paired to carries a Cargo stores stamp.",
+        relay_tag: "The relay's kit tag was signed out of Engineering stores by Technician Hale.",
     ),
 
     // Rule 4G.2: the order window as a remote control. Once the tampering is
@@ -92,10 +94,11 @@
     // the interception in person: slower (they walk from Security) and less
     // sure (each attempt can miss) than a chemist doing it themselves.
     support: (
-        // Asked for exactly. It is not a starting recipe, so the plea gives it.
+        // Asked for by name, since it is a specific order. The plea hints at
+        // the recipe rather than giving it.
         reagent: "chloral_hydrate",
         amount: 5,
-        plea: "Someone's working the Bridge locker. If they run, I want to put them down without a brawl. Chloral hydrate: three parts chlorine to one each of ethanol and water.",
+        plea: "Somebody's up to something on the Bridge. If it comes to it, I'd rather put them to sleep than brawl. Chloral hydrate, if you can make it. The stuff reeks of chlorine.",
         delivered_line: "Security has the sedative. If that technician shows their hand, we'll go for them.",
         doses: 2,
         first_request_seconds: 20.0,
@@ -110,9 +113,9 @@
         attempt_seconds: 2.0,
         sedation_seconds: 25.0,
         sedation_intensity: 3.0,
-        dispatched_line: "Dunn's on the technician with a sedative. Keep them in sight.",
+        dispatched_line: "Dunn's gone after the technician with a sedative.",
         missed_line: "They twisted out of it. I'm going again.",
-        dry_line: "Dunn's out of sedative. If that technician is still on their feet, it's on you.",
+        dry_line: "Dunn's out of sedative, and the technician is still on their feet.",
         secured_line: "Dunn has the operative cuffed and the cartridge back. Good call sending us the dose.",
     ),
 )

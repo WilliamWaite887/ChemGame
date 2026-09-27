@@ -1216,10 +1216,22 @@ fn station_v2_keeps_its_department_and_route_footprints() {
     }
 
     let public = named_bounds("Public Loop");
-    assert_eq!(public.len(), 5, "public loop lost a circulation segment");
+    // Four segments plus the northern gallery, which is eight overlapping
+    // pieces: the hall benches, planters and waste stations are carved out.
+    assert_eq!(public.len(), 12, "public loop lost a circulation segment");
+    let gallery = public
+        .iter()
+        .filter(|bounds| bounds.min_z >= 9.99 && bounds.max_z <= 15.01)
+        .copied()
+        .reduce(|a, b| Bounds {
+            min_x: a.min_x.min(b.min_x),
+            max_x: a.max_x.max(b.max_x),
+            min_z: a.min_z.min(b.min_z),
+            max_z: a.max_z.max(b.max_z),
+        });
     assert!(
-        public.iter().any(|bounds| bounds_are_close(
-            *bounds,
+        gallery.is_some_and(|gallery| bounds_are_close(
+            gallery,
             Bounds {
                 min_x: -109.5,
                 max_x: 13.5,
@@ -1976,10 +1988,9 @@ const ASSET_SESSION_KINDS: &[&str] = &[
     "eng.parts_shelf",
 ];
 
+// The hall props are absent on purpose: they stand in carved-out floor, so the
+// walkable check applies to them. Crew ignore `Solid` and walked through them.
 const ASSET_SESSION_FLOOR_KINDS: &[&str] = &[
-    "hall.waiting_bench",
-    "hall.planter",
-    "hall.waste_station",
     "chapel.pew",
     "chapel.plinth",
     "chapel.votive_stand",
@@ -6647,66 +6658,61 @@ fn station_v2_routes_hit_the_pacing_distance_budget() {
 }
 
 #[test]
-fn maintenance_cross_routes_create_meaningful_optional_shortcuts() {
+fn maintenance_opens_only_onto_public_hallways() {
+    // Anything growing in maintenance (the Blob) must cross public space before
+    // it can reach a department, and a department's crew never step straight
+    // into the service ring. So every doorway bridge that touches floor-level
+    // maintenance may touch nothing else but the Public Loop.
     let map = parse();
-    let mut public_areas = WalkableAreas::default();
+    let mut rooms: Vec<(Bounds, String)> = Vec::new();
+    let mut bridges: Vec<(Bounds, String)> = Vec::new();
     for entity in map
         .iter()
         .filter(|entity| classname(entity).as_deref() == Some("func_walkable"))
-        .filter(|entity| {
-            !property(entity, "room")
-                .unwrap_or_default()
-                .starts_with("Maintenance")
-        })
     {
+        let room = property(entity, "room").unwrap_or_default();
         for brush in &entity.brushes {
-            public_areas.push(footprint(brush), property(entity, "room"));
+            let (_, top) = vertical_span(brush);
+            if room.is_empty() {
+                let id = property(entity, "bridge_id").unwrap_or_default();
+                bridges.push((footprint(brush), id));
+            } else if top >= -0.01 && room != "Maintenance Lower" {
+                rooms.push((footprint(brush), room.clone()));
+            }
         }
     }
-    let public = NavGraph::build(&public_areas, NAV_RADIUS);
-    let full = NavGraph::build(&authored_walkable_areas(), NAV_RADIUS);
-    let length = |graph: &NavGraph, from: Vec3, to: Vec3| -> Option<f32> {
-        let mut previous = from;
-        let mut total = 0.0;
-        for point in graph.path(from, to)? {
-            total += previous.distance(point);
-            previous = point;
+    let mut entrances = Vec::new();
+    for (bridge, id) in &bridges {
+        let touched: std::collections::BTreeSet<&str> = rooms
+            .iter()
+            .filter(|(room, _)| room.overlaps(bridge))
+            .map(|(_, name)| name.as_str())
+            .collect();
+        if !touched.iter().any(|name| name.starts_with("Maintenance")) {
+            continue;
         }
-        Some(total)
-    };
-    let mut improvements = Vec::new();
-    let mut measured = Vec::new();
-    for (a, b, from, to) in [
-        (
-            "Security back room",
-            "Engineering utility",
-            Vec3::new(-107.0, 0.0, -7.0),
-            Vec3::new(-107.0, 0.0, 22.0),
-        ),
-        (
-            "Security back room",
-            "Cargo deep storage",
-            Vec3::new(-107.0, 0.0, -7.0),
-            Vec3::new(-107.0, 0.0, 42.0),
-        ),
-        (
-            "Engineering utility",
-            "Cargo deep storage",
-            Vec3::new(-107.0, 0.0, 22.0),
-            Vec3::new(-107.0, 0.0, 42.0),
-        ),
-    ] {
-        let normal = length(&public, from, to).expect("public route");
-        let shortcut = length(&full, from, to).expect("maintenance route");
-        measured.push((a, b, normal, shortcut));
-        if shortcut <= normal * 0.8 {
-            improvements.push((a, b, normal, shortcut));
+        let others: Vec<&&str> = touched
+            .iter()
+            .filter(|name| !name.starts_with("Maintenance"))
+            .collect();
+        assert!(
+            others.iter().all(|name| **name == "Public Loop"),
+            "bridge `{id}` opens maintenance onto {others:?}; maintenance may only open onto the Public Loop",
+        );
+        if !others.is_empty() {
+            entrances.push(id.clone());
         }
     }
-    assert!(
-        improvements.len() >= 3,
-        "only {} representative pairs gained a 20% shortcut: {measured:?}",
-        improvements.len(),
+    entrances.sort();
+    assert_eq!(
+        entrances,
+        [
+            "east_hall.maintenance",
+            "southeast_hall.maintenance",
+            "southwest_hall.maintenance",
+            "west_hall.maintenance",
+        ],
+        "the four public entrances into maintenance",
     );
 }
 

@@ -40,7 +40,12 @@ fn app() -> App {
         .add_message::<FromClient<InteractRequested>>()
         .add_systems(
             Update,
-            (handle_spy_interactions, drive_operation, sync_world)
+            (
+                handle_spy_interactions,
+                drive_operation,
+                sync_world,
+                case::update_case,
+            )
                 .chain()
                 .run_if(spy_active),
         );
@@ -93,6 +98,28 @@ fn chemist(app: &mut App, at: Vec3) -> Entity {
             Body::default(),
         ))
         .id()
+}
+
+/// An ordinary crew member standing somewhere: a possible witness.
+fn bystander(app: &mut App, name: &str, role: &str, at: Vec3) -> Entity {
+    app.world_mut()
+        .spawn((
+            crate::crew::CrewMember {
+                name: name.into(),
+                role: role.into(),
+            },
+            Transform::from_translation(Vec3::new(at.x, crate::crew::BODY_OFFSET, at.z)),
+            Body::default(),
+        ))
+        .id()
+}
+
+fn radio_has(app: &App, start: &str) -> bool {
+    app.world()
+        .resource::<RadioLog>()
+        .entries
+        .iter()
+        .any(|entry| entry.text.starts_with(start))
 }
 
 fn interact(app: &mut App, target: Entity) {
@@ -177,12 +204,10 @@ fn an_uninterrupted_operation_extracts_the_cartridge_and_is_lost_once() {
             holds_cartridge: false
         })
     );
-    assert!(app
-        .world()
-        .resource::<RadioLog>()
-        .entries
-        .iter()
-        .any(|entry| entry.text == script().lines.tamper_report));
+    assert!(
+        !op(&app).tamper_reported,
+        "nobody was around to see the clamp, so nobody reported it"
+    );
 
     teleport(&mut app, TRANSMITTER);
     step(&mut app, 1.0);
@@ -552,6 +577,13 @@ fn officer_at_the_relay(app: &mut App) -> Entity {
     to_carrying(app);
     deliver_support(app);
     assert_eq!(op(app).support.doses, 2);
+    // A Cargo worker nearby is who hears the relay start up.
+    bystander(
+        app,
+        "Miner Sato",
+        "Cargo",
+        TRANSMITTER + Vec3::new(4.0, 0.0, 0.0),
+    );
     teleport(app, TRANSMITTER);
     step(app, 0.5);
     assert_eq!(op(app).phase, SpyPhase::Extracting);
@@ -577,6 +609,12 @@ fn security_asks_for_a_sedative_only_once_the_tampering_is_known() {
 
     teleport(&mut app, TRANSMITTER);
     step(&mut app, 10.0);
+    bystander(
+        &mut app,
+        "Engineer Petrov",
+        "Engineering",
+        TAMPER + Vec3::new(3.0, 0.0, 0.0),
+    );
     teleport(&mut app, TAMPER);
     step(&mut app, 1.0);
     assert!(op(&app).tamper_reported);
@@ -647,4 +685,296 @@ fn support_is_banked_once_and_survives_a_save() {
     assert_eq!(op(&app).support.doses, 2, "one delivery, one allotment");
     let saved: SpyOperation = ron::from_str(&ron::to_string(&op(&app)).unwrap()).unwrap();
     assert_eq!(saved.support, op(&app).support);
+}
+
+// -- Evidence chain and public case line ------------------------------------
+
+fn lead(app: &mut App) -> Option<SpyLead> {
+    app.world_mut()
+        .query::<&SpyLead>()
+        .iter(app.world())
+        .next()
+        .copied()
+}
+
+#[test]
+fn clamp_then_relay_names_the_operative_and_nobody_else() {
+    let mut app = app();
+    // An ordinary technician working right by the locker the whole time. He
+    // is who notices the clamp, and he must never be implicated for it.
+    let petrov = bystander(
+        &mut app,
+        "Engineer Petrov",
+        "Engineering",
+        TAMPER + Vec3::new(0.5, 0.0, 0.0),
+    );
+    to_theft(&mut app);
+    assert_eq!(lead(&mut app), Some(SpyLead::ClampOnLocker));
+    // The operative is elsewhere, so nobody witnesses them at work.
+    teleport(&mut app, CACHE);
+    let chemist = chemist(
+        &mut app,
+        TAMPER + Vec3::new(-1.0, crate::crew::BODY_OFFSET, 0.0),
+    );
+    let clamp = device(&mut app, |d| matches!(d, SpyDevice::Tamper(_)));
+    interact(&mut app, clamp);
+    step(&mut app, 0.5);
+    assert!(op(&app).case.clamp_read);
+    assert!(!op(&app).exposed, "a clamp names a place, not a person");
+    assert_eq!(lead(&mut app), Some(SpyLead::RelayAtCargo));
+    assert!(app.world().resource::<Campaign>().exposed.is_empty());
+
+    app.world_mut()
+        .get_mut::<Transform>(chemist)
+        .unwrap()
+        .translation = TRANSMITTER + Vec3::new(-1.0, crate::crew::BODY_OFFSET, 0.0);
+    let relay = device(&mut app, |d| matches!(d, SpyDevice::Transmitter(_)));
+    interact(&mut app, relay);
+    step(&mut app, 0.5);
+    assert!(op(&app).case.relay_read);
+    assert!(op(&app).exposed);
+    assert_eq!(
+        app.world().resource::<Campaign>().exposed,
+        vec![script().operative.name]
+    );
+    assert_eq!(lead(&mut app), Some(SpyLead::OperativeLoose));
+    let hale = operative(&mut app).unwrap();
+    assert!(crate::combat::force_permitted(
+        app.world().get::<InterventionGrounds>(hale)
+    ));
+    assert!(
+        app.world().get::<InterventionGrounds>(petrov).is_none(),
+        "proximity and role are not evidence"
+    );
+    let radio = &app.world().resource::<RadioLog>().entries;
+    assert!(radio
+        .iter()
+        .any(|entry| entry.text == script().lines.clamp_tag));
+    assert!(radio
+        .iter()
+        .any(|entry| entry.text == script().lines.relay_tag));
+}
+
+#[test]
+fn nothing_reaches_the_board_before_anything_is_found() {
+    let mut app = app();
+    start(&mut app);
+    teleport(&mut app, TRANSMITTER);
+    step(&mut app, 10.0);
+    assert_eq!(op(&app).transmitter, TransmitterState::Planted);
+    assert_eq!(lead(&mut app), Some(SpyLead::None));
+    assert!(app.world().resource::<Campaign>().exposed.is_empty());
+}
+
+#[test]
+fn the_case_file_survives_a_save() {
+    let mut first = app();
+    to_theft(&mut first);
+    teleport(&mut first, CACHE);
+    chemist(
+        &mut first,
+        TAMPER + Vec3::new(-1.0, crate::crew::BODY_OFFSET, 0.0),
+    );
+    let clamp = device(&mut first, |d| matches!(d, SpyDevice::Tamper(_)));
+    interact(&mut first, clamp);
+    step(&mut first, 0.5);
+    let saved: SpyOperation = ron::from_str(&ron::to_string(&op(&first)).unwrap()).unwrap();
+    assert!(saved.case.clamp_read);
+
+    let mut restored = app();
+    restored.world_mut().resource_mut::<SpyState>().0 = Some(saved);
+    step(&mut restored, 1.0);
+    assert_eq!(lead(&mut restored), Some(SpyLead::RelayAtCargo));
+    let clamp_lines = restored
+        .world()
+        .resource::<RadioLog>()
+        .entries
+        .iter()
+        .filter(|entry| entry.text == script().lines.clamp_tag)
+        .count();
+    assert_eq!(clamp_lines, 0, "a reload does not read the tag again");
+}
+
+// -- Discovery: reports come from people who noticed, and they only hint ---
+
+#[test]
+fn a_crew_member_who_sees_the_clamp_reports_what_they_saw() {
+    let mut app = app();
+    bystander(
+        &mut app,
+        "Engineer Petrov",
+        "Engineering",
+        TAMPER + Vec3::new(3.0, 0.0, 0.0),
+    );
+    to_theft(&mut app);
+    assert!(op(&app).tamper_reported);
+    let entry = app
+        .world()
+        .resource::<RadioLog>()
+        .entries
+        .iter()
+        .find(|entry| entry.text.starts_with("Someone's had a panel open"))
+        .cloned()
+        .expect("the witness reported it");
+    assert_eq!(entry.speaker.as_deref(), Some("Engineer Petrov"));
+    for order in ["cut", "locker", "cartridge", "Chemistry,"] {
+        assert!(!entry.text.contains(order), "{}", entry.text);
+    }
+}
+
+#[test]
+fn a_wall_hides_the_clamp_from_a_crew_member_next_door() {
+    let mut app = app();
+    bystander(
+        &mut app,
+        "Engineer Petrov",
+        "Engineering",
+        TAMPER + Vec3::new(3.0, 0.0, 0.0),
+    );
+    app.world_mut().spawn((
+        Transform::from_translation(TAMPER + Vec3::new(1.5, 1.0, 0.0)),
+        Solid {
+            half_extents: Vec3::new(0.1, 2.0, 4.0),
+        },
+    ));
+    to_theft(&mut app);
+    assert!(!op(&app).tamper_reported);
+}
+
+#[test]
+fn an_unheard_relay_raises_no_alarm_and_no_security() {
+    let mut app = support_app(1.0);
+    to_carrying(&mut app);
+    deliver_support(&mut app);
+    teleport(&mut app, TRANSMITTER);
+    step(&mut app, 5.0);
+    assert_eq!(op(&app).phase, SpyPhase::Extracting);
+    assert!(!op(&app).extraction_warned);
+    assert!(officer(&mut app).is_none());
+    assert!(!radio_has(&app, "There's a thin whine"));
+
+    bystander(
+        &mut app,
+        "Miner Sato",
+        "Cargo",
+        TRANSMITTER + Vec3::new(4.0, 0.0, 0.0),
+    );
+    step(&mut app, 1.0);
+    assert!(op(&app).extraction_warned);
+    assert!(radio_has(&app, "There's a thin whine"));
+    assert!(officer(&mut app).is_some());
+}
+
+// -- Medical: treatment is not capture ----------------------------------------
+
+fn medical_app() -> App {
+    let mut app = app();
+    app.init_resource::<crate::utility_ai::IncidentLedger>()
+        .add_message::<crate::utility_ai::IncidentCreated>()
+        .add_systems(Update, admit_to_medical.after(sync_world));
+    app
+}
+
+fn set_collapsed(app: &mut App, down: bool) {
+    let entity = operative(app).unwrap();
+    app.world_mut().get_mut::<Body>(entity).unwrap().0.collapsed = down;
+}
+
+fn expose(app: &mut App) {
+    app.world_mut()
+        .resource_mut::<SpyState>()
+        .0
+        .as_mut()
+        .unwrap()
+        .exposed = true;
+}
+
+/// What Medical does on discharge, from the operative's side.
+fn discharge(app: &mut App) {
+    let entity = operative(app).unwrap();
+    app.world_mut()
+        .entity_mut(entity)
+        .remove::<(crate::utility_ai::UtilityControlBundle, ReturnedOnDischarge)>()
+        .insert(Discharged);
+}
+
+#[test]
+fn a_downed_operative_is_admitted_and_nothing_progresses_from_the_bed() {
+    let mut app = medical_app();
+    to_carrying(&mut app);
+    expose(&mut app);
+    set_collapsed(&mut app, true);
+    step(&mut app, 0.5);
+
+    let spy = operative(&mut app).unwrap();
+    assert!(app.world().get::<ReturnedOnDischarge>(spy).is_some());
+    assert!(
+        app.world()
+            .resource::<crate::utility_ai::IncidentLedger>()
+            .active_for(spy)
+            .next()
+            .is_some(),
+        "an ordinary casualty case, like anyone else's"
+    );
+    assert_eq!(op(&app).cartridge, CartridgeCustody::World, "dropped on the way down");
+
+    // Back on their feet in a Medical bed: still Medical's, still going nowhere.
+    set_collapsed(&mut app, false);
+    step(&mut app, 30.0);
+    assert_eq!(op(&app).phase, SpyPhase::CarryingObjective);
+    assert_eq!(op(&app).work_left, None);
+    assert!(app.world().get::<CommittedStrike>(spy).is_none(), "no swing from a bed");
+    assert!(app.world().get::<Errand>(spy).is_none());
+    assert_eq!(
+        app.world().get::<Interactable>(spy).map(|prompt| prompt.label.as_str()),
+        Some("Secure the operative"),
+        "treatment is not capture, but a patient can still be secured"
+    );
+}
+
+#[test]
+fn an_exposed_operative_warns_and_pauses_after_discharge_before_fighting_again() {
+    let mut app = medical_app();
+    to_carrying(&mut app);
+    expose(&mut app);
+    set_collapsed(&mut app, true);
+    step(&mut app, 0.5);
+    set_collapsed(&mut app, false);
+    discharge(&mut app);
+    step(&mut app, 0.25);
+
+    let spy = operative(&mut app).unwrap();
+    assert!(app.world().get::<Discharged>(spy).is_none());
+    assert!(app.world().get::<ReturnedOnDischarge>(spy).is_none(), "not re-admitted");
+    assert_eq!(
+        app.world().get::<crate::speech::Speech>(spy).map(|line| line.text.as_str()),
+        Some(script().lines.recovered.as_str())
+    );
+    assert!(op(&app).recovering > 0.0);
+    step(&mut app, RECOVERY_SECONDS - 1.0);
+    assert!(app.world().get::<CommittedStrike>(spy).is_none(), "warned first");
+    step(&mut app, 2.0);
+    assert_eq!(op(&app).recovering, 0.0);
+    assert!(app.world().get::<CommittedStrike>(spy).is_some(), "trouble again");
+}
+
+#[test]
+fn securing_a_patient_ends_the_operation_and_frees_the_bed() {
+    let mut app = medical_app();
+    to_carrying(&mut app);
+    expose(&mut app);
+    set_collapsed(&mut app, true);
+    step(&mut app, 0.5);
+    set_collapsed(&mut app, false);
+    let spy = operative(&mut app).unwrap();
+    let at = app.world().get::<Transform>(spy).unwrap().translation;
+    chemist(&mut app, at + Vec3::X);
+    interact(&mut app, spy);
+
+    assert_eq!(op(&app).custody, OperativeCustody::Secured);
+    assert!(operative(&mut app).is_none(), "Medical closes a case whose patient is gone");
+    assert_eq!(
+        app.world().resource::<Campaign>().outcome,
+        Some(ArcOutcome::StoppedDirectly)
+    );
 }

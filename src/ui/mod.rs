@@ -840,6 +840,8 @@ pub(crate) struct ArcHeadline {
     cult_next: Option<String>,
     /// Crew publicly named as working for them. See `CampaignArc::exposed`.
     exposed: Vec<String>,
+    /// A replacement arc's public lead: what is wrong, where, what to do.
+    case_line: Option<String>,
     cleanup_only: bool,
     support_only: bool,
     resolved: Option<bool>,
@@ -850,6 +852,17 @@ pub(crate) struct ArcHeadline {
 /// `None` while the antagonist is still [`Reveal::Hidden`]: the board is a
 /// public notice, and the whole arc depends on it not being one yet.
 pub(crate) fn arc_headline(campaign: &Campaign, script: Option<&ArcScript>) -> Option<ArcHeadline> {
+    arc_headline_with_case(campaign, script, None)
+}
+
+/// [`arc_headline`] plus a replacement arc's public case line. A discovered
+/// lead makes the notice public even before the reveal tiers climb: the
+/// station has physically found something.
+fn arc_headline_with_case(
+    campaign: &Campaign,
+    script: Option<&ArcScript>,
+    case_line: Option<String>,
+) -> Option<ArcHeadline> {
     // A physical ritual anchor is already evidence in the chemist's own lab.
     // It may not identify the Cult by name yet, but hiding the case file after
     // the player has seen it would make the new investigation unreadable.
@@ -858,6 +871,7 @@ pub(crate) fn arc_headline(campaign: &Campaign, script: Option<&ArcScript>) -> O
         && campaign.objectives.is_empty()
         && campaign.exposed.is_empty()
         && campaign.cult_aftermath.pending() == 0
+        && case_line.is_none()
     {
         return None;
     }
@@ -892,7 +906,9 @@ pub(crate) fn arc_headline(campaign: &Campaign, script: Option<&ArcScript>) -> O
         cleanup_only: campaign.reveal == Reveal::Hidden
             && campaign.outcome.is_none()
             && campaign.objectives.is_empty()
-            && campaign.exposed.is_empty(),
+            && campaign.exposed.is_empty()
+            && case_line.is_none(),
+        case_line,
         support_only: script
             .and_then(|script| script.antagonist(campaign.antag))
             .is_some_and(|def| def.counter_role == crate::arc::CounterTrackRole::SupportOnly),
@@ -1023,6 +1039,9 @@ struct BoardView<'w, 's> {
     /// components too, which is what lets the whole menu draw on a client
     /// without ever reading the authority-only job board.
     department_status: Query<'w, 's, DepartmentStatusData>,
+    /// The replacement Spy's public case line. Replicated, so a guest's board
+    /// says the same thing.
+    spy_lead: Query<'w, 's, &'static crate::spy::SpyLead>,
 }
 
 /// Everything the Crew menu reads about one department's current condition.
@@ -1047,6 +1066,13 @@ type SocialResidentData = (
 );
 
 impl BoardView<'_, '_> {
+    fn case_line(&self) -> Option<String> {
+        self.spy_lead
+            .iter()
+            .find_map(|lead| lead.text())
+            .map(str::to_string)
+    }
+
     fn stage(&self, knowledge: &Knowledge) -> BoardStage {
         board_stage(&self.shift, knowledge, self.waiting.iter().count())
     }
@@ -1343,9 +1369,13 @@ fn sync_panel(
 
     // Built before the signature so both the comparison and the panel body can
     // read it - the signature itself is moved into `previous` on the way past.
-    let arc = campaign
-        .as_deref()
-        .and_then(|campaign| arc_headline(campaign, arc_script.as_deref().map(|s| &s.0)));
+    let arc = campaign.as_deref().and_then(|campaign| {
+        arc_headline_with_case(
+            campaign,
+            arc_script.as_deref().map(|s| &s.0),
+            board.case_line(),
+        )
+    });
     // Same reasoning as `arc` above: built once, read by both the comparison
     // and the panel body, because the signature is moved into `previous`.
     let stage = board.stage(&knowledge);
@@ -3099,6 +3129,9 @@ fn draw_arc_notice(panel: &mut ChildSpawnerCommands, arc: &ArcHeadline) {
             "Ritual signs documented - none neutralised yet."
         };
         panel.spawn(label(format!("Case file: {status}"), 12.0, TEXT_DIM));
+    }
+    if let (Some(case), None) = (&arc.case_line, arc.resolved) {
+        panel.spawn(label(format!("Case file: {case}"), 12.0, TEXT_DIM));
     }
     if !arc.exposed.is_empty() && arc.resolved.is_none() {
         // Named, and not yet freed. The board says who; the chemist decides
@@ -5867,32 +5900,35 @@ fn carry_slot_cell(
         (Some(_), None) => "Pick this up.",
         (None, None) => "Empty.",
     };
-    let mut entity = grid.spawn((
-        icon_control(
-            PanelAction::CarrySlotClicked(slot, item.is_some()),
-            name.clone(),
-            explanation,
-            150.0,
-            78.0,
-        ),
-        // `icon_control` lays its children out in a row, which suits the
-        // filter tabs it was written for — an icon beside a count. A slot has
-        // two or three lines of text and has to stack them, left-aligned, or
-        // they run together into "Left handEmpty".
-        Node {
-            width: px(150),
-            min_height: px(78),
-            padding: UiRect::all(px(8)),
-            flex_direction: FlexDirection::Column,
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Start,
-            row_gap: px(3),
-            border: UiRect::all(px(1)),
-            border_radius: BorderRadius::all(px(6)),
-            overflow: Overflow::clip(),
-            ..default()
-        },
+    let mut entity = grid.spawn(icon_control(
+        PanelAction::CarrySlotClicked(slot, item.is_some()),
+        name.clone(),
+        explanation,
+        150.0,
+        78.0,
     ));
+    // `icon_control` lays its children out in a row, which suits the filter
+    // tabs it was written for — an icon beside a count. A slot has two or
+    // three lines of text and has to stack them, left-aligned, or they run
+    // together into "Left handEmpty".
+    //
+    // Overridden with a second `insert` rather than a `Node` in the spawn
+    // tuple: two of the same component in one bundle is a **runtime panic**
+    // (`Bundle … has duplicate components`), which compiles and tests clean
+    // and only fires when the cell is actually drawn.
+    entity.insert(Node {
+        width: px(150),
+        min_height: px(78),
+        padding: UiRect::all(px(8)),
+        flex_direction: FlexDirection::Column,
+        justify_content: JustifyContent::Center,
+        align_items: AlignItems::Start,
+        row_gap: px(3),
+        border: UiRect::all(px(1)),
+        border_radius: BorderRadius::all(px(6)),
+        overflow: Overflow::clip(),
+        ..default()
+    });
     entity.with_children(|cell| {
         cell.spawn(label(name, 11.0, TEXT_DIM));
         match item {
@@ -11553,6 +11589,54 @@ mod tests {
         }
     }
 
+    /// Actually spawn every slot cell, in every state it can be drawn in.
+    ///
+    /// Two of the same component in one bundle is a **runtime panic** in Bevy
+    /// (`Bundle … has duplicate components`), not a compile error — so
+    /// `icon_control`'s own `Node` plus a second `Node` for the column layout
+    /// passed `cargo check`, passed every test, and crashed the game the
+    /// moment the tab was clicked. Nothing else in the suite spawns a cell.
+    ///
+    /// This is deliberately a spawn test rather than an assertion about the
+    /// layout: what it is guarding is that building the widget does not
+    /// panic. Any component collision added later fails it immediately.
+    #[test]
+    fn every_carry_slot_cell_spawns_without_panicking() {
+        let mut app = App::new();
+        let item = StoredItem {
+            item: Entity::PLACEHOLDER,
+            name: "\"Bicaridine batch\"".into(),
+            detail: "30u · pH 7.0".into(),
+        };
+        let bare = StoredItem {
+            item: Entity::PLACEHOLDER,
+            name: "Syringe".into(),
+            detail: String::new(),
+        };
+        // Through `Commands`, because that is what the panel itself uses -
+        // `World::spawn` hands out a different spawner type, and the point of
+        // this test is to build the widget exactly the way the game does.
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        {
+            let mut commands = Commands::new(&mut queue, app.world());
+            commands
+                .spawn(Node::default())
+                .with_children(|grid| {
+                    for slot in crate::containers::all_carry_slots() {
+                        for contents in [None, Some(&item), Some(&bare)] {
+                            // Unselected, selected, and with a *different*
+                            // slot selected: the three ways a cell is drawn.
+                            for held in [None, Some(slot), Some(CarrySlot::Pack(3))] {
+                                carry_slot_cell(grid, slot, contents, held);
+                            }
+                        }
+                    }
+                });
+        }
+        // The spawn is deferred, so the duplicate-component panic fires here.
+        queue.apply(app.world_mut());
+    }
+
     #[test]
     fn clicking_carry_slots_picks_up_places_and_cancels() {
         let left = CarrySlot::Hand(Hand::Left);
@@ -11861,6 +11945,16 @@ mod tests {
         // out, there is nothing public to post - and posting early would hand
         // the player the answer the whole arc is built around.
         assert!(arc_headline(&campaign_at(Reveal::Hidden), None).is_none());
+    }
+
+    #[test]
+    fn a_discovered_lead_is_posted_without_naming_the_antagonist() {
+        let hidden = campaign_at(Reveal::Hidden);
+        let headline = arc_headline_with_case(&hidden, None, Some("Clamp found.".into()))
+            .expect("physical evidence is public");
+        assert_eq!(headline.case_line.as_deref(), Some("Clamp found."));
+        assert!(headline.name.is_none(), "a lead is not a name");
+        assert!(!headline.cleanup_only);
     }
 
     #[test]

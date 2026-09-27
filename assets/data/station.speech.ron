@@ -246,6 +246,21 @@
         (situation: ShortOfSupplies, tone: Wary, role: Some("Botany"), text: "No nutrient mix. These beds are going hungry."),
         (situation: ShortOfSupplies, tone: Wary, role: Some("Bridge"), text: "Bridge stores are dry. Nobody tells the Bridge anything."),
 
+        // ---- Overgrown ----------------------------------------------------
+        // The Blob is growing in their own department. Fear and nuisance,
+        // never instructions.
+        (situation: Overgrown, tone: Urgent, text: "Watch your feet. It's further in than it was."),
+        (situation: Overgrown, tone: Urgent, text: "I'm working next to that. I'm not happy about it."),
+        (situation: Overgrown, tone: Wary, text: "It moved while I was on break. I swear it moved."),
+        (situation: Overgrown, tone: Wary, text: "Half the room's off limits now. Guess which half."),
+        (situation: Overgrown, tone: Urgent, role: Some("Medical"), text: "It's in the ward. In the ward!"),
+        (situation: Overgrown, tone: Wary, role: Some("Botany"), text: "It's not a plant. I checked. I wanted it to be."),
+        (situation: Overgrown, tone: Wary, role: Some("Service"), text: "A health inspector would close us. Then run."),
+        (situation: Overgrown, tone: Urgent, role: Some("Security"), text: "Can't arrest it. I tried the voice."),
+        (situation: Overgrown, tone: Wary, role: Some("Engineering"), text: "It's in the cable runs. It likes the warm ones."),
+        (situation: Overgrown, tone: Wary, role: Some("Cargo"), text: "It's eating the pallet wrap. My pallet wrap."),
+        (situation: Overgrown, tone: Urgent, role: Some("Bridge"), text: "It's on the consoles. We're flying around it."),
+
         // ---- Botany + Bridge, everywhere else -----------------------------
         (situation: Errand, role: Some("Botany"), text: "Checking your soil samples. We don't have soil samples."),
         (situation: Errand, role: Some("Bridge"), text: "Inspection round. The captain likes a tidy log."),
@@ -607,6 +622,59 @@
          text: "We had an accident. I'm still waiting to hear it's over."),
         (role: Some("Medical"), when: [IncidentOpen], weight: 79, tone: Wary,
          text: "Accidents come in threes. We're at one. I'm counting."),
+
+        // ---- The Blob ------------------------------------------------------
+        // In their own department first; otherwise what the radio said.
+        (when: [GrowthInOurDepartment], weight: 92, tone: Urgent,
+         text: "It came in under the door. Every hour there's more of it."),
+        (when: [GrowthInOurDepartment], weight: 90, tone: Urgent,
+         text: "We can't work with that thing on the floor. We keep tripping into it."),
+        (when: [GrowthInOurDepartment], weight: 88, tone: Wary,
+         text: "Somebody got burned just brushing past it. Medical's had two of us."),
+        (when: [GrowthReported], weight: 80, tone: Wary,
+         text: "You heard about the growth? Nobody's gone back to look."),
+        (when: [GrowthReported], weight: 78, tone: Wary,
+         text: "Something's feeding in the back corridors. Smells like a warm drain."),
+        (when: [GrowthReported], weight: 76, tone: Wary,
+         text: "Someone said a mop bucket made it flinch. Make of that what you like."),
+        (role: Some("Medical"), when: [GrowthReported], weight: 81, tone: Wary,
+         text: "Whatever's growing out there, it burns skin. We've been swabbing."),
+        (role: Some("Engineering"), when: [GrowthReported], weight: 81, tone: Wary,
+         text: "It's got knots in it, where it branches. Knots are weak points."),
+        (role: Some("Security"), when: [GrowthReported], weight: 81, tone: Wary,
+         text: "Batons do nothing while it's hard. Something has to soften it first."),
+
+        // ---- The Spy -------------------------------------------------------
+        // Someone found the handiwork and said so. Unease and half-clues,
+        // never where to go and what to do together.
+        (when: [TamperingReported], weight: 80, tone: Wary,
+         text: "Somebody's been at the station with tools. Not one of ours."),
+        (when: [TamperingReported], weight: 78, tone: Wary,
+         text: "Heard about the tampering? Nobody's owned up to it."),
+        (when: [TamperingReported], weight: 76, tone: Wary,
+         text: "New faces make me nervous this week. Sorry. Not you."),
+        (role: Some("Security"), when: [TamperingReported], weight: 82, tone: Wary,
+         text: "Whoever's doing this has a way off the station planned. They always do."),
+        (role: Some("Security"), when: [TamperingReported], weight: 81, tone: Wary,
+         text: "I can't just grab someone on a hunch. Give me something that sticks."),
+        (role: Some("Cargo"), when: [TamperingReported], weight: 81, tone: Wary,
+         text: "Something on the dock hums when nobody's using it."),
+        (role: Some("Engineering"), when: [TamperingReported], weight: 81, tone: Wary,
+         text: "That wasn't wear and tear. Someone knew exactly where to cut."),
+
+        // ---- The Cult ------------------------------------------------------
+        (when: [CultSighted], weight: 80, tone: Wary,
+         text: "People keep going quiet when I walk into the mess."),
+        (when: [CultSighted], weight: 78, tone: Wary,
+         text: "Same shape drawn in two places now. Somebody means it."),
+        (when: [CultSighted], weight: 76, tone: Wary,
+         text: "A friend of mine has started saying 'the circle'. Just casually."),
+        (role: Some("Medical"), when: [CultSighted], weight: 82, tone: Wary,
+         text: "I've had two patients with the same odd pupils. Same week."),
+        (role: Some("Security"), when: [CultSighted], weight: 81, tone: Wary,
+         text: "Somebody's standing guard over those markings. Guards want something."),
+        (role: Some("Service"), when: [CultSighted], weight: 81, tone: Wary,
+         text: "Someone's been ordering for a crowd and eating alone."),
 
         // ---- Marks on the walls -------------------------------------------
         (role: Some("Service"), when: [MarksOnTheWalls], weight: 86, tone: Urgent,

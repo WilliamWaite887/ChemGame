@@ -11,6 +11,7 @@
 
 pub mod aftermath;
 mod debug_log;
+mod sightings;
 
 use bevy::gltf::GltfAssetLabel;
 use bevy::prelude::*;
@@ -101,6 +102,7 @@ impl Plugin for CultPlugin {
                 .run_if(crate::session::career_session),
         );
         app.add_systems(Update, dress_incidents.run_if(in_state(AppState::Playing)));
+        sightings::register(app);
     }
 }
 
@@ -129,6 +131,9 @@ pub struct CultProgress {
     /// Illicit product the player sold Corwin, banked as physical units the
     /// Cult doses into its rites. `(reagent key, units)`, oldest first.
     pub sacrament: Vec<(String, u32)>,
+    /// Ward indices a crew member has actually seen and reported. Anything
+    /// not in here has never been announced (see `sightings`).
+    pub reported: Vec<usize>,
 }
 
 impl Default for CultProgress {
@@ -143,6 +148,7 @@ impl Default for CultProgress {
             seeded: 0,
             rite_remaining: 0.0,
             sacrament: Vec::new(),
+            reported: Vec::new(),
         }
     }
 }
@@ -499,12 +505,16 @@ fn restore_incidents(
     anchors: Query<&RitualAnchor>,
     guards: Query<&Cultist>,
     ledger: Res<crate::allegiance::AllegianceLedger>,
+    progress: Res<CultProgress>,
     mut restored: ResMut<CultIncidentsRestored>,
     mut radio: ResMut<RadioLog>,
 ) {
     if restored.0 {
         return;
     }
+    // Only what a crew member has already seen is mentioned again; anything
+    // else waits to be discovered.
+    let known = |index: usize| progress.reported.contains(&index);
     let (Some(script), Some(campaign)) = (script, campaign) else {
         return;
     };
@@ -539,25 +549,25 @@ fn restore_incidents(
                 CultVisual(incident.visual),
                 transform,
                 Visibility::default(),
-                Interactable::new(format!("{} — examine and treat", incident.name)),
+                Interactable::new(incident.name.clone()),
                 Replicated,
                 crate::until_we_leave_the_lab(),
             ));
-            radio.push(
-                RadioEntry::new(
-                    crate::radio::RadioChannel::Lab,
-                    if campaign.objective_intel.get(index) == Some(&true) {
-                        objective_intel(&db, &script, index).unwrap_or_else(|| {
-                            format!("The {} is still waiting for intervention.", incident.name)
-                        })
-                    } else {
-                        "An unresolved ritual disturbance is still present somewhere on the station."
-                            .to_string()
-                    },
-                )
-                .negative()
-                .urgent(),
-            );
+            if known(index) {
+                radio.push(
+                    RadioEntry::new(
+                        crate::radio::RadioChannel::Lab,
+                        if campaign.objective_intel.get(index) == Some(&true) {
+                            objective_intel(&db, &script, index)
+                                .unwrap_or_else(|| format!("The {} is still there.", incident.name))
+                        } else {
+                            "Something strange that was reported earlier is still there."
+                                .to_string()
+                        },
+                    )
+                    .negative(),
+                );
+            }
         }
     }
     // Guards — a live guard is a session entity exactly like an anchor; only
@@ -583,18 +593,20 @@ fn restore_incidents(
             continue;
         };
         place_guard(&mut commands, &stage.guard, index, transform);
-        radio.push(
-            RadioEntry::new(
-                crate::radio::RadioChannel::Lab,
-                if campaign.objective_intel.get(index) == Some(&true) {
-                    objective_intel(&db, &script, index).unwrap_or_else(|| stage.guard.clue.clone())
-                } else {
-                    "An unresolved Cult defender remains somewhere beyond the lab.".to_string()
-                },
-            )
-            .negative()
-            .urgent(),
-        );
+        if known(index) {
+            radio.push(
+                RadioEntry::new(
+                    crate::radio::RadioChannel::Lab,
+                    if campaign.objective_intel.get(index) == Some(&true) {
+                        objective_intel(&db, &script, index)
+                            .unwrap_or_else(|| stage.guard.clue.clone())
+                    } else {
+                        "The figure someone reported standing watch is still there.".to_string()
+                    },
+                )
+                .negative(),
+            );
+        }
     }
     // The altar — unconditional, so it restores whenever it is not already
     // resolved, whether or not any stage has ever been reached. `!=
@@ -616,24 +628,24 @@ fn restore_incidents(
                 CultVisual(script.altar.visual),
                 transform,
                 Visibility::default(),
-                Interactable::new(format!("{} — examine and treat", script.altar.name)),
+                Interactable::new(script.altar.name.clone()),
                 Replicated,
                 crate::until_we_leave_the_lab(),
             ));
-            radio.push(
-                RadioEntry::new(
-                    crate::radio::RadioChannel::Lab,
-                    if campaign.objective_intel.get(altar_index) == Some(&true) {
-                        objective_intel(&db, &script, altar_index)
-                            .unwrap_or_else(|| script.altar.clue.clone())
-                    } else {
-                        "Service reports an old stain in the Chapel that does not belong there."
-                            .to_string()
-                    },
-                )
-                .negative()
-                .urgent(),
-            );
+            if known(altar_index) {
+                radio.push(
+                    RadioEntry::new(
+                        crate::radio::RadioChannel::Lab,
+                        if campaign.objective_intel.get(altar_index) == Some(&true) {
+                            objective_intel(&db, &script, altar_index)
+                                .unwrap_or_else(|| script.altar.clue.clone())
+                        } else {
+                            "The stain someone reported in the Chapel is still there.".to_string()
+                        },
+                    )
+                    .negative(),
+                );
+            }
         } else {
             error!(
                 "cult altar names missing crisis spot '{}'; skipping",
@@ -892,7 +904,6 @@ fn activate_stage(
         stage,
         stage_index,
         campaign,
-        radio,
         reward,
     );
     while progress.banked_intel > 0 && reveal_next_objective(db, script, campaign, radio) {
@@ -918,7 +929,6 @@ fn spawn_stage_consequences(
     stage: &CultStageDef,
     stage_index: usize,
     campaign: &mut crate::arc::Campaign,
-    radio: &mut RadioLog,
     reward: bool,
 ) {
     let base = script.stage_ward_base(stage_index);
@@ -949,18 +959,11 @@ fn spawn_stage_consequences(
             CultVisual(incident.visual),
             transform,
             Visibility::default(),
-            Interactable::new(format!("{} — examine and treat", incident.name)),
+            Interactable::new(incident.name.clone()),
             Replicated,
             crate::until_we_leave_the_lab(),
         ));
-        radio.push(
-            RadioEntry::new(
-                crate::radio::RadioChannel::Lab,
-                "A new ritual disturbance has been reported somewhere beyond the lab.".to_string(),
-            )
-            .negative()
-            .urgent(),
-        );
+        // Announced only when someone actually sees it (`sightings`).
     }
     // The payment is physical stock at the counter, not an invisible bonus.
     if reward {
@@ -985,7 +988,7 @@ fn spawn_stage_consequences(
             ));
         }
     }
-    spawn_stage_guard(commands, spots, &stage.guard, guard_index, campaign, radio);
+    spawn_stage_guard(commands, spots, &stage.guard, guard_index, campaign);
 }
 
 fn handle_counter_support(
@@ -1098,7 +1101,6 @@ fn spawn_stage_guard(
     guard: &CultGuardDef,
     ward_index: usize,
     campaign: &crate::arc::Campaign,
-    radio: &mut RadioLog,
 ) {
     if campaign.objectives.get(ward_index) == Some(&true) {
         return;
@@ -1111,14 +1113,7 @@ fn spawn_stage_guard(
         return;
     };
     place_guard(commands, guard, ward_index, transform);
-    radio.push(
-        RadioEntry::new(
-            crate::radio::RadioChannel::Lab,
-            "A masked figure has been reported guarding one of the new disturbances.".to_string(),
-        )
-        .negative()
-        .urgent(),
-    );
+    // Announced only when someone actually sees them (`sightings`).
 }
 
 /// Builds the stationed cult member itself — shared by a freshly-completed
@@ -2536,6 +2531,7 @@ mod tests {
             .init_resource::<CultIncidentsRestored>()
             .init_resource::<RadioLog>()
             .init_resource::<crate::allegiance::AllegianceLedger>()
+            .init_resource::<CultProgress>()
             .add_systems(
                 Update,
                 restore_incidents.run_if(resource_exists::<MapReady>),

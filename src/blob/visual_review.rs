@@ -65,13 +65,15 @@ fn seed(
             BlobSite {
                 campaign: 0,
                 index: index as u8,
+                parent: script.parent_index(index).map(|parent| parent as u8),
                 role: site.role,
                 mount: site.mount,
                 stage: BlobVisualStage::Active,
                 warning: false,
                 spread: 0,
+                grown: GROWN,
             },
-            Transform::from_translation(spots.get(&site.spot).unwrap().translation),
+            site.placed(spots.get(&site.spot).unwrap().translation),
             Visibility::default(),
             crate::until_we_leave_the_lab(),
         ));

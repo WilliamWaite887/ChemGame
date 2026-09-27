@@ -46,6 +46,7 @@ use crate::net::is_authority;
 use crate::player::Chemist;
 use crate::radio::{RadioChannel, RadioEntry, RadioLog};
 use crate::threat;
+use crate::utility_ai::{Discharged, ReturnedOnDischarge};
 use crate::AppState;
 
 pub struct SpyPlugin;
@@ -59,11 +60,20 @@ impl Plugin for SpyPlugin {
         .init_resource::<SpyState>()
         .add_systems(OnEnter(AppState::Playing), load_spy_visuals);
         support::register(app);
+        case::register(app);
         app.add_systems(
             Update,
             (
-                (handle_spy_interactions, drive_operation, sync_world)
+                (
+                    handle_spy_interactions,
+                    drive_operation,
+                    sync_world,
+                    admit_to_medical,
+                )
                     .chain()
+                    // Admission lands the same frame Medical opens the case,
+                    // so the lent control state is never seen half-built.
+                    .before(crate::utility_ai::UtilityAiSet::BuildContext)
                     .run_if(is_authority)
                     .run_if(resource_exists::<MapReady>)
                     .run_if(spy_active),
@@ -163,17 +173,23 @@ impl StrikeDef {
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct SpyLines {
-    pub tamper_report_role: String,
-    pub tamper_report_speaker: String,
+    /// A crew member who sees the clamp. What they saw, not what to do.
     pub tamper_report: String,
+    /// The chemist's own realisation on watching the operative at work.
     pub exposed: String,
+    /// A crew member who hears the relay transmitting.
     pub extraction_warning: String,
-    pub stranded: String,
-    pub replacement: String,
     pub surrendered: String,
+    /// An exposed operative back on their feet after Medical: the warning
+    /// that they are about to be trouble again.
+    pub recovered: String,
     pub secured: String,
     pub withdrawn: String,
     pub extracted: String,
+    /// Read off the cut clamp: points at the relay.
+    pub clamp_tag: String,
+    /// Read off the seized relay: names the operative.
+    pub relay_tag: String,
 }
 
 impl SpyScript {
@@ -273,6 +289,13 @@ pub struct SpyOperation {
     /// What Security can do on the chemist's behalf (rule 4G.2).
     #[serde(default)]
     pub support: support::SecuritySupport,
+    /// Which evidence has been read (see `case`).
+    #[serde(default)]
+    pub case: case::CaseFile,
+    /// Seconds left of the visible pause after Medical discharges them,
+    /// before the operation resumes.
+    #[serde(default)]
+    pub recovering: f32,
 }
 
 impl SpyOperation {
@@ -294,6 +317,8 @@ impl SpyOperation {
             tamper_reported: false,
             extraction_warned: false,
             support: support::SecuritySupport::default(),
+            case: case::CaseFile::default(),
+            recovering: 0.0,
         }
     }
 
@@ -484,6 +509,11 @@ fn clear_line(from: Vec3, to: Vec3, solids: &Query<(&Transform, &Solid)>) -> boo
     })
 }
 
+/// Down, or in Medical's hands: either way they cannot resist being secured.
+fn helpless(body: &Body, blood: Option<&Bloodstream>, in_medical: bool) -> bool {
+    in_medical || !able(body, blood)
+}
+
 fn able(body: &Body, blood: Option<&Bloodstream>) -> bool {
     !body.0.collapsed
         && !blood.is_some_and(|blood| {
@@ -505,6 +535,8 @@ type OperativeQuery<'w, 's> = Query<
         Option<&'static Bloodstream>,
         Has<Errand>,
         Option<&'static CommittedStrike>,
+        Has<ReturnedOnDischarge>,
+        Has<Discharged>,
     ),
     With<SpyOperative>,
 >;
@@ -549,7 +581,9 @@ fn drive_operation(
         return;
     }
 
-    let Ok((operative, transform, body, blood, walking, strike)) = operatives.single() else {
+    let Ok((operative, transform, body, blood, walking, strike, in_medical, discharged)) =
+        operatives.single()
+    else {
         // `sync_world` spawns them; the operation waits one frame.
         return;
     };
@@ -558,7 +592,28 @@ fn drive_operation(
     op.operative_damage = body.0.damage;
     let busy = strike.is_some_and(CommittedStrike::busy);
 
-    if op.custody != OperativeCustody::Free {
+    if discharged {
+        // Medical is done with them. They take a visible moment before they
+        // are anyone's problem again, and an exposed one says so.
+        commands.entity(operative).remove::<Discharged>();
+        op.recovering = RECOVERY_SECONDS;
+        op.work_left = None;
+        if op.exposed && op.custody == OperativeCustody::Free {
+            crate::speech::say(
+                &mut commands,
+                operative,
+                script.lines.recovered.clone(),
+                crate::speech::SpeechTone::Urgent,
+            );
+        }
+    }
+    if op.custody != OperativeCustody::Free || in_medical {
+        // Nothing progresses while Medical has them: no theft, no
+        // extraction, nothing done remotely from a bed.
+        return;
+    }
+    if op.recovering > 0.0 {
+        op.recovering = (op.recovering - dt).max(0.0);
         return;
     }
 
@@ -608,10 +663,8 @@ fn drive_operation(
         if seen {
             op.exposed = true;
             radio.push(
-                RadioEntry::new(RadioChannel::Security, script.lines.exposed.clone())
-                    .speaker("Warden Bex")
-                    .negative()
-                    .urgent(),
+                // The chemist saw it themselves; nobody radioed it in.
+                RadioEntry::new(RadioChannel::Lab, script.lines.exposed.clone()).negative(),
             );
         }
     }
@@ -649,17 +702,9 @@ fn drive_operation(
         }
     }
 
-    let before = op.phase;
+    // Changes of plan are the operative's own business; the station only
+    // learns of them by seeing something (see `case`).
     op.replan();
-    if op.phase == SpyPhase::Restock && before != SpyPhase::Restock {
-        radio.push(
-            RadioEntry::new(RadioChannel::Engineering, script.lines.replacement.clone())
-                .speaker(&script.lines.tamper_report_speaker),
-        );
-    }
-    if op.phase == SpyPhase::Stranded && before != SpyPhase::Stranded {
-        radio.push(RadioEntry::new(RadioChannel::Cargo, script.lines.stranded.clone()).positive());
-    }
 
     let Some(role) = op.destination() else {
         return;
@@ -719,18 +764,8 @@ fn drive_operation(
                     return;
                 }
                 op.tamper_stock -= 1;
+                // Reported only when someone sees it (`case`).
                 op.tamper = TamperState::Installing;
-                if !op.tamper_reported {
-                    op.tamper_reported = true;
-                    radio.push(
-                        RadioEntry::new(
-                            crate::radio::channel_for(&script.lines.tamper_report_role),
-                            script.lines.tamper_report.clone(),
-                        )
-                        .speaker(&script.lines.tamper_report_speaker)
-                        .negative(),
-                    );
-                }
             }
             SpyPhase::TheftAttempt if op.tamper != TamperState::Armed => {
                 // No armed clamp to open it with: go back and fit one.
@@ -738,19 +773,8 @@ fn drive_operation(
                 return;
             }
             SpyPhase::Extracting => {
+                // Reported only when someone hears it (`case`).
                 op.transmitter = TransmitterState::Transmitting;
-                if !op.extraction_warned {
-                    op.extraction_warned = true;
-                    radio.push(
-                        RadioEntry::new(
-                            RadioChannel::Cargo,
-                            script.lines.extraction_warning.clone(),
-                        )
-                        .speaker("Miner Sato")
-                        .negative()
-                        .urgent(),
-                    );
-                }
             }
             _ => {}
         }
@@ -828,7 +852,10 @@ fn handle_spy_interactions(
     chemist_bodies: Query<(&Transform, &Body), With<Chemist>>,
     solids: Query<(&Transform, &Solid)>,
     devices: Query<(&SpyDevice, &Transform)>,
-    operatives: Query<(&Transform, &Body, Option<&Bloodstream>), With<SpyOperative>>,
+    operatives: Query<
+        (&Transform, &Body, Option<&Bloodstream>, Has<ReturnedOnDischarge>),
+        With<SpyOperative>,
+    >,
 ) {
     let (Some(script), Some(op)) = (script, state.0.as_mut()) else {
         requests.clear();
@@ -908,8 +935,8 @@ fn handle_spy_interactions(
             continue;
         }
 
-        if let Ok((transform, body, blood)) = operatives.get(request.target) {
-            let down = !able(body, blood);
+        if let Ok((transform, body, blood, in_medical)) = operatives.get(request.target) {
+            let down = helpless(body, blood, in_medical);
             if !in_reach(transform.translation) || !op.securable(down) {
                 continue;
             }
@@ -955,6 +982,7 @@ fn sync_world(
             Has<CommittedStrike>,
             Has<CarriesCartridge>,
             Has<Interactable>,
+            Has<ReturnedOnDischarge>,
         ),
         With<SpyOperative>,
     >,
@@ -1017,12 +1045,13 @@ fn sync_world(
         }
         return;
     }
-    let Some((entity, body, blood, grounds, has_strike, carries, prompt)) = operative else {
+    let Some((entity, body, blood, grounds, has_strike, carries, prompt, in_medical)) = operative
+    else {
         spawn_operative(&mut commands, script, op);
         return;
     };
 
-    let down = !able(body, blood);
+    let down = helpless(body, blood, in_medical);
     let wanted_grounds = match op.custody {
         OperativeCustody::Surrendered => Some(InterventionGrounds::Surrendered),
         _ if op.exposed && grounds != Some(&InterventionGrounds::ActivelyHostile) => {
@@ -1036,7 +1065,11 @@ fn sync_world(
             entity_commands.insert(wanted);
         }
     }
-    let wants_strike = op.exposed && op.custody == OperativeCustody::Free;
+    // No swing from a hospital bed, nor in the moment after getting out of one.
+    let wants_strike = op.exposed
+        && op.custody == OperativeCustody::Free
+        && !in_medical
+        && op.recovering <= 0.0;
     if wants_strike && !has_strike {
         entity_commands.insert(script.strike.component());
     } else if !wants_strike && has_strike {
@@ -1053,6 +1086,83 @@ fn sync_world(
         entity_commands.insert(Interactable::new("Secure the operative"));
     } else if !wants_prompt && prompt {
         entity_commands.remove::<Interactable>();
+    }
+}
+
+/// How long a discharged operative stands getting their bearings.
+const RECOVERY_SECONDS: f32 = 6.0;
+
+/// A down operative is a casualty like anyone else: Medical collects them,
+/// beds them and treats them. The operative is not a station resident, so
+/// they are lent Medical's control state for the stay (and handed back on
+/// discharge, see `utility_ai::ReturnedOnDischarge`). Custody stays with the
+/// operation throughout: treatment is not capture, and a patient can still be
+/// secured on the ward.
+#[allow(clippy::type_complexity)]
+fn admit_to_medical(
+    mut commands: Commands,
+    time: Res<Time>,
+    state: Res<SpyState>,
+    incidents: Option<ResMut<crate::utility_ai::IncidentLedger>>,
+    mut created: MessageWriter<crate::utility_ai::IncidentCreated>,
+    operatives: Query<
+        (Entity, &Transform, &Body, Option<&Bloodstream>),
+        (
+            With<SpyOperative>,
+            Without<ReturnedOnDischarge>,
+            Without<Discharged>,
+        ),
+    >,
+) {
+    let (Some(op), Some(mut incidents)) = (state.0.as_ref(), incidents) else {
+        return;
+    };
+    if !matches!(
+        op.custody,
+        OperativeCustody::Free | OperativeCustody::Surrendered
+    ) {
+        return;
+    }
+    for (entity, transform, body, blood) in &operatives {
+        if able(body, blood) {
+            continue;
+        }
+        let kind = crate::crew::utility_casualty_kind(body, blood);
+        let severity = crate::crew::utility_casualty_severity(body);
+        let location = transform.translation;
+        let department = crate::utility_ai::JobDomain::Medical;
+        let Ok(id) = incidents.create(
+            kind,
+            department,
+            entity,
+            None,
+            location,
+            severity,
+            time.elapsed_secs(),
+        ) else {
+            // The ledger is full or already tracks them; try again later.
+            continue;
+        };
+        created.write(crate::utility_ai::IncidentCreated {
+            id,
+            kind,
+            department,
+            subject: entity,
+            location,
+            severity,
+        });
+        let seed = op.campaign.0 ^ 0x5350_5900;
+        let mut control = crate::utility_ai::UtilityControlBundle::new(
+            crate::utility_ai::UtilityAgent::new(seed, 0),
+        );
+        // Medical's own state from the first frame; it opens the case before
+        // the frame ends (see the `.before` on this system's registration).
+        control.control = crate::utility_ai::ControlOwner::MedicalTransport;
+        commands
+            .entity(entity)
+            .remove::<Errand>()
+            .remove::<CommittedStrike>()
+            .insert((control, ReturnedOnDischarge));
     }
 }
 
@@ -1236,7 +1346,10 @@ fn dress_carried_cartridges(
     }
 }
 
+mod case;
 mod support;
+
+pub use case::SpyLead;
 
 #[cfg(test)]
 mod tests;

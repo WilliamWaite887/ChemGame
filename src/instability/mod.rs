@@ -228,6 +228,10 @@ pub enum StabilityEvent {
     /// A department has been out of Chemistry supplies for another stretch.
     /// See `utility_ai::supply`.
     SupplyShortage,
+    /// Another department's worth of Blob coverage has been sustained for
+    /// another stretch (half a department covered for two stretches counts the
+    /// same). Much steeper than a shortage.
+    DepartmentOverrun,
 }
 
 /// Pure pricing for the ledger. Positive values can only be produced by a
@@ -307,6 +311,7 @@ pub fn event_delta(event: &StabilityEvent) -> f32 {
             -((1 + (pressure.saturating_sub(1) / 3).min(2)) as f32)
         }
         StabilityEvent::SupplyShortage => -1.0,
+        StabilityEvent::DepartmentOverrun => -3.0,
     }
 }
 
