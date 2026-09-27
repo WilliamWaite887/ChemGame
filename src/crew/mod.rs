@@ -1202,8 +1202,9 @@ fn drive_crew_animation(
         crate::character_animation::drive_holds(
             &mut player,
             &model.animation_nodes,
-            [CharacterAnimation::HoldR, CharacterAnimation::HoldL],
+            false,
             crate::character_animation::hands_full(controller.crew, held.iter()),
+            None,
             controller.current,
             time.delta_secs(),
         );

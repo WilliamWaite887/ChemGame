@@ -709,7 +709,9 @@ pub(crate) fn model_path(kind: ContainerKind) -> Option<&'static str> {
     })
 }
 
-fn liquid_geometry(kind: ContainerKind) -> (f32, f32, f32) {
+/// A container's liquid column: `(radius, full height, centre y)` in the
+/// visual's space.
+pub(crate) fn liquid_geometry(kind: ContainerKind) -> (f32, f32, f32) {
     let (radius, height) = kind.dimensions();
     match kind {
         ContainerKind::Bottle => (0.030, 0.064, -0.015),

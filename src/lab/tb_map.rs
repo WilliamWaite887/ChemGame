@@ -1385,7 +1385,9 @@ fn maintenance_cross_has_visible_lower_floors_and_four_twelve_step_descents() {
             })
             .filter(|brush| {
                 let (min_y, max_y) = vertical_span(brush);
-                ((max_y - min_y) - 0.2).abs() < 0.001 && max_y <= 0.001
+                // Twelve map units of depth now meet the next 0.3 m rise;
+                // eight left a visible slot between every maintenance tread.
+                ((max_y - min_y) - 0.3).abs() < 0.001 && max_y <= 0.001
             })
             .count();
         assert_eq!(steps, 12, "{name} maintenance stair is incomplete");

@@ -9,10 +9,10 @@ use bevy::{
 };
 
 #[derive(Resource)]
-pub(super) struct AssetTour {
+pub(crate) struct AssetTour {
     output: std::path::PathBuf,
     elapsed: f32,
-    pub(super) shot: usize,
+    pub(crate) shot: usize,
     positioned: bool,
     saved: usize,
     failed: bool,
@@ -70,6 +70,7 @@ fn stop_tour(mut commands: Commands) {
     commands.remove_resource::<AssetTour>();
     commands.remove_resource::<super::cult_tour::CultReview>();
     commands.remove_resource::<super::effect_tour::EffectReview>();
+    commands.remove_resource::<crate::blob::visual_review::BlobReview>();
 }
 
 // Eye-height room views. Stable poses
@@ -117,11 +118,16 @@ fn tour(
     mut exit: MessageWriter<AppExit>,
     cult: Option<Res<super::cult_tour::CultReview>>,
     effects: Option<Res<super::effect_tour::EffectReview>>,
+    blob: Option<Res<crate::blob::visual_review::BlobReview>>,
 ) {
-    if cult.as_ref().is_some_and(|review| !review.ready) {
+    if cult.as_ref().is_some_and(|review| !review.ready)
+        || blob.as_ref().is_some_and(|review| !review.ready)
+    {
         return;
     }
-    let views = if effects.is_some() {
+    let views = if blob.is_some() {
+        crate::blob::visual_review::VIEWS
+    } else if effects.is_some() {
         super::effect_tour::VIEWS
     } else if cult.is_some() {
         super::cult_tour::VIEWS

@@ -765,6 +765,7 @@ fn desired_machine_loops(kind: MachineKind, agitating: bool, heater_powered: boo
     )
 }
 
+#[allow(clippy::type_complexity)]
 fn sync_machine_loops(
     mut commands: Commands,
     assets: Res<SfxAssets>,
@@ -778,9 +779,17 @@ fn sync_machine_loops(
         ),
         Without<MachineLoop>,
     >,
+    in_hand: Query<
+        (Entity, &Transform),
+        (With<AgitationRun>, Without<Machine>, Without<MachineLoop>),
+    >,
     mut playing: Query<(Entity, &MachineLoop, &mut Transform)>,
 ) {
     let mut desired = HashMap::new();
+    // A batch agitated in a chemist's hands bubbles just as a chamber does.
+    for (chemist, transform) in &in_hand {
+        desired.insert((chemist, MachineLoopKind::Agitation), transform.translation);
+    }
     for (entity, transform, machine, agitation, thermostat) in &machines {
         let (agitation_loop, heater_loop) = desired_machine_loops(
             machine.kind,

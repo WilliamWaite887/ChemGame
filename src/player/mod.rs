@@ -709,7 +709,11 @@ fn drive_chemist_animation(
     time: Res<Time>,
     assets: Option<Res<ChemistAssets>>,
     performances: Query<&crate::stagecraft::Performance>,
-    bloods: Query<(&Bloodstream, Option<&crate::body::Body>)>,
+    bloods: Query<(
+        &Bloodstream,
+        Option<&crate::body::Body>,
+        Option<&crate::machines::AgitationRun>,
+    )>,
     intents: Query<&MoveIntent>,
     transforms: Query<&Transform>,
     held: Query<(
@@ -726,7 +730,7 @@ fn drive_chemist_animation(
         return;
     };
     for (mut player, mut transitions, mut controller) in &mut players {
-        let Ok((blood, body)) = bloods.get(controller.chemist) else {
+        let Ok((blood, body, agitating)) = bloods.get(controller.chemist) else {
             continue;
         };
         // MoveIntent belongs to the authority. Remote observers still see the
@@ -787,8 +791,9 @@ fn drive_chemist_animation(
         crate::character_animation::drive_holds(
             &mut player,
             &assets.animation_nodes,
-            [CharacterAnimation::HoldR, CharacterAnimation::HoldL],
+            false,
             crate::character_animation::hands_full(controller.chemist, held.iter()),
+            crate::character_animation::swirling_arm(controller.chemist, agitating, &held),
             controller.current,
             time.delta_secs(),
         );

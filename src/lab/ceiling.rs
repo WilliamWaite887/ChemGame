@@ -382,7 +382,7 @@ fn build_dressing(patches: &[RoofPatch], lights: &[Vec3]) -> Dressing {
                 dressing.part(1, center, Vec3::new(width, 0.032, depth), 0.90);
                 dressing.part(
                     0,
-                    center - Vec3::Y * 0.022,
+                    Vec3::new(center.x, y - super::CEILING_PANEL_DROP + 0.012, center.z),
                     Vec3::new(width - 0.075, 0.024, depth - 0.075),
                     shade,
                 );

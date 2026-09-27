@@ -28,6 +28,7 @@
 //! exception is a loose cartridge, which the world snapshot owns (see
 //! `world_state`); the operation never re-creates one it has let go of.
 
+use bevy::gltf::GltfAssetLabel;
 use bevy::prelude::*;
 use bevy_replicon::prelude::*;
 use chem_sim::{Damage, Solution, StatusKind};
@@ -56,6 +57,7 @@ impl Plugin for SpyPlugin {
             "spy.ron",
         ))
         .init_resource::<SpyState>()
+        .add_systems(OnEnter(AppState::Playing), load_spy_visuals)
         .add_systems(
             Update,
             (
@@ -422,8 +424,6 @@ pub struct CarriesCartridge;
 /// Host-only: which body is the operative.
 #[derive(Component)]
 pub struct SpyOperative;
-
-const CARTRIDGE_SIZE: Vec3 = Vec3::new(0.16, 0.09, 0.22);
 
 fn spawn_cartridge(commands: &mut Commands, campaign: CampaignId, at: Vec3) -> Entity {
     commands
@@ -1083,15 +1083,66 @@ fn spawn_operative(commands: &mut Commands, script: &SpyScript, op: &SpyOperatio
 #[derive(Component)]
 struct SpyDeviceVisual(Handle<StandardMaterial>);
 
+#[derive(Component)]
+struct SpyDeviceDressed;
+
+#[derive(Resource)]
+struct SpyVisualAssets {
+    locker: Handle<WorldAsset>,
+    tamper: Handle<WorldAsset>,
+    relay: Handle<WorldAsset>,
+    cartridge: Handle<WorldAsset>,
+}
+
+impl SpyVisualAssets {
+    fn device(&self, device: SpyDevice) -> Handle<WorldAsset> {
+        match device {
+            SpyDevice::Locker { .. } => self.locker.clone(),
+            SpyDevice::Tamper(_) => self.tamper.clone(),
+            SpyDevice::Transmitter(_) => self.relay.clone(),
+        }
+    }
+}
+
+fn load_spy_visuals(mut commands: Commands, assets: Res<AssetServer>) {
+    let scene = |name: &str| {
+        assets.load(GltfAssetLabel::Scene(0).from_asset(format!("3dassets/glb/{name}.glb")))
+    };
+    commands.insert_resource(SpyVisualAssets {
+        locker: scene("spy_assay_locker"),
+        tamper: scene("spy_tamper"),
+        relay: scene("spy_relay"),
+        cartridge: scene("spy_assay_cartridge"),
+    });
+}
+
 fn dress_spy_devices(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    added: Query<(Entity, &SpyDevice), Added<SpyDevice>>,
+    assets: Option<Res<SpyVisualAssets>>,
+    added: Query<(Entity, &SpyDevice), Without<SpyDeviceDressed>>,
     changed: Query<(&SpyDevice, &Children), Changed<SpyDevice>>,
     visuals: Query<&SpyDeviceVisual>,
 ) {
+    let Some(assets) = assets else { return };
     for (entity, device) in &added {
+        commands.entity(entity).insert(SpyDeviceDressed);
+        commands.spawn((
+            Name::new("Spy device model"),
+            WorldAssetRoot(assets.device(*device)),
+            Transform::from_xyz(
+                0.0,
+                if matches!(device, SpyDevice::Tamper(_)) {
+                    0.0
+                } else {
+                    -device.lift()
+                },
+                0.0,
+            ),
+            Visibility::Inherited,
+            ChildOf(entity),
+        ));
         let material = materials.add(StandardMaterial {
             base_color: device.color(),
             perceptual_roughness: 0.6,
@@ -1099,9 +1150,9 @@ fn dress_spy_devices(
         });
         commands.spawn((
             SpyDeviceVisual(material.clone()),
-            Mesh3d(meshes.add(Cuboid::from_size(device.size()))),
+            Mesh3d(meshes.add(Cuboid::from_size(Vec3::new(0.07, 0.04, 0.03)))),
             MeshMaterial3d(material),
-            Transform::default(),
+            Transform::from_xyz(0.0, 0.06, -device.size().z * 0.56),
             Visibility::Inherited,
             ChildOf(entity),
         ));
@@ -1117,47 +1168,50 @@ fn dress_spy_devices(
     }
 }
 
-fn cartridge_material(materials: &mut Assets<StandardMaterial>) -> Handle<StandardMaterial> {
-    materials.add(StandardMaterial {
-        base_color: Color::srgb(0.20, 0.55, 0.60),
-        perceptual_roughness: 0.4,
-        ..default()
-    })
-}
-
 fn dress_cartridges(
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    added: Query<Entity, Added<AssayCartridge>>,
+    assets: Option<Res<SpyVisualAssets>>,
+    added: Query<Entity, (With<AssayCartridge>, Without<CartridgeDressed>)>,
 ) {
+    let Some(assets) = assets else { return };
     for entity in &added {
-        crate::containers::dress_item_visual(
-            &mut commands,
-            entity,
-            meshes.add(Cuboid::from_size(CARTRIDGE_SIZE)),
-            cartridge_material(&mut materials),
-            "Assay cartridge",
-        );
+        commands.entity(entity).insert((
+            CartridgeDressed,
+            Interactable::new("Assay cartridge"),
+            Visibility::Inherited,
+        ));
+        commands.spawn((
+            crate::containers::ContainerVisual(entity),
+            WorldAssetRoot(assets.cartridge.clone()),
+            Transform::default(),
+            Visibility::Inherited,
+            ChildOf(entity),
+        ));
     }
 }
 
 #[derive(Component)]
+struct CartridgeDressed;
+
+#[derive(Component)]
 struct CarriedCartridgeVisual;
+
+#[derive(Component)]
+struct CarriedCartridgeDressed;
 
 fn dress_carried_cartridges(
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    added: Query<Entity, Added<CarriesCartridge>>,
+    assets: Option<Res<SpyVisualAssets>>,
+    added: Query<Entity, (With<CarriesCartridge>, Without<CarriedCartridgeDressed>)>,
     mut removed: RemovedComponents<CarriesCartridge>,
     visuals: Query<(Entity, &ChildOf), With<CarriedCartridgeVisual>>,
 ) {
+    let Some(assets) = assets else { return };
     for entity in &added {
+        commands.entity(entity).insert(CarriedCartridgeDressed);
         commands.spawn((
             CarriedCartridgeVisual,
-            Mesh3d(meshes.add(Cuboid::from_size(CARTRIDGE_SIZE))),
-            MeshMaterial3d(cartridge_material(&mut materials)),
+            WorldAssetRoot(assets.cartridge.clone()),
             // Tucked under the arm, at hip height on the body root.
             Transform::from_xyz(0.28, 0.05, 0.1),
             Visibility::Inherited,
@@ -1165,6 +1219,9 @@ fn dress_carried_cartridges(
         ));
     }
     for entity in removed.read() {
+        if let Ok(mut entity_commands) = commands.get_entity(entity) {
+            entity_commands.remove::<CarriedCartridgeDressed>();
+        }
         for (visual, parent) in &visuals {
             if parent.parent() == entity {
                 commands.entity(visual).despawn();

@@ -32,8 +32,10 @@ use crate::containers::Hand;
 /// the camera.
 const EYES: Vec3 = Vec3::new(0.0, 0.655, 0.09);
 
-/// The vertical FOV the first-person poses were framed for.
-const FRAMED_FOV: f32 = std::f32::consts::FRAC_PI_4;
+/// The vertical FOV the first-person poses were framed for. Wider than the
+/// 45° default on purpose: a hand is never more than an arm's length away, and
+/// at 45° a beaker that close fills a quarter of the screen.
+const FRAMED_FOV: f32 = 70.0 * std::f32::consts::PI / 180.0;
 
 /// Between the local camera and everything first-person: the viewmodel and
 /// your held items. Scaled across the view (x and y, never depth) by how much
@@ -225,6 +227,7 @@ fn drive_viewmodel(
             &Bloodstream,
             Option<&Body>,
             Option<&crate::stagecraft::Performance>,
+            Option<&crate::machines::AgitationRun>,
         ),
         With<LocalPlayer>,
     >,
@@ -238,7 +241,8 @@ fn drive_viewmodel(
         &mut ViewmodelAnimation,
     )>,
 ) {
-    let (Some(assets), Ok((me, blood, body, performance))) = (assets, me.single()) else {
+    let (Some(assets), Ok((me, blood, body, performance, agitating))) = (assets, me.single())
+    else {
         return;
     };
     let down = body.is_some_and(|body| body.0.collapsed)
@@ -265,8 +269,9 @@ fn drive_viewmodel(
         crate::character_animation::drive_holds(
             &mut player,
             &assets.animation_nodes,
-            [CharacterAnimation::FpHoldR, CharacterAnimation::FpHoldL],
+            true,
             crate::character_animation::hands_full(me, held.iter()),
+            crate::character_animation::swirling_arm(me, agitating, &held),
             viewmodel.current,
             time.delta_secs(),
         );
@@ -342,7 +347,7 @@ mod tests {
             );
         }
         assert!(
-            on_screen(90f32.to_radians(), hand).x < framed.x * 0.5,
+            on_screen(90f32.to_radians(), hand).x < framed.x * 0.8,
             "unstretched, it drifts in"
         );
     }

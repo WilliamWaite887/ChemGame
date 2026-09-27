@@ -168,6 +168,7 @@ impl Plugin for StagecraftPlugin {
                     dress_charge_lamps,
                     animate_charge_lamps,
                     animate_items,
+                    fizz_agitated_batches,
                     animate_effects,
                     animate_rituals,
                 )
@@ -340,8 +341,8 @@ fn animate_items(
                     // Relative to the item's root, not from the hand alone:
                     // in first person both share the FOV stretch, which skews
                     // the hand's own global rotation but cancels out here.
-                    let (_, grip, _) = (root.affine().inverse() * hand.affine())
-                        .to_scale_rotation_translation();
+                    let (_, grip, _) =
+                        (root.affine().inverse() * hand.affine()).to_scale_rotation_translation();
                     t.rotation = grip;
                     t.translation += grip * Vec3::Z * weapon.0.reach_past_grip();
                 }
@@ -393,27 +394,100 @@ fn part(
     end: f32,
     drift: Vec3,
     alpha: f32,
+) -> Entity {
+    commands
+        .spawn((
+            Mesh3d(assets.sphere.clone()),
+            MeshMaterial3d(materials.add(StandardMaterial {
+                base_color: color.with_alpha(alpha),
+                alpha_mode: AlphaMode::Blend,
+                perceptual_roughness: 1.0,
+                unlit: true,
+                ..default()
+            })),
+            Transform::from_translation(position).with_scale(Vec3::splat(start)),
+            EffectPart {
+                elapsed: 0.0,
+                life,
+                start,
+                end,
+                drift,
+                alpha,
+            },
+            crate::until_we_leave_the_lab(),
+        ))
+        .id()
+}
+
+/// A bubble every this many seconds from each batch being agitated.
+const FIZZ_EVERY: f32 = 0.12;
+
+/// A batch being agitated fizzes: bubbles in its own colour rise through it
+/// and off the surface for as long as the run lasts, in a Mixing Chamber or in
+/// your hands. They ride on the glass, so a swirled or carried beaker keeps
+/// its own, and the colour they carry shifts as the batch turns.
+#[allow(clippy::too_many_arguments)]
+fn fizz_agitated_batches(
+    mut commands: Commands,
+    time: Res<Time>,
+    db: Option<Res<crate::chem_data::ChemDb>>,
+    assets: Res<EffectAssets>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    runs: Query<&crate::machines::AgitationRun>,
+    batches: Query<&Container>,
+    visuals: Query<(Entity, &ContainerVisual)>,
+    parts: Query<(), With<EffectPart>>,
+    mut clock: Local<(f32, u32)>,
 ) {
-    commands.spawn((
-        Mesh3d(assets.sphere.clone()),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: color.with_alpha(alpha),
-            alpha_mode: AlphaMode::Blend,
-            perceptual_roughness: 1.0,
-            unlit: true,
-            ..default()
-        })),
-        Transform::from_translation(position).with_scale(Vec3::splat(start)),
-        EffectPart {
-            elapsed: 0.0,
-            life,
-            start,
-            end,
-            drift,
-            alpha,
-        },
-        crate::until_we_leave_the_lab(),
-    ));
+    let Some(db) = db else {
+        return;
+    };
+    clock.0 += time.delta_secs();
+    if clock.0 < FIZZ_EVERY {
+        return;
+    }
+    clock.0 %= FIZZ_EVERY;
+    if parts.iter().count() > 150 {
+        return;
+    }
+    for run in &runs {
+        let Ok(batch) = batches.get(run.destination) else {
+            continue;
+        };
+        let volume = batch.solution.total_volume();
+        let Some((glass, _)) = visuals
+            .iter()
+            .find(|(_, visual)| visual.0 == run.destination)
+        else {
+            continue;
+        };
+        if !volume.is_positive() {
+            continue;
+        }
+        // Scattered over the surface by the golden angle, never twice alike.
+        clock.1 = clock.1.wrapping_add(1);
+        let n = clock.1 as f32;
+        let (radius, height, centre) = crate::containers::liquid_geometry(batch.kind);
+        let fill = (volume.as_f32() / batch.kind.capacity().as_f32()).clamp(0.02, 1.0);
+        let surface = centre - height * 0.5 + fill * height;
+        let spread = radius * 0.7 * (n * 0.618).fract().sqrt();
+        let angle = n * 2.399;
+        let from = Vec3::new(angle.cos() * spread, surface - 0.02, angle.sin() * spread);
+        let [r, g, b] = batch.solution.color(&db.reagents);
+        let bubble = part(
+            &mut commands,
+            &assets,
+            &mut materials,
+            from,
+            Color::srgb(r, g, b).mix(&Color::WHITE, 0.45),
+            0.55,
+            0.004,
+            0.009,
+            Vec3::Y * 0.09,
+            0.7,
+        );
+        commands.entity(bubble).insert(ChildOf(glass));
+    }
 }
 fn receive_blasts(
     mut commands: Commands,

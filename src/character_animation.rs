@@ -59,10 +59,15 @@ pub(crate) enum CharacterAnimation {
     FpPunchL,
     FpSplashL,
     FpInjectL,
+    // A batch agitated in the hand, swirled in place of that arm's hold.
+    SwirlR,
+    SwirlL,
+    FpSwirlR,
+    FpSwirlL,
 }
 
 impl CharacterAnimation {
-    pub const ALL: [Self; 45] = [
+    pub const ALL: [Self; 49] = [
         Self::Idle,
         Self::Stimulated,
         Self::Sedated,
@@ -108,6 +113,10 @@ impl CharacterAnimation {
         Self::FpPunchL,
         Self::FpSplashL,
         Self::FpInjectL,
+        Self::SwirlR,
+        Self::SwirlL,
+        Self::FpSwirlR,
+        Self::FpSwirlL,
     ];
     pub const COUNT: usize = Self::ALL.len();
 
@@ -158,6 +167,10 @@ impl CharacterAnimation {
             Self::FpPunchL => "FpPunchL",
             Self::FpSplashL => "FpSplashL",
             Self::FpInjectL => "FpInjectL",
+            Self::SwirlR => "SwirlR",
+            Self::SwirlL => "SwirlL",
+            Self::FpSwirlR => "FpSwirlR",
+            Self::FpSwirlL => "FpSwirlL",
         }
     }
 
@@ -184,7 +197,11 @@ impl CharacterAnimation {
             | Self::InjectL
             | Self::FpPunchL
             | Self::FpSplashL
-            | Self::FpInjectL => 1,
+            | Self::FpInjectL
+            | Self::SwirlR
+            | Self::SwirlL
+            | Self::FpSwirlR
+            | Self::FpSwirlL => 1,
             Self::Shiver
             | Self::WalkShiver
             | Self::Suspicious
@@ -257,11 +274,15 @@ fn mask_group(joint: &str) -> u32 {
 /// What each hold clip may touch: its own arm, and nothing else. Played at a
 /// heavy weight beside the main clip, a hold then wins that arm outright —
 /// blending normalises weights — and never reaches the walking legs.
-const HOLD_NODES: [(CharacterAnimation, u32); 4] = [
+const HOLD_NODES: [(CharacterAnimation, u32); 8] = [
     (CharacterAnimation::HoldR, RIGHT_ARM),
     (CharacterAnimation::HoldL, LEFT_ARM),
     (CharacterAnimation::FpHoldR, RIGHT_ARM),
     (CharacterAnimation::FpHoldL, LEFT_ARM),
+    (CharacterAnimation::SwirlR, RIGHT_ARM),
+    (CharacterAnimation::SwirlL, LEFT_ARM),
+    (CharacterAnimation::FpSwirlR, RIGHT_ARM),
+    (CharacterAnimation::FpSwirlL, LEFT_ARM),
 ];
 
 /// Every joint under the rig's root, named the way `bevy_gltf` names an
@@ -350,37 +371,72 @@ pub(crate) fn hands_full<'a>(
     full
 }
 
-/// Keeps both hold clips running beside the main clip, each easing up to full
-/// weight while its hand is full and the body is free to hold it, and down to
-/// nothing otherwise. `holds` is `[right, left]`: the third-person pair for a
-/// body, the `Fp` pair for the first-person viewmodel.
+/// Which arm, `0` right and `1` left, is swirling a batch: the one holding
+/// the beaker that `owner`'s in-hand agitation is stepping. A Mixing Chamber
+/// carries its own run and swirls nothing.
+pub(crate) fn swirling_arm(
+    owner: Entity,
+    run: Option<&crate::machines::AgitationRun>,
+    held: &Query<(
+        &crate::containers::HeldBy,
+        Option<&crate::containers::InventorySlot>,
+    )>,
+) -> Option<usize> {
+    let (holder, slot) = held.get(run?.destination).ok()?;
+    if holder.0 != owner {
+        return None;
+    }
+    Some(match slot.and_then(|slot| slot.slot.hand()) {
+        Some(crate::containers::Hand::Left) => 1,
+        _ => 0,
+    })
+}
+
+/// Keeps both arms' hold layer running beside the main clip. Each arm eases
+/// up to full weight while its hand is full and the body is free to hold it,
+/// and down to nothing otherwise; the arm named by `swirling` plays its swirl
+/// in place of its hold. `first_person` picks the viewmodel's `Fp` takes.
 pub(crate) fn drive_holds(
     player: &mut AnimationPlayer,
     nodes: &CharacterNodes,
-    holds: [CharacterAnimation; 2],
+    first_person: bool,
     full: [bool; 2],
+    swirling: Option<usize>,
     main: CharacterAnimation,
     dt: f32,
 ) {
-    let free = !matches!(
-        main,
-        CharacterAnimation::Collapsed | CharacterAnimation::Sitting
-    );
-    for (arm, clip) in holds.into_iter().enumerate() {
+    use CharacterAnimation as A;
+    let (holds, swirls) = if first_person {
+        ([A::FpHoldR, A::FpHoldL], [A::FpSwirlR, A::FpSwirlL])
+    } else {
+        ([A::HoldR, A::HoldL], [A::SwirlR, A::SwirlL])
+    };
+    let free = !matches!(main, A::Collapsed | A::Sitting);
+    for arm in 0..2 {
         let holding = full[arm] && free && main.acting_arm() != Some(arm);
-        let target = if holding { HOLD_WEIGHT } else { 0.0 };
-        let node = nodes[clip as usize];
-        if !player.is_playing_animation(node) {
-            // A freshly started clip weighs 1.0; from nothing, it eases in.
-            player.play(node).repeat().set_weight(0.0);
-        }
-        let Some(active) = player.animation_mut(node) else {
-            continue;
-        };
-        let step = HOLD_EASE * dt;
-        let weight = active.weight() + (target - active.weight()).clamp(-step, step);
-        active.set_weight(weight);
+        let swirl = holding && swirling == Some(arm);
+        let weight = |on: bool| if on { HOLD_WEIGHT } else { 0.0 };
+        ease_layer(
+            player,
+            nodes[holds[arm] as usize],
+            weight(holding && !swirl),
+            dt,
+        );
+        ease_layer(player, nodes[swirls[arm] as usize], weight(swirl), dt);
     }
+}
+
+fn ease_layer(player: &mut AnimationPlayer, node: AnimationNodeIndex, target: f32, dt: f32) {
+    if !player.is_playing_animation(node) {
+        // A freshly started clip weighs 1.0; from nothing, it eases in.
+        player.play(node).repeat().set_weight(0.0);
+    }
+    let Some(active) = player.animation_mut(node) else {
+        return;
+    };
+    let step = HOLD_EASE * dt;
+    let weight = active.weight() + (target - active.weight()).clamp(-step, step);
+    active.set_weight(weight);
 }
 
 /// Standard clips first, followed by the matching mild variants. Non-symptom
@@ -774,7 +830,6 @@ mod tests {
         );
         let nodes: CharacterNodes = nodes.try_into().unwrap();
         let mut player = AnimationPlayer::default();
-        let holds = [CharacterAnimation::HoldR, CharacterAnimation::HoldL];
         let weight = |player: &AnimationPlayer, clip: CharacterAnimation| {
             player.animation(nodes[clip as usize]).unwrap().weight()
         };
@@ -782,8 +837,9 @@ mod tests {
         drive_holds(
             &mut player,
             &nodes,
-            holds,
+            false,
             [true, true],
+            None,
             CharacterAnimation::Walk,
             0.1,
         );
@@ -792,8 +848,9 @@ mod tests {
         drive_holds(
             &mut player,
             &nodes,
-            holds,
+            false,
             [true, true],
+            None,
             CharacterAnimation::Walk,
             1.0,
         );
@@ -803,8 +860,9 @@ mod tests {
         drive_holds(
             &mut player,
             &nodes,
-            holds,
+            false,
             [true, true],
+            None,
             CharacterAnimation::Punch,
             1.0,
         );
@@ -813,19 +871,36 @@ mod tests {
         drive_holds(
             &mut player,
             &nodes,
-            holds,
+            false,
             [true, true],
+            None,
             CharacterAnimation::PunchL,
             1.0,
         );
         assert_eq!(weight(&player, CharacterAnimation::HoldR), HOLD_WEIGHT);
         assert_eq!(weight(&player, CharacterAnimation::HoldL), 0.0);
 
+        // Agitating in the hands: the batch's hand swirls, the other holds.
         drive_holds(
             &mut player,
             &nodes,
-            holds,
+            false,
             [true, true],
+            Some(1),
+            CharacterAnimation::Idle,
+            1.0,
+        );
+        assert_eq!(weight(&player, CharacterAnimation::HoldL), 0.0);
+        assert_eq!(weight(&player, CharacterAnimation::SwirlL), HOLD_WEIGHT);
+        assert_eq!(weight(&player, CharacterAnimation::HoldR), HOLD_WEIGHT);
+        assert_eq!(weight(&player, CharacterAnimation::SwirlR), 0.0);
+
+        drive_holds(
+            &mut player,
+            &nodes,
+            false,
+            [true, true],
+            None,
             CharacterAnimation::Collapsed,
             1.0,
         );

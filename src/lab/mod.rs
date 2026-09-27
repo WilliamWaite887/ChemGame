@@ -48,6 +48,8 @@ mod ceiling;
 mod installations;
 
 pub const ROOM_HEIGHT: f32 = 3.2;
+/// Visible casing underside below the authored roof brush (metres).
+pub(crate) const CEILING_PANEL_DROP: f32 = 0.059;
 
 /// TrenchBroom units per metre. Must match what the map was drawn at.
 ///
