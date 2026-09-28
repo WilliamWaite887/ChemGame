@@ -47,8 +47,8 @@
 //! the callback sends once and is done, a polling system in `Update` drains
 //! it the next time it runs.
 
-use std::sync::mpsc::Receiver;
 use std::sync::Mutex;
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use bevy::ecs::system::Local;
@@ -63,7 +63,7 @@ use bevy_replicon_renet2::{RenetChannelsExt, RepliconRenetPlugins};
 use bevy_steamworks::{CallbackResult, SResult, SteamId, SteamworksEvent};
 pub use bevy_steamworks::{Client, LobbyId};
 
-use super::{hosting_steam, joining_steam, lobby, ConnectFailed};
+use super::{ConnectFailed, hosting_steam, joining_steam, lobby};
 use crate::AppState;
 
 /// Valve's App ID for this game, from the Steamworks partner dashboard.
@@ -759,23 +759,11 @@ fn drive_host_countdown(
     };
     // Somebody took their ready back — the countdown stops for everyone,
     // which is the whole point of it being three seconds rather than none.
-    if !view.can_launch() && view.countdown.is_some() {
-        let still_ready = view.slots.iter().any(|slot| {
-            matches!(
-                slot,
-                lobby::Slot::Filled {
-                    host: false,
-                    ready: true,
-                    ..
-                }
-            )
-        });
-        if !still_ready || view.occupied() <= 1 {
-            settings.launch_at = None;
-            matchmaking.delete_lobby_data(lobby, lobby::LAUNCH_AT_KEY);
-            info!("launch cancelled — the crew is no longer ready");
-            return;
-        }
+    if !view.everyone_ready() {
+        settings.launch_at = None;
+        matchmaking.delete_lobby_data(lobby, lobby::LAUNCH_AT_KEY);
+        info!("launch cancelled — the crew is no longer ready");
+        return;
     }
 
     if lobby::remaining(started, time.elapsed()).is_none() {
@@ -960,14 +948,7 @@ fn start_joining_steam(
             dialed_at: time.elapsed(),
             retry_at: None,
         });
-        dial_host(
-            &mut commands,
-            &client,
-            &channels,
-            lobby,
-            host,
-            &mut failed,
-        );
+        dial_host(&mut commands, &client, &channels, lobby, host, &mut failed);
         return;
     }
     begin_lobby_join(&mut commands, &client, lobby);
@@ -1226,9 +1207,7 @@ mod tests {
                 "{gate:?}: the gate must not be stepped over"
             );
             assert_eq!(
-                app.world()
-                    .resource::<crate::legal::LaunchDestination>()
-                    .0,
+                app.world().resource::<crate::legal::LaunchDestination>().0,
                 AppState::Connecting,
                 "{gate:?}: the launch must be dialling once the player is through"
             );
@@ -1373,7 +1352,9 @@ mod tests {
 
         assert_eq!(state(&app), AppState::Connecting);
         assert!(
-            app.world().get_resource::<crate::saves::SaveSlot>().is_none(),
+            app.world()
+                .get_resource::<crate::saves::SaveSlot>()
+                .is_none(),
             "a guest must not open a save of their own"
         );
     }

@@ -61,8 +61,7 @@ pub(super) const LAUNCH_COUNTDOWN: Duration = Duration::from_secs(3);
 /// One of four pre-game seats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
-    /// Somebody is here. `host` is the lobby owner, who never readies up —
-    /// pressing Launch is how the host says they are ready.
+    /// Somebody is here. `host` is the lobby owner, who is ready by default.
     Filled {
         member: SteamId,
         ready: bool,
@@ -124,22 +123,17 @@ pub fn can_open(open_slots: usize) -> bool {
     open_slots < LOBBY_CAPACITY
 }
 
-/// Every guest has readied up, and there is at least one guest.
+/// The host is present and every guest has readied up.
 ///
-/// The owner is skipped deliberately: the host does not ready up, they press
-/// Launch, which is the same statement with one fewer click. The "at least
-/// one" half is what stops a host alone in a lobby from being told everyone is
-/// ready — there is nobody to be ready.
+/// The owner is skipped deliberately: the host is ready by default and pressing
+/// Launch starts the countdown. An empty lobby cannot launch, but a host alone
+/// can.
 pub fn all_ready(members: &[(SteamId, bool)], host: SteamId) -> bool {
-    let mut guests = members.iter().filter(|(member, _)| *member != host);
-    let mut any = false;
-    for (_, ready) in &mut guests {
-        any = true;
-        if !*ready {
-            return false;
-        }
-    }
-    any
+    members.iter().any(|(member, _)| *member == host)
+        && members
+            .iter()
+            .filter(|(member, _)| *member != host)
+            .all(|(_, ready)| *ready)
 }
 
 /// Whether one more chemist fits.
@@ -234,34 +228,33 @@ impl LobbyView {
             .count()
     }
 
-    /// The guests in their seats, as [`all_ready`] wants them.
-    fn guests(&self) -> Vec<(SteamId, bool)> {
-        self.slots
+    /// Whether everyone currently seated is ready, including a solo host.
+    /// Also used during the countdown, when `can_launch` is intentionally false.
+    pub fn everyone_ready(&self) -> bool {
+        let Some(host) = self.slots.iter().find_map(|slot| match slot {
+            Slot::Filled {
+                member, host: true, ..
+            } => Some(*member),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let members: Vec<_> = self
+            .slots
             .iter()
             .filter_map(|slot| match slot {
-                Slot::Filled {
-                    member,
-                    ready,
-                    host: false,
-                } => Some((*member, *ready)),
+                Slot::Filled { member, ready, .. } => Some((*member, *ready)),
                 _ => None,
             })
-            .collect()
+            .collect();
+        all_ready(&members, host)
     }
 
     /// Whether the host's Launch button should be live.
     ///
-    /// Defers the "is everybody ready" question to [`all_ready`] rather than
-    /// asking it a second way here — one rule, one place, and the seat rows
-    /// already carry who is the host.
+    /// Uses the same readiness rule as the running countdown.
     pub fn can_launch(&self) -> bool {
-        if !self.i_am_host || self.countdown.is_some() {
-            return false;
-        }
-        let guests = self.guests();
-        // A sentinel host id no guest can hold: the rows are already filtered
-        // to guests, so `all_ready`'s owner-skip has nothing left to skip.
-        all_ready(&guests, SteamId::from_raw(0))
+        self.i_am_host && self.countdown.is_none() && self.everyone_ready()
     }
 }
 
@@ -329,9 +322,7 @@ mod tests {
         let seats = slots(&members, id(HOST), LOBBY_CAPACITY);
 
         assert!(
-            !seats
-                .iter()
-                .any(|s| matches!(s, Slot::Open | Slot::Closed)),
+            !seats.iter().any(|s| matches!(s, Slot::Open | Slot::Closed)),
             "a full lobby has no empty seats: {seats:?}"
         );
         assert_eq!(
@@ -386,10 +377,9 @@ mod tests {
         let members = [(id(HOST), false), (id(2), true)];
         assert!(all_ready(&members, id(HOST)));
 
-        // A host alone has nobody to be ready — Launch must stay dark, or a
-        // solo host would be told "everyone is ready" about nobody.
+        // The host is ready by default, even with no guests.
         let alone = [(id(HOST), false)];
-        assert!(!all_ready(&alone, id(HOST)));
+        assert!(all_ready(&alone, id(HOST)));
         assert!(!all_ready(&[], id(HOST)));
     }
 
@@ -458,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_is_gated_on_a_ready_guest() {
+    fn launch_requires_every_guest_who_is_present_to_be_ready() {
         let ready_guest = LobbyView {
             slots: slots(&[(id(HOST), false), (id(2), true)], id(HOST), 4),
             i_am_host: true,
@@ -479,7 +469,23 @@ mod tests {
             i_am_host: true,
             ..default()
         };
-        assert!(!alone.can_launch(), "a host alone has nobody to launch with");
+        assert!(alone.can_launch(), "a solo host is ready by default");
+
+        let partial = LobbyView {
+            slots: slots(
+                &[(id(HOST), false), (id(2), true), (id(3), false)],
+                id(HOST),
+                4,
+            ),
+            i_am_host: true,
+            countdown: Some(2.0),
+            ..default()
+        };
+        assert!(
+            !partial.everyone_ready(),
+            "an unready guest cancels the countdown"
+        );
+        assert!(alone.everyone_ready(), "a solo countdown may finish");
 
         let guest = LobbyView {
             slots: slots(&[(id(HOST), false), (id(2), true)], id(HOST), 4),

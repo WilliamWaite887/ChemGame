@@ -193,7 +193,13 @@ fn drive(world: &mut World) {
                 );
                 return;
             }
-            note(world, format!("Reconstructed {} at its first objective; discarded processing, injuries, spills and open interaction.", CORE[world.resource::<Run>().lesson]));
+            note(
+                world,
+                format!(
+                    "Reconstructed {} at its first objective; discarded processing, injuries, spills and open interaction.",
+                    CORE[world.resource::<Run>().lesson]
+                ),
+            );
             world.resource_mut::<Run>().lesson += 1;
             if world.resource::<Run>().lesson < CORE.len() {
                 restart(world, CORE[world.resource::<Run>().lesson].into());
@@ -218,7 +224,30 @@ fn drive(world: &mut World) {
             ));
             step(world, 4);
         }
-        4 if state == AppState::Playing && world.contains_resource::<crate::arc::Campaign>() => {
+        4 if state == AppState::MainMenu
+            && *world.resource::<State<crate::menu::MenuScreen>>().get()
+                == crate::menu::MenuScreen::Campaign =>
+        {
+            world.spawn((
+                crate::menu::MenuAction::NewChemistRun,
+                Interaction::Pressed,
+                crate::until_we_leave_the_lab(),
+            ));
+            step(world, 9);
+        }
+        4 | 9
+            if state == AppState::MainMenu
+                && *world.resource::<State<crate::menu::MenuScreen>>().get()
+                    == crate::menu::MenuScreen::NameCareer =>
+        {
+            world.spawn((
+                crate::menu::MenuAction::ConfirmNewCareer,
+                Interaction::Pressed,
+                crate::until_we_leave_the_lab(),
+            ));
+            step(world, 5);
+        }
+        5 if state == AppState::Playing && world.contains_resource::<crate::arc::Campaign>() => {
             if world.resource::<SessionKind>() != &SessionKind::Career
                 || world.contains_resource::<Runner>()
             {
@@ -243,15 +272,15 @@ fn drive(world: &mut World) {
             world
                 .resource_mut::<NextState<AppState>>()
                 .set(AppState::MainMenu);
-            step(world, 5);
+            step(world, 6);
         }
-        5 if state == AppState::MainMenu => {
+        6 if state == AppState::MainMenu => {
             let files = saved_files(&crate::saves::saves_root());
             world.resource_mut::<Run>().files = files;
             launch(world, "free".into());
-            step(world, 6);
+            step(world, 7);
         }
-        6 if ready => {
+        7 if ready => {
             if saved_files(&crate::saves::saves_root()) != world.resource::<Run>().files {
                 finish(
                     world,
@@ -263,9 +292,9 @@ fn drive(world: &mut World) {
             world
                 .resource_mut::<NextState<AppState>>()
                 .set(AppState::MainMenu);
-            step(world, 7);
+            step(world, 8);
         }
-        7 if state == AppState::MainMenu => {
+        8 if state == AppState::MainMenu => {
             if saved_files(&crate::saves::saves_root()) != world.resource::<Run>().files {
                 finish(
                     world,

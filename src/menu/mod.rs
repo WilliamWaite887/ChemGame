@@ -18,16 +18,16 @@ use bevy::math::CompassOctant;
 use bevy::prelude::*;
 use bevy::ui::auto_directional_navigation::{AutoDirectionalNavigation, AutoDirectionalNavigator};
 
+use crate::AppState;
 use crate::arc::{AntagId, CampaignChoice, Mode};
 use crate::net::lobby::LobbyCommand;
 use crate::net::{self, ConnectFailed, LaunchMode};
 use crate::saves::{self, SaveSlot};
 use crate::settings::{self, Rebinding, Settings};
 use crate::ui::{
-    button, button_feedback, heading, label, row, BUTTON_IDLE, ERROR_TEXT, PANEL_BG, SECTION_BG,
-    TEXT, TEXT_DIM,
+    BUTTON_IDLE, ERROR_TEXT, PANEL_BG, SECTION_BG, TEXT, TEXT_DIM, button, button_feedback,
+    heading, label, row,
 };
-use crate::AppState;
 
 mod backdrop;
 
@@ -47,6 +47,8 @@ pub enum MenuScreen {
     Multiplayer,
     /// New save, or one of the existing ones.
     Save,
+    /// Name a new career before its save slot is chosen.
+    NameCareer,
     Training,
     TrainingLessons,
     /// Which side to play a brand new save from. Only ever reached when at
@@ -86,6 +88,8 @@ impl Plugin for MenuPlugin {
             .init_resource::<PendingMode>()
             .init_resource::<ConnectError>()
             .init_resource::<PendingDelete>()
+            .init_resource::<PendingRename>()
+            .init_resource::<PendingNewCareer>()
             .init_resource::<FeedbackPrompt>()
             .init_resource::<MenuReturn>()
             .init_resource::<MenuSyntheticPress>()
@@ -123,6 +127,7 @@ impl Plugin for MenuPlugin {
             .add_systems(OnEnter(MenuScreen::Mode), show_mode_screen)
             .add_systems(OnEnter(MenuScreen::Multiplayer), show_multiplayer_screen)
             .add_systems(OnEnter(MenuScreen::Save), show_save_screen)
+            .add_systems(OnEnter(MenuScreen::NameCareer), show_name_career_screen)
             .add_systems(OnEnter(MenuScreen::Campaign), show_campaign_screen)
             .add_systems(
                 OnEnter(MenuScreen::LobbyVisibility),
@@ -144,7 +149,11 @@ impl Plugin for MenuPlugin {
             // already gives `ConnectError`.
             .add_systems(
                 OnExit(MenuScreen::Save),
-                (clear_screen, reset_pending_delete),
+                (clear_screen, reset_pending_delete, reset_pending_rename),
+            )
+            .add_systems(
+                OnExit(MenuScreen::NameCareer),
+                (clear_screen, reset_pending_new_career),
             )
             .add_systems(OnExit(MenuScreen::Campaign), clear_screen)
             .add_systems(OnExit(MenuScreen::LobbyVisibility), clear_screen)
@@ -170,8 +179,11 @@ impl Plugin for MenuPlugin {
             .add_systems(
                 Update,
                 (
+                    edit_save_name.run_if(in_state(MenuScreen::Save)),
+                    edit_new_career_name.run_if(in_state(MenuScreen::NameCareer)),
                     handle_menu_clicks,
                     refresh_save_screen.run_if(in_state(MenuScreen::Save)),
+                    refresh_name_career_screen.run_if(in_state(MenuScreen::NameCareer)),
                     refresh_mode_screen.run_if(in_state(MenuScreen::Mode)),
                     refresh_multiplayer_screen.run_if(in_state(MenuScreen::Multiplayer)),
                     refresh_lobby_screen.run_if(in_state(MenuScreen::Lobby)),
@@ -320,6 +332,31 @@ struct MenuStickRepeat {
 /// stays `Save` throughout, only this one row's rendering changes.
 #[derive(Resource, Default)]
 struct PendingDelete(Option<String>);
+
+#[derive(Resource, Default)]
+pub(crate) struct PendingRename {
+    pub(crate) source: Option<String>,
+    pub(crate) draft: String,
+    error: Option<String>,
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct PendingNewCareer {
+    pub(crate) back: Option<MenuScreen>,
+    pub(crate) draft: String,
+    campaign: Option<CampaignChoice>,
+    error: Option<String>,
+    submit: bool,
+    cancel: bool,
+}
+
+fn reset_pending_new_career(mut pending: ResMut<PendingNewCareer>) {
+    *pending = PendingNewCareer::default();
+}
+
+fn reset_pending_rename(mut pending: ResMut<PendingRename>) {
+    *pending = PendingRename::default();
+}
 
 fn reset_pending_delete(mut pending: ResMut<PendingDelete>) {
     pending.0 = None;
@@ -471,6 +508,8 @@ struct MenuControls<'w, 's> {
     keys: Res<'w, ButtonInput<KeyCode>>,
     gamepads: Query<'w, 's, &'static Gamepad>,
     rebinding: Res<'w, Rebinding>,
+    rename: Res<'w, PendingRename>,
+    new_career: Res<'w, PendingNewCareer>,
 }
 
 type MenuButtons<'w, 's> = Query<
@@ -509,6 +548,9 @@ fn navigate_menu(
         if let Ok((_, mut interaction, _, _, _)) = buttons.get_mut(entity) {
             *interaction = Interaction::None;
         }
+    }
+    if input.rename.source.is_some() || input.new_career.back.is_some() {
+        return;
     }
     if input.actions.as_ref().is_some_and(|frame| {
         frame.fully_consumed()
@@ -886,6 +928,7 @@ pub(crate) enum MenuAction {
     ChooseSolo,
     OpenMultiplayer,
     NewSave,
+    ConfirmNewCareer,
     /// Opens deterministic antagonist selection for a fresh chemist save.
     /// Kept out of shipping builds along with its screen and click handler.
     #[cfg(debug_assertions)]
@@ -940,6 +983,9 @@ pub(crate) enum MenuAction {
     RestoreBindings,
     /// Arms the inline "delete forever / cancel" card for one save row.
     RequestDeleteSave(String),
+    RequestRenameSave(String),
+    ConfirmRenameSave,
+    CancelRenameSave,
     /// Actually removes the save — only ever sent from that card, never
     /// directly from a load row.
     ConfirmDeleteSave(String),
@@ -1390,15 +1436,26 @@ fn show_save_screen(
     mut commands: Commands,
     pending_mode: Res<PendingMode>,
     pending_delete: Res<PendingDelete>,
+    pending_rename: Res<PendingRename>,
 ) {
-    render_save_screen(&mut commands, pending_mode.0, &pending_delete);
+    render_save_screen(
+        &mut commands,
+        pending_mode.0,
+        &pending_delete,
+        &pending_rename,
+    );
 }
 
 /// The Save screen's content, factored out of the `OnEnter` system above so
 /// `handle_menu_clicks` can rebuild it in place after a delete-flow click —
 /// arming or clearing a confirmation is not a `MenuScreen` transition, so
 /// there is no `OnEnter` to re-run.
-fn render_save_screen(commands: &mut Commands, mode: LaunchMode, pending_delete: &PendingDelete) {
+fn render_save_screen(
+    commands: &mut Commands,
+    mode: LaunchMode,
+    pending_delete: &PendingDelete,
+    pending_rename: &PendingRename,
+) {
     let (title, subtitle) = match mode {
         LaunchMode::HostSteam => (
             "Host a career",
@@ -1442,6 +1499,10 @@ fn render_save_screen(commands: &mut Commands, mode: LaunchMode, pending_delete:
                     list.spawn(label("No saved games yet.", 14.0, TEXT_DIM));
                 } else {
                     for slot in slots {
+                        if pending_rename.source.as_deref() == Some(slot.name.as_str()) {
+                            rename_card(list, pending_rename);
+                            continue;
+                        }
                         if pending_delete.0.as_deref() == Some(slot.name.as_str()) {
                             delete_confirmation_card(list, &slot.name);
                             continue;
@@ -1457,6 +1518,10 @@ fn render_save_screen(commands: &mut Commands, mode: LaunchMode, pending_delete:
                             ));
                         }
                         list.spawn(row()).with_children(|row| {
+                            row.spawn(button(
+                                "Rename",
+                                MenuAction::RequestRenameSave(slot.name.clone()),
+                            ));
                             row.spawn(button(
                                 "Delete save",
                                 MenuAction::RequestDeleteSave(slot.name.clone()),
@@ -1484,15 +1549,161 @@ fn refresh_save_screen(
     mut commands: Commands,
     pending_mode: Res<PendingMode>,
     pending_delete: Res<PendingDelete>,
+    pending_rename: Res<PendingRename>,
     roots: Query<Entity, With<MenuRoot>>,
 ) {
-    if !pending_delete.is_changed() {
+    if !pending_delete.is_changed() && !pending_rename.is_changed() {
         return;
     }
     for root in &roots {
         commands.entity(root).try_despawn();
     }
-    render_save_screen(&mut commands, pending_mode.0, &pending_delete);
+    render_save_screen(
+        &mut commands,
+        pending_mode.0,
+        &pending_delete,
+        &pending_rename,
+    );
+}
+
+fn rename_card(panel: &mut ChildSpawnerCommands, pending: &PendingRename) {
+    panel
+        .spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(6),
+                padding: UiRect::all(px(10)),
+                margin: UiRect::vertical(px(3)),
+                ..default()
+            },
+            BackgroundColor(SECTION_BG),
+        ))
+        .with_children(|card| {
+            card.spawn(label("Rename save", 15.0, TEXT));
+            card.spawn(label(format!("{}|", pending.draft), 15.0, TEXT));
+            card.spawn(label(
+                "Type a name, then press Enter or Save name.",
+                12.0,
+                TEXT_DIM,
+            ));
+            if let Some(error) = &pending.error {
+                card.spawn(label(error.clone(), 12.0, ERROR_TEXT));
+            }
+            card.spawn(row()).with_children(|row| {
+                row.spawn(button("Save name", MenuAction::ConfirmRenameSave));
+                row.spawn(button("Cancel", MenuAction::CancelRenameSave));
+            });
+        });
+}
+
+fn commit_save_rename(pending: &mut PendingRename) {
+    let Some(source) = pending.source.as_deref() else {
+        return;
+    };
+    match SaveSlot::new(source).rename(&pending.draft) {
+        Ok(()) => *pending = PendingRename::default(),
+        Err(error) => pending.error = Some(error.to_string()),
+    }
+}
+
+fn edit_save_name(
+    mut pending: ResMut<PendingRename>,
+    mut editor: Option<ResMut<crate::local_input::text_entry::TextEntry>>,
+) {
+    if pending.source.is_none() {
+        return;
+    }
+    let Some(editor) = editor.as_deref_mut() else {
+        return;
+    };
+    let mut draft = pending.draft.clone();
+    if let Some((_, outcome)) =
+        editor.apply(crate::local_input::text_entry::Target::SaveName, &mut draft)
+    {
+        if draft != pending.draft {
+            pending.draft = draft;
+            pending.error = None;
+        }
+        match outcome {
+            Some(crate::local_input::text_entry::Outcome::Submit) => {
+                commit_save_rename(&mut pending);
+            }
+            Some(crate::local_input::text_entry::Outcome::Cancel) => {
+                *pending = PendingRename::default();
+            }
+            None => {}
+        }
+    }
+}
+
+fn render_name_career_screen(commands: &mut Commands, pending: &PendingNewCareer) {
+    menu_panel_shell(
+        commands,
+        MenuRoot,
+        "Name your career",
+        "Choose the name shown in the career list. You can rename it later.",
+        |panel| {
+            panel.spawn(label(format!("{}|", pending.draft), 18.0, TEXT));
+            panel.spawn(label(
+                "Type a name, then press Enter or Create career.",
+                12.0,
+                TEXT_DIM,
+            ));
+            if let Some(error) = &pending.error {
+                panel.spawn(label(error.clone(), 12.0, ERROR_TEXT));
+            }
+            panel.spawn(row()).with_children(|row| {
+                row.spawn(button("Create career", MenuAction::ConfirmNewCareer));
+                row.spawn(button("Back", MenuAction::Back));
+            });
+        },
+    );
+}
+
+fn show_name_career_screen(mut commands: Commands, pending: Res<PendingNewCareer>) {
+    render_name_career_screen(&mut commands, &pending);
+}
+
+fn refresh_name_career_screen(
+    mut commands: Commands,
+    pending: Res<PendingNewCareer>,
+    roots: Query<Entity, With<MenuRoot>>,
+) {
+    if !pending.is_changed() {
+        return;
+    }
+    for root in &roots {
+        commands.entity(root).try_despawn();
+    }
+    render_name_career_screen(&mut commands, &pending);
+}
+
+fn edit_new_career_name(
+    mut pending: ResMut<PendingNewCareer>,
+    mut editor: Option<ResMut<crate::local_input::text_entry::TextEntry>>,
+) {
+    if pending.back.is_none() {
+        return;
+    }
+    let Some(editor) = editor.as_deref_mut() else {
+        return;
+    };
+    let mut draft = pending.draft.clone();
+    if let Some((_, outcome)) = editor.apply(
+        crate::local_input::text_entry::Target::NewCareerName,
+        &mut draft,
+    ) {
+        if draft != pending.draft {
+            pending.draft = draft;
+            pending.error = None;
+        }
+        match outcome {
+            Some(crate::local_input::text_entry::Outcome::Submit) => pending.submit = true,
+            Some(crate::local_input::text_entry::Outcome::Cancel) => pending.cancel = true,
+            None => {}
+        }
+    }
 }
 
 /// Replaces one slot's row while its deletion awaits confirmation. A separate
@@ -1743,7 +1954,7 @@ fn render_lobby_screen(
                 } => {
                     row.spawn(label(name.clone(), 15.0, TEXT));
                     let (status, colour) = if *owner {
-                        ("HOST", TEXT_DIM)
+                        ("HOST · READY", crate::ui::GOOD_TEXT)
                     } else if *ready {
                         ("READY", crate::ui::GOOD_TEXT)
                     } else {
@@ -1833,6 +2044,27 @@ fn show_connecting_screen(mut commands: Commands, mode: Res<LaunchMode>) {
     });
 }
 
+fn begin_new_career(
+    pending: &mut PendingNewCareer,
+    back: MenuScreen,
+    campaign: Option<CampaignChoice>,
+    screen: &mut NextState<MenuScreen>,
+) {
+    *pending = PendingNewCareer {
+        back: Some(back),
+        draft: saves::next_slot_name(),
+        campaign,
+        ..default()
+    };
+    screen.set(MenuScreen::NameCareer);
+}
+
+#[derive(SystemParam)]
+struct MenuSaveEdits<'w> {
+    rename: ResMut<'w, PendingRename>,
+    new_career: ResMut<'w, PendingNewCareer>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_menu_clicks(
     buttons: Query<(&Interaction, &MenuAction), Changed<Interaction>>,
@@ -1843,6 +2075,7 @@ fn handle_menu_clicks(
     mut mode: ResMut<LaunchMode>,
     mut pending: ResMut<PendingMode>,
     mut pending_delete: ResMut<PendingDelete>,
+    edits: MenuSaveEdits,
     mut feedback_prompt: ResMut<FeedbackPrompt>,
     steam: Option<Res<crate::net::steam::Client>>,
     mut intent: ResMut<crate::net::lobby::LobbyIntent>,
@@ -1851,10 +2084,22 @@ fn handle_menu_clicks(
     mut settings: ResMut<Settings>,
     mut quit: MessageWriter<AppExit>,
 ) {
-    let clicked = buttons
+    let MenuSaveEdits {
+        rename: mut pending_rename,
+        new_career: mut pending_new,
+    } = edits;
+    let mut clicked: Vec<_> = buttons
         .iter()
         .filter(|(interaction, _)| **interaction == Interaction::Pressed)
-        .map(|(_, action)| action.clone());
+        .map(|(_, action)| action.clone())
+        .collect();
+    if pending_new.submit {
+        pending_new.submit = false;
+        clicked.push(MenuAction::ConfirmNewCareer);
+    } else if pending_new.cancel {
+        pending_new.cancel = false;
+        clicked.push(MenuAction::Back);
+    }
 
     for action in clicked {
         match action {
@@ -1881,15 +2126,7 @@ fn handle_menu_clicks(
             // earned yet.
             MenuAction::NewSave => {
                 if saves::thwarted_antags().is_empty() {
-                    start(
-                        &mut commands,
-                        SaveSlot::new(saves::next_slot_name()),
-                        pending.0,
-                        None,
-                        &mut mode,
-                        &mut app_state,
-                        &mut screen,
-                    );
+                    begin_new_career(&mut pending_new, MenuScreen::Save, None, &mut screen);
                 } else {
                     screen.set(MenuScreen::Campaign);
                 }
@@ -1897,46 +2134,52 @@ fn handle_menu_clicks(
             #[cfg(debug_assertions)]
             MenuAction::NewAntagonistTestSave => screen.set(MenuScreen::AntagonistTest),
             #[cfg(debug_assertions)]
-            MenuAction::NewTestChemistRun(antag) => start(
-                &mut commands,
-                SaveSlot::new(saves::next_slot_name()),
-                pending.0,
+            MenuAction::NewTestChemistRun(antag) => begin_new_career(
+                &mut pending_new,
+                *current.get(),
                 Some(CampaignChoice {
                     mode: Mode::Chemist,
                     antag: Some(antag),
                 }),
-                &mut mode,
-                &mut app_state,
                 &mut screen,
             ),
-            MenuAction::NewChemistRun => start(
-                &mut commands,
-                SaveSlot::new(saves::next_slot_name()),
-                pending.0,
+            MenuAction::NewChemistRun => begin_new_career(
+                &mut pending_new,
+                *current.get(),
                 // No forced antagonist: `arc::assign_campaign` rolls a hidden
                 // one, preferring whoever this machine has not beaten.
                 Some(CampaignChoice {
                     mode: Mode::Chemist,
                     antag: None,
                 }),
-                &mut mode,
-                &mut app_state,
                 &mut screen,
             ),
-            MenuAction::NewAntagonistRun(antag) => start(
-                &mut commands,
-                SaveSlot::new(saves::next_slot_name()),
-                pending.0,
-                // Named, not rolled — you are choosing who you are working
-                // for, so there is nothing to hide.
+            MenuAction::NewAntagonistRun(antag) => begin_new_career(
+                &mut pending_new,
+                *current.get(),
                 Some(CampaignChoice {
                     mode: Mode::Antagonist,
                     antag: Some(antag),
                 }),
-                &mut mode,
-                &mut app_state,
                 &mut screen,
             ),
+            MenuAction::ConfirmNewCareer => {
+                if pending_new.back.is_none() {
+                    continue;
+                }
+                match saves::validate_new_slot_name(&pending_new.draft) {
+                    Ok(()) => start(
+                        &mut commands,
+                        SaveSlot::new(pending_new.draft.clone()),
+                        pending.0,
+                        pending_new.campaign,
+                        &mut mode,
+                        &mut app_state,
+                        &mut screen,
+                    ),
+                    Err(error) => pending_new.error = Some(error.to_string()),
+                }
+            }
             MenuAction::LoadSave(name) => {
                 // Defense-in-depth: `show_save_screen` already dims an
                 // evacuated save's row and does not attach a working
@@ -1998,6 +2241,7 @@ fn handle_menu_clicks(
             // *through* Settings, so leaving either should land one level up
             // rather than all the way back at Mode.
             MenuAction::Back => screen.set(match current.get() {
+                MenuScreen::NameCareer => pending_new.back.unwrap_or(MenuScreen::Save),
                 MenuScreen::Campaign => MenuScreen::Save,
                 #[cfg(debug_assertions)]
                 MenuScreen::AntagonistTest => MenuScreen::Save,
@@ -2021,6 +2265,7 @@ fn handle_menu_clicks(
             // that patches the screen onto it.
             MenuAction::RequestDeleteSave(name) => {
                 pending_delete.0 = Some(name);
+                *pending_rename = PendingRename::default();
             }
             MenuAction::CancelDeleteSave => {
                 pending_delete.0 = None;
@@ -2031,6 +2276,16 @@ fn handle_menu_clicks(
                 }
                 pending_delete.0 = None;
             }
+            MenuAction::RequestRenameSave(name) => {
+                pending_delete.0 = None;
+                *pending_rename = PendingRename {
+                    draft: name.clone(),
+                    source: Some(name),
+                    error: None,
+                };
+            }
+            MenuAction::ConfirmRenameSave => commit_save_rename(&mut pending_rename),
+            MenuAction::CancelRenameSave => *pending_rename = PendingRename::default(),
             // Same split as the delete flow above: these only move the flag,
             // and `refresh_mode_screen` is what redraws the landing page.
             MenuAction::RequestFeedback => {
@@ -2566,11 +2821,12 @@ mod tests {
             .id();
         app.update();
         assert_eq!(app.world().resource::<InputFocus>().get(), Some(confirm));
-        assert!(!app
-            .world()
-            .resource::<NavigationState>()
-            .eligible
-            .contains(&first));
+        assert!(
+            !app.world()
+                .resource::<NavigationState>()
+                .eligible
+                .contains(&first)
+        );
         app.world_mut().entity_mut(modal).despawn();
         app.update();
         assert_eq!(app.world().resource::<InputFocus>().get(), Some(second));
@@ -2592,6 +2848,8 @@ mod tests {
             .init_state::<MenuScreen>()
             .init_resource::<PendingMode>()
             .init_resource::<PendingDelete>()
+            .init_resource::<PendingRename>()
+            .init_resource::<PendingNewCareer>()
             .init_resource::<FeedbackPrompt>()
             .init_resource::<LaunchMode>()
             .init_resource::<ConnectError>()
@@ -2765,6 +3023,8 @@ mod tests {
         let mut app = menu_app();
         click(&mut app, MenuAction::ChooseSolo);
         click(&mut app, MenuAction::NewAntagonistRun(AntagId::Blob));
+        assert_eq!(screen(&app), MenuScreen::NameCareer);
+        click(&mut app, MenuAction::ConfirmNewCareer);
 
         assert_eq!(state(&app), AppState::Playing);
         let choice = app.world().resource::<CampaignChoice>();
@@ -2781,6 +3041,7 @@ mod tests {
         let mut app = menu_app();
         click(&mut app, MenuAction::ChooseSolo);
         click(&mut app, MenuAction::NewChemistRun);
+        click(&mut app, MenuAction::ConfirmNewCareer);
 
         let choice = app.world().resource::<CampaignChoice>();
         assert_eq!(choice.mode, Mode::Chemist);
@@ -2790,6 +3051,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_new_career_uses_the_name_entered_before_starting() {
+        let mut app = menu_app();
+        click(&mut app, MenuAction::ChooseSolo);
+        click(&mut app, MenuAction::NewChemistRun);
+        assert_eq!(screen(&app), MenuScreen::NameCareer);
+        let name = format!("Menu Career {}", std::process::id());
+        app.world_mut().resource_mut::<PendingNewCareer>().draft = name.clone();
+        click(&mut app, MenuAction::ConfirmNewCareer);
+
+        assert_eq!(state(&app), AppState::Playing);
+        assert_eq!(app.world().resource::<SaveSlot>().name(), name);
+    }
+
+    #[test]
+    fn an_invalid_new_career_name_keeps_the_editor_open() {
+        let mut app = menu_app();
+        click(&mut app, MenuAction::ChooseSolo);
+        click(&mut app, MenuAction::NewChemistRun);
+        app.world_mut().resource_mut::<PendingNewCareer>().draft = "../escape".into();
+        click(&mut app, MenuAction::ConfirmNewCareer);
+
+        assert_eq!(screen(&app), MenuScreen::NameCareer);
+        assert!(app.world().get_resource::<SaveSlot>().is_none());
+        assert!(app.world().resource::<PendingNewCareer>().error.is_some());
+    }
+
+    #[test]
+    fn backing_out_of_name_entry_returns_to_campaign_choice() {
+        let mut app = menu_app();
+        app.world_mut()
+            .resource_mut::<NextState<MenuScreen>>()
+            .set(MenuScreen::Campaign);
+        app.update();
+        click(&mut app, MenuAction::NewAntagonistRun(AntagId::Blob));
+        assert_eq!(screen(&app), MenuScreen::NameCareer);
+        click(&mut app, MenuAction::Back);
+        assert_eq!(screen(&app), MenuScreen::Campaign);
+        assert!(app.world().get_resource::<SaveSlot>().is_none());
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     fn every_debug_antagonist_choice_starts_an_ordinary_chemist_campaign() {
@@ -2797,6 +3099,7 @@ mod tests {
             let mut app = menu_app();
             click(&mut app, MenuAction::ChooseSolo);
             click(&mut app, MenuAction::NewTestChemistRun(antag));
+            click(&mut app, MenuAction::ConfirmNewCareer);
 
             assert_eq!(state(&app), AppState::Playing);
             let choice = app.world().resource::<CampaignChoice>();
@@ -2814,6 +3117,7 @@ mod tests {
         assert_eq!(screen(&app), MenuScreen::AntagonistTest);
 
         click(&mut app, MenuAction::NewTestChemistRun(AntagId::Cult));
+        click(&mut app, MenuAction::ConfirmNewCareer);
         assert_eq!(*app.world().resource::<LaunchMode>(), LaunchMode::HostSteam);
         assert_eq!(app.world().resource::<CampaignChoice>().mode, Mode::Chemist);
     }
@@ -2982,6 +3286,7 @@ mod tests {
             MenuAction::ChooseSolo,
             MenuAction::OpenMultiplayer,
             MenuAction::NewSave,
+            MenuAction::ConfirmNewCareer,
             MenuAction::NewChemistRun,
             MenuAction::LoadSave("slot-1".to_string()),
             MenuAction::OpenLobby(crate::net::lobby::Visibility::InviteOnly),
@@ -3004,6 +3309,8 @@ mod tests {
             MenuAction::RestoreBindings,
             MenuAction::RequestDeleteSave("slot-1".to_string()),
             MenuAction::CancelDeleteSave,
+            MenuAction::RequestRenameSave("slot-1".to_string()),
+            MenuAction::CancelRenameSave,
             MenuAction::RequestFeedback,
             MenuAction::CancelFeedback,
             // `ConfirmFeedback` is deliberately absent: clicking it launches a
@@ -3144,5 +3451,17 @@ mod tests {
         click(&mut app, MenuAction::RequestDeleteSave("Chemist".into()));
         click(&mut app, MenuAction::CancelDeleteSave);
         assert_eq!(app.world().resource::<PendingDelete>().0, None);
+    }
+
+    #[test]
+    fn rename_editor_starts_with_the_existing_name_and_can_cancel() {
+        let mut app = menu_app();
+        click(&mut app, MenuAction::RequestRenameSave("Chemist".into()));
+        let rename = app.world().resource::<PendingRename>();
+        assert_eq!(rename.source.as_deref(), Some("Chemist"));
+        assert_eq!(rename.draft, "Chemist");
+
+        click(&mut app, MenuAction::CancelRenameSave);
+        assert!(app.world().resource::<PendingRename>().source.is_none());
     }
 }

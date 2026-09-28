@@ -118,6 +118,92 @@ impl SaveSlot {
         }
         std::fs::remove_dir_all(dir)
     }
+
+    /// Changes the slot's directory name while preserving every save and
+    /// recovery file inside it. Refuses collisions and unsafe path names.
+    pub fn rename(&self, new_name: &str) -> std::io::Result<()> {
+        rename_slot_at(&saves_root(), &self.name, new_name)
+    }
+}
+
+fn valid_slot_name(name: &str) -> bool {
+    !name.is_empty()
+        && name == name.trim()
+        && name.chars().count() <= 64
+        && !name.ends_with('.')
+        && !name
+            .chars()
+            .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+        && !matches!(
+            name.split('.')
+                .next()
+                .unwrap_or("")
+                .to_ascii_uppercase()
+                .as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        )
+}
+
+fn vacant_slot_at(root: &Path, name: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if !valid_slot_name(name) {
+        return Err(Error::new(ErrorKind::InvalidInput, "invalid save name"));
+    }
+    match std::fs::symlink_metadata(root.join(name)) {
+        Ok(_) => Err(Error::new(
+            ErrorKind::AlreadyExists,
+            "save name is already taken",
+        )),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Checks a name before starting a new career, without creating a slot yet.
+pub fn validate_new_slot_name(name: &str) -> std::io::Result<()> {
+    vacant_slot_at(&saves_root(), name)
+}
+
+fn rename_slot_at(root: &Path, old_name: &str, new_name: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if !valid_slot_name(old_name) || !valid_slot_name(new_name) {
+        return Err(Error::new(ErrorKind::InvalidInput, "invalid save name"));
+    }
+    let old = root.join(old_name);
+    let new = root.join(new_name);
+    let metadata = std::fs::symlink_metadata(&old)?;
+    if !metadata.is_dir() || metadata.is_symlink() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "save is not a directory",
+        ));
+    }
+    if old_name == new_name {
+        return Ok(());
+    }
+    vacant_slot_at(root, new_name)?;
+    std::fs::rename(old, new)
 }
 
 /// Writes a signed save payload. Shared by slot-local files and the small
@@ -217,7 +303,9 @@ fn integrity_key() -> std::io::Result<[u8; TAG_BYTES]> {
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if storage::has_signed_files(&saves_root()).map_err(std::io::Error::other)? {
-                return Err(std::io::Error::other("signed saves exist but .integrity-key is missing; restore the original key before saving"));
+                return Err(std::io::Error::other(
+                    "signed saves exist but .integrity-key is missing; restore the original key before saving",
+                ));
             }
             std::fs::create_dir_all(saves_root())?;
             let mut key = [0; TAG_BYTES];
@@ -411,13 +499,17 @@ pub fn list_slots() -> Vec<SlotSummary> {
 
 /// A name no existing save is using.
 pub fn next_slot_name() -> String {
-    let taken: HashSet<String> = list_slots().into_iter().map(|slot| slot.name).collect();
-    if !taken.contains(DEFAULT_SLOT) {
-        return DEFAULT_SLOT.to_string();
-    }
-    (2..)
+    let taken: HashSet<String> = list_slots()
+        .into_iter()
+        .map(|slot| slot.name.to_lowercase())
+        .collect();
+    next_slot_name_from(&taken)
+}
+
+fn next_slot_name_from(taken: &HashSet<String>) -> String {
+    (1..)
         .map(|n| format!("Chemist {n}"))
-        .find(|name| !taken.contains(name))
+        .find(|name| !taken.contains(&name.to_lowercase()))
         .expect("an unused name exists in an unbounded sequence")
 }
 
@@ -516,6 +608,75 @@ mod tests {
         assert!(slot.progress_path().ends_with("Chemist 4/progress.ron"));
         assert_eq!(slot.world_path().parent(), slot.progress_path().parent());
         assert!(slot.world_path().ends_with("Chemist 4/world.ron"));
+    }
+
+    #[test]
+    fn renaming_a_save_preserves_its_files_and_refuses_collisions() {
+        let root = std::env::temp_dir().join(format!(
+            "chemgame-rename-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let old = root.join("Chemist");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("save.ron"), b"notebook").unwrap();
+        std::fs::write(old.join("world.ron.bak"), b"recovery").unwrap();
+
+        rename_slot_at(&root, "Chemist", "New Career").unwrap();
+        assert!(!old.exists());
+        let renamed = root.join("New Career");
+        assert_eq!(
+            std::fs::read(renamed.join("save.ron")).unwrap(),
+            b"notebook"
+        );
+        assert_eq!(
+            std::fs::read(renamed.join("world.ron.bak")).unwrap(),
+            b"recovery"
+        );
+
+        std::fs::create_dir(root.join("Taken")).unwrap();
+        assert_eq!(
+            vacant_slot_at(&root, "Taken").unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert!(vacant_slot_at(&root, "Fresh Career").is_ok());
+        assert_eq!(
+            rename_slot_at(&root, "New Career", "Taken")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert!(renamed.exists());
+        for name in ["", "../escape", "C:", "CON", "trailing ", "dot."] {
+            assert_eq!(
+                vacant_slot_at(&root, name).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                rename_slot_at(&root, "New Career", name)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert!(renamed.exists());
+        }
+        assert!(
+            root.canonicalize()
+                .unwrap()
+                .starts_with(std::env::temp_dir().canonicalize().unwrap())
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn new_career_names_start_at_chemist_one_and_skip_existing_slots() {
+        assert_eq!(next_slot_name_from(&HashSet::new()), "Chemist 1");
+        let taken = ["chemist 1", "chemist 2"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(next_slot_name_from(&taken), "Chemist 3");
     }
 
     #[test]

@@ -1,6 +1,6 @@
-//! Four fields share Unicode editing, Steam OSK lifetime and a fallback keyboard.
+//! Text fields share Unicode editing, Steam OSK lifetime and a fallback keyboard.
 use super::*;
-use bevy::input::{keyboard::KeyboardInput, ButtonState};
+use bevy::input::{ButtonState, keyboard::KeyboardInput};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8,6 +8,8 @@ pub(crate) enum Target {
     Label(Entity),
     Packaging(Entity),
     Search,
+    SaveName,
+    NewCareerName,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -154,10 +156,29 @@ fn select_and_edit(
     labels: Option<Res<crate::labels::LabelDraft>>,
     packaging: Option<Res<crate::ui::mixing::PackagingDraft>>,
     book: Option<Res<crate::textbook::TextbookView>>,
+    rename: Option<Res<crate::menu::PendingRename>>,
+    new_career: Option<Res<crate::menu::PendingNewCareer>>,
+    menu_screen: Option<Res<State<crate::menu::MenuScreen>>>,
     paused: Res<Paused>,
     pause_screen: Option<Res<crate::settings::PauseScreen>>,
 ) {
-    let selected = if paused.0
+    let selected = if menu_screen
+        .as_ref()
+        .is_some_and(|screen| **screen == crate::menu::MenuScreen::NameCareer)
+    {
+        new_career
+            .as_ref()
+            .filter(|career| career.back.is_some())
+            .map(|career| (Target::NewCareerName, career.draft.clone(), 64))
+    } else if menu_screen
+        .as_ref()
+        .is_some_and(|screen| **screen == crate::menu::MenuScreen::Save)
+    {
+        rename
+            .as_ref()
+            .filter(|rename| rename.source.is_some())
+            .map(|rename| (Target::SaveName, rename.draft.clone(), 64))
+    } else if paused.0
         && pause_screen
             .as_ref()
             .is_some_and(|s| **s == crate::settings::PauseScreen::Textbook)
