@@ -1054,6 +1054,9 @@ fn play_radio_sfx(
         .iter()
         .filter(|entry| last.is_none_or(|last| entry.sequence > last))
     {
+        if entry.silent {
+            continue;
+        }
         // A bulletin over the PA opens with the station's own fanfare instead
         // of a department ident — it is not coming down one channel, and the
         // joke lands better with something in front of it.
@@ -1302,6 +1305,17 @@ mod tests {
             ));
         app.update();
         assert_eq!(app.world().resource::<HeardRadio>().0, [Sfx::RadioCargo]);
+    }
+
+    #[test]
+    fn silent_action_feedback_keeps_its_text_without_playing_radio_or_success_chimes() {
+        let heard = heard_from(vec![
+            crate::radio::RadioEntry::new(RadioChannel::Lab, "The joint opens")
+                .positive()
+                .silent(),
+            crate::radio::RadioEntry::new(RadioChannel::Bridge, "A crew report"),
+        ]);
+        assert_eq!(heard, [Sfx::RadioBridge]);
     }
 
     /// Drives [`play_radio_sfx`] over a fresh log, baselining first so the

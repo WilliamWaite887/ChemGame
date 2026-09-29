@@ -121,6 +121,16 @@ pub struct Assaulted {
     pub armed: bool,
 }
 
+/// Object hits share the ordinary validated swing, without making either
+/// station fixture pretend to be a living Body.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct ObjectHitTargets<'w, 's> {
+    blob_sites: Query<'w, 's, (), With<crate::blob::BlobSite>>,
+    blob_hits: Option<ResMut<'w, Messages<crate::blob::BlobHit>>>,
+    ai_devices: Query<'w, 's, &'static crate::rogue_ai::AiDevice>,
+    ai_hits: Option<ResMut<'w, Messages<crate::rogue_ai::AiHit>>>,
+}
+
 /// Lands one blow per click, off cooldown, on a standing body in reach.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn handle_melee(
@@ -132,8 +142,7 @@ pub(crate) fn handle_melee(
     solids: Query<(&Transform, &Solid)>,
     inventory: Query<(Entity, &InventorySlot)>,
     weapons: Query<&MeleeWeapon>,
-    blob_sites: Query<(), With<crate::blob::BlobSite>>,
-    mut blob_hits: Option<ResMut<Messages<crate::blob::BlobHit>>>,
+    mut object_hits: ObjectHitTargets,
     mut bodies: Query<(
         &mut Body,
         Option<&Bloodstream>,
@@ -195,10 +204,33 @@ pub(crate) fn handle_melee(
         {
             continue;
         }
-        if blob_sites.get(target).is_ok() {
+        if object_hits.blob_sites.get(target).is_ok() {
             next_swing.insert(player, now + swing.every / tempo);
-            if let Some(hits) = blob_hits.as_mut() {
+            if let Some(hits) = object_hits.blob_hits.as_mut() {
                 hits.write(crate::blob::BlobHit { target });
+            }
+            crate::stagecraft::action(
+                &mut commands,
+                ActionCue {
+                    actor: player,
+                    item: held,
+                    kind: ActionKind::Punch.with_hand(request.hand),
+                    target: to,
+                },
+            );
+            continue;
+        }
+        if object_hits
+            .ai_devices
+            .get(target)
+            .is_ok_and(|device| device.role == crate::rogue_ai::DeviceRole::Core)
+        {
+            next_swing.insert(player, now + swing.every / tempo);
+            if let Some(hits) = object_hits.ai_hits.as_mut() {
+                hits.write(crate::rogue_ai::AiHit {
+                    target,
+                    armed: held.is_some(),
+                });
             }
             crate::stagecraft::action(
                 &mut commands,

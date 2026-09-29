@@ -669,6 +669,7 @@ fn update_focus(
     smoke: Query<(), With<SmokeVisual>>,
     hazards: Query<(), With<HazardVisual>>,
     puddles: Query<(), With<PuddleVisual>>,
+    ai_warnings: Query<(), With<crate::rogue_ai::AiWarning>>,
 ) {
     for (camera_transform, camera) in &cameras {
         let Ok((mut focus, mode)) = players.get_mut(camera.chemist) else {
@@ -706,6 +707,7 @@ fn update_focus(
                 && !smoke.contains(entity)
                 && !hazards.contains(entity)
                 && !puddles.contains(entity)
+                && !has_ancestor(entity, &ai_warnings, &parents)
         };
         let settings = MeshRayCastSettings::default().with_filter(&filter);
 

@@ -63,7 +63,7 @@ pub mod steam;
 /// Explicit revision for replicated Rust types that are not represented by
 /// the authored chemistry catalogs below. Bump it when one of those wire
 /// shapes changes incompatibly.
-const PROTOCOL_REVISION: u64 = 27;
+const PROTOCOL_REVISION: u64 = 32;
 
 /// FNV-1a is deliberately small and `const`: the protocol id is derived at
 /// compile time from every catalog whose list position crosses the wire.
@@ -1004,6 +1004,7 @@ fn register_replication(app: &mut App) {
         // the second pair of hands is being able to see that the first pair is
         // in trouble.
         .replicate::<Body>()
+        .replicate::<crate::body::MedbayRetrieval>()
         .replicate::<Bloodstream>()
         // Debug character-lab identity. Release builds never spawn one, but
         // keeping the schema identical means a debug host and its debug guest
@@ -1022,6 +1023,8 @@ fn register_replication(app: &mut App) {
         // operation itself (`spy::SpyState`) never leaves the host.
         .replicate::<crate::spy::SpyDevice>()
         .replicate::<crate::blob::BlobSite>()
+        .replicate::<crate::rogue_ai::AiDevice>()
+        .replicate::<crate::rogue_ai::AiWarning>()
         .replicate::<crate::spy::AssayCartridge>()
         .replicate::<crate::spy::CarriesCartridge>()
         // The Spy's public case line, on the locker. Discovered facts only.
@@ -1220,6 +1223,58 @@ mod tests {
 
     fn connected_pair() -> (App, App) {
         connected_pair_inner(false)
+    }
+
+    #[test]
+    fn medbay_countdown_and_recovery_reach_the_remote_player() {
+        use crate::body::MedbayRetrieval;
+        let (mut server, mut client) = connected_pair();
+        let player = server
+            .world_mut()
+            .spawn((
+                Replicated,
+                Player,
+                Body(chem_sim::Vitals {
+                    collapsed: true,
+                    ..default()
+                }),
+                Transform::default(),
+                MedbayRetrieval(5.0),
+            ))
+            .id();
+        settle(&mut server, &mut client);
+        let remote = client
+            .world_mut()
+            .query_filtered::<Entity, With<Player>>()
+            .single(client.world())
+            .unwrap();
+        assert_eq!(
+            client.world().get::<MedbayRetrieval>(remote).unwrap().0,
+            5.0
+        );
+        server
+            .world_mut()
+            .get_mut::<MedbayRetrieval>(player)
+            .unwrap()
+            .0 = 2.0;
+        settle(&mut server, &mut client);
+        assert_eq!(
+            client.world().get::<MedbayRetrieval>(remote).unwrap().0,
+            2.0
+        );
+        let recovered = crate::lab::MEDBAY_DROP.with_y(crate::player::EYE_HEIGHT);
+        server
+            .world_mut()
+            .entity_mut(player)
+            .insert((Body::default(), Transform::from_translation(recovered)))
+            .remove::<MedbayRetrieval>();
+        settle(&mut server, &mut client);
+        assert!(client.world().get::<MedbayRetrieval>(remote).is_none());
+        assert!(!client.world().get::<Body>(remote).unwrap().0.collapsed);
+        assert_eq!(
+            client.world().get::<Transform>(remote).unwrap().translation,
+            recovered
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Disposable real-map rendering of the production Blob presentation.
 //! --solo --asset-tour target/blob-review --blob-tour
 use super::*;
-use crate::{session::SessionKind, AppState};
+use crate::{AppState, session::SessionKind};
 
 #[derive(Resource, Default)]
 pub(crate) struct BlobReview {
@@ -17,7 +17,13 @@ pub(super) fn register(app: &mut App) {
     }
     app.init_resource::<BlobReview>().add_systems(
         Update,
-        (seed, dress_sites, animate_sites, animate_trace_pieces)
+        (
+            seed,
+            dress_sites,
+            animate_sites,
+            animate_trace_pieces,
+            animate_rupture_marks,
+        )
             .chain()
             .run_if(in_state(AppState::Playing))
             .run_if(resource_exists::<MapReady>)
@@ -37,8 +43,13 @@ fn seed(
     if review.ready {
         for mut site in &mut sites {
             site.spread = if tour.shot == 0 { 0 } else { 3 };
+            site.rupture = if tour.shot == 2 && site.role == SiteRole::Core {
+                1
+            } else {
+                0
+            };
         }
-        if tour.shot >= 5 {
+        if tour.shot >= 6 {
             let age = review.death_age.get_or_insert(0.0);
             *age += time.delta_secs();
             for mut site in &mut sites {
@@ -69,6 +80,7 @@ fn seed(
                 role: site.role,
                 mount: site.mount,
                 stage: BlobVisualStage::Active,
+                rupture: 0,
                 warning: false,
                 spread: 0,
                 grown: GROWN,
@@ -88,6 +100,7 @@ pub(crate) const VIEWS: &[(&str, [f32; 3], [f32; 3])] = &[
         [-39.0, -1.95, 7.2],
         [-40.3, -2.9, 3.5],
     ),
+    ("blob-wounded-core", [-39.0, -1.95, 7.2], [-40.3, -2.9, 3.5]),
     ("blob-stairs", [-40.1, -1.95, 1.0], [-40.1, -1.6, -5.75]),
     (
         "blob-wall-ceiling",

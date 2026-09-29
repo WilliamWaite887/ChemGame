@@ -27,6 +27,8 @@ use crate::net::is_authority;
 use crate::player::Chemist;
 use crate::AppState;
 
+mod recovery;
+
 /// How much of a beaker or bottle one press swallows.
 ///
 /// A mouthful rather than the lot: drinking 50u of something in one keypress
@@ -63,14 +65,9 @@ fn emit_world_sfx(sounds: &mut Option<ResMut<Messages<EmitWorldSfx>>>, sound: Sf
     }
 }
 
-/// Seconds before medical comes and drags a collapsed chemist out.
-///
-/// This is the anti-softlock, and singleplayer needs it: a chemist who goes
-/// down alone with brute damage cannot walk, cannot drink, and cannot reach the
-/// ChemMaster 5000 to make the thing that would fix them. In co-op the other chemist
-/// can beat this clock with a syringe, which is the best reason the game has
-/// for a second person being in the room.
-const MEDBAY_SECONDS: f32 = 25.0;
+/// Fade completely to black before starting the five-second recovery wait.
+const MEDBAY_FADE_SECONDS: f32 = 0.65;
+const MEDBAY_SECONDS: f32 = 5.0;
 
 /// Reputation lost for going down on shift. Matches `Outcome::Wrong`: it is the
 /// same size of mistake.
@@ -87,6 +84,7 @@ pub struct BodyPlugin;
 
 impl Plugin for BodyPlugin {
     fn build(&self, app: &mut App) {
+        recovery::register(app);
         app.init_resource::<MetabolismClock>()
             .add_message::<ChemicalExposure>()
             .add_message::<EmitWorldSfx>()
@@ -991,8 +989,9 @@ pub(crate) fn forward_body_reactions(
     }
 }
 
-/// Counts down to medical arriving for a chemist who is on the floor.
-#[derive(Component)]
+/// Authority-owned seconds until recovery, including the initial fade.
+/// Replicated so each peer displays its own chemist's actual countdown.
+#[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct MedbayRetrieval(pub f32);
 
 /// Edge marker for status-driven incapacity. Unlike damage collapse this does
@@ -1125,7 +1124,7 @@ fn handle_collapse(
 
         commands
             .entity(player)
-            .insert(MedbayRetrieval(MEDBAY_SECONDS));
+            .insert(MedbayRetrieval(MEDBAY_FADE_SECONDS + MEDBAY_SECONDS));
         if session.as_deref() == Some(&crate::session::SessionKind::Training) {
             continue;
         }
@@ -1142,7 +1141,7 @@ fn handle_collapse(
     }
 }
 
-/// Medical arrives, patches you up, and leaves you by the door.
+/// Medical patches you up and returns you to its recovery room.
 fn run_medbay_retrieval(
     mut commands: Commands,
     time: Res<Time>,
@@ -1162,6 +1161,11 @@ fn run_medbay_retrieval(
             continue;
         }
 
+        // Collapse was detected this frame: its fade starts now, so do not
+        // charge it for time that elapsed before the collapse was observed.
+        if retrieval.is_added() {
+            continue;
+        }
         retrieval.0 -= time.delta_secs();
         if retrieval.0 > 0.0 {
             continue;
@@ -1190,7 +1194,7 @@ fn run_medbay_retrieval(
         }
         *blood = Bloodstream::default();
 
-        // Left by the door, which is where medical would have dragged them.
+        // Teleport while the local presentation is fully black.
         transform.translation = crate::lab::MEDBAY_DROP.with_y(crate::player::EYE_HEIGHT);
         commands.entity(player).remove::<MedbayRetrieval>();
         radio.push(
@@ -2489,7 +2493,7 @@ mod tests {
         flatten(&mut app, player);
         assert!(app.world().get::<Body>(player).unwrap().0.collapsed);
 
-        for _ in 0..((MEDBAY_SECONDS / 0.5).ceil() as u32 + 2) {
+        for _ in 0..(((MEDBAY_FADE_SECONDS + MEDBAY_SECONDS) / 0.5).ceil() as u32 + 2) {
             app.world_mut()
                 .resource_mut::<Time>()
                 .advance_by(Duration::from_secs_f32(0.5));
@@ -2502,6 +2506,33 @@ mod tests {
         assert!(
             blood_of(&app, player).is_empty(),
             "flushed, or whatever put them down would do it again immediately"
+        );
+        assert_eq!(
+            app.world().get::<Transform>(player).unwrap().translation,
+            crate::lab::MEDBAY_DROP.with_y(crate::player::EYE_HEIGHT)
+        );
+    }
+
+    #[test]
+    fn medbay_waits_for_the_fade_then_five_full_seconds() {
+        let mut app = collapse_app();
+        let (player, _) = chemist_holding(&mut app, ContainerKind::Beaker, "water", 0);
+        let start = app.world().get::<Transform>(player).unwrap().translation;
+        flatten(&mut app, player);
+        advance(&mut app, MEDBAY_FADE_SECONDS);
+        assert_eq!(app.world().get::<MedbayRetrieval>(player).unwrap().0, 5.0);
+        advance(&mut app, 4.99);
+        assert!(app.world().get::<Body>(player).unwrap().0.collapsed);
+        assert_eq!(
+            app.world().get::<Transform>(player).unwrap().translation,
+            start
+        );
+        advance(&mut app, 0.02);
+        assert!(!app.world().get::<Body>(player).unwrap().0.collapsed);
+        assert!(app.world().get::<MedbayRetrieval>(player).is_none());
+        assert_eq!(
+            app.world().get::<Transform>(player).unwrap().translation,
+            crate::lab::MEDBAY_DROP.with_y(crate::player::EYE_HEIGHT)
         );
     }
 
@@ -2528,6 +2559,10 @@ mod tests {
         assert!(
             app.world().get::<MedbayRetrieval>(player).is_none(),
             "medical stand down once someone else has handled it"
+        );
+        assert_eq!(
+            app.world().get::<Transform>(player).unwrap().translation,
+            Vec3::ZERO
         );
     }
 

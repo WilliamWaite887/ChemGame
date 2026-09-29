@@ -107,6 +107,47 @@ fn parse() -> Vec<Entity> {
         .entities
 }
 
+#[cfg(feature = "trenchbroom")]
+#[test]
+fn medbay_respawn_is_clear_and_walkable_in_quarantine() {
+    let spawn = crate::lab::MEDBAY_DROP;
+    let areas = authored_walkable_areas();
+    let quarantine = parse()
+        .into_iter()
+        .find(|e| {
+            classname(e).as_deref() == Some("func_walkable")
+                && property(e, "room").as_deref() == Some("Quarantine")
+        })
+        .expect("Medical's recovery room");
+    assert!(quarantine
+        .brushes
+        .iter()
+        .any(|b| footprint(b).inset(0.35).holds(spawn)));
+    assert_eq!(
+        areas.contain_on_surface(
+            spawn.with_y(crate::player::EYE_HEIGHT),
+            0.35,
+            crate::player::EYE_HEIGHT
+        ),
+        spawn.with_y(crate::player::EYE_HEIGHT)
+    );
+    let nav = NavGraph::build(&areas, NAV_RADIUS);
+    assert!(
+        nav.path(spawn, authored_department_home("Medical"))
+            .is_some(),
+        "recovered players must be able to leave for the ward"
+    );
+    for (center, half) in authored_solid_colliders() {
+        if center.y + half.y > 0.0 && center.y - half.y < crate::player::EYE_HEIGHT + 0.15 {
+            assert!(
+                (spawn.x - center.x).abs() >= half.x + 0.35
+                    || (spawn.z - center.z).abs() >= half.z + 0.35,
+                "recovery spot intersects wall/furniture at {center:?}"
+            );
+        }
+    }
+}
+
 pub(crate) fn authored_queue_paths() -> crate::order_intake::queue::QueuePaths {
     let map = parse();
     let lane = |name: &str| {
@@ -5182,6 +5223,13 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         // The three Medical/Quarantine airlocks and the crew standing spot,
         // each a doorway's width of floor that has to stay clear.
+        #[cfg(feature = "trenchbroom")]
+        Bounds {
+            min_x: crate::lab::MEDBAY_DROP.x - 0.5,
+            max_x: crate::lab::MEDBAY_DROP.x + 0.5,
+            min_z: crate::lab::MEDBAY_DROP.z - 0.5,
+            max_z: crate::lab::MEDBAY_DROP.z + 0.5,
+        },
         Bounds {
             min_x: -28.0,
             max_x: -26.0,

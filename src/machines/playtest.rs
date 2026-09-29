@@ -5,7 +5,7 @@ use crate::{
     net::LaunchMode,
     player::LocalPlayer,
 };
-use bevy::render::view::screenshot::{save_to_disk, Screenshot};
+use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 
 #[derive(Component, Clone, Serialize, Deserialize, MapEntities)]
 struct Fixture {
@@ -569,11 +569,13 @@ fn drive(world: &mut World) {
                     .map(|(entity, _)| entity)
                 {
                     f.report = Some(report);
-                    assert!(world
-                        .get::<AnalysisReport>(report)
-                        .unwrap()
-                        .read()
-                        .contains("Bicaridine"));
+                    assert!(
+                        world
+                            .get::<AnalysisReport>(report)
+                            .unwrap()
+                            .read()
+                            .contains("Bicaridine")
+                    );
                     transition(world, entity, &mut f, 8, elapsed);
                 }
             }

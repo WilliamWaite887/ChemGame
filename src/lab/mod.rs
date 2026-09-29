@@ -346,8 +346,11 @@ pub const COUNTER_DROP_Z: f32 = 4.6;
 /// machines along the north wall.
 pub const SPAWN_SPOT: Vec3 = Vec3::new(0.0, 0.0, 0.0);
 
-/// Where medical leave a chemist they had to carry out — just inside the crew
-/// door, off to one side so they do not wake up inside the counter.
+/// Clear central aisle in Quarantine, the recovery room behind Medical.
+#[cfg(feature = "trenchbroom")]
+pub const MEDBAY_DROP: Vec3 = Vec3::new(-27.0, 0.0, -6.0);
+/// The compact fallback lab has no Medical wing; retain its safe recovery spot.
+#[cfg(not(feature = "trenchbroom"))]
 pub const MEDBAY_DROP: Vec3 = Vec3::new(DOOR_MIN_X - 0.6, 0.0, 6.3);
 
 /// A rectangular floor area, in world XZ. The suite is the union of these.
@@ -2740,6 +2743,7 @@ mod tests {
         let lobby = &ROOMS[LOBBY];
         for (what, spot) in [
             ("the counter queue", COUNTER_SPOT),
+            #[cfg(not(feature = "trenchbroom"))]
             ("the medbay drop", MEDBAY_DROP),
             // The produce courier unloads a lane over from the order queue.
             ("the courier lane", COUNTER_SPOT - Vec3::X * 1.1),

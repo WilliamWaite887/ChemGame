@@ -35,6 +35,20 @@ if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
     throw "No $Antagonist log at $source. Run an updated game build with that antagonist first."
 }
 
+# Expansion logs name the save they actually recorded. Check it before
+# creating an archive so notes from one run cannot be attached to another.
+if ($Antagonist -ne 'Cult') {
+    $header = Get-Content -LiteralPath $source -TotalCount 1
+    if ($header -notmatch '\|\s*slot=(.*?)\s*===') {
+        throw "$Antagonist log has no readable save slot in its header: $source"
+    }
+    $loggedSlot = $Matches[1].Trim()
+    if ($SaveSlot -and $SaveSlot -ne $loggedSlot) {
+        throw "Requested save slot '$SaveSlot' does not match the $Antagonist log's slot '$loggedSlot'. Collect the correct run before starting another."
+    }
+    if (-not $SaveSlot) { $SaveSlot = $loggedSlot }
+}
+
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $destinationRoot = if ($OutputDirectory) {
     $OutputDirectory

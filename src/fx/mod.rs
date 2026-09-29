@@ -453,8 +453,6 @@ fn apply_camera_fx(
     let hastened = blood.0.status(StatusKind::Hastened).intensity;
     let perception = blood.0.perception_distortion();
     let instability = blood.0.motor_instability();
-    let incapacitated = blood.0.incapacitated();
-    let appears_dead = blood.0.appears_dead();
     let (motor_warning, stumble) = stumble_cadence(t, instability);
 
     let mut rng = rand::rng();
@@ -495,13 +493,8 @@ fn apply_camera_fx(
             transform.rotate_local_z(stumble * 0.055 * strength);
         }
 
-        // Chemical unconsciousness lowers and rolls the point of view. The
-        // strongest tier is unmistakably apparent-death presentation, while
-        // the authoritative body remains alive and can recover.
-        if incapacitated {
-            transform.translation.y -= 0.55;
-            transform.rotate_local_z(if appears_dead { 1.15 } else { 0.16 });
-        }
+        // `follow_chemist` now owns the continuous fall for both chemical
+        // unconsciousness and damage collapse; do not lower the camera twice.
 
         // Sluggish narrows the view (tunnel vision, heavy legs); hastened
         // widens it (fisheye speed). They already cancel on walk speed

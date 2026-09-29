@@ -219,6 +219,9 @@ pub struct RadioEntry {
     /// the PA is for. The two priorities that outrank an announcement already
     /// carry a cue of their own and do not want a second one in front of it.
     pub announcement: bool,
+    /// Local action feedback that should stay readable without a radio cue.
+    #[serde(default)]
+    pub silent: bool,
 }
 
 impl RadioEntry {
@@ -231,6 +234,7 @@ impl RadioEntry {
             tone: RadioTone::Neutral,
             priority: RadioPriority::Routine,
             announcement: false,
+            silent: false,
         }
     }
 
@@ -246,6 +250,11 @@ impl RadioEntry {
 
     pub fn positive(self) -> Self {
         self.tone(RadioTone::Positive)
+    }
+
+    pub fn silent(mut self) -> Self {
+        self.silent = true;
+        self
     }
 
     pub fn negative(self) -> Self {
@@ -610,6 +619,13 @@ fn apply_radio(mut log: ResMut<RadioLog>, mut incoming: MessageReader<RadioSync>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_radio_entries_default_to_audible() {
+        let old = "(sequence:0,channel:Lab,speaker:None,text:\"old report\",tone:Neutral,priority:Routine,announcement:false)";
+        let entry: RadioEntry = ron::from_str(old).unwrap();
+        assert!(!entry.silent);
+    }
 
     #[test]
     fn the_log_keeps_only_the_most_recent_lines() {

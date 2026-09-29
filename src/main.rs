@@ -59,6 +59,7 @@ mod radio;
 #[cfg(feature = "packed-assets")]
 mod release_assets;
 mod rogue_security;
+mod rogue_ai;
 mod saboteur;
 mod saves;
 mod security;
@@ -273,7 +274,7 @@ fn main() {
             // arms off, and after `hazards`-adjacent threads since a siege
             // vents through the ordinary smoke pipeline.
             // The first replacement arc; gated on a module-owned Spy campaign.
-            (showdown::ShowdownPlugin, spy::SpyPlugin, blob::BlobPlugin),
+            (showdown::ShowdownPlugin, spy::SpyPlugin, blob::BlobPlugin, rogue_ai::RogueAiPlugin),
             // Whole-session text log beside `saves/` (gamelog.txt).
             game_log::GameLogPlugin,
             // Hostile pursuit, shared by the showdown and the Cult.

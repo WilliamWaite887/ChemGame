@@ -1839,7 +1839,8 @@ fn handle_agitate(
 ///   makes from a beaker on the bench. The syringe may be in either hand; the
 ///   *other* one is the source, so it works whichever way round you picked
 ///   them up.
-/// - **Beaker + beaker** — starts an agitation run in your hands, the same
+/// - **Beaker + beaker** — pours into the other hand, including hazardous
+///   reactions. A staged recipe starts an agitation run in your hands, the same
 ///   provenance-checked combination a Mixing Chamber performs. Nothing else
 ///   here knows it is not a machine: `AgitationRun` names its destination by
 ///   entity and `tick_reactions` queries it unfiltered, so a held beaker steps
@@ -1853,6 +1854,7 @@ fn handle_agitate(
 fn handle_combine_hands(
     mut commands: Commands,
     db: Res<ChemDb>,
+    mut fired: MessageWriter<ReactionsFired>,
     mut requests: MessageReader<FromClient<CombineHandsRequested>>,
     chemists: Query<(Entity, &Chemist)>,
     bodies: Query<&crate::body::Body>,
@@ -1958,18 +1960,50 @@ fn handle_combine_hands(
             continue;
         }
         let Ok(
-            [(_, mut source_container, source_reacting), (_, mut destination_container, destination_reacting)],
+            [
+                (_, mut source_container, source_reacting),
+                (_, mut destination_container, destination_reacting),
+            ],
         ) = containers.get_many_mut([tool, other])
         else {
             continue;
         };
-        // Same rule as the Mixing Chamber: never splice a second process into
-        // a batch that already has its own accumulated report.
-        if source_reacting
-            || destination_reacting
-            || chem_sim::is_reacting(&source_container.solution, &db.reactions)
-            || chem_sim::is_reacting(&destination_container.solution, &db.reactions)
-        {
+        // Ordinary pouring needs no staged recipe and retains all reaction
+        // effects, including explosions, through the normal hazard pipeline.
+        let activation = db
+            .reactions
+            .activate_agitation(&source_container.solution, &destination_container.solution);
+        let can_agitate = !activation.is_empty()
+            && !source_reacting
+            && !destination_reacting
+            && !chem_sim::is_reacting(&source_container.solution, &db.reactions)
+            && !chem_sim::is_reacting(&destination_container.solution, &db.reactions)
+            && destination_container.solution.available_volume()
+                >= source_container.solution.total_volume();
+        if !can_agitate {
+            let amount = source_container
+                .solution
+                .total_volume()
+                .min(destination_container.solution.available_volume());
+            if !amount.is_positive() {
+                continue;
+            }
+            let (mut moved, source_report) =
+                source_container.mutate(&db, |solution| solution.split(amount));
+            let (_, report) = destination_container.mutate(&db, |solution| {
+                let before = solution.total_volume().as_f32();
+                let added = moved.total_volume().as_f32();
+                solution.temperature.0 = (solution.temperature.0 * before
+                    + moved.temperature.0 * added)
+                    / (before + added);
+                let volume = moved.total_volume();
+                let _ = moved.transfer_to(solution, volume);
+            });
+            for (entity, report) in [(tool, source_report), (other, report)] {
+                if let Some(message) = ReactionsFired::from_report(entity, &report) {
+                    fired.write(message);
+                }
+            }
             continue;
         }
         let source_volume = source_container.solution.total_volume();
@@ -1981,12 +2015,6 @@ fn handle_combine_hands(
         }
         // The provenance check, unchanged: the two sides must have been in
         // separate containers immediately before they met.
-        let activation = db
-            .reactions
-            .activate_agitation(&source_container.solution, &destination_container.solution);
-        if activation.is_empty() {
-            continue;
-        }
         let combined_temperature = Kelvin(
             (source_container.solution.temperature.0 * source_volume.as_f32()
                 + destination_container.solution.temperature.0 * destination_volume.as_f32())
@@ -6474,7 +6502,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pouring_one_beaker_into_another_is_still_not_a_shortcut() {
+    fn ordinary_hand_pouring_transfers_without_starting_agitation() {
         // The provenance rule is the whole point of an agitated recipe. Two
         // beakers that make nothing when combined must not start a run, or
         // right click becomes a way to launder any mixture into a staged one.
@@ -6494,9 +6522,62 @@ pub(crate) mod tests {
         );
         assert_eq!(
             volume_of(&app, other, "water"),
-            Units::whole(5),
-            "and no liquid moves either — a refused combination is harmless"
+            Units::whole(10),
+            "ordinary liquids transfer without requiring an agitation recipe"
         );
+    }
+
+    #[test]
+    fn hand_pouring_emits_explosive_reactions_at_the_receiving_beaker() {
+        let mut app = test_app();
+        let (client, player, source, destination) = both_hands(
+            &mut app,
+            Hand::Left,
+            (ContainerKind::Beaker, &[("penthrite", 5)]),
+            (ContainerKind::Beaker, &[("epinephrine", 5)]),
+        );
+        combine(&mut app, client);
+        assert_eq!(volume_of(&app, source, "penthrite"), Units::ZERO);
+        assert!(app.world().get::<AgitationRun>(player).is_none());
+        let reports = app.world().resource::<Messages<ReactionsFired>>();
+        let mut cursor = reports.get_cursor();
+        assert!(
+            cursor.read(reports).any(|report| {
+                report.container == destination && report.effects.iter().any(|effect|
+                matches!(effect, chem_sim::ReactionEffect::Explosion(power) if *power > 0.0))
+            }),
+            "the hazard system must receive the explosive reaction"
+        );
+        assert!(volume_of(&app, destination, "ash").is_positive());
+    }
+
+    #[test]
+    fn hand_pouring_fills_available_space_and_keeps_the_remainder() {
+        let mut app = test_app();
+        let (client, _, source, destination) = both_hands(
+            &mut app,
+            Hand::Right,
+            (ContainerKind::Beaker, &[("water", 20)]),
+            (ContainerKind::Beaker, &[]),
+        );
+        let capacity = app
+            .world()
+            .get::<Container>(destination)
+            .unwrap()
+            .solution
+            .available_volume();
+        let water = app.world().resource::<ChemDb>().reagent("water");
+        let _ = app
+            .world_mut()
+            .get_mut::<Container>(destination)
+            .unwrap()
+            .solution
+            .add(water, capacity - Units::whole(5));
+        combine(&mut app, client);
+        assert_eq!(volume_of(&app, source, "water"), Units::whole(15));
+        assert_eq!(volume_of(&app, destination, "water"), capacity);
+        combine(&mut app, client);
+        assert_eq!(volume_of(&app, source, "water"), Units::whole(15));
     }
 
     #[test]

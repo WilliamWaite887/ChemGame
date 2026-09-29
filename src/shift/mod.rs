@@ -1513,6 +1513,8 @@ struct ProgressSave {
     /// Authority-owned Blob graph and timers, rebuilt into world sites on load.
     #[serde(default)]
     blob_progress: crate::blob::BlobProgress,
+    #[serde(default)]
+    ai_progress: crate::rogue_ai::AiProgress,
     /// Who on the station has a habit. A career fact like the rest of this
     /// file: an addict is a person who remembers you, and forgetting them
     /// between sessions would quietly delete the only reason dealing pays.
@@ -1836,6 +1838,9 @@ fn load_progress(
     if let Some(blob) = covert.blob.as_mut() {
         **blob = save.blob_progress.clone();
     }
+    if let Some(ai) = covert.ai.as_mut() {
+        **ai = save.ai_progress.clone();
+    }
     if let Some(progress) = covert.progress.as_mut() {
         progress.refusals = save.botanist_refusals;
         progress.supplied = save.botanist_supplied;
@@ -1929,6 +1934,7 @@ pub struct CovertPersistence<'w> {
     /// The Spy's private operation. Same ceiling; a reload must not refill it.
     pub spy: Option<ResMut<'w, crate::spy::SpyState>>,
     pub blob: Option<ResMut<'w, crate::blob::BlobProgress>>,
+    pub ai: Option<ResMut<'w, crate::rogue_ai::AiProgress>>,
 }
 
 /// Maps a holder entity to the crew name custody is saved under, and back.
@@ -2020,6 +2026,7 @@ fn persist_progress(
             .map(|p| p.reported.clone())
             .unwrap_or_default(),
         blob_progress: covert.blob.as_ref().map(|blob| (**blob).clone()).unwrap_or_default(),
+        ai_progress: covert.ai.as_ref().map(|ai| (**ai).clone()).unwrap_or_default(),
         addictions: addictions.clone(),
         estranged: estranged.map(|e| e.0.clone()).unwrap_or_default(),
         defeated_count: shift.defeated_count,

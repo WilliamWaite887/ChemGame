@@ -157,6 +157,31 @@ fn blob_status(blob: Option<&crate::blob::BlobProgress>, campaign: u64) -> Optio
     ))
 }
 
+fn ai_status(ai: Option<&crate::rogue_ai::AiProgress>, campaign: u64) -> Option<String> {
+    let ai = ai?;
+    if ai.campaign?.0 != campaign {
+        return None;
+    }
+    let phase = |attack: crate::rogue_ai::AttackPhase| match attack {
+        crate::rogue_ai::AttackPhase::Cooldown { .. } => "cooldown",
+        crate::rogue_ai::AttackPhase::Warning { .. } => "warning",
+        crate::rogue_ai::AttackPhase::Recovery { .. } => "recovery",
+    };
+    Some(format!(
+        "relays={:?} damage={} isolated={} warned={} chemical={}/{} melee={}/{} attacks=[{},{}]",
+        ai.relays,
+        ai.damage,
+        ai.isolated,
+        ai.warned,
+        ai.effective_doses,
+        ai.chemical_attempts,
+        ai.effective_hits,
+        ai.melee_attempts,
+        phase(ai.attacks[0]),
+        phase(ai.attacks[1]),
+    ))
+}
+
 fn log_antag(
     time: Res<Time>,
     mut log: ResMut<AntagLog>,
@@ -166,6 +191,7 @@ fn log_antag(
     stability: Option<Res<crate::instability::Instability>>,
     spy: Option<Res<crate::spy::SpyState>>,
     blob: Option<Res<crate::blob::BlobProgress>>,
+    ai: Option<Res<crate::rogue_ai::AiProgress>>,
 ) {
     let Some(campaign) = campaign else { return };
     if campaign.antag == AntagId::Cult {
@@ -178,6 +204,7 @@ fn log_antag(
     let operation = match campaign.antag {
         AntagId::Spy if campaign.module_owned() => spy_status(spy.as_deref(), campaign.id.0),
         AntagId::Blob if campaign.module_owned() => blob_status(blob.as_deref(), campaign.id.0),
+        AntagId::Ai if campaign.module_owned() => ai_status(ai.as_deref(), campaign.id.0),
         _ => None,
     };
     let seen = Seen {
@@ -234,13 +261,23 @@ fn log_antag(
             )
         })
         .unwrap_or_default();
+    let ai_clocks = ai
+        .as_deref()
+        .filter(|ai| ai.campaign == Some(campaign.id))
+        .map(|ai| {
+            format!(
+                " sync_left={:.1}s disruption_left={:.1}s",
+                ai.sync_left, ai.disruption_left
+            )
+        })
+        .unwrap_or_default();
     log.write(&format!(
         "SNAP t={now:.1}s | {:?} {:?} {:?} campaign #{} | stability {} | plot {} reveal {:?} outcome {:?} | shop {} | {}{}",
         campaign.antag, campaign.mode, campaign.lifecycle, campaign.id.0,
         stability.as_deref().map_or("?".to_string(), |s| format!("{:.0} {:?}", s.value, s.band)),
         campaign.plot, campaign.reveal, campaign.outcome,
         if shift.as_deref().is_some_and(|s| s.accepting_orders) { "OPEN" } else { "CLOSED" },
-        seen.operation.as_deref().unwrap_or("operation=legacy/unimplemented"), format!("{spy_work}{blob_clocks}"),
+        seen.operation.as_deref().unwrap_or("operation=legacy/unimplemented"), format!("{spy_work}{blob_clocks}{ai_clocks}"),
     ));
 }
 

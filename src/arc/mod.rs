@@ -272,7 +272,7 @@ pub enum ArcLifecycle {
 /// Replacement arcs that exist but have not passed their playtest gate. Only
 /// the debug antagonist test save can force one; random selection still gets
 /// the legacy arc.
-const REPLACEMENTS_IN_DEVELOPMENT: &[AntagId] = &[];
+const REPLACEMENTS_IN_DEVELOPMENT: &[AntagId] = &[AntagId::Ai];
 
 /// Replacement arcs accepted for ordinary chemist careers.
 const REPLACEMENTS_READY: &[AntagId] = &[AntagId::Spy, AntagId::Blob];
@@ -2468,6 +2468,23 @@ mod tests {
         assert_eq!(lifecycle_for(AntagId::Blob, Mode::Chemist, true), ArcLifecycle::Module);
         assert_eq!(lifecycle_for(AntagId::Blob, Mode::Chemist, false), ArcLifecycle::Module);
         assert_eq!(lifecycle_for(AntagId::Blob, Mode::Antagonist, true), ArcLifecycle::Legacy);
+    }
+
+    #[test]
+    fn rogue_ai_replacement_is_forced_test_only() {
+        assert_eq!(
+            lifecycle_for(AntagId::Ai, Mode::Chemist, true),
+            ArcLifecycle::Module
+        );
+        assert_eq!(
+            lifecycle_for(AntagId::Ai, Mode::Chemist, false),
+            ArcLifecycle::Legacy
+        );
+        assert_eq!(
+            lifecycle_for(AntagId::Ai, Mode::Antagonist, true),
+            ArcLifecycle::Legacy
+        );
+        assert!(!RELEASE_ROSTER.contains(&AntagId::Ai));
     }
 
     #[test]

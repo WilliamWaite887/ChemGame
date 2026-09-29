@@ -12,7 +12,7 @@ use crate::arc::{AntagId, ArcOutcome, Campaign, CampaignId};
 use crate::audio::{EmitWorldSfx, Sfx};
 use crate::body::{ApplyHeldRequested, Body};
 use crate::chem_data::ChemDb;
-use crate::containers::{item_in_hand, Container, ContainerKind, InventorySlot};
+use crate::containers::{Container, ContainerKind, InventorySlot, item_in_hand};
 use crate::door::Door;
 use crate::hazards::{HazardFelt, HazardKind};
 use crate::interaction::{InteractRequested, Interactable};
@@ -56,7 +56,13 @@ impl Plugin for BlobPlugin {
                 apply_infestation
                     .run_if(crate::net::is_authority)
                     .run_if(resource_exists::<MapReady>),
-                (dress_sites, animate_sites, animate_trace_pieces).chain(),
+                (
+                    dress_sites,
+                    animate_sites,
+                    animate_trace_pieces,
+                    animate_rupture_marks,
+                )
+                    .chain(),
             )
                 .run_if(in_state(crate::AppState::Playing))
                 .run_if(crate::session::career_session),
@@ -114,7 +120,8 @@ pub struct SiteDef {
 
 impl SiteDef {
     fn placed(&self, at: Vec3) -> Transform {
-        Transform::from_translation(at).with_rotation(Quat::from_rotation_y(self.facing.to_radians()))
+        Transform::from_translation(at)
+            .with_rotation(Quat::from_rotation_y(self.facing.to_radians()))
     }
 }
 
@@ -602,6 +609,8 @@ pub struct BlobSite {
     pub role: SiteRole,
     pub mount: SiteMount,
     pub stage: BlobVisualStage,
+    /// Durable structural wounds shown by pixel-painted marks on the surface.
+    pub rupture: u8,
     pub warning: bool,
     /// Coarse public art density, not a per-frame age replication stream.
     pub spread: u8,
@@ -626,6 +635,23 @@ fn grown(stage: SiteStage, bud_seconds: f32) -> u8 {
 
 impl BlobSite {
     fn label(self) -> &'static str {
+        if self.rupture > 0
+            && !matches!(
+                self.stage,
+                BlobVisualStage::Spent | BlobVisualStage::Withering
+            )
+            && matches!(
+                self.role,
+                SiteRole::Core | SiteRole::Joint | SiteRole::Supply
+            )
+        {
+            return match (self.role, self.stage) {
+                (SiteRole::Core, BlobVisualStage::Open) => "Scarred heaving mass, skin peeled back",
+                (SiteRole::Core, _) => "Scarred heaving mass",
+                (_, BlobVisualStage::Open) => "Torn knot of growth, skin peeled back",
+                _ => "Scarred knot of growth",
+            };
+        }
         match (self.role, self.stage) {
             (_, BlobVisualStage::Dormant | BlobVisualStage::Spent) => "Dry, grey residue",
             (_, BlobVisualStage::Budding) => "Swelling growth",
@@ -693,12 +719,20 @@ fn inspect_sites(
         }
         let description = match (site.role, site.stage) {
             (_, BlobVisualStage::Dormant) => "Dull, dry tissue. Nothing is moving in it yet.",
-            (_, BlobVisualStage::Spent | BlobVisualStage::Withering) => "Grey and brittle. Whatever fed it has stopped.",
-            (SiteRole::Surface, _) => "A thin skin of growth, barely rooted. It shrinks from anything that smells of cleaning fluid.",
-            (_, BlobVisualStage::Open) => "The rubbery skin has shrunk back. Underneath, something soft is pumping.",
-            _ => "A thick knot under a rubbery skin, pumping something along the vein. It shrinks from anything that smells of cleaning fluid.",
+            (_, BlobVisualStage::Spent | BlobVisualStage::Withering) => {
+                "Grey and brittle. Whatever fed it has stopped."
+            }
+            (SiteRole::Surface, _) => {
+                "A thin skin of growth, barely rooted. It shrinks from anything that smells of cleaning fluid."
+            }
+            (_, BlobVisualStage::Open) => {
+                "The rubbery skin has shrunk back. Underneath, something soft is pumping."
+            }
+            _ => {
+                "A thick knot under a rubbery skin, pumping something along the vein. It shrinks from anything that smells of cleaning fluid."
+            }
         };
-        radio.push(RadioEntry::new(RadioChannel::Lab, description));
+        radio.push(RadioEntry::new(RadioChannel::Lab, description).silent());
     }
 }
 
@@ -792,13 +826,13 @@ fn apply_chemistry(
                     RadioChannel::Lab,
                     "The skin shrinks back from the splash, baring something soft underneath.",
                 )
-                .positive(),
+                .positive()
+                .silent(),
             );
         } else {
-            radio.push(RadioEntry::new(
-                RadioChannel::Lab,
-                "The growth barely notices that.",
-            ));
+            radio.push(
+                RadioEntry::new(RadioChannel::Lab, "The growth barely notices that.").silent(),
+            );
         }
     }
 }
@@ -843,7 +877,8 @@ fn receive_strikes(
                         "It tears, but it's still pumping."
                     },
                 )
-                .positive(),
+                .positive()
+                .silent(),
             );
         } else if matches!(
             site.role,
@@ -852,10 +887,13 @@ fn receive_strikes(
             run.sites[index].stage,
             SiteStage::Spent | SiteStage::Withering { .. }
         ) {
-            radio.push(RadioEntry::new(
-                RadioChannel::Lab,
-                "The blow sinks into the rubbery skin and does nothing.",
-            ));
+            radio.push(
+                RadioEntry::new(
+                    RadioChannel::Lab,
+                    "The blow sinks into the rubbery skin and does nothing.",
+                )
+                .silent(),
+            );
         }
     }
 }
@@ -1035,7 +1073,7 @@ fn report_sightings(
     solids: Query<(&Transform, &Solid)>,
     mut clock: Local<f32>,
 ) {
-    use crate::arc::discovery::{crew_sighting, report, where_seen, SIGHT_METRES};
+    use crate::arc::discovery::{SIGHT_METRES, crew_sighting, report, where_seen};
     *clock += time.delta_secs();
     if *clock < SIGHTING_SECONDS || campaign.outcome.is_some() {
         return;
@@ -1297,6 +1335,7 @@ fn sync_world(
             role: def.role,
             mount: def.mount,
             stage: run.sites[index].stage.into(),
+            rupture: run.sites[index].rupture,
             warning: def.role == SiteRole::Core && run.core_warned,
             spread: spread_tier(run.sites[index].established_seconds),
             grown: grown(run.sites[index].stage, script.0.bud_seconds),
@@ -1363,6 +1402,16 @@ struct BlobTracePiece {
     base: Transform,
     stage: BlobVisualStage,
     age: f32,
+}
+
+#[derive(Component)]
+struct BlobRuptureMark {
+    /// The first wound is visible after one hit, the second after two.
+    hit: u8,
+    opacity: f32,
+    stage: BlobVisualStage,
+    age: f32,
+    fading_from: f32,
 }
 
 fn spread_tier(age: f32) -> u8 {
@@ -1670,6 +1719,49 @@ fn dress_sites(
             },
             ChildOf(entity),
         ));
+        // Keep structural damage in the same pixel-painted surface language
+        // as the surrounding infestation. The marks are local to this site,
+        // persist when its sheath regrows, and fade with the supplied tissue.
+        if matches!(
+            site.role,
+            SiteRole::Core | SiteRole::Joint | SiteRole::Supply
+        ) {
+            let marks = if site.role == SiteRole::Core { 2 } else { 1 };
+            let normal = scene_transform.rotation * Vec3::Y;
+            for hit in 1..=marks {
+                let mut material = materials
+                    .get(&assets.pool_materials[1])
+                    .expect("Blob pool material")
+                    .clone();
+                material.base_color = Color::srgba(0.72, 0.79, 0.52, 0.0);
+                let material = materials.add(material);
+                let side = if hit == 1 { -0.43 } else { 0.43 };
+                let base = Transform::from_translation(
+                    scene_transform.translation
+                        + scene_transform.rotation * Vec3::X * side
+                        + normal * 0.014,
+                )
+                .with_rotation(
+                    scene_transform.rotation * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                )
+                .with_scale(Vec3::new(0.18, 0.18, 1.0));
+                commands.spawn((
+                    Name::new(format!("Blob structural wound {hit}")),
+                    BlobRuptureMark {
+                        hit,
+                        opacity: 0.0,
+                        stage: site.stage,
+                        age: 0.0,
+                        fading_from: 0.0,
+                    },
+                    Mesh3d(assets.pool_mesh.clone()),
+                    MeshMaterial3d(material),
+                    base,
+                    Visibility::Hidden,
+                    ChildOf(entity),
+                ));
+            }
+        }
         // Pools are pixel art on the station surface, not extra 3D masses.
         {
             let normal = scene_transform.rotation * Vec3::Y;
@@ -1742,9 +1834,12 @@ fn dress_sites(
                 // and never shrinks with spread.
                 {
                     let length = (cell * 1.35).min(distance);
-                    let along = ((tile as f32 + 0.5) * cell).clamp(length * 0.5, distance - length * 0.5);
+                    let along =
+                        ((tile as f32 + 0.5) * cell).clamp(length * 0.5, distance - length * 0.5);
                     let base = Transform::from_translation(
-                        inverse * (part.from + tangent * along + part.normal * 0.009 - root.translation),
+                        inverse
+                            * (part.from + tangent * along + part.normal * 0.009
+                                - root.translation),
                     )
                     .with_rotation(rotation)
                     .with_scale(Vec3::new(length, 0.5 / 1.6, 1.0));
@@ -1762,9 +1857,15 @@ fn dress_sites(
                             age: 0.0,
                         },
                         Mesh3d(assets.trace_mesh.clone()),
-                        MeshMaterial3d(trace_materials[(usize::from(site.index) + tile) % 4].clone()),
+                        MeshMaterial3d(
+                            trace_materials[(usize::from(site.index) + tile) % 4].clone(),
+                        ),
                         base,
-                        if hidden { Visibility::Hidden } else { Visibility::Inherited },
+                        if hidden {
+                            Visibility::Hidden
+                        } else {
+                            Visibility::Inherited
+                        },
                         ChildOf(entity),
                     ));
                 }
@@ -1949,6 +2050,58 @@ fn animate_trace_pieces(
     }
 }
 
+/// Small painted wounds communicate committed melee progress at the target.
+/// Like the main traces, these are client-side children of replicated state.
+fn animate_rupture_marks(
+    time: Res<Time>,
+    sites: Query<&BlobSite>,
+    mut marks: Query<(
+        &ChildOf,
+        &mut BlobRuptureMark,
+        &MeshMaterial3d<StandardMaterial>,
+        &mut Visibility,
+    )>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let dt = time.delta_secs().clamp(0.0, 0.1);
+    for (parent, mut mark, material, mut visibility) in &mut marks {
+        let Ok(site) = sites.get(parent.parent()) else {
+            continue;
+        };
+        let dying = matches!(
+            site.stage,
+            BlobVisualStage::Withering | BlobVisualStage::Spent
+        );
+        if mark.stage != site.stage {
+            let was_dying = matches!(
+                mark.stage,
+                BlobVisualStage::Withering | BlobVisualStage::Spent
+            );
+            if dying && !was_dying {
+                mark.age = 0.0;
+                mark.fading_from = mark.opacity;
+            }
+            mark.stage = site.stage;
+        }
+        mark.opacity = if dying {
+            mark.age += dt;
+            mark.fading_from * (1.0 - mark.age / 8.0).max(0.0)
+        } else if site.stage != BlobVisualStage::Dormant && site.rupture >= mark.hit {
+            (mark.opacity + dt * 4.0).min(0.86)
+        } else {
+            (mark.opacity - dt * 4.0).max(0.0)
+        };
+        if let Some(mut surface) = materials.get_mut(&material.0) {
+            surface.base_color.set_alpha(mark.opacity);
+        }
+        *visibility = if mark.opacity > 0.01 {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+    }
+}
+
 /// Client-side tissue motion only. The parent BlobSite remains the stationary,
 /// replicated authority target for interaction, chemistry, and melee validation.
 fn animate_sites(
@@ -2078,6 +2231,7 @@ mod tests {
                     role: SiteRole::Core,
                     mount: SiteMount::Floor,
                     stage: BlobVisualStage::Active,
+                    rupture: 0,
                     warning: false,
                     spread: 3,
                     grown: GROWN,
@@ -2180,6 +2334,97 @@ mod tests {
                 .alpha(),
             1.0,
             "healthy tissue retains its own material opacity"
+        );
+    }
+
+    #[test]
+    fn painted_rupture_survives_sheath_recovery_and_fades_when_branch_dies() {
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default())
+            .init_resource::<Assets<StandardMaterial>>()
+            .add_systems(Update, animate_rupture_marks);
+        let site = app
+            .world_mut()
+            .spawn(BlobSite {
+                campaign: 1,
+                index: 0,
+                parent: None,
+                role: SiteRole::Joint,
+                mount: SiteMount::Floor,
+                stage: BlobVisualStage::Active,
+                rupture: 0,
+                warning: false,
+                spread: 0,
+                grown: GROWN,
+            })
+            .id();
+        let material = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial {
+                base_color: Color::srgba(0.72, 0.79, 0.52, 0.0),
+                alpha_mode: AlphaMode::Blend,
+                ..default()
+            });
+        let mark = app
+            .world_mut()
+            .spawn((
+                ChildOf(site),
+                BlobRuptureMark {
+                    hit: 1,
+                    opacity: 0.0,
+                    stage: BlobVisualStage::Active,
+                    age: 0.0,
+                    fading_from: 0.0,
+                },
+                MeshMaterial3d(material.clone()),
+                Visibility::Hidden,
+            ))
+            .id();
+        let tick = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(100));
+            app.update();
+        };
+        tick(&mut app);
+        assert_eq!(
+            *app.world().get::<Visibility>(mark).unwrap(),
+            Visibility::Hidden
+        );
+        app.world_mut().get_mut::<BlobSite>(site).unwrap().rupture = 1;
+        for _ in 0..3 {
+            tick(&mut app);
+        }
+        let visible = app
+            .world()
+            .resource::<Assets<StandardMaterial>>()
+            .get(&material)
+            .unwrap()
+            .base_color
+            .alpha();
+        assert!(visible > 0.8);
+        app.world_mut().get_mut::<BlobSite>(site).unwrap().stage = BlobVisualStage::Recovering;
+        tick(&mut app);
+        assert_eq!(
+            *app.world().get::<Visibility>(mark).unwrap(),
+            Visibility::Inherited
+        );
+        app.world_mut().get_mut::<BlobSite>(site).unwrap().stage = BlobVisualStage::Withering;
+        for _ in 0..40 {
+            tick(&mut app);
+        }
+        let halfway = app.world().get::<BlobRuptureMark>(mark).unwrap().opacity;
+        assert!(halfway > 0.4 && halfway < 0.45);
+        app.world_mut().get_mut::<BlobSite>(site).unwrap().stage = BlobVisualStage::Spent;
+        tick(&mut app);
+        assert!(app.world().get::<BlobRuptureMark>(mark).unwrap().opacity < halfway);
+        for _ in 0..40 {
+            tick(&mut app);
+        }
+        assert_eq!(
+            *app.world().get::<Visibility>(mark).unwrap(),
+            Visibility::Hidden
         );
     }
 
@@ -2412,10 +2657,11 @@ mod tests {
             SiteStage::Withering { .. } | SiteStage::Spent | SiteStage::Dormant
         )));
         run.tick(&script, script.wither_seconds);
-        assert!(run
-            .sites
-            .iter()
-            .all(|site| matches!(site.stage, SiteStage::Spent | SiteStage::Dormant)));
+        assert!(
+            run.sites
+                .iter()
+                .all(|site| matches!(site.stage, SiteStage::Spent | SiteStage::Dormant))
+        );
     }
 
     #[test]
@@ -2680,14 +2926,15 @@ mod tests {
                 .is_positive(),
             "full coverage hurts whoever works beside it"
         );
-        assert!(!app
-            .world()
-            .get::<Body>(far)
-            .unwrap()
-            .0
-            .damage
-            .toxin
-            .is_positive());
+        assert!(
+            !app.world()
+                .get::<Body>(far)
+                .unwrap()
+                .0
+                .damage
+                .toxin
+                .is_positive()
+        );
     }
 
     /// Wall and ceiling markers sit metres above the floor. A worker on the
@@ -2720,7 +2967,11 @@ mod tests {
             ))
             .id();
         // Several ticks: exposure is a roll against coverage share.
-        let injury = app.world().resource::<Script>().0.infestation_injury_seconds;
+        let injury = app
+            .world()
+            .resource::<Script>()
+            .0
+            .infestation_injury_seconds;
         for _ in 0..8 {
             step(&mut app, injury + 0.5);
         }

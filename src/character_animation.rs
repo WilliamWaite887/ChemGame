@@ -577,7 +577,7 @@ fn noise(seed: u64, salt: u64) -> f32 {
 
 /// How far over the body is `age` seconds in (0 upright, 1 down, accelerating
 /// like a fall), and how high it is bouncing off whatever it landed on.
-fn fall_curve(age: f32) -> (f32, f32) {
+pub(crate) fn fall_curve(age: f32) -> (f32, f32) {
     let fall = (age / FALL_SECS).min(1.0);
     let after = (age - FALL_SECS).max(0.0);
     let bounce = if age >= FALL_SECS {

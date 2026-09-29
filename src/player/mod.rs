@@ -28,6 +28,7 @@ use crate::net::{is_authority, AccountId, ConnectedAccount, LocalAccount};
 use crate::AppState;
 
 pub(crate) mod viewmodel;
+mod collapse;
 
 pub const EYE_HEIGHT: f32 = 1.7;
 
@@ -237,6 +238,7 @@ const RECONNECT_GRACE_SECONDS: f32 = 60.0;
 
 /// The camera. Not parented to the body, so head movement stays local.
 #[derive(Component)]
+#[require(collapse::CollapseView)]
 pub struct PlayerCamera {
     pub chemist: Entity,
 }
@@ -842,7 +844,10 @@ fn mouse_look(
     time: Res<Time>,
     cursor: Single<&CursorOptions>,
     settings: Res<crate::settings::Settings>,
-    mut players: Query<(&mut Look, &InteractionMode), With<LocalPlayer>>,
+    mut players: Query<
+        (&mut Look, &InteractionMode, Option<&Body>, Option<&Bloodstream>),
+        With<LocalPlayer>,
+    >,
 ) {
     let raw_delta: Vec2 = motion.read().map(|m| m.delta).sum();
     let mouse_delta = if cursor.grab_mode == CursorGrabMode::None {
@@ -860,8 +865,11 @@ fn mouse_look(
     if delta == Vec2::ZERO {
         return;
     }
-    for (mut look, mode) in &mut players {
-        if !mode.is_roaming() {
+    for (mut look, mode, body, blood) in &mut players {
+        if !mode.is_roaming()
+            || body.is_some_and(|body| body.0.collapsed)
+            || blood.is_some_and(|blood| blood.0.incapacitated())
+        {
             continue;
         }
         look.yaw -= delta.x;
@@ -1146,6 +1154,8 @@ pub(crate) type LocalChemists<'w, 's> = Query<
         &'static Transform,
         &'static Look,
         Option<&'static Predicted>,
+        Option<&'static Body>,
+        Option<&'static Bloodstream>,
     ),
     (With<LocalPlayer>, Without<PlayerCamera>),
 >;
@@ -1157,15 +1167,23 @@ pub(crate) type LocalChemists<'w, 's> = Query<
 /// composes on top of this frame's base camera placement rather than racing
 /// it.
 pub(crate) fn follow_chemist(
+    time: Res<Time>,
     chemists: LocalChemists,
-    mut cameras: Query<(&mut Transform, &PlayerCamera)>,
+    mut cameras: Query<(&mut Transform, &PlayerCamera, &mut collapse::CollapseView)>,
 ) {
-    for (mut camera, target) in &mut cameras {
-        let Ok((chemist, look, predicted)) = chemists.get(target.chemist) else {
+    for (mut camera, target, mut collapse) in &mut cameras {
+        let Ok((chemist, look, predicted, body, blood)) = chemists.get(target.chemist) else {
             continue;
         };
         camera.translation = predicted.map_or(chemist.translation, |p| p.translation);
         camera.rotation = Quat::from_rotation_y(look.yaw) * Quat::from_rotation_x(look.pitch);
+        collapse.apply(
+            &mut camera,
+            look,
+            body.is_some_and(|body| body.0.collapsed),
+            blood.is_some_and(|blood| blood.0.incapacitated()),
+            time.delta_secs(),
+        );
     }
 }
 
