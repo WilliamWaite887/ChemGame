@@ -34,6 +34,7 @@ use bevy_replicon::prelude::*;
 use chem_sim::{Damage, Solution, StatusKind};
 use serde::{Deserialize, Serialize};
 
+use crate::arc::director::PressureLeases;
 use crate::arc::{ArcOutcome, Campaign, CampaignId};
 use crate::body::{Bloodstream, Body};
 use crate::combat::{CommittedStrike, InterventionGrounds};
@@ -554,6 +555,7 @@ fn drive_operation(
     mut state: ResMut<SpyState>,
     mut campaign: ResMut<Campaign>,
     mut radio: ResMut<RadioLog>,
+    mut leases: ResMut<PressureLeases>,
     operatives: OperativeQuery,
     chemists: ChemistBodies,
     solids: Query<(&Transform, &Solid)>,
@@ -569,13 +571,28 @@ fn drive_operation(
     else {
         return;
     };
-    let op = state
-        .0
-        .get_or_insert_with(|| SpyOperation::new(arc_id, script));
-    if op.campaign != arc_id {
-        // A new arc on the same career: the old operation is history.
-        *op = SpyOperation::new(arc_id, script);
+    // A new arc on the same career: the old operation is history.
+    if state.0.as_ref().is_none_or(|op| op.campaign != arc_id) {
+        state.0 = Some(SpyOperation::new(arc_id, script));
+        // An arc saved under the old storyline (`arc::adopt_replacements`):
+        // department help already delivered against it is banked, once, as
+        // Security's sedative doses.
+        let credit = campaign
+            .active_by_id(arc_id)
+            .is_some_and(|arc| arc.countered.contains(&true));
+        if credit {
+            if let (Some(arc), Some(op)) = (campaign.active_by_id_mut(arc_id), state.0.as_mut()) {
+                arc.countered.fill(false);
+                op.support.delivered = true;
+                op.support.doses = script.support.doses;
+            }
+        }
     }
+    let Some(op) = state.0.as_mut() else {
+        return;
+    };
+    // A transmitting relay is the Spy's countdown to a loss.
+    leases.set(arc_id, op.transmitter == TransmitterState::Transmitting);
     if op.phase == SpyPhase::Resolved {
         return;
     }
@@ -779,6 +796,12 @@ fn drive_operation(
                 return;
             }
             SpyPhase::Extracting => {
+                // Another arc's urgent phase has the station's attention:
+                // wait at the relay, cartridge in hand, until it has room.
+                if !leases.room_for(arc_id, chemists.iter().count()) {
+                    return;
+                }
+                leases.set(arc_id, true);
                 // Reported only when someone hears it (`case`).
                 op.transmitter = TransmitterState::Transmitting;
             }

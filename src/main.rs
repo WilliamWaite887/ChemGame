@@ -15,6 +15,7 @@ mod botanist;
 /// Screenshot-capture dev tool: HUD hide + free camera. See its own doc
 /// comment for why this is safe to toggle mid-session.
 mod capture;
+mod changeling;
 mod character_animation;
 mod character_lab;
 mod chem_data;
@@ -274,7 +275,13 @@ fn main() {
             // arms off, and after `hazards`-adjacent threads since a siege
             // vents through the ordinary smoke pipeline.
             // The first replacement arc; gated on a module-owned Spy campaign.
-            (showdown::ShowdownPlugin, spy::SpyPlugin, blob::BlobPlugin, rogue_ai::RogueAiPlugin),
+            (
+                showdown::ShowdownPlugin,
+                spy::SpyPlugin,
+                blob::BlobPlugin,
+                rogue_ai::RogueAiPlugin,
+                changeling::ChangelingPlugin,
+            ),
             // Whole-session text log beside `saves/` (gamelog.txt).
             game_log::GameLogPlugin,
             // Hostile pursuit, shared by the showdown and the Cult.

@@ -59,6 +59,7 @@ impl Plugin for ShowdownPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<EmitWorldSfx>()
             .add_message::<RequestShowdown>()
+            .init_resource::<crate::arc::director::PressureLeases>()
             .add_systems(
                 Update,
                 (
@@ -224,19 +225,33 @@ fn arm_showdown(
     mut radio: ResMut<RadioLog>,
     allegiance: Option<Res<crate::allegiance::AllegianceLedger>>,
     mut residents: TurnedResidents,
+    mut leases: ResMut<crate::arc::director::PressureLeases>,
+    chemists: Query<(), With<Chemist>>,
 ) {
-    let (Some(script), Some(roster), None) = (script, campaign, live) else {
+    let (Some(script), Some(roster)) = (script, campaign) else {
         return;
     };
+    if let Some(live) = live {
+        // The confrontation holds the station's attention until it ends; the
+        // director drops the hold once its arc resolves.
+        leases.set(live.campaign, true);
+        return;
+    }
     let forced: Vec<crate::arc::CampaignId> =
         requested.read().map(|request| request.campaign).collect();
     // A replacement module owns its own confrontation; the generic one must
     // never run beside it for the same arc. One showdown at a time: the
-    // oldest arc that has earned or requested one goes first.
+    // oldest arc that has earned or requested one goes first. One that only
+    // crossed the plot threshold waits while another arc's urgent phase has
+    // the station's attention; one the player started goes ahead.
+    let chemists = chemists.iter().count();
     let Some(campaign) = roster
         .arcs()
         .filter(|arc| arc.legacy_live())
-        .filter(|arc| arc.plot >= script.showdown_at || forced.contains(&arc.id))
+        .filter(|arc| {
+            forced.contains(&arc.id)
+                || (arc.plot >= script.showdown_at && leases.room_for(arc.id, chemists))
+        })
         .min_by_key(|arc| arc.id.0)
     else {
         return;
@@ -361,6 +376,7 @@ fn arm_showdown(
         ledger.count_at_least(campaign.antag, campaign.id, crate::allegiance::Rung::Open)
     });
     let haste = (congregation as f32 * CONVERT_HASTE_SECONDS).min(MAX_CONVERT_HASTE_SECONDS);
+    leases.set(campaign.id, true);
     commands.insert_resource(Showdown {
         campaign: campaign.id,
         deadline: script.showdown.deadline_seconds + extra_wards as f32 * 8.0 - haste,
@@ -785,6 +801,7 @@ mod tests {
             .insert_resource(spots)
             .init_resource::<RadioLog>()
             .init_resource::<Time>()
+            .init_resource::<crate::arc::director::PressureLeases>()
             .add_message::<ToClients<HazardFelt>>()
             .add_message::<FromClient<InteractRequested>>()
             .add_message::<RequestShowdown>()
@@ -826,6 +843,42 @@ mod tests {
             .map(|(_, _, transform)| transform.translation)
             .collect();
         assert_eq!(spawned, vec![TEST_BREACH_SPOT]);
+    }
+
+    #[test]
+    fn an_automatic_showdown_waits_for_another_arcs_urgent_phase_but_a_chosen_one_does_not() {
+        use crate::arc::director::PressureLeases;
+        let other = crate::arc::CampaignId(99);
+        let mut app = showdown_app(RITUAL);
+        app.world_mut()
+            .resource_mut::<PressureLeases>()
+            .set(other, true);
+        advance(&mut app, 0.1);
+        assert!(app.world().get_resource::<Showdown>().is_none());
+
+        // The player started it at the focus: that pressure is theirs to take.
+        let cult = app.world().resource::<Campaign>().sole().id;
+        app.world_mut()
+            .write_message(RequestShowdown { campaign: cult });
+        advance(&mut app, 0.1);
+        assert!(app.world().get_resource::<Showdown>().is_some());
+        assert!(app.world().resource::<PressureLeases>().room_for(cult, 1));
+
+        let mut waited = showdown_app(RITUAL);
+        waited
+            .world_mut()
+            .resource_mut::<PressureLeases>()
+            .set(other, true);
+        advance(&mut waited, 0.1);
+        waited
+            .world_mut()
+            .resource_mut::<PressureLeases>()
+            .set(other, false);
+        advance(&mut waited, 0.1);
+        assert!(
+            waited.world().get_resource::<Showdown>().is_some(),
+            "it arms as soon as the other arc's urgent phase ends"
+        );
     }
 
     #[test]

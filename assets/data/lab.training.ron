@@ -81,7 +81,7 @@
     marker: "Practice Customer · {interact}",
     focus: "customer",
     article: "orders",
-    hints: ("Close the conversation. Press {social} and choose Orders.", "Press {social} while no machine or conversation panel is open.", "Choose Orders in the directory and read the Kelotane request."),
+    hints: ("Close the conversation and press {social} to open the crew directory.", "Press {social} while no machine or conversation panel is open.", "Read the Kelotane request under Orders at the bottom of the department page."),
 )],
 ),
 (

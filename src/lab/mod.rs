@@ -136,6 +136,37 @@ impl CrisisSpots {
         found.sort_by_key(|(id, _)| *id);
         found
     }
+
+    /// Every `id`-carrying marker in the real `lab.map`, at its authored
+    /// position (orientation dropped), for tests that need real placement.
+    #[cfg(test)]
+    pub fn authored() -> Self {
+        let map = include_str!("../../assets/maps/lab.map");
+        let mut spots = Self::default();
+        let mut id = None;
+        let mut origin = None;
+        for line in map.lines() {
+            let line = line.trim();
+            if line == "{" {
+                id = None;
+                origin = None;
+            } else if let Some(rest) = line.strip_prefix("\"id\" \"") {
+                id = Some(rest.trim_end_matches('"').to_string());
+            } else if let Some(rest) = line.strip_prefix("\"origin\" \"") {
+                let v: Vec<f32> = rest
+                    .trim_end_matches('"')
+                    .split_whitespace()
+                    .filter_map(|n| n.parse().ok())
+                    .collect();
+                origin = (v.len() == 3).then(|| Vec3::new(-v[1] / 40.0, v[2] / 40.0, -v[0] / 40.0));
+            } else if line == "}" {
+                if let (Some(id), Some(at)) = (id.take(), origin.take()) {
+                    spots.insert(id, Transform::from_translation(at));
+                }
+            }
+        }
+        spots
+    }
 }
 
 /// Map-authored locations for authority-owned lab machines.

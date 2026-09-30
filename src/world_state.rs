@@ -299,6 +299,11 @@ enum ItemSave {
     AssayCartridge {
         campaign: u64,
     },
+    /// The Changeling's containment case, empty until it is used and gone
+    /// with the organism after.
+    ContainmentCase {
+        campaign: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -676,6 +681,17 @@ fn restore_accepted_orders(
         if let Some(intake) = intake.as_mut() {
             intake.resume_after(saved.context.id, saved.sequence);
         }
+        // A department's counter request keeps its claim on its arc. Saves
+        // from before the step was recorded come back as ordinary orders.
+        if let (crate::order_intake::RequestSource::Counter, Some(campaign), Some(step)) = (
+            saved.context.source,
+            saved.context.campaign,
+            saved.context.step,
+        ) {
+            commands
+                .entity(crew)
+                .insert(crate::orders::CounterOrder { campaign, step });
+        }
         commands.entity(crew).insert((
             crate::interaction::Interactable::new(format!(
                 "{} — hand over {}",
@@ -772,6 +788,9 @@ fn spawn_item(
         ItemSave::AssayCartridge { campaign } => {
             entity.insert(crate::spy::AssayCartridge { campaign });
         }
+        ItemSave::ContainmentCase { campaign } => {
+            entity.insert(crate::changeling::ContainmentCase { campaign });
+        }
     }
     entity.id()
 }
@@ -816,6 +835,7 @@ type ItemQuery<'w, 's> = Query<
         With<Overclock>,
         With<crate::combat::MeleeWeapon>,
         With<crate::spy::AssayCartridge>,
+        With<crate::changeling::ContainmentCase>,
         With<SocialParcel>,
         With<EvidenceItem>,
         With<crate::analysis_reports::AnalysisReport>,
@@ -832,6 +852,7 @@ struct SnapshotSource<'w, 's> {
     // limit.
     weapons: Query<'w, 's, &'static crate::combat::MeleeWeapon>,
     cartridges: Query<'w, 's, &'static crate::spy::AssayCartridge>,
+    cases: Query<'w, 's, &'static crate::changeling::ContainmentCase>,
     samples: Query<'w, 's, &'static crate::analysis_reports::SampleId>,
     case_samples: Query<'w, 's, &'static crate::security_case::CaseSample>,
     custody: Query<'w, 's, &'static crate::security_case::CaseCustody>,
@@ -954,6 +975,15 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
                     .ok()
                     .map(|cartridge| ItemSave::AssayCartridge {
                         campaign: cartridge.campaign,
+                    })
+            })
+            .or_else(|| {
+                source
+                    .cases
+                    .get(_entity)
+                    .ok()
+                    .map(|case| ItemSave::ContainmentCase {
+                        campaign: case.campaign,
                     })
             })
             .or_else(|| {
@@ -1499,6 +1529,88 @@ mod tests {
     /// The bug this covers: quitting used to drop every accepted order and the
     /// crew member waiting on it, because both are plain `DespawnOnExit`
     /// entities that nothing captured.
+    /// Saves one accepted water order under `context`, reloads it into a
+    /// fresh world, and returns that world.
+    fn reload_accepted(context: crate::order_intake::RequestContext) -> World {
+        let crew: Vec<crate::crew::CrewDef> =
+            ron::from_str(include_str!("../assets/data/station.crew.ron")).unwrap();
+        let station = |crew| crate::orders::StationData {
+            crew,
+            config: ron::from_str(include_str!("../assets/data/station.orders.ron")).unwrap(),
+        };
+        let mut world = World::new();
+        world.insert_resource(db());
+        world.insert_resource(station(crew.clone()));
+        world.init_resource::<crate::order_intake::IntakeState>();
+        world.insert_resource(PendingWorldState::default());
+        world.spawn((
+            crate::crew::CrewMember {
+                name: crew[0].name.clone(),
+                role: crew[0].role.clone(),
+            },
+            crate::orders::Order {
+                reagent: db().reagent("water"),
+                specific: true,
+                minimum_purity: 0.0,
+                amount: Units::whole(12),
+                plea: "Please.".into(),
+                patience: 140.0,
+                waited: 0.0,
+            },
+            context,
+            crate::order_intake::AcceptedOrder { sequence: 1 },
+        ));
+        world.insert_resource(CachedWorldState::default());
+        world.run_system_once(capture_world_cache).unwrap();
+        let captured = world.resource::<CachedWorldState>().0.clone().unwrap();
+        let restored: WorldSave = ron::from_str(&ron::ser::to_string(&captured).unwrap()).unwrap();
+
+        let mut reloaded = World::new();
+        reloaded.insert_resource(db());
+        reloaded.insert_resource(station(crew));
+        reloaded.init_resource::<crate::order_intake::IntakeState>();
+        reloaded.insert_resource(PendingWorldState {
+            accepted: restored.accepted,
+            ..default()
+        });
+        reloaded.run_system_once(restore_accepted_orders).unwrap();
+        reloaded.flush();
+        reloaded
+    }
+
+    #[test]
+    fn a_reloaded_counter_request_still_counts_for_its_arc() {
+        let context = |step| crate::order_intake::RequestContext {
+            id: 3,
+            source: crate::order_intake::RequestSource::Counter,
+            campaign: Some(crate::arc::CampaignId(7)),
+            greeting: crate::order_intake::GreetingKind::Campaign,
+            step,
+        };
+        let mut world = reload_accepted(context(Some(2)));
+        let counter = world
+            .query::<&crate::orders::CounterOrder>()
+            .single(&world)
+            .copied()
+            .unwrap();
+        assert_eq!(
+            counter,
+            crate::orders::CounterOrder {
+                campaign: crate::arc::CampaignId(7),
+                step: 2
+            }
+        );
+
+        // Saves from before the step was recorded: an ordinary order.
+        let mut old = reload_accepted(context(None));
+        let counters = old
+            .query::<&crate::orders::CounterOrder>()
+            .iter(&old)
+            .count();
+        assert_eq!(counters, 0);
+        assert_eq!(old.query::<&crate::orders::Order>().iter(&old).count(), 1);
+    }
+
     #[test]
     fn an_accepted_order_and_its_crew_member_survive_a_save_and_reload() {
         let water = db().reagent("water");

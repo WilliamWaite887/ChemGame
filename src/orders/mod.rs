@@ -1214,6 +1214,13 @@ pub struct Shift {
     /// handle_menu_clicks`'s `LoadSave` arm refuses the click as
     /// defense-in-depth even if that dimming were somehow bypassed.
     pub evacuated: bool,
+    /// Unresolved antagonist arcs, mirrored by `arc::director` on change.
+    /// Each one past the first stretches the gap between ordinary orders, so
+    /// a second emergency takes the place of some counter traffic instead
+    /// of stacking on top of it. Not persisted; last field, because the
+    /// wire format is positional.
+    #[serde(default)]
+    pub concurrent_arcs: u8,
 }
 
 impl Default for Shift {
@@ -1237,6 +1244,7 @@ impl Default for Shift {
             station_age_seconds: 0,
             closure_pressure: 0,
             evacuated: false,
+            concurrent_arcs: 0,
         }
     }
 }
@@ -1401,16 +1409,6 @@ pub fn wanted_for(order: &Order, kind: OrderKind, db: &ChemDb) -> Wanted {
 /// unmatched resolution.
 fn is_named(order: &Order, kind: OrderKind) -> bool {
     kind.names_its_reagent() || order.specific
-}
-
-/// Whether any reagent in `set` belongs to `cat` — the reachability test for
-/// a category request: it counts as reachable the moment *any* member is
-/// makeable, not only the specific reagent the request happens to be
-/// authored around.
-pub fn category_has_member_in(db: &ChemDb, cat: Category, set: &HashSet<ReagentId>) -> bool {
-    db.reagents
-        .iter()
-        .any(|r| r.categories.contains(&cat) && set.contains(&r.id))
 }
 
 /// The most of `reagent` a crew member can be handed at once without [`grade`]
@@ -1643,8 +1641,6 @@ fn generate_orders(
     // still lenient, but a late "best treatment" plea should not appear merely
     // because the player knows a weaker medicine in the same category.
     let request_reagent = |request: &RequestDef| db.reagents.id_of(&request.reagent);
-    let request_category =
-        |request: &RequestDef| request_reagent(request).and_then(|id| reference_category(&db, id));
     let in_reach: Vec<&RequestDef> = station
         .config
         .requests
@@ -1659,11 +1655,7 @@ fn generate_orders(
         .iter()
         .filter(|request| request.minimum_successes <= shift.succeeded)
         .filter(|request| request.minimum_recipes_known <= knowledge.known_count())
-        .filter(|request| {
-            request_reagent(request).is_some_and(|id| development.contains(&id))
-                && request_category(request)
-                    .is_some_and(|cat| !category_has_member_in(&db, cat, &makeable))
-        })
+        .filter(|request| request_reagent(request).is_some_and(|id| development.contains(&id)))
         .collect();
 
     let offer_development = shift.succeeded >= station.config.ramp.stretch_after_successes
@@ -1741,10 +1733,13 @@ fn generate_orders(
         crate::order_intake::PendingOrder::new(
             Order {
                 reagent,
-                specific: request.exact,
+                // A development order names its reagent: lenient grading
+                // would let a weaker medicine the lab already makes in the
+                // same category stand in for the one it is there to teach.
+                specific: request.exact || is_development,
                 minimum_purity: request.minimum_purity.clamp(0.0, 1.0),
                 amount,
-                plea: if request.exact {
+                plea: if request.exact || is_development {
                     request.specific_plea.clone()
                 } else {
                     request.plea.clone()
@@ -5203,6 +5198,11 @@ mod tests {
     fn generate_orders_app() -> App {
         let mut config = station_orders();
         config.patience_seconds = (PINNED_PATIENCE, PINNED_PATIENCE);
+        // Starter specialist asks carry their own patience scale; flatten it
+        // so whichever request the roll lands on is checkable exactly.
+        for request in &mut config.requests {
+            request.patience_scale = 1.0;
+        }
         let crew: Vec<CrewDef> =
             ron::from_str(include_str!("../../assets/data/station.crew.ron")).unwrap();
 

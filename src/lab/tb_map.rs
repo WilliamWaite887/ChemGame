@@ -7155,6 +7155,7 @@ fn every_runtime_crisis_location_has_one_unique_map_marker() {
         "assets/data/station.hazards.ron",
         "assets/data/station.arc.ron",
         "assets/data/station.spy.ron",
+        "assets/data/station.changeling.ron",
     ] {
         let source = std::fs::read_to_string(data_file)
             .unwrap_or_else(|error| panic!("reading {data_file}: {error}"));

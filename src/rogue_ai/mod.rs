@@ -1057,35 +1057,8 @@ mod tests {
         }
     }
 
-    /// The real map's `ai.*` markers, placed at their authored positions.
     fn map_spots() -> CrisisSpots {
-        let map = include_str!("../../assets/maps/lab.map");
-        let mut spots = CrisisSpots::default();
-        let mut id = None;
-        let mut origin = None;
-        for line in map.lines() {
-            let line = line.trim();
-            if line == "{" {
-                id = None;
-                origin = None;
-            } else if let Some(rest) = line.strip_prefix("\"id\" \"") {
-                id = Some(rest.trim_end_matches('"').to_string());
-            } else if let Some(rest) = line.strip_prefix("\"origin\" \"") {
-                let v: Vec<f32> = rest
-                    .trim_end_matches('"')
-                    .split_whitespace()
-                    .filter_map(|n| n.parse().ok())
-                    .collect();
-                origin = (v.len() == 3).then(|| Vec3::new(-v[1] / 40.0, v[2] / 40.0, -v[0] / 40.0));
-            } else if line == "}" {
-                if let (Some(id), Some(at)) = (id.take(), origin.take()) {
-                    if id.starts_with("ai.") {
-                        spots.insert(id, Transform::from_translation(at));
-                    }
-                }
-            }
-        }
-        spots
+        CrisisSpots::authored()
     }
 
     #[test]

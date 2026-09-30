@@ -962,6 +962,7 @@ type Pickable<'w, 's> = Query<
         With<crate::machines::Overclock>,
         With<crate::combat::MeleeWeapon>,
         With<crate::spy::AssayCartridge>,
+        With<crate::changeling::ContainmentCase>,
     )>,
 >;
 

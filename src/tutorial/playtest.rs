@@ -440,7 +440,7 @@ fn drive(world: &mut World) {
         Goal::Directory => {
             world
                 .entity_mut(player)
-                .insert(InteractionMode::OrderDirectory {
+                .insert(InteractionMode::Social {
                     machine: None,
                     return_to_book: false,
                 });

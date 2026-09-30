@@ -8549,6 +8549,26 @@
 }
 {
 "classname" "crisis_spot"
+"origin" "-1100 1600 40"
+"id" "changeling.cover"
+}
+{
+"classname" "crisis_spot"
+"origin" "-2100 3500 40"
+"id" "changeling.victim"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1800 4200 40"
+"id" "changeling.departure"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1560 4260 40"
+"id" "changeling.case"
+}
+{
+"classname" "crisis_spot"
 "origin" "-1120 3720 40"
 "id" "spy.cache"
 }

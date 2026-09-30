@@ -119,6 +119,7 @@ pub(crate) fn clear_session_state(world: &mut World) {
     reset::<crate::quack::QuackProgress>(world);
     reset::<crate::bent_guard::BentGuardProgress>(world);
     reset::<crate::spy::SpyState>(world);
+    reset::<crate::changeling::ChangelingState>(world);
     reset::<crate::rogue_ai::AiProgress>(world);
 
     // System state that used to be `Local` and had to stop being, precisely

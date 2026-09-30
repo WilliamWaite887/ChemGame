@@ -162,18 +162,10 @@ impl Bookmark {
 /// whole table is testable without a `World` — the same treatment
 /// [`crate::interaction::escape_blocked_by_evacuation`] gets, and for the same
 /// reason: it is one small decision that is easy to get subtly wrong.
-///
-/// `OrderDirectory` counts as the crew screen. It is reached from a button
-/// *inside* the directory and shares its Tab toggle
-/// ([`InteractionMode::toggled_social`]), so a tab that snapped home when the
-/// player opened the order list would read as the screen having closed.
 fn is_active(bookmark: Bookmark, mode: InteractionMode) -> bool {
     match bookmark {
         Bookmark::Manual => matches!(mode, InteractionMode::ReadingBook(_)),
-        Bookmark::Crew => matches!(
-            mode,
-            InteractionMode::Social { .. } | InteractionMode::OrderDirectory { .. }
-        ),
+        Bookmark::Crew => matches!(mode, InteractionMode::Social { .. }),
     }
 }
 
@@ -740,19 +732,13 @@ mod tests {
             InteractionMode::ReadingBook(None)
         ));
 
-        // The crew directory, and the order list reached from inside it.
+        // The crew directory.
         let social = InteractionMode::Social {
             machine: None,
             return_to_book: false,
         };
-        let orders = InteractionMode::OrderDirectory {
-            machine: None,
-            return_to_book: true,
-        };
         assert!(is_active(Bookmark::Crew, social));
-        assert!(is_active(Bookmark::Crew, orders));
         assert!(!is_active(Bookmark::Manual, social));
-        assert!(!is_active(Bookmark::Manual, orders));
 
         // Nothing else lights either tab.
         for mode in [
@@ -879,10 +865,6 @@ mod tests {
             InteractionMode::ReadingBook(Some(machine)),
             InteractionMode::Social {
                 machine: Some(machine),
-                return_to_book: false,
-            },
-            InteractionMode::OrderDirectory {
-                machine: None,
                 return_to_book: false,
             },
         ] {

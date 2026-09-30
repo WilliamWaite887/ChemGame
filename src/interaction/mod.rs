@@ -420,7 +420,7 @@ pub(crate) fn panel_input(
                     panel_open = true;
                     continue;
                 }
-                InteractionMode::Social { .. } | InteractionMode::OrderDirectory { .. } => {
+                InteractionMode::Social { .. } => {
                     *mode = mode.toggled_social();
                     panel_open = !mode.is_roaming();
                     continue;
@@ -504,10 +504,6 @@ pub enum InteractionMode {
     },
     OrderConversation(Entity, u64),
     SecurityConversation,
-    OrderDirectory {
-        machine: Option<Entity>,
-        return_to_book: bool,
-    },
 }
 
 impl InteractionMode {
@@ -534,10 +530,7 @@ impl InteractionMode {
             // This used to answer `self` — the book key was simply dead while
             // the crew directory was up — which left the manual's own bookmark
             // inert when clicked from inside that screen.
-            InteractionMode::Social { machine, .. }
-            | InteractionMode::OrderDirectory { machine, .. } => {
-                InteractionMode::ReadingBook(machine)
-            }
+            InteractionMode::Social { machine, .. } => InteractionMode::ReadingBook(machine),
             // Unreachable in practice — `panel_input` does not offer the book
             // key while the label field is open, because a `b` belongs in the
             // word being typed. Answering "no change" rather than panicking
@@ -576,13 +569,6 @@ impl InteractionMode {
             }
             InteractionMode::Inspecting { .. } => self,
             InteractionMode::SecurityConversation | InteractionMode::OrderConversation(..) => self,
-            InteractionMode::OrderDirectory {
-                machine,
-                return_to_book,
-            } => InteractionMode::Social {
-                machine,
-                return_to_book,
-            },
             InteractionMode::Labelling(container) => InteractionMode::Labelling(container),
         }
     }
@@ -599,8 +585,7 @@ impl InteractionMode {
             InteractionMode::UsingMachine(machine) => Some(machine),
             InteractionMode::ReadingBook(machine) => machine,
             InteractionMode::Inspecting { machine, .. } => machine,
-            InteractionMode::Social { machine, .. }
-            | InteractionMode::OrderDirectory { machine, .. } => machine,
+            InteractionMode::Social { machine, .. } => machine,
             // A container, not a machine, and nothing to release.
             InteractionMode::Roaming
             | InteractionMode::Labelling(_)
@@ -1316,17 +1301,6 @@ mod tests {
         let crossed = social_at_machine.toggled_book();
         assert_eq!(crossed, InteractionMode::ReadingBook(Some(machine)));
         assert_eq!(crossed.claimed_machine(), Some(machine));
-
-        // And the order directory, reached from inside the crew screen, crosses
-        // to the book too rather than sitting inert.
-        let orders = InteractionMode::OrderDirectory {
-            machine: Some(machine),
-            return_to_book: false,
-        };
-        assert_eq!(
-            orders.toggled_book(),
-            InteractionMode::ReadingBook(Some(machine))
-        );
 
         // Closing the book after crossing returns to the machine, not to the
         // crew screen: crossing over is a swap, not a stack.

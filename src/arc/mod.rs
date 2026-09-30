@@ -266,7 +266,7 @@ pub enum ArcLifecycle {
 /// Replacement arcs that exist but have not passed their playtest gate. Only
 /// the debug antagonist test save can force one; random selection still gets
 /// the legacy arc.
-const REPLACEMENTS_IN_DEVELOPMENT: &[AntagId] = &[AntagId::Ai];
+const REPLACEMENTS_IN_DEVELOPMENT: &[AntagId] = &[AntagId::Ai, AntagId::Changeling];
 
 /// Replacement arcs accepted for ordinary chemist careers.
 const REPLACEMENTS_READY: &[AntagId] = &[AntagId::Spy, AntagId::Blob];
@@ -282,6 +282,15 @@ fn rollable(script: &Script) -> Vec<AntagId> {
         .iter()
         .map(|def| def.id)
         .filter(|id| cfg!(debug_assertions) || RELEASE_ROSTER.contains(id))
+        .collect()
+}
+
+/// What the stability director may bring in beside a live arc: rollable
+/// replacements that have passed their own playtest gate.
+fn admissible(script: &Script) -> Vec<AntagId> {
+    rollable(script)
+        .into_iter()
+        .filter(|id| REPLACEMENTS_READY.contains(id))
         .collect()
 }
 
@@ -598,6 +607,28 @@ impl CampaignArc {
 pub type Campaign = CampaignRoster;
 
 impl CampaignRoster {
+    /// One-time conversion on load: an unresolved chemist arc saved under the
+    /// old storyline, for an antagonist whose replacement has since shipped,
+    /// is handed to that replacement. It starts from a fresh investigation (no
+    /// reveal, no plot); `countered` is kept as the old department help, for
+    /// the module to bank once as preparation (`spy`) or clear (`blob`).
+    /// Resolved arcs and their history stay exactly as they were.
+    pub fn adopt_replacements(&mut self) -> Vec<(CampaignId, AntagId)> {
+        let mut adopted = Vec::new();
+        for arc in &mut self.active {
+            if arc.legacy_live()
+                && arc.mode == Mode::Chemist
+                && REPLACEMENTS_READY.contains(&arc.antag)
+            {
+                arc.lifecycle = ArcLifecycle::Module;
+                arc.plot = 0;
+                arc.reveal = Reveal::Hidden;
+                adopted.push((arc.id, arc.antag));
+            }
+        }
+        adopted
+    }
+
     /// A roster holding one fresh legacy arc, id 1.
     pub fn new(antag: AntagId, mode: Mode, counter_steps: usize) -> Campaign {
         let _ = mode;
@@ -956,6 +987,7 @@ pub fn pick_antag(
 ///
 /// A save loaded from disk already inserted its `Campaign` in
 /// `shift::load_progress`, so this only ever fires for a genuinely new one.
+#[allow(clippy::too_many_arguments)]
 fn assign_campaign(
     mut commands: Commands,
     script: Option<Res<Script>>,
@@ -964,6 +996,7 @@ fn assign_campaign(
     choice: Option<Res<CampaignChoice>>,
     blob: Option<Res<crate::blob::Script>>,
     spy: Option<Res<crate::spy::Script>>,
+    spots: Option<Res<crate::lab::CrisisSpots>>,
 ) {
     let (Some(script), None) = (script, campaign) else {
         return;
@@ -1003,7 +1036,10 @@ fn assign_campaign(
     // without opening the save file.
     info!("campaign: {:?} ({:?})", antag, lifecycle);
     if let Some(second) = second {
-        let claims = director::claims(blob.as_deref(), spy.as_deref());
+        // Before the map loads there are no markers, so nothing clashes here;
+        // a Blob still picks a tree clear of the first arc when it spawns.
+        let spots = spots.as_deref().cloned().unwrap_or_default();
+        let claims = director::claims(&spots, blob.as_deref(), None, spy.as_deref());
         match admit_pair(&script, &mut campaign, second, &claims) {
             Ok(()) => info!("campaign: {second:?} admitted alongside {antag:?}"),
             Err(why) => warn!("campaign: {second:?} refused alongside {antag:?}: {why:?}"),
@@ -1012,22 +1048,21 @@ fn assign_campaign(
     commands.insert_resource(campaign);
 }
 
-/// Adds a second forced arc to a fresh roster, when both antagonists have
-/// passed their standalone gate and the director accepts them together.
+/// Adds a second forced arc to a fresh roster, when the second has passed its
+/// standalone gate and the director accepts it beside the first. As in live
+/// admission, the first may be a legacy arc (the Cult).
 fn admit_pair(
     script: &ArcScript,
     roster: &mut CampaignRoster,
     second: AntagId,
-    claims: &std::collections::HashMap<AntagId, Vec<String>>,
+    claims: &director::Claims,
 ) -> Result<(), director::Rejection> {
     let active: Vec<AntagId> = roster
         .arcs()
         .filter(|arc| arc.outcome.is_none())
         .map(|arc| arc.antag)
         .collect();
-    if !REPLACEMENTS_READY.contains(&second)
-        || active.iter().any(|a| !REPLACEMENTS_READY.contains(a))
-    {
+    if !REPLACEMENTS_READY.contains(&second) {
         return Err(director::Rejection::NotOverlapReady);
     }
     director::candidate(second, &active, claims)?;
@@ -1077,7 +1112,12 @@ fn reroll_campaign(
         return;
     }
 
-    let available = rollable(&script);
+    // Not the same antagonist straight back, unless it is the only one left.
+    let ended: Vec<AntagId> = campaign.arcs().map(|arc| arc.antag).collect();
+    let mut available = rollable(&script);
+    if available.iter().any(|id| !ended.contains(id)) {
+        available.retain(|id| !ended.contains(id));
+    }
     let Some(antag) = pick_antag(&available, &thwarted.0, &mut rand::rng()) else {
         warn!("station.arc.ron lists no antagonists — cannot re-roll a campaign");
         return;
@@ -1420,7 +1460,7 @@ fn generate_counter_orders(
     // counter step is the ending the player is working toward, and losing one
     // to a clock they never saw would be the worst possible way to lose it.
     let patience = rng.random_range(COUNTER_PATIENCE_SECONDS.0..=COUNTER_PATIENCE_SECONDS.1);
-    let Some(context) = intake.admit_for(
+    let Some(mut context) = intake.admit_for(
         crate::order_intake::RequestSource::Counter,
         &crew_def.name,
         &mut spawner.timer,
@@ -1428,6 +1468,8 @@ fn generate_counter_orders(
     ) else {
         return;
     };
+    // Saved with an accepted order, so a reload can put the step back.
+    context.step = Some(step_index);
     let lane = waiting.iter().count() as f32 * 0.95;
     let Some(crew) =
         crate::crew::recall_or_spawn_crew_member(&mut commands, &mut residents, crew_def, lane)
@@ -2977,7 +3019,7 @@ mod tests {
         assert!(app.world().get_resource::<Campaign>().is_none());
 
         for (antag, with) in [
-            (AntagId::Cult, AntagId::Spy),
+            (AntagId::Spy, AntagId::Cult),
             (AntagId::Spy, AntagId::Ai),
             (AntagId::Blob, AntagId::Blob),
         ] {
@@ -2985,6 +3027,26 @@ mod tests {
             let roster = app.world().resource::<Campaign>();
             assert_eq!(roster.sole().antag, antag, "{antag:?}+{with:?}");
             assert_eq!(roster.max_active, 1);
+        }
+    }
+
+    #[test]
+    fn a_ready_replacement_may_join_a_forced_legacy_cult() {
+        for with in [AntagId::Spy, AntagId::Blob] {
+            let app = pair_app(AntagId::Cult, with, true);
+            let arcs: Vec<_> = app
+                .world()
+                .resource::<Campaign>()
+                .arcs()
+                .map(|arc| (arc.antag, arc.lifecycle))
+                .collect();
+            assert_eq!(
+                arcs,
+                [
+                    (AntagId::Cult, ArcLifecycle::Legacy),
+                    (with, ArcLifecycle::Module)
+                ]
+            );
         }
     }
 
@@ -3045,6 +3107,23 @@ mod tests {
             postcard::from_bytes::<CampaignRoster>(&bytes).unwrap(),
             campaign
         );
+    }
+
+    #[test]
+    fn a_re_roll_never_brings_the_same_antagonist_straight_back() {
+        for _ in 0..20 {
+            let mut app = arc_app(AntagId::Blob);
+            app.world_mut()
+                .resource_mut::<Campaign>()
+                .sole_mut()
+                .outcome = Some(ArcOutcome::StoppedDirectly);
+            app.update();
+            advance(&mut app, REROLL_COOLDOWN_SECONDS + 1.0);
+            assert_ne!(
+                app.world().resource::<Campaign>().sole().antag,
+                AntagId::Blob
+            );
+        }
     }
 
     #[test]
@@ -3162,5 +3241,44 @@ mod tests {
         assert!(!text.contains("lifecycle"));
         let old: CampaignRoster = ron::from_str(&text).unwrap();
         assert!(!old.sole().module_owned());
+    }
+
+    #[test]
+    fn an_old_storyline_arc_is_handed_to_its_shipped_replacement_on_load() {
+        let mut roster = Campaign::new(AntagId::Spy, Mode::Chemist, 4);
+        {
+            let spy = roster.sole_mut();
+            spy.plot = 70;
+            spy.reveal = Reveal::Named;
+            spy.countered[1] = true;
+        }
+        for (antag, outcome) in [
+            (AntagId::Blob, None),
+            (AntagId::Cult, None),
+            (AntagId::Ai, None),
+            (AntagId::Changeling, Some(ArcOutcome::PlotSucceeded)),
+        ] {
+            let id = roster.begin(antag, 2, ArcLifecycle::Legacy);
+            roster.active_by_id_mut(id).unwrap().outcome = outcome;
+        }
+        // A resolved old Spy arc is history, not an operation to restart.
+        let done = roster.begin(AntagId::Spy, 2, ArcLifecycle::Legacy);
+        roster.active_by_id_mut(done).unwrap().outcome = Some(ArcOutcome::StoppedDirectly);
+
+        let adopted: Vec<_> = roster
+            .adopt_replacements()
+            .into_iter()
+            .map(|a| a.1)
+            .collect();
+        assert_eq!(adopted, [AntagId::Spy, AntagId::Blob]);
+        let spy = roster.arcs().next().unwrap();
+        assert!(spy.module_owned());
+        assert_eq!((spy.plot, spy.reveal), (0, Reveal::Hidden));
+        assert!(spy.countered[1], "old help is kept for the module to bank");
+        for antag in [AntagId::Cult, AntagId::Ai, AntagId::Changeling] {
+            assert!(!roster.active_by_antag(antag).unwrap().module_owned(), "{antag:?}");
+        }
+        assert!(!roster.active_by_id(done).unwrap().module_owned());
+        assert!(roster.adopt_replacements().is_empty(), "once");
     }
 }

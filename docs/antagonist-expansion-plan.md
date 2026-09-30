@@ -594,11 +594,14 @@ Dependencies: P0 and P0A. Primary files: proposed `src/spy/`, authored Spy data,
 - [x] Build one real cartridge and its custody transitions, operative setup, preparation work, travel, theft, extraction and explicit capture/withdrawal/outcome. *Done: greybox; unit-tested only.*
 - [x] Route the operative through current utility/action/motion ownership. Implement interrupted work and finite gadget stock; avoid new free-standing NPC movement loops. *Done: `crew::Errand` walker; tamper and smoke stock are finite and saved.*
 - [x] Implement and automate early prevention, dropped-cartridge recovery, secure capture, extraction and cleanup in the greybox Spy operation. The ordinary Spy has no mandatory chemical armor gate.
-- [ ] Prove real first-person melee, chemical slowdown and combined interceptions in a live run.
+- [x] Prove real first-person melee, chemical slowdown and combined interceptions in a live run. *Reported passed by the user, 2026-09-30; no logs recorded here.*
 - [x] Implement the warned escape strike, exposure-based justified interception and surrendered/secured protection through the shared combat path.
-- [ ] Exercise actual recovery and decide/implement ordinary Medical treatment ownership for the operative; the current synthetic non-resident is not admitted. *Implemented and automated-tested (see P0A); a live run with real Medical responders is still needed.*
+- [x] Exercise actual recovery and decide/implement ordinary Medical treatment ownership for the operative; the current synthetic non-resident is not admitted. *Implemented and automated-tested (see P0A); live run reported passed by the user, 2026-09-30.*
 - [x] Round-trip loose and carried cartridges through world save/restore and test duplicate requests against objective cloning.
-- [ ] Verify every other custody state and attack/capture save boundary in a live continuation.
+- [x] Verify every other custody state and attack/capture save boundary in a live continuation. *Reported passed by the user, 2026-09-30.*
+  - *Source fix found afterwards (2026-09-30): accepted counter requests reloaded as ordinary orders, because `CounterOrder` was never saved. A sedative request accepted before a save therefore banked nothing when delivered, and Security could ask a second time.*
+  - *Counter requests now record their step in `RequestContext`, and `world_state::restore_accepted_orders` re-attaches `CounterOrder`. This applies to the Spy's support request and the legacy counter track alike.*
+  - *Saves from before the fix still reload those orders as ordinary ones.*
 
 Exit: one full physical operation can be prevented, fought, won and lost with actual melee and useful chemistry. Capture is explicit and persistent; evidence UI or polished art is not carrying the experience.
 
@@ -612,14 +615,28 @@ Dependencies: P1.
   - *A name goes into `campaign.exposed` once, so the board shows "Persons of interest".*
   - *The board now shows a "Case file:" line (what is wrong, where, and one lead) from the replicated `SpyLead` on the locker. It uses only discovered facts, and a lead makes the notice public before the reveal tiers climb.*
   - *Test: an Engineering technician standing by the locker through the whole chain gets no intervention grounds and no board entry. `PROTOCOL_REVISION` is now 25.*
-- [ ] Remote-control support (rule 4G): a delivered Security request (e.g. a sedative) lets Security attempt the interception themselves, slower and less reliably than a player in person. Verify a solo player can win without leaving the lab, and that doing it in person is clearly better. *Partial: built in `src/spy/support.rs`.*
+- [x] Remote-control support (rule 4G): a delivered Security request (e.g. a sedative) lets Security attempt the interception themselves, slower and less reliably than a player in person. Verify a solo player can win without leaving the lab, and that doing it in person is clearly better. *Built in `src/spy/support.rs`; playtest reported passed by the user, 2026-09-30.*
   - *Once the tampering is reported, a Security officer asks at the window for 5u of chloral hydrate. The request is exact, and its text gives the recipe.*
   - *The delivery rides the ordinary `CounterOrder` → `CounterSupportApplied` path. It banks 2 doses once, and they are saved with the operation.*
   - *When the operative is exposed or the relay starts transmitting, "Officer Dunn" walks over from Security. Each 2 s attempt has a 60% chance to sedate. A downed operative is then secured, which counts as a win.*
   - *Automated tests cover the request gating, success, both misses spending the doses, and banking once. Whether it is balanced (slower and weaker than doing it in person) has not been played yet.*
 - [x] Author and integrate original Spy assay locker, tamper clamp, field relay and loose/carried cartridge GLBs, with editable Blender source and export validation.
 - [ ] Add/verify Spy animation and audio, two usable interception routes, cartridge/gadget/weapon carry/drop/throw presentation, both hands, and host/guest first-person alignment. Add alternate operations only after the first loop passes.
-- [ ] Replace old Spy-specific random sting/story/finale behavior atomically; preserve unrelated contraband, suspicion and resident systems.
+- [x] Replace old Spy-specific random sting/story/finale behavior atomically; preserve unrelated contraband, suspicion and resident systems. *Source pass 2026-09-30; not seen live with an old save.*
+  - **New arcs:** no code path reaches the old Spy story any more. A new Spy arc is always `Module`, and it:
+    - passes its own closing line to every `finish`;
+    - airs no reveal lines;
+    - gets no plot drift, legacy counter requests or "A Quiet Man" showdown.
+  - **Old saves:** these were the gap. An unresolved chemist Spy or Blob arc saved under the old storyline loaded as `Legacy` and ran the old story in full. `CampaignRoster::adopt_replacements` (called from `shift::load_progress`) now hands such arcs to their replacement once:
+    - lifecycle `Module`, plot 0, reveal `Hidden`, so a fresh investigation starts;
+    - the Spy banks any old delivered department help as Security's sedative doses, once, and clears it so its own request slot is free;
+    - the Blob clears that help, because it has no use for it.
+  - **Untouched:** resolved arcs, history, Cult, AI and Changeling are not changed.
+  - **No announcement:** the conversion is logged only, never aired. Announcing it would name a hidden antagonist.
+  - **Board:** a module arc's notice no longer describes the old department countermeasure track.
+  - **Old requests:** an old save's pending legacy counter requests reload as ordinary orders, so none can be misread as the new sedative.
+  - **Old data kept:** the Spy's old prose and counter steps stay in `station.arc.ron`. Step 0 is the Spy support request's bookkeeping slot, and legacy-arc tests use the entry as a fixture.
+  - **Sting unchanged:** the contraband sting is generic and was never Spy-specific (P0).
 - [ ] Complete fresh solo, guest, late-join and save-continuation playtests. Apply the Spy cut/reduce criteria.
 
 Exit: the player understands and can influence the theft without watching an idle NPC or consulting a wiki. This is the first decision point for continuing the expansion.
@@ -704,6 +721,43 @@ work is recorded below; the P5 live encounter gate continues separately.
 - [ ] Playtest as a new player and with a late-joining guest. Apply the AI cut/reduce criteria before any extra sector or enemy.
 
 Exit: the player can explain what the AI currently controls, remove a capability, and finish or recover from loss without a station simulation rewrite.
+
+### Changeling greybox slice (2026-09-30)
+
+*Built for a first playtest; debug-forced only (`REPLACEMENTS_IN_DEVELOPMENT`). Automated-tested; never played.*
+
+- **Where it lives:** `src/changeling/` and `assets/data/station.changeling.ron`, plus four `changeling.*` markers in `lab.map` (Service, west maintenance hall, the Receiving dock, and the case beside it). None of the markers is within 6 m of another antagonist's site.
+- **Opening:** the copying has already happened when the arc opens. The victim ("Deckhand Rook", synthetic) is down in the west maintenance hall with a scrap of pale skin beside them. Inspecting the scrap hints that cold stiffens the tissue.
+- **The victim:** once treated, by the chemist or through Medical's ordinary casualty path, the victim names the courier, lingers 12 s and then leaves.
+- **Cover and escape:** the impostor ("Courier Vance", a visitor cover, never a resident's name) waits at Service. It then makes for the dock and works the hatch for 120 s. That work pauses whenever it is down or away, and never resets. Finishing is the loss. Receiving radios that the hatch is cycling when the work begins.
+- **Reveal:** confronting the courier with evidence (the victim's account or the scrap) makes it change. So does a chemist seeing it at the hatch. The change is a 1.5 s visible transformation before it can strike, never damage. Once changed, it gets a `CommittedStrike` (warning of at least 1 s) and `ExposedFleeing` grounds, and it runs for the dock.
+- **Fairness:** before its reveal, a downed courier is an ordinary casualty. Its prompt and its reply never depend on what it is. Without evidence it just says it is waiting on a signature.
+- **Required finish:** once the revealed organism is down, a separate tissue knot is exposed at its chest. It is an object receiver, with no `Body`, no Medical and no assault, handled like the Blob and AI receivers.
+  - Chill it: anything whose effects include `Chilled` works, so ice or cryostylane, never one reagent name.
+  - Tear it with three validated blows while it is stiff. Blows on live tissue glance off.
+  - Seal it with the containment case in hand.
+  - Rupture is durable. Left alone, the tissue knits the organism back up once after 25 s. Cold pauses that clock, and a torn knot never regenerates.
+- **Guaranteed supply:** a containment case (a new pickable item, saved in the world snapshot) and a bottle of ice are set out once at `changeling.case`. More ice comes from the chamber's 273 K preset.
+- **Saving and logging:** the private `ChangelingState` is saved in `progress.ron`, and world sync rebuilds the actors on load. `changelinglog.txt` records its state. Protocol revision 36.
+- **Cut from this slice:**
+  - copying a real resident, and the identity audit;
+  - a DNA assay;
+  - a Security or Medical support request (rule 4G);
+  - the "one retry" escape rule (work just pauses);
+  - art and audio (greybox primitives only);
+  - overlap with other arcs (not in `OVERLAP_READY`).
+- **Tests:** 18 in `changeling::tests`: every rule alone, the whole loop, the loss, the victim, the fairness controls, the regeneration limit, reload, and a whole-plugin schedule build.
+
+**First playtest (`Chemist 1`, 2026-09-30): a loss the player never saw coming.**
+- **What happened:** the player found the courier and inspected the scrap (t=95 s), then got on with lab work. The courier left Service at t=413 s with no cue at all. It started the hatch at t=453 s, which gave one radio line, and escaped at t=573 s.
+- **The victim:** Rook stayed down the whole run. Medical had opened a case and put in a trauma order at the window, and a medic was seen walking over. It was the ordinary path, working: undelivered, the medicine never healed him, so the account naming the courier never came. The order didn't read as a Changeling lead.
+- **Fixes (source pass, same day; not yet replayed):**
+  - The Changeling posts a board notice with a "Case file" line (`ChangelingLead`, replicated on the scrap). It shows only discovered facts: the attack and the scrap, then the victim naming the courier, then the courier seen leaving, then the hatch, then the reveal.
+  - A crew member who actually sees the courier leave its post reports it (`departure_seen`).
+  - Receiving reports the hatch three times: when work starts, at halfway, and with 20 s left.
+  - `changelinglog.txt` now records the victim's Medical status and damage, the sighting, and the hatch warnings.
+  - Protocol revision 37.
+- **Still to judge on the next run:** whether the 120 s hatch time is long enough once the warnings are audible.
 
 ### P7 — Changeling identity spike
 
@@ -907,7 +961,7 @@ Implementation packets for another agent, in order:
   - **Still single-arc after M1:** re-roll still waits for every arc to resolve. The standing board and `<antag>log.txt` went per-arc in M2.
   - **Mutable borrows:** they mark the campaign changed and broadcast it, so systems read first and take `_mut` only to write.
   - Replace production `CampaignRoster` dereferences with explicit `active_by_id`, `active_by_antag`, or an iterator; remove `Deref`/`DerefMut` when migration compiles so a new caller cannot accidentally target slot zero. `ArcLifecycle`, plot/reveal, counter requests, support effects, physical object ownership and finish calls must operate on the exact arc ID. Successful generic illicit aid must be linked to one evidenced arc or remain neutral, never increase every hidden plot. Move history to a roster-level completed record; give each new arc a unique durable ID even when multiple finish in one frame. Keep old singular RON migration and current postcard wire round trips.
-- [ ] **M2 — Two-arc debug vertical slice.** *Code built 2026-09-30; the live gates below are still open.*
+- [x] **M2 — Two-arc debug vertical slice.** *Built 2026-09-30; ticked by the user on 2026-09-30.*
   - **Starting the pair:** the debug antagonist test screen has "the Syndicate + the Blob". `CampaignChoice.with` asks `assign_campaign` for a second arc. `admit_pair` accepts it only when both antagonists are `REPLACEMENTS_READY` and `director::candidate` passes against both scripts' authored sites. It waits for those scripts to load. Otherwise the save stays single.
   - **Arcs and re-roll:** each arc gets its own id; `max_active` is 2. One arc ending leaves the other running, and nothing re-rolls until both have ended. The re-roll then starts a single arc and resets `max_active` to 1.
   - **Ending reports:** `ending::FinishedArc` queues loss reports oldest-first. One is on screen at a time; the next opens when it is dismissed, and none overwrites another. A crew-collapse evacuation is still final.
@@ -915,10 +969,50 @@ Implementation packets for another agent, in order:
   - **Standing board:** `ui::board_notices` posts one notice per discovered arc, oldest first. A hidden arc posts nothing. The Spy lead goes on the Spy's notice only, and the Cult cleanup list appears once.
   - **Logs:** `arc::debug_log` keeps one open file per antagonist, so `spylog.txt` and `bloblog.txt` are written side by side.
   - **Tests:** 10 new tests: pair admission and refusals, one-ends-other-continues, RON and postcard round trips of the pair, the report queue, board notices, and stability charged once per arc.
-  - **Still open (needs a person):** a real simultaneous run, a partial save/reload, a late-joining guest, and one arc ending while the other continues live.
+  - **Live checks:** the packet asks for four: a real simultaneous run, a partial save/reload, a late-joining guest, and one arc ending while the other continues. The user ticked M2 without their results being written down here.
   - Original packet text: Admit only a debug-forced Spy+Blob pair after both standalone gates pass. Their saved private state, world entities, objective claims, interaction requests and cleanup stay keyed to their own campaign. Introduce a per-arc outcome report queue; ending UI may display one report at a time, never overwrite a second report, while only station stability reaching zero evacuates the career. Update station arc-impact and thwart/unlock accounting to process each resolution exactly once. Render separate discovered leads on the standing board without exposing an undiscovered actor or objective. Require a real simultaneous run, partial save/reload, a late-joining guest and one arc ending while the other continues.
-- [ ] **M3 — Stability admission in ordinary chemist careers.** Enable the band ceilings and persisted pacing only for independently accepted replacements. A resolved arc frees its slot after the quiet interval; no duplicate active type, immediate same-type re-roll, or arrival into an occupied authored site. Rebalance normal orders and antagonist pressure against the actual count of chemists and active emergencies. Test band descent, recovery, oscillation, station collapse and a player keeping stability near 100 (which should remain single-arc). Keep antagonist-playable mode on its current singular path until separately designed.
-- [ ] **M4 — Expand eligibility one arc at a time.** Port Cult's legacy plot/counter/showdown and allegiance readers to explicit arc IDs without changing its current treatment, pacing or art; accept Cult overlap before adding it to the director. AI now uses dedicated `ai.*` markers (2026-09-30); pass its solo/control gates and review the fixtures it can seize, then accept AI overlap. Changeling is last, after its standalone implementation and playtest. Only then allow the full five-type `Critical` ceiling. Every added pair needs a spatial/crew/equipment conflict review and a real counterplay run; capability to deserialize five arcs alone is not acceptance.
+- [ ] **M3 — Stability admission in ordinary chemist careers.** *Code built 2026-09-30; not yet observed in a live run.*
+  - **Rule:** `director::decide` is the whole rule and is a pure function. `track_admission` acts on it (host only) and logs each `decision=` and action to `rosterlog.txt`.
+  - **Who may arrive:** only `arc::admissible` antagonists, meaning rollable `REPLACEMENTS_READY` (Spy, Blob). They arrive beside any live arc, legacy Cult and AI included, under the band ceiling, after the 60 s settle and 120 s spacing, with no site conflict and one of each type. Only the newcomer has to be overlap-ready. This was changed after a 2026-09-30 playtest (`Chemist 9`): a re-rolled legacy AI blocked every arrival while stability fell to Unstable. The Cult+Spy, Cult+Blob and AI+Spy/Blob pairs have not had their spatial and crew review yet (M4).
+  - **Freed slots:** a resolved arc beside a live one is retired after the 90 s quiet. The antagonist that just left cannot return through a freed slot for `SAME_TYPE_RETURN_SECONDS` (300). That is saved as `Admission.last_resolved`.
+  - **Re-roll:** when every arc has ended, the re-roll still replaces the roster with one arc. It now skips the antagonists that just ended, unless nothing else is left.
+  - **Recovery:** stability recovering never removes a live arc.
+  - **Order pacing:** `Shift.concurrent_arcs` is mirrored on change. Each arc beyond the first multiplies the ordinary-order gap by 1 + `EXTRA_ARC_GAP` (0.25). At `Strained` that is roughly back to `Stable` pace. Spy work already scales with the chemist count. Protocol revision 35.
+  - **Pressure budget:** `director::PressureLeases` allows one urgent phase at a time solo and two in co-op. Two phases count as urgent:
+    - the Spy's relay transmitting (a 150 s countdown to a loss);
+    - the Blob budding through a *department* door (60 s). The maintenance-to-hallway gate doesn't count.
+  - **How it defers:** without room, the Spy waits at the relay holding the cartridge, which is still illicit, so a witness exposes them. The Blob keeps department doors shut and grows along the hallways instead. Nothing counts down while an arc is deferred, and each hold ends with its own countdown, so neither arc can starve the other.
+  - **Holding and saving:** leases are host-only and not saved. Each module re-declares its hold every frame, which rebuilds them after a reload. `track_admission` drops the holds of resolved arcs, and `rosterlog.txt` shows the holders in `urgent=[…]` on each VERDICT line.
+  - **Legacy arcs:** these hold a lease through the generic showdown (see M4). The Blob's core counterattack takes none, because it fires only when a chemist stands next to it.
+  - **Tests:** 11 new tests:
+    - holding near 100 stays single-arc; descent; recovery plus quiet plus no-same-type; oscillation; collapse;
+    - which arcs can be joined; the live system admitting and pacing orders; the re-roll not repeating;
+    - the lease budget; a solo Spy carrier waiting at the relay until the lease frees; only department-door budding counting as a Blob breach.
+  - Original packet text: Enable the band ceilings and persisted pacing only for independently accepted replacements. A resolved arc frees its slot after the quiet interval; no duplicate active type, immediate same-type re-roll, or arrival into an occupied authored site. Rebalance normal orders and antagonist pressure against the actual count of chemists and active emergencies. Test band descent, recovery, oscillation, station collapse and a player keeping stability near 100 (which should remain single-arc). Keep antagonist-playable mode on its current singular path until separately designed.
+- [ ] **M4 — Expand eligibility one arc at a time.** *Cult pass built 2026-09-30; not yet observed in a live run.*
+  - **Cult port:** already done. Cult's module, allegiance ledger, aftermath, wards, counter track and showdown all act on its own arc id since M1. A Cult arriving mid-career starts its first-visit clock fresh, the same way a re-roll to Cult already works. No Cult treatment, pacing or art changed.
+  - **Site conflicts are now positional:**
+    - `director::Claims` holds real marker positions from `CrisisSpots`, not names. Names could never clash, because every antagonist uses its own prefix.
+    - Two antagonists' sites closer than `CLAIM_METRES` (3 m) share a place.
+    - The Blob offers one layout per spawn tree. A live Blob is judged by the tree it grew, and a new Blob spawns on a tree clear of the other live arcs (`blob::clear_cores`).
+    - The Cult claims its encounter markers only (altar, guards, ward anchors), not the cosmetic `cult.scar.*` residue.
+    - `track_admission` now waits for `MapReady`.
+  - **Review results on the real map:**
+    - **Cult + Spy:** no Spy marker within 6 m of any Cult marker.
+    - **Cult + Blob:** tree A's doorway growth (`blob.a_gate`) is 2.4 m from `cult.altar`. Beside a Cult, the Blob grows B, C or D, and a Cult cannot join a Blob already on A.
+    - **Spy + Blob (new finding):** `spy.tamper` is 1.3 m from `blob.b_bridge`. The old name check missed this, so the M2 pair could have grown tree B onto the Spy's clamp. Beside a Spy, the Blob now avoids tree B.
+    - **Crew:** no overlap. Dunn and the operative are synthetic, never roster residents, so the Cult cannot convert them. Cult finale pursuers chase chemists only.
+    - **AI (for its own review later):** the AI claims only its core, monitor and supplies. Its seizable terminals and vents sit 2–3 m from `spy.cache` and several Blob sites. Decide whether they count as claims before AI overlap.
+  - **Showdown pressure lease:** the generic showdown (Cult's ritual finale, legacy Siege) now holds a `PressureLeases` hold. A showdown triggered only by the plot threshold waits for room. One the player starts at the Cult focus goes ahead at once, because the player chose that pressure.
+  - **Debug pairs:** the antagonist test screen adds "the Cult + the Syndicate" and "the Cult + the Blob". `admit_pair` now follows the live rule: only the newcomer must be a ready replacement, so a legacy Cult may come first.
+  - **Still gated:** `OVERLAP_READY` does not include Cult, so the director never brings a Cult in as a second arc. Add it after the two Cult pairs are played.
+  - **Tests:** 6 new or reworked:
+    - positional candidates;
+    - the real-map review, including the tree-B/clamp and tree-A/altar cases;
+    - Blob spawn choice beside a Cult;
+    - a legacy Cult taking a ready partner;
+    - the showdown waiting for, or skipping, a lease.
+  - Original packet text: Port Cult's legacy plot/counter/showdown and allegiance readers to explicit arc IDs without changing its current treatment, pacing or art; accept Cult overlap before adding it to the director. AI now uses dedicated `ai.*` markers (2026-09-30); pass its solo/control gates and review the fixtures it can seize, then accept AI overlap. Changeling is last, after its standalone implementation and playtest. Only then allow the full five-type `Critical` ceiling. Every added pair needs a spatial/crew/equipment conflict review and a real counterplay run; capability to deserialize five arcs alone is not acceptance.
 - [ ] **M5 — Cross-arc stress and release gate.** Verify two arc outcomes in one frame, duplicate co-op requests, overlapping department requests, inventory/custody, world save continuation, guest late join, safe cleanup and five-arc performance. Measure first clue, time-to-response, number of simultaneous urgent tasks, avoidable losses, recoveries and whether testers can name what each arc is doing with radio hidden. Reduce the ceiling or pressure cadence if overlap becomes noise or a death spiral; the five-arc target is subordinate to a fair playable station.
 
 The first concrete coding packet is **M0 plus the explicit-ID portion of M1**. Do not simply set `CampaignRoster.max_active` above one: with the current `Deref` behavior that would produce visible secondary entries whose systems still read and mutate only the primary arc.

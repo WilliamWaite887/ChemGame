@@ -129,6 +129,8 @@ pub(crate) struct ObjectHitTargets<'w, 's> {
     blob_hits: Option<ResMut<'w, Messages<crate::blob::BlobHit>>>,
     ai_devices: Query<'w, 's, &'static crate::rogue_ai::AiDevice>,
     ai_hits: Option<ResMut<'w, Messages<crate::rogue_ai::AiHit>>>,
+    tissue: Query<'w, 's, (), With<crate::changeling::ChangelingTissue>>,
+    tissue_hits: Option<ResMut<'w, Messages<crate::changeling::TissueHit>>>,
 }
 
 /// Lands one blow per click, off cooldown, on a standing body in reach.
@@ -202,6 +204,22 @@ pub(crate) fn handle_melee(
                 )
             })
         {
+            continue;
+        }
+        if object_hits.tissue.contains(target) {
+            next_swing.insert(player, now + swing.every / tempo);
+            if let Some(hits) = object_hits.tissue_hits.as_mut() {
+                hits.write(crate::changeling::TissueHit { target });
+            }
+            crate::stagecraft::action(
+                &mut commands,
+                ActionCue {
+                    actor: player,
+                    item: held,
+                    kind: ActionKind::Punch.with_hand(request.hand),
+                    target: to,
+                },
+            );
             continue;
         }
         if object_hits.blob_sites.get(target).is_ok() {

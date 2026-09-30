@@ -931,9 +931,10 @@ pub(crate) enum MenuAction {
     /// Starts a fresh chemist save against this known antagonist.
     #[cfg(debug_assertions)]
     NewTestChemistRun(AntagId),
-    /// Starts a fresh chemist save against the Spy and the Blob at once.
+    /// Starts a fresh chemist save against two antagonists at once: the
+    /// first, then the second beside it.
     #[cfg(debug_assertions)]
-    NewTestOverlapRun,
+    NewTestOverlapRun(AntagId, AntagId),
     LoadSave(String),
     /// Creates the Steam lobby at the chosen visibility and opens the seats.
     OpenLobby(crate::net::lobby::Visibility),
@@ -1753,11 +1754,29 @@ fn show_antagonist_test_screen(mut commands: Commands) {
                     MenuAction::NewTestChemistRun(antag),
                 ));
             }
-            panel.spawn(choice(
-                "the Syndicate + the Blob",
-                "Force both at once: the first overlapping pair.",
-                MenuAction::NewTestOverlapRun,
-            ));
+            for (first, second, detail) in [
+                (
+                    AntagId::Spy,
+                    AntagId::Blob,
+                    "Force both at once: the first overlapping pair.",
+                ),
+                (
+                    AntagId::Cult,
+                    AntagId::Spy,
+                    "The Cult, with the Syndicate working beside it.",
+                ),
+                (
+                    AntagId::Cult,
+                    AntagId::Blob,
+                    "The Cult, with the Blob growing clear of its altar.",
+                ),
+            ] {
+                panel.spawn(choice(
+                    format!("{} + {}", first.label(), second.label()),
+                    detail,
+                    MenuAction::NewTestOverlapRun(first, second),
+                ));
+            }
             panel.spawn(row()).with_children(|row| {
                 row.spawn(button("Back", MenuAction::Back));
             });
@@ -2095,12 +2114,12 @@ fn handle_menu_clicks(
                 &mut screen,
             ),
             #[cfg(debug_assertions)]
-            MenuAction::NewTestOverlapRun => begin_new_career(
+            MenuAction::NewTestOverlapRun(first, second) => begin_new_career(
                 &mut pending_new,
                 *current.get(),
                 Some(CampaignChoice {
-                    antag: Some(AntagId::Spy),
-                    with: Some(AntagId::Blob),
+                    antag: Some(first),
+                    with: Some(second),
                 }),
                 &mut screen,
             ),
@@ -3026,12 +3045,15 @@ mod tests {
 
         let mut app = menu_app();
         click(&mut app, MenuAction::ChooseSolo);
-        click(&mut app, MenuAction::NewTestOverlapRun);
+        click(
+            &mut app,
+            MenuAction::NewTestOverlapRun(AntagId::Cult, AntagId::Blob),
+        );
         click(&mut app, MenuAction::ConfirmNewCareer);
         let choice = app.world().resource::<CampaignChoice>();
         assert_eq!(
             (choice.antag, choice.with),
-            (Some(AntagId::Spy), Some(AntagId::Blob))
+            (Some(AntagId::Cult), Some(AntagId::Blob))
         );
     }
 

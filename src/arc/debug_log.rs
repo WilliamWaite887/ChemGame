@@ -165,6 +165,24 @@ fn spy_status(spy: Option<&crate::spy::SpyState>, campaign: u64) -> Option<Strin
     ))
 }
 
+fn changeling_status(
+    changeling: Option<&crate::changeling::ChangelingState>,
+    campaign: u64,
+) -> Option<String> {
+    let op = changeling?.0.as_ref()?;
+    if op.campaign.0 != campaign {
+        return None;
+    }
+    Some(format!(
+        "phase={:?} clock={:.0}s work_left={:.0}s revealed={} changing={} evidence={} victim={:?} victim_in_medical={} victim_damage={:.0} departure_seen={} hatch_warnings={} regen_allowance={} regen_left={:?} chilled={:.0}s rupture={} escape_warned={} kit={}",
+        op.phase, op.clock, op.work_left, op.revealed, op.reveal_left.is_some(),
+        op.evidence, op.victim, op.victim_admitted, op.victim_damage.total().as_f32(),
+        op.departure_seen, op.hatch_warnings, op.regen_allowance,
+        op.regen_left.map(|t| t.round()), op.suppressed_left, op.rupture,
+        op.escape_warned, op.kit_placed,
+    ))
+}
+
 fn blob_status(blob: Option<&crate::blob::BlobProgress>, campaign: u64) -> Option<String> {
     let blob = blob?;
     if blob.campaign?.0 != campaign {
@@ -247,6 +265,7 @@ fn log_antag(
     spy: Option<Res<crate::spy::SpyState>>,
     blob: Option<Res<crate::blob::BlobProgress>>,
     ai: Option<Res<crate::rogue_ai::AiProgress>>,
+    changeling: Option<Res<crate::changeling::ChangelingState>>,
 ) {
     let Some(roster) = campaign else { return };
     let now = time.elapsed_secs();
@@ -265,6 +284,7 @@ fn log_antag(
             spy.as_deref(),
             blob.as_deref(),
             ai.as_deref(),
+            changeling.as_deref(),
         );
     }
 }
@@ -279,8 +299,12 @@ fn log_arc(
     spy: Option<&crate::spy::SpyState>,
     blob: Option<&crate::blob::BlobProgress>,
     ai: Option<&crate::rogue_ai::AiProgress>,
+    changeling: Option<&crate::changeling::ChangelingState>,
 ) {
     let operation = match campaign.antag {
+        AntagId::Changeling if campaign.module_owned() => {
+            changeling_status(changeling, campaign.id.0)
+        }
         AntagId::Spy if campaign.module_owned() => spy_status(spy, campaign.id.0),
         AntagId::Blob if campaign.module_owned() => blob_status(blob, campaign.id.0),
         AntagId::Ai if campaign.module_owned() => ai_status(ai, campaign.id.0),

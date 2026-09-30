@@ -1,0 +1,77 @@
+// The Changeling: first greybox slice (docs/antagonist-expansion-plan.md,
+// section 8, packets P7-P8).
+//
+// By the plan's own reductions: the impostor wears a visitor's cover, not a
+// resident's face, and a witnessed transformation stands in for a DNA assay.
+// The copying has already happened when the arc opens; a real, treatable
+// victim is down in the west maintenance hall with a scrap of the thing's
+// tissue beside them.
+//
+// Required finish: once the revealed organism is down, its exposed tissue is
+// chilled (any reagent that chills: ice, cryostylane), torn open with melee
+// while stiff, then sealed in the containment case. It regenerates once.
+(
+    impostor: (
+        name: "Courier Vance",
+        role: "Courier",
+        color: (0.38, 0.40, 0.36),
+    ),
+    victim: (
+        name: "Deckhand Rook",
+        role: "Cargo",
+        color: (0.52, 0.44, 0.30),
+    ),
+    sites: [
+        (role: Cover, spot: "changeling.cover"),
+        (role: Victim, spot: "changeling.victim"),
+        (role: Departure, spot: "changeling.departure"),
+        (role: Case, spot: "changeling.case"),
+    ],
+    // The courier turns up at Service this long after the arc opens.
+    begin_after_seconds: 30.0,
+    // Then waits out its cover this long before making for the dock.
+    escape_after_seconds: 360.0,
+    // Work at the dock hatch before it is gone. Pauses, never resets, when it
+    // is interrupted, down or away from the hatch.
+    escape_work_seconds: 120.0,
+    // The visible transformation before it can strike: warning, not damage.
+    reveal_seconds: 1.5,
+    strike: (brute: 8, reach: 1.7, warning: 1.2, recovery: 1.8, every: 4.5),
+    // A chemist this close with a clear line sees it working the hatch.
+    witness_metres: 7.0,
+    // How the victim was left: enough to keep them down until treated.
+    victim_brute: 55,
+    victim_toxin: 50,
+    // Exposed tissue knits the organism back up after this long, once, unless
+    // it is kept chilled or torn open first.
+    regen_seconds: 25.0,
+    // How long one effective chilling dose keeps the tissue stiff.
+    suppression_seconds: 16.0,
+    // Units of chilling reagent (by purity) one application must carry.
+    chill_units: 2.0,
+    rupture_strikes: 3,
+    // The starter kit beside the case: a bottle of ice.
+    starter_ice_units: 30,
+    lines: (
+        victim_account: "That courier from Service. It grabbed my arm and its hand went... wrong. Like it was drinking me. There was skin left on the floor.",
+        cover_chat: "Just waiting on a signature. Don't mind me.",
+        confronted: "The courier's shoulder splits along a seam and something unfolds out of it.",
+        escape_heard: "Receiving's outer hatch is cycling {where} and nobody signed for it.",
+        // The hatch is loud: Receiving hears it keep going, then about to give.
+        escape_half: "That outer hatch {where} is still cycling. Something is working it, patiently.",
+        escape_final: "The outer hatch {where} is nearly through its cycle. Whatever is at it is almost out.",
+        // A crew member who sees the courier leave its post.
+        departure_seen: "The courier who was waiting {where} just walked off in a hurry, toward Cargo.",
+        // The board's case line: what the station has found out, never what
+        // to do. `{where}` is the room.
+        lead_attack: "Someone was left for dead {where}. The scrap of skin beside them goes stiff where it's cold.",
+        lead_named: "The victim says the courier waiting in Service did it, and its hand went wrong.",
+        lead_departed: "The courier has left Service, heading toward Cargo.",
+        lead_hatch: "Receiving's outer hatch is cycling and nobody signed for it.",
+        lead_revealed: "It has shown what it is, and it's making for the Receiving dock.",
+        regenerated: "The knot clenches, the seam seals over, and it drags itself upright.",
+        contained: "The case latch drops. Whatever wore that courier won't be leaving.",
+        escaped: "Receiving's hatch cycled shut behind something. It's gone, wearing someone else's face.",
+        scrap: "A fold of pale, ridged skin, still warm. Where it touched the cold deck plating it has gone stiff and still.",
+    ),
+)

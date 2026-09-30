@@ -37,6 +37,7 @@ fn app() -> App {
         .init_resource::<SpyState>()
         .init_resource::<RadioLog>()
         .init_resource::<Time>()
+        .init_resource::<PressureLeases>()
         .add_message::<FromClient<InteractRequested>>()
         .add_systems(
             Update,
@@ -226,6 +227,57 @@ fn an_uninterrupted_operation_extracts_the_cartridge_and_is_lost_once() {
         0,
         "an extracted cartridge is not in the world"
     );
+}
+
+#[test]
+fn old_storyline_help_is_banked_once_as_security_doses() {
+    let fresh = {
+        let mut app = app();
+        app.update();
+        op(&app).support
+    };
+    assert_eq!((fresh.doses, fresh.delivered), (0, false));
+
+    // An arc handed over from the old storyline, with help already delivered.
+    let mut app = app();
+    let mut campaign = app.world_mut().resource_mut::<Campaign>();
+    campaign.sole_mut().countered[2] = true;
+    app.update();
+    let support = op(&app).support;
+    assert!(support.delivered, "Security does not ask again");
+    assert_eq!(support.doses, script().support.doses);
+    let countered = &app.world().resource::<Campaign>().sole().countered;
+    assert!(
+        !countered.contains(&true),
+        "the credit is spent, and the module's own request slot is free"
+    );
+    step(&mut app, 1.0);
+    assert_eq!(op(&app).support.doses, script().support.doses, "banked once");
+}
+
+#[test]
+fn a_solo_carrier_waits_at_the_relay_while_another_arc_is_urgent() {
+    let mut app = app();
+    let other = CampaignId(99);
+    app.world_mut()
+        .resource_mut::<PressureLeases>()
+        .set(other, true);
+    to_carrying(&mut app);
+    teleport(&mut app, TRANSMITTER);
+    step(&mut app, 30.0);
+    assert_eq!(op(&app).transmitter, TransmitterState::Planted);
+    assert_eq!(op(&app).work_left, None, "no countdown while deferred");
+    let carrier = operative(&mut app).expect("still on station");
+    assert!(app.world().get::<CarriesCartridge>(carrier).is_some());
+
+    app.world_mut()
+        .resource_mut::<PressureLeases>()
+        .set(other, false);
+    step(&mut app, 1.0);
+    assert_eq!(op(&app).transmitter, TransmitterState::Transmitting);
+    let spy = app.world().resource::<Campaign>().sole().id;
+    assert!(!app.world().resource::<PressureLeases>().room_for(other, 1));
+    assert!(app.world().resource::<PressureLeases>().room_for(spy, 1));
 }
 
 #[test]

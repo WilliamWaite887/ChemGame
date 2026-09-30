@@ -21,10 +21,22 @@ use crate::AppState;
 
 /// The recipes a chemist starts the shift knowing.
 ///
-/// These three are deliberate: every other seed recipe is these plus one or
-/// two base reagents, so the first discovery is a short reasoned step rather
-/// than a search through hundreds of combinations.
-pub const STARTING_RECIPES: [&str; 3] = ["inaprovaline", "dylovene", "kelotane"];
+/// One per treatment category, so the opening order pool is not a single
+/// medicine on repeat, and between them every way of making something:
+/// ambient mixing (the first three), agitation (mannitol, potassium iodide),
+/// a catalyst (helbital, over copper), and the reaction chamber plus pH
+/// control (calomel — its own pH 1.5 product stalls it below 5 unless the
+/// batch is buffered). Calomel is the exception that doubles up Antitoxins,
+/// because dylovene is the tutorial's and hyronalin's root.
+pub const STARTING_RECIPES: [&str; 7] = [
+    "inaprovaline",
+    "dylovene",
+    "kelotane",
+    "mannitol",
+    "potassium_iodide",
+    "helbital",
+    "calomel",
+];
 
 /// Hints visible before any research is spent.
 const FREE_HINTS: usize = 1;
@@ -1006,7 +1018,7 @@ mod tests {
         let preview = knowledge.development_reagents(&data);
 
         assert!(preview.contains(&data.reagent("bicaridine")));
-        assert!(preview.contains(&data.reagent("mannitol")));
+        assert!(!preview.contains(&data.reagent("mannitol")));
         assert!(!preview.contains(&data.reagent("inaprovaline")));
         assert!(preview.contains(&data.reagent("dermaline")));
         assert!(preview.contains(&data.reagent("hyronalin")));

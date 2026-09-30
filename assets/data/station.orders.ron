@@ -328,6 +328,24 @@
             specific_plea: "Containment specifically require high-purity Seiver for a combined exposure casualty.",
             themes: ["radiation"], minimum_successes: 50, exact: true, minimum_purity: 0.90, patience_scale: 2.0,
         ),
+        // Starter-recipe specialist asks, so the catalyst and the
+        // reaction-chamber/pH recipes are practised from the first shift.
+        // Exact, like Antihol: trauma and poison demand otherwise belongs to
+        // real casualties in `station.medical.ron`.
+        (
+            reagent: "helbital",
+            amounts: [9, 12, 15],
+            plea: "Surgery are prepping for a crush-injury case and want a fast-acting trauma stock on hand.",
+            specific_plea: "Surgery specifically require Helbital, made over copper, for a crush-injury case.",
+            themes: ["trauma"], exact: true, patience_scale: 1.4,
+        ),
+        (
+            reagent: "calomel",
+            amounts: [8, 12, 16],
+            plea: "Medical have a heavy-metal exposure from the refinery line and need an aggressive purge.",
+            specific_plea: "Medical specifically require Calomel for a heavy-metal exposure. Keep it buffered or it won't finish.",
+            themes: ["poison"], exact: true, patience_scale: 1.5,
+        ),
         (
             reagent: "inaprovaline",
             // Retagged from "trauma": the reagent's real category is
@@ -335,7 +353,7 @@
             // well — the theme should match what the order now literally
             // requires.
             themes: ["asphyxiation"],
-            amounts: [30, 45],
+            amounts: [15, 20, 30],
             plea: "This one's crashing. Something to hold them steady while they breathe.",
             specific_plea: "This one's crashing. Inaprovaline to hold them steady.",
         ),

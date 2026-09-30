@@ -328,7 +328,6 @@ enum PanelAction {
     OpenUpAgain,
     Requisition(RequisitionKind),
     NpcPack(NpcRequisitionKind),
-    OpenOrders,
     ShowSocialDepartment(Department),
     SelectSocialResident(String),
     /// Answer a live illicit approach from this crew member.
@@ -681,6 +680,9 @@ struct PanelSignature {
     /// it renders. Exact impressions and secret roles never enter this type.
     social_view: SocialView,
     social_residents: Vec<ResidentSocialSnapshot>,
+    /// The selected department's orders. Countdowns tick in place, so only an
+    /// order arriving, changing stage or leaving rebuilds the directory.
+    department_orders: Vec<DepartmentOrderLine>,
     /// Latest delivered transmission. Unlike the old snapshot-only radio tab,
     /// this makes an open board update as traffic arrives.
     radio_sequence: Option<u64>,
@@ -780,6 +782,7 @@ impl Default for PanelSignature {
             // difference on the first comparison, so this only needs a value.
             social_view: SocialView::default(),
             social_residents: Vec::new(),
+            department_orders: Vec::new(),
             radio_sequence: None,
             board: BoardStage::Open,
             research_points: u32::MAX,
@@ -844,6 +847,9 @@ pub(crate) struct ArcHeadline {
     case_line: Option<String>,
     cleanup_only: bool,
     support_only: bool,
+    /// A replacement arc: fought out on the station, not through the old
+    /// department countermeasure track.
+    module: bool,
     resolved: Option<bool>,
 }
 
@@ -917,26 +923,28 @@ fn arc_headline_with_case(
         support_only: script
             .and_then(|script| script.antagonist(campaign.antag))
             .is_some_and(|def| def.counter_role == crate::arc::CounterTrackRole::SupportOnly),
+        module: campaign.module_owned(),
         resolved: campaign.player_won(),
     })
 }
 
 /// One notice per arc the station has discovered, oldest first. A hidden arc
-/// posts nothing. `spy_case` is the replicated Spy lead, so it goes on the
-/// Spy's notice only.
+/// posts nothing. `cases` are the replicated replacement-arc leads, each on
+/// its own antagonist's notice only.
 fn board_notices(
     roster: &Campaign,
     script: Option<&ArcScript>,
-    spy_case: Option<String>,
+    cases: &[(crate::arc::AntagId, String)],
 ) -> Vec<ArcHeadline> {
     let mut arcs: Vec<_> = roster.arcs().collect();
     arcs.sort_by_key(|arc| arc.id.0);
     let mut notices: Vec<ArcHeadline> = arcs
         .into_iter()
         .filter_map(|arc| {
-            let case = spy_case
-                .clone()
-                .filter(|_| arc.antag == crate::arc::AntagId::Spy);
+            let case = cases
+                .iter()
+                .find(|(antag, _)| *antag == arc.antag)
+                .map(|(_, line)| line.clone());
             arc_headline_with_case(roster, arc, script, case)
         })
         .collect();
@@ -1080,6 +1088,46 @@ struct BoardView<'w, 's> {
     /// The replacement Spy's public case line. Replicated, so a guest's board
     /// says the same thing.
     spy_lead: Query<'w, 's, &'static crate::spy::SpyLead>,
+    /// The replacement Changeling's, likewise.
+    changeling_lead: Query<'w, 's, &'static crate::changeling::ChangelingLead>,
+    /// Every order on its way, at the window, or accepted — all replicated, so
+    /// the directory's order lists draw on a guest too.
+    orders: Query<'w, 's, DepartmentOrderData>,
+}
+
+type DepartmentOrderData = (
+    Entity,
+    &'static CrewMember,
+    Option<&'static Order>,
+    Option<&'static crate::order_intake::AwaitingConversation>,
+);
+
+/// One order on a department's page. The request itself is only shown once
+/// accepted; before that the chemist has not heard it yet.
+#[derive(Clone, Debug, PartialEq)]
+struct DepartmentOrderLine {
+    entity: Entity,
+    name: String,
+    stage: OrderStage,
+    /// The plea and requirements, for an accepted order only.
+    detail: Option<(String, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum OrderStage {
+    Active,
+    Waiting,
+    Walking,
+}
+
+impl OrderStage {
+    fn label(self) -> &'static str {
+        match self {
+            OrderStage::Active => "ACTIVE",
+            OrderStage::Waiting => "WAITING AT THE WINDOW",
+            OrderStage::Walking => "ON THE WAY",
+        }
+    }
 }
 
 /// Everything the Crew menu reads about one department's current condition.
@@ -1104,11 +1152,18 @@ type SocialResidentData = (
 );
 
 impl BoardView<'_, '_> {
-    fn case_line(&self) -> Option<String> {
-        self.spy_lead
+    fn case_lines(&self) -> Vec<(crate::arc::AntagId, String)> {
+        let spy = self
+            .spy_lead
             .iter()
             .find_map(|lead| lead.text())
-            .map(str::to_string)
+            .map(|line| (crate::arc::AntagId::Spy, line.to_string()));
+        let changeling = self
+            .changeling_lead
+            .iter()
+            .find_map(|lead| lead.0.clone())
+            .map(|line| (crate::arc::AntagId::Changeling, line));
+        spy.into_iter().chain(changeling).collect()
     }
 
     fn stage(&self, knowledge: &Knowledge) -> BoardStage {
@@ -1205,6 +1260,47 @@ impl BoardView<'_, '_> {
                 .collect(),
             selected: self.department_snapshot(selected),
         }
+    }
+
+    /// This department's orders, accepted first (soonest due on top), then
+    /// those at the window, then those still walking. A requester whose role
+    /// is no department (the training customer) is listed on every page
+    /// rather than on none.
+    fn department_orders(&self, department: Department, db: &ChemDb) -> Vec<DepartmentOrderLine> {
+        let mut lines: Vec<_> = self
+            .orders
+            .iter()
+            .filter(|(_, member, ..)| {
+                Department::from_role(&member.role).is_none_or(|own| own == department)
+            })
+            .filter_map(|(entity, member, order, awaiting)| {
+                let (stage, remaining) = match (order, awaiting) {
+                    (Some(order), _) => (OrderStage::Active, order.remaining()),
+                    (None, Some(awaiting)) if awaiting.arrived => (OrderStage::Waiting, 0.0),
+                    (None, Some(_)) => (OrderStage::Walking, 0.0),
+                    (None, None) => return None,
+                };
+                let line = DepartmentOrderLine {
+                    entity,
+                    name: member.name.clone(),
+                    stage,
+                    detail: order.map(|order| {
+                        (
+                            order.plea.clone(),
+                            crate::order_intake::requirements(order, db),
+                        )
+                    }),
+                };
+                Some((line, remaining))
+            })
+            .collect();
+        lines.sort_by(|(a, a_left), (b, b_left)| {
+            a.stage
+                .cmp(&b.stage)
+                .then(a_left.total_cmp(b_left))
+                .then(a.entity.cmp(&b.entity))
+        });
+        lines.into_iter().map(|(line, _)| line).collect()
     }
 }
 
@@ -1337,14 +1433,13 @@ fn carry_slot_order(slot: CarrySlot) -> u8 {
 /// Whether these two modes are the *same screen*, for entrance purposes.
 ///
 /// Coarser than `==`: a chemist opening the book over a machine and one opening
-/// it on the floor are the same screen arriving, and the crew directory stepping
-/// to its own order list is not a new arrival either. Only a change of screen
+/// it on the floor are the same screen arriving. Only a change of screen
 /// replays the entrance animation.
 fn same_screen(before: InteractionMode, after: InteractionMode) -> bool {
     fn screen(mode: InteractionMode) -> u8 {
         match mode {
             InteractionMode::ReadingBook(_) => 1,
-            InteractionMode::Social { .. } | InteractionMode::OrderDirectory { .. } => 2,
+            InteractionMode::Social { .. } => 2,
             _ => 0,
         }
     }
@@ -1411,7 +1506,7 @@ fn sync_panel(
         board_notices(
             roster,
             arc_script.as_deref().map(|s| &s.0),
-            board.case_line(),
+            &board.case_lines(),
         )
     });
     // Same reasoning as `arc` above: built once, read by both the comparison
@@ -1423,6 +1518,11 @@ fn sync_panel(
         db.reactions.recipe_count(),
     );
     let social_residents = board.social_snapshot();
+    let department_orders = if matches!(mode, InteractionMode::Social { .. }) {
+        board.department_orders(board.social_view.department, &db)
+    } else {
+        Vec::new()
+    };
 
     // Only for the locker, and only while its panel is open. Reading every
     // stored item on every frame of every other panel would be a scan of the
@@ -1529,6 +1629,7 @@ fn sync_panel(
         accepting_orders: shift.accepting_orders,
         social_view: board.social_view.clone(),
         social_residents: social_residents.clone(),
+        department_orders: department_orders.clone(),
         radio_sequence: board.radio.entries.back().map(|entry| entry.sequence),
         board: stage.clone(),
         research_points: knowledge.research_points,
@@ -1598,6 +1699,7 @@ fn sync_panel(
             &views.icons,
             entrance,
             &station_conditions,
+            &department_orders,
         );
         return;
     }
@@ -2045,6 +2147,7 @@ fn spawn_social_directory(
     // Every department's public condition, from replicated state: the rail
     // draws all seven, the page draws the selected one.
     conditions: &StationStatusSnapshot,
+    orders: &[DepartmentOrderLine],
 ) {
     let heard_lines: usize = residents
         .iter()
@@ -2101,7 +2204,6 @@ fn spawn_social_directory(
                                     TEXT_DIM,
                                 ));
                             });
-                            header.spawn(button("Orders", PanelAction::OpenOrders));
                             header.spawn(button("‹ Back to station", PanelAction::CloseSocial));
                         });
 
@@ -2176,6 +2278,7 @@ fn spawn_social_directory(
                                 station,
                                 icons,
                                 &conditions.selected,
+                                orders,
                             );
                         });
                 });
@@ -2395,6 +2498,7 @@ fn social_department_page(
     station: Option<&StationData>,
     icons: &BookIconAssets,
     status: &DepartmentStatusSnapshot,
+    orders: &[DepartmentOrderLine],
 ) {
     columns
         .spawn((
@@ -2493,7 +2597,63 @@ fn social_department_page(
             pane.spawn(label("DEPARTMENT FAVORS", 13.0, BOOK_ACCENT));
             draw_department_shop(pane, shift, view.department);
             draw_department_sellers(pane, shift, view.department, catalog, station);
+
+            pane.spawn(label(format!("ORDERS  /  {}", orders.len()), 13.0, BOOK_ACCENT));
+            if orders.is_empty() {
+                pane.spawn(label("No orders from this department.", 13.0, TEXT_DIM));
+            }
+            for order in orders {
+                draw_department_order(pane, order);
+            }
         });
+}
+
+fn draw_department_order(pane: &mut ChildSpawnerCommands, order: &DepartmentOrderLine) {
+    let accent = match order.stage {
+        OrderStage::Active => BOOK_ACCENT,
+        OrderStage::Waiting => Color::srgb(0.92, 0.78, 0.36),
+        OrderStage::Walking => TEXT_DIM,
+    };
+    pane.spawn((
+        Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Column,
+            flex_shrink: 0.0,
+            padding: UiRect::all(px(11)),
+            row_gap: px(5),
+            border: UiRect::left(px(3)),
+            border_radius: BorderRadius::all(px(6)),
+            ..default()
+        },
+        BackgroundColor(BOOK_INSET),
+        BorderColor::all(accent),
+    ))
+    .with_children(|card| {
+        card.spawn(row()).with_children(|header| {
+            header.spawn(label(order.name.clone(), 15.0, TEXT));
+            header.spawn(label(order.stage.label(), 11.0, accent));
+        });
+        match &order.detail {
+            Some((plea, requirements)) => {
+                card.spawn(label(plea.clone(), 13.0, TEXT_DIM));
+                card.spawn(label(requirements.clone(), 14.0, BOOK_ACCENT));
+                card.spawn((
+                    label("", 12.0, TEXT_DIM),
+                    crate::order_intake::ui::Countdown(order.entity),
+                ));
+            }
+            None if order.stage == OrderStage::Waiting => {
+                card.spawn(label(
+                    "At the window. Talk to them to hear the request.",
+                    12.0,
+                    TEXT_DIM,
+                ));
+            }
+            None => {
+                card.spawn(label("Walking to the window.", 12.0, TEXT_DIM));
+            }
+        }
+    });
 }
 
 /// The player-facing name for a response.
@@ -3137,6 +3297,10 @@ fn draw_arc_notice(panel: &mut ChildSpawnerCommands, arc: &ArcHeadline) {
             "Whatever they were building, it isn't happening. Command sends thanks.".to_string()
         }
         Some(false) => "Command has stopped answering. There is nothing left to fill.".to_string(),
+        None if arc.module => {
+            "Command won't say what. Whatever it is, it's out on the station, not at the counter."
+                .to_string()
+        }
         None if arc.name.is_none() => {
             "Command won't say what. Departments are filing requests they won't explain."
                 .to_string()
@@ -10247,19 +10411,6 @@ fn handle_panel_clicks(
                 *mode = mode.toggled_book();
                 return;
             }
-            PanelAction::OpenOrders => {
-                if let InteractionMode::Social {
-                    machine,
-                    return_to_book,
-                } = *mode
-                {
-                    *mode = InteractionMode::OrderDirectory {
-                        machine,
-                        return_to_book,
-                    };
-                }
-                continue;
-            }
             PanelAction::ShowSocialDepartment(department) => {
                 social_view.department = *department;
                 if social_view
@@ -10458,7 +10609,6 @@ fn handle_panel_clicks(
             | PanelAction::CloseRailRecipe
             | PanelAction::ShowRailCategory(_)
             | PanelAction::CloseBook
-            | PanelAction::OpenOrders
             | PanelAction::ShowSocialDepartment(_)
             | PanelAction::SelectSocialResident(_)
             | PanelAction::CloseSocial
@@ -10644,6 +10794,26 @@ mod tests {
             // how it arrives, so it starts settled.
             bookmarks::PanelEntrance::settled(),
             &station,
+            &[
+                DepartmentOrderLine {
+                    entity: Entity::PLACEHOLDER,
+                    name: "Dr. Vance".into(),
+                    stage: OrderStage::Active,
+                    detail: Some(("Burns on deck two.".into(), "10u Kelotane".into())),
+                },
+                DepartmentOrderLine {
+                    entity: Entity::PLACEHOLDER,
+                    name: "Orderly Pike".into(),
+                    stage: OrderStage::Waiting,
+                    detail: None,
+                },
+                DepartmentOrderLine {
+                    entity: Entity::PLACEHOLDER,
+                    name: "Medic Lark".into(),
+                    stage: OrderStage::Walking,
+                    detail: None,
+                },
+            ],
         );
     }
 
@@ -10674,6 +10844,10 @@ mod tests {
         assert!(visible.contains("Nurse Okonkwo"));
         assert!(visible.contains("DEPARTMENT FAVORS"));
         assert!(visible.contains("Medical  0  Unproven"));
+        assert!(visible.contains("ORDERS  /  3"));
+        assert!(visible.contains("10u Kelotane"));
+        assert!(visible.contains("WAITING AT THE WINDOW"));
+        assert!(visible.contains("ON THE WAY"));
         for secret in ["ANTAGONIST", "WARM", "BLUNT", "CAUTIOUS", "EXACTING"] {
             assert!(
                 !visible.to_uppercase().contains(secret),
@@ -11483,7 +11657,7 @@ mod tests {
         let cards = recipes_in(&db, &knowledge, None);
         assert!(cards.iter().all(|r| !r.residue));
         assert_eq!(db.reactions.len() - cards.len(), 17);
-        assert_eq!(knowledge.known_count(), 3);
+        assert_eq!(knowledge.known_count(), crate::knowledge::STARTING_RECIPES.len());
         let ash = db.reagent("ash");
         assert!(knowledge.available_reagents(&db).contains(&ash));
         assert!(db
@@ -12099,11 +12273,11 @@ mod tests {
         let mut roster = spy_and_blob();
         roster.active_by_antag_mut(AntagId::Blob).unwrap().reveal = Reveal::Suspected;
 
-        let notices = board_notices(&roster, None, None);
+        let notices = board_notices(&roster, None, &[]);
         assert_eq!(notices.len(), 1, "the hidden Spy posts nothing");
         assert!(notices[0].name.is_none() && notices[0].case_line.is_none());
 
-        let notices = board_notices(&roster, None, Some("Clamp found.".into()));
+        let notices = board_notices(&roster, None, &[(AntagId::Spy, "Clamp found.".into())]);
         let cases: Vec<_> = notices.iter().map(|n| n.case_line.as_deref()).collect();
         assert_eq!(
             cases,
@@ -12126,12 +12300,12 @@ mod tests {
 
         let mut roster = spy_and_blob();
         roster.cult_aftermath = cult.cult_aftermath;
-        let notices = board_notices(&roster, None, None);
+        let notices = board_notices(&roster, None, &[]);
         assert_eq!(notices.len(), 1);
         assert!(notices[0].cleanup_only);
 
         roster.active[1].reveal = Reveal::Named;
-        let notices = board_notices(&roster, None, None);
+        let notices = board_notices(&roster, None, &[]);
         assert_eq!(notices.len(), 1, "the cleanup rides on the real notice");
         assert!(!notices[0].cleanup_only && notices[0].cult_sites > 0);
     }

@@ -286,6 +286,14 @@ impl BlobScript {
         }
         index
     }
+
+    /// The map spots of the tree that grows from `core`.
+    pub fn tree_spots(&self, core: usize) -> Vec<&str> {
+        (0..self.sites.len())
+            .filter(|&index| self.root_of(index) == core)
+            .map(|index| self.sites[index].spot.as_str())
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -460,6 +468,18 @@ impl BlobRun {
             self.disconnect(script);
         }
         true
+    }
+
+    /// Growth is budding through a department door right now.
+    pub fn breaching(&self, script: &BlobScript) -> bool {
+        script.sites.iter().zip(&self.sites).any(|(def, state)| {
+            def.door_bridge.is_some()
+                && def.infests.is_some()
+                && matches!(
+                    state.stage,
+                    SiteStage::Budding { .. } | SiteStage::SuppressedBud { .. }
+                )
+        })
     }
 
     /// Whether this site belongs to the tree that spawned this run.
@@ -913,6 +933,35 @@ fn receive_strikes(
     }
 }
 
+/// The spawns whose whole tree stands clear of every other live arc's sites,
+/// or every spawn when none is: the Blob never refuses to grow.
+fn clear_cores(
+    script: &BlobScript,
+    spots: &CrisisSpots,
+    others: &[AntagId],
+    claims: &crate::arc::director::Claims,
+) -> Vec<usize> {
+    let cores = script.cores();
+    let clear: Vec<usize> = cores
+        .iter()
+        .copied()
+        .filter(|&core| {
+            let tree: Vec<Vec3> = script
+                .tree_spots(core)
+                .into_iter()
+                .filter_map(|spot| spots.get(spot))
+                .map(|at| at.translation)
+                .collect();
+            crate::arc::director::clear_of(&tree, others, claims)
+        })
+        .collect();
+    if clear.is_empty() {
+        cores
+    } else {
+        clear
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drive_front(
     time: Res<Time>,
@@ -922,6 +971,8 @@ fn drive_front(
     mut campaign: ResMut<Campaign>,
     mut progress: ResMut<BlobProgress>,
     mut radio: ResMut<RadioLog>,
+    mut leases: ResMut<crate::arc::director::PressureLeases>,
+    spy: Option<Res<crate::spy::Script>>,
     mut chemists: Query<(&Transform, &mut Body, &Chemist)>,
     mut doors: Query<&mut Door>,
     solids: Query<(&Transform, &Solid)>,
@@ -952,8 +1003,24 @@ fn drive_front(
             .as_ref()
             .is_none_or(|run| run.sites.len() != script.sites.len())
     {
-        let cores = script.cores();
+        let others: Vec<AntagId> = campaign
+            .arcs()
+            .filter(|arc| arc.outcome.is_none() && arc.antag != AntagId::Blob)
+            .map(|arc| arc.antag)
+            .collect();
+        let claims = crate::arc::director::claims(&spots, None, None, spy.as_deref());
+        let cores = clear_cores(script, &spots, &others, &claims);
         let core = cores[rand::random_range(0..cores.len())];
+        // An arc saved under the old storyline (`arc::adopt_replacements`)
+        // may carry department help the Blob has no use for.
+        if campaign
+            .active_by_id(blob_id)
+            .is_some_and(|arc| arc.countered.contains(&true))
+        {
+            if let Some(arc) = campaign.active_by_id_mut(blob_id) {
+                arc.countered.fill(false);
+            }
+        }
         progress.campaign = Some(blob_id);
         progress.run = BlobRun::new(script, core).ok();
         progress.announced = false;
@@ -967,6 +1034,10 @@ fn drive_front(
         return;
     };
     let dt = time.delta_secs().min(0.25).max(0.0);
+    // Budding through a department door is the Blob's urgent phase. While
+    // another arc holds the station's attention, department doors stay shut
+    // to it and the front grows along the hallways instead.
+    let may_breach = leases.room_for(blob_id, chemists.iter().count());
     let mut open = vec![true; script.sites.len()];
     for (index, site) in script.sites.iter().enumerate() {
         let Some(bridge) = site.door_bridge.as_deref() else {
@@ -984,11 +1055,12 @@ fn drive_front(
             if pressing && door.disabled_for < 0.25 {
                 door.disabled_for = 0.75;
             }
-            open[index] = door.open;
+            open[index] = door.open && (may_breach || site.infests.is_none());
             break;
         }
     }
     run.tick_with_gates(script, dt, &open);
+    leases.set(blob_id, run.breaching(script));
     // Read-only until there is something to write: a mutable borrow marks the
     // campaign changed, and every change is broadcast to guests.
     if campaign
@@ -2778,6 +2850,43 @@ mod tests {
         gates[inside] = true;
         run.tick_with_gates(&script, script.growth_seconds, &gates);
         assert!(matches!(run.sites[inside].stage, SiteStage::Budding { .. }));
+    }
+
+    #[test]
+    fn a_blob_beside_another_arc_spawns_clear_of_its_sites() {
+        let script = script();
+        let spots = CrisisSpots::authored();
+        let claims = crate::arc::director::claims(&spots, None, None, None);
+        let id = |core: usize| script.sites[core].id.as_str();
+        let beside_cult: Vec<_> = clear_cores(&script, &spots, &[AntagId::Cult], &claims)
+            .into_iter()
+            .map(id)
+            .collect();
+        assert_eq!(beside_cult, ["b_core", "c_core", "d_core"]);
+        assert_eq!(
+            clear_cores(&script, &spots, &[], &claims).len(),
+            4,
+            "alone, any spawn"
+        );
+    }
+
+    #[test]
+    fn only_budding_through_a_department_door_is_a_breach() {
+        let script = script();
+        let mut run = tunnel_run(&script);
+        let budding = SiteStage::Budding {
+            left: script.bud_seconds,
+        };
+        // A maintenance door onto a public hallway is not a department.
+        run.sites[at(&script, "a_gate")].stage = budding;
+        assert!(!run.breaching(&script));
+        run.sites[at(&script, "a_botany")].stage = budding;
+        assert!(run.breaching(&script));
+        run.sites[at(&script, "a_botany")].stage = SiteStage::Active;
+        assert!(
+            !run.breaching(&script),
+            "an established foothold is not urgent"
+        );
     }
 
     #[test]

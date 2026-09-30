@@ -134,7 +134,7 @@ fn drive(world: &mut World) {
         }
     }
     if elapsed > 37.0 && world.resource::<Scenario>().stage < 1 {
-        *world.get_mut::<InteractionMode>(player).unwrap() = InteractionMode::OrderDirectory {
+        *world.get_mut::<InteractionMode>(player).unwrap() = InteractionMode::Social {
             machine: None,
             return_to_book: false,
         };

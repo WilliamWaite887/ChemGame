@@ -351,7 +351,7 @@ fn hplc_is_available_in_training_and_career_without_unlocking_recipes() {
         app.world()
             .resource::<crate::knowledge::Knowledge>()
             .known_count(),
-        3
+        crate::knowledge::STARTING_RECIPES.len()
     );
     app.world_mut().entity_mut(bench).remove::<HplcReport>();
     app.insert_resource(SessionKind::Career);
@@ -367,7 +367,7 @@ fn hplc_is_available_in_training_and_career_without_unlocking_recipes() {
         app.world()
             .resource::<crate::knowledge::Knowledge>()
             .known_count(),
-        3,
+        crate::knowledge::STARTING_RECIPES.len(),
         "using HPLC must not bypass recipe discovery"
     );
 }

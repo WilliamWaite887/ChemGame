@@ -215,6 +215,11 @@ impl ShiftRules {
     }
 }
 
+/// How much longer the gap between ordinary orders gets for each antagonist
+/// arc running beside the first. At `Strained` (0.85) one extra arc brings the
+/// gap back to about the `Stable` pace. A starting value; not playtested.
+pub const EXTRA_ARC_GAP: f32 = 0.25;
+
 /// Live order pressure: capped station age supplies the baseline tier, co-op
 /// scales shared capacity, and the qualitative stability band compresses gaps
 /// and widens the queue. Stability never shortens patience on its own.
@@ -225,7 +230,9 @@ pub fn current_rules(config: &OrderConfig, shift: &Shift, chemist_count: usize) 
     let base = ShiftRules::for_tier(config, &config.ramp, tier);
     let scaled = scale_for_chemists(base, chemist_count, &config.ramp);
     let team_floor = config.ramp.gap_floor / chemist_count.max(1) as f32;
-    let multiplier = shift.stability_band.order_gap_multiplier();
+    let extra_arcs = shift.concurrent_arcs.saturating_sub(1) as f32;
+    let multiplier =
+        shift.stability_band.order_gap_multiplier() * (1.0 + EXTRA_ARC_GAP * extra_arcs);
     let rules = ShiftRules {
         gap_seconds: (
             (scaled.gap_seconds.0 * multiplier).max(team_floor),
@@ -1515,6 +1522,10 @@ struct ProgressSave {
     blob_progress: crate::blob::BlobProgress,
     #[serde(default)]
     ai_progress: crate::rogue_ai::AiProgress,
+    /// The replacement Changeling's private organism. See
+    /// `changeling::ChangelingState`.
+    #[serde(default)]
+    changeling_operation: Option<crate::changeling::Operation>,
     /// Admission clocks for simultaneous arcs. See `arc::director`.
     #[serde(default)]
     arc_admission: crate::arc::director::Admission,
@@ -1820,7 +1831,13 @@ fn load_progress(
     // first `Update`, so `arc::assign_campaign` sees a campaign already here
     // and leaves it alone. A save from before campaigns existed carries `None`
     // and gets a fresh one rolled instead.
-    if let Some(campaign) = save.campaign {
+    if let Some(mut campaign) = save.campaign {
+        for (id, antag) in campaign.adopt_replacements() {
+            info!(
+                "campaign #{}: old {antag:?} storyline handed to its replacement",
+                id.0
+            );
+        }
         commands.insert_resource(campaign);
     }
     *addictions = save.addictions;
@@ -1847,6 +1864,9 @@ fn load_progress(
     }
     if let Some(ai) = covert.ai.as_mut() {
         **ai = save.ai_progress.clone();
+    }
+    if let Some(changeling) = covert.changeling.as_mut() {
+        changeling.0 = save.changeling_operation.clone();
     }
     if let Some(admission) = covert.admission.as_mut() {
         **admission = save.arc_admission.clone();
@@ -1945,6 +1965,9 @@ pub struct CovertPersistence<'w> {
     pub spy: Option<ResMut<'w, crate::spy::SpyState>>,
     pub blob: Option<ResMut<'w, crate::blob::BlobProgress>>,
     pub ai: Option<ResMut<'w, crate::rogue_ai::AiProgress>>,
+    /// The Changeling's organism. Same ceiling; a reload must not renew its
+    /// regeneration or undo a rupture.
+    pub changeling: Option<ResMut<'w, crate::changeling::ChangelingState>>,
     pub admission: Option<ResMut<'w, crate::arc::director::Admission>>,
 }
 
@@ -2038,6 +2061,10 @@ fn persist_progress(
             .unwrap_or_default(),
         blob_progress: covert.blob.as_ref().map(|blob| (**blob).clone()).unwrap_or_default(),
         ai_progress: covert.ai.as_ref().map(|ai| (**ai).clone()).unwrap_or_default(),
+        changeling_operation: covert
+            .changeling
+            .as_ref()
+            .and_then(|changeling| changeling.0.clone()),
         arc_admission: covert.admission.as_ref().map(|a| (**a).clone()).unwrap_or_default(),
         addictions: addictions.clone(),
         estranged: estranged.map(|e| e.0.clone()).unwrap_or_default(),
@@ -2548,6 +2575,8 @@ mod tests {
             "ammoniated_mercury",
             "neurine",
             "seiver",
+            "helbital",
+            "calomel",
         ]
         .into_iter()
         .collect();
@@ -2555,7 +2584,7 @@ mod tests {
         assert_eq!(actual, expected);
         assert_eq!(
             base.requests.len() + treated.len(),
-            44,
+            46,
             "order-facing medicines must be unique"
         );
     }

@@ -752,7 +752,11 @@ fn observe(world: &mut World) {
     match mode {
         InteractionMode::ReadingBook(_) => evidence.set(Goal::Book),
         InteractionMode::OrderConversation(..) => evidence.set(Goal::Converse),
-        InteractionMode::OrderDirectory { .. } => evidence.set(Goal::Directory),
+        // Accepted orders sit on the crew directory's department pages, so
+        // opening it only counts once there is an accepted order to read.
+        InteractionMode::Social { .. } if evidence.has(Goal::Accept) => {
+            evidence.set(Goal::Directory);
+        }
         InteractionMode::Inspecting { item, .. } if evidence.packages.contains(&item) => {
             evidence.set(Goal::Inspect);
         }
@@ -1044,7 +1048,7 @@ fn observe(world: &mut World) {
             mode,
             InteractionMode::ReadingBook(_)
                 | InteractionMode::Inspecting { .. }
-                | InteractionMode::OrderDirectory { .. }
+                | InteractionMode::Social { .. }
                 | InteractionMode::OrderConversation(..)
         );
     let heating = containers.iter().any(|(_, c, _, slot)| {

@@ -164,7 +164,7 @@ pub(super) fn request_support(
         return;
     };
     let mut timer = Timer::from_seconds(def.retry_seconds, TimerMode::Once);
-    let Some(context) = intake.admit_for(
+    let Some(mut context) = intake.admit_for(
         crate::order_intake::RequestSource::Counter,
         &crew_def.name,
         &mut timer,
@@ -172,6 +172,8 @@ pub(super) fn request_support(
     ) else {
         return;
     };
+    // Saved with an accepted order, so a reload can put the step back.
+    context.step = Some(0);
     let lane = waiting.iter().count() as f32 * 0.95;
     let Some(crew) =
         crate::crew::recall_or_spawn_crew_member(&mut commands, &mut residents, crew_def, lane)
