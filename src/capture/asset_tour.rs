@@ -71,6 +71,7 @@ fn stop_tour(mut commands: Commands) {
     commands.remove_resource::<super::cult_tour::CultReview>();
     commands.remove_resource::<super::effect_tour::EffectReview>();
     commands.remove_resource::<crate::blob::visual_review::BlobReview>();
+    commands.remove_resource::<crate::rogue_ai::visual_review::AiReview>();
 }
 
 // Eye-height room views. Stable poses
@@ -119,13 +120,17 @@ fn tour(
     cult: Option<Res<super::cult_tour::CultReview>>,
     effects: Option<Res<super::effect_tour::EffectReview>>,
     blob: Option<Res<crate::blob::visual_review::BlobReview>>,
+    ai: Option<Res<crate::rogue_ai::visual_review::AiReview>>,
 ) {
     if cult.as_ref().is_some_and(|review| !review.ready)
         || blob.as_ref().is_some_and(|review| !review.ready)
+        || ai.as_ref().is_some_and(|review| !review.ready)
     {
         return;
     }
-    let views = if blob.is_some() {
+    let views = if ai.is_some() {
+        crate::rogue_ai::visual_review::VIEWS
+    } else if blob.is_some() {
         crate::blob::visual_review::VIEWS
     } else if effects.is_some() {
         super::effect_tour::VIEWS

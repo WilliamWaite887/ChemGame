@@ -1,14 +1,29 @@
-//! Local rogue-control prototype. Its state belongs to the campaign, while
-//! the visible cabinets are rebuilt from map spots after loading a save.
+//! Rogue station control.
+//!
+//! The command core, its monitor, and the terminals and vents spread around
+//! the station are ordinary station fixtures: they stand on the map (`ai.*`
+//! crisis spots) in every career, idle. When the AI arc runs, the core wakes,
+//! seizes a couple of fixtures near it and spreads to more as its
+//! synchronization advances. Each seized fixture turns its own attack on a
+//! chemist nearby until someone pulls its isolation handle. Its state belongs
+//! to the campaign; the fixtures are rebuilt from map spots after a load.
+
+mod presentation;
+#[cfg(debug_assertions)]
+pub(crate) mod visual_review;
+#[cfg(test)]
+use presentation::{cover_transform, handle_transform};
+use presentation::{dress_devices, dress_warnings, prepare_visuals, refresh_devices};
 
 use bevy::prelude::*;
 use bevy_replicon::prelude::*;
+use rand::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::arc::{AntagId, ArcOutcome, Campaign, CampaignId};
 use crate::body::{ApplyHeldRequested, Body};
 use crate::chem_data::ChemDb;
-use crate::containers::{Container, ContainerKind, InventorySlot, item_in_hand};
+use crate::containers::{item_in_hand, Container, ContainerKind, InventorySlot};
 use crate::hazards::{HazardFelt, HazardKind};
 use crate::interaction::{InteractRequested, Interactable};
 use crate::lab::{CrisisSpots, MapReady, Solid};
@@ -39,28 +54,39 @@ impl Plugin for RogueAiPlugin {
                         .chain()
                         .run_if(crate::net::is_authority)
                         .run_if(resource_exists::<MapReady>),
-                    (dress_devices, refresh_devices, dress_warnings),
+                    (dress_devices, refresh_devices, dress_warnings).chain(),
                 )
                     .run_if(in_state(crate::AppState::Playing))
                     .run_if(crate::session::career_session),
             );
+        #[cfg(debug_assertions)]
+        visual_review::register(app);
     }
 }
 
-/// A greybox uses existing, map-validated Engineering and maintenance spots.
-/// No door or chemistry-machine ownership is taken during this first slice.
-const SPOTS: [&str; 4] = [
-    "blob.d_engineering",
-    "blob.d_hall1",
-    "blob.d_hall2",
-    "blob.d_engineering_2",
-];
+pub(crate) const CORE: &str = "ai.core";
+pub(crate) const MONITOR: &str = "ai.monitor";
+/// Where a fresh AI run leaves a wrench and a water bottle.
+pub(crate) const SUPPLIES: &str = "ai.supplies";
+/// The spots the AI arc itself occupies; its fixtures are its own markers too.
+pub(crate) const CLAIMED: [&str; 3] = [CORE, MONITOR, SUPPLIES];
+const TERMINALS: &str = "ai.terminal.";
+const VENTS: &str = "ai.vent.";
+
 const DISRUPTION_SECONDS: f32 = 18.0;
 const SYNC_SECONDS: f32 = 600.0;
 const WATER_UNITS: f32 = 2.0;
 const REQUIRED_STRIKES: u8 = 3;
 const ATTACK_WARNING: f32 = 3.0;
 const ATTACK_RECOVERY: f32 = 12.0;
+/// Fixtures seized when the core wakes, then one more for every
+/// `SPREAD_SECONDS` of synchronization, up to `MAX_SEIZED`. Isolating one
+/// never frees a slot: an early response keeps the AI small.
+const INITIAL_SEIZED: usize = 2;
+const SPREAD_SECONDS: f32 = 90.0;
+const MAX_SEIZED: usize = 7;
+/// Each seizure picks among this many nearest free fixtures, so runs differ.
+const SPREAD_CHOICES: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AttackPhase {
@@ -78,41 +104,62 @@ impl Default for AttackPhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeviceRole {
     Core,
-    FloorRelay,
-    VentRelay,
+    /// Commands a floor discharge at a committed footprint.
+    Terminal,
+    /// Bursts along a fixed lane out of itself.
+    Vent,
     Monitor,
 }
 
 impl DeviceRole {
-    fn index(self) -> usize {
-        match self {
-            Self::Core => 0,
-            Self::FloorRelay => 1,
-            Self::VentRelay => 2,
-            Self::Monitor => 3,
+    fn of_spot(id: &str) -> Option<Self> {
+        if id == CORE {
+            Some(Self::Core)
+        } else if id == MONITOR {
+            Some(Self::Monitor)
+        } else if id.starts_with(TERMINALS) {
+            Some(Self::Terminal)
+        } else if id.starts_with(VENTS) {
+            Some(Self::Vent)
+        } else {
+            None
         }
     }
 
-    fn label(self, state: &AiProgress) -> &'static str {
+    /// 0 floor discharge, 1 vent burst; `None` for fixtures without one.
+    fn attack_kind(self) -> Option<u8> {
         match self {
-            Self::Core if state.isolated => "Isolated command core",
-            Self::Core if state.damage >= REQUIRED_STRIKES => "Pull core isolation handle",
-            Self::Core if state.disruption_left > 0.0 => "Exposed command coupling",
-            Self::Core => "Energized command coupling",
-            Self::FloorRelay if state.relays[0] => "Floor discharge relay: pull safety handle",
-            Self::FloorRelay => "Isolated floor discharge relay",
-            Self::VentRelay if state.relays[1] => "Vent burst relay: pull safety handle",
-            Self::VentRelay => "Isolated vent burst relay",
-            Self::Monitor => "Tracking monitor",
+            Self::Terminal => Some(0),
+            Self::Vent => Some(1),
+            Self::Core | Self::Monitor => None,
         }
     }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Core => "command core",
+            Self::Terminal => "terminal",
+            Self::Vent => "vent",
+            Self::Monitor => "monitor",
+        }
+    }
+}
+
+/// A fixture the AI has seized. Kept in seizure order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RogueFixture {
+    pub spot: String,
+    /// A pulled handle is durable and cannot be reasserted by ordinary repair.
+    pub isolated: bool,
+    /// Saves retain a committed warning and its locked point.
+    pub attack: AttackPhase,
 }
 
 #[derive(Resource, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AiProgress {
     pub campaign: Option<CampaignId>,
-    /// A pulled handle is durable and cannot be reasserted by ordinary repair.
-    pub relays: [bool; 2],
+    #[serde(default)]
+    pub fixtures: Vec<RogueFixture>,
     pub disruption_left: f32,
     pub damage: u8,
     pub isolated: bool,
@@ -125,16 +172,13 @@ pub struct AiProgress {
     pub effective_doses: u32,
     pub melee_attempts: u32,
     pub effective_hits: u32,
-    /// Each weapon can have one committed warning and must recover before
-    /// looking for a target again. Saves retain the warning and locked point.
-    pub attacks: [AttackPhase; 2],
 }
 
 impl Default for AiProgress {
     fn default() -> Self {
         Self {
             campaign: None,
-            relays: [true; 2],
+            fixtures: Vec::new(),
             disruption_left: 0.0,
             damage: 0,
             isolated: false,
@@ -145,10 +189,6 @@ impl Default for AiProgress {
             effective_doses: 0,
             melee_attempts: 0,
             effective_hits: 0,
-            attacks: [
-                AttackPhase::Cooldown { left: 8.0 },
-                AttackPhase::Cooldown { left: 25.0 },
-            ],
         }
     }
 }
@@ -179,18 +219,106 @@ impl AiProgress {
         self.sync_left = (self.sync_left - unpaused).max(0.0);
         self.sync_left <= 0.0
     }
+
+    /// How many fixtures the AI should hold by now, isolated ones included.
+    fn wanted_seized(&self) -> usize {
+        let elapsed = (SYNC_SECONDS - self.sync_left).max(0.0);
+        (INITIAL_SEIZED + (elapsed / SPREAD_SECONDS) as usize).min(MAX_SEIZED)
+    }
+
+    /// Everything goes quiet: the core was isolated or the link was cut.
+    fn shut_down(&mut self) {
+        for fixture in &mut self.fixtures {
+            fixture.isolated = true;
+            fixture.attack = AttackPhase::Recovery {
+                left: ATTACK_RECOVERY,
+            };
+        }
+    }
+
+    fn fixture(&self, spot: &str) -> Option<&RogueFixture> {
+        self.fixtures.iter().find(|fixture| fixture.spot == spot)
+    }
 }
 
-/// Public device identity and coarse state. Private timers stay on the host.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Every terminal and vent on the station, with its position.
+fn station_fixtures(spots: &CrisisSpots) -> Vec<(&str, Vec3)> {
+    [TERMINALS, VENTS]
+        .into_iter()
+        .flat_map(|prefix| spots.with_prefix(prefix))
+        .map(|(id, at)| (id, at.translation))
+        .collect()
+}
+
+/// Free fixtures, nearest first to the AI's live reach: its seized fixtures
+/// that are still live, or the core once none are.
+fn spread_candidates<'a>(
+    fixtures: &[(&'a str, Vec3)],
+    seized: &[RogueFixture],
+    core: Vec3,
+) -> Vec<&'a str> {
+    let mut sources: Vec<Vec3> = seized
+        .iter()
+        .filter(|fixture| !fixture.isolated)
+        .filter_map(|fixture| {
+            fixtures
+                .iter()
+                .find(|(id, _)| *id == fixture.spot)
+                .map(|(_, at)| *at)
+        })
+        .collect();
+    if sources.is_empty() {
+        sources.push(core);
+    }
+    let mut free: Vec<(&str, f32)> = fixtures
+        .iter()
+        .filter(|(id, _)| !seized.iter().any(|fixture| fixture.spot == *id))
+        .map(|(id, at)| {
+            let near = sources
+                .iter()
+                .map(|source| source.distance(*at))
+                .fold(f32::MAX, f32::min);
+            (*id, near)
+        })
+        .collect();
+    free.sort_by(|a, b| a.1.total_cmp(&b.1));
+    free.into_iter().map(|(id, _)| id).collect()
+}
+
+/// Public fixture identity and coarse state. Private timers stay on the host.
+#[derive(Component, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiDevice {
-    pub campaign: u64,
+    pub spot: String,
     pub role: DeviceRole,
+    /// Under the AI's control right now. False for an idle station fixture.
+    pub rogue: bool,
     pub isolated: bool,
     pub exposed: bool,
     pub broken: bool,
     /// Public, durable coupling damage; the three physical marks mirror hits.
     pub damage: u8,
+    /// A fixture whose attack is in its warning phase right now.
+    pub charging: bool,
+}
+
+impl AiDevice {
+    fn label(&self) -> &'static str {
+        match self.role {
+            DeviceRole::Core if self.isolated => "Isolated command core",
+            DeviceRole::Core if !self.rogue => "Station command core",
+            DeviceRole::Core if self.broken => "Pull core isolation handle",
+            DeviceRole::Core if self.exposed => "Exposed command coupling",
+            DeviceRole::Core => "Energized command coupling",
+            DeviceRole::Terminal if self.isolated => "Isolated station terminal",
+            DeviceRole::Terminal if self.rogue => "Overridden terminal: pull isolation handle",
+            DeviceRole::Terminal => "Station terminal",
+            DeviceRole::Vent if self.isolated => "Isolated ventilation outlet",
+            DeviceRole::Vent if self.rogue => "Overridden vent: pull isolation handle",
+            DeviceRole::Vent => "Ventilation outlet",
+            DeviceRole::Monitor if self.rogue => "Tracking monitor",
+            DeviceRole::Monitor => "Station monitor",
+        }
+    }
 }
 
 #[derive(Message, Clone, Copy, Debug)]
@@ -211,6 +339,11 @@ fn active(campaign: &Campaign) -> bool {
     campaign.antag == AntagId::Ai && campaign.module_owned()
 }
 
+/// The AI arc this progress belongs to, if it is the one running.
+fn running(campaign: &Campaign, progress: &AiProgress) -> bool {
+    active(campaign) && campaign.outcome.is_none() && progress.campaign == Some(campaign.id)
+}
+
 fn initialize(
     mut commands: Commands,
     campaign: Option<Res<Campaign>>,
@@ -223,39 +356,38 @@ fn initialize(
     if !active(&campaign) || campaign.outcome.is_some() || progress.campaign == Some(campaign.id) {
         return;
     }
-    if SPOTS.iter().any(|spot| spots.get(spot).is_none()) {
+    let Some(core) = spots.get(CORE) else {
         if !*missing_reported {
-            error!("rogue AI: missing Engineering map spot; encounter suspended");
+            error!("rogue AI: no `{CORE}` map spot; encounter suspended");
             *missing_reported = true;
         }
         return;
-    }
+    };
     *progress = AiProgress {
         campaign: Some(campaign.id),
         ..default()
     };
     // A first-time forced run must not depend on an NPC vendor having stock.
     // The lab's water supply can refill this bottle after missed windows.
-    if let Some(at) = spots.get(SPOTS[1]).map(|spot| spot.translation) {
+    let at = spots.get(SUPPLIES).unwrap_or(core).translation;
+    commands.spawn((
+        crate::combat::MeleeWeapon(crate::combat::MeleeKind::Wrench),
+        Transform::from_translation(at + Vec3::new(-0.55, 0.15, 0.0)),
+        Replicated,
+        crate::until_we_leave_the_lab(),
+    ));
+    if let Some(db) = db {
+        let mut bottle = Container::new(ContainerKind::Bottle);
+        let water = db.reagent("water");
+        bottle.mutate(&db, |solution| {
+            let _ = solution.add(water, chem_sim::Units::whole(20));
+        });
         commands.spawn((
-            crate::combat::MeleeWeapon(crate::combat::MeleeKind::Wrench),
-            Transform::from_translation(at + Vec3::new(-0.55, 0.15, 0.0)),
+            bottle,
+            Transform::from_translation(at + Vec3::new(0.55, 0.15, 0.0)),
             Replicated,
             crate::until_we_leave_the_lab(),
         ));
-        if let Some(db) = db {
-            let mut bottle = Container::new(ContainerKind::Bottle);
-            let water = db.reagent("water");
-            bottle.mutate(&db, |solution| {
-                let _ = solution.add(water, chem_sim::Units::whole(20));
-            });
-            commands.spawn((
-                bottle,
-                Transform::from_translation(at + Vec3::new(0.55, 0.15, 0.0)),
-                Replicated,
-                crate::until_we_leave_the_lab(),
-            ));
-        }
     }
 }
 
@@ -285,10 +417,39 @@ fn valid_action(
     Some(player)
 }
 
+/// What the tracking monitor shows: where the live seized fixtures are.
+fn monitor_readout(
+    progress: &AiProgress,
+    spots: &CrisisSpots,
+    areas: Option<&crate::lab::WalkableAreas>,
+) -> String {
+    let live: Vec<String> = progress
+        .fixtures
+        .iter()
+        .filter(|fixture| !fixture.isolated)
+        .filter_map(|fixture| {
+            let role = DeviceRole::of_spot(&fixture.spot)?;
+            let at = spots.get(&fixture.spot)?.translation;
+            let room = areas.and_then(|areas| areas.room_at(at));
+            Some(format!("{} {}", role.name(), crate::crew::in_room(room)))
+        })
+        .collect();
+    if live.is_empty() {
+        "The monitor lists no overridden fixtures. The core is still synchronizing.".into()
+    } else {
+        format!(
+            "The monitor lists overridden fixtures: {}.",
+            live.join(", ")
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn interact(
     mut requests: MessageReader<FromClient<InteractRequested>>,
     campaign: Option<Res<Campaign>>,
+    spots: Res<CrisisSpots>,
+    areas: Option<Res<crate::lab::WalkableAreas>>,
     mut progress: ResMut<AiProgress>,
     devices: Query<(&AiDevice, &Transform)>,
     chemists: Query<(Entity, &Chemist)>,
@@ -297,54 +458,58 @@ fn interact(
     mut radio: ResMut<RadioLog>,
 ) {
     let Some(campaign) = campaign else { return };
-    if !active(&campaign) || campaign.outcome.is_some() {
+    if !running(&campaign, &progress) {
+        requests.clear();
         return;
     }
     for request in requests.read() {
         let Ok((device, at)) = devices.get(request.target) else {
             continue;
         };
-        if device.campaign != campaign.id.0
-            || valid_action(
-                request.client_id,
-                at.translation,
-                &chemists,
-                &actors,
-                &solids,
-                crate::interaction::REACH,
-            )
-            .is_none()
+        if valid_action(
+            request.client_id,
+            at.translation,
+            &chemists,
+            &actors,
+            &solids,
+            crate::interaction::REACH,
+        )
+        .is_none()
         {
             continue;
         }
-        let line = match device.role {
-            DeviceRole::FloorRelay if progress.relays[0] => {
-                progress.relays[0] = false;
-                "The floor relay's safety handle locks down. Its discharge circuit goes quiet."
-            }
-            DeviceRole::VentRelay if progress.relays[1] => {
-                progress.relays[1] = false;
-                "The vent relay's safety handle locks down. Its shutters go still."
+        let line: String = match device.role {
+            DeviceRole::Terminal | DeviceRole::Vent => {
+                let name = device.role.name();
+                match progress
+                    .fixtures
+                    .iter_mut()
+                    .find(|fixture| fixture.spot == device.spot)
+                {
+                    Some(fixture) if !fixture.isolated => {
+                        fixture.isolated = true;
+                        fixture.attack = AttackPhase::Recovery {
+                            left: ATTACK_RECOVERY,
+                        };
+                        format!("The {name}'s isolation handle locks down. It goes dark and quiet.")
+                    }
+                    Some(_) => format!("The {name} is already isolated."),
+                    // An idle station fixture: nothing to isolate.
+                    None => continue,
+                }
             }
             DeviceRole::Core if progress.damage >= REQUIRED_STRIKES && !progress.isolated => {
                 progress.isolated = true;
-                progress.relays = [false; 2];
-                progress.attacks = [AttackPhase::Recovery {
-                    left: ATTACK_RECOVERY,
-                }; 2];
-                "The broken command coupling is physically isolated. The core shuts down."
+                progress.shut_down();
+                "The broken command coupling is physically isolated. The core shuts down.".into()
             }
             DeviceRole::Core if progress.disruption_left > 0.0 => {
-                "The exposed coupling is still intact. Strike its plates before the protection returns."
+                "The exposed coupling is still intact. Strike its plates before the protection returns.".into()
             }
             DeviceRole::Core => {
-                "The coupling is energized. A conductive splash could trip its protection long enough to break it."
+                "The coupling is energized. A conductive splash could trip its protection long enough to break it.".into()
             }
-            DeviceRole::FloorRelay => "The floor discharge relay is already isolated.",
-            DeviceRole::VentRelay => "The vent burst relay is already isolated.",
-            DeviceRole::Monitor => {
-                "The monitor shows two local sensor feeds: floor coupling and vent. Each has its own relay."
-            }
+            DeviceRole::Monitor => monitor_readout(&progress, &spots, areas.as_deref()),
         };
         radio.push(RadioEntry::new(RadioChannel::Engineering, line).silent());
     }
@@ -367,7 +532,7 @@ fn apply_chemistry(
     let (Some(campaign), Some(db)) = (campaign, db) else {
         return;
     };
-    if !active(&campaign) || campaign.outcome.is_some() {
+    if !running(&campaign, &progress) {
         return;
     }
     for request in requests.read() {
@@ -377,7 +542,7 @@ fn apply_chemistry(
         let Ok((device, at)) = devices.get(target) else {
             continue;
         };
-        if device.campaign != campaign.id.0 || device.role != DeviceRole::Core {
+        if device.role != DeviceRole::Core {
             continue;
         }
         let Some(player) = chemist_entity(&chemists, request.client_id) else {
@@ -438,14 +603,15 @@ fn receive_strikes(
     mut radio: ResMut<RadioLog>,
 ) {
     let Some(campaign) = campaign else { return };
-    if !active(&campaign) || campaign.outcome.is_some() {
+    if !running(&campaign, &progress) {
+        hits.clear();
         return;
     }
     for hit in hits.read() {
         let Ok(device) = devices.get(hit.target) else {
             continue;
         };
-        if device.campaign != campaign.id.0 || device.role != DeviceRole::Core {
+        if device.role != DeviceRole::Core {
             continue;
         }
         progress.melee_attempts = progress.melee_attempts.saturating_add(1);
@@ -467,15 +633,40 @@ fn receive_strikes(
     }
 }
 
+/// Seizes free fixtures until the AI holds as many as its synchronization
+/// has earned it, spreading outward from what it already controls.
+fn spread(progress: &mut AiProgress, spots: &CrisisSpots, rng: &mut impl Rng) {
+    let Some(core) = spots.get(CORE).map(|at| at.translation) else {
+        return;
+    };
+    let fixtures = station_fixtures(spots);
+    while progress.fixtures.len() < progress.wanted_seized() {
+        let candidates = spread_candidates(&fixtures, &progress.fixtures, core);
+        let nearest = &candidates[..candidates.len().min(SPREAD_CHOICES)];
+        let Some(spot) = nearest.choose(rng) else {
+            return;
+        };
+        progress.fixtures.push(RogueFixture {
+            spot: spot.to_string(),
+            isolated: false,
+            // Staggered so two seizures never open fire together.
+            attack: AttackPhase::Cooldown {
+                left: 8.0 + 6.0 * progress.fixtures.len() as f32,
+            },
+        });
+    }
+}
+
 fn advance(
     time: Res<Time>,
     arc: Option<Res<crate::arc::Script>>,
     campaign: Option<ResMut<Campaign>>,
+    spots: Res<CrisisSpots>,
     mut progress: ResMut<AiProgress>,
     mut radio: ResMut<RadioLog>,
 ) {
     let Some(mut campaign) = campaign else { return };
-    if !active(&campaign) || campaign.outcome.is_some() || progress.campaign != Some(campaign.id) {
+    if !running(&campaign, &progress) {
         return;
     }
     if progress.isolated {
@@ -485,7 +676,7 @@ fn advance(
                 &mut campaign,
                 ArcOutcome::StoppedDirectly,
                 &mut radio,
-                Some("Engineering isolated the rogue command core. Its relays are safe."),
+                Some("Engineering isolated the rogue command core. Station fixtures are safe."),
             );
         }
         return;
@@ -497,13 +688,11 @@ fn advance(
             .station_wide());
         return;
     }
+    spread(&mut progress, &spots, &mut rand::rng());
     if progress.tick(time.delta_secs().min(0.25)) {
         // The hostile leases belong to this campaign. They do not persist
         // into the next shift after the lost arc has been resolved.
-        progress.relays = [false; 2];
-        progress.attacks = [AttackPhase::Recovery {
-            left: ATTACK_RECOVERY,
-        }; 2];
+        progress.shut_down();
         if let Some(arc) = arc {
             crate::arc::finish_with_line(
                 &arc.0,
@@ -537,7 +726,7 @@ fn advance(
     }
 }
 
-fn attack_hits(kind: usize, emitter: Vec3, locked: Vec3, player: Vec3) -> bool {
+fn attack_hits(kind: u8, emitter: Vec3, locked: Vec3, player: Vec3) -> bool {
     if (player.y - locked.y).abs() > 1.5 {
         return false;
     }
@@ -559,7 +748,7 @@ fn clear_segment(from: Vec3, to: Vec3, blockers: impl Iterator<Item = (Vec3, Vec
 }
 
 fn attack_exposes(
-    kind: usize,
+    kind: u8,
     emitter: Vec3,
     locked: Vec3,
     player: Vec3,
@@ -580,44 +769,48 @@ fn attacks(
     mut felt: MessageWriter<ToClients<HazardFelt>>,
 ) {
     let Some(campaign) = campaign else { return };
-    if !active(&campaign)
-        || campaign.outcome.is_some()
-        || progress.campaign != Some(campaign.id)
-        || progress.isolated
-    {
+    if !running(&campaign, &progress) || progress.isolated {
         return;
     }
-    let emitters = [SPOTS[1], SPOTS[0]];
     let dt = time.delta_secs().clamp(0.0, 0.25);
-    for kind in 0..2 {
-        if !progress.relays[kind] {
-            progress.attacks[kind] = AttackPhase::Recovery {
-                left: ATTACK_RECOVERY,
-            };
+    for index in 0..progress.fixtures.len() {
+        let fixture = &progress.fixtures[index];
+        if fixture.isolated {
             continue;
         }
-        let Some(emitter) = spots.get(emitters[kind]).map(|at| at.translation) else {
+        let Some(kind) = DeviceRole::of_spot(&fixture.spot).and_then(DeviceRole::attack_kind)
+        else {
             continue;
         };
-        let phase = progress.attacks[kind];
-        progress.attacks[kind] = match phase {
+        let Some(emitter) = spots.get(&fixture.spot).map(|at| at.translation) else {
+            continue;
+        };
+        let next = match fixture.attack {
             AttackPhase::Cooldown { left } if left > dt => {
                 AttackPhase::Cooldown { left: left - dt }
             }
             AttackPhase::Cooldown { .. } => {
-                if progress.attacks.iter().enumerate().any(|(other, phase)| {
-                    other != kind
-                        && matches!(
-                            phase,
-                            AttackPhase::Warning { .. } | AttackPhase::Recovery { .. }
-                        )
-                }) {
-                    progress.attacks[kind] = AttackPhase::Cooldown { left: 0.5 };
+                // One attack at a time, station-wide: never two committed
+                // warnings a chemist cannot both escape.
+                let busy = progress
+                    .fixtures
+                    .iter()
+                    .enumerate()
+                    .any(|(other, fixture)| {
+                        other != index
+                            && !fixture.isolated
+                            && matches!(
+                                fixture.attack,
+                                AttackPhase::Warning { .. } | AttackPhase::Recovery { .. }
+                            )
+                    });
+                if busy {
+                    progress.fixtures[index].attack = AttackPhase::Cooldown { left: 0.5 };
                     continue;
                 }
+                let range = if kind == 0 { 5.0 } else { 3.4 };
                 let target = chemists.iter().find_map(|(at, body, _)| {
                     let point = at.translation;
-                    let range = if kind == 0 { 5.0 } else { 3.4 };
                     (!body.0.collapsed
                         && point.distance(emitter) <= range
                         && (point.y - emitter.y).abs() < 1.5
@@ -632,8 +825,8 @@ fn attacks(
                 });
                 if let Some(point) = target {
                     radio.push(RadioEntry::new(RadioChannel::Engineering,
-                        if kind == 0 { "The floor coupling fixes on a patch of floor. A capacitor begins to charge." }
-                        else { "The vent louvers turn toward a fixed lane and begin to pressurize." }).urgent());
+                        if kind == 0 { "A terminal's floor coupling fixes on a patch of floor. A capacitor begins to charge." }
+                        else { "A vent's louvers turn toward a fixed lane and begin to pressurize." }).urgent());
                     AttackPhase::Warning {
                         left: ATTACK_WARNING,
                         target: point.to_array(),
@@ -692,68 +885,74 @@ fn attacks(
             }
             AttackPhase::Recovery { .. } => AttackPhase::Cooldown { left: 5.0 },
         };
+        progress.fixtures[index].attack = next;
     }
 }
 
+/// Keeps one replicated entity per `ai.*` fixture on the map, always, and
+/// mirrors the running arc's state onto them.
 fn sync_world(
     mut commands: Commands,
     campaign: Option<Res<Campaign>>,
     progress: Res<AiProgress>,
     spots: Res<CrisisSpots>,
-    mut devices: Query<(Entity, &mut AiDevice, &mut Interactable)>,
+    mut devices: Query<(&mut AiDevice, &mut Interactable)>,
 ) {
-    let current = campaign
+    // Shown until the next arc replaces this one, so an isolated fixture
+    // stays dark after the AI is beaten.
+    let live = campaign
         .as_ref()
-        .filter(|c| active(c) && progress.campaign == Some(c.id));
-    for (entity, device, _) in &mut devices {
-        if current.is_none_or(|c| device.campaign != c.id.0) {
-            commands.entity(entity).despawn();
-        }
-    }
-    let Some(campaign) = current else { return };
-    let roles = [
-        DeviceRole::Core,
-        DeviceRole::FloorRelay,
-        DeviceRole::VentRelay,
-        DeviceRole::Monitor,
-    ];
-    for role in roles {
-        let Some(at) = spots.get(SPOTS[role.index()]) else {
+        .is_some_and(|c| active(c) && progress.campaign == Some(c.id));
+    let mut fixtures: Vec<(&str, Transform)> = [CORE, MONITOR]
+        .into_iter()
+        .filter_map(|id| spots.get(id).map(|at| (id, at)))
+        .collect();
+    fixtures.extend(spots.with_prefix(TERMINALS));
+    fixtures.extend(spots.with_prefix(VENTS));
+    for (spot, at) in fixtures {
+        let Some(role) = DeviceRole::of_spot(spot) else {
             continue;
         };
+        let seized = if live { progress.fixture(spot) } else { None };
+        let isolated = match role {
+            DeviceRole::Core | DeviceRole::Monitor => live && progress.isolated,
+            _ => seized.is_some_and(|fixture| fixture.isolated),
+        };
         let wanted = AiDevice {
-            campaign: campaign.id.0,
+            spot: spot.to_string(),
             role,
-            isolated: match role {
-                DeviceRole::Core => progress.isolated,
-                DeviceRole::FloorRelay => !progress.relays[0],
-                DeviceRole::VentRelay => !progress.relays[1],
-                DeviceRole::Monitor => progress.isolated,
-            },
-            exposed: role == DeviceRole::Core && progress.disruption_left > 0.0,
-            broken: role == DeviceRole::Core && progress.damage >= REQUIRED_STRIKES,
-            damage: if role == DeviceRole::Core {
+            rogue: !isolated
+                && match role {
+                    DeviceRole::Core | DeviceRole::Monitor => live,
+                    _ => seized.is_some(),
+                },
+            isolated,
+            exposed: live && role == DeviceRole::Core && progress.disruption_left > 0.0,
+            broken: live && role == DeviceRole::Core && progress.damage >= REQUIRED_STRIKES,
+            damage: if live && role == DeviceRole::Core {
                 progress.damage
             } else {
                 0
             },
+            charging: seized.is_some_and(|fixture| {
+                !fixture.isolated && matches!(fixture.attack, AttackPhase::Warning { .. })
+            }),
         };
-        if let Some((_, mut device, mut prompt)) = devices
-            .iter_mut()
-            .find(|(_, d, _)| d.campaign == wanted.campaign && d.role == role)
+        if let Some((mut device, mut prompt)) =
+            devices.iter_mut().find(|(device, _)| device.spot == spot)
         {
             if *device != wanted {
                 *device = wanted;
             }
-            let label = role.label(&progress);
+            let label = device.label();
             if prompt.label != label {
                 prompt.label = label.into();
             }
             continue;
         }
         commands.spawn((
+            Interactable::new(wanted.label()),
             wanted,
-            Interactable::new(role.label(&progress)),
             at,
             Visibility::default(),
             Replicated,
@@ -769,25 +968,36 @@ fn sync_warnings(
     spots: Res<CrisisSpots>,
     warnings: Query<(Entity, &AiWarning)>,
 ) {
-    let current = campaign
-        .as_ref()
-        .filter(|c| active(c) && c.outcome.is_none() && progress.campaign == Some(c.id));
+    let current = campaign.as_ref().filter(|c| running(c, &progress));
+    // Every committed warning, with the fixture it comes out of.
+    let committed: Vec<(u8, [f32; 3], Vec3)> = progress
+        .fixtures
+        .iter()
+        .filter(|fixture| !fixture.isolated)
+        .filter_map(|fixture| {
+            let AttackPhase::Warning { target, .. } = fixture.attack else {
+                return None;
+            };
+            let kind = DeviceRole::of_spot(&fixture.spot)?.attack_kind()?;
+            let emitter = spots.get(&fixture.spot)?.translation;
+            Some((kind, target, emitter))
+        })
+        .collect();
     for (entity, warning) in &warnings {
-        let keep = current.is_some_and(|c| warning.campaign == c.id.0
-            && matches!(progress.attacks[usize::from(warning.kind)], AttackPhase::Warning { target, .. } if target == warning.target));
+        let keep = current.is_some_and(|c| {
+            warning.campaign == c.id.0
+                && committed
+                    .iter()
+                    .any(|(kind, target, _)| *kind == warning.kind && *target == warning.target)
+        });
         if !keep {
             commands.entity(entity).despawn();
         }
     }
     let Some(campaign) = current else { return };
-    for kind in 0..2 {
-        let AttackPhase::Warning { target, .. } = progress.attacks[kind] else {
-            continue;
-        };
+    for (kind, target, emitter) in committed {
         if warnings.iter().any(|(_, warning)| {
-            warning.campaign == campaign.id.0
-                && usize::from(warning.kind) == kind
-                && warning.target == target
+            warning.campaign == campaign.id.0 && warning.kind == kind && warning.target == target
         }) {
             continue;
         }
@@ -795,9 +1005,6 @@ fn sync_warnings(
         let (at, rotation) = if kind == 0 {
             (locked + Vec3::Y * 0.04, Quat::IDENTITY)
         } else {
-            let Some(emitter) = spots.get(SPOTS[0]).map(|at| at.translation) else {
-                continue;
-            };
             let delta = Vec2::new(locked.x - emitter.x, locked.z - emitter.z).normalize_or_zero();
             let center = emitter + Vec3::new(delta.x * 1.75, 0.65, delta.y * 1.75);
             (center, Quat::from_rotation_y(delta.x.atan2(delta.y)))
@@ -805,7 +1012,7 @@ fn sync_warnings(
         commands.spawn((
             AiWarning {
                 campaign: campaign.id.0,
-                kind: kind as u8,
+                kind,
                 target,
             },
             Transform::from_translation(at).with_rotation(rotation),
@@ -816,247 +1023,148 @@ fn sync_warnings(
     }
 }
 
-#[derive(Resource)]
-struct GreyboxVisuals {
-    cabinet: Handle<Mesh>,
-    core: Handle<Mesh>,
-    handle: Handle<Mesh>,
-    cover: Handle<Mesh>,
-    damage_mark: Handle<Mesh>,
-    monitor: Handle<Mesh>,
-    active: Handle<StandardMaterial>,
-    safe: Handle<StandardMaterial>,
-    exposed: Handle<StandardMaterial>,
-    broken: Handle<StandardMaterial>,
-    scar: Handle<StandardMaterial>,
-    warning_floor: Handle<Mesh>,
-    warning_vent: Handle<Mesh>,
-    warning: Handle<StandardMaterial>,
-}
-
-fn prepare_visuals(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
-    commands.insert_resource(GreyboxVisuals {
-        cabinet: meshes.add(Cuboid::new(0.55, 0.7, 0.25)),
-        core: meshes.add(Cuboid::new(0.8, 1.3, 0.65)),
-        handle: meshes.add(Cuboid::new(0.14, 0.30, 0.12)),
-        cover: meshes.add(Cuboid::new(0.72, 0.56, 0.05)),
-        damage_mark: meshes.add(Cuboid::new(0.14, 0.24, 0.04)),
-        monitor: meshes.add(Cuboid::new(0.5, 0.16, 0.2)),
-        active: materials.add(Color::srgb(0.20, 0.35, 0.45)),
-        safe: materials.add(Color::srgb(0.25, 0.30, 0.28)),
-        exposed: materials.add(Color::srgb(0.55, 0.39, 0.13)),
-        broken: materials.add(Color::srgb(0.52, 0.52, 0.43)),
-        scar: materials.add(Color::srgb(0.05, 0.09, 0.10)),
-        warning_floor: meshes.add(Cylinder::new(1.0, 0.025)),
-        warning_vent: meshes.add(Cuboid::new(1.6, 1.3, 3.5)),
-        warning: materials.add(StandardMaterial {
-            base_color: Color::srgba(0.85, 0.35, 0.10, 0.27),
-            alpha_mode: AlphaMode::Blend,
-            unlit: true,
-            ..default()
-        }),
-    });
-}
-
-fn dress_warnings(
-    mut commands: Commands,
-    visuals: Option<Res<GreyboxVisuals>>,
-    warnings: Query<(Entity, &AiWarning), Without<Dressed>>,
-) {
-    let Some(visuals) = visuals else { return };
-    for (entity, warning) in &warnings {
-        let mesh = if warning.kind == 0 {
-            visuals.warning_floor.clone()
-        } else {
-            visuals.warning_vent.clone()
-        };
-        commands
-            .entity(entity)
-            .insert(Dressed)
-            .with_children(|parent| {
-                parent.spawn((
-                    Mesh3d(mesh),
-                    MeshMaterial3d(visuals.warning.clone()),
-                    Transform::default(),
-                ));
-            });
-    }
-}
-
-#[derive(Component)]
-struct Dressed;
-
-#[derive(Component, Clone, Copy)]
-enum DeviceVisualPart {
-    Shell,
-    Handle,
-    Cover(i8),
-    DamageMark(u8),
-}
-
-fn device_material(
-    device: &AiDevice,
-    part: DeviceVisualPart,
-    visuals: &GreyboxVisuals,
-) -> Handle<StandardMaterial> {
-    match part {
-        DeviceVisualPart::DamageMark(index) if index < device.damage => visuals.scar.clone(),
-        DeviceVisualPart::DamageMark(_) if device.exposed => visuals.exposed.clone(),
-        DeviceVisualPart::DamageMark(_) => visuals.active.clone(),
-        DeviceVisualPart::Handle if device.broken && !device.isolated => visuals.exposed.clone(),
-        _ if device.isolated => visuals.safe.clone(),
-        _ if device.broken => visuals.broken.clone(),
-        _ if device.exposed => visuals.exposed.clone(),
-        _ => visuals.active.clone(),
-    }
-}
-
-fn handle_transform(device: &AiDevice) -> Transform {
-    // The handle hangs down only once isolation is available, then settles
-    // lower again when pulled. The shape carries the action without a radio cue.
-    let (y, z) = if device.role == DeviceRole::Core {
-        (
-            if device.isolated {
-                -0.20
-            } else if device.broken {
-                -0.06
-            } else {
-                0.16
-            },
-            0.48,
-        )
-    } else {
-        (if device.isolated { -0.08 } else { 0.12 }, 0.19)
-    };
-    Transform::from_xyz(0.0, y, z)
-}
-
-fn cover_transform(device: &AiDevice, face: i8) -> Transform {
-    let opened = device.exposed || device.broken || device.isolated;
-    Transform::from_xyz(
-        0.0,
-        if opened { -0.28 } else { 0.32 },
-        f32::from(face) * 0.36,
-    )
-}
-
-fn dress_devices(
-    mut commands: Commands,
-    visuals: Option<Res<GreyboxVisuals>>,
-    devices: Query<(Entity, &AiDevice), (With<AiDevice>, Without<Dressed>)>,
-) {
-    let Some(visuals) = visuals else { return };
-    for (entity, device) in &devices {
-        let mesh = match device.role {
-            DeviceRole::Core => visuals.core.clone(),
-            DeviceRole::Monitor => visuals.monitor.clone(),
-            _ => visuals.cabinet.clone(),
-        };
-        commands
-            .entity(entity)
-            .insert(Dressed)
-            .with_children(|parent| {
-                parent.spawn((
-                    Mesh3d(mesh),
-                    MeshMaterial3d(device_material(device, DeviceVisualPart::Shell, &visuals)),
-                    DeviceVisualPart::Shell,
-                    Transform::default(),
-                ));
-                if device.role != DeviceRole::Monitor {
-                    parent.spawn((
-                        Mesh3d(visuals.handle.clone()),
-                        MeshMaterial3d(device_material(device, DeviceVisualPart::Handle, &visuals)),
-                        DeviceVisualPart::Handle,
-                        handle_transform(device),
-                    ));
-                }
-                if device.role == DeviceRole::Core {
-                    for face in [-1, 1] {
-                        parent.spawn((
-                            Mesh3d(visuals.cover.clone()),
-                            MeshMaterial3d(device_material(
-                                device,
-                                DeviceVisualPart::Cover(face),
-                                &visuals,
-                            )),
-                            DeviceVisualPart::Cover(face),
-                            cover_transform(device, face),
-                        ));
-                    }
-                    for index in 0..REQUIRED_STRIKES {
-                        // Inset bars become dark, raised fractures as blows land.
-                        // Mirror them on both faces so the cue survives approach
-                        // from either maintenance corridor.
-                        for face in [-1.0, 1.0] {
-                            parent.spawn((
-                                Mesh3d(visuals.damage_mark.clone()),
-                                MeshMaterial3d(device_material(
-                                    device,
-                                    DeviceVisualPart::DamageMark(index),
-                                    &visuals,
-                                )),
-                                DeviceVisualPart::DamageMark(index),
-                                Transform::from_xyz(
-                                    (f32::from(index) - 1.0) * 0.22,
-                                    0.38,
-                                    face * if index < device.damage { 0.36 } else { 0.34 },
-                                ),
-                            ));
-                        }
-                    }
-                }
-            });
-    }
-}
-
-fn refresh_devices(
-    visuals: Option<Res<GreyboxVisuals>>,
-    devices: Query<(&AiDevice, &Children), Changed<AiDevice>>,
-    mut parts: Query<(
-        &DeviceVisualPart,
-        &mut MeshMaterial3d<StandardMaterial>,
-        &mut Transform,
-    )>,
-) {
-    let Some(visuals) = visuals else { return };
-    for (device, children) in &devices {
-        for child in children.iter() {
-            if let Ok((part, mut assigned, mut transform)) = parts.get_mut(child) {
-                assigned.0 = device_material(device, *part, &visuals);
-                match part {
-                    DeviceVisualPart::Handle => *transform = handle_transform(device),
-                    DeviceVisualPart::Cover(face) => *transform = cover_transform(device, *face),
-                    DeviceVisualPart::DamageMark(index) => {
-                        transform.translation.z = transform.translation.z.signum()
-                            * if *index < device.damage { 0.36 } else { 0.34 };
-                    }
-                    DeviceVisualPart::Shell => {}
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use crate::arc::{ArcLifecycle, Mode};
 
-    #[test]
-    fn isolation_handle_moves_through_locked_ready_and_pulled_states() {
-        let mut device = AiDevice {
-            campaign: 1,
+    fn ai_campaign() -> Campaign {
+        let mut campaign = Campaign::new(AntagId::Ai, Mode::Chemist, 0);
+        campaign.lifecycle = ArcLifecycle::Module;
+        campaign
+    }
+
+    fn core_device() -> AiDevice {
+        AiDevice {
+            spot: CORE.into(),
             role: DeviceRole::Core,
+            rogue: true,
             isolated: false,
             exposed: false,
             broken: false,
             damage: 0,
+            charging: false,
+        }
+    }
+
+    /// The real map's `ai.*` markers, placed at their authored positions.
+    fn map_spots() -> CrisisSpots {
+        let map = include_str!("../../assets/maps/lab.map");
+        let mut spots = CrisisSpots::default();
+        let mut id = None;
+        let mut origin = None;
+        for line in map.lines() {
+            let line = line.trim();
+            if line == "{" {
+                id = None;
+                origin = None;
+            } else if let Some(rest) = line.strip_prefix("\"id\" \"") {
+                id = Some(rest.trim_end_matches('"').to_string());
+            } else if let Some(rest) = line.strip_prefix("\"origin\" \"") {
+                let v: Vec<f32> = rest
+                    .trim_end_matches('"')
+                    .split_whitespace()
+                    .filter_map(|n| n.parse().ok())
+                    .collect();
+                origin = (v.len() == 3).then(|| Vec3::new(-v[1] / 40.0, v[2] / 40.0, -v[0] / 40.0));
+            } else if line == "}" {
+                if let (Some(id), Some(at)) = (id.take(), origin.take()) {
+                    if id.starts_with("ai.") {
+                        spots.insert(id, Transform::from_translation(at));
+                    }
+                }
+            }
+        }
+        spots
+    }
+
+    #[test]
+    fn the_station_has_its_ai_fixtures_whether_or_not_the_ai_is_running() {
+        let spots = map_spots();
+        for id in CLAIMED {
+            assert!(spots.get(id).is_some(), "missing map marker {id}");
+        }
+        assert!(spots.with_prefix(TERMINALS).len() >= 5);
+        assert!(spots.with_prefix(VENTS).len() >= 5);
+        let fixtures = 2 + station_fixtures(&spots).len();
+
+        // A Cult career: every fixture stands on the station, idle.
+        let mut app = App::new();
+        app.insert_resource(Campaign::new(AntagId::Cult, Mode::Chemist, 0))
+            .insert_resource(spots)
+            .init_resource::<AiProgress>()
+            .add_systems(Update, (initialize, sync_world).chain());
+        app.update();
+        let world = app.world_mut();
+        let devices: Vec<AiDevice> = world.query::<&AiDevice>().iter(world).cloned().collect();
+        assert_eq!(devices.len(), fixtures);
+        assert!(devices
+            .iter()
+            .all(|device| !device.rogue && !device.isolated));
+    }
+
+    #[test]
+    fn the_ai_spreads_from_the_core_as_synchronization_advances() {
+        let spots = map_spots();
+        let core = spots.get(CORE).unwrap().translation;
+        let fixtures = station_fixtures(&spots);
+        let mut progress = AiProgress::default();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+
+        spread(&mut progress, &spots, &mut rng);
+        assert_eq!(progress.fixtures.len(), INITIAL_SEIZED);
+        // The first seizures are among the fixtures nearest the core.
+        let nearest = spread_candidates(&fixtures, &[], core);
+        assert!(nearest[..SPREAD_CHOICES].contains(&progress.fixtures[0].spot.as_str()));
+
+        // Isolating one frees no slot; only synchronization earns another.
+        progress.fixtures[0].isolated = true;
+        spread(&mut progress, &spots, &mut rng);
+        assert_eq!(progress.fixtures.len(), INITIAL_SEIZED);
+        progress.sync_left -= SPREAD_SECONDS;
+        spread(&mut progress, &spots, &mut rng);
+        assert_eq!(progress.fixtures.len(), INITIAL_SEIZED + 1);
+
+        progress.sync_left = 0.0;
+        spread(&mut progress, &spots, &mut rng);
+        assert_eq!(progress.fixtures.len(), MAX_SEIZED);
+        let mut unique: Vec<_> = progress.fixtures.iter().map(|f| &f.spot).collect();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), MAX_SEIZED, "a fixture is never seized twice");
+    }
+
+    #[test]
+    fn spread_grows_from_live_fixtures_not_isolated_ones() {
+        let fixtures = [
+            ("ai.vent.a", Vec3::new(0.0, 0.0, 0.0)),
+            ("ai.vent.b", Vec3::new(10.0, 0.0, 0.0)),
+            ("ai.vent.c", Vec3::new(11.0, 0.0, 0.0)),
+            ("ai.vent.d", Vec3::new(-1.0, 0.0, 0.0)),
+        ];
+        let seized = |isolated| {
+            vec![RogueFixture {
+                spot: "ai.vent.b".into(),
+                isolated,
+                attack: AttackPhase::default(),
+            }]
         };
+        let core = Vec3::ZERO;
+        assert_eq!(
+            spread_candidates(&fixtures, &seized(false), core)[0],
+            "ai.vent.c"
+        );
+        // With nothing live, the core is where it reaches from again.
+        assert_eq!(
+            spread_candidates(&fixtures, &seized(true), core)[0],
+            "ai.vent.a"
+        );
+    }
+
+    #[test]
+    fn isolation_handle_moves_through_locked_ready_and_pulled_states() {
+        let mut device = core_device();
         let locked = handle_transform(&device).translation.y;
         let closed_cover = cover_transform(&device, 1).translation.y;
         device.exposed = true;
@@ -1067,44 +1175,39 @@ mod tests {
         device.isolated = true;
         let pulled = handle_transform(&device).translation.y;
         assert!(locked > ready && ready > pulled);
-        let relay = AiDevice {
-            role: DeviceRole::FloorRelay,
+        let vent = AiDevice {
+            role: DeviceRole::Vent,
             isolated: false,
             ..device
         };
         assert!(
-            handle_transform(&relay).translation.y
+            handle_transform(&vent).translation.y
                 > handle_transform(&AiDevice {
                     isolated: true,
-                    ..relay
+                    ..vent.clone()
                 })
                 .translation
                 .y
         );
     }
 
-    #[test]
-    fn floor_sensor_warns_from_its_local_emitter_when_core_monitor_is_behind_a_wall() {
-        let mut campaign = Campaign::new(AntagId::Ai, Mode::Chemist, 0);
-        campaign.lifecycle = ArcLifecycle::Module;
+    /// A seized terminal at the origin and a chemist `at`, run for a frame.
+    fn terminal_attack_app(seized: bool, at: Vec3) -> App {
+        let campaign = ai_campaign();
         let mut spots = CrisisSpots::default();
-        spots.insert(SPOTS[0], Transform::from_xyz(-2.0, 0.0, 2.0));
-        spots.insert(SPOTS[1], Transform::from_xyz(0.0, 0.0, 0.0));
-        spots.insert(SPOTS[2], Transform::from_xyz(10.0, 0.0, 0.0));
-        spots.insert(SPOTS[3], Transform::from_xyz(-2.0, 0.0, 2.0));
-        let player = Vec3::new(0.0, 0.0, 2.0);
-        let wall = Vec3::new(-1.0, 0.0, 2.0);
-        assert!(!clear_segment(
-            spots.get(SPOTS[3]).unwrap().translation,
-            player,
-            [(wall, Vec3::new(0.1, 1.0, 0.4))].into_iter()
-        ));
+        spots.insert(CORE, Transform::from_xyz(-20.0, 0.0, 0.0));
+        spots.insert("ai.terminal.test", Transform::default());
         let mut state = AiProgress {
             campaign: Some(campaign.id),
             ..default()
         };
-        state.relays[1] = false;
-        state.attacks[0] = AttackPhase::Cooldown { left: 0.0 };
+        if seized {
+            state.fixtures.push(RogueFixture {
+                spot: "ai.terminal.test".into(),
+                isolated: false,
+                attack: AttackPhase::Cooldown { left: 0.0 },
+            });
+        }
         let mut app = App::new();
         app.insert_resource(campaign)
             .insert_resource(spots)
@@ -1118,26 +1221,57 @@ mod tests {
                 client: ClientId::Server,
             },
             Body::default(),
-            Transform::from_translation(player),
-        ));
-        app.world_mut().spawn((
-            Solid {
-                half_extents: Vec3::new(0.1, 1.0, 0.4),
-            },
-            Transform::from_translation(wall),
+            Transform::from_translation(at),
         ));
         app.update();
+        app
+    }
+
+    #[test]
+    fn a_seized_fixture_warns_from_where_it_stands() {
+        let app = terminal_attack_app(true, Vec3::new(0.0, 0.0, 2.0));
         assert!(matches!(
-            app.world().resource::<AiProgress>().attacks[0],
+            app.world().resource::<AiProgress>().fixtures[0].attack,
             AttackPhase::Warning { .. }
         ));
+        let app = terminal_attack_app(true, Vec3::new(0.0, 0.0, 9.0));
+        assert!(
+            matches!(
+                app.world().resource::<AiProgress>().fixtures[0].attack,
+                AttackPhase::Cooldown { .. }
+            ),
+            "out of the terminal's reach"
+        );
+    }
+
+    #[test]
+    fn only_one_fixture_warns_at_a_time() {
+        let mut app = terminal_attack_app(true, Vec3::new(0.0, 0.0, 2.0));
+        let mut progress = app.world().resource::<AiProgress>().clone();
+        progress.fixtures.push(RogueFixture {
+            spot: "ai.vent.test".into(),
+            isolated: false,
+            attack: AttackPhase::Cooldown { left: 0.0 },
+        });
+        app.world_mut()
+            .resource_mut::<CrisisSpots>()
+            .insert("ai.vent.test", Transform::from_xyz(0.0, 0.0, 1.0));
+        app.insert_resource(progress);
+        app.update();
+        let attacks: Vec<_> = app
+            .world()
+            .resource::<AiProgress>()
+            .fixtures
+            .iter()
+            .map(|f| f.attack)
+            .collect();
+        assert!(matches!(attacks[0], AttackPhase::Warning { .. }));
+        assert!(matches!(attacks[1], AttackPhase::Cooldown { .. }));
     }
 
     #[test]
     fn extra_strikes_on_broken_coupling_point_to_isolation_instead_of_disruption() {
-        let mut campaign = Campaign::new(AntagId::Ai, Mode::Chemist, 0);
-        campaign.lifecycle = ArcLifecycle::Module;
-        let campaign_id = campaign.id.0;
+        let campaign = ai_campaign();
         let state = AiProgress {
             campaign: Some(campaign.id),
             damage: REQUIRED_STRIKES,
@@ -1152,12 +1286,9 @@ mod tests {
         let target = app
             .world_mut()
             .spawn(AiDevice {
-                campaign: campaign_id,
-                role: DeviceRole::Core,
-                isolated: false,
-                exposed: false,
                 broken: true,
                 damage: REQUIRED_STRIKES,
+                ..core_device()
             })
             .id();
         app.world_mut()
@@ -1180,18 +1311,9 @@ mod tests {
     }
 
     #[test]
-    fn forced_run_rebuilds_four_devices_and_keeps_saved_relay_cuts() {
-        let map = include_str!("../../assets/maps/lab.map");
-        let mut spots = CrisisSpots::default();
-        for (index, id) in SPOTS.into_iter().enumerate() {
-            assert!(
-                map.contains(&format!("\"id\" \"{id}\"")),
-                "missing real map marker {id}"
-            );
-            spots.insert(id, Transform::from_xyz(index as f32 * 2.0, 0.5, 0.0));
-        }
-        let mut campaign = Campaign::new(AntagId::Ai, Mode::Chemist, 0);
-        campaign.lifecycle = ArcLifecycle::Module;
+    fn fixtures_mirror_seizure_charging_and_isolation() {
+        let spots = map_spots();
+        let campaign = ai_campaign();
         let id = campaign.id;
         let mut app = App::new();
         app.insert_resource(campaign)
@@ -1200,37 +1322,63 @@ mod tests {
             .add_systems(Update, (initialize, sync_world).chain());
         app.update();
         assert_eq!(app.world().resource::<AiProgress>().campaign, Some(id));
-        let world = app.world_mut();
-        let mut devices = world.query::<&AiDevice>();
-        assert_eq!(devices.iter(world).count(), 4);
-        app.world_mut().resource_mut::<AiProgress>().relays[0] = false;
+        let [first, second] = ["ai.vent.engineering", "ai.terminal.cargo"];
+        app.world_mut().resource_mut::<AiProgress>().fixtures = vec![
+            RogueFixture {
+                spot: first.into(),
+                isolated: true,
+                attack: AttackPhase::default(),
+            },
+            RogueFixture {
+                spot: second.into(),
+                isolated: false,
+                attack: AttackPhase::Warning {
+                    left: 1.0,
+                    target: [0.0; 3],
+                },
+            },
+        ];
         app.update();
-        assert!(!app.world().resource::<AiProgress>().relays[0]);
         let world = app.world_mut();
-        let mut devices = world.query::<&AiDevice>();
-        let floor = devices
-            .iter(world)
-            .find(|device| device.role == DeviceRole::FloorRelay)
-            .copied()
-            .unwrap();
-        assert!(floor.isolated);
-        app.world_mut().resource_mut::<AiProgress>().damage = 2;
-        app.update();
-        let world = app.world_mut();
-        let mut devices = world.query::<&AiDevice>();
-        let core = devices
-            .iter(world)
-            .find(|device| device.role == DeviceRole::Core)
-            .copied()
-            .unwrap();
-        assert_eq!(core.damage, 2);
-        assert!(!core.broken);
+        let devices: Vec<AiDevice> = world.query::<&AiDevice>().iter(world).cloned().collect();
+        let device = |spot: &str| devices.iter().find(|d| d.spot == spot).unwrap();
+        assert!(device(first).isolated && !device(first).rogue);
+        assert!(device(second).rogue && device(second).charging);
+        assert!(device(CORE).rogue);
+        let idle = devices
+            .iter()
+            .filter(|d| matches!(d.role, DeviceRole::Terminal | DeviceRole::Vent))
+            .filter(|d| !d.rogue && !d.isolated)
+            .count();
+        assert_eq!(
+            idle,
+            devices.len() - 2 - 2,
+            "everything else stays an ordinary fixture"
+        );
     }
 
     #[test]
-    fn core_requires_disruption_strikes_and_isolation_even_after_both_relays_are_cut() {
+    fn isolating_the_core_shuts_every_fixture_down() {
         let mut state = AiProgress::default();
-        state.relays = [false; 2];
+        state.fixtures.push(RogueFixture {
+            spot: "ai.vent.a".into(),
+            isolated: false,
+            attack: AttackPhase::Warning {
+                left: 1.0,
+                target: [0.0; 3],
+            },
+        });
+        state.shut_down();
+        assert!(state.fixtures.iter().all(|f| f.isolated));
+        assert!(matches!(
+            state.fixtures[0].attack,
+            AttackPhase::Recovery { .. }
+        ));
+    }
+
+    #[test]
+    fn core_requires_disruption_strikes_and_isolation_even_with_every_fixture_cut() {
+        let mut state = AiProgress::default();
         assert!(!state.strike());
         assert!(state.disrupt());
         assert!(state.strike());
@@ -1253,12 +1401,27 @@ mod tests {
             campaign: Some(CampaignId(44)),
             ..default()
         };
-        state.relays[1] = false;
+        state.fixtures.push(RogueFixture {
+            spot: "ai.vent.a".into(),
+            isolated: true,
+            attack: AttackPhase::Recovery { left: 3.0 },
+        });
         state.disrupt();
         state.strike();
         state.tick(2.0);
         let saved: AiProgress = ron::from_str(&ron::to_string(&state).unwrap()).unwrap();
         assert_eq!(saved, state);
+    }
+
+    #[test]
+    fn a_save_from_the_two_relay_prototype_still_loads() {
+        let old = "(campaign: Some((3)), relays: (false, true), disruption_left: 0.0, damage: 1, \
+                   isolated: false, sync_left: 300.0, warned: true, chemical_attempts: 1, \
+                   effective_doses: 1, melee_attempts: 1, effective_hits: 1, \
+                   attacks: (Cooldown(left: 1.0), Recovery(left: 2.0)))";
+        let loaded: AiProgress = ron::from_str(old).unwrap();
+        assert_eq!(loaded.damage, 1);
+        assert!(loaded.fixtures.is_empty());
     }
 
     #[test]

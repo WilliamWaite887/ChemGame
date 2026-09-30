@@ -19,7 +19,7 @@ use bevy::prelude::*;
 use bevy::ui::auto_directional_navigation::{AutoDirectionalNavigation, AutoDirectionalNavigator};
 
 use crate::AppState;
-use crate::arc::{AntagId, CampaignChoice, Mode};
+use crate::arc::{AntagId, CampaignChoice};
 use crate::net::lobby::LobbyCommand;
 use crate::net::{self, ConnectFailed, LaunchMode};
 use crate::saves::{self, SaveSlot};
@@ -51,9 +51,6 @@ pub enum MenuScreen {
     NameCareer,
     Training,
     TrainingLessons,
-    /// Which side to play a brand new save from. Only ever reached when at
-    /// least one antagonist has been thwarted — see [`show_campaign_screen`].
-    Campaign,
     /// Debug-only deterministic campaign selection for a fresh chemist save.
     /// Shipping builds do not compile this screen or any route to it.
     #[cfg(debug_assertions)]
@@ -128,7 +125,6 @@ impl Plugin for MenuPlugin {
             .add_systems(OnEnter(MenuScreen::Multiplayer), show_multiplayer_screen)
             .add_systems(OnEnter(MenuScreen::Save), show_save_screen)
             .add_systems(OnEnter(MenuScreen::NameCareer), show_name_career_screen)
-            .add_systems(OnEnter(MenuScreen::Campaign), show_campaign_screen)
             .add_systems(
                 OnEnter(MenuScreen::LobbyVisibility),
                 show_lobby_visibility_screen,
@@ -155,7 +151,6 @@ impl Plugin for MenuPlugin {
                 OnExit(MenuScreen::NameCareer),
                 (clear_screen, reset_pending_new_career),
             )
-            .add_systems(OnExit(MenuScreen::Campaign), clear_screen)
             .add_systems(OnExit(MenuScreen::LobbyVisibility), clear_screen)
             .add_systems(OnExit(MenuScreen::Lobby), clear_screen)
             .add_systems(OnExit(MenuScreen::Connecting), clear_screen)
@@ -936,13 +931,6 @@ pub(crate) enum MenuAction {
     /// Starts a fresh chemist save against this known antagonist.
     #[cfg(debug_assertions)]
     NewTestChemistRun(AntagId),
-    /// A new save played the ordinary way: a hidden antagonist, rolled for
-    /// you. Only ever reached from the campaign screen — with nothing
-    /// unlocked, [`MenuAction::NewSave`] starts one of these directly.
-    NewChemistRun,
-    /// A new save played from the other side, working for an antagonist this
-    /// machine has already beaten.
-    NewAntagonistRun(AntagId),
     LoadSave(String),
     /// Creates the Steam lobby at the chosen visibility and opens the seats.
     OpenLobby(crate::net::lobby::Visibility),
@@ -1741,45 +1729,6 @@ fn delete_confirmation_card(panel: &mut ChildSpawnerCommands, name: &str) {
         });
 }
 
-/// Which side to play a new save from.
-///
-/// Only reached once at least one antagonist has been thwarted — see the
-/// `MenuAction::NewSave` arm in [`handle_menu_clicks`]. A first-time player
-/// never sees this screen at all, because seeing it would give away that
-/// there is something behind the ordinary game to find.
-fn show_campaign_screen(mut commands: Commands) {
-    let unlocked = saves::thwarted_antags();
-
-    menu_panel_shell(
-        &mut commands,
-        MenuRoot,
-        "A new career",
-        "You have stopped one of them before. That door swings both ways now.",
-        |panel| {
-            panel.spawn(choice(
-                "Chemistry lab",
-                "Work the counter. Something is moving on the station and nobody \
-                 has told you what.",
-                MenuAction::NewChemistRun,
-            ));
-
-            for antag in unlocked {
-                panel.spawn(choice(
-                    format!("Work for {}", antag.label()),
-                    "You know exactly what they want, because you stopped them \
-                     doing it once. Supply them, and keep Security off your back \
-                     long enough for it to matter.",
-                    MenuAction::NewAntagonistRun(antag),
-                ));
-            }
-
-            panel.spawn(row()).with_children(|row| {
-                row.spawn(button("Back", MenuAction::Back));
-            });
-        },
-    );
-}
-
 /// Deterministic campaign selection for development and manual testing.
 ///
 /// This is deliberately a separate screen from antagonist-mode unlocks: these
@@ -1797,7 +1746,7 @@ fn show_antagonist_test_screen(mut commands: Commands) {
             for antag in AntagId::ALL {
                 panel.spawn(choice(
                     antag.label(),
-                    "Force this campaign without changing antagonist-run unlocks.",
+                    "Force this campaign for a new chemist career.",
                     MenuAction::NewTestChemistRun(antag),
                 ));
             }
@@ -2120,16 +2069,10 @@ fn handle_menu_clicks(
                 screen.set(MenuScreen::Multiplayer);
             }
             MenuAction::OpenTraining => screen.set(MenuScreen::Training),
-            // With nothing unlocked there is only one kind of new save, and a
-            // one-option screen asking which kind you want would both waste a
-            // click and imply the existence of something the player has not
-            // earned yet.
+            // No forced antagonist: `arc::assign_campaign` rolls a hidden one,
+            // preferring whoever this machine has not beaten.
             MenuAction::NewSave => {
-                if saves::thwarted_antags().is_empty() {
-                    begin_new_career(&mut pending_new, MenuScreen::Save, None, &mut screen);
-                } else {
-                    screen.set(MenuScreen::Campaign);
-                }
+                begin_new_career(&mut pending_new, MenuScreen::Save, None, &mut screen);
             }
             #[cfg(debug_assertions)]
             MenuAction::NewAntagonistTestSave => screen.set(MenuScreen::AntagonistTest),
@@ -2137,30 +2080,7 @@ fn handle_menu_clicks(
             MenuAction::NewTestChemistRun(antag) => begin_new_career(
                 &mut pending_new,
                 *current.get(),
-                Some(CampaignChoice {
-                    mode: Mode::Chemist,
-                    antag: Some(antag),
-                }),
-                &mut screen,
-            ),
-            MenuAction::NewChemistRun => begin_new_career(
-                &mut pending_new,
-                *current.get(),
-                // No forced antagonist: `arc::assign_campaign` rolls a hidden
-                // one, preferring whoever this machine has not beaten.
-                Some(CampaignChoice {
-                    mode: Mode::Chemist,
-                    antag: None,
-                }),
-                &mut screen,
-            ),
-            MenuAction::NewAntagonistRun(antag) => begin_new_career(
-                &mut pending_new,
-                *current.get(),
-                Some(CampaignChoice {
-                    mode: Mode::Antagonist,
-                    antag: Some(antag),
-                }),
+                Some(CampaignChoice { antag: Some(antag) }),
                 &mut screen,
             ),
             MenuAction::ConfirmNewCareer => {
@@ -2236,13 +2156,11 @@ fn handle_menu_clicks(
                 return_to.0 = Some(MenuScreen::Multiplayer);
                 app_state.set(AppState::MainMenu);
             }
-            // Back goes up one level, not all the way out: the campaign
-            // screen is reached *through* the save list and Controls
-            // *through* Settings, so leaving either should land one level up
-            // rather than all the way back at Mode.
+            // Back goes up one level, not all the way out: Controls is
+            // reached *through* Settings, so leaving it should land one level
+            // up rather than all the way back at Mode.
             MenuAction::Back => screen.set(match current.get() {
                 MenuScreen::NameCareer => pending_new.back.unwrap_or(MenuScreen::Save),
-                MenuScreen::Campaign => MenuScreen::Save,
                 #[cfg(debug_assertions)]
                 MenuScreen::AntagonistTest => MenuScreen::Save,
                 MenuScreen::Controls => MenuScreen::Settings,
@@ -3019,34 +2937,15 @@ mod tests {
     // -- campaigns ---------------------------------------------------------
 
     #[test]
-    fn an_antagonist_run_carries_its_choice_into_the_session() {
-        let mut app = menu_app();
-        click(&mut app, MenuAction::ChooseSolo);
-        click(&mut app, MenuAction::NewAntagonistRun(AntagId::Blob));
-        assert_eq!(screen(&app), MenuScreen::NameCareer);
-        click(&mut app, MenuAction::ConfirmNewCareer);
-
-        assert_eq!(state(&app), AppState::Playing);
-        let choice = app.world().resource::<CampaignChoice>();
-        assert_eq!(choice.mode, Mode::Antagonist);
-        assert_eq!(
-            choice.antag,
-            Some(AntagId::Blob),
-            "an antagonist run names who you are working for — there is nothing to hide"
-        );
-    }
-
-    #[test]
     fn an_ordinary_new_save_never_names_its_antagonist() {
         let mut app = menu_app();
         click(&mut app, MenuAction::ChooseSolo);
-        click(&mut app, MenuAction::NewChemistRun);
+        click(&mut app, MenuAction::NewSave);
         click(&mut app, MenuAction::ConfirmNewCareer);
 
-        let choice = app.world().resource::<CampaignChoice>();
-        assert_eq!(choice.mode, Mode::Chemist);
-        assert_eq!(
-            choice.antag, None,
+        assert_eq!(state(&app), AppState::Playing);
+        assert!(
+            app.world().get_resource::<CampaignChoice>().is_none(),
             "the menu must not decide, or the whole reveal is spoiled before the lab loads"
         );
     }
@@ -3055,7 +2954,7 @@ mod tests {
     fn a_new_career_uses_the_name_entered_before_starting() {
         let mut app = menu_app();
         click(&mut app, MenuAction::ChooseSolo);
-        click(&mut app, MenuAction::NewChemistRun);
+        click(&mut app, MenuAction::NewSave);
         assert_eq!(screen(&app), MenuScreen::NameCareer);
         let name = format!("Menu Career {}", std::process::id());
         app.world_mut().resource_mut::<PendingNewCareer>().draft = name.clone();
@@ -3069,7 +2968,7 @@ mod tests {
     fn an_invalid_new_career_name_keeps_the_editor_open() {
         let mut app = menu_app();
         click(&mut app, MenuAction::ChooseSolo);
-        click(&mut app, MenuAction::NewChemistRun);
+        click(&mut app, MenuAction::NewSave);
         app.world_mut().resource_mut::<PendingNewCareer>().draft = "../escape".into();
         click(&mut app, MenuAction::ConfirmNewCareer);
 
@@ -3079,16 +2978,13 @@ mod tests {
     }
 
     #[test]
-    fn backing_out_of_name_entry_returns_to_campaign_choice() {
+    fn backing_out_of_name_entry_returns_to_the_save_list() {
         let mut app = menu_app();
-        app.world_mut()
-            .resource_mut::<NextState<MenuScreen>>()
-            .set(MenuScreen::Campaign);
-        app.update();
-        click(&mut app, MenuAction::NewAntagonistRun(AntagId::Blob));
+        click(&mut app, MenuAction::ChooseSolo);
+        click(&mut app, MenuAction::NewSave);
         assert_eq!(screen(&app), MenuScreen::NameCareer);
         click(&mut app, MenuAction::Back);
-        assert_eq!(screen(&app), MenuScreen::Campaign);
+        assert_eq!(screen(&app), MenuScreen::Save);
         assert!(app.world().get_resource::<SaveSlot>().is_none());
     }
 
@@ -3103,7 +2999,6 @@ mod tests {
 
             assert_eq!(state(&app), AppState::Playing);
             let choice = app.world().resource::<CampaignChoice>();
-            assert_eq!(choice.mode, Mode::Chemist);
             assert_eq!(choice.antag, Some(antag));
         }
     }
@@ -3119,7 +3014,10 @@ mod tests {
         click(&mut app, MenuAction::NewTestChemistRun(AntagId::Cult));
         click(&mut app, MenuAction::ConfirmNewCareer);
         assert_eq!(*app.world().resource::<LaunchMode>(), LaunchMode::HostSteam);
-        assert_eq!(app.world().resource::<CampaignChoice>().mode, Mode::Chemist);
+        assert_eq!(
+            app.world().resource::<CampaignChoice>().antag,
+            Some(AntagId::Cult)
+        );
     }
 
     #[test]
@@ -3134,28 +3032,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn back_from_the_campaign_screen_returns_to_the_save_list() {
-        let mut app = menu_app();
-        click(&mut app, MenuAction::ChooseSolo);
-        assert_eq!(screen(&app), MenuScreen::Save);
-
-        // Reached directly rather than through `NewSave`, which branches on
-        // what is on disk — the trap `menu_app` exists to stay clear of.
-        app.world_mut()
-            .resource_mut::<NextState<MenuScreen>>()
-            .set(MenuScreen::Campaign);
-        app.update();
-        assert_eq!(screen(&app), MenuScreen::Campaign);
-
-        click(&mut app, MenuAction::Back);
-
-        assert_eq!(
-            screen(&app),
-            MenuScreen::Save,
-            "back should go up one level, not all the way out"
-        );
-    }
 
     /// Starts a LAN dial the way `--join` does, since the menu no longer can.
     ///
@@ -3287,7 +3163,6 @@ mod tests {
             MenuAction::OpenMultiplayer,
             MenuAction::NewSave,
             MenuAction::ConfirmNewCareer,
-            MenuAction::NewChemistRun,
             MenuAction::LoadSave("slot-1".to_string()),
             MenuAction::OpenLobby(crate::net::lobby::Visibility::InviteOnly),
             MenuAction::OpenLobby(crate::net::lobby::Visibility::Friends),

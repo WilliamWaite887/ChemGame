@@ -124,6 +124,18 @@ impl CrisisSpots {
     pub fn get(&self, id: &str) -> Option<Transform> {
         self.spots.get(id).copied()
     }
+
+    /// Every spot whose id starts with `prefix`, sorted by id.
+    pub fn with_prefix<'a>(&'a self, prefix: &'a str) -> Vec<(&'a str, Transform)> {
+        let mut found: Vec<_> = self
+            .spots
+            .iter()
+            .filter(|(id, _)| id.starts_with(prefix))
+            .map(|(id, at)| (id.as_str(), *at))
+            .collect();
+        found.sort_by_key(|(id, _)| *id);
+        found
+    }
 }
 
 /// Map-authored locations for authority-owned lab machines.

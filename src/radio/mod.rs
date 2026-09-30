@@ -446,6 +446,11 @@ fn queue_reports(
 
     let mut rng = rand::rng();
     for report in resolved.read() {
+        // A delivered countermeasure is announced by `arc` in its own words;
+        // the pool below is all patients and would thank Chemistry for one.
+        if report.kind == crate::orders::OrderKind::Counter && report.outcome.is_good() {
+            continue;
+        }
         // A matched reagent (every antagonist order, and any legitimate order
         // that resolved as Success/Short/Impure/Overdose) reads from the
         // ordinary `{reagent}` pool. A legitimate order with nothing matching

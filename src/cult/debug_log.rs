@@ -93,7 +93,7 @@ impl CultLog {
     }
 }
 
-fn open_log(mut commands: Commands, time: Res<Time>) {
+fn open_log(mut commands: Commands, time: Res<Time>, slot: Option<Res<crate::saves::SaveSlot>>) {
     let Some(file) = shared_file() else {
         return;
     };
@@ -104,7 +104,7 @@ fn open_log(mut commands: Commands, time: Res<Time>) {
         plot_history: Vec::new(),
         seen: None,
     };
-    log.write("=== ChemGame Cult progress log ===");
+    log.write(&crate::arc::log_header("Cult progress", slot.as_deref()));
     log.write(
         "EVENT = something changed this frame. CULT = periodic snapshot. \
          Times in snapshots are game seconds.",

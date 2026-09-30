@@ -141,3 +141,11 @@ assets/3dassets/validate_antagonist_props.py
 assets/3dassets/render_antagonist_props.py
 assets/3dassets/build_blob_trace.py
 assets/3dassets/build_antagonist_props.py
+assets/3dassets/rogue_ai_assets.md
+.gitignore
+assets/3dassets/build_rogue_ai_props.py
+assets/3dassets/render_rogue_ai_props.py
+assets/3dassets/validate_rogue_ai_props.py
+assets/3dassets/previews/rogue_ai/core_states.png
+assets/3dassets/previews/rogue_ai/equipment.png
+tools/build-rogue-ai-assets.ps1

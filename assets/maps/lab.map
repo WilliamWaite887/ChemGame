@@ -8953,3 +8953,103 @@
 "origin" "-1760 2960 40"
 "id" "blob.d_cargo_2"
 }
+{
+"classname" "crisis_spot"
+"origin" "-760 3400 40"
+"id" "ai.core"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1000 3000 40"
+"id" "ai.monitor"
+}
+{
+"classname" "crisis_spot"
+"origin" "-640 3300 40"
+"id" "ai.supplies"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1100 3800 40"
+"id" "ai.terminal.engineering"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1420 2900 40"
+"id" "ai.terminal.cargo"
+}
+{
+"classname" "crisis_spot"
+"origin" "-360 4340 40"
+"id" "ai.terminal.security"
+}
+{
+"classname" "crisis_spot"
+"origin" "-360 1000 40"
+"id" "ai.terminal.medical"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1520 1000 40"
+"id" "ai.terminal.service"
+}
+{
+"classname" "crisis_spot"
+"origin" "0 2310 40"
+"id" "ai.terminal.bridge"
+}
+{
+"classname" "crisis_spot"
+"origin" "-620 2400 40"
+"id" "ai.terminal.atmos"
+}
+{
+"classname" "crisis_spot"
+"origin" "-660 2700 40"
+"id" "ai.vent.engineering"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1860 2300 40"
+"id" "ai.vent.cargo"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1300 4300 40"
+"id" "ai.vent.receiving"
+}
+{
+"classname" "crisis_spot"
+"origin" "80 1400 40"
+"id" "ai.vent.medical"
+}
+{
+"classname" "crisis_spot"
+"origin" "-640 700 40"
+"id" "ai.vent.botany"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1200 2080 40"
+"id" "ai.vent.loop_north"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1000 760 40"
+"id" "ai.vent.loop_south"
+}
+{
+"classname" "crisis_spot"
+"origin" "420 1000 40"
+"id" "ai.vent.maint_east"
+}
+{
+"classname" "crisis_spot"
+"origin" "-2100 3000 40"
+"id" "ai.vent.maint_west"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1200 2000 -104"
+"id" "ai.vent.maint_lower"
+}

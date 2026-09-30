@@ -4,8 +4,8 @@
 //! as usual — the whole hidden-antagonist spine landing on a payoff a player
 //! could look away and miss. This module watches for the moment
 //! [`Campaign::outcome`] is written and puts the run in front of them: who it
-//! was, how it went, what the career came to, and whether it unlocked
-//! anything.
+//! was, how it went, and what the career came to. A chemist's win is not
+//! shown here: the radio announces it and the shift carries on.
 //!
 //! **Client-side, on every peer.** The campaign already reaches guests through
 //! `arc::CampaignSync`, so this is deliberately *not* authority-gated: both
@@ -19,7 +19,7 @@
 
 use bevy::prelude::*;
 
-use crate::arc::{ArcOutcome, Campaign, Mode, ThwartedAntags};
+use crate::arc::{ArcOutcome, Campaign};
 use crate::chem_data::ChemDb;
 use crate::knowledge::Knowledge;
 use crate::menu::choice;
@@ -75,7 +75,6 @@ pub struct Ending {
     /// reveal tier reached — there is nothing left to spoil.
     name: String,
     won: bool,
-    mode: Mode,
     countered: usize,
     counter_steps: usize,
     shifts: u32,
@@ -83,10 +82,6 @@ pub struct Ending {
     botched: u32,
     recipes: usize,
     total_recipes: usize,
-    /// This run is what unlocked playing as this antagonist. Mirrors
-    /// `shift::record_thwarting`'s rule — a chemist run, won — plus "and it was
-    /// not already unlocked", which is what makes it worth saying out loud.
-    unlocked: bool,
     /// Whether this ending is a real evacuation — a save that stops being
     /// resumable, not merely a resolved arc a player can dismiss and keep
     /// playing past. Set for a Chemist-mode `ArcOutcome::PlotSucceeded` loss,
@@ -100,27 +95,21 @@ pub struct Ending {
 impl Ending {
     /// Whether the run this screen is reporting was a win *for the player*.
     ///
-    /// Already baked in at construction from `Campaign::player_won`, so this
-    /// is the settled answer rather than one re-derived from an [`ArcOutcome`]
-    /// that means opposite things from the two chairs. `crate::audio` reads it
-    /// to decide whether the shuttle is being called.
+    /// Already baked in at construction from `Campaign::player_won`.
+    /// `crate::audio` reads it to decide whether the shuttle is being called.
     pub(crate) fn won(&self) -> bool {
         self.won
     }
 
-    /// The banner. Deliberately different per side: the same [`ArcOutcome`]
-    /// is a victory from one chair and a defeat from the other, which is the
-    /// one place the two modes actually diverge.
+    /// The banner.
     pub fn headline(&self) -> String {
         let Some(outcome) = self.outcome else {
             return "EVACUATION".to_string();
         };
-        match (self.mode, outcome) {
-            (Mode::Chemist, ArcOutcome::StoppedDirectly) => "YOU STOPPED THEM".to_string(),
-            (Mode::Chemist, ArcOutcome::StoppedByDepartments) => "THEY WERE STOPPED".to_string(),
-            (Mode::Chemist, ArcOutcome::PlotSucceeded) => "THEY GOT WHAT THEY WANTED".to_string(),
-            (Mode::Antagonist, ArcOutcome::PlotSucceeded) => "IT WORKED".to_string(),
-            (Mode::Antagonist, _) => "YOU WERE STOPPED".to_string(),
+        match outcome {
+            ArcOutcome::StoppedDirectly => "YOU STOPPED THEM".to_string(),
+            ArcOutcome::StoppedByDepartments => "THEY WERE STOPPED".to_string(),
+            ArcOutcome::PlotSucceeded => "THEY GOT WHAT THEY WANTED".to_string(),
         }
     }
 
@@ -131,30 +120,19 @@ impl Ending {
                     Command has called the shuttle."
                 .to_string();
         };
-        match (self.mode, outcome) {
-            (Mode::Chemist, ArcOutcome::StoppedDirectly) => format!(
+        match outcome {
+            ArcOutcome::StoppedDirectly => format!(
                 "{} came for the lab and the lab held. Command sends thanks.",
                 self.name
             ),
-            (Mode::Chemist, ArcOutcome::StoppedByDepartments) => format!(
-                "Every countermeasure went out of your window. {} never got to move.",
+            ArcOutcome::StoppedByDepartments => format!(
+                "Every countermeasure went out of your window, and the departments stopped {}.",
                 self.name
             ),
-            (Mode::Chemist, ArcOutcome::PlotSucceeded) => format!(
+            ArcOutcome::PlotSucceeded => format!(
                 "{} got everything they needed. The station is reeling, but Chemistry is still operating.",
                 self.name
             ),
-            (Mode::Antagonist, ArcOutcome::PlotSucceeded) => format!(
-                "{} got everything they needed, and you are the reason.",
-                self.name
-            ),
-            (Mode::Antagonist, ArcOutcome::StoppedDirectly) => {
-                "It came to the lab, and the lab held. Nothing you mixed was enough.".to_string()
-            }
-            (Mode::Antagonist, ArcOutcome::StoppedByDepartments) => {
-                "The departments worked it out between them. There was nothing left to run."
-                    .to_string()
-            }
         }
     }
 }
@@ -167,7 +145,6 @@ fn notice_the_ending(
     db: Option<Res<ChemDb>>,
     knowledge: Option<Res<Knowledge>>,
     shift: Res<Shift>,
-    thwarted: Res<ThwartedAntags>,
     mut finished: ResMut<FinishedArc>,
     mut paused: ResMut<Paused>,
     mut screen: ResMut<PauseScreen>,
@@ -189,6 +166,14 @@ fn notice_the_ending(
         return;
     }
 
+    // Beating an antagonist is announced on the radio and the shift carries
+    // on; only a loss stops for a screen.
+    if campaign
+        .as_deref()
+        .is_some_and(|campaign| campaign.player_won() == Some(true))
+    {
+        return;
+    }
     let (Some(campaign), Some(db), Some(knowledge)) = (campaign, db, knowledge) else {
         // An outcome with no campaign is impossible, and the two assets are
         // loaded long before an arc can resolve — but a missing one is a
@@ -214,7 +199,6 @@ fn notice_the_ending(
             // empty sentence if it ever is not.
             .unwrap_or_else(|| campaign.antag.label().to_string()),
         won: campaign.player_won().unwrap_or(false),
-        mode: campaign.mode,
         countered: headline.countered,
         counter_steps: headline.total,
         shifts: shift.shift_number,
@@ -222,9 +206,6 @@ fn notice_the_ending(
         botched: shift.botched,
         recipes: knowledge.known_count(),
         total_recipes: db.reactions.recipe_count(),
-        unlocked: campaign.mode == Mode::Chemist
-            && campaign.player_won() == Some(true)
-            && !thwarted.0.contains(&campaign.antag),
         evacuated,
     });
 
@@ -248,12 +229,6 @@ fn watch_for_crew_collapse(
     let Some(instability) = instability else {
         return;
     };
-    if campaign
-        .as_deref()
-        .is_some_and(|campaign| campaign.mode == Mode::Antagonist)
-    {
-        return;
-    }
     if instability.band != crate::instability::StabilityBand::Evacuating {
         return;
     }
@@ -278,7 +253,6 @@ fn watch_for_crew_collapse(
             .map(|c| c.antag.label().to_string())
             .unwrap_or_else(|| "whoever was really behind it".to_string()),
         won: false,
-        mode: campaign.as_deref().map(|c| c.mode).unwrap_or_default(),
         countered: 0,
         counter_steps: 0,
         shifts: shift.shift_number,
@@ -286,7 +260,6 @@ fn watch_for_crew_collapse(
         botched: shift.botched,
         recipes: knowledge.known_count(),
         total_recipes: db.reactions.recipe_count(),
-        unlocked: false,
         evacuated: true,
     });
 
@@ -302,10 +275,7 @@ fn watch_for_crew_collapse(
 /// underneath a live one.
 pub(crate) fn draw(commands: &mut Commands, ending: &Ending, root: impl Bundle) {
     let headline = ending.headline();
-    let subtitle = match ending.mode {
-        Mode::Chemist => "Chemistry, station shift log — final entry.",
-        Mode::Antagonist => "Chemistry, station shift log — recovered.",
-    };
+    let subtitle = "Chemistry, station shift log - final entry.";
     crate::menu::menu_shell(commands, root, &headline, subtitle, |panel| {
         // Tinted rather than left in the shell's dim subtitle slot, because
         // which way it went is the one thing on this screen that has to be
@@ -348,17 +318,6 @@ pub(crate) fn draw(commands: &mut Commands, ending: &Ending, root: impl Bundle) 
             14.0,
             TEXT,
         ));
-
-        if ending.unlocked {
-            panel.spawn(label(
-                format!(
-                    "Unlocked: you can start a new save as {} from the campaign screen.",
-                    ending.name
-                ),
-                14.0,
-                crate::ui::GOOD_TEXT,
-            ));
-        }
         panel.spawn(label("", 8.0, TEXT_DIM));
 
         // A real evacuation is not something to dismiss and carry on past —
@@ -393,7 +352,7 @@ impl FinishedArc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arc::{AntagId, Reveal};
+    use crate::arc::{AntagId, Mode, Reveal};
     use crate::threat;
     use bevy::state::app::StatesPlugin;
 
@@ -415,7 +374,6 @@ mod tests {
             .init_resource::<Paused>()
             .init_resource::<PauseScreen>()
             .init_resource::<Shift>()
-            .init_resource::<ThwartedAntags>()
             .insert_resource(Knowledge::new(&chemistry()))
             .insert_resource(ChemDb(chemistry()))
             .insert_resource(threat::Authored::<crate::arc::ArcScript>(
@@ -441,23 +399,34 @@ mod tests {
     }
 
     #[test]
-    fn an_arc_that_resolves_while_you_play_puts_the_ending_up() {
+    fn an_arc_lost_while_you_play_puts_the_ending_up() {
         let mut app = ending_app(live_campaign());
         assert!(!is_up(&app), "nothing has ended yet");
 
-        app.world_mut().resource_mut::<Campaign>().outcome = Some(ArcOutcome::StoppedDirectly);
+        app.world_mut().resource_mut::<Campaign>().outcome = Some(ArcOutcome::PlotSucceeded);
         app.update();
 
         assert!(is_up(&app));
         let finished = app.world().resource::<FinishedArc>();
         let shown = finished.showing().expect("the screen has content");
-        assert_eq!(shown.outcome, Some(ArcOutcome::StoppedDirectly));
-        assert!(shown.won);
-        assert!(
-            shown.headline().contains("STOPPED"),
-            "got {:?}",
-            shown.headline()
-        );
+        assert_eq!(shown.outcome, Some(ArcOutcome::PlotSucceeded));
+        assert!(!shown.won);
+    }
+
+    #[test]
+    fn beating_an_antagonist_as_the_chemist_raises_no_screen() {
+        for outcome in [
+            ArcOutcome::StoppedDirectly,
+            ArcOutcome::StoppedByDepartments,
+        ] {
+            let mut app = ending_app(live_campaign());
+            app.world_mut().resource_mut::<Campaign>().outcome = Some(outcome);
+            app.update();
+
+            assert!(!is_up(&app), "{outcome:?}");
+            assert!(app.world().resource::<FinishedArc>().showing().is_none());
+            assert!(!app.world().resource::<Shift>().evacuated);
+        }
     }
 
     #[test]
@@ -480,7 +449,7 @@ mod tests {
     #[test]
     fn keeping_playing_does_not_bring_the_ending_back() {
         let mut app = ending_app(live_campaign());
-        app.world_mut().resource_mut::<Campaign>().outcome = Some(ArcOutcome::StoppedByDepartments);
+        app.world_mut().resource_mut::<Campaign>().outcome = Some(ArcOutcome::PlotSucceeded);
         app.update();
         assert!(is_up(&app));
 
@@ -496,36 +465,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn beating_an_antagonist_for_the_first_time_says_so() {
-        let mut app = ending_app(live_campaign());
-        app.world_mut().resource_mut::<Campaign>().outcome = Some(ArcOutcome::StoppedDirectly);
-        app.update();
-        assert!(
-            app.world()
-                .resource::<FinishedArc>()
-                .showing()
-                .unwrap()
-                .unlocked,
-            "this run is what opened the antagonist side up"
-        );
-
-        // ...and does not claim credit for one that was already unlocked, which
-        // is the same rule `shift::record_thwarting` writes the file under.
-        let mut app = ending_app(live_campaign());
-        app.world_mut()
-            .insert_resource(ThwartedAntags(vec![AntagId::Cult]));
-        app.world_mut().resource_mut::<Campaign>().outcome = Some(ArcOutcome::StoppedDirectly);
-        app.update();
-        assert!(
-            !app.world()
-                .resource::<FinishedArc>()
-                .showing()
-                .unwrap()
-                .unlocked
-        );
-    }
-
     // -- evacuation ----------------------------------------------------
 
     #[test]
@@ -536,39 +475,6 @@ mod tests {
 
         let shown = app.world().resource::<FinishedArc>().showing().unwrap();
         assert!(!shown.evacuated, "only zero station stability may evacuate");
-        assert!(!app.world().resource::<Shift>().evacuated);
-    }
-
-    #[test]
-    fn a_chemist_win_never_evacuates_even_at_the_meters_own_ceiling() {
-        // Guards against a false positive keyed off the numeric threshold
-        // alone rather than the actual outcome variant.
-        for outcome in [
-            ArcOutcome::StoppedDirectly,
-            ArcOutcome::StoppedByDepartments,
-        ] {
-            let mut app = ending_app(live_campaign());
-            app.world_mut().resource_mut::<Campaign>().outcome = Some(outcome);
-            app.update();
-
-            let shown = app.world().resource::<FinishedArc>().showing().unwrap();
-            assert!(!shown.evacuated, "{outcome:?} is a win, not an evacuation");
-            assert!(!app.world().resource::<Shift>().evacuated);
-        }
-    }
-
-    #[test]
-    fn an_antagonist_runs_plot_succeeding_never_evacuates() {
-        // From the antagonist's own chair, `PlotSucceeded` is the player's
-        // win — nothing about the station gets evacuated over it.
-        let mut campaign = live_campaign();
-        campaign.mode = Mode::Antagonist;
-        let mut app = ending_app(campaign);
-        app.world_mut().resource_mut::<Campaign>().outcome = Some(ArcOutcome::PlotSucceeded);
-        app.update();
-
-        let shown = app.world().resource::<FinishedArc>().showing().unwrap();
-        assert!(!shown.evacuated);
         assert!(!app.world().resource::<Shift>().evacuated);
     }
 
@@ -619,29 +525,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn losing_an_antagonist_run_never_unlocks_anything() {
-        // Winning an antagonist run means the antagonist got what they wanted,
-        // which is the opposite of having stopped them.
-        let mut campaign = live_campaign();
-        campaign.mode = Mode::Antagonist;
-        let mut app = ending_app(campaign);
-        app.world_mut().resource_mut::<Campaign>().outcome = Some(ArcOutcome::PlotSucceeded);
-        app.update();
-
-        let shown = app.world().resource::<FinishedArc>().showing().unwrap();
-        assert!(shown.won, "the antagonist got what they came for");
-        assert!(!shown.unlocked, "only a chemist run unlocks");
-    }
-
-    fn ending(mode: Mode, outcome: ArcOutcome) -> Ending {
-        let mut campaign = Campaign::new(AntagId::Cult, mode, 0);
-        campaign.outcome = Some(outcome);
+    fn ending(outcome: ArcOutcome) -> Ending {
         Ending {
             outcome: Some(outcome),
             name: "the Cult".to_string(),
-            won: campaign.player_won().unwrap(),
-            mode,
+            won: outcome != ArcOutcome::PlotSucceeded,
             countered: 0,
             counter_steps: 3,
             shifts: 4,
@@ -649,33 +537,8 @@ mod tests {
             botched: 2,
             recipes: 9,
             total_recipes: 41,
-            unlocked: false,
             evacuated: false,
         }
-    }
-
-    #[test]
-    fn the_same_outcome_reads_opposite_ways_from_the_two_chairs() {
-        // The one place the modes diverge, and the whole reason the ending
-        // screen cannot just print the `ArcOutcome`.
-        let stopped = ArcOutcome::StoppedDirectly;
-        assert_ne!(
-            ending(Mode::Chemist, stopped).headline(),
-            ending(Mode::Antagonist, stopped).headline()
-        );
-
-        let succeeded = ArcOutcome::PlotSucceeded;
-        assert_ne!(
-            ending(Mode::Chemist, succeeded).headline(),
-            ending(Mode::Antagonist, succeeded).headline()
-        );
-
-        // And each side's win is the other side's loss, so the winning
-        // headline for one outcome must be the losing one for the other.
-        assert!(ending(Mode::Chemist, stopped).won);
-        assert!(!ending(Mode::Antagonist, stopped).won);
-        assert!(!ending(Mode::Chemist, succeeded).won);
-        assert!(ending(Mode::Antagonist, succeeded).won);
     }
 
     #[test]
@@ -683,14 +546,14 @@ mod tests {
         use crate::interaction::escape_blocked_by_evacuation;
         use crate::settings::PauseScreen;
 
-        let mut evacuated_ending = ending(Mode::Chemist, ArcOutcome::PlotSucceeded);
+        let mut evacuated_ending = ending(ArcOutcome::PlotSucceeded);
         evacuated_ending.evacuated = true;
         let evacuated = FinishedArc {
             showing: Some(evacuated_ending),
             watched: None,
         };
         let ordinary = FinishedArc {
-            showing: Some(ending(Mode::Chemist, ArcOutcome::StoppedDirectly)),
+            showing: Some(ending(ArcOutcome::StoppedDirectly)),
             watched: None,
         };
         let nothing_showing = FinishedArc::default();
@@ -718,16 +581,14 @@ mod tests {
     fn every_outcome_names_the_antagonist_or_says_why_not() {
         // A blurb that forgot the name would leave the payoff of the entire
         // hidden-antagonist spine as "it is over".
-        for mode in [Mode::Chemist, Mode::Antagonist] {
-            for outcome in [
-                ArcOutcome::PlotSucceeded,
-                ArcOutcome::StoppedDirectly,
-                ArcOutcome::StoppedByDepartments,
-            ] {
-                let ending = ending(mode, outcome);
-                assert!(!ending.headline().is_empty());
-                assert!(!ending.blurb().is_empty());
-            }
+        for outcome in [
+            ArcOutcome::PlotSucceeded,
+            ArcOutcome::StoppedDirectly,
+            ArcOutcome::StoppedByDepartments,
+        ] {
+            let ending = ending(outcome);
+            assert!(!ending.headline().is_empty());
+            assert!(ending.blurb().contains("the Cult"));
         }
     }
 }

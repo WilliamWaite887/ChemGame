@@ -20,12 +20,6 @@
 //! clue line per tier. That deliberately matches the philosophy
 //! `crate::antagonist` already states in its own module doc — the tell is
 //! ambient radio traffic, never a label on a screen.
-//!
-//! **The meter is symmetric; only the reading of it flips.** In
-//! [`Mode::Antagonist`] — unlocked for an antagonist the player has already
-//! thwarted — the exact same numbers move in the exact same directions, and
-//! [`Campaign::player_won`] is the only thing that cares which side you are
-//! on. That is why an antagonist run needs almost no mechanics of its own.
 
 use bevy::prelude::*;
 use bevy_replicon::prelude::*;
@@ -48,7 +42,10 @@ use crate::threat;
 use crate::AppState;
 
 mod debug_log;
+pub mod director;
 pub mod discovery;
+
+pub use debug_log::header as log_header;
 
 /// The top of the plot meter: the antagonist has what they wanted.
 pub const PLOT_MAX: i32 = 100;
@@ -61,6 +58,7 @@ pub struct ArcPlugin;
 impl Plugin for ArcPlugin {
     fn build(&self, app: &mut App) {
         debug_log::register(app);
+        director::register(app);
         app.add_plugins(threat::ScriptPlugin::<ArcScript>::new(
             "data/station.arc.ron",
             "arc.ron",
@@ -184,12 +182,15 @@ pub enum ArcOutcome {
 }
 
 /// Which side this save is played from.
+///
+/// Playing as the antagonist was removed until the antagonists themselves
+/// are finished. The enum stays because saves and arc history carry it; an
+/// old antagonist-run save loads as a chemist career.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum Mode {
     #[default]
+    #[serde(alias = "Antagonist")]
     Chemist,
-    /// Unlocked per-antagonist once it has been thwarted in a chemist run.
-    Antagonist,
 }
 
 // ---------------------------------------------------------------------------
@@ -291,12 +292,11 @@ fn rollable(script: &Script) -> Vec<AntagId> {
         .collect()
 }
 
-/// Which lifecycle a new arc gets. Antagonist mode keeps its current
-/// behaviour until it is migrated separately.
-fn lifecycle_for(antag: AntagId, mode: Mode, forced: bool) -> ArcLifecycle {
-    let replaced = REPLACEMENTS_READY.contains(&antag)
-        || (forced && REPLACEMENTS_IN_DEVELOPMENT.contains(&antag));
-    if mode == Mode::Chemist && replaced {
+/// Which lifecycle a new arc gets.
+fn lifecycle_for(antag: AntagId, forced: bool) -> ArcLifecycle {
+    if REPLACEMENTS_READY.contains(&antag)
+        || (forced && REPLACEMENTS_IN_DEVELOPMENT.contains(&antag))
+    {
         ArcLifecycle::Module
     } else {
         ArcLifecycle::Legacy
@@ -500,16 +500,8 @@ impl CampaignRoster {
     }
 
     /// Whether the finished arc was a win *for the player*.
-    ///
-    /// The one place the two modes actually diverge. Everything else — the
-    /// meter, the counter-track, the showdown — behaves identically whichever
-    /// side is being played; only what the ending means changes.
     pub fn player_won(&self) -> Option<bool> {
-        let outcome = self.outcome?;
-        Some(match self.mode {
-            Mode::Chemist => outcome != ArcOutcome::PlotSucceeded,
-            Mode::Antagonist => outcome == ArcOutcome::PlotSucceeded,
-        })
+        Some(self.outcome? != ArcOutcome::PlotSucceeded)
     }
 
     pub fn active_by_id(&self, id: CampaignId) -> Option<&CampaignArc> {
@@ -553,10 +545,8 @@ pub struct ThwartedAntags(pub Vec<AntagId>);
 /// launch flags and every test get.
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct CampaignChoice {
-    pub mode: Mode,
-    /// Forced antagonist. Always `Some` for an antagonist run — you pick who
-    /// you are working for — and `None` for an ordinary chemist run, where the
-    /// whole point is not being told.
+    /// Forced antagonist: the debug test save only. `None` for an ordinary
+    /// run, where the whole point is not being told.
     pub antag: Option<AntagId>,
 }
 
@@ -797,21 +787,20 @@ fn assign_campaign(
             picked
         }
     };
-    let mode = choice.map(|c| c.mode).unwrap_or_default();
 
     let steps = script
         .antagonist(antag)
         .map(|def| def.counter_steps.len())
         .unwrap_or(0);
     let forced = choice.is_some_and(|c| c.antag.is_some());
-    let mut campaign = Campaign::new(antag, mode, steps);
-    campaign.lifecycle = lifecycle_for(antag, mode, forced);
+    let mut campaign = Campaign::new(antag, Mode::Chemist, steps);
+    campaign.lifecycle = lifecycle_for(antag, forced);
     let lifecycle = campaign.lifecycle;
     commands.insert_resource(campaign);
     // Logged, not aired: the radio must not know this yet. It goes to the
     // console because a developer needs to be able to see what a save rolled
     // without opening the save file.
-    info!("campaign: {:?} ({:?} run, {:?})", antag, mode, lifecycle);
+    info!("campaign: {:?} ({:?})", antag, lifecycle);
 }
 
 /// How long a resolved campaign sits quiet before a fresh one rolls in.
@@ -867,18 +856,17 @@ fn reroll_campaign(
         campaign.mode,
         campaign.outcome.expect("checked is_none above"),
     ));
-    let mode = campaign.mode; // same side the player is playing from, unchanged across re-arcs
     let aftermath = std::mem::take(&mut campaign.cult_aftermath);
-    *campaign = Campaign::new(antag, mode, steps);
+    *campaign = Campaign::new(antag, Mode::Chemist, steps);
     campaign.cult_aftermath = aftermath;
     campaign.id = next_id;
     campaign.history = history;
     // A re-roll is never forced, so an in-development replacement is not
     // carried into the career's next arc.
-    campaign.lifecycle = lifecycle_for(antag, mode, false);
+    campaign.lifecycle = lifecycle_for(antag, false);
     *cooldown = None;
 
-    info!("campaign re-rolled: {:?} ({:?} run)", antag, mode);
+    info!("campaign re-rolled: {:?}", antag);
 }
 
 // ---------------------------------------------------------------------------
@@ -2184,23 +2172,9 @@ mod tests {
     }
 
     #[test]
-    fn an_antagonist_run_reads_the_same_outcomes_the_other_way_round() {
-        // The whole reason the inversion needs no mechanics of its own.
-        let steps = script()
-            .antagonist(AntagId::Cult)
-            .unwrap()
-            .counter_steps
-            .len();
-        let mut run = Campaign::new(AntagId::Cult, Mode::Antagonist, steps);
-
-        run.outcome = Some(ArcOutcome::PlotSucceeded);
-        assert_eq!(run.player_won(), Some(true));
-
-        run.outcome = Some(ArcOutcome::StoppedByDepartments);
-        assert_eq!(run.player_won(), Some(false));
-
-        run.outcome = Some(ArcOutcome::StoppedDirectly);
-        assert_eq!(run.player_won(), Some(false));
+    fn an_old_antagonist_run_save_loads_as_a_chemist_career() {
+        let mode: Mode = ron::from_str("Antagonist").unwrap();
+        assert_eq!(mode, Mode::Chemist);
     }
 
     // -- assignment --------------------------------------------------------
@@ -2430,23 +2404,9 @@ mod tests {
 
     #[test]
     fn spy_replacement_runs_in_ordinary_careers() {
-        assert_eq!(
-            lifecycle_for(AntagId::Spy, Mode::Chemist, true),
-            ArcLifecycle::Module
-        );
-        assert_eq!(
-            lifecycle_for(AntagId::Spy, Mode::Chemist, false),
-            ArcLifecycle::Module
-        );
-        assert_eq!(
-            lifecycle_for(AntagId::Spy, Mode::Antagonist, true),
-            ArcLifecycle::Legacy,
-            "antagonist mode keeps its current behaviour"
-        );
-        assert_eq!(
-            lifecycle_for(AntagId::Cult, Mode::Chemist, true),
-            ArcLifecycle::Legacy
-        );
+        assert_eq!(lifecycle_for(AntagId::Spy, true), ArcLifecycle::Module);
+        assert_eq!(lifecycle_for(AntagId::Spy, false), ArcLifecycle::Module);
+        assert_eq!(lifecycle_for(AntagId::Cult, true), ArcLifecycle::Legacy);
     }
 
     #[test]
@@ -2455,7 +2415,6 @@ mod tests {
         app.insert_resource(threat::Authored(script()))
             .init_resource::<ThwartedAntags>()
             .insert_resource(CampaignChoice {
-                mode: Mode::Chemist,
                 antag: Some(AntagId::Spy),
             })
             .add_systems(Update, assign_campaign);
@@ -2465,25 +2424,14 @@ mod tests {
 
     #[test]
     fn blob_replacement_runs_in_ordinary_careers() {
-        assert_eq!(lifecycle_for(AntagId::Blob, Mode::Chemist, true), ArcLifecycle::Module);
-        assert_eq!(lifecycle_for(AntagId::Blob, Mode::Chemist, false), ArcLifecycle::Module);
-        assert_eq!(lifecycle_for(AntagId::Blob, Mode::Antagonist, true), ArcLifecycle::Legacy);
+        assert_eq!(lifecycle_for(AntagId::Blob, true), ArcLifecycle::Module);
+        assert_eq!(lifecycle_for(AntagId::Blob, false), ArcLifecycle::Module);
     }
 
     #[test]
     fn rogue_ai_replacement_is_forced_test_only() {
-        assert_eq!(
-            lifecycle_for(AntagId::Ai, Mode::Chemist, true),
-            ArcLifecycle::Module
-        );
-        assert_eq!(
-            lifecycle_for(AntagId::Ai, Mode::Chemist, false),
-            ArcLifecycle::Legacy
-        );
-        assert_eq!(
-            lifecycle_for(AntagId::Ai, Mode::Antagonist, true),
-            ArcLifecycle::Legacy
-        );
+        assert_eq!(lifecycle_for(AntagId::Ai, true), ArcLifecycle::Module);
+        assert_eq!(lifecycle_for(AntagId::Ai, false), ArcLifecycle::Legacy);
         assert!(!RELEASE_ROSTER.contains(&AntagId::Ai));
     }
 
@@ -2497,7 +2445,7 @@ mod tests {
         assert_eq!(campaign.id, CampaignId(2));
         assert_eq!(
             campaign.lifecycle,
-            lifecycle_for(campaign.antag, Mode::Chemist, false)
+            lifecycle_for(campaign.antag, false)
         );
     }
 

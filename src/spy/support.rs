@@ -328,7 +328,7 @@ pub(super) fn run_officer(
             crate::arc::finish_with_line(
                 arc,
                 &mut campaign,
-                ArcOutcome::StoppedDirectly,
+                ArcOutcome::StoppedByDepartments,
                 &mut radio,
                 Some(&def.secured_line),
             );

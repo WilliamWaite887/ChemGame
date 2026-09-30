@@ -25,6 +25,45 @@ pub(super) fn register(app: &mut App) {
     );
 }
 
+/// Identifies this process's logs, so `tools/collect-antagonist-playtest.ps1`
+/// can archive every log one session wrote without picking up a stale one
+/// from an earlier run of the same save slot.
+pub fn log_session() -> u64 {
+    static SESSION: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SESSION.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    })
+}
+
+/// The first line of every antagonist/roster log. The collector parses the
+/// `slot=` and `session=` fields.
+pub fn header(what: &str, slot: Option<&crate::saves::SaveSlot>) -> String {
+    format!(
+        "=== ChemGame {what} playtest log | slot={} | session={} ===",
+        slot.map_or("unknown", crate::saves::SaveSlot::name),
+        log_session()
+    )
+}
+
+/// Opens `name` beside `saves/`, emptied, for a fresh process's log.
+pub(super) fn open_truncated(name: &str) -> Option<File> {
+    let dir = crate::saves::data_root();
+    let path = dir.join(name);
+    let opened = std::fs::create_dir_all(&dir).and_then(|()| File::create(&path));
+    match opened {
+        Ok(file) => {
+            info!("playtest log: {}", path.display());
+            Some(file)
+        }
+        Err(error) => {
+            warn!("could not open {}: {error}", path.display());
+            None
+        }
+    }
+}
+
 fn filename(antag: AntagId) -> Option<&'static str> {
     match antag {
         AntagId::Cult => None, // already has cultlog.txt
@@ -72,10 +111,7 @@ impl AntagLog {
             Ok(file) => {
                 self.file = Some(file);
                 self.started.get_or_insert_with(Instant::now);
-                self.write(&format!(
-                    "=== ChemGame {antag:?} playtest log | slot={} ===",
-                    slot.map_or("unknown", crate::saves::SaveSlot::name)
-                ));
+                self.write(&header(&format!("{antag:?}"), slot));
                 self.write("EVENT = state changed. SNAP = periodic state. t is game seconds; +time is process wall time. Module/Legacy identifies which implementation ran.");
                 info!("antagonist playtest log: {}", path.display());
             }
@@ -167,9 +203,21 @@ fn ai_status(ai: Option<&crate::rogue_ai::AiProgress>, campaign: u64) -> Option<
         crate::rogue_ai::AttackPhase::Warning { .. } => "warning",
         crate::rogue_ai::AttackPhase::Recovery { .. } => "recovery",
     };
+    let fixtures: Vec<String> = ai
+        .fixtures
+        .iter()
+        .map(|fixture| {
+            let spot = fixture.spot.trim_start_matches("ai.");
+            if fixture.isolated {
+                format!("{spot}:isolated")
+            } else {
+                format!("{spot}:{}", phase(fixture.attack))
+            }
+        })
+        .collect();
     Some(format!(
-        "relays={:?} damage={} isolated={} warned={} chemical={}/{} melee={}/{} attacks=[{},{}]",
-        ai.relays,
+        "sync_left={:.0} damage={} isolated={} warned={} chemical={}/{} melee={}/{} fixtures=[{}]",
+        ai.sync_left,
         ai.damage,
         ai.isolated,
         ai.warned,
@@ -177,8 +225,7 @@ fn ai_status(ai: Option<&crate::rogue_ai::AiProgress>, campaign: u64) -> Option<
         ai.chemical_attempts,
         ai.effective_hits,
         ai.melee_attempts,
-        phase(ai.attacks[0]),
-        phase(ai.attacks[1]),
+        fixtures.join(","),
     ))
 }
 

@@ -647,7 +647,7 @@ fn a_supplied_officer_sedates_and_secures_the_operative() {
     officer_at_the_relay(&mut app);
     step(&mut app, 3.0);
     let campaign = app.world().resource::<Campaign>();
-    assert_eq!(campaign.outcome, Some(ArcOutcome::StoppedDirectly));
+    assert_eq!(campaign.outcome, Some(ArcOutcome::StoppedByDepartments));
     assert_eq!(campaign.player_won(), Some(true));
     assert_eq!(op(&app).custody, OperativeCustody::Secured);
     assert_eq!(op(&app).cartridge, CartridgeCustody::World);

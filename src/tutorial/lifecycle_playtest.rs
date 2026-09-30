@@ -226,19 +226,7 @@ fn drive(world: &mut World) {
         }
         4 if state == AppState::MainMenu
             && *world.resource::<State<crate::menu::MenuScreen>>().get()
-                == crate::menu::MenuScreen::Campaign =>
-        {
-            world.spawn((
-                crate::menu::MenuAction::NewChemistRun,
-                Interaction::Pressed,
-                crate::until_we_leave_the_lab(),
-            ));
-            step(world, 9);
-        }
-        4 | 9
-            if state == AppState::MainMenu
-                && *world.resource::<State<crate::menu::MenuScreen>>().get()
-                    == crate::menu::MenuScreen::NameCareer =>
+                == crate::menu::MenuScreen::NameCareer =>
         {
             world.spawn((
                 crate::menu::MenuAction::ConfirmNewCareer,

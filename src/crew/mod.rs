@@ -1334,6 +1334,7 @@ pub(crate) fn handle_crew_collapse(
     mut commands: Commands,
     mut shift: ResMut<Shift>,
     allegiance: Option<Res<crate::allegiance::AllegianceLedger>>,
+    spy: Option<Res<crate::spy::SpyState>>,
     mut radio: ResMut<RadioLog>,
     areas: Option<Res<crate::lab::WalkableAreas>>,
     witnesses: Query<(Entity, &Transform, &Body), With<CrewMember>>,
@@ -1353,6 +1354,7 @@ pub(crate) fn handle_crew_collapse(
             Option<&mut CrewRoute>,
             Has<crate::utility_ai::UtilityAgent>,
             Option<&CrewCollapseReported>,
+            Has<crate::spy::SpyOperative>,
         ),
         (
             Or<(Changed<Body>, Changed<Bloodstream>)>,
@@ -1360,7 +1362,18 @@ pub(crate) fn handle_crew_collapse(
         ),
     >,
 ) {
-    for (entity, body, blood, member, transform, profile, route, utility_agent, reported) in &mut crew
+    for (
+        entity,
+        body,
+        blood,
+        member,
+        transform,
+        profile,
+        route,
+        utility_agent,
+        reported,
+        operative,
+    ) in &mut crew
     {
         let already_reported = reported.is_some();
         let chemically_incapacitated = blood.is_some_and(|blood| blood.0.incapacitated());
@@ -1389,14 +1402,19 @@ pub(crate) fn handle_crew_collapse(
             continue;
         }
         // Someone Bound to an antagonist who goes down was a fight the chemist
-        // won, not a colleague they failed. Medical still treats them — the
+        // won, not a colleague they failed; so is an exposed spy operative
+        // being taken down. Medical still treats them — the
         // case below is opened either way — but it is not a mishap.
         let hostile = allegiance.as_deref().is_some_and(|ledger| {
             ledger
                 .get(&member.name)
                 .and_then(crate::allegiance::Allegiance::rung)
                 == Some(crate::allegiance::Rung::Bound)
-        });
+        }) || (operative
+            && spy
+                .as_deref()
+                .and_then(|spy| spy.0.as_ref())
+                .is_some_and(|op| op.exposed));
         let at = transform.map_or(Vec3::ZERO, |transform| transform.translation);
         let seen = || {
             seen_by_crew(

@@ -8,7 +8,7 @@ use bevy::prelude::*;
 use bevy_replicon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::arc::{AntagId, ArcOutcome, Campaign, Mode};
+use crate::arc::{AntagId, ArcOutcome, Campaign};
 use crate::crew::NotResident;
 use crate::net::is_authority;
 use crate::orders::{Order, OrderKind, OrderResolved, Outcome, Shift};
@@ -328,19 +328,10 @@ pub fn nudge_instability(stability: &mut StationStability, danger: i32) {
     }
 }
 
-fn chemist_mode(campaign: Option<&Campaign>) -> bool {
-    campaign.is_none_or(|campaign| campaign.mode == Mode::Chemist)
-}
-
 fn apply_events(
     mut stability: ResMut<StationStability>,
-    campaign: Option<Res<Campaign>>,
     mut events: MessageReader<StabilityEvent>,
 ) {
-    if !chemist_mode(campaign.as_deref()) {
-        events.clear();
-        return;
-    }
     for event in events.read() {
         let delta = event_delta(event);
         if delta != 0.0 {
@@ -357,12 +348,11 @@ fn passive_loss_per_minute(age_seconds: f32) -> f32 {
 fn advance_station(
     time: Res<Time>,
     mut shift: ResMut<Shift>,
-    campaign: Option<Res<Campaign>>,
     waiting: Query<(), (With<Order>, NotResident)>,
     mut clock: ResMut<StabilityClock>,
     mut stability: ResMut<StationStability>,
 ) {
-    if !chemist_mode(campaign.as_deref()) || stability.value <= 0.0 {
+    if stability.value <= 0.0 {
         return;
     }
 
@@ -450,12 +440,8 @@ fn target_band(value: f32, current: StabilityBand) -> StabilityBand {
 fn update_band(
     mut stability: ResMut<StationStability>,
     mut shift: ResMut<Shift>,
-    campaign: Option<Res<Campaign>>,
     mut radio: ResMut<RadioLog>,
 ) {
-    if !chemist_mode(campaign.as_deref()) {
-        return;
-    }
     let next = target_band(stability.value, stability.band);
     if next == stability.band {
         return;

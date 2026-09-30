@@ -199,7 +199,7 @@ impl SpyScript {
     }
 }
 
-type Script = threat::Authored<SpyScript>;
+pub(crate) type Script = threat::Authored<SpyScript>;
 
 // ---------------------------------------------------------------------------
 // Private, persisted state

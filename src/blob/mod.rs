@@ -74,7 +74,7 @@ fn blob_active(campaign: Option<Res<Campaign>>) -> bool {
     campaign.is_some_and(|campaign| campaign.antag == AntagId::Blob && campaign.module_owned())
 }
 
-type Script = threat::Authored<BlobScript>;
+pub(crate) type Script = threat::Authored<BlobScript>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SiteRole {

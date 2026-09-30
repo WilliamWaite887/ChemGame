@@ -520,9 +520,8 @@ fn next_slot_name_from(taken: &HashSet<String>) -> String {
 /// Which main antagonists this machine has beaten.
 ///
 /// Alongside the saves rather than inside one, because it belongs to the
-/// player, not to a career. Beating the Cult in one save is what unlocks playing *as*
-/// the Cult in the next one, so a per-slot file would make the unlock
-/// unreachable by design.
+/// player, not to a career: new careers prefer antagonists this machine has
+/// not beaten yet.
 const CAMPAIGN_FILE: &str = "campaign.ron";
 
 #[derive(Serialize, Deserialize, Default)]
@@ -577,7 +576,7 @@ pub fn record_thwarted(antag: AntagId) {
         return;
     };
     write_slot_text(&campaign_path(), &text);
-    info!("{} thwarted — antagonist runs unlocked", antag.label());
+    info!("{} thwarted", antag.label());
 }
 
 /// Moves a save written before there were slots into one.

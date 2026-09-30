@@ -1,6 +1,6 @@
 # Antagonist expansion: implementation and asset handoff
 
-Status: **implementation in progress — P0/P0A done; Spy and Blob debug-forced prototypes and first asset pass built, with live acceptance still open. See section 16.**
+Status: **implementation in progress — P0/P0A done; Spy/Blob prototypes and first assets built; Rogue AI equipment assets integrated and rendered (section 19). Live and guest acceptance remain open.**
 Revision: **2026-09-26 melee integration; required chemistry-plus-melee tough finales.** This revision incorporates the user's approved combat direction and inspection of active melee work. It supersedes the earlier optional-chemistry core shutdown and chemistry-only/containment-only tough-finale routes.
 Prepared 2026-09-26 against checkout `1840f12` plus the working tree inspected that day.
 Re-read current source before implementation: Cult, combat, crew, showdown and Cult assets were already being edited. Symbol references below are navigation aids, not permission to overwrite concurrent work.
@@ -19,7 +19,7 @@ The user's decisions governing this plan:
 - This is a detailed handoff for another implementation agent, including asset concepts. It does not authorize silently treating untested concepts as successful.
 - **Required hybrid combat in tough phases:** the Blob core, AI command coupling and revealed Changeling containment phase require a chemical intervention followed by validated melee/physical follow-through. Chemistry must change a visible material or biological condition. Normal Spy skirmishes, ordinary surface growth and early operation prevention retain flexible solutions. In co-op the team can divide these jobs; each player need not perform both.
 
-Default scope is the existing solo/co-op **chemist campaign**, one active major antagonist at a time. Consume the user's shared melee system and extend only the encounter contracts identified below. Playable antagonist roles, PvP expansion, simultaneous major arcs, a second player weapon/combat system, new station departments, general destructible station architecture and a full power/atmosphere simulation are outside this plan. Preserve existing other-mode behavior while migrating shared code; do not expand those modes here.
+The implemented solo/co-op **chemist campaign** currently runs one active major antagonist at a time. Consume the user's shared melee system and extend only the encounter contracts identified below. Section 18 adds the user's longer-term target of simultaneous major arcs governed by station stability; it is a staged migration after the single-arc encounters, not a claim that concurrency already works. Playable antagonist roles, PvP expansion, a second player weapon/combat system, new station departments, general destructible station architecture and a full power/atmosphere simulation remain outside this plan. Preserve existing other-mode behavior while migrating shared code.
 
 ### Recommended selection and order
 
@@ -694,8 +694,12 @@ Exit: disabling different relays changes how the player fights, with learnable a
 
 Dependencies: P5 accepted.
 
+The user authorized the first AI asset pass on 2026-09-30. Its completed art
+work is recorded below; the P5 live encounter gate continues separately.
+
 - [ ] Add physical fault clues, concrete support, warned synchronization, the required disrupt/strike/isolate finale, failure recovery and bounded aftermath.
-- [ ] Integrate original device/core assets with energized/disrupted/exposed/partial/broken/isolated presentation, public state replication and snapshots at all control states. Test chemistry-only and physical-only failures against a successful combined finish, including defenses already disabled and reload after partial damage.
+- [x] Integrate original device/core assets with idle/energized/disrupted/exposed/partial/broken/isolated presentation driven by public state. *2026-09-30: nine modular GLBs, editable source, moving handles/guards/links/louvers/monitor, and twelve inspected real-map state captures. See section 19. This checks the art integration, not guest or live encounter acceptance.*
+- [ ] Validate production chemistry-only and physical-only failures against a successful combined finish, including defenses already disabled and reload after partial damage. *The existing control-model tests pass; fresh live continuation and guest evidence remain needed.*
 - [ ] Replace old AI Siege/medicine victory and verify no permanent player occupancy or machine lock can remain.
 - [ ] Playtest as a new player and with a late-joining guest. Apply the AI cut/reduce criteria before any extra sector or enemy.
 
@@ -870,9 +874,111 @@ This is the 2026-09-26 snapshot. Section 17 supersedes its selection, map, Blob 
 **World feedback pass (2026-09-29):** The user identified a cross-antagonist readability problem: the radio carries too much of the response to direct actions. Treat this as an acceptance gate for every antagonist. Radio is for remote reports, timed station-wide warnings and aftermath; the object or actor being touched must show its own state. Use a restrained material/shape/motion change at the affected location, an interaction label for precise confirmation, and sound only when it conveys a distinct event. A log line may remain for diagnosis, but a player standing at the target must be able to explain the result with the radio hidden. Do not cover the screen with repeated floating numbers, labels or success chimes.
 
 - [x] AI greybox: replicate durable partial core damage and show three dark raised fractures as tool hits land; move the protective cover down during the water opening, make the broken shell pale, and move the core isolation handle through locked, ready and pulled positions. Both relay cabinets also have handles that drop when cut. The floor/vent warning marks remain at the committed impact location. The user reported this was visually better in play. The defended-core fight, attack cues and guest view still need separate acceptance.
-- [ ] AI: show the live capability at each relay and an unmistakable local shutdown when its handle is pulled. Verify the player can distinguish an active floor sensor from an active vent sensor without reading radio, and see the warning at normal first-person distance from both approach routes.
+- [ ] AI: show the live capability at each relay and an unmistakable local shutdown when its handle is pulled. Verify the player can distinguish an active floor sensor from an active vent sensor without reading radio, and see the warning at normal first-person distance from both approach routes. *Source pass (2026-09-30): each relay carries its capability on both faces in the warning marks' orange — a flat plate for the floor discharge, three louver slats for the vent. The mark glows while live, flares while its attack is in warning (replicated `AiDevice::charging`, protocol revision 33) and goes dark for good when the handle is pulled. No shutdown sound yet (no suitable asset). Needs a live look at distance.*
+- [ ] AI as station equipment (2026-09-30, user direction): the core, monitor, and the terminals and vents it can seize are ordinary fixtures present in every career (`ai.core`, `ai.monitor`, `ai.supplies`, 7 `ai.terminal.*`, 10 `ai.vent.*` crisis spots across the station), idle with steel status marks. The AI no longer borrows Blob markers. When the arc runs it seizes 2 fixtures nearest the core (random among the 3 nearest), then one more per 90 s of synchronization up to 7, spreading from its live fixtures. Isolating a fixture never frees a slot. A seized terminal fires the floor discharge and a seized vent the lane burst from where it stands; one attack at a time station-wide. The monitor lists where live seized fixtures are. `AiProgress` replaced `relays`/`attacks` with `fixtures`; old saves load with none seized. Untested live: fixture placement was computed from the walkable volumes, not checked in the editor, and the spread rate is a starting guess.
 - [x] Blob source pass: replicate saved partial rupture (current wire protocol revision 31), change the inspected site label, and show one or two restrained pixel-painted wound marks around the joint/core after effective melee hits. They persist when the chemical opening closes and fade with the site's death; no new 3D asset was introduced. Automated state/fade validation is separate from rendered and live visibility.
 - [ ] Blob live pass: verify that chemical opening, regrowth and partial rupture look distinct at first-person distance; branch severing must visibly fade downstream paint and reclaim department space. Check whether a player chooses a supply cut from what the world shows instead of cleaning isolated patches by habit. Retain the minimalist pixel-painted goo and restrained tissue animation.
 - [ ] Spy: tie the physical locker/clamp/relay/cartridge appearance and nearby crew behavior to tamper, theft, recovery and extraction states. The radio should report a distant discovery, while an investigator at the scene sees what changed and has a physical lead to pursue. Test with the radio hidden on a fresh Spy save, especially before the short-loss problem can recur.
 - [ ] Cult: audit the existing floor markings, conversion, pursuit and ritual cues with the same radio-hidden test. Keep the current Cult mechanics and art; add only a missing local cue revealed by observation.
 - [ ] Run fresh solo and guest playtests with radio hidden for one encounter each. After an action, ask "what changed here, why, and what can you try next?" Record the answer alongside `*log.txt` and a short clip. Do not check an arc complete from automated state or radio text alone.
+
+## 18. Stability-directed simultaneous antagonists (target, 2026-09-29)
+
+**User decision:** In the finished chemist career, any of the five major antagonist types may coexist, with *more* simultaneous arcs permitted as station stability falls. This supersedes the earlier one-at-a-time design limit for this future phase. It does not authorize spawning unfinished AI/Changeling replacements in ordinary careers, altering Cult's current mechanics to fill slots, or immediately changing the existing single-arc selector. Ship the first overlapping pair only after both arcs can run independently through saves, outcomes and co-op.
+
+**Evidence prompting the change:** The preserved `Chemist 5` Blob session is `target/antag-playtests/20260929-222442-blob-9e4ae1.zip`. It begins with a previously stopped Blob campaign #1, then the existing 180-second re-roll starts campaign #2 at game time 182.5. The second colony grew to eleven active/budding sites by t=782.6. Between t=824.7 and t=861.7 the player made eight effective chemical applications and fourteen effective melee hits, leaving three active sites; the core remained active at the last t=902.7 snapshot. `gamelog.txt` records stability reaching 100 by the intervention and remaining there, with ordinary deliveries and incidents continuing. This demonstrates a playable long encounter and sequential re-rolling, **not** simultaneous arcs or a stability-driven director. It also shows that a successful chemist may stay in the one-arc `Stable` tier for a long time; do not secretly add a second arc at 100 merely to showcase the feature.
+
+**Director policy to prototype, not final tuning:** Count unresolved major arcs, one of each `AntagId`. Use the existing hysteretic `StabilityBand` on the host as the admission ceiling: `Stable` 1, `Strained` 2, `Unstable` 3, `Critical` 5, `Evacuating` 0 new arrivals. These are **ceilings, not quotas**. Opening a slot never teleports in an antagonist: require the lower band to persist for 60 simulation seconds, at least 120 seconds since the previous major arrival, and a 90-second quiet interval after a major arc resolves. Persist those clocks. At most one new arc arrives per admission window, beginning in its own discoverable preparation state. Do not admit while paused, evacuating, or displaying an unresolved ending report. If stability recovers, retain existing arcs and earned progress; simply stop admissions while unresolved count exceeds the new ceiling. The existing band recovery margins (75/80, 50/55, 25/30) prevent threshold jitter. Reassess timings with solo and guest playtests; never use current stability as permission to reset or erase an arc.
+
+**Fun constraint:** The station already adds ordinary order load as stability worsens (`StabilityBand::active_order_bonus` reaches three). Five active narratives must not mean five simultaneous lethal clocks. A shared pressure budget should permit one immediate, high-attention attack/escape/countdown for solo play and at most two in co-op; other arcs continue investigation, travel, recovery and visible preparation. This budget schedules *pressure*, not arc existence, and may not silently freeze a player's lasting progress or let a villain complete an objective offscreen while deferred. Show the new arc first through a local world clue, with a later radio report if someone witnesses it. A player must be able to distinguish two concurrent problems and choose which to address without reading a hidden roster or handling duplicate generic crisis orders.
+
+**Technical reality:** `arc::CampaignRoster` already serializes `active: Vec<CampaignArc>` and `max_active`, has `active_by_id`, and targeted counter orders carry `CampaignId`. However `Deref`/`DerefMut` still silently turn nearly every `Campaign` read/write into the *first* arc. `assign_campaign` and `reroll_campaign` create/replace one arc, `DriftClock` and `CounterSpawner` are global, `ending::FinishedArc`, `instability::ArcImpactTracker`, `shift::record_thwarting`, the standing board, and `arc::debug_log` inspect one arc. `CampaignSync` broadcasts the full roster, including hidden antagonist identity. Spy, Blob, Cult and AI own separate saved module resources already keyed or associated with a campaign, so one **of each type** is plausible; two copies of one type are not in scope. The AI greybox currently places cabinets on Blob-named maintenance markers, so an AI+Blob pair needs dedicated non-overlapping authored spots before it can be eligible. The graphify AST snapshot dated 2026-09-25 predates the latest work; source above is the authority.
+
+Implementation packets for another agent, in order:
+
+- [x] **M0 — Director contract, no gameplay change.** *Built 2026-09-30, not yet observed in a live run:* `src/arc/director.rs` has saved `Admission` state in `progress.ron`, pure `station_gate`/`candidate`/`ceiling`/`pressure_budget` checks and `rosterlog.txt` (VERDICT/EVENT/SNAP). `OVERLAP_READY` is Spy+Blob. Their authored map spots don't overlap; AI's do overlap Blob's, and a test records that. "Ending pending" is approximated as a resolved arc still holding its roster slot. The chemist count is logged raw, not smoothed. Nothing leases the pressure budget yet. Every antagonist/roster log header now carries `slot=` and `session=`, and the collector archives all same-slot, same-session logs together. The existing log lines already carried campaign IDs. Original packet text: Add an authority-only, saved admission state (next monotonic `CampaignId`, time in current band, next arrival/quiet clocks, recent antagonist history). Define pure eligibility tests for the ceiling, one-per-type, lifecycle readiness, map-site leases and pressure budget. Keep `max_active=1` and current selection until the next packet is integrated. Add `rosterlog.txt` event/snapshot data: stability value/band, ceiling, unresolved count and IDs, eligible/rejected candidates and reasons, admission clocks, outcomes and pressure leases; tag existing per-antagonist lines with campaign ID. Extend the collector to archive every active antagonist log from one session without overwriting or misidentifying another slot.
+- [ ] **M1 — Remove implicit primary-arc behavior.** Replace production `CampaignRoster` dereferences with explicit `active_by_id`, `active_by_antag`, or an iterator; remove `Deref`/`DerefMut` when migration compiles so a new caller cannot accidentally target slot zero. `ArcLifecycle`, plot/reveal, counter requests, support effects, physical object ownership and finish calls must operate on the exact arc ID. Successful generic illicit aid must be linked to one evidenced arc or remain neutral, never increase every hidden plot. Move history to a roster-level completed record; give each new arc a unique durable ID even when multiple finish in one frame. Keep old singular RON migration and current postcard wire round trips.
+- [ ] **M2 — Two-arc debug vertical slice.** Admit only a debug-forced Spy+Blob pair after both standalone gates pass. Their saved private state, world entities, objective claims, interaction requests and cleanup stay keyed to their own campaign. Introduce a per-arc outcome report queue; ending UI may display one report at a time, never overwrite a second report, while only station stability reaching zero evacuates the career. Update station arc-impact and thwart/unlock accounting to process each resolution exactly once. Render separate discovered leads on the standing board without exposing an undiscovered actor or objective. Require a real simultaneous run, partial save/reload, a late-joining guest and one arc ending while the other continues.
+- [ ] **M3 — Stability admission in ordinary chemist careers.** Enable the band ceilings and persisted pacing only for independently accepted replacements. A resolved arc frees its slot after the quiet interval; no duplicate active type, immediate same-type re-roll, or arrival into an occupied authored site. Rebalance normal orders and antagonist pressure against the actual count of chemists and active emergencies. Test band descent, recovery, oscillation, station collapse and a player keeping stability near 100 (which should remain single-arc). Keep antagonist-playable mode on its current singular path until separately designed.
+- [ ] **M4 — Expand eligibility one arc at a time.** Port Cult's legacy plot/counter/showdown and allegiance readers to explicit arc IDs without changing its current treatment, pacing or art; accept Cult overlap before adding it to the director. AI now uses dedicated `ai.*` markers (2026-09-30); pass its solo/control gates and review the fixtures it can seize, then accept AI overlap. Changeling is last, after its standalone implementation and playtest. Only then allow the full five-type `Critical` ceiling. Every added pair needs a spatial/crew/equipment conflict review and a real counterplay run; capability to deserialize five arcs alone is not acceptance.
+- [ ] **M5 — Cross-arc stress and release gate.** Verify two arc outcomes in one frame, duplicate co-op requests, overlapping department requests, inventory/custody, world save continuation, guest late join, safe cleanup and five-arc performance. Measure first clue, time-to-response, number of simultaneous urgent tasks, avoidable losses, recoveries and whether testers can name what each arc is doing with radio hidden. Reduce the ceiling or pressure cadence if overlap becomes noise or a death spiral; the five-arc target is subordinate to a fair playable station.
+
+The first concrete coding packet is **M0 plus the explicit-ID portion of M1**. Do not simply set `CampaignRoster.max_active` above one: with the current `Deref` behavior that would produce visible secondary entries whose systems still read and mutate only the primary arc.
+
+## 19. Rogue AI equipment asset pass (2026-09-30)
+
+- [x] Build nine original exports: command-core housing, discharge terminal,
+  vent bypass, monitor mount/bar, shared isolation grip, sliding coupling
+  guard, structural coupling link and vent shutter. `rogue_ai_props.blend`
+  remains editable; the generator owns only this family. Blue-grey housings,
+  ceramic insulation and small amber indicators keep the minimalist station
+  style. No copied sprites, new character rig or added audio.
+- [x] Integrate them into the current station-fixture implementation at
+  `ai.core`, `ai.monitor`, `ai.terminal.*` and `ai.vent.*`. The current system
+  uses its own map markers, rather than the earlier Blob greybox markers.
+  `src/rogue_ai/presentation.rs` replaces the procedural cabinet blocks and
+  reads the existing replicated `AiDevice`; it requires no wire schema change.
+- [x] Animate local children: guards slide down during disruption; each
+  effective structural hit tilts and drops a separate link; the handle moves
+  through locked, ready and pulled poses; vent shutters open further during
+  charging; the monitor bar slowly scans while controlled and stops on
+  isolation. All powered indicators darken on isolation. Saved states dress
+  directly in their correct pose. Shared materials and authoritative roots
+  stay stable.
+- [x] Deliver a catalog, placement/state ledger and repeatable build command
+  in `assets/3dassets/rogue_ai_assets.md` and
+  `tools/build-rogue-ai-assets.ps1`. The latter builds, validates and renders
+  this family; `-WorldReview` adds a disposable capture using an isolated
+  user-data directory and restores the caller's environment afterward.
+- [x] Validate all nine GLBs through Blender reimport: opaque materials,
+  embedded geometry, metre-scale bounds and no baked powered lamps. The
+  core shell is 1,648 triangles; the terminal 820 and vent 576. The runtime
+  model/pack contract and independent saved-state dressing tests pass, along
+  with the fourteen AI control/map/save tests (sixteen focused tests total).
+- [x] Build the debug game and inspect twelve production-rendered states in
+  `target/rogue-ai-review/world/`: six core states, three terminal states, two
+  vent states and the controlled monitor. Blender contact sheets are in
+  `assets/3dassets/previews/rogue_ai/`. These staged captures prove loading,
+  local state presentation and the reviewed Engineering placements; they
+  do not establish a completed live fight or every station fixture's clearance.
+- [x] Require all nine named exports in `release/assets.ron`; build and verify
+  all three content packs locally. The existing preview-directory exclusion
+  keeps the art references outside packs. A frozen release remains a separate
+  gate.
+- [ ] Playtest the finished equipment in a defended core fight and with a
+  late-joining guest, including retreat, suppression expiry and partial damage
+  save/reload. Verify local shutdown and strikeable links without the radio.
+- [ ] Check every authored terminal/vent location and the vent warning from
+  outside its lane. The existing attack footprint/volume presentation is
+  retained; the close vent preview is inside that warning volume and cannot
+  prove the lane boundary is clear from a safe approach. Add sound only if
+  these live observations identify a missing cue.
+
+This completes the first AI equipment art pass. The earlier P5 snapshot in
+section 17 describes historical greybox hardware; use this section and the
+current fixture source for new asset work.
+
+### Mounting corrections (2026-09-30)
+
+- [x] Move the core isolation channel and its grip onto an attached side panel,
+  outside the descending guard's sweep. Locked, ready and pulled poses remain
+  inside the channel on both approaches; the panel increases shell width to
+  0.990 m without changing the interaction root.
+- [x] Fit the vent grip to its existing slot: 70% scale, root Y=0.205 live and
+  0.165 pulled. The entire moving grip clears the louvers and remains within
+  the slot, rather than checking only its origin.
+- [x] Mount both monitor lamps against the offset support post and narrow them
+  to fit its width. Retain the existing state-driven lighting.
+- [x] Regenerate the Blender source, nine exports and contact sheets through
+  the existing build script. Add regression checks against the actual exported
+  mesh bounds for both handle mounts, guard/louver clearance and lamp contact.
+  All eighteen focused AI tests pass, including both new geometry regressions;
+  the registered presentation system compiles with `DeviceVisualPart` visible
+  to its parent module.
+- [x] Build the debug game and generate twelve revised production captures in
+  `target/rogue-ai-review/mounts-world/`. Inspect the broken core, isolated vent
+  and active monitor in the real station, plus the Blender core-state sheet.
+  The core handle remains beside the lowered guard; the pulled vent handle
+  clears the grille; the monitor lamp sits against its support.
+- [ ] Accept the revised hardware in a live defended fight and a guest session;
+  these mounting corrections do not replace the open gameplay gates above.
