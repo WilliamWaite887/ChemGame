@@ -166,7 +166,7 @@ type TurnedResidents<'w, 's> = Query<
 fn join_the_finale(
     commands: &mut Commands,
     script: &crate::arc::ArcScript,
-    campaign: &Campaign,
+    campaign: &crate::arc::CampaignArc,
     allegiance: Option<&crate::allegiance::AllegianceLedger>,
     residents: &mut TurnedResidents,
 ) -> usize {
@@ -225,20 +225,22 @@ fn arm_showdown(
     allegiance: Option<Res<crate::allegiance::AllegianceLedger>>,
     mut residents: TurnedResidents,
 ) {
-    let (Some(script), Some(campaign), None) = (script, campaign, live) else {
+    let (Some(script), Some(roster), None) = (script, campaign, live) else {
         return;
     };
-    let forced = requested
-        .read()
-        .any(|request| request.campaign == campaign.id);
+    let forced: Vec<crate::arc::CampaignId> =
+        requested.read().map(|request| request.campaign).collect();
     // A replacement module owns its own confrontation; the generic one must
-    // never run beside it for the same arc.
-    if campaign.outcome.is_some()
-        || campaign.module_owned()
-        || (campaign.plot < script.showdown_at && !forced)
-    {
+    // never run beside it for the same arc. One showdown at a time: the
+    // oldest arc that has earned or requested one goes first.
+    let Some(campaign) = roster
+        .arcs()
+        .filter(|arc| arc.legacy_live())
+        .filter(|arc| arc.plot >= script.showdown_at || forced.contains(&arc.id))
+        .min_by_key(|arc| arc.id.0)
+    else {
         return;
-    }
+    };
     let Some(def) = script.antagonist(campaign.antag) else {
         return;
     };
@@ -404,7 +406,10 @@ fn run_siege(
     showdown: Option<ResMut<Showdown>>,
     breaches: Query<&Transform, With<Breach>>,
 ) {
-    let (Some(script), Some(campaign), Some(mut showdown)) = (script, campaign, showdown) else {
+    let (Some(script), Some(roster), Some(mut showdown)) = (script, campaign, showdown) else {
+        return;
+    };
+    let Some(campaign) = roster.active_by_id(showdown.campaign) else {
         return;
     };
     let Some(def) = script.antagonist(campaign.antag) else {
@@ -483,7 +488,11 @@ fn handle_breach_delivery(
     chemists: Query<(Entity, &Chemist)>,
     mut radio: ResMut<RadioLog>,
 ) {
-    let (Some(script), Some(campaign), Some(mut showdown)) = (script, campaign, showdown) else {
+    let (Some(script), Some(roster), Some(mut showdown)) = (script, campaign, showdown) else {
+        requests.clear();
+        return;
+    };
+    let Some(campaign) = roster.active_by_id(showdown.campaign) else {
         requests.clear();
         return;
     };
@@ -634,11 +643,10 @@ fn resolve_showdown(
         (With<Pursuit>, Without<crate::cult::Cultist>, Without<Assailant>),
     >,
 ) {
-    let (Some(script), Some(mut campaign), Some(mut showdown)) = (script, campaign, showdown)
-    else {
+    let (Some(script), Some(mut roster), Some(mut showdown)) = (script, campaign, showdown) else {
         return;
     };
-    if campaign.active_by_id(showdown.campaign).is_none() || showdown.campaign != campaign.id {
+    if roster.active_by_id(showdown.campaign).is_none() {
         commands.remove_resource::<Showdown>();
         return;
     }
@@ -672,7 +680,9 @@ fn resolve_showdown(
         return;
     };
 
-    crate::arc::finish(&script, &mut campaign, outcome, &mut radio);
+    if let Some(campaign) = roster.active_by_id_mut(showdown.campaign) {
+        crate::arc::finish(&script, campaign, outcome, &mut radio);
+    }
 
     for breach in &breaches {
         commands.entity(breach).despawn();
@@ -758,7 +768,7 @@ mod tests {
         let script = script();
         let steps = script.antagonist(antag).unwrap().counter_steps.len();
         let mut campaign = Campaign::new(antag, Mode::Chemist, steps);
-        campaign.plot = script.showdown_at;
+        campaign.sole_mut().plot = script.showdown_at;
         let mut spots = CrisisSpots::default();
         spots.insert(
             "showdown.breach",
@@ -845,7 +855,11 @@ mod tests {
     fn cult_wards_make_the_ritual_more_survivable() {
         let mut unwarded = showdown_app(RITUAL);
         let mut warded = showdown_app(RITUAL);
-        warded.world_mut().resource_mut::<Campaign>().objectives = vec![true; 6];
+        warded
+            .world_mut()
+            .resource_mut::<Campaign>()
+            .sole_mut()
+            .objectives = vec![true; 6];
         advance(&mut unwarded, 0.1);
         advance(&mut warded, 0.1);
         let plain = unwarded.world().resource::<Showdown>();
@@ -917,7 +931,7 @@ mod tests {
     #[test]
     fn nothing_arms_below_the_threshold() {
         let mut app = showdown_app(RITUAL);
-        app.world_mut().resource_mut::<Campaign>().plot = 0;
+        app.world_mut().resource_mut::<Campaign>().sole_mut().plot = 0;
 
         advance(&mut app, 5.0);
 
@@ -930,8 +944,11 @@ mod tests {
     #[test]
     fn a_module_owned_arc_never_gets_the_generic_showdown() {
         let mut app = showdown_app(ASSAILANT);
-        app.world_mut().resource_mut::<Campaign>().lifecycle = crate::arc::ArcLifecycle::Module;
-        let campaign = app.world().resource::<Campaign>().id;
+        app.world_mut()
+            .resource_mut::<Campaign>()
+            .sole_mut()
+            .lifecycle = crate::arc::ArcLifecycle::Module;
+        let campaign = app.world().resource::<Campaign>().sole().id;
         app.world_mut().write_message(RequestShowdown { campaign });
 
         advance(&mut app, 0.1);
@@ -950,8 +967,8 @@ mod tests {
     #[test]
     fn a_campaign_owned_request_arms_the_ritual_below_the_threshold() {
         let mut app = showdown_app(RITUAL);
-        app.world_mut().resource_mut::<Campaign>().plot = 0;
-        let campaign = app.world().resource::<Campaign>().id;
+        app.world_mut().resource_mut::<Campaign>().sole_mut().plot = 0;
+        let campaign = app.world().resource::<Campaign>().sole().id;
         app.world_mut().write_message(RequestShowdown { campaign });
 
         advance(&mut app, 0.1);
@@ -991,8 +1008,8 @@ mod tests {
         advance(&mut app, deadline + 1.0);
 
         let campaign = app.world().resource::<Campaign>();
-        assert_eq!(campaign.outcome, Some(ArcOutcome::PlotSucceeded));
-        assert_eq!(campaign.player_won(), Some(false));
+        assert_eq!(campaign.sole().outcome, Some(ArcOutcome::PlotSucceeded));
+        assert_eq!(campaign.sole().player_won(), Some(false));
     }
 
     #[test]
@@ -1012,8 +1029,8 @@ mod tests {
         advance(&mut app, 0.1);
 
         let campaign = app.world().resource::<Campaign>();
-        assert_eq!(campaign.outcome, Some(ArcOutcome::StoppedDirectly));
-        assert_eq!(campaign.player_won(), Some(true));
+        assert_eq!(campaign.sole().outcome, Some(ArcOutcome::StoppedDirectly));
+        assert_eq!(campaign.sole().player_won(), Some(true));
     }
 
     #[test]
@@ -1111,7 +1128,7 @@ mod tests {
         advance(&mut app, 0.1);
 
         let campaign = app.world().resource::<Campaign>();
-        assert_eq!(campaign.outcome, None);
+        assert_eq!(campaign.sole().outcome, None);
         assert!(app.world().get_resource::<Showdown>().is_some());
     }
 
@@ -1125,15 +1142,19 @@ mod tests {
         advance(&mut app, 0.1);
 
         let campaign = app.world().resource::<Campaign>();
-        assert_eq!(campaign.outcome, Some(ArcOutcome::StoppedDirectly));
-        assert_eq!(campaign.player_won(), Some(true));
+        assert_eq!(campaign.sole().outcome, Some(ArcOutcome::StoppedDirectly));
+        assert_eq!(campaign.sole().player_won(), Some(true));
     }
 
     #[test]
     fn wards_still_reduce_the_finale_cultist_count() {
         let mut unwarded = showdown_app(RITUAL);
         let mut warded = showdown_app(RITUAL);
-        warded.world_mut().resource_mut::<Campaign>().objectives = vec![true; 10];
+        warded
+            .world_mut()
+            .resource_mut::<Campaign>()
+            .sole_mut()
+            .objectives = vec![true; 10];
         advance(&mut unwarded, 0.1);
         advance(&mut warded, 0.1);
 
@@ -1243,7 +1264,7 @@ mod tests {
 
     /// A resident Bound to the Cult, standing about under utility control.
     fn bound_resident(app: &mut App, name: &str) -> Entity {
-        let campaign = app.world().resource::<Campaign>().id;
+        let campaign = app.world().resource::<Campaign>().sole().id;
         if app
             .world()
             .get_resource::<crate::allegiance::AllegianceLedger>()

@@ -12,7 +12,7 @@ fn wave(campaign: &mut Campaign, script: &CultScript, count: usize) {
     } else {
         script.guard_ward_index(count - 1) + 1
     };
-    campaign.objectives.resize(slots, false);
+    campaign.sole_mut().objectives.resize(slots, false);
     let arc = campaign.active[0].clone();
     campaign.cult_aftermath.advance(&arc, script);
 }
@@ -28,7 +28,7 @@ fn waves_leave_four_new_sites_without_recreating_cleaned_ones() {
         assert_eq!(campaign.cult_aftermath.sites.len(), level * 4);
     }
     campaign.cult_aftermath.sites[0].cleared = true;
-    campaign.plot = 0;
+    campaign.sole_mut().plot = 0;
     wave(&mut campaign, &script, 3);
     assert_eq!(campaign.cult_aftermath.pending(), 11);
     assert_eq!(campaign.cult_aftermath.introduced_wave, 3);
@@ -40,9 +40,9 @@ fn stopping_preserves_spent_sites_and_only_unresolved_original_manifestations() 
     let mut campaign = Campaign::new(AntagId::Cult, Mode::Chemist, 4);
     wave(&mut campaign, &script, 2);
     campaign.cult_aftermath.sites[0].cleared = true;
-    campaign.objectives[0] = true;
-    campaign.objectives[script.stage_ward_base(0)] = true;
-    campaign.outcome = Some(ArcOutcome::StoppedDirectly);
+    campaign.sole_mut().objectives[0] = true;
+    campaign.sole_mut().objectives[script.stage_ward_base(0)] = true;
+    campaign.sole_mut().outcome = Some(ArcOutcome::StoppedDirectly);
     wave(&mut campaign, &script, 2);
     assert_eq!(campaign.cult_aftermath.pending(), 10); // 7 deposits + 3 original anchors
     assert_eq!(campaign.cult_aftermath.spent_pending(), 10);
@@ -61,7 +61,7 @@ fn stopping_preserves_spent_sites_and_only_unresolved_original_manifestations() 
     }
     wave(&mut campaign, &script, 2);
     assert_eq!(campaign.cult_aftermath.pending(), 0);
-    assert_eq!(campaign.outcome, Some(ArcOutcome::StoppedDirectly));
+    assert_eq!(campaign.sole().outcome, Some(ArcOutcome::StoppedDirectly));
 }
 
 #[test]
@@ -70,12 +70,12 @@ fn aftermath_survives_other_antagonists_and_new_cult_only_reaches_its_current_wa
     let mut campaign = Campaign::new(AntagId::Cult, Mode::Chemist, 4);
     wave(&mut campaign, &script, 3);
     let mut later = Campaign::new(AntagId::Spy, Mode::Chemist, 4);
-    later.id = CampaignId(2);
+    later.sole_mut().id = CampaignId(2);
     later.cult_aftermath = campaign.cult_aftermath.clone();
     wave(&mut later, &script, 0);
     assert_eq!(later.cult_aftermath.spent_pending(), 12);
-    later.antag = AntagId::Cult;
-    later.id = CampaignId(3);
+    later.sole_mut().antag = AntagId::Cult;
+    later.sole_mut().id = CampaignId(3);
     wave(&mut later, &script, 1);
     assert_eq!(later.cult_aftermath.pending(), 12);
     assert_eq!(later.cult_aftermath.spent_pending(), 8);
@@ -99,7 +99,7 @@ fn aftermath_round_trips_through_save_and_late_join_wire_with_legacy_defaults() 
     let mut campaign = Campaign::new(AntagId::Cult, Mode::Chemist, 4);
     wave(&mut campaign, &script, 3);
     campaign.cult_aftermath.sites[2].cleared = true;
-    campaign.outcome = Some(ArcOutcome::StoppedDirectly);
+    campaign.sole_mut().outcome = Some(ArcOutcome::StoppedDirectly);
     wave(&mut campaign, &script, 3);
     let text = ron::ser::to_string(&campaign).unwrap();
     assert_eq!(ron::from_str::<Campaign>(&text).unwrap(), campaign);
@@ -183,7 +183,7 @@ fn request(app: &mut App, target: Entity) {
 #[test]
 fn cleanup_uses_exact_cleaner_preserves_vessel_and_never_grants_wards() {
     let (mut app, target, _, bottle) = cleanup_app();
-    let wards = app.world().resource::<Campaign>().objectives.clone();
+    let wards = app.world().resource::<Campaign>().sole().objectives.clone();
     request(&mut app, target);
     request(&mut app, target);
     app.update();
@@ -197,8 +197,8 @@ fn cleanup_uses_exact_cleaner_preserves_vessel_and_never_grants_wards() {
         contents.volume_of(db.reagents.id_of("water").unwrap()),
         Units::whole(4)
     );
-    assert_eq!(app.world().resource::<Campaign>().objectives, wards);
-    assert!(app.world().resource::<Campaign>().outcome.is_none());
+    assert_eq!(app.world().resource::<Campaign>().sole().objectives, wards);
+    assert!(app.world().resource::<Campaign>().sole().outcome.is_none());
     assert_eq!(
         app.world().resource::<Campaign>().cult_aftermath.pending(),
         3
@@ -290,7 +290,7 @@ fn spent_debris_needs_empty_hands_and_cleaning_keeps_victory() {
     let (mut app, target, _, bottle) = cleanup_app();
     {
         let mut campaign = app.world_mut().resource_mut::<Campaign>();
-        campaign.outcome = Some(ArcOutcome::StoppedDirectly);
+        campaign.sole_mut().outcome = Some(ArcOutcome::StoppedDirectly);
         campaign.cult_aftermath.sites[0].spent = true;
         campaign.cult_aftermath.sites[0].site.cleanup = Cleanup::Dismantle;
     }
@@ -310,7 +310,7 @@ fn spent_debris_needs_empty_hands_and_cleaning_keeps_victory() {
         3
     );
     assert_eq!(
-        app.world().resource::<Campaign>().outcome,
+        app.world().resource::<Campaign>().sole().outcome,
         Some(ArcOutcome::StoppedDirectly)
     );
 }
@@ -454,7 +454,7 @@ fn placement_app(converts: bool) -> App {
         ledger.nudge(
             "Chef Dubois",
             AntagId::Cult,
-            campaign.id,
+            campaign.sole().id,
             0.3,
             crate::allegiance::Caps {
                 members: 5,
@@ -476,6 +476,7 @@ fn land_wave(app: &mut App, count: usize) {
     let slots = script.guard_ward_index(count - 1) + 1;
     app.world_mut()
         .resource_mut::<Campaign>()
+        .sole_mut()
         .objectives
         .resize(slots, false);
     app.update();
@@ -492,7 +493,7 @@ fn a_cult_with_converts_leaves_its_new_marks_for_them_to_put_up() {
         0,
         "an unplaced mark is not on the station yet"
     );
-    let owner = campaign.id;
+    let owner = campaign.sole().id;
     let spot = campaign
         .cult_aftermath
         .unplaced(owner)
@@ -531,9 +532,12 @@ fn marks_nobody_reached_appear_after_the_grace_period() {
 fn a_saved_mark_from_before_converts_existed_is_already_up() {
     let mut campaign = Campaign::new(AntagId::Cult, Mode::Chemist, 4);
     let arc = campaign.active[0].clone();
-    campaign.objectives.resize(script().guard_ward_index(0) + 1, false);
+    campaign
+        .sole_mut()
+        .objectives
+        .resize(script().guard_ward_index(0) + 1, false);
     let arc = CampaignArc {
-        objectives: campaign.objectives.clone(),
+        objectives: campaign.sole().objectives.clone(),
         ..arc
     };
     campaign.cult_aftermath.advance(&arc, &script());

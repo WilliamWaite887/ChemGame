@@ -197,6 +197,9 @@ fn offer_recruitment(
     let (Some(script), Some(campaign)) = (script, campaign) else {
         return;
     };
+    let Some(campaign) = campaign.active_by_antag(AntagId::Cult) else {
+        return;
+    };
     if campaign.outcome.is_some() || progress.finale_started {
         return;
     }
@@ -286,6 +289,10 @@ fn apply_recruitment(
         results.clear();
         return;
     };
+    let Some(campaign) = campaign.active_by_antag(AntagId::Cult) else {
+        results.clear();
+        return;
+    };
     let now = time.elapsed_secs();
     for result in results.read() {
         if result.key.action != UtilityActionId::Recruit {
@@ -343,6 +350,9 @@ fn offer_rite_attendance(
     let (Some(rite), Some(campaign)) = (rite, campaign) else {
         return;
     };
+    let Some(campaign) = campaign.active_by_antag(AntagId::Cult) else {
+        return;
+    };
     for (actor, member) in &actors {
         let bucket = match ledger.rung(&member.name, AntagId::Cult, campaign.id) {
             Some(Rung::Hidden) => UtilityBucket::Routine,
@@ -387,6 +397,9 @@ fn offer_vigil(
     actors: Query<(Entity, &CrewMember), With<UtilityAgent>>,
 ) {
     let Some(campaign) = campaign else {
+        return;
+    };
+    let Some(campaign) = campaign.active_by_antag(AntagId::Cult) else {
         return;
     };
     if campaign.outcome.is_some() {
@@ -457,11 +470,14 @@ fn offer_defacement(
     sight: super::covert::CovertSight,
     actors: Query<(Entity, &CrewMember, &Transform), With<UtilityAgent>>,
 ) {
-    let (Some(campaign), Some(spots)) = (campaign, spots) else {
+    let (Some(roster), Some(spots)) = (campaign, spots) else {
+        return;
+    };
+    let Some(campaign) = roster.active_by_antag(AntagId::Cult) else {
         return;
     };
     let now = time.elapsed_secs();
-    let waiting: Vec<(String, Vec3)> = campaign
+    let waiting: Vec<(String, Vec3)> = roster
         .cult_aftermath
         .unplaced(campaign.id)
         .filter_map(|record| {
@@ -522,7 +538,10 @@ fn apply_defacement(
         return;
     };
     let now = time.elapsed_secs();
-    let owner = campaign.id;
+    let Some(owner) = campaign.active_by_antag(AntagId::Cult).map(|arc| arc.id) else {
+        results.clear();
+        return;
+    };
     for result in results.read() {
         if result.key.action != UtilityActionId::Deface {
             continue;
@@ -721,7 +740,7 @@ mod tests {
     }
 
     fn convert(app: &mut App, name: &str, devotion: f32) {
-        let campaign = app.world().resource::<Campaign>().id;
+        let campaign = app.world().resource::<Campaign>().sole().id;
         app.world_mut().resource_mut::<AllegianceLedger>().nudge(
             name,
             AntagId::Cult,
@@ -793,7 +812,7 @@ mod tests {
             .reagents
             .id_of("mannitol")
             .unwrap();
-        let campaign = app.world().resource::<Campaign>().id;
+        let campaign = app.world().resource::<Campaign>().sole().id;
         app.insert_resource(HoldBreaker {
             faction: AntagId::Cult,
             campaign,
@@ -1022,6 +1041,7 @@ mod tests {
             ron::from_str(include_str!("../../assets/data/station.cult.ron")).unwrap();
         let mut campaign = app.world_mut().resource_mut::<Campaign>();
         campaign
+            .sole_mut()
             .objectives
             .resize(script.guard_ward_index(0) + 1, false);
         let arc = campaign.active[0].clone();
@@ -1090,7 +1110,7 @@ mod tests {
         let campaign = app.world().resource::<Campaign>();
         assert!(campaign
             .cult_aftermath
-            .unplaced(campaign.id)
+            .unplaced(campaign.sole().id)
             .next()
             .is_none());
         let residue = app

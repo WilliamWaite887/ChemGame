@@ -190,17 +190,23 @@ fn log_events(
         log.write(&format!("STABILITY t={t:.0} {event:?}"));
     }
 
-    if let Some(campaign) = campaign {
-        let summary = format!(
-            "#{} {:?} {:?} plot={} reveal={:?} exposed={} outcome={:?}",
-            campaign.id.0,
-            campaign.antag,
-            campaign.lifecycle,
-            campaign.plot,
-            campaign.reveal,
-            campaign.exposed.len(),
-            campaign.outcome
-        );
+    if let Some(roster) = campaign {
+        let summary = roster
+            .arcs()
+            .map(|campaign| {
+                format!(
+                    "#{} {:?} {:?} plot={} reveal={:?} exposed={} outcome={:?}",
+                    campaign.id.0,
+                    campaign.antag,
+                    campaign.lifecycle,
+                    campaign.plot,
+                    campaign.reveal,
+                    campaign.exposed.len(),
+                    campaign.outcome
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
         if log.campaign.as_ref() != Some(&summary) {
             log.write(&format!("CAMPAIGN t={t:.0} {summary}"));
             log.campaign = Some(summary);

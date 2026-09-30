@@ -247,8 +247,10 @@ pub(super) fn update_case(
     if op.exposed && !op.case.named {
         op.case.named = true;
         let name = &script.operative.name;
-        if !campaign.exposed.contains(name) {
-            campaign.exposed.push(name.clone());
+        if let Some(arc) = campaign.active_by_id_mut(op.campaign) {
+            if !arc.exposed.contains(name) {
+                arc.exposed.push(name.clone());
+            }
         }
     }
 

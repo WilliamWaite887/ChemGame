@@ -117,6 +117,10 @@ impl Intake<'_, '_> {
 
     /// Called only after a source has a due, feasible request. Retrying a blocked
     /// admission never advances content and never banks multiple missed visits.
+    ///
+    /// `campaign_related` ties the request to the one legacy arc the illicit
+    /// economy serves (`arc::aid_beneficiary`), or to none. A request that
+    /// belongs to a known arc uses [`Self::admit_for`].
     pub fn admit(
         &mut self,
         source: RequestSource,
@@ -125,10 +129,39 @@ impl Intake<'_, '_> {
         campaign_related: bool,
     ) -> Option<RequestContext> {
         let campaign = campaign_related
-            .then_some(self.campaign.as_deref())
-            .flatten()
-            .filter(|c| c.outcome.is_none())
-            .map(|c| c.id);
+            .then(|| {
+                self.campaign
+                    .as_deref()
+                    .and_then(crate::arc::aid_beneficiary)
+            })
+            .flatten();
+        self.admit_with(source, name, timer, campaign)
+    }
+
+    /// [`Self::admit`] for a request that belongs to arc `campaign`; it lapses
+    /// when that arc resolves.
+    pub fn admit_for(
+        &mut self,
+        source: RequestSource,
+        name: &str,
+        timer: &mut Timer,
+        campaign: CampaignId,
+    ) -> Option<RequestContext> {
+        let live = self
+            .campaign
+            .as_deref()
+            .and_then(|roster| roster.active_by_id(campaign))
+            .is_some_and(|arc| arc.outcome.is_none());
+        self.admit_with(source, name, timer, live.then_some(campaign))
+    }
+
+    fn admit_with(
+        &mut self,
+        source: RequestSource,
+        name: &str,
+        timer: &mut Timer,
+        campaign: Option<CampaignId>,
+    ) -> Option<RequestContext> {
         let greeting = if campaign.is_some() {
             GreetingKind::Campaign
         } else {

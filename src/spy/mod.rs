@@ -92,9 +92,9 @@ impl Plugin for SpyPlugin {
 /// This save drew the replacement Spy and its arc is still open.
 fn spy_active(campaign: Option<Res<Campaign>>) -> bool {
     campaign.is_some_and(|campaign| {
-        campaign.antag == crate::arc::AntagId::Spy
-            && campaign.module_owned()
-            && campaign.outcome.is_none()
+        campaign
+            .module_arc(crate::arc::AntagId::Spy)
+            .is_some_and(|arc| arc.outcome.is_none())
     })
 }
 
@@ -563,12 +563,18 @@ fn drive_operation(
     };
     let script = &script.0;
     let dt = time.delta_secs();
+    let Some(arc_id) = campaign
+        .module_arc(crate::arc::AntagId::Spy)
+        .map(|arc| arc.id)
+    else {
+        return;
+    };
     let op = state
         .0
-        .get_or_insert_with(|| SpyOperation::new(campaign.id, script));
-    if op.campaign != campaign.id {
+        .get_or_insert_with(|| SpyOperation::new(arc_id, script));
+    if op.campaign != arc_id {
         // A new arc on the same career: the old operation is history.
-        *op = SpyOperation::new(campaign.id, script);
+        *op = SpyOperation::new(arc_id, script);
     }
     if op.phase == SpyPhase::Resolved {
         return;
@@ -737,10 +743,10 @@ fn drive_operation(
             op.custody = OperativeCustody::Withdrawn;
             op.phase = SpyPhase::Resolved;
             commands.entity(operative).despawn();
-            if let Some(arc) = &arc {
+            if let (Some(arc), Some(spy)) = (&arc, campaign.active_by_id_mut(op.campaign)) {
                 crate::arc::finish_with_line(
                     arc,
-                    &mut campaign,
+                    spy,
                     ArcOutcome::StoppedDirectly,
                     &mut radio,
                     Some(&script.lines.withdrawn),
@@ -821,10 +827,10 @@ fn drive_operation(
             op.phase = SpyPhase::Resolved;
             op.custody = OperativeCustody::Withdrawn;
             commands.entity(operative).despawn();
-            if let Some(arc) = &arc {
+            if let (Some(arc), Some(spy)) = (&arc, campaign.active_by_id_mut(op.campaign)) {
                 crate::arc::finish_with_line(
                     arc,
-                    &mut campaign,
+                    spy,
                     ArcOutcome::PlotSucceeded,
                     &mut radio,
                     Some(&script.lines.extracted),
@@ -949,10 +955,10 @@ fn handle_spy_interactions(
             op.phase = SpyPhase::Resolved;
             op.work_left = None;
             commands.entity(request.target).despawn();
-            if let Some(arc) = &arc {
+            if let (Some(arc), Some(spy)) = (&arc, campaign.active_by_id_mut(op.campaign)) {
                 crate::arc::finish_with_line(
                     arc,
-                    &mut campaign,
+                    spy,
                     ArcOutcome::StoppedDirectly,
                     &mut radio,
                     Some(&script.lines.secured),

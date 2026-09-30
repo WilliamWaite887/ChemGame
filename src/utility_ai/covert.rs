@@ -1329,8 +1329,14 @@ fn price_covert_harm(
             severity,
         ));
 
-        if let Some(campaign) = campaign.as_deref_mut() {
-            crate::arc::nudge_plot(campaign, COVERT_PLOT_PRESSURE);
+        // Unattributed harm helps the one legacy arc that could be behind it,
+        // or nobody — the same rule as illicit aid.
+        if let Some(roster) = campaign.as_deref_mut() {
+            if let Some(arc) =
+                crate::arc::aid_beneficiary(roster).and_then(|id| roster.active_by_id_mut(id))
+            {
+                crate::arc::nudge_plot(arc, COVERT_PLOT_PRESSURE);
+            }
         }
 
         shift.adjust(
@@ -1638,7 +1644,10 @@ mod tests {
             .record(meal, culprit);
         app.update();
 
-        assert_eq!(app.world().resource::<crate::arc::Campaign>().plot, 0);
+        assert_eq!(
+            app.world().resource::<crate::arc::Campaign>().sole().plot,
+            0
+        );
         assert_eq!(
             app.world()
                 .resource::<crate::orders::Shift>()
@@ -1657,7 +1666,7 @@ mod tests {
         app.update();
 
         assert_eq!(
-            app.world().resource::<crate::arc::Campaign>().plot,
+            app.world().resource::<crate::arc::Campaign>().sole().plot,
             0,
             "a Botany accident must not advance the campaign"
         );
@@ -1682,7 +1691,7 @@ mod tests {
         app.update();
 
         assert_eq!(
-            app.world().resource::<crate::arc::Campaign>().plot,
+            app.world().resource::<crate::arc::Campaign>().sole().plot,
             0,
             "a burn is not a poisoning, whoever the victim had lunch with"
         );
@@ -1712,7 +1721,7 @@ mod tests {
         // The poisoning that exposure explains. Pays once.
         app.world_mut().write_message(poisoning(victim));
         app.update();
-        let plot_after_first = app.world().resource::<crate::arc::Campaign>().plot;
+        let plot_after_first = app.world().resource::<crate::arc::Campaign>().sole().plot;
         assert!(plot_after_first > 0, "the real one is priced");
 
         // A second, unrelated poisoning of the same body — a bad batch, a
@@ -1724,7 +1733,7 @@ mod tests {
         app.update();
 
         assert_eq!(
-            app.world().resource::<crate::arc::Campaign>().plot,
+            app.world().resource::<crate::arc::Campaign>().sole().plot,
             plot_after_first,
             "an old meal cannot be blamed for whatever happens next",
         );
@@ -1741,14 +1750,14 @@ mod tests {
 
         app.world_mut().write_message(poisoning(victim));
         app.update();
-        let once = app.world().resource::<crate::arc::Campaign>().plot;
+        let once = app.world().resource::<crate::arc::Campaign>().sole().plot;
 
         // The exact same incident again.
         app.world_mut().write_message(poisoning(victim));
         app.update();
 
         assert_eq!(
-            app.world().resource::<crate::arc::Campaign>().plot,
+            app.world().resource::<crate::arc::Campaign>().sole().plot,
             once,
             "one incident is one consequence, however many times it is seen",
         );
@@ -1765,7 +1774,7 @@ mod tests {
         app.update();
 
         assert!(
-            app.world().resource::<crate::arc::Campaign>().plot > 0,
+            app.world().resource::<crate::arc::Campaign>().sole().plot > 0,
             "a successful covert harm must advance the campaign"
         );
         assert!(

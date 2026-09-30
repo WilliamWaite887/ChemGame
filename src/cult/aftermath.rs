@@ -128,6 +128,13 @@ impl CultAftermath {
         }
     }
 
+    /// With no Cult arc on the roster, everything it put up goes dark.
+    pub(crate) fn spend_all(&mut self) {
+        for site in &mut self.sites {
+            site.spent = true;
+        }
+    }
+
     pub(crate) fn advance(&mut self, campaign: &CampaignArc, script: &CultScript) {
         // A different antagonist must not erase the physical aftermath, nor
         // leave an old ritual's lights running after its campaign is replaced.
@@ -255,17 +262,21 @@ fn update_state(
     if !campaign.is_changed() && !script.is_changed() {
         return;
     }
-    let Some(arc) = campaign.active.first() else {
-        return;
-    };
     let mut next = campaign.cult_aftermath.clone();
-    next.advance(arc, &script);
+    let cult = campaign.active_by_antag(AntagId::Cult);
+    match cult {
+        Some(arc) => next.advance(arc, &script),
+        // Another antagonist replaced it: the marks stay, their lights go out.
+        None => next.spend_all(),
+    }
     // A live Cult with people on the inside puts its new marks up by hand
     // (`utility_ai::cult_acts`); without them the wave's marks simply appear.
-    let hands = arc.outcome.is_none()
-        && ledger.is_some_and(|ledger| {
-            ledger.count_at_least(AntagId::Cult, arc.id, crate::allegiance::Rung::Hidden) > 0
-        });
+    let hands = cult.is_some_and(|arc| {
+        arc.outcome.is_none()
+            && ledger.is_some_and(|ledger| {
+                ledger.count_at_least(AntagId::Cult, arc.id, crate::allegiance::Rung::Hidden) > 0
+            })
+    });
     if hands {
         for record in &mut next.sites {
             let fresh = !campaign.cult_aftermath.sites.iter().any(|old| {
@@ -303,7 +314,7 @@ fn place_overdue_defacements(
     let Some(mut campaign) = campaign else {
         return;
     };
-    let Some(owner) = campaign.active.first().map(|arc| arc.id) else {
+    let Some(owner) = campaign.active_by_antag(AntagId::Cult).map(|arc| arc.id) else {
         return;
     };
     if campaign.cult_aftermath.unplaced(owner).next().is_none() {
@@ -347,9 +358,11 @@ fn remove_ended_ritual(
         )>,
     >,
 ) {
-    if campaign
-        .is_some_and(|campaign| campaign.antag == AntagId::Cult && campaign.outcome.is_some())
-    {
+    if campaign.is_some_and(|campaign| {
+        campaign
+            .active_by_antag(AntagId::Cult)
+            .is_some_and(|cult| cult.outcome.is_some())
+    }) {
         for entity in &entities {
             commands.entity(entity).despawn();
         }

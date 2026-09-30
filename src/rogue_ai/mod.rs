@@ -20,7 +20,7 @@ use bevy_replicon::prelude::*;
 use rand::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::arc::{AntagId, ArcOutcome, Campaign, CampaignId};
+use crate::arc::{AntagId, ArcOutcome, Campaign, CampaignArc, CampaignId};
 use crate::body::{ApplyHeldRequested, Body};
 use crate::chem_data::ChemDb;
 use crate::containers::{item_in_hand, Container, ContainerKind, InventorySlot};
@@ -335,13 +335,14 @@ pub struct AiWarning {
     pub target: [f32; 3],
 }
 
-fn active(campaign: &Campaign) -> bool {
-    campaign.antag == AntagId::Ai && campaign.module_owned()
+/// The AI arc on the roster, when this module runs it.
+fn ai_arc(campaign: &Campaign) -> Option<&CampaignArc> {
+    campaign.module_arc(AntagId::Ai)
 }
 
 /// The AI arc this progress belongs to, if it is the one running.
 fn running(campaign: &Campaign, progress: &AiProgress) -> bool {
-    active(campaign) && campaign.outcome.is_none() && progress.campaign == Some(campaign.id)
+    ai_arc(campaign).is_some_and(|arc| arc.outcome.is_none() && progress.campaign == Some(arc.id))
 }
 
 fn initialize(
@@ -352,8 +353,10 @@ fn initialize(
     mut progress: ResMut<AiProgress>,
     mut missing_reported: Local<bool>,
 ) {
-    let Some(campaign) = campaign else { return };
-    if !active(&campaign) || campaign.outcome.is_some() || progress.campaign == Some(campaign.id) {
+    let Some(arc) = campaign.as_deref().and_then(ai_arc) else {
+        return;
+    };
+    if arc.outcome.is_some() || progress.campaign == Some(arc.id) {
         return;
     }
     let Some(core) = spots.get(CORE) else {
@@ -364,7 +367,7 @@ fn initialize(
         return;
     };
     *progress = AiProgress {
-        campaign: Some(campaign.id),
+        campaign: Some(arc.id),
         ..default()
     };
     // A first-time forced run must not depend on an NPC vendor having stock.
@@ -670,10 +673,10 @@ fn advance(
         return;
     }
     if progress.isolated {
-        if let Some(arc) = arc {
+        if let (Some(arc), Some(ai)) = (arc, campaign.module_arc_mut(AntagId::Ai)) {
             crate::arc::finish_with_line(
                 &arc.0,
-                &mut campaign,
+                ai,
                 ArcOutcome::StoppedDirectly,
                 &mut radio,
                 Some("Engineering isolated the rogue command core. Station fixtures are safe."),
@@ -693,10 +696,10 @@ fn advance(
         // The hostile leases belong to this campaign. They do not persist
         // into the next shift after the lost arc has been resolved.
         progress.shut_down();
-        if let Some(arc) = arc {
+        if let (Some(arc), Some(ai)) = (arc, campaign.module_arc_mut(AntagId::Ai)) {
             crate::arc::finish_with_line(
                 &arc.0,
-                &mut campaign,
+                ai,
                 ArcOutcome::PlotSucceeded,
                 &mut radio,
                 Some(
@@ -901,8 +904,9 @@ fn sync_world(
     // Shown until the next arc replaces this one, so an isolated fixture
     // stays dark after the AI is beaten.
     let live = campaign
-        .as_ref()
-        .is_some_and(|c| active(c) && progress.campaign == Some(c.id));
+        .as_deref()
+        .and_then(ai_arc)
+        .is_some_and(|arc| progress.campaign == Some(arc.id));
     let mut fixtures: Vec<(&str, Transform)> = [CORE, MONITOR]
         .into_iter()
         .filter_map(|id| spots.get(id).map(|at| (id, at)))
@@ -968,7 +972,12 @@ fn sync_warnings(
     spots: Res<CrisisSpots>,
     warnings: Query<(Entity, &AiWarning)>,
 ) {
-    let current = campaign.as_ref().filter(|c| running(c, &progress));
+    // The running AI arc's id, as its warnings carry it.
+    let current = campaign
+        .as_deref()
+        .filter(|c| running(c, &progress))
+        .and_then(ai_arc)
+        .map(|arc| arc.id.0);
     // Every committed warning, with the fixture it comes out of.
     let committed: Vec<(u8, [f32; 3], Vec3)> = progress
         .fixtures
@@ -984,8 +993,8 @@ fn sync_warnings(
         })
         .collect();
     for (entity, warning) in &warnings {
-        let keep = current.is_some_and(|c| {
-            warning.campaign == c.id.0
+        let keep = current.is_some_and(|id| {
+            warning.campaign == id
                 && committed
                     .iter()
                     .any(|(kind, target, _)| *kind == warning.kind && *target == warning.target)
@@ -997,7 +1006,7 @@ fn sync_warnings(
     let Some(campaign) = current else { return };
     for (kind, target, emitter) in committed {
         if warnings.iter().any(|(_, warning)| {
-            warning.campaign == campaign.id.0 && warning.kind == kind && warning.target == target
+            warning.campaign == campaign && warning.kind == kind && warning.target == target
         }) {
             continue;
         }
@@ -1011,7 +1020,7 @@ fn sync_warnings(
         };
         commands.spawn((
             AiWarning {
-                campaign: campaign.id.0,
+                campaign,
                 kind,
                 target,
             },
@@ -1031,7 +1040,7 @@ mod tests {
 
     fn ai_campaign() -> Campaign {
         let mut campaign = Campaign::new(AntagId::Ai, Mode::Chemist, 0);
-        campaign.lifecycle = ArcLifecycle::Module;
+        campaign.sole_mut().lifecycle = ArcLifecycle::Module;
         campaign
     }
 
@@ -1198,7 +1207,7 @@ mod tests {
         spots.insert(CORE, Transform::from_xyz(-20.0, 0.0, 0.0));
         spots.insert("ai.terminal.test", Transform::default());
         let mut state = AiProgress {
-            campaign: Some(campaign.id),
+            campaign: Some(campaign.sole().id),
             ..default()
         };
         if seized {
@@ -1273,7 +1282,7 @@ mod tests {
     fn extra_strikes_on_broken_coupling_point_to_isolation_instead_of_disruption() {
         let campaign = ai_campaign();
         let state = AiProgress {
-            campaign: Some(campaign.id),
+            campaign: Some(campaign.sole().id),
             damage: REQUIRED_STRIKES,
             ..default()
         };
@@ -1314,7 +1323,7 @@ mod tests {
     fn fixtures_mirror_seizure_charging_and_isolation() {
         let spots = map_spots();
         let campaign = ai_campaign();
-        let id = campaign.id;
+        let id = campaign.sole().id;
         let mut app = App::new();
         app.insert_resource(campaign)
             .insert_resource(spots)

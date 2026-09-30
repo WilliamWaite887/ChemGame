@@ -2,7 +2,8 @@
 //! (`docs/antagonist-expansion-plan.md` section 18, packet M0).
 //!
 //! **Contract only: nothing here admits an arc.** Selection still goes through
-//! `assign_campaign`/`reroll_campaign` with `max_active` at one. This module
+//! `assign_campaign`/`reroll_campaign` with `max_active` at one, except the
+//! debug overlap save (M2), whose forced pair must pass [`candidate`]. This module
 //! keeps the saved clocks a future director needs, answers "could another arc
 //! arrive now, and which?" with pure functions, and writes the answer to
 //! `rosterlog.txt` so playtests show what the director *would* have done.
@@ -227,7 +228,7 @@ pub(super) fn register(app: &mut App) {
 }
 
 /// Map spots each antagonist's authored content occupies.
-fn claims(
+pub(super) fn claims(
     blob: Option<&crate::blob::Script>,
     spy: Option<&crate::spy::Script>,
 ) -> HashMap<AntagId, Vec<String>> {

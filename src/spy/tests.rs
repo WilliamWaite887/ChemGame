@@ -18,7 +18,7 @@ const CACHE: Vec3 = Vec3::new(0.0, 0.0, 20.0);
 
 fn app() -> App {
     let mut campaign = Campaign::new(AntagId::Spy, Mode::Chemist, 4);
-    campaign.lifecycle = ArcLifecycle::Module;
+    campaign.sole_mut().lifecycle = ArcLifecycle::Module;
     let mut spots = CrisisSpots::default();
     for (id, at) in [
         ("spy.transmitter", TRANSMITTER),
@@ -213,12 +213,12 @@ fn an_uninterrupted_operation_extracts_the_cartridge_and_is_lost_once() {
     step(&mut app, 1.0);
     assert_eq!(op(&app).phase, SpyPhase::Extracting);
     step(&mut app, 90.0);
-    assert_eq!(app.world().resource::<Campaign>().outcome, None);
+    assert_eq!(app.world().resource::<Campaign>().sole().outcome, None);
     assert_eq!(op(&app).phase, SpyPhase::Extracting);
     step(&mut app, 62.0);
 
     let campaign = app.world().resource::<Campaign>();
-    assert_eq!(campaign.outcome, Some(ArcOutcome::PlotSucceeded));
+    assert_eq!(campaign.sole().outcome, Some(ArcOutcome::PlotSucceeded));
     assert_eq!(op(&app).cartridge, CartridgeCustody::Extracted);
     assert!(operative(&mut app).is_none());
     assert_eq!(
@@ -272,8 +272,8 @@ fn cutting_the_tamper_costs_a_restock_and_the_last_one_ends_the_operation() {
     teleport(&mut app, TRANSMITTER);
     step(&mut app, 0.5);
     let campaign = app.world().resource::<Campaign>();
-    assert_eq!(campaign.outcome, Some(ArcOutcome::StoppedDirectly));
-    assert_eq!(campaign.player_won(), Some(true));
+    assert_eq!(campaign.sole().outcome, Some(ArcOutcome::StoppedDirectly));
+    assert_eq!(campaign.sole().player_won(), Some(true));
     assert_eq!(op(&app).custody, OperativeCustody::Withdrawn);
 }
 
@@ -382,7 +382,7 @@ fn a_downed_carrier_drops_one_cartridge_and_is_secured_exactly_once() {
     interact(&mut app, carrier);
     step(&mut app, 0.5);
     let campaign = app.world().resource::<Campaign>();
-    assert_eq!(campaign.outcome, Some(ArcOutcome::StoppedDirectly));
+    assert_eq!(campaign.sole().outcome, Some(ArcOutcome::StoppedDirectly));
     assert_eq!(op(&app).custody, OperativeCustody::Secured);
     assert!(operative(&mut app).is_none());
     assert_eq!(cartridges(&mut app), 1);
@@ -403,7 +403,7 @@ fn an_unexposed_casualty_is_not_a_hidden_species_scanner() {
     assert!(app.world().get::<Interactable>(body).is_none());
     interact(&mut app, body);
     assert_eq!(op(&app).custody, OperativeCustody::Free);
-    assert_eq!(app.world().resource::<Campaign>().outcome, None);
+    assert_eq!(app.world().resource::<Campaign>().sole().outcome, None);
 }
 
 #[test]
@@ -447,7 +447,7 @@ fn a_seized_transmitter_strands_the_carrier_without_a_loss() {
     teleport(&mut app, TRANSMITTER);
     step(&mut app, 60.0);
     assert_eq!(op(&app).phase, SpyPhase::Stranded);
-    assert_eq!(app.world().resource::<Campaign>().outcome, None);
+    assert_eq!(app.world().resource::<Campaign>().sole().outcome, None);
 }
 
 #[test]
@@ -554,7 +554,7 @@ fn requests(app: &mut App) -> Vec<(crate::orders::Order, crate::orders::CounterO
 }
 
 fn deliver_support(app: &mut App) {
-    let campaign = app.world().resource::<Campaign>().id;
+    let campaign = app.world().resource::<Campaign>().sole().id;
     app.world_mut()
         .write_message(crate::arc::CounterSupportApplied {
             campaign,
@@ -647,8 +647,11 @@ fn a_supplied_officer_sedates_and_secures_the_operative() {
     officer_at_the_relay(&mut app);
     step(&mut app, 3.0);
     let campaign = app.world().resource::<Campaign>();
-    assert_eq!(campaign.outcome, Some(ArcOutcome::StoppedByDepartments));
-    assert_eq!(campaign.player_won(), Some(true));
+    assert_eq!(
+        campaign.sole().outcome,
+        Some(ArcOutcome::StoppedByDepartments)
+    );
+    assert_eq!(campaign.sole().player_won(), Some(true));
     assert_eq!(op(&app).custody, OperativeCustody::Secured);
     assert_eq!(op(&app).cartridge, CartridgeCustody::World);
     assert_eq!(cartridges(&mut app), 1);
@@ -666,7 +669,7 @@ fn missed_attempts_spend_the_doses_and_leave_it_to_the_chemist() {
         officer(&mut app).is_none(),
         "an officer with nothing left goes home"
     );
-    assert_eq!(app.world().resource::<Campaign>().outcome, None);
+    assert_eq!(app.world().resource::<Campaign>().sole().outcome, None);
     let dry = script().support.dry_line;
     assert!(app
         .world()
@@ -722,7 +725,7 @@ fn clamp_then_relay_names_the_operative_and_nobody_else() {
     assert!(op(&app).case.clamp_read);
     assert!(!op(&app).exposed, "a clamp names a place, not a person");
     assert_eq!(lead(&mut app), Some(SpyLead::RelayAtCargo));
-    assert!(app.world().resource::<Campaign>().exposed.is_empty());
+    assert!(app.world().resource::<Campaign>().sole().exposed.is_empty());
 
     app.world_mut()
         .get_mut::<Transform>(chemist)
@@ -734,7 +737,7 @@ fn clamp_then_relay_names_the_operative_and_nobody_else() {
     assert!(op(&app).case.relay_read);
     assert!(op(&app).exposed);
     assert_eq!(
-        app.world().resource::<Campaign>().exposed,
+        app.world().resource::<Campaign>().sole().exposed,
         vec![script().operative.name]
     );
     assert_eq!(lead(&mut app), Some(SpyLead::OperativeLoose));
@@ -763,7 +766,7 @@ fn nothing_reaches_the_board_before_anything_is_found() {
     step(&mut app, 10.0);
     assert_eq!(op(&app).transmitter, TransmitterState::Planted);
     assert_eq!(lead(&mut app), Some(SpyLead::None));
-    assert!(app.world().resource::<Campaign>().exposed.is_empty());
+    assert!(app.world().resource::<Campaign>().sole().exposed.is_empty());
 }
 
 #[test]
@@ -974,7 +977,7 @@ fn securing_a_patient_ends_the_operation_and_frees_the_bed() {
     assert_eq!(op(&app).custody, OperativeCustody::Secured);
     assert!(operative(&mut app).is_none(), "Medical closes a case whose patient is gone");
     assert_eq!(
-        app.world().resource::<Campaign>().outcome,
+        app.world().resource::<Campaign>().sole().outcome,
         Some(ArcOutcome::StoppedDirectly)
     );
 }

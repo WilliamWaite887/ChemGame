@@ -65,6 +65,9 @@ pub(super) fn report_cult_sightings(
     }
     *clock = 0.0;
     let Some(script) = script else { return };
+    let Some(campaign) = campaign.active_by_antag(crate::arc::AntagId::Cult) else {
+        return;
+    };
     let witnesses = || {
         crew.iter()
             .filter(|(member, _, body)| {

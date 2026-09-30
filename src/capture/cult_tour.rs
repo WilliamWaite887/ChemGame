@@ -75,7 +75,10 @@ fn advance_review(
     if phase == 0 {
         campaign = Campaign::new(AntagId::Cult, Mode::Chemist, 4);
     }
-    campaign.objectives.resize(
+    let cult = campaign
+        .active_by_antag_mut(AntagId::Cult)
+        .expect("the Cult review campaign holds a Cult arc");
+    cult.objectives.resize(
         script.guard_ward_index(if phase == 0 { 0 } else { 2 }) + 1,
         false,
     );
@@ -83,11 +86,11 @@ fn advance_review(
         // A valid five-ward resolution, deliberately leaving five original
         // manifestations untreated so their aftermath also gets reviewed.
         for index in [1, 2, 3, 6, 9] {
-            campaign.objectives[index] = true;
+            cult.objectives[index] = true;
         }
-        campaign.outcome = Some(ArcOutcome::StoppedDirectly);
+        cult.outcome = Some(ArcOutcome::StoppedDirectly);
     }
-    let arc = campaign.active[0].clone();
+    let arc = cult.clone();
     campaign.cult_aftermath.advance(&arc, &script);
     info!(
         "Cult review phase {phase}: {} sites, {} spent",

@@ -931,6 +931,9 @@ pub(crate) enum MenuAction {
     /// Starts a fresh chemist save against this known antagonist.
     #[cfg(debug_assertions)]
     NewTestChemistRun(AntagId),
+    /// Starts a fresh chemist save against the Spy and the Blob at once.
+    #[cfg(debug_assertions)]
+    NewTestOverlapRun,
     LoadSave(String),
     /// Creates the Steam lobby at the chosen visibility and opens the seats.
     OpenLobby(crate::net::lobby::Visibility),
@@ -1750,6 +1753,11 @@ fn show_antagonist_test_screen(mut commands: Commands) {
                     MenuAction::NewTestChemistRun(antag),
                 ));
             }
+            panel.spawn(choice(
+                "the Syndicate + the Blob",
+                "Force both at once: the first overlapping pair.",
+                MenuAction::NewTestOverlapRun,
+            ));
             panel.spawn(row()).with_children(|row| {
                 row.spawn(button("Back", MenuAction::Back));
             });
@@ -2080,7 +2088,20 @@ fn handle_menu_clicks(
             MenuAction::NewTestChemistRun(antag) => begin_new_career(
                 &mut pending_new,
                 *current.get(),
-                Some(CampaignChoice { antag: Some(antag) }),
+                Some(CampaignChoice {
+                    antag: Some(antag),
+                    with: None,
+                }),
+                &mut screen,
+            ),
+            #[cfg(debug_assertions)]
+            MenuAction::NewTestOverlapRun => begin_new_career(
+                &mut pending_new,
+                *current.get(),
+                Some(CampaignChoice {
+                    antag: Some(AntagId::Spy),
+                    with: Some(AntagId::Blob),
+                }),
                 &mut screen,
             ),
             MenuAction::ConfirmNewCareer => {
@@ -3000,7 +3021,18 @@ mod tests {
             assert_eq!(state(&app), AppState::Playing);
             let choice = app.world().resource::<CampaignChoice>();
             assert_eq!(choice.antag, Some(antag));
+            assert_eq!(choice.with, None);
         }
+
+        let mut app = menu_app();
+        click(&mut app, MenuAction::ChooseSolo);
+        click(&mut app, MenuAction::NewTestOverlapRun);
+        click(&mut app, MenuAction::ConfirmNewCareer);
+        let choice = app.world().resource::<CampaignChoice>();
+        assert_eq!(
+            (choice.antag, choice.with),
+            (Some(AntagId::Spy), Some(AntagId::Blob))
+        );
     }
 
     #[cfg(debug_assertions)]

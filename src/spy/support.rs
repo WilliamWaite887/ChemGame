@@ -164,11 +164,11 @@ pub(super) fn request_support(
         return;
     };
     let mut timer = Timer::from_seconds(def.retry_seconds, TimerMode::Once);
-    let Some(context) = intake.admit(
+    let Some(context) = intake.admit_for(
         crate::order_intake::RequestSource::Counter,
         &crew_def.name,
         &mut timer,
-        true,
+        op.campaign,
     ) else {
         return;
     };
@@ -324,10 +324,10 @@ pub(super) fn run_officer(
         op.work_left = None;
         commands.entity(operative).despawn();
         commands.entity(officer).despawn();
-        if let Some(arc) = &arc {
+        if let (Some(arc), Some(spy)) = (&arc, campaign.active_by_id_mut(op.campaign)) {
             crate::arc::finish_with_line(
                 arc,
-                &mut campaign,
+                spy,
                 ArcOutcome::StoppedByDepartments,
                 &mut radio,
                 Some(&def.secured_line),

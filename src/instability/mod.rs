@@ -8,7 +8,7 @@ use bevy::prelude::*;
 use bevy_replicon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::arc::{AntagId, ArcOutcome, Campaign};
+use crate::arc::{ArcOutcome, Campaign};
 use crate::crew::NotResident;
 use crate::net::is_authority;
 use crate::orders::{Order, OrderKind, OrderResolved, Outcome, Shift};
@@ -53,7 +53,9 @@ impl Plugin for InstabilityPlugin {
 
 #[derive(Resource, Default)]
 pub struct ArcImpactTracker {
-    observed: Option<Option<(AntagId, usize, ArcOutcome)>>,
+    /// Arcs seen lost last frame. `None` until the first look, so a save that
+    /// loads already lost is not charged again.
+    observed: Option<Vec<crate::arc::CampaignId>>,
 }
 
 fn record_arc_impact(
@@ -61,17 +63,20 @@ fn record_arc_impact(
     mut tracker: ResMut<ArcImpactTracker>,
     mut stability: MessageWriter<StabilityEvent>,
 ) {
-    let current = campaign.as_deref().and_then(|campaign| {
-        campaign
-            .outcome
-            .map(|outcome| (campaign.antag, campaign.history.len(), outcome))
-    });
-    let Some(previous) = tracker.observed.replace(current) else {
+    let current: Vec<crate::arc::CampaignId> = campaign
+        .as_deref()
+        .map(|roster| {
+            roster
+                .arcs()
+                .filter(|arc| arc.outcome == Some(ArcOutcome::PlotSucceeded))
+                .map(|arc| arc.id)
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(previous) = tracker.observed.replace(current.clone()) else {
         return;
     };
-    if previous != current
-        && current.is_some_and(|(_, _, outcome)| outcome == ArcOutcome::PlotSucceeded)
-    {
+    for _ in current.iter().filter(|id| !previous.contains(id)) {
         stability.write(StabilityEvent::ArcSucceeded);
     }
 }
@@ -509,6 +514,41 @@ fn apply_band(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_lost_arc_costs_stability_exactly_once() {
+        use crate::arc::{AntagId, CampaignId, Mode};
+        let mut roster = Campaign::new(AntagId::Spy, Mode::Chemist, 0);
+        let mut blob = roster.active[0].clone();
+        blob.id = CampaignId(2);
+        blob.antag = AntagId::Blob;
+        roster.active.push(blob);
+
+        let mut app = App::new();
+        app.add_message::<StabilityEvent>()
+            .init_resource::<ArcImpactTracker>()
+            .insert_resource(roster)
+            .add_systems(Update, record_arc_impact);
+        let charged = |app: &mut App| {
+            app.update();
+            app.world_mut()
+                .resource_mut::<Messages<StabilityEvent>>()
+                .drain()
+                .filter(|event| matches!(event, StabilityEvent::ArcSucceeded))
+                .count()
+        };
+        assert_eq!(charged(&mut app), 0, "the first look is the baseline");
+
+        for arc in app.world_mut().resource_mut::<Campaign>().arcs_mut() {
+            arc.outcome = Some(ArcOutcome::PlotSucceeded);
+        }
+        assert_eq!(
+            charged(&mut app),
+            2,
+            "two arcs lost in one frame, two charges"
+        );
+        assert_eq!(charged(&mut app), 0, "and never again");
+    }
 
     #[test]
     fn only_legitimate_successes_can_be_positive() {

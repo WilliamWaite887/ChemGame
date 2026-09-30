@@ -701,7 +701,7 @@ struct PanelSignature {
     /// board would freeze on whatever the arc happened to be when it first
     /// opened. Deliberately *not* the plot number - that is never shown, and
     /// tracking it would rebuild the panel every time the meter ticked.
-    arc: Option<ArcHeadline>,
+    arcs: Vec<ArcHeadline>,
     /// Chamber state. The sample's temperature is **rounded to 5K** for exactly
     /// the reason the countdown above is absent: while a chamber runs it moves
     /// every frame, and comparing the raw value would rebuild the panel every
@@ -784,7 +784,7 @@ impl Default for PanelSignature {
             board: BoardStage::Open,
             research_points: u32::MAX,
             dispenser_tier: u32::MAX,
-            arc: None,
+            arcs: Vec::new(),
             temperature: Some(i32::MAX),
             powered: true,
             hplc_report: None,
@@ -851,15 +851,20 @@ pub(crate) struct ArcHeadline {
 ///
 /// `None` while the antagonist is still [`Reveal::Hidden`]: the board is a
 /// public notice, and the whole arc depends on it not being one yet.
-pub(crate) fn arc_headline(campaign: &Campaign, script: Option<&ArcScript>) -> Option<ArcHeadline> {
-    arc_headline_with_case(campaign, script, None)
+pub(crate) fn arc_headline(
+    roster: &Campaign,
+    campaign: &crate::arc::CampaignArc,
+    script: Option<&ArcScript>,
+) -> Option<ArcHeadline> {
+    arc_headline_with_case(roster, campaign, script, None)
 }
 
 /// [`arc_headline`] plus a replacement arc's public case line. A discovered
 /// lead makes the notice public even before the reveal tiers climb: the
 /// station has physically found something.
 fn arc_headline_with_case(
-    campaign: &Campaign,
+    roster: &Campaign,
+    campaign: &crate::arc::CampaignArc,
     script: Option<&ArcScript>,
     case_line: Option<String>,
 ) -> Option<ArcHeadline> {
@@ -870,7 +875,7 @@ fn arc_headline_with_case(
         && campaign.outcome.is_none()
         && campaign.objectives.is_empty()
         && campaign.exposed.is_empty()
-        && campaign.cult_aftermath.pending() == 0
+        && roster.cult_aftermath.pending() == 0
         && case_line.is_none()
     {
         return None;
@@ -889,15 +894,15 @@ fn arc_headline_with_case(
         total: campaign.countered.len(),
         incidents: campaign.objectives.len(),
         treated_incidents: campaign.resolved_objectives(),
-        cult_sites: campaign
+        cult_sites: roster
             .cult_aftermath
             .sites
             .iter()
             .filter(|site| site.placed)
             .count(),
-        cult_pending: campaign.cult_aftermath.pending(),
-        cult_spent: campaign.cult_aftermath.spent_pending(),
-        cult_next: campaign
+        cult_pending: roster.cult_aftermath.pending(),
+        cult_spent: roster.cult_aftermath.spent_pending(),
+        cult_next: roster
             .cult_aftermath
             .visible()
             .next()
@@ -914,6 +919,39 @@ fn arc_headline_with_case(
             .is_some_and(|def| def.counter_role == crate::arc::CounterTrackRole::SupportOnly),
         resolved: campaign.player_won(),
     })
+}
+
+/// One notice per arc the station has discovered, oldest first. A hidden arc
+/// posts nothing. `spy_case` is the replicated Spy lead, so it goes on the
+/// Spy's notice only.
+fn board_notices(
+    roster: &Campaign,
+    script: Option<&ArcScript>,
+    spy_case: Option<String>,
+) -> Vec<ArcHeadline> {
+    let mut arcs: Vec<_> = roster.arcs().collect();
+    arcs.sort_by_key(|arc| arc.id.0);
+    let mut notices: Vec<ArcHeadline> = arcs
+        .into_iter()
+        .filter_map(|arc| {
+            let case = spy_case
+                .clone()
+                .filter(|_| arc.antag == crate::arc::AntagId::Spy);
+            arc_headline_with_case(roster, arc, script, case)
+        })
+        .collect();
+    // The station's Cult cleanup is one list, not one per arc: a hidden arc's
+    // cleanup-only notice gives way to a real one, and only the first notice
+    // carries the list.
+    if notices.iter().any(|notice| !notice.cleanup_only) {
+        notices.retain(|notice| !notice.cleanup_only);
+    } else {
+        notices.truncate(1);
+    }
+    for notice in notices.iter_mut().skip(1) {
+        notice.cult_sites = 0;
+    }
+    notices
 }
 
 /// Rounds a temperature to the granularity [`PanelSignature`] compares at.
@@ -1369,9 +1407,9 @@ fn sync_panel(
 
     // Built before the signature so both the comparison and the panel body can
     // read it - the signature itself is moved into `previous` on the way past.
-    let arc = campaign.as_deref().and_then(|campaign| {
-        arc_headline_with_case(
-            campaign,
+    let arcs = campaign.as_deref().map_or_else(Vec::new, |roster| {
+        board_notices(
+            roster,
             arc_script.as_deref().map(|s| &s.0),
             board.case_line(),
         )
@@ -1495,7 +1533,7 @@ fn sync_panel(
         board: stage.clone(),
         research_points: knowledge.research_points,
         dispenser_tier: knowledge.dispenser_tier(),
-        arc: arc.clone(),
+        arcs: arcs.clone(),
         // Only tracked while a chamber panel is open, so no other machine pays
         // for the extra comparison.
         temperature: machine_parts
@@ -1813,7 +1851,7 @@ fn sync_panel(
                                                 body,
                                                 shift,
                                                 &stage,
-                                                arc.as_ref(),
+                                                &arcs,
                                                 &board.radio,
                                                 radio_scroll,
                                             );
@@ -1852,7 +1890,7 @@ fn standing_board_body(
     panel: &mut ChildSpawnerCommands,
     shift: &Shift,
     stage: &BoardStage,
-    arc: Option<&ArcHeadline>,
+    arcs: &[ArcHeadline],
     radio: &RadioLog,
     radio_scroll: RadioScrollState,
 ) {
@@ -1885,7 +1923,7 @@ fn standing_board_body(
                         12.0,
                         TEXT_DIM,
                     ));
-                    if let Some(arc) = arc {
+                    for arc in arcs {
                         draw_arc_notice(service, arc);
                     }
                 });
@@ -11935,7 +11973,7 @@ mod tests {
 
     fn campaign_at(reveal: Reveal) -> Campaign {
         let mut campaign = Campaign::new(crate::arc::AntagId::Cult, crate::arc::Mode::Chemist, 4);
-        campaign.reveal = reveal;
+        campaign.sole_mut().reveal = reveal;
         campaign
     }
 
@@ -11944,14 +11982,20 @@ mod tests {
         // The board is a public notice. Before the station has worked anything
         // out, there is nothing public to post - and posting early would hand
         // the player the answer the whole arc is built around.
-        assert!(arc_headline(&campaign_at(Reveal::Hidden), None).is_none());
+        assert!(arc_headline(
+            &campaign_at(Reveal::Hidden),
+            campaign_at(Reveal::Hidden).sole(),
+            None
+        )
+        .is_none());
     }
 
     #[test]
     fn a_discovered_lead_is_posted_without_naming_the_antagonist() {
         let hidden = campaign_at(Reveal::Hidden);
-        let headline = arc_headline_with_case(&hidden, None, Some("Clamp found.".into()))
-            .expect("physical evidence is public");
+        let headline =
+            arc_headline_with_case(&hidden, hidden.sole(), None, Some("Clamp found.".into()))
+                .expect("physical evidence is public");
         assert_eq!(headline.case_line.as_deref(), Some("Clamp found."));
         assert!(headline.name.is_none(), "a lead is not a name");
         assert!(!headline.cleanup_only);
@@ -11959,8 +12003,12 @@ mod tests {
 
     #[test]
     fn a_suspected_antagonist_is_announced_without_being_named() {
-        let headline = arc_headline(&campaign_at(Reveal::Suspected), None)
-            .expect("something is on the board once the station suspects");
+        let headline = arc_headline(
+            &campaign_at(Reveal::Suspected),
+            campaign_at(Reveal::Suspected).sole(),
+            None,
+        )
+        .expect("something is on the board once the station suspects");
         assert!(
             headline.name.is_none(),
             "suspecting something is not the same as knowing what it is"
@@ -11969,8 +12017,12 @@ mod tests {
 
     #[test]
     fn a_named_antagonist_is_named() {
-        let headline = arc_headline(&campaign_at(Reveal::Named), None)
-            .expect("a named antagonist belongs on the board");
+        let headline = arc_headline(
+            &campaign_at(Reveal::Named),
+            campaign_at(Reveal::Named).sole(),
+            None,
+        )
+        .expect("a named antagonist belongs on the board");
         assert_eq!(
             headline.name.as_deref(),
             Some("the Cult"),
@@ -11983,9 +12035,9 @@ mod tests {
         // Even one that ended while still officially hidden: it is over, and
         // the board has to be able to say how it went.
         let mut lost = campaign_at(Reveal::Hidden);
-        lost.outcome = Some(crate::arc::ArcOutcome::PlotSucceeded);
+        lost.sole_mut().outcome = Some(crate::arc::ArcOutcome::PlotSucceeded);
 
-        let headline = arc_headline(&lost, None).expect("a finished arc is public");
+        let headline = arc_headline(&lost, lost.sole(), None).expect("a finished arc is public");
         assert_eq!(headline.resolved, Some(false));
         assert!(headline.name.is_some(), "there is nothing left to protect");
     }
@@ -11993,9 +12045,9 @@ mod tests {
     #[test]
     fn the_board_counts_the_counter_track() {
         let mut campaign = campaign_at(Reveal::Named);
-        campaign.countered = vec![true, true, false, false];
+        campaign.sole_mut().countered = vec![true, true, false, false];
 
-        let headline = arc_headline(&campaign, None).unwrap();
+        let headline = arc_headline(&campaign, campaign.sole(), None).unwrap();
         assert_eq!((headline.countered, headline.total), (2, 4));
     }
 
@@ -12005,16 +12057,17 @@ mod tests {
             ron::from_str(include_str!("../../assets/data/station.cult.ron")).unwrap();
         let mut campaign = campaign_at(Reveal::Hidden);
         campaign
+            .sole_mut()
             .objectives
             .resize(script.guard_ward_index(0) + 1, false);
-        campaign.objectives[0] = true;
-        campaign.outcome = Some(crate::arc::ArcOutcome::StoppedDirectly);
+        campaign.sole_mut().objectives[0] = true;
+        campaign.sole_mut().outcome = Some(crate::arc::ArcOutcome::StoppedDirectly);
         let arc = campaign.active[0].clone();
         campaign.cult_aftermath.advance(&arc, &script);
         campaign.cult_aftermath.sites[0].cleared = true;
         let mut next = Campaign::new(crate::arc::AntagId::Spy, crate::arc::Mode::Chemist, 4);
         next.cult_aftermath = campaign.cult_aftermath;
-        let headline = arc_headline(&next, None).unwrap();
+        let headline = arc_headline(&next, next.sole(), None).unwrap();
         assert!(headline.name.is_none());
         assert_eq!(headline.incidents, 0);
         assert_eq!(headline.cult_pending, 5);
@@ -12027,6 +12080,59 @@ mod tests {
         for site in &mut next.cult_aftermath.sites {
             site.cleared = true;
         }
-        assert!(arc_headline(&next, None).is_none());
+        assert!(arc_headline(&next, next.sole(), None).is_none());
+    }
+
+    fn spy_and_blob() -> Campaign {
+        use crate::arc::{AntagId, CampaignId};
+        let mut roster = Campaign::new(AntagId::Spy, crate::arc::Mode::Chemist, 0);
+        let mut blob = roster.sole().clone();
+        blob.id = CampaignId(2);
+        blob.antag = AntagId::Blob;
+        roster.active.push(blob);
+        roster
+    }
+
+    #[test]
+    fn the_board_posts_each_discovered_arc_and_hides_the_undiscovered_one() {
+        use crate::arc::AntagId;
+        let mut roster = spy_and_blob();
+        roster.active_by_antag_mut(AntagId::Blob).unwrap().reveal = Reveal::Suspected;
+
+        let notices = board_notices(&roster, None, None);
+        assert_eq!(notices.len(), 1, "the hidden Spy posts nothing");
+        assert!(notices[0].name.is_none() && notices[0].case_line.is_none());
+
+        let notices = board_notices(&roster, None, Some("Clamp found.".into()));
+        let cases: Vec<_> = notices.iter().map(|n| n.case_line.as_deref()).collect();
+        assert_eq!(
+            cases,
+            vec![Some("Clamp found."), None],
+            "the Spy's lead goes on the Spy's notice only"
+        );
+    }
+
+    #[test]
+    fn two_hidden_arcs_share_one_cult_cleanup_notice() {
+        let script: crate::cult::CultScript =
+            ron::from_str(include_str!("../../assets/data/station.cult.ron")).unwrap();
+        let mut cult = campaign_at(Reveal::Hidden);
+        cult.sole_mut()
+            .objectives
+            .resize(script.guard_ward_index(0) + 1, false);
+        cult.sole_mut().outcome = Some(crate::arc::ArcOutcome::StoppedDirectly);
+        let arc = cult.active[0].clone();
+        cult.cult_aftermath.advance(&arc, &script);
+
+        let mut roster = spy_and_blob();
+        roster.cult_aftermath = cult.cult_aftermath;
+        let notices = board_notices(&roster, None, None);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].cleanup_only);
+
+        roster.active[1].reveal = Reveal::Named;
+        let notices = board_notices(&roster, None, None);
+        assert_eq!(notices.len(), 1, "the cleanup rides on the real notice");
+        assert!(!notices[0].cleanup_only && notices[0].cult_sites > 0);
     }
 }

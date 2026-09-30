@@ -4,8 +4,8 @@
 //! periodic-snapshot shape and live beside `saves/`. A legacy arc is labeled
 //! explicitly so its results cannot be mistaken for a replacement prototype.
 
-use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
+use std::collections::HashMap;
+use std::fs::File;
 use std::io::Write;
 use std::time::Instant;
 
@@ -74,49 +74,57 @@ fn filename(antag: AntagId) -> Option<&'static str> {
     }
 }
 
+/// One log file per antagonist, each kept open for the process: two arcs
+/// running at once write side by side, and a re-rolled arc of the same type
+/// continues its predecessor's file.
 #[derive(Resource, Default)]
 struct AntagLog {
+    started: Option<Instant>,
+    logs: HashMap<AntagId, OneLog>,
+}
+
+#[derive(Default)]
+struct OneLog {
     file: Option<File>,
-    antag: Option<AntagId>,
-    opened: HashSet<AntagId>,
     started: Option<Instant>,
     snapshot_due: f32,
     seen: Option<Seen>,
 }
 
-impl AntagLog {
-    fn open(&mut self, antag: AntagId, now: f32, slot: Option<&crate::saves::SaveSlot>) {
-        self.file = None;
-        self.antag = Some(antag);
-        self.seen = None;
-        self.snapshot_due = now;
-        let Some(name) = filename(antag) else { return };
+impl OneLog {
+    fn open(
+        antag: AntagId,
+        now: f32,
+        started: Instant,
+        slot: Option<&crate::saves::SaveSlot>,
+    ) -> OneLog {
+        let mut log = OneLog {
+            started: Some(started),
+            snapshot_due: now,
+            ..default()
+        };
+        let Some(name) = filename(antag) else {
+            return log;
+        };
         let dir = crate::saves::data_root();
         if let Err(error) = std::fs::create_dir_all(&dir) {
             warn!(
                 "could not create antagonist log directory {}: {error}",
                 dir.display()
             );
-            return;
+            return log;
         }
         let path = dir.join(name);
-        let first_open = self.opened.insert(antag);
-        let result = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(!first_open)
-            .truncate(first_open)
-            .open(&path);
-        match result {
+        match File::create(&path) {
             Ok(file) => {
-                self.file = Some(file);
-                self.started.get_or_insert_with(Instant::now);
-                self.write(&header(&format!("{antag:?}"), slot));
-                self.write("EVENT = state changed. SNAP = periodic state. t is game seconds; +time is process wall time. Module/Legacy identifies which implementation ran.");
+                log.file = Some(file);
+                log.write(&header(&format!("{antag:?}"), slot));
+                log.write("EVENT = state changed. SNAP = periodic state. t is game seconds; +time is process wall time. Module/Legacy identifies which implementation ran.");
                 info!("antagonist playtest log: {}", path.display());
             }
             Err(error) => warn!("could not open {}: {error}", path.display()),
         }
+        log
     }
 
     fn write(&mut self, line: &str) {
@@ -240,18 +248,42 @@ fn log_antag(
     blob: Option<Res<crate::blob::BlobProgress>>,
     ai: Option<Res<crate::rogue_ai::AiProgress>>,
 ) {
-    let Some(campaign) = campaign else { return };
-    if campaign.antag == AntagId::Cult {
-        return;
-    }
+    let Some(roster) = campaign else { return };
     let now = time.elapsed_secs();
-    if log.antag != Some(campaign.antag) || log.file.is_none() {
-        log.open(campaign.antag, now, slot.as_deref());
+    let started = *log.started.get_or_insert_with(Instant::now);
+    for campaign in roster.arcs().filter(|arc| filename(arc.antag).is_some()) {
+        let one = log
+            .logs
+            .entry(campaign.antag)
+            .or_insert_with(|| OneLog::open(campaign.antag, now, started, slot.as_deref()));
+        log_arc(
+            one,
+            campaign,
+            now,
+            shift.as_deref(),
+            stability.as_deref(),
+            spy.as_deref(),
+            blob.as_deref(),
+            ai.as_deref(),
+        );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_arc(
+    log: &mut OneLog,
+    campaign: &super::CampaignArc,
+    now: f32,
+    shift: Option<&crate::orders::Shift>,
+    stability: Option<&crate::instability::Instability>,
+    spy: Option<&crate::spy::SpyState>,
+    blob: Option<&crate::blob::BlobProgress>,
+    ai: Option<&crate::rogue_ai::AiProgress>,
+) {
     let operation = match campaign.antag {
-        AntagId::Spy if campaign.module_owned() => spy_status(spy.as_deref(), campaign.id.0),
-        AntagId::Blob if campaign.module_owned() => blob_status(blob.as_deref(), campaign.id.0),
-        AntagId::Ai if campaign.module_owned() => ai_status(ai.as_deref(), campaign.id.0),
+        AntagId::Spy if campaign.module_owned() => spy_status(spy, campaign.id.0),
+        AntagId::Blob if campaign.module_owned() => blob_status(blob, campaign.id.0),
+        AntagId::Ai if campaign.module_owned() => ai_status(ai, campaign.id.0),
         _ => None,
     };
     let seen = Seen {
@@ -264,8 +296,8 @@ fn log_antag(
         exposed_count: campaign.exposed.len(),
         reveal: campaign.reveal,
         outcome: campaign.outcome,
-        stability_band: stability.as_deref().map(|s| s.band),
-        evacuated: shift.as_deref().is_some_and(|s| s.evacuated),
+        stability_band: stability.map(|s| s.band),
+        evacuated: shift.is_some_and(|s| s.evacuated),
         operation,
     };
     if log.seen.as_ref() != Some(&seen) {
@@ -282,7 +314,6 @@ fn log_antag(
     }
     log.snapshot_due = now + SNAPSHOT_SECONDS;
     let spy_work = spy
-        .as_deref()
         .and_then(|spy| spy.0.as_ref())
         .filter(|op| op.campaign.0 == campaign.id.0)
         .map(|op| {
@@ -295,7 +326,6 @@ fn log_antag(
         })
         .unwrap_or_default();
     let blob_clocks = blob
-        .as_deref()
         .and_then(|blob| {
             blob.run
                 .as_ref()
@@ -309,7 +339,6 @@ fn log_antag(
         })
         .unwrap_or_default();
     let ai_clocks = ai
-        .as_deref()
         .filter(|ai| ai.campaign == Some(campaign.id))
         .map(|ai| {
             format!(
@@ -321,9 +350,9 @@ fn log_antag(
     log.write(&format!(
         "SNAP t={now:.1}s | {:?} {:?} {:?} campaign #{} | stability {} | plot {} reveal {:?} outcome {:?} | shop {} | {}{}",
         campaign.antag, campaign.mode, campaign.lifecycle, campaign.id.0,
-        stability.as_deref().map_or("?".to_string(), |s| format!("{:.0} {:?}", s.value, s.band)),
+        stability.map_or("?".to_string(), |s| format!("{:.0} {:?}", s.value, s.band)),
         campaign.plot, campaign.reveal, campaign.outcome,
-        if shift.as_deref().is_some_and(|s| s.accepting_orders) { "OPEN" } else { "CLOSED" },
+        if shift.is_some_and(|s| s.accepting_orders) { "OPEN" } else { "CLOSED" },
         seen.operation.as_deref().unwrap_or("operation=legacy/unimplemented"), format!("{spy_work}{blob_clocks}{ai_clocks}"),
     ));
 }
@@ -331,6 +360,7 @@ fn log_antag(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn each_expansion_antagonist_has_a_distinct_log_and_cult_keeps_its_own() {

@@ -237,13 +237,6 @@ pub struct CampaignArc {
     /// the first time any arc in the process's lifetime is won.
     #[serde(default)]
     pub thwarting_recorded: bool,
-    /// Every arc this career has already resolved, oldest first, appended by
-    /// [`reroll_campaign`] the moment it replaces one. The live arc's own
-    /// outcome lives in `outcome` above until the moment it is superseded —
-    /// this is deliberately a *history*, not a duplicate of the current
-    /// state.
-    #[serde(default)]
-    pub history: Vec<(AntagId, Mode, ArcOutcome)>,
     /// Crew publicly identified as working for this antagonist — named by an
     /// investigation or by someone freed from them. Public on purpose: the
     /// standing board lists them so a chemist knows who to treat. Last field,
@@ -310,15 +303,95 @@ fn default_campaign_id() -> CampaignId {
     CampaignId(1)
 }
 
+/// An arc this career has finished and replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletedArc {
+    pub id: CampaignId,
+    pub antag: AntagId,
+    pub outcome: ArcOutcome,
+}
+
 /// Collection-shaped campaign state. Current content keeps `max_active` at
 /// one, while order/showdown identifiers and serialization no longer assume
 /// that one is the permanent ceiling.
+///
+/// There is deliberately no "the" campaign: callers name the arc they mean,
+/// by id, by antagonist, or by walking [`CampaignRoster::arcs`].
 #[derive(Resource, Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CampaignRoster {
     pub active: Vec<CampaignArc>,
     pub max_active: usize,
     /// Physical Cult damage belongs to the station, surviving arc replacement.
     pub cult_aftermath: crate::cult::aftermath::CultAftermath,
+    /// Every arc this career has finished and replaced, oldest first. The
+    /// live arcs' outcomes stay on them until they are replaced.
+    pub completed: Vec<CompletedArc>,
+    /// The id the next new arc takes. Never reused, even when several arcs
+    /// end in the same frame.
+    pub next_id: u64,
+}
+
+/// A saved arc as RON may hold it: older saves kept the career's history on
+/// the arc itself. Read only from human-readable saves.
+#[derive(Deserialize)]
+struct ArcRecord {
+    #[serde(default = "default_campaign_id")]
+    id: CampaignId,
+    antag: AntagId,
+    plot: i32,
+    countered: Vec<bool>,
+    reveal: Reveal,
+    outcome: Option<ArcOutcome>,
+    #[serde(default)]
+    mode: Mode,
+    #[serde(default, alias = "cult_incidents")]
+    objectives: Vec<bool>,
+    #[serde(default, alias = "cult_reported")]
+    objective_intel: Vec<bool>,
+    #[serde(default)]
+    thwarting_recorded: bool,
+    #[serde(default)]
+    history: Vec<(AntagId, Mode, ArcOutcome)>,
+    #[serde(default)]
+    exposed: Vec<String>,
+    #[serde(default)]
+    lifecycle: ArcLifecycle,
+}
+
+impl ArcRecord {
+    fn into_arc(self) -> (CampaignArc, Vec<(AntagId, Mode, ArcOutcome)>) {
+        (
+            CampaignArc {
+                id: self.id,
+                antag: self.antag,
+                plot: self.plot,
+                countered: self.countered,
+                reveal: self.reveal,
+                outcome: self.outcome,
+                mode: self.mode,
+                objectives: self.objectives,
+                objective_intel: self.objective_intel,
+                thwarting_recorded: self.thwarting_recorded,
+                exposed: self.exposed,
+                lifecycle: self.lifecycle,
+            },
+            self.history,
+        )
+    }
+}
+
+/// Old saves recorded history without ids; arcs were numbered from 1 and
+/// each re-roll took the next, so the n-th entry was arc n.
+fn migrate_history(history: Vec<(AntagId, Mode, ArcOutcome)>) -> Vec<CompletedArc> {
+    history
+        .into_iter()
+        .enumerate()
+        .map(|(index, (antag, _, outcome))| CompletedArc {
+            id: CampaignId(index as u64 + 1),
+            antag,
+            outcome,
+        })
+        .collect()
 }
 
 impl<'de> Deserialize<'de> for CampaignRoster {
@@ -348,12 +421,16 @@ impl<'de> Deserialize<'de> for CampaignRoster {
                 active: Vec<CampaignArc>,
                 max_active: usize,
                 cult_aftermath: crate::cult::aftermath::CultAftermath,
+                completed: Vec<CompletedArc>,
+                next_id: u64,
             }
             let wire = Wire::deserialize(deserializer)?;
             return Ok(CampaignRoster {
                 active: wire.active,
                 max_active: wire.max_active,
                 cult_aftermath: wire.cult_aftermath,
+                completed: wire.completed,
+                next_id: wire.next_id,
             });
         }
 
@@ -362,7 +439,11 @@ impl<'de> Deserialize<'de> for CampaignRoster {
             #[serde(default)]
             cult_aftermath: crate::cult::aftermath::CultAftermath,
             #[serde(default)]
-            active: Vec<CampaignArc>,
+            active: Vec<ArcRecord>,
+            #[serde(default)]
+            completed: Vec<CompletedArc>,
+            #[serde(default)]
+            next_id: u64,
             #[serde(default = "one_campaign")]
             max_active: usize,
             #[serde(default = "default_campaign_id")]
@@ -395,50 +476,58 @@ impl<'de> Deserialize<'de> for CampaignRoster {
             AntagId::Cult
         }
         let compat = Compat::deserialize(deserializer)?;
-        if !compat.active.is_empty() {
-            return Ok(CampaignRoster {
-                active: compat.active,
+        let mut completed = compat.completed;
+        let mut roster = if !compat.active.is_empty() {
+            let mut active = Vec::with_capacity(compat.active.len());
+            for record in compat.active {
+                let (arc, history) = record.into_arc();
+                if completed.is_empty() {
+                    completed = migrate_history(history);
+                }
+                active.push(arc);
+            }
+            CampaignRoster {
+                active,
                 max_active: compat.max_active.max(1),
                 cult_aftermath: compat.cult_aftermath,
-            });
-        }
-        Ok(CampaignRoster {
-            active: vec![CampaignArc {
-                id: compat.id,
-                antag: compat.antag,
-                plot: compat.plot,
-                countered: compat.countered,
-                reveal: compat.reveal,
-                outcome: compat.outcome,
-                mode: compat.mode,
-                objectives: compat.objectives,
-                objective_intel: compat.objective_intel,
-                thwarting_recorded: compat.thwarting_recorded,
-                history: compat.history,
-                exposed: Vec::new(),
-                lifecycle: ArcLifecycle::Legacy,
-            }],
-            max_active: 1,
-            cult_aftermath: compat.cult_aftermath,
-        })
-    }
-}
-
-impl std::ops::Deref for CampaignRoster {
-    type Target = CampaignArc;
-
-    fn deref(&self) -> &Self::Target {
-        self.active
-            .first()
-            .expect("campaign roster must not be empty")
-    }
-}
-
-impl std::ops::DerefMut for CampaignRoster {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.active
-            .first_mut()
-            .expect("campaign roster must not be empty")
+                completed,
+                next_id: compat.next_id,
+            }
+        } else {
+            if completed.is_empty() {
+                completed = migrate_history(compat.history);
+            }
+            CampaignRoster {
+                active: vec![CampaignArc {
+                    id: compat.id,
+                    antag: compat.antag,
+                    plot: compat.plot,
+                    countered: compat.countered,
+                    reveal: compat.reveal,
+                    outcome: compat.outcome,
+                    mode: compat.mode,
+                    objectives: compat.objectives,
+                    objective_intel: compat.objective_intel,
+                    thwarting_recorded: compat.thwarting_recorded,
+                    exposed: Vec::new(),
+                    lifecycle: ArcLifecycle::Legacy,
+                }],
+                max_active: 1,
+                cult_aftermath: compat.cult_aftermath,
+                completed,
+                next_id: compat.next_id,
+            }
+        };
+        // Saves from before `next_id` existed: continue after every id used.
+        let highest = roster
+            .active
+            .iter()
+            .map(|arc| arc.id.0)
+            .chain(roster.completed.iter().map(|arc| arc.id.0))
+            .max()
+            .unwrap_or(0);
+        roster.next_id = roster.next_id.max(highest + 1);
+        Ok(roster)
     }
 }
 
@@ -452,6 +541,38 @@ impl CampaignArc {
     /// Whether a replacement module, not the shared spine, ends this arc.
     pub fn module_owned(&self) -> bool {
         self.lifecycle == ArcLifecycle::Module
+    }
+
+    /// Whether the finished arc was a win *for the player*.
+    pub fn player_won(&self) -> Option<bool> {
+        Some(self.outcome? != ArcOutcome::PlotSucceeded)
+    }
+
+    /// Whether the counter-track has been completed in full.
+    fn fully_countered(&self) -> bool {
+        !self.countered.is_empty() && self.countered.iter().all(|done| *done)
+    }
+
+    /// Unresolved and run by the shared plot/counter/showdown spine.
+    pub fn legacy_live(&self) -> bool {
+        self.outcome.is_none() && !self.module_owned()
+    }
+
+    fn new(id: CampaignId, antag: AntagId, counter_steps: usize, lifecycle: ArcLifecycle) -> Self {
+        CampaignArc {
+            id,
+            antag,
+            plot: 0,
+            countered: vec![false; counter_steps],
+            reveal: Reveal::Hidden,
+            outcome: None,
+            mode: Mode::Chemist,
+            objectives: Vec::new(),
+            objective_intel: Vec::new(),
+            thwarting_recorded: false,
+            exposed: Vec::new(),
+            lifecycle,
+        }
     }
 
     /// Grows both parallel vectors to at least `len` slots, never shrinking.
@@ -477,31 +598,30 @@ impl CampaignArc {
 pub type Campaign = CampaignRoster;
 
 impl CampaignRoster {
+    /// A roster holding one fresh legacy arc, id 1.
     pub fn new(antag: AntagId, mode: Mode, counter_steps: usize) -> Campaign {
+        let _ = mode;
         CampaignRoster {
-            active: vec![CampaignArc {
-                id: default_campaign_id(),
+            active: vec![CampaignArc::new(
+                default_campaign_id(),
                 antag,
-                plot: 0,
-                countered: vec![false; counter_steps],
-                reveal: Reveal::Hidden,
-                outcome: None,
-                mode,
-                objectives: Vec::new(),
-                objective_intel: Vec::new(),
-                thwarting_recorded: false,
-                history: Vec::new(),
-                exposed: Vec::new(),
-                lifecycle: ArcLifecycle::Legacy,
-            }],
+                counter_steps,
+                ArcLifecycle::Legacy,
+            )],
             max_active: 1,
             cult_aftermath: default(),
+            completed: Vec::new(),
+            next_id: default_campaign_id().0 + 1,
         }
     }
 
-    /// Whether the finished arc was a win *for the player*.
-    pub fn player_won(&self) -> Option<bool> {
-        Some(self.outcome? != ArcOutcome::PlotSucceeded)
+    /// Every arc on the roster, resolved ones included until replaced.
+    pub fn arcs(&self) -> std::slice::Iter<'_, CampaignArc> {
+        self.active.iter()
+    }
+
+    pub fn arcs_mut(&mut self) -> std::slice::IterMut<'_, CampaignArc> {
+        self.active.iter_mut()
     }
 
     pub fn active_by_id(&self, id: CampaignId) -> Option<&CampaignArc> {
@@ -512,23 +632,92 @@ impl CampaignRoster {
         self.active.iter_mut().find(|campaign| campaign.id == id)
     }
 
+    /// This antagonist's arc, if the roster holds one. At most one per type.
+    pub fn active_by_antag(&self, antag: AntagId) -> Option<&CampaignArc> {
+        self.active.iter().find(|campaign| campaign.antag == antag)
+    }
+
+    pub fn active_by_antag_mut(&mut self, antag: AntagId) -> Option<&mut CampaignArc> {
+        self.active
+            .iter_mut()
+            .find(|campaign| campaign.antag == antag)
+    }
+
+    /// This antagonist's arc when its own replacement module runs it.
+    pub fn module_arc(&self, antag: AntagId) -> Option<&CampaignArc> {
+        self.active_by_antag(antag).filter(|arc| arc.module_owned())
+    }
+
+    pub fn module_arc_mut(&mut self, antag: AntagId) -> Option<&mut CampaignArc> {
+        self.active_by_antag_mut(antag)
+            .filter(|arc| arc.module_owned())
+    }
+
+    /// The most recently started arc: what the save list names.
+    pub fn newest(&self) -> Option<&CampaignArc> {
+        self.active.iter().max_by_key(|arc| arc.id.0)
+    }
+
+    /// Whether any arc on the roster is still running.
+    pub fn any_unresolved(&self) -> bool {
+        self.active.iter().any(|arc| arc.outcome.is_none())
+    }
+
+    /// Starts a new arc with a fresh, never-reused id.
+    fn begin(
+        &mut self,
+        antag: AntagId,
+        counter_steps: usize,
+        lifecycle: ArcLifecycle,
+    ) -> CampaignId {
+        let id = CampaignId(self.next_id);
+        self.next_id += 1;
+        self.active
+            .push(CampaignArc::new(id, antag, counter_steps, lifecycle));
+        id
+    }
+
+    /// Moves every resolved arc into the completed record.
+    fn retire_resolved(&mut self) {
+        let (done, live): (Vec<_>, Vec<_>) = std::mem::take(&mut self.active)
+            .into_iter()
+            .partition(|arc| arc.outcome.is_some());
+        self.active = live;
+        self.completed
+            .extend(done.into_iter().map(|arc| CompletedArc {
+                id: arc.id,
+                antag: arc.antag,
+                outcome: arc.outcome.expect("partitioned on outcome"),
+            }));
+    }
+
     /// Which antagonist, and how it went, *if the menu is allowed to say*.
     ///
-    /// `None` while the antagonist is still [`Reveal::Hidden`] and the arc is
+    /// Reads the newest arc. `None` while it is still [`Reveal::Hidden`] and
     /// unresolved. The load list is the one surface that could hand the player
     /// the answer before they have even loaded the save, so the rule lives
     /// here — on the campaign itself — rather than being left to the menu to
     /// remember.
     pub fn menu_standing(&self) -> Option<(AntagId, Option<bool>)> {
-        if self.reveal == Reveal::Hidden && self.outcome.is_none() {
+        let arc = self.newest()?;
+        if arc.reveal == Reveal::Hidden && arc.outcome.is_none() {
             return None;
         }
-        Some((self.antag, self.player_won()))
+        Some((arc.antag, arc.player_won()))
     }
 
-    /// Whether the counter-track has been completed in full.
-    fn fully_countered(&self) -> bool {
-        !self.countered.is_empty() && self.countered.iter().all(|done| *done)
+    /// The single arc a test built. Panics when the roster holds any other
+    /// number: tests that mean "the arc" say so, production never may.
+    #[cfg(test)]
+    pub fn sole(&self) -> &CampaignArc {
+        assert_eq!(self.active.len(), 1, "roster does not hold exactly one arc");
+        &self.active[0]
+    }
+
+    #[cfg(test)]
+    pub fn sole_mut(&mut self) -> &mut CampaignArc {
+        assert_eq!(self.active.len(), 1, "roster does not hold exactly one arc");
+        &mut self.active[0]
     }
 }
 
@@ -548,6 +737,9 @@ pub struct CampaignChoice {
     /// Forced antagonist: the debug test save only. `None` for an ordinary
     /// run, where the whole point is not being told.
     pub antag: Option<AntagId>,
+    /// A second forced antagonist running alongside `antag`: the debug
+    /// overlap save only. Admitted only when the director accepts the pair.
+    pub with: Option<AntagId>,
 }
 
 /// Accumulates sub-point drift so [`Campaign`] is only written when the
@@ -770,13 +962,21 @@ fn assign_campaign(
     campaign: Option<Res<Campaign>>,
     thwarted: Res<ThwartedAntags>,
     choice: Option<Res<CampaignChoice>>,
+    blob: Option<Res<crate::blob::Script>>,
+    spy: Option<Res<crate::spy::Script>>,
 ) {
     let (Some(script), None) = (script, campaign) else {
         return;
     };
+    let choice = choice.map(|c| *c);
+    let second = choice.and_then(|c| c.with);
+    // A forced pair is judged against both antagonists' authored sites, so
+    // it waits for their scripts rather than passing on missing claims.
+    if second.is_some() && (blob.is_none() || spy.is_none()) {
+        return;
+    }
 
     let available = rollable(&script);
-    let choice = choice.map(|c| *c);
     let antag = match choice.and_then(|c| c.antag) {
         Some(forced) => forced,
         None => {
@@ -793,14 +993,50 @@ fn assign_campaign(
         .map(|def| def.counter_steps.len())
         .unwrap_or(0);
     let forced = choice.is_some_and(|c| c.antag.is_some());
+    let lifecycle = lifecycle_for(antag, forced);
     let mut campaign = Campaign::new(antag, Mode::Chemist, steps);
-    campaign.lifecycle = lifecycle_for(antag, forced);
-    let lifecycle = campaign.lifecycle;
-    commands.insert_resource(campaign);
+    for arc in campaign.arcs_mut() {
+        arc.lifecycle = lifecycle;
+    }
     // Logged, not aired: the radio must not know this yet. It goes to the
     // console because a developer needs to be able to see what a save rolled
     // without opening the save file.
     info!("campaign: {:?} ({:?})", antag, lifecycle);
+    if let Some(second) = second {
+        let claims = director::claims(blob.as_deref(), spy.as_deref());
+        match admit_pair(&script, &mut campaign, second, &claims) {
+            Ok(()) => info!("campaign: {second:?} admitted alongside {antag:?}"),
+            Err(why) => warn!("campaign: {second:?} refused alongside {antag:?}: {why:?}"),
+        }
+    }
+    commands.insert_resource(campaign);
+}
+
+/// Adds a second forced arc to a fresh roster, when both antagonists have
+/// passed their standalone gate and the director accepts them together.
+fn admit_pair(
+    script: &ArcScript,
+    roster: &mut CampaignRoster,
+    second: AntagId,
+    claims: &std::collections::HashMap<AntagId, Vec<String>>,
+) -> Result<(), director::Rejection> {
+    let active: Vec<AntagId> = roster
+        .arcs()
+        .filter(|arc| arc.outcome.is_none())
+        .map(|arc| arc.antag)
+        .collect();
+    if !REPLACEMENTS_READY.contains(&second)
+        || active.iter().any(|a| !REPLACEMENTS_READY.contains(a))
+    {
+        return Err(director::Rejection::NotOverlapReady);
+    }
+    director::candidate(second, &active, claims)?;
+    let steps = script
+        .antagonist(second)
+        .map_or(0, |def| def.counter_steps.len());
+    roster.begin(second, steps, lifecycle_for(second, true));
+    roster.max_active = roster.max_active.max(roster.active.len());
+    Ok(())
 }
 
 /// How long a resolved campaign sits quiet before a fresh one rolls in.
@@ -828,7 +1064,9 @@ fn reroll_campaign(
         *cooldown = None;
         return;
     };
-    if campaign.outcome.is_none() {
+    // Replaces only once every arc has resolved. Admitting a second arc
+    // alongside a live one is the director's job (`director`), not this one.
+    if campaign.any_unresolved() {
         *cooldown = None;
         return;
     }
@@ -849,21 +1087,12 @@ fn reroll_campaign(
         .map(|def| def.counter_steps.len())
         .unwrap_or(0);
 
-    let mut history = std::mem::take(&mut campaign.history);
-    let next_id = CampaignId(campaign.id.0.saturating_add(1));
-    history.push((
-        campaign.antag,
-        campaign.mode,
-        campaign.outcome.expect("checked is_none above"),
-    ));
-    let aftermath = std::mem::take(&mut campaign.cult_aftermath);
-    *campaign = Campaign::new(antag, Mode::Chemist, steps);
-    campaign.cult_aftermath = aftermath;
-    campaign.id = next_id;
-    campaign.history = history;
+    campaign.retire_resolved();
     // A re-roll is never forced, so an in-development replacement is not
     // carried into the career's next arc.
-    campaign.lifecycle = lifecycle_for(antag, false);
+    campaign.begin(antag, steps, lifecycle_for(antag, false));
+    // A forced debug pair is not carried into the career's next arc either.
+    campaign.max_active = 1;
     *cooldown = None;
 
     info!("campaign re-rolled: {:?}", antag);
@@ -893,12 +1122,18 @@ fn advance_plot(
         resolved.clear();
         return;
     };
-    if campaign.outcome.is_some() {
+    if !campaign.any_unresolved() {
         resolved.clear();
         return;
     }
 
-    let mut delta = 0;
+    // Time-based drift applies to every legacy arc: each antagonist works
+    // on its own schedule.
+    let mut drift_delta = 0;
+    // Illicit aid helps whoever asked for it. No order carries its arc, so
+    // it counts only when exactly one legacy arc could have been supplied;
+    // with several it stays neutral rather than raising every hidden plot.
+    let mut aid_delta = 0;
 
     // Drift, banked only in whole points. `Campaign` drives a network send off
     // change detection, so writing it every frame would broadcast it every
@@ -914,7 +1149,7 @@ fn advance_plot(
         drift.0 += time.delta_secs();
         while drift.0 >= DRIFT_INTERVAL_SECONDS {
             drift.0 -= DRIFT_INTERVAL_SECONDS;
-            delta += script.drift_per_minute;
+            drift_delta += script.drift_per_minute;
         }
     }
 
@@ -925,7 +1160,7 @@ fn advance_plot(
             continue;
         }
         match report.kind {
-            OrderKind::Illicit => delta += script.plot_per_aid,
+            OrderKind::Illicit => aid_delta += script.plot_per_aid,
             OrderKind::Counter => {
                 if let Some((line, applied)) = apply_counter_report(&script, &mut campaign, report)
                 {
@@ -941,20 +1176,62 @@ fn advance_plot(
         radio.push(RadioEntry::new(crate::radio::RadioChannel::Common, line).positive());
     }
 
-    if delta != 0 {
-        campaign.plot = (campaign.plot + delta).clamp(0, PLOT_MAX);
+    // Worked out read-only first: a mutable borrow marks the campaign changed,
+    // and every change is broadcast to guests.
+    let supplied = aid_beneficiary(&campaign);
+    let moves: Vec<(CampaignId, i32)> = campaign
+        .arcs()
+        .filter(|arc| arc.legacy_live())
+        .map(|arc| {
+            let aid = if Some(arc.id) == supplied {
+                aid_delta
+            } else {
+                0
+            };
+            (arc.id, drift_delta + aid)
+        })
+        .filter(|(_, delta)| *delta != 0)
+        .collect();
+    for (id, delta) in moves {
+        if let Some(arc) = campaign.active_by_id_mut(id) {
+            arc.plot = (arc.plot + delta).clamp(0, PLOT_MAX);
+        }
     }
 }
 
-/// Applies one successful counter delivery to its owning arc. Old synthetic
-/// messages without identifiers retain the role-based primary-arc fallback,
-/// while live orders always carry both the campaign and authored step.
+/// The one legacy arc a generic illicit delivery can be credited to, or
+/// `None` when there is no such arc or more than one.
+pub(crate) fn aid_beneficiary(roster: &CampaignRoster) -> Option<CampaignId> {
+    let mut live = roster.arcs().filter(|arc| arc.legacy_live());
+    let only = live.next()?;
+    live.next().is_none().then_some(only.id)
+}
+
+/// Applies one successful counter delivery to its owning arc. Live orders
+/// always carry both the campaign and authored step; an old synthetic message
+/// without identifiers goes to the unresolved arc with an outstanding step
+/// for that role.
 fn apply_counter_report(
     script: &ArcScript,
     roster: &mut CampaignRoster,
     report: &OrderResolved,
 ) -> Option<(String, CounterSupportApplied)> {
-    let target_id = report.campaign.unwrap_or(roster.id);
+    let target_id = match report.campaign {
+        Some(id) => id,
+        None => {
+            roster
+                .arcs()
+                .filter(|arc| arc.outcome.is_none())
+                .find(|arc| {
+                    script.antagonist(arc.antag).is_some_and(|def| {
+                        def.counter_steps.iter().enumerate().any(|(index, step)| {
+                            step.role == report.role && arc.countered.get(index) == Some(&false)
+                        })
+                    })
+                })?
+                .id
+        }
+    };
     let campaign = roster.active_by_id_mut(target_id)?;
     if campaign.outcome.is_some() {
         return None;
@@ -1007,16 +1284,20 @@ fn apply_counter_report(
 /// department minor being left to get on with it — and inverting that would
 /// mean this module having to know about all of them. A resolved arc ignores
 /// everything, which is the invariant worth having in one place.
-pub fn nudge_plot(campaign: &mut Campaign, delta: i32) {
+pub fn nudge_plot(campaign: &mut CampaignArc, delta: i32) {
     if campaign.outcome.is_some() {
         return;
     }
     campaign.plot = (campaign.plot + delta).clamp(0, PLOT_MAX);
 }
 
-/// Raises the plot when a department minor is left to get on with it.
+/// Raises the plot when a department minor is left to get on with it. Like
+/// illicit aid, it helps the one legacy arc that could be exploiting it, or
+/// nobody.
 pub fn note_ignored_shenanigan(script: &ArcScript, campaign: &mut Campaign) {
-    nudge_plot(campaign, script.plot_per_ignored_shenanigan);
+    if let Some(arc) = aid_beneficiary(campaign).and_then(|id| campaign.active_by_id_mut(id)) {
+        nudge_plot(arc, script.plot_per_ignored_shenanigan);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1059,19 +1340,21 @@ fn generate_counter_orders(
     mut intake: crate::order_intake::Intake,
     mut residents: crate::crew::AvailableResidents,
 ) {
-    let (Some(station), Some(script), Some(campaign)) = (station, script, campaign) else {
+    let (Some(station), Some(script), Some(roster)) = (station, script, campaign) else {
         return;
     };
     // The track only exists once the station has worked out enough to know
-    // what to ask for, and stops the moment the arc is over either way.
-    if campaign.reveal < Reveal::Suspected || campaign.outcome.is_some() {
+    // what to ask for, and stops the moment the arc is over either way. A
+    // replacement module asks for its own support; the legacy steps' prose
+    // describes a storyline that no longer runs. With several legacy arcs
+    // open, the oldest asks first: the track is one sequence at a time.
+    let Some(campaign) = roster
+        .arcs()
+        .filter(|arc| arc.legacy_live() && arc.reveal >= Reveal::Suspected)
+        .min_by_key(|arc| arc.id.0)
+    else {
         return;
-    }
-    // A replacement module asks for its own support; the legacy steps' prose
-    // describes a storyline that no longer runs.
-    if campaign.module_owned() {
-        return;
-    }
+    };
     // Never two at once — the track is a sequence, not a queue.
     //
     // Deliberately *not* gated on `shift.accepting_orders`, unlike every other
@@ -1137,11 +1420,11 @@ fn generate_counter_orders(
     // counter step is the ending the player is working toward, and losing one
     // to a clock they never saw would be the worst possible way to lose it.
     let patience = rng.random_range(COUNTER_PATIENCE_SECONDS.0..=COUNTER_PATIENCE_SECONDS.1);
-    let Some(context) = intake.admit(
+    let Some(context) = intake.admit_for(
         crate::order_intake::RequestSource::Counter,
         &crew_def.name,
         &mut spawner.timer,
-        true,
+        campaign.id,
     ) else {
         return;
     };
@@ -1207,22 +1490,41 @@ fn update_reveal(
     campaign: Option<ResMut<Campaign>>,
     mut radio: ResMut<RadioLog>,
 ) {
-    let (Some(script), Some(mut campaign)) = (script, campaign) else {
+    let (Some(script), Some(mut roster)) = (script, campaign) else {
         return;
     };
-    if campaign.outcome.is_some() {
-        return;
+    // Found read-only first, so a quiet frame never marks the campaign changed.
+    let due: Vec<CampaignId> = roster
+        .arcs()
+        .filter(|arc| arc.outcome.is_none() && reached(&script, arc.plot) > arc.reveal)
+        .map(|arc| arc.id)
+        .collect();
+    for id in due {
+        if let Some(entry) = roster
+            .active_by_id_mut(id)
+            .and_then(|campaign| reveal_step(&script, campaign))
+        {
+            radio.push(entry);
+        }
     }
+}
 
-    let reached = if campaign.plot >= script.named_at {
+/// The reveal tier a plot value has earned.
+fn reached(script: &ArcScript, plot: i32) -> Reveal {
+    if plot >= script.named_at {
         Reveal::Named
-    } else if campaign.plot >= script.suspected_at {
+    } else if plot >= script.suspected_at {
         Reveal::Suspected
     } else {
         Reveal::Hidden
-    };
-    if reached <= campaign.reveal {
-        return;
+    }
+}
+
+/// Moves one arc a tier up the reveal if its plot has earned it, and returns
+/// the line to air.
+fn reveal_step(script: &ArcScript, campaign: &mut CampaignArc) -> Option<RadioEntry> {
+    if reached(script, campaign.plot) <= campaign.reveal {
+        return None;
     }
 
     // Step one tier at a time, so a single large jump still airs the line the
@@ -1230,25 +1532,23 @@ fn update_reveal(
     let next = match campaign.reveal {
         Reveal::Hidden => Reveal::Suspected,
         Reveal::Suspected => Reveal::Named,
-        Reveal::Named => return,
+        Reveal::Named => return None,
     };
     campaign.reveal = next;
     // A replacement module airs its own world-driven lines.
     if campaign.module_owned() {
-        return;
+        return None;
     }
 
     // The reveal itself climbs whether or not the antagonist is authored —
     // same reasoning as `advance_plot`'s: a missing entry in `station.arc.ron`
     // should cost the *line*, not stall the whole arc at `Hidden` with the
     // counter-track permanently shut behind it.
-    let Some(def) = script.antagonist(campaign.antag) else {
-        return;
-    };
+    let def = script.antagonist(campaign.antag)?;
     let line = match next {
         Reveal::Suspected => def.suspected_line.clone(),
         Reveal::Named => def.named_line.clone(),
-        Reveal::Hidden => return,
+        Reveal::Hidden => return None,
     };
 
     // Immediate rather than `PendingBroadcasts::push_delayed`: ordinary
@@ -1264,7 +1564,7 @@ fn update_reveal(
             .negative(),
         Reveal::Hidden => unreachable!(),
     };
-    radio.push(entry);
+    Some(entry)
 }
 
 // ---------------------------------------------------------------------------
@@ -1280,30 +1580,32 @@ fn resolve_campaign(
     campaign: Option<ResMut<Campaign>>,
     mut radio: ResMut<RadioLog>,
 ) {
-    let (Some(script), Some(mut campaign)) = (script, campaign) else {
+    let (Some(script), Some(mut roster)) = (script, campaign) else {
         return;
     };
-    if campaign.outcome.is_some() {
-        return;
-    }
-
     // Only a replacement module's validated physical outcome ends its arc.
-    if campaign.module_owned() {
-        return;
+    // Found read-only first, so a quiet frame never marks the campaign changed.
+    let ending: Vec<(CampaignId, ArcOutcome)> = roster
+        .arcs()
+        .filter(|arc| arc.legacy_live())
+        .filter_map(|campaign| {
+            let def = script.antagonist(campaign.antag)?;
+            if campaign.plot >= PLOT_MAX {
+                Some((campaign.id, ArcOutcome::PlotSucceeded))
+            } else if def.counter_role == CounterTrackRole::DepartmentVictory
+                && campaign.fully_countered()
+            {
+                Some((campaign.id, ArcOutcome::StoppedByDepartments))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (id, outcome) in ending {
+        if let Some(campaign) = roster.active_by_id_mut(id) {
+            finish(&script, campaign, outcome, &mut radio);
+        }
     }
-    let Some(def) = script.antagonist(campaign.antag) else {
-        return;
-    };
-    let outcome = if campaign.plot >= PLOT_MAX {
-        ArcOutcome::PlotSucceeded
-    } else if def.counter_role == CounterTrackRole::DepartmentVictory && campaign.fully_countered()
-    {
-        ArcOutcome::StoppedByDepartments
-    } else {
-        return;
-    };
-
-    finish(&script, &mut campaign, outcome, &mut radio);
 }
 
 /// Writes an outcome and airs its closing line, once.
@@ -1312,7 +1614,7 @@ fn resolve_campaign(
 /// duplicating the "which line, and don't do it twice" rule.
 pub fn finish(
     script: &ArcScript,
-    campaign: &mut Campaign,
+    campaign: &mut CampaignArc,
     outcome: ArcOutcome,
     radio: &mut RadioLog,
 ) {
@@ -1323,7 +1625,7 @@ pub fn finish(
 /// legacy one when it has one.
 pub fn finish_with_line(
     script: &ArcScript,
-    campaign: &mut Campaign,
+    campaign: &mut CampaignArc,
     outcome: ArcOutcome,
     radio: &mut RadioLog,
     line: Option<&str>,
@@ -1372,7 +1674,10 @@ pub fn finish_with_line(
 /// **not** use this — they run in every save.
 pub fn is_active(id: AntagId) -> impl Fn(Option<Res<Campaign>>) -> bool + Clone {
     move |campaign: Option<Res<Campaign>>| {
-        campaign.is_some_and(|c| c.antag == id && c.outcome.is_none())
+        campaign.is_some_and(|c| {
+            c.active_by_antag(id)
+                .is_some_and(|arc| arc.outcome.is_none())
+        })
     }
 }
 
@@ -1514,7 +1819,7 @@ mod tests {
     }
 
     fn plot(app: &App) -> i32 {
-        app.world().resource::<Campaign>().plot
+        app.world().resource::<Campaign>().sole().plot
     }
 
     // -- the meter ---------------------------------------------------------
@@ -1633,8 +1938,8 @@ mod tests {
     fn identified_counter_deliveries_only_touch_their_own_arc() {
         let script = script();
         let mut first = Campaign::new(AntagId::Cult, Mode::Chemist, 2);
-        first.id = CampaignId(41);
-        first.plot = 30;
+        first.sole_mut().id = CampaignId(41);
+        first.sole_mut().plot = 30;
         let mut second = Campaign::new(AntagId::Spy, Mode::Chemist, 2)
             .active
             .pop()
@@ -1681,8 +1986,8 @@ mod tests {
     #[test]
     fn saves_from_before_objectives_were_generic_keep_their_wards() {
         let mut campaign = Campaign::new(AntagId::Cult, Mode::Chemist, 4);
-        campaign.objectives = vec![true, false, true];
-        campaign.objective_intel = vec![false, true, false];
+        campaign.sole_mut().objectives = vec![true, false, true];
+        campaign.sole_mut().objective_intel = vec![false, true, false];
         let current = ron::to_string(&campaign).unwrap();
         let legacy = current
             .replace("objectives:", "cult_incidents:")
@@ -1697,20 +2002,24 @@ mod tests {
             .replace("objectives:", "cult_incidents:")
             .replace("objective_intel:", "cult_reported:");
         let roster: CampaignRoster = ron::from_str(&flat).unwrap();
-        assert_eq!(roster.objectives, vec![true, false, true]);
-        assert_eq!(roster.objective_intel, vec![false, true, false]);
+        assert_eq!(roster.sole().objectives, vec![true, false, true]);
+        assert_eq!(roster.sole().objective_intel, vec![false, true, false]);
     }
 
     #[test]
     fn resolving_an_objective_counts_once_and_grows_both_slots() {
         let mut campaign = Campaign::new(AntagId::Cult, Mode::Chemist, 4);
-        assert!(campaign.resolve_objective(3));
-        assert!(!campaign.resolve_objective(3));
-        assert_eq!(campaign.objectives, vec![false, false, false, true]);
-        assert_eq!(campaign.objective_intel.len(), 4);
-        assert_eq!(campaign.resolved_objectives(), 1);
-        campaign.reserve_objectives(2);
-        assert_eq!(campaign.objectives.len(), 4, "reserving never shrinks");
+        assert!(campaign.sole_mut().resolve_objective(3));
+        assert!(!campaign.sole_mut().resolve_objective(3));
+        assert_eq!(campaign.sole().objectives, vec![false, false, false, true]);
+        assert_eq!(campaign.sole().objective_intel.len(), 4);
+        assert_eq!(campaign.sole().resolved_objectives(), 1);
+        campaign.sole_mut().reserve_objectives(2);
+        assert_eq!(
+            campaign.sole().objectives.len(),
+            4,
+            "reserving never shrinks"
+        );
     }
 
     #[test]
@@ -1733,10 +2042,173 @@ mod tests {
         assert_eq!(roster, campaign);
     }
 
+    // -- several arcs on one roster (plan M1) ------------------------------
+
+    /// `arc_app`'s Cult arc plus a second legacy arc.
+    fn two_arc_app() -> App {
+        let mut app = arc_app(AntagId::Cult);
+        let steps = script()
+            .antagonist(AntagId::Changeling)
+            .map_or(0, |def| def.counter_steps.len());
+        app.world_mut().resource_mut::<Campaign>().begin(
+            AntagId::Changeling,
+            steps,
+            ArcLifecycle::Legacy,
+        );
+        app
+    }
+
+    fn plots(app: &App) -> Vec<i32> {
+        app.world()
+            .resource::<Campaign>()
+            .arcs()
+            .map(|arc| arc.plot)
+            .collect()
+    }
+
+    #[test]
+    fn drift_moves_every_legacy_arc() {
+        let mut app = two_arc_app();
+        advance(&mut app, DRIFT_INTERVAL_SECONDS + 0.01);
+        let drift = script().drift_per_minute;
+        assert_eq!(plots(&app), vec![drift, drift]);
+    }
+
+    #[test]
+    fn illicit_aid_with_two_possible_beneficiaries_moves_neither() {
+        let mut app = two_arc_app();
+        resolve(&mut app, "Service", OrderKind::Illicit, Outcome::Success);
+        assert_eq!(plots(&app), vec![0, 0], "no order says whose aid it was");
+    }
+
+    #[test]
+    fn illicit_aid_reaches_the_one_legacy_arc_beside_a_module_arc() {
+        let mut app = arc_app(AntagId::Cult);
+        app.world_mut()
+            .resource_mut::<Campaign>()
+            .begin(AntagId::Spy, 0, ArcLifecycle::Module);
+        resolve(&mut app, "Service", OrderKind::Illicit, Outcome::Success);
+        assert_eq!(plots(&app), vec![script().plot_per_aid, 0]);
+    }
+
+    #[test]
+    fn a_counter_delivery_lands_on_the_arc_it_names() {
+        let mut app = arc_app(AntagId::Cult);
+        let steps = script()
+            .antagonist(AntagId::Spy)
+            .map_or(0, |def| def.counter_steps.len());
+        let spy = app.world_mut().resource_mut::<Campaign>().begin(
+            AntagId::Spy,
+            steps,
+            ArcLifecycle::Legacy,
+        );
+        let role = script().antagonist(AntagId::Spy).unwrap().counter_steps[0]
+            .role
+            .clone();
+        app.world_mut().write_message(OrderResolved {
+            name: "Someone".to_string(),
+            role,
+            reagent: None,
+            category: None,
+            outcome: Outcome::Success,
+            kind: OrderKind::Counter,
+            quality: None,
+            development: false,
+            campaign: Some(spy),
+            counter_step: Some(0),
+        });
+        app.update();
+        let roster = app.world().resource::<Campaign>();
+        assert!(roster.active_by_id(spy).unwrap().countered[0]);
+        assert!(
+            roster
+                .active_by_antag(AntagId::Cult)
+                .unwrap()
+                .countered
+                .iter()
+                .all(|done| !done),
+            "the other arc's track is untouched"
+        );
+    }
+
+    #[test]
+    fn an_arc_at_the_plot_maximum_ends_alone() {
+        let mut app = two_arc_app();
+        app.world_mut()
+            .resource_mut::<Campaign>()
+            .active_by_antag_mut(AntagId::Cult)
+            .unwrap()
+            .plot = PLOT_MAX;
+        app.update();
+        let roster = app.world().resource::<Campaign>();
+        let outcomes: Vec<_> = roster.arcs().map(|arc| arc.outcome).collect();
+        assert_eq!(outcomes, vec![Some(ArcOutcome::PlotSucceeded), None]);
+    }
+
+    #[test]
+    fn arcs_ending_in_one_frame_keep_distinct_ids_and_the_next_is_new() {
+        let mut app = two_arc_app();
+        for arc in app.world_mut().resource_mut::<Campaign>().arcs_mut() {
+            arc.plot = PLOT_MAX;
+        }
+        app.update();
+        advance(&mut app, REROLL_COOLDOWN_SECONDS + 1.0);
+        let roster = app.world().resource::<Campaign>();
+        let done: Vec<_> = roster.completed.iter().map(|arc| arc.id).collect();
+        assert_eq!(done, vec![CampaignId(1), CampaignId(2)]);
+        let fresh: Vec<_> = roster.arcs().map(|arc| arc.id).collect();
+        assert_eq!(
+            fresh,
+            vec![CampaignId(3)],
+            "never reuses a finished arc's id"
+        );
+        assert_eq!(roster.next_id, 4);
+    }
+
+    #[test]
+    fn an_old_save_moves_arc_history_to_the_roster_and_keeps_ids_unique() {
+        let old = "(active: [(id: (3), antag: Blob, plot: 5, countered: [], reveal: Hidden, \
+                   outcome: None, mode: Chemist, history: [(Cult, Chemist, PlotSucceeded), \
+                   (Spy, Chemist, StoppedDirectly)])], max_active: 1)";
+        let roster: CampaignRoster = ron::from_str(old).unwrap();
+        assert_eq!(
+            roster.completed,
+            vec![
+                CompletedArc {
+                    id: CampaignId(1),
+                    antag: AntagId::Cult,
+                    outcome: ArcOutcome::PlotSucceeded,
+                },
+                CompletedArc {
+                    id: CampaignId(2),
+                    antag: AntagId::Spy,
+                    outcome: ArcOutcome::StoppedDirectly,
+                },
+            ]
+        );
+        assert_eq!(roster.next_id, 4);
+        assert_eq!(roster.sole().plot, 5);
+    }
+
+    #[test]
+    fn a_roster_with_history_round_trips_as_a_save_and_on_the_wire() {
+        let mut campaign = Campaign::new(AntagId::Spy, Mode::Chemist, 2);
+        campaign.sole_mut().outcome = Some(ArcOutcome::StoppedDirectly);
+        campaign.retire_resolved();
+        campaign.begin(AntagId::Blob, 0, ArcLifecycle::Module);
+        let text = ron::to_string(&campaign).unwrap();
+        assert_eq!(ron::from_str::<CampaignRoster>(&text).unwrap(), campaign);
+        let bytes = postcard::to_allocvec(&campaign).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<CampaignRoster>(&bytes).unwrap(),
+            campaign
+        );
+    }
+
     #[test]
     fn the_meter_clamps_at_both_ends() {
         let mut app = arc_app(AntagId::Spy);
-        app.world_mut().resource_mut::<Campaign>().plot = 2;
+        app.world_mut().resource_mut::<Campaign>().sole_mut().plot = 2;
 
         // Down: a counter step is worth far more than 2 points.
         let role = app
@@ -1778,7 +2250,7 @@ mod tests {
     /// Drives the track open and past its first-arm delay.
     fn open_the_track(app: &mut App) {
         let suspected_at = app.world().resource::<Script>().suspected_at;
-        app.world_mut().resource_mut::<Campaign>().plot = suspected_at;
+        app.world_mut().resource_mut::<Campaign>().sole_mut().plot = suspected_at;
         // One update to cross the reveal, one to arm the clock.
         app.update();
         app.update();
@@ -1821,7 +2293,7 @@ mod tests {
         );
         assert_eq!(
             order.context.campaign,
-            Some(app.world().resource::<Campaign>().id)
+            Some(app.world().resource::<Campaign>().sole().id)
         );
 
         let expected = app
@@ -1886,7 +2358,7 @@ mod tests {
         let mut app = counter_app(AntagId::Spy);
         let before = {
             let suspected_at = app.world().resource::<Script>().suspected_at;
-            app.world_mut().resource_mut::<Campaign>().plot = suspected_at;
+            app.world_mut().resource_mut::<Campaign>().sole_mut().plot = suspected_at;
             suspected_at
         };
         let role = app
@@ -1901,9 +2373,12 @@ mod tests {
         resolve(&mut app, &role, OrderKind::Counter, Outcome::Success);
 
         let campaign = app.world().resource::<Campaign>();
-        assert!(campaign.countered[0], "the step should be marked done");
         assert!(
-            campaign.plot < before,
+            campaign.sole().countered[0],
+            "the step should be marked done"
+        );
+        assert!(
+            campaign.sole().plot < before,
             "a delivered countermeasure has to actually set them back"
         );
     }
@@ -1924,7 +2399,7 @@ mod tests {
         resolve(&mut app, &role, OrderKind::Counter, Outcome::Expired);
 
         assert!(
-            !app.world().resource::<Campaign>().countered[0],
+            !app.world().resource::<Campaign>().sole().countered[0],
             "only a delivery that actually landed should close a step"
         );
     }
@@ -1949,7 +2424,7 @@ mod tests {
         let mut app = counter_app(AntagId::Spy);
         resolve(&mut app, "Security", OrderKind::Counter, Outcome::Success);
 
-        let countered = app.world().resource::<Campaign>().countered.clone();
+        let countered = app.world().resource::<Campaign>().sole().countered.clone();
         assert!(countered[security[0]]);
         assert!(
             !countered[security[1]],
@@ -1966,11 +2441,17 @@ mod tests {
 
         // Jump straight past both thresholds in one go: the player should
         // still get the Suspected line rather than skipping it.
-        app.world_mut().resource_mut::<Campaign>().plot = named_at;
+        app.world_mut().resource_mut::<Campaign>().sole_mut().plot = named_at;
         app.update();
-        assert_eq!(app.world().resource::<Campaign>().reveal, Reveal::Suspected);
+        assert_eq!(
+            app.world().resource::<Campaign>().sole().reveal,
+            Reveal::Suspected
+        );
         app.update();
-        assert_eq!(app.world().resource::<Campaign>().reveal, Reveal::Named);
+        assert_eq!(
+            app.world().resource::<Campaign>().sole().reveal,
+            Reveal::Named
+        );
 
         let lines = app.world().resource::<RadioLog>().entries.len();
         app.update();
@@ -1988,15 +2469,21 @@ mod tests {
         // what the station already worked out.
         let mut app = arc_app(AntagId::Cult);
         let named_at = app.world().resource::<Script>().named_at;
-        app.world_mut().resource_mut::<Campaign>().plot = named_at;
+        app.world_mut().resource_mut::<Campaign>().sole_mut().plot = named_at;
         app.update();
         app.update();
-        assert_eq!(app.world().resource::<Campaign>().reveal, Reveal::Named);
+        assert_eq!(
+            app.world().resource::<Campaign>().sole().reveal,
+            Reveal::Named
+        );
 
-        app.world_mut().resource_mut::<Campaign>().plot = 0;
+        app.world_mut().resource_mut::<Campaign>().sole_mut().plot = 0;
         app.update();
 
-        assert_eq!(app.world().resource::<Campaign>().reveal, Reveal::Named);
+        assert_eq!(
+            app.world().resource::<Campaign>().sole().reveal,
+            Reveal::Named
+        );
     }
 
     // -- the endings -------------------------------------------------------
@@ -2004,14 +2491,14 @@ mod tests {
     #[test]
     fn the_plot_reaching_the_top_ends_the_arc() {
         let mut app = arc_app(AntagId::Cult);
-        app.world_mut().resource_mut::<Campaign>().plot = PLOT_MAX;
+        app.world_mut().resource_mut::<Campaign>().sole_mut().plot = PLOT_MAX;
 
         app.update();
 
         let campaign = app.world().resource::<Campaign>();
-        assert_eq!(campaign.outcome, Some(ArcOutcome::PlotSucceeded));
+        assert_eq!(campaign.sole().outcome, Some(ArcOutcome::PlotSucceeded));
         assert_eq!(
-            campaign.player_won(),
+            campaign.sole().player_won(),
             Some(false),
             "in a chemist run, them getting what they wanted is a loss"
         );
@@ -2023,6 +2510,7 @@ mod tests {
         for flag in app
             .world_mut()
             .resource_mut::<Campaign>()
+            .sole_mut()
             .countered
             .iter_mut()
         {
@@ -2032,17 +2520,21 @@ mod tests {
         app.update();
 
         let campaign = app.world().resource::<Campaign>();
-        assert_eq!(campaign.outcome, Some(ArcOutcome::StoppedByDepartments));
-        assert_eq!(campaign.player_won(), Some(true));
+        assert_eq!(
+            campaign.sole().outcome,
+            Some(ArcOutcome::StoppedByDepartments)
+        );
+        assert_eq!(campaign.sole().player_won(), Some(true));
     }
 
     #[test]
     fn completing_cult_support_neither_moves_plot_nor_ends_the_arc() {
         let mut app = arc_app(AntagId::Cult);
-        app.world_mut().resource_mut::<Campaign>().plot = 40;
+        app.world_mut().resource_mut::<Campaign>().sole_mut().plot = 40;
         for flag in app
             .world_mut()
             .resource_mut::<Campaign>()
+            .sole_mut()
             .countered
             .iter_mut()
         {
@@ -2052,14 +2544,14 @@ mod tests {
         app.update();
 
         let campaign = app.world().resource::<Campaign>();
-        assert_eq!(campaign.plot, 40);
-        assert_eq!(campaign.outcome, None);
+        assert_eq!(campaign.sole().plot, 40);
+        assert_eq!(campaign.sole().outcome, None);
     }
 
     #[test]
     fn an_outcome_is_written_once_and_stops_the_meter() {
         let mut app = arc_app(AntagId::Cult);
-        app.world_mut().resource_mut::<Campaign>().plot = PLOT_MAX;
+        app.world_mut().resource_mut::<Campaign>().sole_mut().plot = PLOT_MAX;
         app.update();
         let lines = app.world().resource::<RadioLog>().entries.len();
 
@@ -2090,6 +2582,7 @@ mod tests {
         let aftermath = {
             let mut campaign = app.world_mut().resource_mut::<Campaign>();
             campaign
+                .sole_mut()
                 .objectives
                 .resize(cult.guard_ward_index(0) + 1, false);
             let arc = campaign.active[0].clone();
@@ -2097,25 +2590,33 @@ mod tests {
             campaign.cult_aftermath.sites[0].cleared = true;
             campaign.cult_aftermath.clone()
         };
-        app.world_mut().resource_mut::<Campaign>().plot = PLOT_MAX;
+        app.world_mut().resource_mut::<Campaign>().sole_mut().plot = PLOT_MAX;
         app.update();
         assert!(
-            app.world().resource::<Campaign>().outcome.is_some(),
+            app.world().resource::<Campaign>().sole().outcome.is_some(),
             "the old arc should have resolved first"
         );
 
         advance(&mut app, REROLL_COOLDOWN_SECONDS + 1.0);
 
         let campaign = app.world().resource::<Campaign>();
-        assert_eq!(campaign.outcome, None, "a fresh arc has not resolved yet");
+        assert_eq!(
+            campaign.sole().outcome,
+            None,
+            "a fresh arc has not resolved yet"
+        );
         assert_eq!(
             campaign.cult_aftermath, aftermath,
             "re-arc retains physical cleanup history"
         );
-        assert_eq!(campaign.reveal, Reveal::Hidden);
+        assert_eq!(campaign.sole().reveal, Reveal::Hidden);
         assert_eq!(
-            campaign.history,
-            vec![(AntagId::Cult, Mode::Chemist, ArcOutcome::PlotSucceeded)],
+            campaign.completed,
+            vec![CompletedArc {
+                id: CampaignId(1),
+                antag: AntagId::Cult,
+                outcome: ArcOutcome::PlotSucceeded,
+            }],
             "the old arc's outcome should be preserved in history, exactly once"
         );
     }
@@ -2123,18 +2624,18 @@ mod tests {
     #[test]
     fn re_arc_does_not_fire_before_its_own_cooldown_elapses() {
         let mut app = arc_app(AntagId::Cult);
-        app.world_mut().resource_mut::<Campaign>().plot = PLOT_MAX;
+        app.world_mut().resource_mut::<Campaign>().sole_mut().plot = PLOT_MAX;
         app.update();
 
         advance(&mut app, REROLL_COOLDOWN_SECONDS - 1.0);
 
         let campaign = app.world().resource::<Campaign>();
         assert_eq!(
-            campaign.outcome,
+            campaign.sole().outcome,
             Some(ArcOutcome::PlotSucceeded),
             "the resolved arc should still be sitting there, not yet replaced"
         );
-        assert!(campaign.history.is_empty());
+        assert!(campaign.completed.is_empty());
     }
 
     #[test]
@@ -2142,7 +2643,7 @@ mod tests {
         // `reroll_campaign` reuses `pick_antag` directly, so this is really a
         // wiring check: the live `ThwartedAntags` resource actually reaches it.
         let mut app = arc_app(AntagId::Cult);
-        app.world_mut().resource_mut::<Campaign>().plot = PLOT_MAX;
+        app.world_mut().resource_mut::<Campaign>().sole_mut().plot = PLOT_MAX;
         app.world_mut().resource_mut::<ThwartedAntags>().0 = vec![
             AntagId::Cult,
             AntagId::Spy,
@@ -2154,7 +2655,7 @@ mod tests {
         advance(&mut app, REROLL_COOLDOWN_SECONDS + 1.0);
 
         assert_eq!(
-            app.world().resource::<Campaign>().antag,
+            app.world().resource::<Campaign>().sole().antag,
             AntagId::Blob,
             "the only antagonist not already thwarted should always be the re-roll"
         );
@@ -2167,8 +2668,12 @@ mod tests {
         advance(&mut app, REROLL_COOLDOWN_SECONDS * 2.0);
 
         let campaign = app.world().resource::<Campaign>();
-        assert_eq!(campaign.antag, AntagId::Cult, "still the original arc");
-        assert_eq!(campaign.outcome, None);
+        assert_eq!(
+            campaign.sole().antag,
+            AntagId::Cult,
+            "still the original arc"
+        );
+        assert_eq!(campaign.sole().outcome, None);
     }
 
     #[test]
@@ -2217,7 +2722,7 @@ mod tests {
     fn is_active_gates_on_this_saves_antagonist_and_an_unfinished_arc() {
         let live = Campaign::new(AntagId::Cult, Mode::Chemist, 3);
         let mut done = live.clone();
-        done.outcome = Some(ArcOutcome::StoppedDirectly);
+        done.sole_mut().outcome = Some(ArcOutcome::StoppedDirectly);
 
         let mut app = App::new();
         app.insert_resource(live);
@@ -2398,7 +2903,10 @@ mod tests {
 
     fn module_owned_app(antag: AntagId) -> App {
         let mut app = arc_app(antag);
-        app.world_mut().resource_mut::<Campaign>().lifecycle = ArcLifecycle::Module;
+        app.world_mut()
+            .resource_mut::<Campaign>()
+            .sole_mut()
+            .lifecycle = ArcLifecycle::Module;
         app
     }
 
@@ -2416,10 +2924,127 @@ mod tests {
             .init_resource::<ThwartedAntags>()
             .insert_resource(CampaignChoice {
                 antag: Some(AntagId::Spy),
+                with: None,
             })
             .add_systems(Update, assign_campaign);
         app.update();
-        assert!(app.world().resource::<Campaign>().module_owned());
+        assert!(app.world().resource::<Campaign>().sole().module_owned());
+    }
+
+    fn pair_app(antag: AntagId, with: AntagId, scripts: bool) -> App {
+        let mut app = App::new();
+        app.insert_resource(threat::Authored(script()))
+            .init_resource::<ThwartedAntags>()
+            .insert_resource(CampaignChoice {
+                antag: Some(antag),
+                with: Some(with),
+            })
+            .add_systems(Update, assign_campaign);
+        if scripts {
+            let blob: crate::blob::BlobScript =
+                ron::from_str(include_str!("../../assets/data/station.blob.ron")).unwrap();
+            let spy: crate::spy::SpyScript =
+                ron::from_str(include_str!("../../assets/data/station.spy.ron")).unwrap();
+            app.insert_resource(threat::Authored(blob))
+                .insert_resource(threat::Authored(spy));
+        }
+        app.update();
+        app
+    }
+
+    #[test]
+    fn the_debug_overlap_save_admits_spy_and_blob_as_two_module_arcs() {
+        let app = pair_app(AntagId::Spy, AntagId::Blob, true);
+        let roster = app.world().resource::<Campaign>();
+        let arcs: Vec<_> = roster
+            .arcs()
+            .map(|arc| (arc.id, arc.antag, arc.lifecycle))
+            .collect();
+        assert_eq!(
+            arcs,
+            vec![
+                (CampaignId(1), AntagId::Spy, ArcLifecycle::Module),
+                (CampaignId(2), AntagId::Blob, ArcLifecycle::Module),
+            ]
+        );
+        assert_eq!(roster.max_active, 2);
+        assert_eq!(roster.next_id, 3);
+    }
+
+    #[test]
+    fn a_forced_pair_waits_for_both_scripts_and_refuses_unready_partners() {
+        let app = pair_app(AntagId::Spy, AntagId::Blob, false);
+        assert!(app.world().get_resource::<Campaign>().is_none());
+
+        for (antag, with) in [
+            (AntagId::Cult, AntagId::Spy),
+            (AntagId::Spy, AntagId::Ai),
+            (AntagId::Blob, AntagId::Blob),
+        ] {
+            let app = pair_app(antag, with, true);
+            let roster = app.world().resource::<Campaign>();
+            assert_eq!(roster.sole().antag, antag, "{antag:?}+{with:?}");
+            assert_eq!(roster.max_active, 1);
+        }
+    }
+
+    #[test]
+    fn one_arc_of_a_pair_ending_leaves_the_other_running() {
+        let mut app = module_owned_app(AntagId::Spy);
+        app.world_mut()
+            .resource_mut::<Campaign>()
+            .begin(AntagId::Blob, 0, ArcLifecycle::Module);
+        app.world_mut()
+            .resource_mut::<Campaign>()
+            .active_by_antag_mut(AntagId::Spy)
+            .unwrap()
+            .outcome = Some(ArcOutcome::PlotSucceeded);
+        app.update();
+        advance(&mut app, REROLL_COOLDOWN_SECONDS + 1.0);
+        let roster = app.world().resource::<Campaign>();
+        let arcs: Vec<_> = roster.arcs().map(|arc| (arc.antag, arc.outcome)).collect();
+        assert_eq!(
+            arcs,
+            vec![
+                (AntagId::Spy, Some(ArcOutcome::PlotSucceeded)),
+                (AntagId::Blob, None),
+            ],
+            "the live Blob keeps its slot and the finished Spy is not replaced under it"
+        );
+
+        app.world_mut()
+            .resource_mut::<Campaign>()
+            .active_by_antag_mut(AntagId::Blob)
+            .unwrap()
+            .outcome = Some(ArcOutcome::StoppedDirectly);
+        app.update();
+        advance(&mut app, REROLL_COOLDOWN_SECONDS + 1.0);
+        let roster = app.world().resource::<Campaign>();
+        assert_eq!(roster.sole().id, CampaignId(3));
+        assert_eq!(roster.completed.len(), 2);
+        assert_eq!(roster.max_active, 1, "the forced pair ends with its arcs");
+    }
+
+    #[test]
+    fn a_spy_and_blob_pair_round_trips_as_a_save_and_on_the_wire() {
+        let mut campaign = pair_app(AntagId::Spy, AntagId::Blob, true)
+            .world()
+            .resource::<Campaign>()
+            .clone();
+        let spy = campaign.active_by_antag_mut(AntagId::Spy).unwrap();
+        spy.outcome = Some(ArcOutcome::StoppedByDepartments);
+        spy.exposed.push("Deckhand Ro".into());
+        campaign
+            .active_by_antag_mut(AntagId::Blob)
+            .unwrap()
+            .resolve_objective(2);
+        let text = ron::to_string(&campaign).unwrap();
+        assert_eq!(ron::from_str::<CampaignRoster>(&text).unwrap(), campaign);
+        let bytes = postcard::to_allocvec(&campaign).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<CampaignRoster>(&bytes).unwrap(),
+            campaign
+        );
     }
 
     #[test]
@@ -2438,32 +3063,36 @@ mod tests {
     #[test]
     fn a_re_roll_gets_the_lifecycle_of_what_it_drew() {
         let mut app = module_owned_app(AntagId::Spy);
-        app.world_mut().resource_mut::<Campaign>().outcome = Some(ArcOutcome::StoppedDirectly);
+        app.world_mut()
+            .resource_mut::<Campaign>()
+            .sole_mut()
+            .outcome = Some(ArcOutcome::StoppedDirectly);
         app.update();
         advance(&mut app, REROLL_COOLDOWN_SECONDS + 1.0);
         let campaign = app.world().resource::<Campaign>();
-        assert_eq!(campaign.id, CampaignId(2));
+        assert_eq!(campaign.sole().id, CampaignId(2));
         assert_eq!(
-            campaign.lifecycle,
-            lifecycle_for(campaign.antag, false)
+            campaign.sole().lifecycle,
+            lifecycle_for(campaign.sole().antag, false)
         );
     }
 
     #[test]
     fn plot_maximum_cannot_end_a_module_owned_arc() {
         let mut app = module_owned_app(AntagId::Spy);
-        app.world_mut().resource_mut::<Campaign>().plot = PLOT_MAX;
+        app.world_mut().resource_mut::<Campaign>().sole_mut().plot = PLOT_MAX;
         app.update();
-        assert_eq!(app.world().resource::<Campaign>().outcome, None);
+        assert_eq!(app.world().resource::<Campaign>().sole().outcome, None);
     }
 
     #[test]
     fn department_support_cannot_end_a_module_owned_arc() {
         let mut app = module_owned_app(AntagId::Spy);
-        app.world_mut().resource_mut::<Campaign>().plot = 40;
+        app.world_mut().resource_mut::<Campaign>().sole_mut().plot = 40;
         for flag in app
             .world_mut()
             .resource_mut::<Campaign>()
+            .sole_mut()
             .countered
             .iter_mut()
         {
@@ -2471,15 +3100,18 @@ mod tests {
         }
         resolve(&mut app, "Security", OrderKind::Counter, Outcome::Success);
         let campaign = app.world().resource::<Campaign>();
-        assert_eq!(campaign.outcome, None);
-        assert!(campaign.plot >= 40, "support must not also cut the plot");
+        assert_eq!(campaign.sole().outcome, None);
+        assert!(
+            campaign.sole().plot >= 40,
+            "support must not also cut the plot"
+        );
     }
 
     #[test]
     fn module_owned_support_is_reported_without_the_legacy_line() {
         let mut app = module_owned_app(AntagId::Spy);
         resolve(&mut app, "Security", OrderKind::Counter, Outcome::Success);
-        assert!(app.world().resource::<Campaign>().countered[0]);
+        assert!(app.world().resource::<Campaign>().sole().countered[0]);
         assert!(app.world().resource::<RadioLog>().entries.is_empty());
         let applied = app
             .world()
@@ -2493,17 +3125,23 @@ mod tests {
     fn a_module_owned_arc_climbs_the_reveal_without_legacy_lines() {
         let mut app = module_owned_app(AntagId::Spy);
         let named_at = app.world().resource::<Script>().named_at;
-        app.world_mut().resource_mut::<Campaign>().plot = named_at;
+        app.world_mut().resource_mut::<Campaign>().sole_mut().plot = named_at;
         app.update();
         app.update();
-        assert_eq!(app.world().resource::<Campaign>().reveal, Reveal::Named);
+        assert_eq!(
+            app.world().resource::<Campaign>().sole().reveal,
+            Reveal::Named
+        );
         assert!(app.world().resource::<RadioLog>().entries.is_empty());
     }
 
     #[test]
     fn a_module_owned_arc_gets_no_legacy_counter_requests() {
         let mut app = counter_app(AntagId::Spy);
-        app.world_mut().resource_mut::<Campaign>().lifecycle = ArcLifecycle::Module;
+        app.world_mut()
+            .resource_mut::<Campaign>()
+            .sole_mut()
+            .lifecycle = ArcLifecycle::Module;
         open_the_track(&mut app);
         advance(&mut app, 600.0);
         let mut orders = app.world_mut().query::<&crate::orders::CounterOrder>();
@@ -2513,16 +3151,16 @@ mod tests {
     #[test]
     fn the_lifecycle_survives_the_wire_and_old_saves_read_as_legacy() {
         let mut campaign = Campaign::new(AntagId::Spy, Mode::Chemist, 2);
-        campaign.lifecycle = ArcLifecycle::Module;
+        campaign.sole_mut().lifecycle = ArcLifecycle::Module;
         let bytes = postcard::to_allocvec(&campaign).unwrap();
         let roster: CampaignRoster = postcard::from_bytes(&bytes).unwrap();
-        assert!(roster.module_owned());
+        assert!(roster.sole().module_owned());
 
         let text = ron::to_string(&Campaign::new(AntagId::Spy, Mode::Chemist, 2))
             .unwrap()
             .replace(",lifecycle:Legacy", "");
         assert!(!text.contains("lifecycle"));
         let old: CampaignRoster = ron::from_str(&text).unwrap();
-        assert!(!old.module_owned());
+        assert!(!old.sole().module_owned());
     }
 }

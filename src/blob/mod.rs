@@ -71,7 +71,12 @@ impl Plugin for BlobPlugin {
 }
 
 fn blob_active(campaign: Option<Res<Campaign>>) -> bool {
-    campaign.is_some_and(|campaign| campaign.antag == AntagId::Blob && campaign.module_owned())
+    campaign.is_some_and(|campaign| blob_arc(&campaign).is_some())
+}
+
+/// The Blob arc on the roster, when this module runs it.
+fn blob_arc(campaign: &Campaign) -> Option<&crate::arc::CampaignArc> {
+    campaign.module_arc(AntagId::Blob)
 }
 
 pub(crate) type Script = threat::Authored<BlobScript>;
@@ -687,11 +692,15 @@ fn inspect_sites(
     solids: Query<(&Transform, &Solid)>,
     mut radio: ResMut<RadioLog>,
 ) {
+    let Some(blob_id) = blob_arc(&campaign).map(|arc| arc.id) else {
+        requests.clear();
+        return;
+    };
     for request in requests.read() {
         let Ok((site, at)) = sites.get(request.target) else {
             continue;
         };
-        if site.campaign != campaign.id.0 {
+        if site.campaign != blob_id.0 {
             continue;
         }
         let Some(player) = chemist_entity(&chemists, request.client_id) else {
@@ -754,9 +763,12 @@ fn apply_chemistry(
     let (Some(script), Some(db)) = (script, db) else {
         return;
     };
-    if campaign.outcome.is_some() {
+    let Some(blob_id) = blob_arc(&campaign)
+        .filter(|arc| arc.outcome.is_none())
+        .map(|arc| arc.id)
+    else {
         return;
-    }
+    };
     let Some(run) = progress.run.as_mut() else {
         return;
     };
@@ -767,7 +779,7 @@ fn apply_chemistry(
         let Ok((site, at)) = sites.get(target) else {
             continue;
         };
-        let Some(index) = site_index(site, campaign.id, run.sites.len()) else {
+        let Some(index) = site_index(site, blob_id, run.sites.len()) else {
             continue;
         };
         if matches!(
@@ -848,14 +860,17 @@ fn receive_strikes(
     let (Some(script), Some(run)) = (script, progress.run.as_mut()) else {
         return;
     };
-    if campaign.outcome.is_some() {
+    let Some(blob_id) = blob_arc(&campaign)
+        .filter(|arc| arc.outcome.is_none())
+        .map(|arc| arc.id)
+    else {
         return;
-    }
+    };
     for hit in hits.read() {
         let Ok(site) = sites.get(hit.target) else {
             continue;
         };
-        let Some(index) = site_index(site, campaign.id, run.sites.len()) else {
+        let Some(index) = site_index(site, blob_id, run.sites.len()) else {
             continue;
         };
         run.melee_attempts = run.melee_attempts.saturating_add(1);
@@ -928,7 +943,10 @@ fn drive_front(
         }
         return;
     }
-    if progress.campaign != Some(campaign.id)
+    let Some(blob_id) = blob_arc(&campaign).map(|arc| arc.id) else {
+        return;
+    };
+    if progress.campaign != Some(blob_id)
         || progress
             .run
             .as_ref()
@@ -936,7 +954,7 @@ fn drive_front(
     {
         let cores = script.cores();
         let core = cores[rand::random_range(0..cores.len())];
-        progress.campaign = Some(campaign.id);
+        progress.campaign = Some(blob_id);
         progress.run = BlobRun::new(script, core).ok();
         progress.announced = false;
         progress.door_warnings = 0;
@@ -971,14 +989,19 @@ fn drive_front(
         }
     }
     run.tick_with_gates(script, dt, &open);
-    if campaign.outcome.is_some() {
+    // Read-only until there is something to write: a mutable borrow marks the
+    // campaign changed, and every change is broadcast to guests.
+    if campaign
+        .active_by_id(blob_id)
+        .is_none_or(|blob| blob.outcome.is_some())
+    {
         return;
     }
     if run.resolved {
-        if let Some(arc) = arc {
+        if let (Some(arc), Some(blob)) = (arc, campaign.active_by_id_mut(blob_id)) {
             crate::arc::finish_with_line(
                 &arc.0,
-                &mut campaign,
+                blob,
                 ArcOutcome::StoppedDirectly,
                 &mut radio,
                 Some("The Blob core ruptured. The remaining branches are withering."),
@@ -1075,7 +1098,7 @@ fn report_sightings(
 ) {
     use crate::arc::discovery::{SIGHT_METRES, crew_sighting, report, where_seen};
     *clock += time.delta_secs();
-    if *clock < SIGHTING_SECONDS || campaign.outcome.is_some() {
+    if *clock < SIGHTING_SECONDS || blob_arc(&campaign).is_none_or(|arc| arc.outcome.is_some()) {
         return;
     }
     *clock = 0.0;
@@ -1225,9 +1248,10 @@ fn apply_infestation(
     let Some(mut supplies) = supplies else {
         return;
     };
-    let live = campaign.as_deref().is_some_and(|campaign| {
-        campaign.antag == AntagId::Blob && campaign.module_owned() && campaign.outcome.is_none()
-    });
+    let live = campaign
+        .as_deref()
+        .and_then(blob_arc)
+        .is_some_and(|arc| arc.outcome.is_none());
     let covered = match (live, script.as_deref(), progress.run.as_ref()) {
         (true, Some(script), Some(run)) if run.sites.len() == script.0.sites.len() => {
             coverage(&script.0, run)
@@ -1321,6 +1345,9 @@ fn sync_world(
     if run.sites.len() != script.0.sites.len() {
         return;
     }
+    let Some(blob_id) = blob_arc(&campaign).map(|arc| arc.id) else {
+        return;
+    };
     for (index, def) in script.0.sites.iter().enumerate() {
         if !run.in_play(&script.0, index) {
             continue;
@@ -1329,7 +1356,7 @@ fn sync_world(
             continue;
         };
         let wanted = BlobSite {
-            campaign: campaign.id.0,
+            campaign: blob_id.0,
             index: index as u8,
             parent: script.0.parent_index(index).map(|parent| parent as u8),
             role: def.role,
@@ -1360,7 +1387,7 @@ fn sync_world(
         ));
     }
     for (entity, site, _) in &mut sites {
-        if site.campaign != campaign.id.0
+        if site.campaign != blob_id.0
             || usize::from(site.index) >= script.0.sites.len()
             || !run.in_play(&script.0, usize::from(site.index))
         {
@@ -1518,11 +1545,119 @@ fn footing(at: &Transform, mount: SiteMount) -> Footing {
     }
 }
 
+/// A maintenance stair as lab.map builds it: twelve 0.3 m risers and 0.55 m
+/// treads from the lower deck up to flush with the main floor. `low` is the
+/// middle of the bottom riser, in XZ; `up` is the direction that climbs.
+struct Stair {
+    low: Vec2,
+    up: Vec2,
+}
+
+const STAIR_STEPS: usize = 12;
+const STAIR_RISE: f32 = 0.3;
+const STAIR_TREAD: f32 = 0.55;
+const LOWER_DECK: f32 = -3.6;
+/// A trail walks at most this far on the flat to reach a stair; further and
+/// it would cut through walls, so it stays unpainted instead.
+const STAIR_REACH: f32 = 30.0;
+/// North, south, west and east, checked against the map's step brushes by
+/// `lab::tb_map`.
+const STAIRS: [Stair; 4] = [
+    Stair {
+        low: Vec2::new(-40.1, -1.5),
+        up: Vec2::NEG_Y,
+    },
+    Stair {
+        low: Vec2::new(-40.1, 43.5),
+        up: Vec2::Y,
+    },
+    Stair {
+        low: Vec2::new(-102.0, 30.0),
+        up: Vec2::NEG_X,
+    },
+    Stair {
+        low: Vec2::new(6.0, 30.0),
+        up: Vec2::X,
+    },
+];
+
+/// Up every riser and across every tread, bottom to top, so paint follows
+/// the steps instead of floating over them.
+fn climb(stair: &Stair) -> Vec<TraceSegment> {
+    let up = Vec3::new(stair.up.x, 0.0, stair.up.y);
+    let at = |along: f32, y: f32| Vec3::new(stair.low.x, y, stair.low.y) + up * along;
+    let mut path = Vec::with_capacity(STAIR_STEPS * 2);
+    for step in 0..STAIR_STEPS {
+        let along = step as f32 * STAIR_TREAD;
+        let base = LOWER_DECK + step as f32 * STAIR_RISE + LIFT;
+        path.push(TraceSegment {
+            from: at(along - LIFT, base),
+            to: at(along - LIFT, base + STAIR_RISE),
+            normal: -up,
+        });
+        path.push(TraceSegment {
+            from: at(along, base + STAIR_RISE),
+            to: at(along + STAIR_TREAD, base + STAIR_RISE),
+            normal: Vec3::Y,
+        });
+    }
+    path
+}
+
+/// Across the floor to the nearest stair, up or down it, and on to `to`.
+fn stair_route(from: Vec3, to: Vec3) -> Option<Vec<TraceSegment>> {
+    let descending = from.y > to.y;
+    let (low, high) = if descending { (to, from) } else { (from, to) };
+    if (low.y - (LOWER_DECK + LIFT)).abs() > 0.2 || (high.y - LIFT).abs() > 0.2 {
+        return None;
+    }
+    let (steps, detour) = STAIRS
+        .iter()
+        .map(|stair| {
+            let steps = climb(stair);
+            let detour = low.distance(steps[0].from) + steps[steps.len() - 1].to.distance(high);
+            (steps, detour)
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    if detour > STAIR_REACH {
+        return None;
+    }
+    let bottom = steps[0].from;
+    let top = steps[steps.len() - 1].to;
+    let mut path = vec![TraceSegment {
+        from: low,
+        to: bottom,
+        normal: Vec3::Y,
+    }];
+    path.extend(steps);
+    path.push(TraceSegment {
+        from: top,
+        to: high,
+        normal: Vec3::Y,
+    });
+    Some(if descending { reverse(path) } else { path })
+}
+
+/// Test access to the stair treads, so the map test can check them against
+/// the real step brushes.
+#[cfg(test)]
+pub(crate) fn stair_treads() -> Vec<Vec<(Vec3, Vec3)>> {
+    STAIRS
+        .iter()
+        .map(|stair| {
+            climb(stair)
+                .into_iter()
+                .filter(|part| part.normal == Vec3::Y)
+                .map(|part| (part.from, part.to))
+                .collect()
+        })
+        .collect()
+}
+
 /// The painted trail from the parent site to this one, over whichever
 /// surfaces join them: straight across a shared floor, wall or ceiling;
 /// otherwise down the parent's wall, across the floor and up the child's. A
-/// change of floor height (a stair) is left unpainted rather than floating
-/// across the steps.
+/// change of floor height climbs the nearest maintenance stair step by step.
 fn connection(
     (parent, parent_mount): (&Transform, SiteMount),
     (child, child_mount): (&Transform, SiteMount),
@@ -1568,15 +1703,20 @@ fn connection(
         }
         return path;
     }
-    if (from.foot.y - to.foot.y).abs() > 0.5 {
-        return Vec::new();
-    }
+    let across = if (from.foot.y - to.foot.y).abs() > 0.5 {
+        match stair_route(from.foot, to.foot) {
+            Some(route) => route,
+            None => return Vec::new(),
+        }
+    } else {
+        vec![TraceSegment {
+            from: from.foot,
+            to: to.foot,
+            normal: Vec3::Y,
+        }]
+    };
     let mut path = from.descent;
-    path.push(TraceSegment {
-        from: from.foot,
-        to: to.foot,
-        normal: Vec3::Y,
-    });
+    path.extend(across);
     path.extend(reverse(to.descent));
     path.retain(|part| part.from.distance(part.to) > 0.01);
     path
@@ -2429,7 +2569,7 @@ mod tests {
     }
 
     #[test]
-    fn a_connection_climbs_walls_and_ceilings_but_never_crosses_a_stair() {
+    fn a_connection_climbs_walls_and_ceilings() {
         let floor = |x: f32, y: f32, z: f32| (Transform::from_xyz(x, y, z), SiteMount::Floor);
         // A wall 0.225 m behind the marker, facing +Z, like lab.map's.
         let wall = (
@@ -2466,7 +2606,39 @@ mod tests {
             }
         }
 
+        // No stair anywhere near: nothing painted rather than a line through walls.
         assert!(connection(on(&floor(0.0, -2.6, 40.0)), on(&floor(0.0, 1.0, 52.5))).is_empty());
+    }
+
+    #[test]
+    fn a_connection_between_decks_climbs_every_step_of_the_stair() {
+        fn on(site: &(Transform, SiteMount)) -> (&Transform, SiteMount) {
+            (&site.0, site.1)
+        }
+        // lab.map's a_tunnel (lower deck) and a_rim (main floor), either side
+        // of the south stair.
+        let tunnel = (Transform::from_xyz(-40.1, -2.6, 40.0), SiteMount::Floor);
+        let rim = (Transform::from_xyz(-40.1, 1.0, 52.5), SiteMount::Floor);
+        for (from, to) in [(&tunnel, &rim), (&rim, &tunnel)] {
+            let path = connection(on(from), on(to));
+            let treads: Vec<_> = path
+                .iter()
+                .filter(|part| part.normal == Vec3::Y && (part.from.y - part.to.y).abs() < 0.001)
+                .filter(|part| part.from.z > 43.4 && part.to.z < 50.2)
+                .collect();
+            let risers = path.iter().filter(|part| part.normal.y == 0.0).count();
+            assert_eq!(risers, STAIR_STEPS, "one painted face per riser");
+            assert!(treads.len() >= STAIR_STEPS - 1);
+            for tread in treads {
+                // Every tread sits on a step top, never floating between them.
+                let step = (tread.from.y - LIFT - LOWER_DECK) / STAIR_RISE;
+                assert!((step - step.round()).abs() < 0.01, "{tread:?}");
+            }
+            for pair in path.windows(2) {
+                assert!(pair[0].to.distance(pair[1].from) < 0.05, "{pair:?}");
+            }
+            assert!((path[0].from.y - from.0.translation.y + FLOOR_BELOW_MARKER).abs() < 0.02);
+        }
     }
 
     #[test]
@@ -2688,9 +2860,9 @@ mod tests {
             );
         }
         let mut campaign = Campaign::new(AntagId::Blob, crate::arc::Mode::Chemist, 4);
-        campaign.lifecycle = crate::arc::ArcLifecycle::Module;
+        campaign.sole_mut().lifecycle = crate::arc::ArcLifecycle::Module;
         let progress = BlobProgress {
-            campaign: Some(campaign.id),
+            campaign: Some(campaign.sole().id),
             run: Some(tunnel_run(&script)),
             ..default()
         };
@@ -2754,7 +2926,7 @@ mod tests {
     fn infestation_app() -> App {
         let script = script();
         let mut campaign = Campaign::new(AntagId::Blob, crate::arc::Mode::Chemist, 4);
-        campaign.lifecycle = crate::arc::ArcLifecycle::Module;
+        campaign.sole_mut().lifecycle = crate::arc::ArcLifecycle::Module;
         let mut spots = CrisisSpots::default();
         for (index, site) in script.sites.iter().enumerate() {
             spots.insert(
@@ -2763,7 +2935,7 @@ mod tests {
             );
         }
         let progress = BlobProgress {
-            campaign: Some(campaign.id),
+            campaign: Some(campaign.sole().id),
             run: Some(tunnel_run(&script)),
             ..default()
         };
@@ -2843,7 +3015,10 @@ mod tests {
         assert!(covered(&app, Department::Botany) < 1.0);
 
         // Once the arc is over, nothing stays covered.
-        app.world_mut().resource_mut::<Campaign>().outcome = Some(ArcOutcome::StoppedDirectly);
+        app.world_mut()
+            .resource_mut::<Campaign>()
+            .sole_mut()
+            .outcome = Some(ArcOutcome::StoppedDirectly);
         step(&mut app, 0.5);
         assert_eq!(covered(&app, Department::Botany), 0.0);
     }

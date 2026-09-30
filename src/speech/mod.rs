@@ -1842,10 +1842,11 @@ impl StationMood<'_, '_> {
             // Cargo's own minor is the smuggler, whose thefts are what
             // `UnderworldStanding` rising actually looks like from the dock.
             Knows::StockGoingMissing => underworld > 0,
-            Knows::PlotStirring => self
-                .campaign
-                .as_ref()
-                .is_some_and(|campaign| campaign.plot >= crate::arc::PLOT_MAX / STIRRING),
+            Knows::PlotStirring => self.campaign.as_ref().is_some_and(|roster| {
+                roster
+                    .arcs()
+                    .any(|arc| arc.plot >= crate::arc::PLOT_MAX / STIRRING)
+            }),
             Knows::AntagSuspected => self.reveal() >= crate::arc::Reveal::Suspected,
             Knows::AntagNamed => self.reveal() >= crate::arc::Reveal::Named,
             Knows::Withdrawing => self.is_dry(&member.name),
@@ -1900,9 +1901,11 @@ impl StationMood<'_, '_> {
     }
 
     fn live(&self, antag: crate::arc::AntagId) -> bool {
-        self.campaign
-            .as_ref()
-            .is_some_and(|campaign| campaign.antag == antag && campaign.outcome.is_none())
+        self.campaign.as_ref().is_some_and(|roster| {
+            roster
+                .active_by_antag(antag)
+                .is_some_and(|arc| arc.outcome.is_none())
+        })
     }
 
     fn blob_live(&self) -> bool {
@@ -1916,9 +1919,11 @@ impl StationMood<'_, '_> {
     }
 
     fn reveal(&self) -> crate::arc::Reveal {
+        // What the station has worked out about any of them.
         self.campaign
             .as_ref()
-            .map_or(Default::default(), |campaign| campaign.reveal)
+            .and_then(|roster| roster.arcs().map(|arc| arc.reveal).max())
+            .unwrap_or_default()
     }
 
     fn hooked_crew(&self) -> usize {

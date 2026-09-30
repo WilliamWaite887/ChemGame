@@ -178,7 +178,15 @@ fn log_cult(
     shift: Option<Res<crate::orders::Shift>>,
     stability: Option<Res<crate::instability::Instability>>,
 ) {
-    let (Some(mut log), Some(campaign)) = (log, campaign) else {
+    let (Some(mut log), Some(roster)) = (log, campaign) else {
+        return;
+    };
+    // The Cult's arc; failing that the newest, so the log can say what this
+    // save drew instead.
+    let Some(campaign) = roster
+        .active_by_antag(AntagId::Cult)
+        .or_else(|| roster.newest())
+    else {
         return;
     };
     let now = time.elapsed_secs();
@@ -216,8 +224,8 @@ fn log_cult(
         slots: campaign.objectives.len(),
         members,
         rite: rite.as_ref().map(|rite| rite.attendees.len()),
-        unplaced: campaign.cult_aftermath.unplaced(campaign.id).count(),
-        visible: campaign.cult_aftermath.pending(),
+        unplaced: roster.cult_aftermath.unplaced(campaign.id).count(),
+        visible: roster.cult_aftermath.pending(),
         exposed: campaign.exposed.clone(),
         finale: progress.finale_started,
         showdown: showdown.is_some(),

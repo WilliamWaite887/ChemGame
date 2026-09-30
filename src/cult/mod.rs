@@ -515,13 +515,13 @@ fn restore_incidents(
     // Only what a crew member has already seen is mentioned again; anything
     // else waits to be discovered.
     let known = |index: usize| progress.reported.contains(&index);
-    let (Some(script), Some(campaign)) = (script, campaign) else {
+    let (Some(script), Some(roster)) = (script, campaign) else {
         return;
     };
-    if campaign.antag != crate::arc::AntagId::Cult {
+    let Some(campaign) = cult_arc(&roster) else {
         restored.0 = true;
         return;
-    }
+    };
     for (stage_index, stage) in script.stages.iter().enumerate() {
         let base = script.stage_ward_base(stage_index);
         for (offset, incident) in stage.incidents.iter().enumerate() {
@@ -681,19 +681,27 @@ fn advance_ritual_clock(
     mut radio: ResMut<RadioLog>,
     active_offers: Query<(Entity, &CrewMember), With<crate::orders::HostileOrder>>,
 ) {
-    let (Some(script), Some(arc_script), Some(mut campaign)) = (script, arc_script, campaign)
-    else {
+    let (Some(script), Some(arc_script), Some(mut roster)) = (script, arc_script, campaign) else {
         return;
     };
-    if progress.campaign.is_some_and(|owner| owner != campaign.id) {
+    let Some(cult) = cult_arc(&roster) else {
+        return;
+    };
+    let (cult_id, plot, resolved) = (cult.id, cult.plot, cult.outcome.is_some());
+    if progress.campaign.is_some_and(|owner| owner != cult_id) {
         *progress = CultProgress::default();
     }
-    progress.campaign = Some(campaign.id);
+    progress.campaign = Some(cult_id);
     if progress.finale_started {
-        campaign.plot = campaign.plot.max(arc_script.showdown_at);
+        // Written only when it moves: every campaign change is broadcast.
+        if plot < arc_script.showdown_at {
+            if let Some(cult) = roster.active_by_id_mut(cult_id) {
+                cult.plot = arc_script.showdown_at;
+            }
+        }
         return;
     }
-    if progress.next_stage >= script.stages.len() || campaign.outcome.is_some() {
+    if progress.next_stage >= script.stages.len() || resolved {
         return;
     }
     if progress.wave_remaining <= 0.0 {
@@ -715,13 +723,16 @@ fn advance_ritual_clock(
         }
     }
     let stage_index = progress.next_stage;
+    let Some(cult) = roster.active_by_id_mut(cult_id) else {
+        return;
+    };
     activate_stage(
         &mut commands,
         &db,
         &spots,
         &script,
         stage_index,
-        &mut campaign,
+        cult,
         &mut progress,
         &mut radio,
         false,
@@ -748,8 +759,13 @@ fn tick_wave_clock(remaining: &mut f32, delta_seconds: f32, accepting_orders: bo
     *remaining <= 0.0
 }
 
-fn enough_wards(campaign: &crate::arc::Campaign) -> bool {
+fn enough_wards(campaign: &crate::arc::CampaignArc) -> bool {
     campaign.resolved_objectives() >= FINALE_WARDS
+}
+
+/// The Cult's arc on the roster, if it holds one.
+fn cult_arc(campaign: &crate::arc::Campaign) -> Option<&crate::arc::CampaignArc> {
+    campaign.active_by_antag(crate::arc::AntagId::Cult)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -793,11 +809,15 @@ fn generate_cult_visit(
         return;
     };
 
-    let Some(mut context) = intake.admit(
+    // The Cult arc this progress belongs to (`advance_ritual_clock` sets it).
+    let Some(cult_id) = progress.campaign else {
+        return;
+    };
+    let Some(mut context) = intake.admit_for(
         crate::order_intake::RequestSource::Cult,
         &script.name,
         &mut spawner.timer,
-        true,
+        cult_id,
     ) else {
         return;
     };
@@ -845,7 +865,7 @@ fn handle_cult_resolution(
     mut progress: ResMut<CultProgress>,
     mut radio: ResMut<RadioLog>,
 ) {
-    let (Some(script), Some(db), Some(spots), Some(arc_script), Some(mut campaign)) =
+    let (Some(script), Some(db), Some(spots), Some(arc_script), Some(mut roster)) =
         (script, db, spots, arc_script, campaign)
     else {
         resolved.clear();
@@ -859,6 +879,9 @@ fn handle_cult_resolution(
         if progress.offered_stage != Some(stage_index) || !report.outcome.is_good() {
             continue;
         }
+        let Some(cult) = roster.active_by_antag_mut(crate::arc::AntagId::Cult) else {
+            continue;
+        };
         bank_sacrament(&db, &script, stage_index, &mut progress);
         activate_stage(
             &mut commands,
@@ -866,7 +889,7 @@ fn handle_cult_resolution(
             &spots,
             &script,
             stage_index,
-            &mut campaign,
+            cult,
             &mut progress,
             &mut radio,
             true,
@@ -882,7 +905,7 @@ fn activate_stage(
     spots: &CrisisSpots,
     script: &CultScript,
     stage_index: usize,
-    campaign: &mut crate::arc::Campaign,
+    campaign: &mut crate::arc::CampaignArc,
     progress: &mut CultProgress,
     radio: &mut RadioLog,
     reward: bool,
@@ -928,7 +951,7 @@ fn spawn_stage_consequences(
     script: &CultScript,
     stage: &CultStageDef,
     stage_index: usize,
-    campaign: &mut crate::arc::Campaign,
+    campaign: &mut crate::arc::CampaignArc,
     reward: bool,
 ) {
     let base = script.stage_ward_base(stage_index);
@@ -1000,15 +1023,18 @@ fn handle_counter_support(
     mut support: MessageReader<crate::arc::CounterSupportApplied>,
     mut radio: ResMut<RadioLog>,
 ) {
-    let (Some(script), Some(mut campaign)) = (script, campaign) else {
+    let (Some(script), Some(mut roster)) = (script, campaign) else {
         support.clear();
         return;
     };
     for applied in support.read() {
-        if applied.antag != crate::arc::AntagId::Cult || applied.campaign != campaign.id {
+        if applied.antag != crate::arc::AntagId::Cult {
             continue;
         }
-        if reveal_next_objective(&db, &script, &mut campaign, &mut radio) {
+        let Some(campaign) = roster.active_by_id_mut(applied.campaign) else {
+            continue;
+        };
+        if reveal_next_objective(&db, &script, campaign, &mut radio) {
             continue;
         }
         // No sign left to read: the department's report names a person instead.
@@ -1016,7 +1042,7 @@ fn handle_counter_support(
             let line = format!(
                 "The department's report keeps coming back to one name: {named}. They have been seen at the Chapel at odd hours."
             );
-            expose(&mut ledger, &mut campaign, &mut radio, &named, line);
+            expose(&mut ledger, campaign, &mut radio, &named, line);
             continue;
         }
         progress.banked_intel += 1;
@@ -1034,7 +1060,7 @@ fn handle_counter_support(
 fn reveal_next_objective(
     db: &ChemDb,
     script: &CultScript,
-    campaign: &mut crate::arc::Campaign,
+    campaign: &mut crate::arc::CampaignArc,
     radio: &mut RadioLog,
 ) -> bool {
     let active = campaign.objectives.len();
@@ -1100,7 +1126,7 @@ fn spawn_stage_guard(
     spots: &CrisisSpots,
     guard: &CultGuardDef,
     ward_index: usize,
-    campaign: &crate::arc::Campaign,
+    campaign: &crate::arc::CampaignArc,
 ) {
     if campaign.objectives.get(ward_index) == Some(&true) {
         return;
@@ -1243,10 +1269,13 @@ fn credit_defeated_guards(
         if !body.0.collapsed {
             continue;
         }
-        if !campaign.resolve_objective(index) {
+        let Some(cult) = campaign.active_by_antag_mut(crate::arc::AntagId::Cult) else {
+            continue;
+        };
+        if !cult.resolve_objective(index) {
             continue;
         }
-        crate::arc::nudge_plot(campaign, WARD_RELIEF);
+        crate::arc::nudge_plot(cult, WARD_RELIEF);
         commands.entity(entity).despawn();
         radio.push(
             RadioEntry::new(
@@ -1271,14 +1300,17 @@ fn expose_finale(
     live: Option<Res<crate::showdown::Showdown>>,
     mut radio: ResMut<RadioLog>,
 ) {
-    let (Some(script), Some(arc_script), Some(campaign)) = (script, arc_script, campaign) else {
+    let (Some(script), Some(arc_script), Some(roster)) = (script, arc_script, campaign) else {
+        return;
+    };
+    let Some(campaign) = cult_arc(&roster) else {
         return;
     };
     if campaign.outcome.is_some()
         || progress.finale_started
         || live.is_some()
         || !focuses.is_empty()
-        || !enough_wards(&campaign)
+        || !enough_wards(campaign)
         || campaign.plot >= arc_script.showdown_at
     {
         return;
@@ -1325,14 +1357,15 @@ fn start_finale(
         return;
     };
     for request in requests.read() {
-        if !focuses.contains(request.target) || !enough_wards(campaign) {
+        if !focuses.contains(request.target) || !cult_arc(campaign).is_some_and(enough_wards) {
             continue;
         }
+        let Some(cult) = campaign.active_by_antag_mut(crate::arc::AntagId::Cult) else {
+            continue;
+        };
         progress.finale_started = true;
-        campaign.plot = campaign.plot.max(arc_script.showdown_at);
-        showdown.write(crate::showdown::RequestShowdown {
-            campaign: campaign.id,
-        });
+        cult.plot = cult.plot.max(arc_script.showdown_at);
+        showdown.write(crate::showdown::RequestShowdown { campaign: cult.id });
         commands.entity(request.target).despawn();
         break;
     }
@@ -1414,14 +1447,17 @@ fn handle_incident_delivery(
             );
             continue;
         }
-        if !campaign.resolve_objective(anchor.index) {
+        let Some(cult) = campaign.active_by_antag_mut(crate::arc::AntagId::Cult) else {
+            continue;
+        };
+        if !cult.resolve_objective(anchor.index) {
             continue;
         }
         if anchor.index == CultScript::altar_ward_index() {
             // The altar is where the sacrament is kept.
             progress.sacrament.clear();
         }
-        crate::arc::nudge_plot(campaign, WARD_RELIEF);
+        crate::arc::nudge_plot(cult, WARD_RELIEF);
         commands.entity(container_entity).despawn();
         commands.entity(request.target).despawn();
         radio.push(
@@ -1461,7 +1497,10 @@ fn arm_hold_breaker(
     campaign: Option<Res<crate::arc::Campaign>>,
     current: Option<Res<crate::allegiance::HoldBreaker>>,
 ) {
-    let (Some(script), Some(campaign)) = (script, campaign) else {
+    let (Some(script), Some(roster)) = (script, campaign) else {
+        return;
+    };
+    let Some(campaign) = cult_arc(&roster) else {
         return;
     };
     if current.is_some_and(|breaker| breaker.campaign == campaign.id) {
@@ -1508,7 +1547,10 @@ fn seed_converts(
     mut ledger: ResMut<crate::allegiance::AllegianceLedger>,
     crew: Seedable,
 ) {
-    let (Some(script), Some(campaign)) = (script, campaign) else {
+    let (Some(script), Some(roster)) = (script, campaign) else {
+        return;
+    };
+    let Some(campaign) = cult_arc(&roster) else {
         return;
     };
     if campaign.outcome.is_some() || progress.finale_started {
@@ -1554,7 +1596,7 @@ fn seed_converts(
 /// board lists it, and the station hears it once.
 fn expose(
     ledger: &mut crate::allegiance::AllegianceLedger,
-    campaign: &mut crate::arc::Campaign,
+    campaign: &mut crate::arc::CampaignArc,
     radio: &mut RadioLog,
     name: &str,
     line: String,
@@ -1603,7 +1645,10 @@ fn expose_identified_converts(
     crew: Query<&CrewMember>,
     mut radio: ResMut<RadioLog>,
 ) {
-    let (Some(_), Some(mut campaign), Some(incidents)) = (script, campaign, incidents) else {
+    let (Some(_), Some(mut roster), Some(incidents)) = (script, campaign, incidents) else {
+        return;
+    };
+    let Some(cult_id) = cult_arc(&roster).map(|arc| arc.id) else {
         return;
     };
     let named: Vec<String> = incidents
@@ -1613,15 +1658,18 @@ fn expose_identified_converts(
         .map(|member| member.name.clone())
         .filter(|name| {
             ledger
-                .rung(name, crate::arc::AntagId::Cult, campaign.id)
+                .rung(name, crate::arc::AntagId::Cult, cult_id)
                 .is_some()
                 && ledger.get(name).is_some_and(|entry| !entry.exposed)
         })
         .collect();
     for name in named {
+        let Some(cult) = roster.active_by_id_mut(cult_id) else {
+            return;
+        };
         expose(
             &mut ledger,
-            &mut campaign,
+            cult,
             &mut radio,
             &name,
             format!("Security's canvass points at {name}. Several witnesses saw them at the marks."),
@@ -1660,21 +1708,29 @@ fn post_bound_converts(
     guards: Query<(Entity, &Cultist, Has<crate::combat::Pursuit>)>,
     mut radio: ResMut<RadioLog>,
 ) {
-    let (Some(script), Some(mut campaign)) = (script, campaign) else {
+    let (Some(script), Some(mut roster)) = (script, campaign) else {
         return;
     };
-    if campaign.outcome.is_some() || progress.finale_started {
+    let Some(cult_id) = cult_arc(&roster)
+        .filter(|arc| arc.outcome.is_none())
+        .map(|arc| arc.id)
+    else {
+        return;
+    };
+    if progress.finale_started {
         return;
     }
     for stage in 0..progress.next_stage.min(script.stages.len()) {
         let post = script.guard_ward_index(stage);
-        if campaign.objectives.get(post) != Some(&false)
-            || posted_convert(&ledger, campaign.id, post).is_some()
+        if roster
+            .active_by_id(cult_id)
+            .is_none_or(|cult| cult.objectives.get(post) != Some(&false))
+            || posted_convert(&ledger, cult_id, post).is_some()
         {
             continue;
         }
         let Some(name) = ledger
-            .active(crate::arc::AntagId::Cult, campaign.id)
+            .active(crate::arc::AntagId::Cult, cult_id)
             .filter(|(_, entry, rung)| *rung == crate::allegiance::Rung::Bound && entry.post.is_none())
             .map(|(name, _, _)| name.clone())
             .find(|name| crew.iter().any(|member| member.name == *name))
@@ -1697,7 +1753,9 @@ fn post_bound_converts(
             "{} {name} has taken the guard's place. They are not answering to their own name.",
             script.stages[stage].guard.clue
         );
-        expose(&mut ledger, &mut campaign, &mut radio, &name, line);
+        if let Some(cult) = roster.active_by_id_mut(cult_id) {
+            expose(&mut ledger, cult, &mut radio, &name, line);
+        }
     }
 }
 
@@ -1730,7 +1788,10 @@ fn aggro_bound_converts(
     >,
     chemists: Query<(&Transform, &crate::body::Bloodstream), With<Chemist>>,
 ) {
-    let (Some(script), Some(arc_script), Some(campaign)) = (script, arc_script, campaign) else {
+    let (Some(script), Some(arc_script), Some(roster)) = (script, arc_script, campaign) else {
+        return;
+    };
+    let Some(campaign) = cult_arc(&roster) else {
         return;
     };
     let tuning = arc_script.showdown;
@@ -1813,20 +1874,23 @@ fn handle_freed_converts(
     mut freed: MessageReader<crate::allegiance::HoldBroken>,
     mut radio: ResMut<RadioLog>,
 ) {
-    let (Some(script), Some(mut campaign)) = (script, campaign) else {
+    let (Some(script), Some(mut roster)) = (script, campaign) else {
         freed.clear();
         return;
     };
     for broken in freed.read() {
-        if broken.faction != crate::arc::AntagId::Cult || broken.campaign != campaign.id {
+        if broken.faction != crate::arc::AntagId::Cult {
             continue;
         }
+        let Some(campaign) = roster.active_by_id_mut(broken.campaign) else {
+            continue;
+        };
         if let Some(post) = broken.post {
             // A Bound defender on the floor is a guard down, exactly like a
             // synthetic one — minus the despawn: this is a crew member, and
             // Medical will come for them.
             if campaign.resolve_objective(post) {
-                crate::arc::nudge_plot(&mut campaign, WARD_RELIEF);
+                crate::arc::nudge_plot(campaign, WARD_RELIEF);
                 radio.push(
                     RadioEntry::new(
                         crate::radio::RadioChannel::Lab,
@@ -1848,7 +1912,7 @@ fn handle_freed_converts(
                 crate::speech::SpeechTone::Wary,
             );
         }
-        crate::arc::nudge_plot(&mut campaign, script.conversion.break_plot);
+        crate::arc::nudge_plot(campaign, script.conversion.break_plot);
         // Free now; no longer a person of interest.
         campaign.exposed.retain(|name| *name != broken.name);
 
@@ -1858,11 +1922,11 @@ fn handle_freed_converts(
                 "{} is coming out of it. They say {named} has been going to the Chapel too.",
                 broken.name
             );
-            expose(&mut ledger, &mut campaign, &mut radio, &named, line);
+            expose(&mut ledger, campaign, &mut radio, &named, line);
             info!("cult convert freed: {} (was {:?})", broken.name, broken.was);
             continue;
         }
-        let line = if reveal_next_objective(&db, &script, &mut campaign, &mut radio) {
+        let line = if reveal_next_objective(&db, &script, campaign, &mut radio) {
             format!(
                 "{} is coming out of it, and remembers where the others have been working.",
                 broken.name
@@ -1942,11 +2006,15 @@ fn run_rites(
     mut crew: Query<(&CrewMember, &mut crate::body::Bloodstream, &mut Body)>,
     mut radio: ResMut<RadioLog>,
 ) {
-    let (Some(script), Some(mut campaign)) = (script, campaign) else {
+    let (Some(script), Some(mut roster)) = (script, campaign) else {
+        return;
+    };
+    let Some((cult_id, resolved)) = cult_arc(&roster).map(|arc| (arc.id, arc.outcome.is_some()))
+    else {
         return;
     };
     let def = &script.conversion;
-    if campaign.outcome.is_some() || progress.finale_started {
+    if resolved || progress.finale_started {
         if rite.is_some() {
             commands.remove_resource::<RiteOpen>();
         }
@@ -1955,7 +2023,7 @@ fn run_rites(
     let Some(mut rite) = rite else {
         let congregation = ledger.count_at_least(
             crate::arc::AntagId::Cult,
-            campaign.id,
+            cult_id,
             crate::allegiance::Rung::Hidden,
         );
         if congregation < RITE_QUORUM {
@@ -2009,7 +2077,7 @@ fn run_rites(
         ledger.nudge(
             &member.name,
             crate::arc::AntagId::Cult,
-            campaign.id,
+            cult_id,
             def.rite_gain * multiplier,
             caps,
         );
@@ -2032,7 +2100,9 @@ fn run_rites(
         let blood = &mut blood.0;
         blood.receive(&mut dose, chem_sim::Route::Ingested, &mut body.0, &db);
     }
-    crate::arc::nudge_plot(&mut campaign, def.rite_plot);
+    if let Some(cult) = roster.active_by_id_mut(cult_id) {
+        crate::arc::nudge_plot(cult, def.rite_plot);
+    }
     radio.push(
         RadioEntry::new(
             crate::radio::RadioChannel::Lab,
@@ -2398,7 +2468,7 @@ mod tests {
         resolve(&mut app, &name, Outcome::Success);
 
         assert_eq!(
-            app.world().resource::<crate::arc::Campaign>().plot,
+            app.world().resource::<crate::arc::Campaign>().sole().plot,
             WAVE_PLOT + per_aid,
             "the ritual advancing is the Cult advancing — otherwise the whole \
              authored chain could run with the plot meter untouched"
@@ -2412,7 +2482,10 @@ mod tests {
 
         resolve(&mut app, &name, Outcome::Wrong);
 
-        assert_eq!(app.world().resource::<crate::arc::Campaign>().plot, 0);
+        assert_eq!(
+            app.world().resource::<crate::arc::Campaign>().sole().plot,
+            0
+        );
         assert_eq!(app.world().resource::<CultProgress>().next_stage, 0);
     }
 
@@ -2446,6 +2519,7 @@ mod tests {
         assert_eq!(
             app.world()
                 .resource::<crate::arc::Campaign>()
+                .sole()
                 .objectives,
             // Index 0 is the altar's reserved slot — see
             // `CultScript::stage_ward_base` — resized-into alongside stage
@@ -2480,6 +2554,7 @@ mod tests {
         assert_eq!(
             app.world()
                 .resource::<crate::arc::Campaign>()
+                .sole()
                 .objectives,
             vec![false, false, false, false],
             "the skipped flag stays unresolved so a later session can restore it"
@@ -2521,7 +2596,7 @@ mod tests {
         // shipped content's. The guard slot of the last stage is always the
         // highest index in the whole scheme.
         let vector_len = content.guard_ward_index(content.stages.len() - 1) + 1;
-        campaign.objectives = vec![false; vector_len];
+        campaign.sole_mut().objectives = vec![false; vector_len];
 
         let mut app = App::new();
         app.insert_resource(threat::Authored(content))
@@ -2603,10 +2678,10 @@ mod tests {
     fn five_direct_interventions_expose_the_finale_but_four_do_not() {
         let mut campaign =
             crate::arc::Campaign::new(crate::arc::AntagId::Cult, crate::arc::Mode::Chemist, 4);
-        campaign.objectives = vec![true; FINALE_WARDS - 1];
-        assert!(!enough_wards(&campaign));
-        campaign.objectives.push(true);
-        assert!(enough_wards(&campaign));
+        campaign.sole_mut().objectives = vec![true; FINALE_WARDS - 1];
+        assert!(!enough_wards(campaign.sole()));
+        campaign.sole_mut().objectives.push(true);
+        assert!(enough_wards(campaign.sole()));
     }
 
     #[test]
@@ -2615,23 +2690,23 @@ mod tests {
         let script = script();
         let mut campaign =
             crate::arc::Campaign::new(crate::arc::AntagId::Cult, crate::arc::Mode::Chemist, 4);
-        campaign.objectives = vec![false, false, false];
+        campaign.sole_mut().objectives = vec![false, false, false];
         let mut radio = RadioLog::default();
 
         assert!(reveal_next_objective(
             &db,
             &script,
-            &mut campaign,
+            campaign.sole_mut(),
             &mut radio
         ));
-        assert_eq!(campaign.objective_intel, vec![true, false, false]);
+        assert_eq!(campaign.sole().objective_intel, vec![true, false, false]);
         assert!(reveal_next_objective(
             &db,
             &script,
-            &mut campaign,
+            campaign.sole_mut(),
             &mut radio
         ));
-        assert_eq!(campaign.objective_intel, vec![true, true, false]);
+        assert_eq!(campaign.sole().objective_intel, vec![true, true, false]);
     }
 
     // -- guards and the altar -----------------------------------------------
@@ -2687,6 +2762,7 @@ mod tests {
         assert_eq!(
             app.world()
                 .resource::<crate::arc::Campaign>()
+                .sole()
                 .objectives
                 .get(guard_index),
             Some(&false),
@@ -2701,6 +2777,7 @@ mod tests {
         let index = app.world().resource::<Script>().0.guard_ward_index(0);
         app.world_mut()
             .resource_mut::<crate::arc::Campaign>()
+            .sole_mut()
             .objectives = vec![false; index + 1];
         let entity = app
             .world_mut()
@@ -2719,6 +2796,7 @@ mod tests {
         assert!(
             app.world()
                 .resource::<crate::arc::Campaign>()
+                .sole()
                 .objectives[index]
         );
         assert_eq!(
@@ -2892,6 +2970,7 @@ mod tests {
         assert!(
             app.world()
                 .resource::<crate::arc::Campaign>()
+                .sole()
                 .objectives[altar_index],
             "a properly-dosed altar should credit its ward exactly like any other incident"
         );
@@ -2962,7 +3041,7 @@ mod tests {
     }
 
     fn members(app: &App) -> Vec<String> {
-        let campaign = app.world().resource::<crate::arc::Campaign>().id;
+        let campaign = app.world().resource::<crate::arc::Campaign>().sole().id;
         app.world()
             .resource::<crate::allegiance::AllegianceLedger>()
             .active(crate::arc::AntagId::Cult, campaign)
@@ -3013,7 +3092,7 @@ mod tests {
     }
 
     fn turn(app: &mut App, name: &str, devotion: f32) {
-        let campaign = app.world().resource::<crate::arc::Campaign>().id;
+        let campaign = app.world().resource::<crate::arc::Campaign>().sole().id;
         app.world_mut()
             .resource_mut::<crate::allegiance::AllegianceLedger>()
             .nudge(
@@ -3070,7 +3149,7 @@ mod tests {
             .resource_mut::<RiteOpen>()
             .attendees
             .extend(["Ada".to_string(), "Bo".to_string()]);
-        let plot = app.world().resource::<crate::arc::Campaign>().plot;
+        let plot = app.world().resource::<crate::arc::Campaign>().sole().plot;
         let seconds = script().conversion.rite_seconds;
         tick(&mut app, seconds + 0.1);
 
@@ -3080,7 +3159,7 @@ mod tests {
         assert!((devotion(&app, "Bo") - (0.3 + gain)).abs() < 1e-4);
         assert!((devotion(&app, "Cy") - 0.3).abs() < 1e-4, "absent is absent");
         assert_eq!(
-            app.world().resource::<crate::arc::Campaign>().plot,
+            app.world().resource::<crate::arc::Campaign>().sole().plot,
             plot + script().conversion.rite_plot
         );
     }
@@ -3095,10 +3174,13 @@ mod tests {
             .resource_mut::<RiteOpen>()
             .attendees
             .push("Ada".to_string());
-        let plot = app.world().resource::<crate::arc::Campaign>().plot;
+        let plot = app.world().resource::<crate::arc::Campaign>().sole().plot;
         tick(&mut app, script().conversion.rite_seconds + 0.1);
         assert!((devotion(&app, "Ada") - 0.3).abs() < 1e-4);
-        assert_eq!(app.world().resource::<crate::arc::Campaign>().plot, plot);
+        assert_eq!(
+            app.world().resource::<crate::arc::Campaign>().sole().plot,
+            plot
+        );
     }
 
     #[test]
@@ -3160,6 +3242,7 @@ mod tests {
         app.world_mut().resource_mut::<CultProgress>().seeded = 1;
         app.world_mut()
             .resource_mut::<crate::arc::Campaign>()
+            .sole_mut()
             .reserve_objectives(post + 1);
         let guard = app
             .world_mut()
@@ -3188,7 +3271,10 @@ mod tests {
         let ledger = app.world().resource::<crate::allegiance::AllegianceLedger>();
         assert_eq!(ledger.get("Miner Sato").unwrap().post, Some(post));
         assert_eq!(
-            app.world().resource::<crate::arc::Campaign>().exposed,
+            app.world()
+                .resource::<crate::arc::Campaign>()
+                .sole()
+                .exposed,
             vec!["Miner Sato".to_string()],
             "the chemist can see who it is"
         );
@@ -3211,7 +3297,7 @@ mod tests {
         let (mut app, _, post) = posting_app();
         let sato = resident(&mut app, "Miner Sato");
         turn(&mut app, "Miner Sato", 0.95);
-        let campaign = app.world().resource::<crate::arc::Campaign>().id;
+        let campaign = app.world().resource::<crate::arc::Campaign>().sole().id;
         app.world_mut()
             .write_message(crate::allegiance::HoldBroken {
                 name: "Miner Sato".to_string(),
@@ -3223,7 +3309,11 @@ mod tests {
             });
         app.update();
         assert_eq!(
-            app.world().resource::<crate::arc::Campaign>().objectives.get(post),
+            app.world()
+                .resource::<crate::arc::Campaign>()
+                .sole()
+                .objectives
+                .get(post),
             Some(&true)
         );
         assert!(
@@ -3285,7 +3375,7 @@ mod tests {
         app.add_message::<crate::arc::CounterSupportApplied>()
             .add_systems(Update, handle_counter_support);
         turn(&mut app, "Miner Sato", 0.3);
-        let campaign = app.world().resource::<crate::arc::Campaign>().id;
+        let campaign = app.world().resource::<crate::arc::Campaign>().sole().id;
         app.world_mut()
             .write_message(crate::arc::CounterSupportApplied {
                 campaign,
@@ -3294,7 +3384,10 @@ mod tests {
             });
         app.update();
         assert_eq!(
-            app.world().resource::<crate::arc::Campaign>().exposed,
+            app.world()
+                .resource::<crate::arc::Campaign>()
+                .sole()
+                .exposed,
             vec!["Miner Sato".to_string()]
         );
         assert_eq!(app.world().resource::<CultProgress>().banked_intel, 0);
@@ -3330,7 +3423,10 @@ mod tests {
         app.update();
         app.update();
         assert_eq!(
-            app.world().resource::<crate::arc::Campaign>().exposed,
+            app.world()
+                .resource::<crate::arc::Campaign>()
+                .sole()
+                .exposed,
             vec!["Miner Sato".to_string()],
             "a wrongly named bystander is not a convert, and is left alone"
         );
@@ -3340,7 +3436,7 @@ mod tests {
     fn a_freed_convert_gives_up_the_deepest_hidden_name() {
         let mut app = conversion_app();
         let freed = resident(&mut app, "Chef Dubois");
-        let campaign = app.world().resource::<crate::arc::Campaign>().id;
+        let campaign = app.world().resource::<crate::arc::Campaign>().sole().id;
         {
             let mut ledger = app
                 .world_mut()
@@ -3352,7 +3448,10 @@ mod tests {
             ledger.nudge("Steward Amari", crate::arc::AntagId::Cult, campaign, 0.3, caps);
             ledger.nudge("Miner Sato", crate::arc::AntagId::Cult, campaign, 0.7, caps);
         }
-        app.world_mut().resource_mut::<crate::arc::Campaign>().plot = 40;
+        app.world_mut()
+            .resource_mut::<crate::arc::Campaign>()
+            .sole_mut()
+            .plot = 40;
         app.world_mut()
             .write_message(crate::allegiance::HoldBroken {
                 name: "Chef Dubois".to_string(),
@@ -3368,7 +3467,7 @@ mod tests {
         assert!(ledger.get("Miner Sato").unwrap().exposed);
         assert!(!ledger.get("Steward Amari").unwrap().exposed);
         assert_eq!(
-            app.world().resource::<crate::arc::Campaign>().plot,
+            app.world().resource::<crate::arc::Campaign>().sole().plot,
             40 + script().conversion.break_plot
         );
         assert!(app

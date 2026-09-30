@@ -1448,6 +1448,41 @@ fn maintenance_cross_has_visible_lower_floors_and_four_twelve_step_descents() {
 }
 
 #[test]
+fn blob_stair_paint_lies_on_the_real_step_tops() {
+    // `blob::STAIRS` restates the four flights so Blob trails can climb them;
+    // every painted tread must sit exactly on a step brush's top, spanning it.
+    let world = parse().into_iter().next().expect("worldspawn");
+    let steps: Vec<(Bounds, f32)> = world
+        .brushes
+        .iter()
+        .filter(|brush| {
+            let (min_y, max_y) = vertical_span(brush);
+            ((max_y - min_y) - 0.3).abs() < 0.001 && max_y <= 0.001
+        })
+        .map(|brush| (footprint(brush), vertical_span(brush).1))
+        .collect();
+    for (flight, treads) in crate::blob::stair_treads().into_iter().enumerate() {
+        assert_eq!(treads.len(), 12, "flight {flight}");
+        for (from, to) in treads {
+            let middle = (from + to) * 0.5;
+            let (bounds, top) = steps
+                .iter()
+                .find(|(bounds, _)| bounds.holds(middle))
+                .unwrap_or_else(|| panic!("flight {flight}: no step under {middle}"));
+            assert!(
+                (middle.y - 0.01 - top).abs() < 0.001,
+                "flight {flight} at {middle}"
+            );
+            let depth = (bounds.max_x - bounds.min_x).min(bounds.max_z - bounds.min_z);
+            assert!(
+                (from.distance(to) - depth).abs() < 0.001,
+                "flight {flight} at {middle}"
+            );
+        }
+    }
+}
+
+#[test]
 fn primary_department_doors_open_onto_the_ground_floor_public_loop() {
     let map = parse();
     let main_gallery = Bounds {

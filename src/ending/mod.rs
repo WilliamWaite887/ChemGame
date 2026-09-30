@@ -48,14 +48,18 @@ pub struct FinishedArc {
     /// What the screen draws. Kept after the screen is dismissed — "Keep
     /// playing" hides the ending, it does not un-end the arc.
     showing: Option<Ending>,
-    /// What the last frame saw the outcome to be.
+    /// Reports waiting behind the one on screen, oldest arc first. Two arcs
+    /// can end close together; neither report may overwrite the other, so
+    /// the next one opens once the current one is dismissed.
+    queued: std::collections::VecDeque<Ending>,
+    /// Which arcs the last frame saw resolved.
     ///
-    /// `None` on the **outer** option means this has not looked yet, which is
-    /// deliberately not the same as having looked and found an unresolved arc.
-    /// Without that distinction, loading a save whose campaign already resolved
-    /// would replay its ending on the first frame — and a finished save stays
+    /// `None` means this has not looked yet, which is deliberately not the
+    /// same as having looked and found nothing resolved. Without that
+    /// distinction, loading a save whose campaign already resolved would
+    /// replay its ending on the first frame — and a finished save stays
     /// playable in this game, so that is a real thing players will do.
-    watched: Option<Option<ArcOutcome>>,
+    watched: Option<Vec<crate::arc::CampaignId>>,
 }
 
 /// Everything the ending screen says, flattened.
@@ -149,56 +153,85 @@ fn notice_the_ending(
     mut paused: ResMut<Paused>,
     mut screen: ResMut<PauseScreen>,
 ) {
-    let outcome = campaign.as_deref().and_then(|campaign| campaign.outcome);
+    let resolved: Vec<crate::arc::CampaignId> = campaign
+        .as_deref()
+        .map(|roster| {
+            roster
+                .arcs()
+                .filter(|arc| arc.outcome.is_some())
+                .map(|arc| arc.id)
+                .collect()
+        })
+        .unwrap_or_default();
     // `replace` both records this frame and hands back the last one, so there
     // is no path that reads the old value without writing the new.
-    let Some(previous) = finished.watched.replace(outcome) else {
+    let Some(previous) = finished.watched.replace(resolved.clone()) else {
         // The first look. Whatever it found is the baseline, resolved or not.
         return;
     };
-    if previous.is_some() || outcome.is_none() {
-        return;
-    }
-    // A crew-collapse evacuation (`watch_for_crew_collapse`) may already have
-    // raised the screen this session, on a `Campaign` that only resolved
-    // afterward — once any ending is up, nothing here may overwrite it.
-    if finished.showing.is_some() {
-        return;
+    // Every arc that has just ended, oldest first: two can end in one frame.
+    let mut ended: Vec<_> = resolved
+        .into_iter()
+        .filter(|id| !previous.contains(id))
+        .collect();
+    ended.sort_by_key(|id| id.0);
+
+    // An outcome with no campaign is impossible, and the two assets are
+    // loaded long before an arc can resolve — but a missing one is a reason
+    // to skip the screen, not to panic in front of the player.
+    if let (Some(roster), Some(db), Some(knowledge)) = (campaign, db, knowledge) {
+        let script = script.as_deref().map(|script| &script.0);
+        for id in ended {
+            if let Some(report) = roster
+                .active_by_id(id)
+                .and_then(|arc| report(&roster, arc, script, &shift, &db, &knowledge))
+            {
+                finished.queued.push_back(report);
+            }
+        }
     }
 
-    // Beating an antagonist is announced on the radio and the shift carries
-    // on; only a loss stops for a screen.
-    if campaign
-        .as_deref()
-        .is_some_and(|campaign| campaign.player_won() == Some(true))
-    {
+    // One report at a time: the next waits until this one is dismissed. A
+    // crew-collapse evacuation (`watch_for_crew_collapse`) is final, and no
+    // arc report may replace it.
+    let on_screen = paused.0 && *screen == PauseScreen::Ending;
+    let evacuated = finished.showing.as_ref().is_some_and(|e| e.evacuated);
+    if on_screen || evacuated {
         return;
     }
-    let (Some(campaign), Some(db), Some(knowledge)) = (campaign, db, knowledge) else {
-        // An outcome with no campaign is impossible, and the two assets are
-        // loaded long before an arc can resolve — but a missing one is a
-        // reason to skip the screen, not to panic in front of the player.
+    let Some(next) = finished.queued.pop_front() else {
         return;
     };
+    finished.showing = Some(next);
+    paused.0 = true;
+    *screen = PauseScreen::Ending;
+}
+
+/// The report for one finished arc, or `None` for a win: beating an
+/// antagonist is announced on the radio and the shift carries on; only a
+/// loss stops for a screen.
+fn report(
+    roster: &Campaign,
+    campaign: &crate::arc::CampaignArc,
+    script: Option<&crate::arc::ArcScript>,
+    shift: &Shift,
+    db: &ChemDb,
+    knowledge: &Knowledge,
+) -> Option<Ending> {
+    if campaign.player_won() != Some(false) {
+        return None;
+    }
     // The one rule about what may be named, borrowed rather than re-derived.
-    let Some(headline) = arc_headline(&campaign, script.as_deref().map(|script| &script.0)) else {
-        return;
-    };
-
-    let resolved_outcome = campaign.outcome.expect("checked above");
-    // Arc outcomes are incident reports now. Only station stability reaching
-    // zero is allowed to make a career unloadable.
-    let evacuated = false;
-
-    finished.showing = Some(Ending {
-        outcome: Some(resolved_outcome),
+    let headline = arc_headline(roster, campaign, script)?;
+    Some(Ending {
+        outcome: campaign.outcome,
         name: headline
             .name
             // `arc_headline` names the antagonist for any resolved arc, so this
             // is unreachable; falling back to the short menu label beats an
             // empty sentence if it ever is not.
             .unwrap_or_else(|| campaign.antag.label().to_string()),
-        won: campaign.player_won().unwrap_or(false),
+        won: false,
         countered: headline.countered,
         counter_steps: headline.total,
         shifts: shift.shift_number,
@@ -206,11 +239,10 @@ fn notice_the_ending(
         botched: shift.botched,
         recipes: knowledge.known_count(),
         total_recipes: db.reactions.recipe_count(),
-        evacuated,
-    });
-
-    paused.0 = true;
-    *screen = PauseScreen::Ending;
+        // Arc outcomes are incident reports now. Only station stability
+        // reaching zero is allowed to make a career unloadable.
+        evacuated: false,
+    })
 }
 
 /// Raises the chemist-run ending the moment station stability reaches zero.
@@ -250,7 +282,8 @@ fn watch_for_crew_collapse(
         outcome: None,
         name: campaign
             .as_deref()
-            .map(|c| c.antag.label().to_string())
+            .and_then(|roster| roster.newest())
+            .map(|arc| arc.antag.label().to_string())
             .unwrap_or_else(|| "whoever was really behind it".to_string()),
         won: false,
         countered: 0,
@@ -389,7 +422,7 @@ mod tests {
 
     fn live_campaign() -> Campaign {
         let mut campaign = Campaign::new(AntagId::Cult, Mode::Chemist, 3);
-        campaign.reveal = Reveal::Named;
+        campaign.sole_mut().reveal = Reveal::Named;
         campaign
     }
 
@@ -403,7 +436,10 @@ mod tests {
         let mut app = ending_app(live_campaign());
         assert!(!is_up(&app), "nothing has ended yet");
 
-        app.world_mut().resource_mut::<Campaign>().outcome = Some(ArcOutcome::PlotSucceeded);
+        app.world_mut()
+            .resource_mut::<Campaign>()
+            .sole_mut()
+            .outcome = Some(ArcOutcome::PlotSucceeded);
         app.update();
 
         assert!(is_up(&app));
@@ -420,7 +456,10 @@ mod tests {
             ArcOutcome::StoppedByDepartments,
         ] {
             let mut app = ending_app(live_campaign());
-            app.world_mut().resource_mut::<Campaign>().outcome = Some(outcome);
+            app.world_mut()
+                .resource_mut::<Campaign>()
+                .sole_mut()
+                .outcome = Some(outcome);
             app.update();
 
             assert!(!is_up(&app), "{outcome:?}");
@@ -436,7 +475,7 @@ mod tests {
         // ending again every time you did it would make finishing an arc a
         // reason not to open the save.
         let mut campaign = live_campaign();
-        campaign.outcome = Some(ArcOutcome::PlotSucceeded);
+        campaign.sole_mut().outcome = Some(ArcOutcome::PlotSucceeded);
         let mut app = ending_app(campaign);
 
         app.update();
@@ -449,7 +488,10 @@ mod tests {
     #[test]
     fn keeping_playing_does_not_bring_the_ending_back() {
         let mut app = ending_app(live_campaign());
-        app.world_mut().resource_mut::<Campaign>().outcome = Some(ArcOutcome::PlotSucceeded);
+        app.world_mut()
+            .resource_mut::<Campaign>()
+            .sole_mut()
+            .outcome = Some(ArcOutcome::PlotSucceeded);
         app.update();
         assert!(is_up(&app));
 
@@ -465,12 +507,93 @@ mod tests {
         );
     }
 
+    // -- two arcs --------------------------------------------------------
+
+    fn pair_campaign() -> Campaign {
+        let mut campaign = live_campaign();
+        let mut blob = campaign.sole().clone();
+        blob.id = crate::arc::CampaignId(2);
+        blob.antag = AntagId::Blob;
+        campaign.active.push(blob);
+        campaign
+    }
+
+    fn lose(app: &mut App, antag: AntagId) {
+        app.world_mut()
+            .resource_mut::<Campaign>()
+            .active_by_antag_mut(antag)
+            .unwrap()
+            .outcome = Some(ArcOutcome::PlotSucceeded);
+    }
+
+    fn dismiss(app: &mut App) {
+        app.world_mut().resource_mut::<Paused>().0 = false;
+        *app.world_mut().resource_mut::<PauseScreen>() = PauseScreen::Root;
+        app.update();
+    }
+
+    fn shown_name(app: &App) -> String {
+        let finished = app.world().resource::<FinishedArc>();
+        finished.showing().unwrap().name.clone()
+    }
+
+    #[test]
+    fn two_arcs_lost_in_one_frame_report_one_at_a_time() {
+        let mut app = ending_app(pair_campaign());
+        lose(&mut app, AntagId::Cult);
+        lose(&mut app, AntagId::Blob);
+        app.update();
+        assert!(is_up(&app));
+        let first = shown_name(&app);
+
+        dismiss(&mut app);
+        assert!(is_up(&app), "the second report opens after the first");
+        let second = shown_name(&app);
+        assert_ne!(first, second, "neither report overwrote the other");
+
+        dismiss(&mut app);
+        assert!(!is_up(&app));
+    }
+
+    #[test]
+    fn a_report_arriving_under_another_waits_and_a_later_one_still_shows() {
+        let mut app = ending_app(pair_campaign());
+        lose(&mut app, AntagId::Cult);
+        app.update();
+        let first = shown_name(&app);
+        lose(&mut app, AntagId::Blob);
+        app.update();
+        assert_eq!(shown_name(&app), first, "the open report is not replaced");
+
+        dismiss(&mut app);
+        assert!(is_up(&app));
+        assert_ne!(shown_name(&app), first);
+        assert!(!app.world().resource::<Shift>().evacuated);
+    }
+
+    #[test]
+    fn one_arc_lost_while_the_other_runs_leaves_it_running() {
+        let mut app = ending_app(pair_campaign());
+        lose(&mut app, AntagId::Blob);
+        app.update();
+        assert!(is_up(&app));
+        let roster = app.world().resource::<Campaign>();
+        assert!(roster
+            .active_by_antag(AntagId::Cult)
+            .unwrap()
+            .outcome
+            .is_none());
+    }
+
     // -- evacuation ----------------------------------------------------
 
     #[test]
     fn a_chemist_plot_loss_is_an_incident_report_not_an_evacuation() {
         let mut app = ending_app(live_campaign());
-        app.world_mut().resource_mut::<Campaign>().outcome = Some(ArcOutcome::PlotSucceeded);
+        app.world_mut()
+            .resource_mut::<Campaign>()
+            .sole_mut()
+            .outcome = Some(ArcOutcome::PlotSucceeded);
         app.update();
 
         let shown = app.world().resource::<FinishedArc>().showing().unwrap();
@@ -497,7 +620,7 @@ mod tests {
         assert_eq!(shown.headline(), "EVACUATION");
         assert!(app.world().resource::<Shift>().evacuated);
         assert!(
-            app.world().resource::<Campaign>().outcome.is_none(),
+            app.world().resource::<Campaign>().sole().outcome.is_none(),
             "the arc itself is untouched — this loss path does not resolve it"
         );
     }
@@ -515,7 +638,10 @@ mod tests {
 
         // The arc resolves in a later frame — must not clobber the screen
         // already up.
-        app.world_mut().resource_mut::<Campaign>().outcome = Some(ArcOutcome::StoppedDirectly);
+        app.world_mut()
+            .resource_mut::<Campaign>()
+            .sole_mut()
+            .outcome = Some(ArcOutcome::StoppedDirectly);
         app.update();
 
         assert_eq!(
@@ -550,11 +676,11 @@ mod tests {
         evacuated_ending.evacuated = true;
         let evacuated = FinishedArc {
             showing: Some(evacuated_ending),
-            watched: None,
+            ..default()
         };
         let ordinary = FinishedArc {
             showing: Some(ending(ArcOutcome::StoppedDirectly)),
-            watched: None,
+            ..default()
         };
         let nothing_showing = FinishedArc::default();
 

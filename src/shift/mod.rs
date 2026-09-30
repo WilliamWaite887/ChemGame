@@ -2104,18 +2104,22 @@ fn record_thwarting(
     let Some(mut campaign) = campaign else {
         return;
     };
-    if campaign.thwarting_recorded {
-        return;
+    // Found read-only first: every campaign change is broadcast to guests.
+    let won: Vec<(crate::arc::CampaignId, crate::arc::AntagId)> = campaign
+        .arcs()
+        .filter(|arc| !arc.thwarting_recorded && arc.player_won() == Some(true))
+        .map(|arc| (arc.id, arc.antag))
+        .collect();
+    for (id, antag) in won {
+        crate::saves::record_thwarted(antag);
+        if !thwarted.0.contains(&antag) {
+            thwarted.0.push(antag);
+        }
+        shift.defeated_count += 1;
+        if let Some(arc) = campaign.active_by_id_mut(id) {
+            arc.thwarting_recorded = true;
+        }
     }
-    if campaign.player_won() != Some(true) {
-        return;
-    }
-    crate::saves::record_thwarted(campaign.antag);
-    if !thwarted.0.contains(&campaign.antag) {
-        thwarted.0.push(campaign.antag);
-    }
-    shift.defeated_count += 1;
-    campaign.thwarting_recorded = true;
 }
 
 /// The last career written to disk, so an unchanged one is not rewritten every
@@ -3992,9 +3996,9 @@ mod tests {
     fn a_campaign_survives_a_round_trip_through_the_save_file() {
         let mut campaign =
             crate::arc::Campaign::new(crate::arc::AntagId::Blob, crate::arc::Mode::Chemist, 3);
-        campaign.plot = 62;
-        campaign.reveal = crate::arc::Reveal::Named;
-        campaign.countered = vec![true, false, true];
+        campaign.sole_mut().plot = 62;
+        campaign.sole_mut().reveal = crate::arc::Reveal::Named;
+        campaign.sole_mut().countered = vec![true, false, true];
 
         let save = ProgressSave {
             campaign: Some(campaign.clone()),
@@ -4091,13 +4095,13 @@ mod tests {
         );
 
         let mut suspected = hidden.clone();
-        suspected.reveal = crate::arc::Reveal::Suspected;
+        suspected.sole_mut().reveal = crate::arc::Reveal::Suspected;
         assert!(suspected.menu_standing().is_some());
 
         // A resolved arc is always safe to name, whatever the reveal reached:
         // it is over, and the load list has to be able to say so.
         let mut lost = hidden.clone();
-        lost.outcome = Some(crate::arc::ArcOutcome::PlotSucceeded);
+        lost.sole_mut().outcome = Some(crate::arc::ArcOutcome::PlotSucceeded);
         assert_eq!(
             lost.menu_standing(),
             Some((crate::arc::AntagId::Cult, Some(false)))

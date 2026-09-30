@@ -1109,7 +1109,7 @@ mod tests {
         );
         assert_eq!(
             pending.context.campaign,
-            Some(app.world().resource::<crate::arc::Campaign>().id)
+            Some(app.world().resource::<crate::arc::Campaign>().sole().id)
         );
     }
 

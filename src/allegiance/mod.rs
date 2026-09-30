@@ -317,15 +317,13 @@ pub fn follow_live_campaign(
     if !campaign.is_changed() {
         return;
     }
-    let (live, over) = (campaign.id, campaign.outcome.is_some());
-    if ledger
-        .members
-        .values()
-        .any(|entry| entry.campaign != live || over)
-    {
-        ledger
-            .members
-            .retain(|_, entry| entry.campaign == live && !over);
+    let live = |id| {
+        campaign
+            .active_by_id(id)
+            .is_some_and(|arc| arc.outcome.is_none())
+    };
+    if ledger.members.values().any(|entry| !live(entry.campaign)) {
+        ledger.members.retain(|_, entry| live(entry.campaign));
     }
 }
 
@@ -425,7 +423,7 @@ mod tests {
     fn only_the_live_unresolved_campaign_keeps_members() {
         let mut app = App::new();
         let campaign = crate::arc::Campaign::new(CULT, crate::arc::Mode::Chemist, 0);
-        let live = campaign.id;
+        let live = campaign.sole().id;
         let mut ledger = AllegianceLedger::default();
         ledger.nudge("Ada", CULT, live, 0.3, ROOMY);
         ledger.nudge("Bo", CULT, CampaignId(live.0 + 1), 0.3, ROOMY);
@@ -448,6 +446,7 @@ mod tests {
 
         app.world_mut()
             .resource_mut::<crate::arc::Campaign>()
+            .sole_mut()
             .outcome = Some(crate::arc::ArcOutcome::StoppedDirectly);
         app.update();
         assert!(
