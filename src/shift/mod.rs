@@ -998,6 +998,15 @@ fn handle_requisition(
         let already_present = catalog
             .as_deref()
             .is_some_and(|catalog| produce::courier_present(catalog.courier_name(), &present_crew));
+        // The trust boundary for a locked favor: the board greys it out, but
+        // a stale or hand-crafted request must still buy nothing.
+        if station
+            .config
+            .requisition_unlocks_at(request.kind)
+            .is_some_and(|at| knowledge.known_count() < at)
+        {
+            continue;
+        }
         if !apply_requisition(
             &mut commands,
             &mut shift,
@@ -2951,6 +2960,14 @@ mod tests {
         (app, board)
     }
 
+    /// Writes every recipe into the book, so milestone-gated favors are on
+    /// the board for a test about what they do rather than when they unlock.
+    fn unlock_book(app: &mut App) {
+        app.world_mut()
+            .resource_mut::<Knowledge>()
+            .unlock_all(&chemistry());
+    }
+
     /// The individual-NPC sibling of [`with_standing`].
     fn with_npc_standing(name: &str, standing: i32) -> (App, Entity) {
         let mut app = shift_app();
@@ -3109,6 +3126,12 @@ mod tests {
         let (mut app, board) = with_standing(Department::Engineering, 10);
         let before = app.world().resource::<Knowledge>().research_points;
 
+        // Milestone-gated: a fresh book cannot buy it, however good standing is.
+        requisition(&mut app, board, RequisitionKind::ResearchGrant);
+        assert_eq!(app.world().resource::<Knowledge>().research_points, before);
+        assert_eq!(app.world().resource::<Shift>().standing(Department::Engineering), 10);
+
+        unlock_book(&mut app);
         requisition(&mut app, board, RequisitionKind::ResearchGrant);
 
         assert_eq!(
@@ -3153,6 +3176,7 @@ mod tests {
     #[test]
     fn a_department_requisition_records_its_full_cost_as_debt() {
         let (mut app, board) = with_standing(Department::Engineering, 1);
+        unlock_book(&mut app);
         let before = app.world().resource::<Knowledge>().research_points;
         requisition(&mut app, board, RequisitionKind::ResearchGrant);
 
@@ -3265,6 +3289,7 @@ mod tests {
         ];
         for (kind, department, field) in cases {
             let (mut app, board) = with_standing(department, 20);
+            unlock_book(&mut app);
             requisition(&mut app, board, kind);
             requisition(&mut app, board, kind);
             assert_eq!(

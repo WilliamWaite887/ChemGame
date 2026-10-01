@@ -140,7 +140,65 @@ pub struct OrderConfig {
     /// What the station expects, briefed periodically over the radio.
     #[serde(default)]
     pub forecasts: Vec<ForecastDef>,
+    /// What the career earns for widening its recipe book, in ascending
+    /// `recipes_known` order. See [`MilestoneDef`].
+    #[serde(default)]
+    pub milestones: Vec<MilestoneDef>,
     pub requests: Vec<RequestDef>,
+}
+
+/// One rung of the discovery ladder.
+///
+/// Paid the moment a discovery brings the book to exactly `recipes_known`
+/// (`knowledge::learn_from_experiments`), which is why nothing needs saving:
+/// each discovery raises the count by one, a reload never discovers anything,
+/// and a save already past a rung simply never crosses it again. `unlocks`
+/// is the opposite — a standing gate, read live against the current count.
+#[derive(Deserialize, Clone, Debug)]
+pub struct MilestoneDef {
+    pub recipes_known: usize,
+    #[serde(default)]
+    pub research: u32,
+    /// One free ChemMaster recalibration, if one is left to give.
+    #[serde(default)]
+    pub recalibration: bool,
+    /// Requisitions that stay off the favors board until this rung.
+    #[serde(default)]
+    pub unlocks: Vec<crate::shift::RequisitionKind>,
+    pub radio: String,
+}
+
+impl MilestoneDef {
+    /// What this rung pays, as a short phrase for the book.
+    pub fn summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.research > 0 {
+            parts.push(format!("{} research", self.research));
+        }
+        if self.recalibration {
+            parts.push("a free ChemMaster recalibration".into());
+        }
+        parts.extend(self.unlocks.iter().map(|kind| kind.label().to_string()));
+        parts.join(", ")
+    }
+}
+
+impl OrderConfig {
+    /// The recipe count a requisition waits for, or `None` if it is always
+    /// on the board.
+    pub fn requisition_unlocks_at(&self, kind: crate::shift::RequisitionKind) -> Option<usize> {
+        self.milestones
+            .iter()
+            .find(|milestone| milestone.unlocks.contains(&kind))
+            .map(|milestone| milestone.recipes_known)
+    }
+
+    /// The next rung above `known`, for the book's progress line.
+    pub fn next_milestone(&self, known: usize) -> Option<&MilestoneDef> {
+        self.milestones
+            .iter()
+            .find(|milestone| milestone.recipes_known > known)
+    }
 }
 
 fn default_forecast_seconds() -> (f32, f32) {
@@ -574,9 +632,20 @@ pub struct OrderUse {
     pub use_destination: Vec3,
     pub route: Route,
     pub dose: Units,
+    /// The potency this patient's case actually calls for. A weaker member of
+    /// the category still counts as a delivery, but only as a stopgap — see
+    /// [`STOPGAP_STANDING`]. Zero asks for nothing in particular.
+    pub wanted_potency: u32,
 }
 
 impl OrderUse {
+    pub fn wanting_potency(self, wanted_potency: u32) -> Self {
+        Self {
+            wanted_potency,
+            ..self
+        }
+    }
+
     pub fn medical(
         beneficiary: Entity,
         source: Option<Entity>,
@@ -590,6 +659,7 @@ impl OrderUse {
             use_destination,
             route,
             dose,
+            wanted_potency: 0,
         }
     }
 }
@@ -2295,6 +2365,10 @@ pub(crate) fn handle_delivery(
     }
 }
 
+/// On top of a plain weakest-medicine success: a stopgap earns a point less
+/// than a proper treatment, and never goes negative on a fresh hand-off.
+pub const STOPGAP_STANDING: i32 = -1;
+
 /// What being caught out costs, with the person who caught you.
 ///
 /// Individual rather than department-wide: they watched you try it. Deep
@@ -2515,6 +2589,12 @@ fn complete_delivery(
     // `OrderResolved` this just wrote. Every other case — including a
     // declined illicit order — falls through to the ordinary path below,
     // unchanged.
+    // Right kind of medicine, too weak for how badly this patient is hurt. It
+    // still helps, so it still counts; it just forfeits the quality bonus and
+    // a point besides, and Medical says so without naming the cure.
+    let stopgap = outcome.is_good()
+        && !is_named(order, kind)
+        && use_plan.is_some_and(|plan| potency < plan.wanted_potency);
     if !(kind.is_illicit() && outcome.is_good()) {
         adjust_for_role(
             shift,
@@ -2522,9 +2602,26 @@ fn complete_delivery(
             outcome,
             order.waited,
             order.patience,
-            potency,
+            if stopgap { 1 } else { potency },
             instability,
         );
+        if stopgap {
+            if let Some(department) = Department::from_role(&member.role) {
+                shift.adjust(department, STOPGAP_STANDING);
+            }
+            let line = format!(
+                "It'll hold them, but a case this bad needed something stronger than {}.",
+                matched.map_or("that", |id| db.reagents.get(id).name.as_str())
+            );
+            commands.queue(move |world: &mut World| {
+                if let Some(mut radio) = world.get_resource_mut::<crate::radio::RadioLog>() {
+                    radio.push(crate::radio::RadioEntry::new(
+                        crate::radio::RadioChannel::Medical,
+                        line,
+                    ));
+                }
+            });
+        }
     }
 
     info!(
@@ -3314,11 +3411,11 @@ const VIAL_SPACING: f32 = 0.24;
 
 /// How many lanes there are before the layout gives up and stacks.
 ///
-/// The lobby's east wall is at x = 7.5 and the drop starts at
-/// `COUNTER_SPOT.x` (4.0), so twelve lanes at [`VIAL_SPACING`] stay well
-/// inside the room. Lanes run **east**, away from the glassware crate, which
-/// `restock::CRATE_X_OFFSET` puts to the west.
-const VIAL_LANES: usize = 12;
+/// The drop is the middle of a 3.4 m counter set into a wall, so eight lanes
+/// at [`VIAL_SPACING`] (1.68 m) are as far as it goes before the next vial
+/// lands in the wall beyond the hatch. Lanes run **east**, away from the
+/// glassware crate, which `restock::CRATE_X_OFFSET` puts to the west.
+const VIAL_LANES: usize = 8;
 
 /// How close in z something has to be to count as sitting at the drop rather
 /// than somewhere else in the lab entirely.
@@ -5131,13 +5228,14 @@ mod tests {
             taken.push(free_vial_lane(&taken));
         }
 
-        let lobby = &crate::lab::ROOMS[crate::lab::LOBBY];
+        // The hatch's counter is 3.4 m wide and set into a wall: past its end
+        // is wall, not floor.
+        let counter_end = COUNTER_SPOT.x + 1.7;
         for spot in &taken {
             assert!(
-                spot.x < lobby.max_x,
-                "lane at {} reaches past the lobby's east wall at {}",
+                spot.x <= counter_end,
+                "lane at {} runs off the hatch counter, which ends at {counter_end}",
                 spot.x,
-                lobby.max_x
             );
         }
         // Overlapping is bad; spawning outside the room is worse.

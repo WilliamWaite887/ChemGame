@@ -24,10 +24,10 @@ use crate::shift::{crate_contents, restock_order};
 use crate::AppState;
 
 /// Gap between pieces laid out on the counter.
-const ITEM_SPACING: f32 = 0.3;
+const ITEM_SPACING: f32 = 0.24;
 /// Kept clear of the sample-vial drop at x = `COUNTER_SPOT.x`, so a crate never
-/// lands inside a vial.
-const CRATE_X_OFFSET: f32 = -1.05;
+/// lands inside a vial, and inside the half of the counter west of it.
+const CRATE_X_OFFSET: f32 = -0.9;
 
 /// How often the lab's glassware deficit is rechecked.
 ///
@@ -291,7 +291,9 @@ fn unload_glassware(
             .cloned()
             .unwrap_or_default()
             .station(DeliveryLane::Public);
-        let across = station.transform.rotation * Vec3::X;
+        // The same "across" the vial lanes use (`orders::free_vial_lane_at`),
+        // so a negative offset really is the other side of the drop from them.
+        let across = -(station.transform.rotation * Vec3::X);
         let span = (delivery.total() as f32 - 1.0) * ITEM_SPACING;
         for (index, kind) in kinds.enumerate() {
             let offset = CRATE_X_OFFSET - span * 0.5 + index as f32 * ITEM_SPACING;
@@ -574,6 +576,12 @@ mod tests {
         assert!(
             nearest < -0.15,
             "the crate reaches to {nearest} of the vial drop"
+        );
+        // And it stays on the hatch's 3.4 m counter: past the end is wall.
+        let farthest = CRATE_X_OFFSET - span * 0.5;
+        assert!(
+            farthest >= -1.7,
+            "the crate runs off the counter at {farthest} from the drop"
         );
     }
 }

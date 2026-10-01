@@ -442,6 +442,15 @@ impl Knowledge {
         true
     }
 
+    /// A free recalibration, for a discovery milestone. `false` at the top tier.
+    pub fn grant_upgrade(&mut self) -> bool {
+        if self.next_upgrade_cost().is_none() {
+            return false;
+        }
+        self.dispenser_tier += 1;
+        true
+    }
+
     /// Exposes every ChemMaster 5000 reagent and recipe without spending research.
     /// Intended for the labelled playtest control, not normal progression.
     pub fn unlock_all(&mut self, data: &ChemData) {
@@ -768,6 +777,7 @@ fn learn_from_experiments(
     mut fired: MessageReader<ReactionsFired>,
     mut discovered: MessageWriter<RecipeDiscovered>,
     mut radio: ResMut<RadioLog>,
+    station: Option<Res<crate::orders::StationData>>,
 ) {
     for event in fired.read() {
         if event.distinct_reagents > CROWD_THRESHOLD {
@@ -814,7 +824,48 @@ fn learn_from_experiments(
                 .positive(),
             );
             discovered.write(RecipeDiscovered { name });
+            if let Some(station) = station.as_deref() {
+                pay_milestones(&mut knowledge, &mut radio, &station.config);
+            }
         }
+    }
+}
+
+/// Pays whichever rung the book has just reached. Called once per discovery,
+/// and a discovery raises the count by exactly one, so matching on equality
+/// pays each rung once — see [`crate::orders::MilestoneDef`].
+fn pay_milestones(
+    knowledge: &mut Knowledge,
+    radio: &mut RadioLog,
+    config: &crate::orders::OrderConfig,
+) {
+    let known = knowledge.known_count();
+    for milestone in config
+        .milestones
+        .iter()
+        .filter(|milestone| milestone.recipes_known == known)
+    {
+        knowledge.award_research(milestone.research);
+        let recalibrated = milestone.recalibration && knowledge.grant_upgrade();
+        let mut rewards: Vec<String> = Vec::new();
+        if milestone.research > 0 {
+            rewards.push(format!("{} research", milestone.research));
+        }
+        if recalibrated {
+            rewards.push("a free ChemMaster recalibration".into());
+        }
+        rewards.extend(
+            milestone
+                .unlocks
+                .iter()
+                .map(|kind| format!("{} now on the favors board", kind.label())),
+        );
+        let line = if rewards.is_empty() {
+            milestone.radio.clone()
+        } else {
+            format!("{} ({})", milestone.radio, rewards.join(", "))
+        };
+        radio.push(RadioEntry::new(crate::radio::RadioChannel::Lab, line).positive());
     }
 }
 
@@ -891,6 +942,46 @@ mod tests {
 
     fn reaction_key(data: &ChemData, id: ReactionId) -> &str {
         &data.reactions.get(id).key
+    }
+
+    fn station_orders() -> crate::orders::OrderConfig {
+        ron::from_str(include_str!("../../assets/data/station.orders.ron")).unwrap()
+    }
+
+    #[test]
+    fn each_discovery_milestone_pays_exactly_once() {
+        let data = data();
+        let config = station_orders();
+        let mut knowledge = Knowledge::new(&data);
+        let mut radio = RadioLog::default();
+        let first = &config.milestones[0];
+        let locked: Vec<_> = data
+            .reactions
+            .iter()
+            .filter(|r| !knowledge.is_known(r.id))
+            .map(|r| r.id)
+            .take(first.recipes_known + 2 - knowledge.known_count())
+            .collect();
+        for id in locked {
+            knowledge.learn(id);
+            pay_milestones(&mut knowledge, &mut radio, &config);
+        }
+        assert!(knowledge.known_count() > first.recipes_known);
+        assert_eq!(knowledge.research_points, first.research);
+    }
+
+    #[test]
+    fn the_discovery_ladder_climbs_from_the_starting_book() {
+        let config = station_orders();
+        let mut previous = STARTING_RECIPES.len();
+        for milestone in &config.milestones {
+            assert!(milestone.recipes_known > previous, "rungs must strictly climb");
+            previous = milestone.recipes_known;
+        }
+        let mut unlocked: Vec<_> = config.milestones.iter().flat_map(|m| m.unlocks.clone()).collect();
+        let total = unlocked.len();
+        unlocked.dedup();
+        assert_eq!(unlocked.len(), total, "a requisition unlocks at one rung");
     }
 
     #[test]

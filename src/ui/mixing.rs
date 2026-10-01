@@ -282,7 +282,7 @@ pub(super) fn body(
         })
         .with_children(|top| {
             top.spawn(column(29.0)).with_children(|p| {
-                p.spawn(label("A CONTENTS", 12.0, TEXT_DIM));
+                p.spawn(label("A CONTENTS", 12.0, section_title_color(MachineKind::MixingChamber)));
                 ingredients(
                     p,
                     db,
@@ -296,7 +296,7 @@ pub(super) fn body(
             beaker(top, "BEAKER A", a, ca, MachineSlot::A, locked);
             beaker(top, "BEAKER B", b, cb, MachineSlot::B, locked);
             top.spawn(column(29.0)).with_children(|p| {
-                p.spawn(label("B CONTENTS", 12.0, TEXT_DIM));
+                p.spawn(label("B CONTENTS", 12.0, section_title_color(MachineKind::MixingChamber)));
                 ingredients(
                     p,
                     db,
@@ -391,7 +391,7 @@ pub(super) fn body(
         ))
         .with_children(|bottom| {
             bottom.spawn(column(34.0)).with_children(|chamber| {
-                chamber.spawn(label("MIXING CHAMBER", 13.0, TEXT_DIM));
+                chamber.spawn(label("MIXING CHAMBER", 13.0, section_title_color(MachineKind::MixingChamber)));
                 chamber.spawn(row()).with_children(|preview| {
                     beaker_preview_sized(preview, Some(machine), 58.0, 78.0);
                     preview
@@ -418,7 +418,7 @@ pub(super) fn body(
                 );
             });
             bottom.spawn(column(37.0)).with_children(|packages| {
-                packages.spawn(label("PACKAGE", 13.0, TEXT_DIM));
+                packages.spawn(label("PACKAGE", 13.0, section_title_color(MachineKind::MixingChamber)));
                 packages
                     .spawn((
                         list(200.0),

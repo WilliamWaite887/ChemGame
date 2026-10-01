@@ -558,83 +558,65 @@ pub struct StockReading {
     pub level: StockLevel,
 }
 
-/// Seconds a labelled bottle may sit unclaimed in Medical's delivery window
-/// before Medical takes it for the shelf.
-///
-/// The window is also where a player parks a finished batch for an order that
-/// has not walked in yet, and a matching order still takes the bottle first —
-/// this grace is what keeps that working. Long enough to cover a requester on
-/// their way; short enough that stocking Medical is simply "leave it there".
-const WINDOW_STOCK_GRACE_SECONDS: f32 = 30.0;
+/// Seconds a labelled bottle sits in the shared locker before Medical takes it
+/// for the shelf: long enough to take back one put in by mistake.
+const LOCKER_STOCK_GRACE_SECONDS: f32 = 30.0;
 
-/// Medical collects labelled bottles left in its delivery window for its shelf.
+/// The map id of the locker in Shared Storage, between Chemistry and Medical.
+pub(crate) const SHARED_LOCKER_ID: &str = "locker.shared";
+
+/// Medical collects labelled bottles left in the shared locker for its shelf.
 ///
-/// **Interim entry point.** The plan is a dedicated storage machine or a room
-/// shared between Chemistry and Medical. When that exists it replaces this one
-/// system; the shelf behind it (`AidIntakes::shelf`, `take_dose`, medical's
-/// `treat_from_stock` and `shelf_readiness`) does not care how bottles arrive.
-///
-/// This is how a player stocks Medical: put a labelled bottle in the window.
-/// It goes through the same intake as any donation — assessed by a medic,
-/// then shelved — so nothing here decides whether the bottle is any good.
+/// This is how a player stocks Medical: put a labelled bottle in the locker in
+/// Shared Storage. It goes through the same intake as any donation — assessed
+/// by a medic, then shelved — so nothing here decides whether the bottle is
+/// any good. Medical's delivery hatch is for orders only.
 ///
 /// Three rules, each deliberate:
 /// - **Labelled only.** Staff never dose from a bottle they cannot name, so an
-///   unlabelled one would sit on the shelf unused. It stays in the window,
-///   where an order can still take it.
-/// - **Anonymous.** The window is a drop box — window deliveries record no
-///   supplier either — so the donation names no contributor, and no witness
-///   memory is raised: a medic emptying a tray is not suspicious handling.
+///   unlabelled one would sit on the shelf unused. It stays in the locker.
+/// - **Anonymous.** The locker is a drop box, so the donation names no
+///   contributor, and no witness memory is raised: a medic emptying a shared
+///   locker is not suspicious handling.
 /// - **One at a time.** The intake is a single slot. A second bottle waits in
-///   the window until the first has been assessed and shelved.
+///   the locker until the first has been assessed and shelved.
+///
+/// Careers only: training seals the department, and a bottle left in the
+/// locker during a lesson must not become the career's stock.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn collect_window_donations(
+fn collect_locker_donations(
     mut commands: Commands,
     time: Res<Time>,
     mut waited: Local<std::collections::HashMap<Entity, f32>>,
     mut intakes: ResMut<AidIntakes>,
     db: Option<Res<crate::chem_data::ChemDb>>,
-    windows: Query<(
-        Entity,
-        &crate::machines::Machine,
-        Option<&crate::lab::DeliveryLane>,
-    )>,
-    slotted: Query<(Entity, &crate::containers::InSlot)>,
-    slotted_b: Query<(Entity, &crate::containers::InSlotB)>,
-    slotted_c: Query<(Entity, &crate::containers::InSlotC)>,
+    lockers: Query<(Entity, &crate::lab::MachineSpotId)>,
+    stored: Query<(Entity, &crate::containers::Stored)>,
     containers: Query<&crate::containers::Container>,
     labels: Query<&crate::labels::Label>,
 ) {
-    let mut in_window = Vec::new();
-    for (window, machine, lane) in &windows {
-        if machine.kind != crate::machines::MachineKind::DeliveryWindow
-            || lane.copied() != Some(crate::lab::DeliveryLane::Medical)
-        {
-            continue;
-        }
-        in_window.extend(
-            [
-                crate::machines::slotted_container(window, &slotted),
-                crate::machines::slotted_container_b(window, &slotted_b),
-                crate::machines::slotted_container_c(window, &slotted_c),
-            ]
-            .into_iter()
-            .flatten(),
-        );
-    }
-    // A bottle taken out of the window starts its grace over if it comes back.
-    waited.retain(|bottle, _| in_window.contains(bottle));
+    let shared: Vec<Entity> = lockers
+        .iter()
+        .filter(|(_, id)| id.0 == SHARED_LOCKER_ID)
+        .map(|(locker, _)| locker)
+        .collect();
+    let in_locker: Vec<Entity> = stored
+        .iter()
+        .filter(|(_, inside)| shared.contains(&inside.0))
+        .map(|(item, _)| item)
+        .collect();
+    // A bottle taken out of the locker starts its grace over if it comes back.
+    waited.retain(|bottle, _| in_locker.contains(bottle));
 
     let now = time.elapsed_secs();
-    for bottle in in_window {
+    for bottle in in_locker {
         let Ok(label) = labels.get(bottle) else {
             continue;
         };
         let Ok(container) = containers.get(bottle) else {
             continue;
         };
-        // A batch still reacting is not finished, and the window already
-        // refuses to hand one over for the same reason.
+        // A batch still reacting is not finished.
         if db
             .as_deref()
             .is_some_and(|db| chem_sim::is_reacting(&container.solution, &db.reactions))
@@ -643,7 +625,7 @@ fn collect_window_donations(
         }
         let sat = waited.entry(bottle).or_default();
         *sat += time.delta_secs();
-        if *sat < WINDOW_STOCK_GRACE_SECONDS {
+        if *sat < LOCKER_STOCK_GRACE_SECONDS {
             continue;
         }
         let provenance = AidProvenance {
@@ -653,7 +635,7 @@ fn collect_window_donations(
             domain: JobDomain::Medical,
         };
         // Refused while the intake is still busy with the last bottle; this
-        // one simply waits in the window and is tried again next frame.
+        // one simply waits in the locker and is tried again next frame.
         if intakes
             .offer(JobDomain::Medical, provenance, container.solution.clone())
             .is_ok()
@@ -1154,7 +1136,7 @@ pub(super) fn register(app: &mut App) {
         .add_systems(
             Update,
             (
-                collect_window_donations,
+                collect_locker_donations.run_if(crate::session::career_session),
                 handle_aid_offers,
                 witness_aid_offers,
                 apply_assessment_results,
@@ -1990,25 +1972,25 @@ mod tests {
         );
     }
 
-    fn window_app() -> App {
+    fn locker_app(session: crate::session::SessionKind) -> App {
         let mut app = App::new();
         app.init_resource::<Time>()
             .init_resource::<AidIntakes>()
-            .add_systems(Update, collect_window_donations);
+            .insert_resource(session)
+            .add_systems(
+                Update,
+                collect_locker_donations.run_if(crate::session::career_session),
+            );
         app
     }
 
-    /// A window, and one bottle sitting in its first tray slot.
-    fn bottle_in_window(
-        app: &mut App,
-        lane: crate::lab::DeliveryLane,
-        label: Option<&str>,
-    ) -> Entity {
-        let window = app
+    /// A locker with the given map id, and one bottle stored in it.
+    fn bottle_in_locker(app: &mut App, locker_id: &str, label: Option<&str>) -> Entity {
+        let locker = app
             .world_mut()
             .spawn((
-                crate::machines::Machine::new(crate::machines::MachineKind::DeliveryWindow),
-                lane,
+                crate::machines::Machine::new(crate::machines::MachineKind::Locker),
+                crate::lab::MachineSpotId(locker_id.into()),
             ))
             .id();
         let mut bottle = app.world_mut().spawn((
@@ -2016,7 +1998,7 @@ mod tests {
                 kind: crate::containers::ContainerKind::Beaker,
                 solution: solution(15),
             },
-            crate::containers::InSlot(window),
+            crate::containers::Stored(locker),
         ));
         if let Some(label) = label {
             bottle.insert(crate::labels::Label(label.into()));
@@ -2033,47 +2015,51 @@ mod tests {
         }
     }
 
-    /// Stocking Medical is "leave a labelled bottle in its window". It waits
-    /// out the grace first — so a batch parked for an incoming order is not
-    /// snatched — then goes to the intake for assessment like any donation.
+    /// Stocking Medical is "leave a labelled bottle in the shared locker". It
+    /// waits out the grace first, then goes to the intake for assessment like
+    /// any donation.
     ///
     /// Falsified by dropping the grace check: the first assert fails because
     /// the bottle is gone after five seconds.
     #[test]
-    fn a_labelled_bottle_left_in_medicals_window_goes_to_the_shelf_intake() {
-        let mut app = window_app();
-        let bottle = bottle_in_window(&mut app, crate::lab::DeliveryLane::Medical, Some("Kelotane"));
+    fn a_labelled_bottle_left_in_the_shared_locker_goes_to_the_shelf_intake() {
+        let mut app = locker_app(crate::session::SessionKind::Career);
+        let bottle = bottle_in_locker(&mut app, SHARED_LOCKER_ID, Some("Kelotane"));
 
         wait(&mut app, 5.0);
         assert!(
             app.world().get_entity(bottle).is_ok(),
-            "a bottle is left alone while an order might still be coming for it",
+            "a bottle can still be taken back for a while",
         );
 
-        wait(&mut app, WINDOW_STOCK_GRACE_SECONDS);
+        wait(&mut app, LOCKER_STOCK_GRACE_SECONDS);
         let intakes = app.world().resource::<AidIntakes>();
         let batch = intakes
             .in_intake(JobDomain::Medical)
             .expect("the bottle reached Medical's intake");
         assert_eq!(batch.state, AidState::AwaitingAssessment);
         assert_eq!(batch.provenance.claimed_label.as_deref(), Some("Kelotane"));
-        assert!(app.world().get_entity(bottle).is_err(), "it left the window");
+        assert!(app.world().get_entity(bottle).is_err(), "it left the locker");
     }
 
-    /// The test above is the positive control for both of these: same wait,
-    /// only the label or the window differs. Falsified by removing the label
-    /// check (the unlabelled bottle is taken) or the lane check (the public
-    /// window's bottle is taken).
+    /// The test above is the positive control for all three: same wait, only
+    /// the label, the locker or the session differs. Falsified by removing the
+    /// label check, the locker-id check, or the career-only run condition.
     #[test]
-    fn unlabelled_bottles_and_the_public_window_are_left_alone() {
-        let mut app = window_app();
-        let unlabelled = bottle_in_window(&mut app, crate::lab::DeliveryLane::Medical, None);
-        let public = bottle_in_window(&mut app, crate::lab::DeliveryLane::Public, Some("Kelotane"));
-
-        wait(&mut app, WINDOW_STOCK_GRACE_SECONDS + 5.0);
+    fn unlabelled_bottles_the_prep_locker_and_training_are_left_alone() {
+        let mut app = locker_app(crate::session::SessionKind::Career);
+        let unlabelled = bottle_in_locker(&mut app, SHARED_LOCKER_ID, None);
+        let prep = bottle_in_locker(&mut app, "locker.main", Some("Kelotane"));
+        wait(&mut app, LOCKER_STOCK_GRACE_SECONDS + 5.0);
         assert!(app.world().get_entity(unlabelled).is_ok());
-        assert!(app.world().get_entity(public).is_ok());
+        assert!(app.world().get_entity(prep).is_ok());
         assert!(app.world().resource::<AidIntakes>().is_empty());
+
+        let mut training = locker_app(crate::session::SessionKind::Training);
+        let lesson = bottle_in_locker(&mut training, SHARED_LOCKER_ID, Some("Kelotane"));
+        wait(&mut training, LOCKER_STOCK_GRACE_SECONDS + 5.0);
+        assert!(training.world().get_entity(lesson).is_ok());
+        assert!(training.world().resource::<AidIntakes>().is_empty());
     }
 
     #[test]

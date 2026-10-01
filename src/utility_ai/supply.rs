@@ -16,8 +16,9 @@
 //! [`DepartmentSupplies::order_weight`]).
 //!
 //! Lighter than Medical's shelf on purpose: one number per department, no
-//! batches and no labels. Only orders refill it for now; restocking through a
-//! department's window can come with the planned shared storage room.
+//! batches and no labels. Only orders refill it for now; restocking through
+//! Shared Storage's locker (`aid::collect_locker_donations`, Medical only so
+//! far) is the obvious next step.
 
 use std::collections::HashMap;
 

@@ -364,15 +364,16 @@ pub(crate) const DOOR_WIDTH: f32 = 1.8;
 /// `not(feature = "trenchbroom")` a short header still fills the difference.
 pub(crate) const DOOR_HEIGHT: f32 = 3.0;
 
-/// Centre of the crew door, in world x. Lines up with [`COUNTER_SPOT`] so crew
-/// walk a straight line in from the station to the counter.
+/// Centre of the crew door, in world x. Crew come in here and turn left to the
+/// hatch in the lobby's north wall; the chemist leaves the same way.
 pub const CREW_DOOR_X: f32 = 4.0;
 /// The crew door's opening, for anything that needs to stand in or near it.
 pub const DOOR_MIN_X: f32 = CREW_DOOR_X - DOOR_WIDTH * 0.5;
 pub const DOOR_MAX_X: f32 = CREW_DOOR_X + DOOR_WIDTH * 0.5;
 
-/// Where crew queue up to collect an order: the public side of the counter.
-pub const COUNTER_SPOT: Vec3 = Vec3::new(4.0, 0.0, 5.6);
+/// Where crew queue up to collect an order: a metre into the lobby from the
+/// hatch in the wall it shares with the mixing hall.
+pub const COUNTER_SPOT: Vec3 = Vec3::new(2.3, 0.0, 3.0);
 
 /// The counter's worktop height, and the middle of it in z.
 ///
@@ -383,7 +384,7 @@ pub const COUNTER_SPOT: Vec3 = Vec3::new(4.0, 0.0, 5.6);
 /// nothing holding them to it; moving the counter left a vial hovering in mid-air
 /// a metre and a half short of it.
 pub const COUNTER_TOP: f32 = 1.15;
-pub const COUNTER_DROP_Z: f32 = 4.6;
+pub const COUNTER_DROP_Z: f32 = 2.0;
 
 /// Where a chemist starts their shift: the middle of the hall floor, facing the
 /// machines along the north wall.
@@ -523,7 +524,7 @@ pub const ROOMS: [Room; 5] = [
 ///
 /// Written out rather than derived from room edges, because an edge does not
 /// know whether it is an outer wall, a wall shared with the next room, or a
-/// shared wall with a door in it. Twelve runs is little enough to read at a
+/// shared wall with a door in it. Thirteen runs is little enough to read at a
 /// glance, and `every_room_is_walled_in` catches a gap left by a mistyped span.
 pub(crate) struct WallRun {
     /// True if the run travels along x — that is, a north or south wall.
@@ -536,8 +537,12 @@ pub(crate) struct WallRun {
     doors: &'static [f32],
 }
 
+/// The x span of the public delivery window where it fills the hall/lobby wall:
+/// the counter is the wall there, so chemist and crew face each other across it.
+const PUBLIC_HATCH: (f32, f32) = (COUNTER_SPOT.x - 1.7, COUNTER_SPOT.x + 1.7);
+
 #[rustfmt::skip]
-const WALLS: [WallRun; 12] = [
+const WALLS: [WallRun; 13] = [
     // North face of the whole suite. Reaction bay, hall and analysis all start
     // at z = -5.5, so it is one unbroken run.
     WallRun { along_x: true, fixed: -5.5, from: -13.5, to: 13.5, doors: &[] },
@@ -546,8 +551,10 @@ const WALLS: [WallRun; 12] = [
     // Analysis' south face.
     WallRun { along_x: true, fixed: -0.5, from: 7.5, to: 13.5, doors: &[] },
     // Hall's south face, entirely internal: prep behind the west half, lobby
-    // behind the east half, one door into each.
-    WallRun { along_x: true, fixed: 2.0, from: -7.5, to: 7.5, doors: &[-4.0, 5.0] },
+    // behind the east half, one door into each. Broken where the public
+    // delivery hatch fills it (see `PUBLIC_HATCH`).
+    WallRun { along_x: true, fixed: 2.0, from: -7.5, to: PUBLIC_HATCH.0, doors: &[-4.0] },
+    WallRun { along_x: true, fixed: 2.0, from: PUBLIC_HATCH.1, to: 7.5, doors: &[5.0] },
     // Prep's south face.
     WallRun { along_x: true, fixed: 6.0, from: -7.5, to: 0.5, doors: &[] },
     // Lobby's south face, and the only way in from the rest of the station.
@@ -2489,16 +2496,26 @@ mod tests {
         for (id, placement) in legacy_machine_spots().iter() {
             let kind = placement.kind;
             let fit = MachineFit::from_placement(kind, placement.transform);
-            let room = room_name(fit.base)
-                .unwrap_or_else(|| panic!("{id} stands outside every room at {}", fit.base));
-
-            // And its casing must fit, not just its centre line.
             let corners = [
                 fit.base + Vec3::new(fit.size.x, 0.0, fit.size.z) * 0.5,
                 fit.base - Vec3::new(fit.size.x, 0.0, fit.size.z) * 0.5,
                 fit.base + Vec3::new(fit.size.x, 0.0, -fit.size.z) * 0.5,
                 fit.base + Vec3::new(-fit.size.x, 0.0, fit.size.z) * 0.5,
             ];
+            // The public hatch fills the hall/lobby wall by design: chemist
+            // side in the hall, crew side in the lobby.
+            if id == "delivery.public" {
+                let sides: Vec<_> = corners.iter().map(|corner| room_name(*corner)).collect();
+                assert!(
+                    sides.iter().all(|side| matches!(side, Some("Mixing Hall" | "Lobby"))),
+                    "the public hatch must sit in the hall/lobby wall, found {sides:?}"
+                );
+                continue;
+            }
+            let room = room_name(fit.base)
+                .unwrap_or_else(|| panic!("{id} stands outside every room at {}", fit.base));
+
+            // And its casing must fit, not just its centre line.
             for corner in corners {
                 assert_eq!(
                     room_name(corner),
@@ -2519,6 +2536,10 @@ mod tests {
             .filter(|run| run.along_x == along_x && (run.fixed - fixed).abs() < 0.001)
             .map(|run| (run.from, run.to))
             .collect();
+        // The public hatch's counter stands in the hall/lobby wall.
+        if along_x && (fixed - COUNTER_DROP_Z).abs() < 0.001 {
+            spans.push(PUBLIC_HATCH);
+        }
         spans.sort_by(|a, b| a.0.total_cmp(&b.0));
 
         let mut reached = from;
@@ -2796,11 +2817,6 @@ mod tests {
                 "{what} at {spot} is not standable in the lobby"
             );
         }
-
-        assert!(
-            (CREW_DOOR_X - COUNTER_SPOT.x).abs() < 0.001,
-            "crew walk straight in from the door to the counter"
-        );
     }
 
     #[test]
@@ -2847,7 +2863,7 @@ mod tests {
         );
         assert!(
             counter.facing.distance(Vec3::NEG_Z) < 0.000_01,
-            "the chemist works the counter from the lobby's north side"
+            "the chemist works the hatch from the mixing hall, north of it"
         );
     }
 

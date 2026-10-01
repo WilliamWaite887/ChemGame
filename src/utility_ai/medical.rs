@@ -1521,9 +1521,13 @@ impl MedicalTreatments {
     /// The most serious tier this case and this career warrant.
     ///
     /// Walks the authored list and keeps the last tier the patient is hurt
-    /// enough for, the career has earned, and the chemist can make — so a late
-    /// career's severe burn asks for Lenturi while an early one's asks for
-    /// kelotane. Falls back to the first tier, ungated by construction: a real
+    /// enough for and the career has earned — so a late career's severe burn
+    /// asks for Lenturi while an early one's asks for dermaline. A lenient tier
+    /// is asked for whether or not the chemist can make it yet: the case needs
+    /// what it needs, and a weaker member of the category is still accepted as
+    /// a stopgap (see `orders::STOPGAP_STANDING`). Only a tier naming an exact
+    /// reagent or purity must be makeable, since nothing else could satisfy
+    /// it. Falls back to the first tier, ungated by construction: a real
     /// casualty always produces a request.
     fn tier_for(
         &self,
@@ -1541,7 +1545,7 @@ impl MedicalTreatments {
                 severity >= tier.min_severity
                     && succeeded >= tier.minimum_successes
                     && recipes_known >= tier.minimum_recipes_known
-                    && makeable(&tier.reagent)
+                    && (tier.shelf_may_serve() || makeable(&tier.reagent))
             })
             .last()
             .or_else(|| entry.tiers.first())
@@ -2058,7 +2062,11 @@ fn start_pending_medical_requests(
         // tier this patient's injury and this career warrant. The request is
         // grounded twice over — a real casualty, and a plea that names them.
         let (_, route) = treatment_reagent(case.kind);
-        let order = match chosen_tier(&case, shift.as_deref(), knowledge.as_deref(), Some(&db)) {
+        let tier = chosen_tier(&case, shift.as_deref(), knowledge.as_deref(), Some(&db));
+        let wanted_potency = tier
+            .filter(|tier| !tier.exact)
+            .map_or(0, |tier| db.reagents.get(db.reagent(&tier.reagent)).potency);
+        let order = match tier {
             Some(tier) => {
                 let reagent = db.reagent(&tier.reagent);
                 Order {
@@ -2098,7 +2106,8 @@ fn start_pending_medical_requests(
                 patient_at.translation,
                 route,
                 Units::whole(TREATMENT_DOSE),
-            ),
+            )
+            .wanting_potency(wanted_potency),
             MedicalTreatmentRequester { case: start.case },
             Interactable::new(format!("{requester_name} - treatment request")),
         ));
@@ -4400,18 +4409,25 @@ mod tests {
         assert_eq!(
             tier(0.9, 60, 24, &|reagent: &str| reagent != "lenturi"),
             "rezadone",
-            "a tier the chemist cannot make yet is passed over",
+            "an exact tier the chemist cannot make yet is passed over",
+        );
+        assert_eq!(
+            tier(0.9, 0, 0, &|reagent: &str| reagent == "kelotane"),
+            "dermaline",
+            "a lenient tier is asked for even unmade: kelotane is only a stopgap",
         );
     }
 
     /// A real casualty always produces a request, even one the chemist cannot
-    /// make anything for yet: the first tier, ungated by construction.
+    /// make anything for yet: the most serious lenient tier, never an exact
+    /// one nobody could fill.
     #[test]
-    fn a_casualty_nobody_can_treat_yet_still_asks_for_the_first_tier() {
+    fn a_casualty_nobody_can_treat_yet_still_asks_for_a_lenient_tier() {
         let asked = MedicalTreatments::authored()
             .tier_for(IncidentKind::Poisoning, 1.0, 999, 999, |_| false)
             .unwrap();
-        assert_eq!(asked.reagent, "dylovene");
+        assert_eq!(asked.reagent, "tricordrazine");
+        assert!(asked.shelf_may_serve());
     }
 
     /// The loaded table passes its own validation, and the validation

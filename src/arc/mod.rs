@@ -263,9 +263,10 @@ pub enum ArcLifecycle {
     Module,
 }
 
-/// Replacement arcs that exist but have not passed their playtest gate. Only
-/// the debug antagonist test save can force one; random selection still gets
-/// the legacy arc.
+/// Replacement arcs that exist but have not passed their playtest gate. Release
+/// builds never roll them; a debug build gets the real module whether it rolled
+/// one or the debug antagonist test save forced it, because the legacy arc for
+/// these is an empty plot counter that tests nothing.
 const REPLACEMENTS_IN_DEVELOPMENT: &[AntagId] = &[AntagId::Ai, AntagId::Changeling];
 
 /// Replacement arcs accepted for ordinary chemist careers.
@@ -297,7 +298,7 @@ fn admissible(script: &Script) -> Vec<AntagId> {
 /// Which lifecycle a new arc gets.
 fn lifecycle_for(antag: AntagId, forced: bool) -> ArcLifecycle {
     if REPLACEMENTS_READY.contains(&antag)
-        || (forced && REPLACEMENTS_IN_DEVELOPMENT.contains(&antag))
+        || ((forced || cfg!(debug_assertions)) && REPLACEMENTS_IN_DEVELOPMENT.contains(&antag))
     {
         ArcLifecycle::Module
     } else {
@@ -1128,8 +1129,8 @@ fn reroll_campaign(
         .unwrap_or(0);
 
     campaign.retire_resolved();
-    // A re-roll is never forced, so an in-development replacement is not
-    // carried into the career's next arc.
+    // A re-roll is never forced; an in-development replacement still runs its
+    // real module here in a debug build (see `lifecycle_for`).
     campaign.begin(antag, steps, lifecycle_for(antag, false));
     // A forced debug pair is not carried into the career's next arc either.
     campaign.max_active = 1;
@@ -3133,10 +3134,19 @@ mod tests {
     }
 
     #[test]
-    fn rogue_ai_replacement_is_forced_test_only() {
-        assert_eq!(lifecycle_for(AntagId::Ai, true), ArcLifecycle::Module);
-        assert_eq!(lifecycle_for(AntagId::Ai, false), ArcLifecycle::Legacy);
-        assert!(!RELEASE_ROSTER.contains(&AntagId::Ai));
+    fn in_development_replacements_run_for_real_in_debug_and_never_roll_in_release() {
+        // A debug career that rolls one must not get the legacy arc: for these
+        // it is a bare plot counter, and a whole playtest went by on it.
+        let expected = if cfg!(debug_assertions) {
+            ArcLifecycle::Module
+        } else {
+            ArcLifecycle::Legacy
+        };
+        for antag in REPLACEMENTS_IN_DEVELOPMENT {
+            assert_eq!(lifecycle_for(*antag, true), ArcLifecycle::Module);
+            assert_eq!(lifecycle_for(*antag, false), expected);
+            assert!(!RELEASE_ROSTER.contains(antag));
+        }
     }
 
     #[test]

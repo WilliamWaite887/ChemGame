@@ -105,12 +105,12 @@
 }
 // brush 11
 {
-( 55 295 0 ) ( 55 545 0 ) ( 55 295 128 ) wall_chemistry [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
+( 55 295 0 ) ( 55 660 0 ) ( 55 295 128 ) wall_chemistry [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
 ( 55 295 0 ) ( 55 295 128 ) ( 65 295 0 ) wall_chemistry [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
-( 55 295 0 ) ( 65 295 0 ) ( 55 545 0 ) wall_chemistry [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 0.625 0.625
-( 55 295 128 ) ( 55 545 128 ) ( 65 295 128 ) wall_chemistry [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 0.625 0.625
-( 55 545 0 ) ( 65 545 0 ) ( 55 545 128 ) wall_chemistry [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
-( 65 295 0 ) ( 65 295 128 ) ( 65 545 0 ) wall_chemistry [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
+( 55 295 0 ) ( 65 295 0 ) ( 55 660 0 ) wall_chemistry [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 0.625 0.625
+( 55 295 128 ) ( 55 660 128 ) ( 65 295 128 ) wall_chemistry [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 0.625 0.625
+( 55 660 0 ) ( 65 660 0 ) ( 55 660 128 ) wall_chemistry [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
+( 65 295 0 ) ( 65 295 128 ) ( 65 660 0 ) wall_chemistry [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
 }
 // brush 12
 {
@@ -132,12 +132,21 @@
 }
 // brush 14
 {
-( -85 -164 0 ) ( -85 124 0 ) ( -85 -164 128 ) wall_chemistry [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
-( -85 -164 0 ) ( -85 -164 128 ) ( -75 -164 0 ) wall_chemistry [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
-( -85 -164 0 ) ( -75 -164 0 ) ( -85 124 0 ) wall_chemistry [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 0.625 0.625
-( -85 -164 128 ) ( -85 124 128 ) ( -75 -164 128 ) wall_chemistry [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 0.625 0.625
+( -85 -25 0 ) ( -85 124 0 ) ( -85 -25 128 ) wall_chemistry [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
+( -85 -25 0 ) ( -85 -25 128 ) ( -75 -25 0 ) wall_chemistry [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
+( -85 -25 0 ) ( -75 -25 0 ) ( -85 124 0 ) wall_chemistry [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 0.625 0.625
+( -85 -25 128 ) ( -85 124 128 ) ( -75 -25 128 ) wall_chemistry [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 0.625 0.625
 ( -85 124 0 ) ( -75 124 0 ) ( -85 124 128 ) wall_chemistry [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
-( -75 -164 0 ) ( -75 -164 128 ) ( -75 124 0 ) wall_chemistry [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
+( -75 -25 0 ) ( -75 -25 128 ) ( -75 124 0 ) wall_chemistry [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
+}
+// brush 14b: header over the public hatch
+{
+( -85 -164 94 ) ( -85 -25 94 ) ( -85 -164 128 ) wall_chemistry [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
+( -85 -164 94 ) ( -85 -164 128 ) ( -75 -164 94 ) wall_chemistry [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
+( -85 -164 94 ) ( -75 -164 94 ) ( -85 -25 94 ) wall_chemistry [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 0.625 0.625
+( -85 -164 128 ) ( -85 -25 128 ) ( -75 -164 128 ) wall_chemistry [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 0.625 0.625
+( -85 -25 94 ) ( -75 -25 94 ) ( -85 -25 128 ) wall_chemistry [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
+( -75 -164 94 ) ( -75 -164 128 ) ( -75 -25 94 ) wall_chemistry [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 0.625 0.625
 }
 // brush 15
 {
@@ -727,10 +736,18 @@
 // brush 83
 {
 ( -60 655 0 ) ( -60 665 0 ) ( -60 655 120 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -60 655 0 ) ( -60 655 120 ) ( 360 655 0 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -60 655 0 ) ( 360 655 0 ) ( -60 665 0 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( -60 655 120 ) ( -60 665 120 ) ( 360 655 120 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( -60 665 0 ) ( 360 665 0 ) ( -60 665 120 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -60 655 0 ) ( -60 655 120 ) ( -36 655 0 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -60 655 0 ) ( -36 655 0 ) ( -60 665 0 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -60 655 120 ) ( -60 665 120 ) ( -36 655 120 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -60 665 0 ) ( -36 665 0 ) ( -60 665 120 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -36 655 0 ) ( -36 655 120 ) ( -36 665 0 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+{
+( 36 655 0 ) ( 36 665 0 ) ( 36 655 120 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 36 655 0 ) ( 36 655 120 ) ( 360 655 0 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 36 655 0 ) ( 360 655 0 ) ( 36 665 0 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 36 655 120 ) ( 36 665 120 ) ( 360 655 120 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 36 665 0 ) ( 360 665 0 ) ( 36 665 120 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
 ( 360 655 0 ) ( 360 655 120 ) ( 360 665 0 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
 }
 // brush 84
@@ -1264,15 +1281,15 @@
 ( -200 540 120 ) ( -60 540 120 ) ( -200 540 136 ) ceiling [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
 ( -60 300 120 ) ( -60 300 136 ) ( -60 540 120 ) ceiling [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
 }
-// brush 143
 {
-( -65 300 0 ) ( -65 660 0 ) ( -65 300 120 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -65 300 0 ) ( -65 300 120 ) ( -55 300 0 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -65 300 0 ) ( -55 300 0 ) ( -65 660 0 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( -65 300 120 ) ( -65 660 120 ) ( -55 300 120 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( -65 660 0 ) ( -55 660 0 ) ( -65 660 120 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -55 300 0 ) ( -55 300 120 ) ( -55 660 0 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -60 300 120 ) ( -60 540 120 ) ( -60 300 136 ) ceiling [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -60 300 120 ) ( -60 300 136 ) ( 55 300 120 ) ceiling [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -60 300 120 ) ( 55 300 120 ) ( -60 540 120 ) ceiling [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -60 300 136 ) ( -60 540 136 ) ( 55 300 136 ) ceiling [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -60 540 120 ) ( 55 540 120 ) ( -60 540 136 ) ceiling [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 55 300 120 ) ( 55 300 136 ) ( 55 540 120 ) ceiling [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
 }
+// brush 143
 // brush 144
 {
 ( -205 300 0 ) ( -205 660 0 ) ( -205 300 120 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
@@ -2596,7 +2613,7 @@
 // entity 18
 {
 "classname" "machine_spot"
-"origin" "-184 -160 0"
+"origin" "-80 -92 0"
 "id" "delivery.public"
 "kind" "DeliveryWindow"
 "lane" "public"
@@ -2610,6 +2627,88 @@
 "kind" "DeliveryWindow"
 "lane" "medical"
 "angles" "0 90 0"
+}
+// Shared Storage: the locker Medical stocks its shelf from.
+{
+"classname" "machine_spot"
+"origin" "38 470 0"
+"id" "locker.shared"
+"kind" "Locker"
+"angles" "0 0 0"
+}
+// Medical's way into Shared Storage. Training keeps it shut like every door.
+{
+"classname" "door_spot"
+"origin" "0 660 0"
+"id" "door.medical.storage"
+"bridge_id" "medical_storage"
+"angles" "0 90 0"
+}
+{
+"classname" "func_walkable"
+"room" ""
+"bridge_id" "medical_storage"
+{
+( -36 613 0 ) ( -36 697 0 ) ( -36 613 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -36 613 0 ) ( -36 613 20 ) ( 36 613 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -36 613 0 ) ( 36 613 0 ) ( -36 697 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -36 613 20 ) ( -36 697 20 ) ( 36 613 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -36 697 0 ) ( 36 697 0 ) ( -36 697 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 36 613 0 ) ( 36 613 20 ) ( 36 697 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+}
+{
+"classname" "light_point"
+"origin" "-70 390 114"
+"color" "0.92 0.97 1"
+"intensity" "170000"
+"range" "5.5"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-70 560 114"
+"color" "0.92 0.97 1"
+"intensity" "170000"
+"range" "5.5"
+"shadows_enabled" "false"
+}
+// Shared Storage and Prep shelving, and the lobby's waiting benches.
+{
+"classname" "decoration_spot"
+"origin" "-192 340 0"
+"kind" "chem.supply_shelf"
+"angles" "0 180 0"
+}
+{
+"classname" "decoration_spot"
+"origin" "-192 420 0"
+"kind" "chem.supply_shelf"
+"angles" "0 180 0"
+}
+{
+"classname" "decoration_spot"
+"origin" "-232 85 0"
+"kind" "chem.supply_shelf"
+"angles" "0 180 0"
+}
+{
+"classname" "decoration_spot"
+"origin" "-232 15 0"
+"kind" "chem.supply_shelf"
+"angles" "0 180 0"
+}
+{
+"classname" "decoration_spot"
+"origin" "-201 -280 0"
+"kind" "hall.waiting_bench"
+"angles" "0 -90 0"
+}
+{
+"classname" "decoration_spot"
+"origin" "-261 -249 0"
+"kind" "hall.waiting_bench"
+"angles" "0 180 0"
 }
 // entity 20
 {
@@ -2765,14 +2864,31 @@
 {
 "classname" "func_walkable"
 "room" "Lobby"
-// brush 0
+// Public waiting room. The hatch is in the east wall; the floor is carved
+// around the benches on the south and west walls.
 {
-( -280 -300 0 ) ( -280 -20 0 ) ( -280 -300 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -280 -300 0 ) ( -280 -300 20 ) ( -80 -300 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -280 -300 0 ) ( -80 -300 0 ) ( -280 -20 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( -280 -300 20 ) ( -280 -20 20 ) ( -80 -300 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -280 -206 0 ) ( -280 -20 0 ) ( -280 -206 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -280 -206 0 ) ( -280 -206 20 ) ( -80 -206 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -280 -206 0 ) ( -80 -206 0 ) ( -280 -20 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -280 -206 20 ) ( -280 -20 20 ) ( -80 -206 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
 ( -280 -20 0 ) ( -80 -20 0 ) ( -280 -20 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -80 -300 0 ) ( -80 -300 20 ) ( -80 -20 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -80 -206 0 ) ( -80 -206 20 ) ( -80 -20 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+{
+( -247 -266 0 ) ( -247 -160 0 ) ( -247 -266 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -247 -266 0 ) ( -247 -266 20 ) ( -80 -266 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -247 -266 0 ) ( -80 -266 0 ) ( -247 -160 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -247 -266 20 ) ( -247 -160 20 ) ( -80 -266 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -247 -160 0 ) ( -80 -160 0 ) ( -247 -160 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -80 -266 0 ) ( -80 -266 20 ) ( -80 -160 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+{
+( -158 -300 0 ) ( -158 -160 0 ) ( -158 -300 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -158 -300 0 ) ( -158 -300 20 ) ( -80 -300 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -158 -300 0 ) ( -80 -300 0 ) ( -158 -160 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -158 -300 20 ) ( -158 -160 20 ) ( -80 -300 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -158 -160 0 ) ( -80 -160 0 ) ( -158 -160 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -80 -300 0 ) ( -80 -300 20 ) ( -80 -160 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
 }
 }
 // entity 29
@@ -3032,22 +3148,23 @@
 // entity 52
 {
 "classname" "func_walkable"
-"room" "Medical Handoff Vestibule"
-// brush 0
+"room" "Shared Storage"
+// Shared by Chemistry and Medical: stock goes in the shared locker, Medical
+// collects it through its own door. Medical's order hatch stays in the north wall.
 {
 ( -200 300 0 ) ( -200 650 0 ) ( -200 300 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -200 300 0 ) ( -200 300 20 ) ( -60 300 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -200 300 0 ) ( -60 300 0 ) ( -200 650 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( -200 300 20 ) ( -200 650 20 ) ( -60 300 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( -200 650 0 ) ( -60 650 0 ) ( -200 650 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -60 300 0 ) ( -60 300 20 ) ( -60 650 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -200 300 0 ) ( -200 300 20 ) ( 60 300 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -200 300 0 ) ( 60 300 0 ) ( -200 650 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -200 300 20 ) ( -200 650 20 ) ( 60 300 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -200 650 0 ) ( 60 650 0 ) ( -200 650 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 60 300 0 ) ( 60 300 20 ) ( 60 650 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
 }
 }
 // entity 53
 {
 "classname" "func_walkable"
 "room" ""
-"bridge_id" "medical_handoff_prep"
+"bridge_id" "storage_prep"
 // brush 0
 {
 ( -166 263 0 ) ( -166 337 0 ) ( -166 263 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
@@ -6291,16 +6408,16 @@
 // entity 223
 {
 "classname" "decoration_spot"
-"origin" "-216 -296 0"
+"origin" "-250 -24 0"
 "kind" "chem.service_board"
-"angles" "0 -90 0"
+"angles" "0 90 0"
 }
 // entity 224
 {
 "classname" "decoration_spot"
-"origin" "-64 480 0"
+"origin" "-192 530 0"
 "kind" "chem.service_board"
-"angles" "0 0 0"
+"angles" "0 180 0"
 }
 // Modular Chemistry work zones replace the three placeholder bench brushes
 // and the overlapping whole-department dressing.
@@ -6339,7 +6456,7 @@
 {
 "classname" "room_sign"
 "origin" "-130 660 96"
-"text" "MEDICAL HANDOFF"
+"text" "SHARED STORAGE"
 "angles" "0 90 0"
 }
 // entity 227
@@ -6636,7 +6753,7 @@
 // entity 246
 {
 "classname" "decoration_spot"
-"origin" "-20 665 0"
+"origin" "80 665 0"
 "kind" "med.vitals_panel"
 "angles" "0 -90 0"
 }
@@ -7698,21 +7815,21 @@
 "classname" "queue_point"
 "lane" "public"
 "sequence" "0"
-"origin" "-220 -244 0"
+"origin" "-160 -56 0"
 }
 
 {
 "classname" "queue_point"
 "lane" "public"
 "sequence" "1"
-"origin" "-244 -244 0"
+"origin" "-250 -56 0"
 }
 
 {
 "classname" "queue_point"
 "lane" "public"
 "sequence" "2"
-"origin" "-244 -180 0"
+"origin" "-250 -100 0"
 }
 
 {
@@ -7820,13 +7937,13 @@
 "classname" "queue_point"
 "lane" "public_access"
 "sequence" "2"
-"origin" "-224 -160 0"
+"origin" "-120 -132 0"
 }
 {
 "classname" "queue_point"
 "lane" "public_access"
 "sequence" "3"
-"origin" "-224 -200 0"
+"origin" "-120 -92 0"
 }
 {
 "classname" "queue_point"
@@ -8101,7 +8218,7 @@
 // origin to "fix" a missing intake.
 {
 "classname" "utility_spot"
-"origin" "-180 1360 0"
+"origin" "-20 470 0"
 "id" "medical.aid_intake"
 "capacity" "1"
 }

@@ -31,6 +31,19 @@ use crate::AppState;
 /// crew member gives doorframes a few more centimetres than they need.
 pub const NAV_RADIUS: f32 = 0.35;
 
+/// Doorways nobody should use as a shortcut. Shared Storage opens onto both
+/// Medical and the lab's Prep room, which would otherwise make a back way into
+/// the lab about 26 m shorter than the Public Loop for anyone near Medical's
+/// side of it. Doors here open for anyone, so the route has to be priced out.
+// ponytail: hard-coded list; make it a map property if a second one appears.
+const STAFF_ONLY_BRIDGES: &[&str] = &["storage_prep"];
+
+/// Metres added for walking through a [`STAFF_ONLY_BRIDGES`] doorway. Above the
+/// ~26 m shortcut, and well below the ~52 m detour a route from inside the lab
+/// to Shared Storage would take round through Medical, so routes that really
+/// mean to use it — and training, where outside doors stay shut — still do.
+const STAFF_ONLY_TOLL: f32 = 40.0;
+
 /// Maximum mismatch between two surfaces at a portal. Stair runs meet their
 /// flat landings within this tolerance; stacked decks remain separate.
 const MAX_PORTAL_STEP: f32 = 0.45;
@@ -304,7 +317,16 @@ impl NavGraph {
             }
 
             for edge in &self.nodes[node].edges {
-                let walked = cost + entered_at[node].distance(edge.portal);
+                let toll = if self.nodes[edge.to]
+                    .bridge_id
+                    .as_deref()
+                    .is_some_and(|id| STAFF_ONLY_BRIDGES.contains(&id))
+                {
+                    STAFF_ONLY_TOLL
+                } else {
+                    0.0
+                };
+                let walked = cost + entered_at[node].distance(edge.portal) + toll;
                 if walked < cheapest[edge.to] {
                     cheapest[edge.to] = walked;
                     entered_at[edge.to] = edge.portal;

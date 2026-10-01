@@ -128,6 +128,101 @@ pub(crate) const WARNING_BORDER: Color = Color::srgba(0.85, 0.35, 0.35, 0.5);
 pub(crate) const TIP_BG: Color = Color::srgba(0.34, 0.66, 0.82, 0.12);
 pub(crate) const TIP_BORDER: Color = Color::srgba(0.34, 0.66, 0.82, 0.5);
 
+/// Each recipe heading's own hue, so a page, a card and a sidebar tab can be
+/// told apart by colour before anyone reads them. Saturated enough to carry an
+/// icon on `BUTTON_IDLE`; never used for body text.
+pub(crate) fn category_color(category: Option<Category>) -> Color {
+    match category {
+        None => BOOK_ACCENT,
+        Some(Category::Trauma) => Color::srgb(0.95, 0.38, 0.36),
+        Some(Category::Burns) => Color::srgb(0.98, 0.58, 0.24),
+        Some(Category::Antitoxins) => Color::srgb(0.36, 0.86, 0.52),
+        Some(Category::Airloss) => Color::srgb(0.42, 0.70, 0.98),
+        Some(Category::Radiation) => Color::srgb(0.78, 0.94, 0.30),
+        Some(Category::Stimulants) => Color::srgb(0.98, 0.52, 0.80),
+        Some(Category::Poisons) => Color::srgb(0.68, 0.50, 0.96),
+        Some(Category::Pyrotechnics) => Color::srgb(1.00, 0.76, 0.26),
+        Some(Category::Precursors) => Color::srgb(0.80, 0.68, 0.52),
+        Some(Category::Utility) => Color::srgb(0.46, 0.84, 0.86),
+        Some(Category::Illicit) => Color::srgb(0.94, 0.26, 0.50),
+    }
+}
+
+/// A heading's hue faded toward `TEXT_DIM`: still recognisable as that heading
+/// on an unselected tab, without every tab shouting at once.
+fn category_color_muted(category: Option<Category>) -> Color {
+    category_color(category).mix(&TEXT_DIM, 0.45)
+}
+
+/// Each workstation's identity colour: its panel frame, and the "Workstation"
+/// chip in the book, so a recipe card's chip and the machine it names match.
+pub(crate) fn machine_accent(kind: MachineKind) -> Color {
+    match kind {
+        MachineKind::ChemMaster5000 => Color::srgb(0.30, 0.78, 0.86),
+        MachineKind::MixingChamber => Color::srgb(0.66, 0.52, 0.96),
+        MachineKind::ReactionChamber => Color::srgb(0.98, 0.54, 0.28),
+        MachineKind::Grinder => Color::srgb(0.88, 0.74, 0.36),
+        MachineKind::Analyzer => Color::srgb(0.30, 0.86, 0.58),
+        MachineKind::DeliveryWindow => Color::srgb(0.96, 0.80, 0.36),
+        MachineKind::StandingBoard => Color::srgb(0.40, 0.66, 0.98),
+        MachineKind::Locker => Color::srgb(0.62, 0.70, 0.80),
+    }
+}
+
+/// A section title inside a machine panel: the machine's accent, pulled a
+/// quarter of the way toward `TEXT` so a 12pt caption still reads cleanly.
+pub(crate) fn section_title_color(kind: MachineKind) -> Color {
+    machine_accent(kind).mix(&TEXT, 0.25)
+}
+
+/// Border, glow and top-down wash for a full panel frame, all in one accent.
+/// The wash sits over the frame's own `BackgroundColor` and fades out a third
+/// of the way down, so body text below it stays on plain `PANEL_BG`.
+fn shell_chrome(accent: Color) -> impl Bundle {
+    (
+        BorderColor::all(accent.mix(&PANEL_BG, 0.35)),
+        BoxShadow(vec![
+            ShadowStyle {
+                color: Color::BLACK.with_alpha(0.55),
+                x_offset: px(0),
+                y_offset: px(10),
+                spread_radius: px(2),
+                blur_radius: px(28),
+            },
+            ShadowStyle {
+                color: accent.with_alpha(0.16),
+                x_offset: px(0),
+                y_offset: px(0),
+                spread_radius: px(1),
+                blur_radius: px(18),
+            },
+        ]),
+        BackgroundGradient::from(LinearGradient::to_bottom(vec![
+            ColorStop::percent(accent.with_alpha(0.11), 0),
+            ColorStop::percent(accent.with_alpha(0.0), 32),
+        ])),
+    )
+}
+
+/// A thin rule under a panel title that fades from the accent to nothing.
+fn accent_rule(accent: Color) -> impl Bundle {
+    (
+        Node {
+            width: percent(100),
+            height: px(2),
+            flex_shrink: 0.0,
+            border_radius: BorderRadius::all(px(1)),
+            ..default()
+        },
+        BackgroundGradient::from(LinearGradient::to_right(vec![
+            ColorStop::auto(accent),
+            ColorStop::auto(accent.with_alpha(0.25)),
+            ColorStop::auto(accent.with_alpha(0.0)),
+        ])),
+        Pickable::IGNORE,
+    )
+}
+
 /// Named type scale, so a call site picks a size that means something instead
 /// of a bare float. Not retrofitted across every existing `label()` call in
 /// this file (that's a purely mechanical follow-up); used for new/changed
@@ -1681,6 +1776,10 @@ fn sync_panel(
             at_machine.is_some(),
             career_stage,
             board.shift.succeeded,
+            board
+                .station
+                .as_deref()
+                .and_then(|station| station.config.next_milestone(knowledge.known_count())),
             &views.icons,
             entrance,
             &carried,
@@ -1700,6 +1799,7 @@ fn sync_panel(
             entrance,
             &station_conditions,
             &department_orders,
+            knowledge.known_count(),
         );
         return;
     }
@@ -1789,9 +1889,10 @@ fn sync_panel(
                                 ..default()
                             },
                             BackgroundColor(PANEL_BG),
-                            BorderColor::all(Color::srgb(0.24, 0.40, 0.50)),
+                            shell_chrome(machine_accent(machine.kind)),
                         ))
                         .with_children(|panel| {
+                            let accent = machine_accent(machine.kind);
                             panel
                                 .spawn(Node {
                                     width: percent(100),
@@ -1800,13 +1901,33 @@ fn sync_panel(
                                     ..default()
                                 })
                                 .with_children(|header| {
-                                    header.spawn(heading(machine.kind.label()));
+                                    header.spawn(row()).with_children(|title| {
+                                        title.spawn((
+                                            Node {
+                                                width: px(10),
+                                                height: px(10),
+                                                margin: UiRect::right(px(6)),
+                                                border_radius: BorderRadius::all(px(5)),
+                                                ..default()
+                                            },
+                                            BackgroundColor(accent),
+                                            BoxShadow::new(
+                                                accent.with_alpha(0.7),
+                                                px(0),
+                                                px(0),
+                                                px(1),
+                                                px(8),
+                                            ),
+                                        ));
+                                        title.spawn(heading(machine.kind.label()));
+                                    });
                                     header.spawn(styled_button(
                                         "Close  (Esc)",
                                         PanelAction::Close,
                                         ButtonTone::Utility,
                                     ));
                                 });
+                            panel.spawn(accent_rule(accent));
                             panel
                                 .spawn((
                                     Node {
@@ -2148,6 +2269,7 @@ fn spawn_social_directory(
     // draws all seven, the page draws the selected one.
     conditions: &StationStatusSnapshot,
     orders: &[DepartmentOrderLine],
+    recipes_known: usize,
 ) {
     let heard_lines: usize = residents
         .iter()
@@ -2184,7 +2306,7 @@ fn spawn_social_directory(
                         ..default()
                     },
                     BackgroundColor(PANEL_BG),
-                    BorderColor::all(Color::srgb(0.24, 0.40, 0.50)),
+                    shell_chrome(BOOK_ACCENT),
                 ))
                 .with_children(|social| {
                     social
@@ -2279,6 +2401,7 @@ fn spawn_social_directory(
                                 icons,
                                 &conditions.selected,
                                 orders,
+                                recipes_known,
                             );
                         });
                 });
@@ -2499,6 +2622,7 @@ fn social_department_page(
     icons: &BookIconAssets,
     status: &DepartmentStatusSnapshot,
     orders: &[DepartmentOrderLine],
+    recipes_known: usize,
 ) {
     columns
         .spawn((
@@ -2595,7 +2719,7 @@ fn social_department_page(
             }
 
             pane.spawn(label("DEPARTMENT FAVORS", 13.0, BOOK_ACCENT));
-            draw_department_shop(pane, shift, view.department);
+            draw_department_shop(pane, shift, view.department, station, recipes_known);
             draw_department_sellers(pane, shift, view.department, catalog, station);
 
             pane.spawn(label(format!("ORDERS  /  {}", orders.len()), 13.0, BOOK_ACCENT));
@@ -2923,7 +3047,13 @@ fn draw_radio_history(panel: &mut ChildSpawnerCommands, radio: &RadioLog) {
 
 /// One department's standing, values, and live requisitions. The caller has
 /// already selected the department in the social directory's left rail.
-fn draw_department_shop(panel: &mut ChildSpawnerCommands, shift: &Shift, department: Department) {
+fn draw_department_shop(
+    panel: &mut ChildSpawnerCommands,
+    shift: &Shift,
+    department: Department,
+    station: Option<&StationData>,
+    recipes_known: usize,
+) {
     let kinds: Vec<RequisitionKind> = RequisitionKind::ALL
         .into_iter()
         .filter(|kind| kind.department() == department)
@@ -2942,6 +3072,20 @@ fn draw_department_shop(panel: &mut ChildSpawnerCommands, shift: &Shift, departm
     ));
     panel.spawn(wrap_row()).with_children(|row| {
         for &kind in &kinds {
+            // A favor still waiting on the recipe book is shown, not hidden:
+            // seeing what the next discoveries buy is the point of the gate.
+            let locked_until = station
+                .and_then(|station| station.config.requisition_unlocks_at(kind))
+                .filter(|&at| recipes_known < at);
+            if let Some(at) = locked_until {
+                row.spawn(label(
+                    format!("{}  ·  unlocks at {at} recipes", kind.label()),
+                    12.0,
+                    TEXT_DIM,
+                ))
+                .insert(TooltipSource::new(kind.label(), kind.blurb()));
+                continue;
+            }
             let caption = format!("{}  −{}", kind.label(), kind.cost());
             row.spawn(button(caption, PanelAction::Requisition(kind)))
                 .insert(TooltipSource::new(kind.label(), kind.blurb()));
@@ -3669,9 +3813,18 @@ fn instrument_card(
             heading
                 .spawn(icon_badge(title, explanation, 30.0))
                 .with_children(|badge| {
-                    badge.spawn(icon_image(icons, icon, 19.0, BOOK_ACCENT));
+                    badge.spawn(icon_image(
+                        icons,
+                        icon,
+                        19.0,
+                        machine_accent(MachineKind::ChemMaster5000),
+                    ));
                 });
-            heading.spawn(label(title, 12.0, Color::srgb(0.66, 0.82, 0.94)));
+            heading.spawn(label(
+                title,
+                12.0,
+                section_title_color(MachineKind::ChemMaster5000),
+            ));
             heading.spawn(label(explanation, 12.0, TEXT_DIM));
         });
     panel
@@ -4228,7 +4381,7 @@ fn heater_body(
             ..default()
         })
         .with_children(|header| {
-            header.spawn(label("PROCESS CONTROLS", 12.0, TEXT_DIM));
+            header.spawn(label("PROCESS CONTROLS", 12.0, section_title_color(MachineKind::ReactionChamber)));
             header.spawn(styled_button(
                 if thermostat.powered {
                     "● Chamber on"
@@ -4266,7 +4419,7 @@ fn heater_body(
                     BackgroundColor(SECTION_BG),
                 ))
                 .with_children(|thermal| {
-                    thermal.spawn(label("THERMAL CONTROL", 13.0, TEXT_DIM));
+                    thermal.spawn(label("THERMAL CONTROL", 13.0, section_title_color(MachineKind::ReactionChamber)));
                     thermal
                         .spawn(Node {
                             width: percent(100),
@@ -4343,7 +4496,7 @@ fn heater_body(
                     BackgroundColor(SECTION_BG),
                 ))
                 .with_children(|quality| {
-                    quality.spawn(label("SOLUTION CONTROL", 13.0, TEXT_DIM));
+                    quality.spawn(label("SOLUTION CONTROL", 13.0, section_title_color(MachineKind::ReactionChamber)));
                     if let Some(container) = loaded {
                         let ph = container.solution.ph();
                         quality.spawn(label(
@@ -4371,7 +4524,7 @@ fn heater_body(
                 });
         });
 
-    panel.spawn(label("REACTION MONITOR", 12.0, TEXT_DIM));
+    panel.spawn(label("REACTION MONITOR", 12.0, section_title_color(MachineKind::ReactionChamber)));
     panel
         .spawn((section(), BackgroundColor(SECTION_BG)))
         .with_children(|monitor| {
@@ -5303,7 +5456,11 @@ fn delivery_slot_card(
         BorderColor::all(Color::srgb(0.20, 0.27, 0.32)),
     ))
     .with_children(|card| {
-        card.spawn(label(format!("TRAY {slot_name}"), 13.0, TEXT_DIM));
+        card.spawn(label(
+            format!("TRAY {slot_name}"),
+            13.0,
+            section_title_color(MachineKind::DeliveryWindow),
+        ));
         beaker_preview(card, container_entity);
         let Some(container) = loaded else {
             card.spawn(label("READY", 13.0, TEXT_DIM));
@@ -5570,6 +5727,16 @@ fn reaction_process_icon(reaction: &chem_sim::Reaction) -> BookIcon {
     }
 }
 
+/// The colour of the machine [`reaction_process_icon`] names, so the book's
+/// chip matches that machine's panel frame. A direct mixture needs no machine.
+fn reaction_process_color(reaction: &chem_sim::Reaction) -> Color {
+    match reaction_process_icon(reaction) {
+        BookIcon::ReactionChamber => machine_accent(MachineKind::ReactionChamber),
+        BookIcon::MixingChamber => machine_accent(MachineKind::MixingChamber),
+        _ => BOOK_ACCENT,
+    }
+}
+
 fn reaction_process_label(reaction: &chem_sim::Reaction) -> &'static str {
     match reaction.process {
         chem_sim::ReactionProcess::Ambient => {
@@ -5601,6 +5768,7 @@ fn filter_color(filter: BookFilter) -> Color {
 /// column this replaced was written when there were nine recipes; there are
 /// thirty-five now, and a chemist hunting for a burn treatment should not have
 /// to scroll past the explosives to find it.
+#[allow(clippy::too_many_arguments)]
 fn spawn_reference_book(
     commands: &mut Commands,
     db: &ChemDb,
@@ -5612,6 +5780,9 @@ fn spawn_reference_book(
     at_machine: bool,
     career_stage: CareerStage,
     successes: u32,
+    // The next rung of the discovery ladder, so the book says what the next
+    // few recipes are worth.
+    next_milestone: Option<&crate::orders::MilestoneDef>,
     icons: &BookIconAssets,
     // Fades and settles the shell when a bookmark tab just handed off to it;
     // `settled` for an ordinary rebuild, which must not replay the entrance.
@@ -5650,7 +5821,7 @@ fn spawn_reference_book(
                         ..default()
                     },
                     BackgroundColor(PANEL_BG),
-                    BorderColor::all(Color::srgb(0.24, 0.40, 0.50)),
+                    shell_chrome(category_color(view.category)),
                 ))
                 .with_children(|book| {
                     book.spawn(Node {
@@ -5779,9 +5950,18 @@ fn spawn_reference_book(
                         .next_success_threshold()
                         .map(|next| format!(" Next stage at {next} successful orders."))
                         .unwrap_or_default();
+                    let milestone_progress = next_milestone
+                        .map(|milestone| {
+                            format!(
+                                " At {} recipes: {}.",
+                                milestone.recipes_known,
+                                milestone.summary()
+                            )
+                        })
+                        .unwrap_or_default();
                     book.spawn(label(
                         format!(
-                            "CURRENT FOCUS  /  {}.{stage_progress}",
+                            "CURRENT FOCUS  /  {}.{stage_progress}{milestone_progress}",
                             career_stage.expectation()
                         ),
                         12.0,
@@ -5866,12 +6046,37 @@ fn book_sidebar(
                         BookIcon::category(tab),
                         25.0,
                         if tab == selected {
-                            BOOK_ACCENT
+                            category_color(tab)
                         } else {
-                            TEXT_DIM
+                            category_color_muted(tab)
                         },
                     ));
                     control.spawn(label(format!("{known}/{total}"), 12.0, TEXT));
+                    // How much of the heading is recorded, as a bar in its colour.
+                    control
+                        .spawn((
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: px(6),
+                                right: px(6),
+                                bottom: px(4),
+                                height: px(2),
+                                border_radius: BorderRadius::all(px(1)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.07)),
+                            Pickable::IGNORE,
+                        ))
+                        .with_child((
+                            Node {
+                                width: percent(100.0 * known as f32 / total.max(1) as f32),
+                                height: percent(100),
+                                border_radius: BorderRadius::all(px(1)),
+                                ..default()
+                            },
+                            BackgroundColor(category_color(tab)),
+                            Pickable::IGNORE,
+                        ));
                 });
                 // Same marker the dispense-amount row uses, so `button_feedback`
                 // colours the open tab with no extra code.
@@ -6226,11 +6431,12 @@ fn book_entries(
                             icons,
                             BookIcon::category(view.category),
                             23.0,
-                            BOOK_ACCENT,
+                            category_color(view.category),
                         ));
                     });
-                heading_row.spawn(label(title, 20.0, TEXT));
+                heading_row.spawn(label(title, 20.0, category_color(view.category)));
             });
+            pane.spawn(accent_rule(category_color(view.category)));
             pane.spawn(label(blurb, 14.0, TEXT_DIM));
 
             if let Some((state, reaction)) = progress.recommendation(db, knowledge) {
@@ -6370,20 +6576,46 @@ fn book_entry(
         .first()
         .map(|(id, _)| db.reagents.get(*id));
     let presentation = RecipePresentation::new(reaction, product);
+    let categories = reaction_categories(db, reaction.id);
+    let hue = category_color(categories.first().copied());
     let mut card = section();
     card.width = percent(48.5);
     card.min_height = px(148);
     card.border = UiRect::all(px(1));
+    card.padding.left = px(14);
 
     pane.spawn((
         Button,
         card,
         BackgroundColor(SECTION_BG),
         BorderColor::all(Color::srgba(0.25, 0.31, 0.38, 0.78)),
+        // A child of its own, not the card's colours: `button_feedback`
+        // repaints the card's background and border on every hover.
+        BackgroundGradient::from(LinearGradient::to_right(vec![
+            ColorStop::percent(hue.with_alpha(0.12), 0),
+            ColorStop::percent(hue.with_alpha(0.0), 60),
+        ])),
         accessibility_label(format!("Open {title}"), Role::Button),
         PanelAction::OpenRecipe(reaction.id),
     ))
     .with_children(|entry| {
+        entry.spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0),
+                top: px(0),
+                bottom: px(0),
+                width: px(4),
+                border_radius: BorderRadius::left(px(5)),
+                ..default()
+            },
+            BackgroundColor(if state == RecipeState::Locked {
+                hue.mix(&TEXT_DIM, 0.6)
+            } else {
+                hue
+            }),
+            Pickable::IGNORE,
+        ));
         entry.spawn(row()).with_children(|top| {
             status_seal(top, icons, state);
             if let Some(product) = product {
@@ -6393,16 +6625,16 @@ fn book_entry(
             top.spawn(label(title, 18.0, TEXT));
         });
 
-        entry.spawn(wrap_row()).with_children(|categories| {
-            for category in reaction_categories(db, reaction.id) {
-                categories
+        entry.spawn(wrap_row()).with_children(|badges| {
+            for category in categories {
+                badges
                     .spawn(icon_badge(category.label(), category.blurb(), 30.0))
                     .with_children(|badge| {
                         badge.spawn(icon_image(
                             icons,
                             BookIcon::category(Some(*category)),
                             17.0,
-                            BOOK_ACCENT,
+                            category_color(Some(*category)),
                         ));
                     });
             }
@@ -6429,7 +6661,7 @@ fn book_entry(
                 reaction_process_label(reaction),
                 "Workstation",
                 preparation_line(db, reaction),
-                BOOK_ACCENT,
+                reaction_process_color(reaction),
             );
             if presentation.catalyst_count > 0 {
                 fact_chip(
@@ -6721,7 +6953,7 @@ fn machine_reference_rail(
                 ..default()
             },
             BackgroundColor(PANEL_BG),
-            BorderColor::all(Color::srgb(0.24, 0.40, 0.50)),
+            shell_chrome(category_color(view.rail_category)),
         ))
         .with_children(|rail| {
             rail.spawn(row()).with_children(|header| {
@@ -6766,13 +6998,13 @@ fn machine_reference_rail(
                             BookIcon::category(tab),
                             16.0,
                             if tab == view.rail_category {
-                                BOOK_ACCENT
+                                category_color(tab)
                             } else if recorded == 0 {
                                 // Nothing recorded under this heading yet;
                                 // still reachable, just not advertised.
                                 Color::srgb(0.38, 0.43, 0.48)
                             } else {
-                                TEXT_DIM
+                                category_color_muted(tab)
                             },
                         ));
                     });
@@ -6789,7 +7021,7 @@ fn machine_reference_rail(
                     None => "All recipes".to_string(),
                 },
                 13.0,
-                BOOK_ACCENT,
+                category_color(view.rail_category),
             ));
             // The list scrolls inside its own part of the column so that
             // picking a long-listed method does not push its own formula off
@@ -6990,7 +7222,7 @@ fn process_dashboard(
                 reaction_process_label(reaction),
                 "Workstation",
                 preparation_line(db, reaction),
-                BOOK_ACCENT,
+                reaction_process_color(reaction),
             );
             fact_chip(
                 facts,
@@ -10814,6 +11046,7 @@ mod tests {
                     detail: None,
                 },
             ],
+            0,
         );
     }
 

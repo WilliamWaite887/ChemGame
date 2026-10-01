@@ -141,6 +141,59 @@
         ),
     ],
 
+    // The discovery ladder. Each rung pays once, the moment a discovery brings
+    // the recipe book to exactly `recipes_known` — a career starts at 7. A
+    // requisition listed under `unlocks` stays greyed out on its department's
+    // favors board until then; everything else there is always available.
+    milestones: [
+        (
+            recipes_known: 10,
+            research: 4,
+            unlocks: [ResearchGrant],
+            radio: "Engineering R&D noticed the lab's notebook filling up. They'll fund you now.",
+        ),
+        (
+            recipes_known: 14,
+            research: 5,
+            unlocks: [CompedRound],
+            radio: "Word's getting round the bar that the lab can make more than the basics.",
+        ),
+        (
+            recipes_known: 18,
+            research: 6,
+            unlocks: [SecondOpinion],
+            radio: "Medical will trust the lab's judgement over their own doctor's now.",
+        ),
+        (
+            recipes_known: 24,
+            research: 8,
+            recalibration: true,
+            radio: "Command signed off on a ChemMaster service for the lab's growing repertoire.",
+        ),
+        (
+            recipes_known: 32,
+            research: 10,
+            radio: "The lab's notebook is the thickest on the station.",
+        ),
+        (
+            recipes_known: 45,
+            research: 12,
+            recalibration: true,
+            radio: "Command signed off on another ChemMaster service. Keep the methods coming.",
+        ),
+        (
+            recipes_known: 60,
+            research: 15,
+            radio: "Central are asking for copies of the lab's notebook.",
+        ),
+        (
+            recipes_known: 80,
+            research: 20,
+            recalibration: true,
+            radio: "There isn't a chemist in the sector who has written up more.",
+        ),
+    ],
+
     // `reagent` is still what each request is authored around — it decides
     // the category the request actually requires (see
     // `orders::reference_category`) and gates reachability. `plea` no longer

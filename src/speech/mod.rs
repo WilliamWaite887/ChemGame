@@ -1121,13 +1121,26 @@ fn notice_arrivals(
 fn notice_errands(
     mut commands: Commands,
     script: Option<Res<Script>>,
-    starting: Query<(Entity, &CrewMember), Added<Errand>>,
+    starting: Query<
+        (
+            Entity,
+            &CrewMember,
+            Option<&crate::utility_ai::ControlOwner>,
+        ),
+        Added<Errand>,
+    >,
 ) {
     let Some(script) = script else {
         return;
     };
     let mut rng = rand::rng();
-    for (entity, member) in &starting {
+    for (entity, member, owner) in &starting {
+        // Utility travel rides `Errand` too — every walk to a seat or a meal.
+        // These lines are for a scripted walk the player should answer, and
+        // on routine travel they read as crew raiding a closed lab.
+        if owner == Some(&crate::utility_ai::ControlOwner::UtilityAction) {
+            continue;
+        }
         let Some(line) = pick(
             script.errands.iter(),
             |line| line.role.as_deref(),

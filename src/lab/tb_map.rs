@@ -442,7 +442,7 @@ fn chemistry_brushes_use_the_department_wall_and_one_metre_sprite_scale() {
         );
     }
     assert_eq!(
-        wall_faces, 156,
+        wall_faces, 162,
         "the Chemistry shell changed material coverage"
     );
 }
@@ -796,11 +796,12 @@ fn selective_subrooms_are_inside_their_parent_departments() {
             },
         ),
         (
-            "Medical Handoff Vestibule",
+            // Widened east to Reaction Bay's wall when it became Shared Storage.
+            "Shared Storage",
             Bounds {
                 min_x: -16.25,
                 max_x: -7.5,
-                min_z: 1.5,
+                min_z: -1.5,
                 max_z: 5.0,
             },
         ),
@@ -1538,7 +1539,7 @@ fn the_map_authors_two_semantic_delivery_windows() {
 }
 
 #[test]
-fn medical_delivery_is_a_shared_wall_window_with_a_floored_chemistry_vestibule() {
+fn medical_delivery_is_a_shared_wall_window_with_floored_shared_storage() {
     let map = parse();
     let marker = map
         .iter()
@@ -1606,7 +1607,7 @@ fn medical_delivery_is_a_shared_wall_window_with_a_floored_chemistry_vestibule()
     let vestibule: Vec<Bounds> = map
         .iter()
         .filter(|entity| classname(entity).as_deref() == Some("func_walkable"))
-        .filter(|entity| property(entity, "room").as_deref() == Some("Medical Handoff Vestibule"))
+        .filter(|entity| property(entity, "room").as_deref() == Some("Shared Storage"))
         .flat_map(|entity| entity.brushes.iter().map(|brush| footprint(brush)))
         .collect();
     assert_eq!(vestibule.len(), 1);
@@ -1615,7 +1616,7 @@ fn medical_delivery_is_a_shared_wall_window_with_a_floored_chemistry_vestibule()
         Bounds {
             min_x: -16.25,
             max_x: -7.5,
-            min_z: 1.5,
+            min_z: -1.5,
             max_z: 5.0,
         }
     ));
@@ -2256,6 +2257,25 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         max_z: -3.0,
     };
 
+    const PREP: Bounds = Bounds {
+        min_x: -7.5,
+        max_x: 0.5,
+        min_z: 2.0,
+        max_z: 6.0,
+    };
+    const LOBBY: Bounds = Bounds {
+        min_x: 0.5,
+        max_x: 7.5,
+        min_z: 2.0,
+        max_z: 7.0,
+    };
+    const SHARED_STORAGE: Bounds = Bounds {
+        min_x: -16.25,
+        max_x: -7.5,
+        min_z: -1.5,
+        max_z: 5.0,
+    };
+
     const MAIN_HALL: Bounds = Bounds {
         min_x: -80.0,
         max_x: -40.0,
@@ -2372,8 +2392,8 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "chem.service_board",
-            origin: "-216 -296 0",
-            angles: "0 -90 0",
+            origin: "-250 -24 0",
+            angles: "0 90 0",
             mount: Mount::Wall,
             room: Bounds {
                 min_x: 0.5,
@@ -2386,17 +2406,66 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "chem.service_board",
-            origin: "-64 480 0",
-            angles: "0 0 0",
+            origin: "-192 530 0",
+            angles: "0 180 0",
             mount: Mount::Wall,
-            room: Bounds {
-                min_x: -16.25,
-                max_x: -7.5,
-                min_z: 1.5,
-                max_z: 5.0,
-            },
+            room: SHARED_STORAGE,
             width: 1.35,
             depth: 0.22,
+        },
+        Placement {
+            kind: "chem.supply_shelf",
+            origin: "-192 340 0",
+            angles: "0 180 0",
+            mount: Mount::Wall,
+            room: SHARED_STORAGE,
+            width: 1.65,
+            depth: 0.38,
+        },
+        Placement {
+            kind: "chem.supply_shelf",
+            origin: "-192 420 0",
+            angles: "0 180 0",
+            mount: Mount::Wall,
+            room: SHARED_STORAGE,
+            width: 1.65,
+            depth: 0.38,
+        },
+        Placement {
+            kind: "chem.supply_shelf",
+            origin: "-232 85 0",
+            angles: "0 180 0",
+            mount: Mount::Wall,
+            room: PREP,
+            width: 1.65,
+            depth: 0.38,
+        },
+        Placement {
+            kind: "chem.supply_shelf",
+            origin: "-232 15 0",
+            angles: "0 180 0",
+            mount: Mount::Wall,
+            room: PREP,
+            width: 1.65,
+            depth: 0.38,
+        },
+        Placement {
+            kind: "hall.waiting_bench",
+            origin: "-201 -280 0",
+            angles: "0 -90 0",
+            mount: Mount::Floor,
+            room: LOBBY,
+            width: 2.10,
+            depth: 0.65,
+        },
+        Placement {
+            kind: "hall.waiting_bench",
+            origin: "-261 -249 0",
+            angles: "0 180 0",
+            mount: Mount::Floor,
+            room: LOBBY,
+            width: 2.10,
+            depth: 0.65,
         },
         Placement {
             kind: "med.supply_shelf",
@@ -2409,7 +2478,7 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "med.vitals_panel",
-            origin: "-20 665 0",
+            origin: "80 665 0",
             angles: "0 -90 0",
             mount: Mount::Wall,
             room: MEDICAL_WALKABLE,
@@ -5230,11 +5299,12 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
             min_z: -4.3,
             max_z: -2.7,
         },
+        // `delivery.public`: the hatch in the hall/lobby wall.
         Bounds {
-            min_x: 2.3,
-            max_x: 5.7,
-            min_z: 4.1,
-            max_z: 5.2,
+            min_x: 0.6,
+            max_x: 4.0,
+            min_z: 1.65,
+            max_z: 2.35,
         },
         Bounds {
             min_x: 3.1,
@@ -6916,7 +6986,7 @@ fn training_markers_sit_inside_the_sealed_chemistry_department() {
         "Prep & Storage",
         "Analysis",
         "Reaction Bay",
-        "Medical Handoff Vestibule",
+        "Shared Storage",
     ];
     let map = parse();
     let areas = authored_walkable_areas();
@@ -6958,6 +7028,55 @@ fn training_markers_sit_inside_the_sealed_chemistry_department() {
             end.with_y(0.0).distance(at)
         );
     }
+
+    // The practice customer appears at its marker but is served at the public
+    // hatch, so that is where the walk has to stay inside the department too.
+    let hatch = nav.standable_goal(
+        authored_delivery_stations()
+            .station(crate::lab::DeliveryLane::Public)
+            .queue_position(0.0),
+    );
+    let route = nav
+        .path(crate::lab::SPAWN_SPOT, hatch)
+        .expect("the public hatch can be walked to");
+    for step in route.iter().chain([&hatch]) {
+        assert!(
+            areas
+                .room_at(*step)
+                .is_some_and(|room| CHEMISTRY.contains(&room)),
+            "the walk to the public hatch leaves the department at {step}",
+        );
+    }
+}
+
+/// Shared Storage opens onto Medical and onto Prep. Neither crew nor the
+/// chemist's tutorial should treat it as a corridor, but medics must use it.
+/// Falsified by emptying `nav::STAFF_ONLY_BRIDGES`: the first route then cuts
+/// through Shared Storage and Prep.
+#[test]
+fn shared_storage_is_a_destination_not_a_shortcut() {
+    let areas = authored_walkable_areas();
+    let nav = NavGraph::build(&areas, NAV_RADIUS);
+    // Just inside Medical's door to Shared Storage, out to the lab's entrance.
+    let medical = Vec3::new(-17.5, 0.0, 0.0);
+    let lab_entrance = Vec3::new(4.0, 0.0, 7.5);
+    let route = nav.path(medical, lab_entrance).expect("Medical reaches the lab door");
+    for step in &route {
+        assert!(
+            !matches!(areas.room_at(*step), Some("Shared Storage" | "Prep & Storage")),
+            "Medical cuts through the lab at {step}",
+        );
+    }
+
+    // A medic going to the shared locker comes in through Medical's door.
+    let locker_front = nav.standable_goal(Vec3::new(-11.75, 0.0, -0.3));
+    let route = nav
+        .path(Vec3::new(-20.0, 0.0, 0.0), locker_front)
+        .expect("Medical reaches the shared locker");
+    assert!(
+        route.iter().all(|step| areas.room_at(*step) != Some("Prep & Storage")),
+        "a medic should not walk round through the lab to reach Shared Storage",
+    );
 }
 
 #[test]
@@ -7365,7 +7484,7 @@ fn room_signs_have_visible_text_and_the_lab_entrance_has_one_bridge() {
         "BOTANY NURSERY",
         "QUIET ROOM",
         "CHEMISTRY / DISPENSARY",
-        "MEDICAL HANDOFF",
+        "SHARED STORAGE",
     ] {
         assert_eq!(
             sign_text
@@ -7488,7 +7607,7 @@ fn the_map_still_places_every_machine() {
         (
             "delivery.public",
             MachineKind::DeliveryWindow,
-            Vec3::new(4.0, 0.0, 4.6),
+            Vec3::new(2.3, 0.0, 2.0),
         ),
         (
             "delivery.medical",
@@ -7510,12 +7629,18 @@ fn the_map_still_places_every_machine() {
             MachineKind::Locker,
             Vec3::new(-1.5, 0.0, 2.45),
         ),
+        (
+            "locker.shared",
+            MachineKind::Locker,
+            Vec3::new(-11.75, 0.0, -0.95),
+        ),
     ];
 
     let fallback = super::legacy_machine_spots();
-    assert_eq!(fallback.len() + 1, EXPECTED.len());
+    // The compact fallback lab has no Medical wing, so no Shared Storage.
+    assert_eq!(fallback.len() + 2, EXPECTED.len());
     for (id, kind, expected) in EXPECTED {
-        if *id == "delivery.medical" {
+        if matches!(*id, "delivery.medical" | "locker.shared") {
             assert!(fallback.get(id).is_none());
             continue;
         }
@@ -7592,7 +7717,10 @@ fn the_map_still_places_every_machine() {
     for kind in MachineKind::ALL {
         let expected = if matches!(
             kind,
-            MachineKind::ChemMaster5000 | MachineKind::MixingChamber | MachineKind::DeliveryWindow
+            MachineKind::ChemMaster5000
+                | MachineKind::MixingChamber
+                | MachineKind::DeliveryWindow
+                | MachineKind::Locker
         ) {
             2
         } else {
