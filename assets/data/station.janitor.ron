@@ -1,0 +1,21 @@
+// A Service resident can take the shared sabotage thread in a new career.
+// The assignment stays private; ignoring a visit permits a witnessed,
+// interruptible utility action rather than changing any batch immediately.
+(
+    name: "Janitor Malik", role: "Service", color: (0.38, 0.68, 0.66),
+    gap_multiplier: (4.0, 7.0),
+    visits: [
+        (reagent: "space_cleaner", amount: 20,
+         plea: "The corridor stains aren't shifting. I need cleaner for the mop bucket."),
+        (reagent: "oil", amount: 15,
+         plea: "The cleaning cart wheels are sticking. I can sort it after my rounds."),
+        (reagent: "space_lube", amount: 15,
+         plea: "I need something slick for the floor polisher. I'll put the warning signs out."),
+    ],
+    contaminant: "water", contaminant_units: 12,
+    meddling_lines: [
+        "Malik says the chem lab counter needed wiping. Nobody asked for the glassware to be rinsed.",
+        "There's a wet ring beside a batch that was dry before the cleaning round.",
+        "Service logged a cleanup at the chem lab. Something on the counter looks diluted.",
+    ],
+)

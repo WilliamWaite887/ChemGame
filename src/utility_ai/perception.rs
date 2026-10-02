@@ -369,10 +369,14 @@ pub(super) fn witness_stimuli(
     let concealment: Vec<f32> = events
         .iter()
         .map(|event| {
-            event
-                .subject
-                .or(event.actor)
-                .and_then(|who| concealed.get(who).ok())
+            let body = if event.kind == StimulusKind::SuspiciousHandling {
+                // The object is not the body being concealed during handling.
+                event.actor.or(event.subject)
+            } else {
+                // A casualty stimulus still concerns the patient's visibility.
+                event.subject.or(event.actor)
+            };
+            body.and_then(|who| concealed.get(who).ok())
                 .map_or(0.0, |blood| blood.0.concealment().clamp(0.0, 0.95))
         })
         .collect();
@@ -447,6 +451,86 @@ pub(super) fn register(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_handling_uses_the_actors_chemical_concealment() {
+        let mut app = App::new();
+        let mut areas = WalkableAreas::default();
+        areas.push(
+            crate::lab::Bounds {
+                min_x: -10.0,
+                max_x: 10.0,
+                min_z: -10.0,
+                max_z: 10.0,
+            },
+            Some("Hall".into()),
+        );
+        app.init_resource::<Time>()
+            .insert_resource(areas)
+            .add_message::<Stimulus>()
+            .add_systems(Update, witness_stimuli);
+        let object = app.world_mut().spawn(Transform::default()).id();
+        let mut blood = Bloodstream::default();
+        blood
+            .0
+            .add_status(chem_sim::StatusKind::Obscured, 60.0, 2.0);
+        let actor = app.world_mut().spawn((Transform::default(), blood)).id();
+        let near = app
+            .world_mut()
+            .spawn((
+                UtilityAgent::new(1, 0),
+                NpcMemory::default(),
+                Transform::from_xyz(0.5, 0.0, 0.0),
+            ))
+            .id();
+        let far = app
+            .world_mut()
+            .spawn((
+                UtilityAgent::new(2, 0),
+                NpcMemory::default(),
+                Transform::from_xyz(3.0, 0.0, 0.0),
+            ))
+            .id();
+        app.world_mut().write_message(
+            Stimulus::new(StimulusKind::SuspiciousHandling, Vec3::ZERO)
+                .about(object)
+                .by(actor)
+                .with_strength(0.8),
+        );
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<NpcMemory>(near)
+                .unwrap()
+                .best_about(object, StimulusKind::SuspiciousHandling, 0.0)
+                .unwrap()
+                .actor,
+            Some(actor)
+        );
+        assert!(!app
+            .world()
+            .get::<NpcMemory>(far)
+            .unwrap()
+            .knows_about(object, 0.0));
+        // The same distant observer sees an unconcealed handler of this object.
+        let visible = app.world_mut().spawn(Transform::default()).id();
+        app.world_mut().write_message(
+            Stimulus::new(StimulusKind::SuspiciousHandling, Vec3::ZERO)
+                .about(object)
+                .by(visible)
+                .with_strength(0.8),
+        );
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<NpcMemory>(far)
+                .unwrap()
+                .best_about(object, StimulusKind::SuspiciousHandling, 0.0)
+                .unwrap()
+                .actor,
+            Some(visible)
+        );
+    }
 
     /// A wall between two points, sized so it spans the gap.
     fn wall_at(x: f32) -> (Vec3, Vec3) {

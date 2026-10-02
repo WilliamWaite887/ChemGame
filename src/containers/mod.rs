@@ -1086,9 +1086,10 @@ fn handle_pickup(
     }
 }
 
-/// Number keys stow the matching backpack cell into a free hand, and pull it
-/// back out again. The backpack menu is the full interface; this is the
-/// shortcut for the one move anyone makes in a hurry.
+/// `PackSlotN` swaps the active hand with backpack cell N: whatever is in hand
+/// goes in, whatever was in the cell comes out, ready to use. The number keys,
+/// the D-pad and the backpack wheel on Tab all fire the same actions, so they
+/// all do this. The other hand is never touched. Both empty sends nothing.
 fn request_move_item(
     mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -1128,21 +1129,14 @@ fn request_move_item(
             .iter()
             .any(|entry| entry.owner == me && entry.slot == slot)
     };
-    // A full cell comes out into a free hand; an empty one takes whatever is
-    // in hand. Either way the active hand is tried first, so what comes out is
-    // ready to use and what goes in is what you were using.
-    let first = active.map_or_else(Hand::default, |hand| hand.0);
-    let hand = [first, first.other()]
-        .into_iter()
-        .map(CarrySlot::Hand)
-        .find(|hand| occupied(*hand) != occupied(pack));
-    if let Some(hand) = hand {
-        let (from, to) = if occupied(pack) {
-            (pack, hand)
-        } else {
-            (hand, pack)
-        };
-        requests.write(MoveItemRequested { from, to });
+    let hand = CarrySlot::Hand(active.map_or_else(Hand::default, |hand| hand.0));
+    // handle_move_item swaps two occupied slots, so one message covers stow,
+    // draw and exchange alike.
+    if occupied(hand) || occupied(pack) {
+        requests.write(MoveItemRequested {
+            from: hand,
+            to: pack,
+        });
     }
 }
 
@@ -1739,6 +1733,61 @@ mod tests {
             CarrySlot::Hand(Hand::Right),
             "the item stays where it was"
         );
+    }
+
+    /// Runs `request_move_item` once with `key` pressed and returns what it
+    /// sent. No `LocalInputFrame`, so `take_action` falls back to the key.
+    fn pack_key_requests(
+        key: KeyCode,
+        active: Hand,
+        items: &[CarrySlot],
+    ) -> Vec<MoveItemRequested> {
+        let mut app = App::new();
+        app.add_message::<MoveItemRequested>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_systems(Update, request_move_item);
+        let me = app
+            .world_mut()
+            .spawn((
+                LocalPlayer,
+                crate::interaction::InteractionMode::Roaming,
+                ActiveHand(active),
+            ))
+            .id();
+        for &slot in items {
+            app.world_mut().spawn(InventorySlot { owner: me, slot });
+        }
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+        app.update();
+        app.world_mut()
+            .resource_mut::<Messages<MoveItemRequested>>()
+            .drain()
+            .collect()
+    }
+
+    /// A pack key swaps the active hand with that cell, leaving the other
+    /// hand alone; with both empty there is nothing to send.
+    #[test]
+    fn pack_key_swaps_the_active_hand_with_its_cell() {
+        let sent = pack_key_requests(
+            KeyCode::Digit2,
+            Hand::Left,
+            &[
+                CarrySlot::Hand(Hand::Left),
+                CarrySlot::Hand(Hand::Right),
+                CarrySlot::Pack(1),
+            ],
+        );
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].from, CarrySlot::Hand(Hand::Left));
+        assert_eq!(sent[0].to, CarrySlot::Pack(1));
+
+        let sent = pack_key_requests(
+            KeyCode::Digit2,
+            Hand::Left,
+            &[CarrySlot::Hand(Hand::Right), CarrySlot::Pack(0)],
+        );
+        assert!(sent.is_empty(), "empty active hand and empty cell: no move");
     }
 
     /// With two hands, "what is this actor holding" has two answers. Verbs

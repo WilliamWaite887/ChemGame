@@ -3,9 +3,9 @@
 //! Evidence identifies a technique and a place before it identifies a person:
 //!
 //! 1. Engineering reports the clamp on the Bridge assay locker (a witness).
-//! 2. Cutting the clamp reads its pairing tag, which names the field relay by
-//!    Cargo's loading bay. The relay is now a known lead.
-//! 3. Seizing the relay reads its kit tag, which names who signed the kit
+//! 2. Cutting the clamp reads its pairing tag, which points at an outgoing
+//!    crate in Cargo's loading bay. The crate is now a known lead.
+//! 3. Searching the crate reads its routing tag, which names who signed it
 //!    out. That, or witnessing the operative at illicit work, is what
 //!    publicly names them. Nothing else does: an ordinary technician working
 //!    nearby is never implicated by proximity, role or suspicion.
@@ -15,13 +15,19 @@
 //!
 //! Every report here is triggered by a crew member perceiving something, and
 //! says what they perceived, never what the chemist should do about it.
+//!
+//! **The fallback lead.** A clamp nobody happens to walk past would leave the
+//! whole operation unwitnessed. So an unreported clamp gets a routine
+//! Engineering check after a while ([`run_panel_check`]): a resident walks to
+//! the panel on their own feet, and whether they report it is the same sight
+//! test as anyone else's. Nothing is aired when they set off.
 
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    spy_active, support::SupportOfficer, CartridgeCustody, OperativeCustody, Script, SpyDevice,
-    SpyOperative, SpyPhase, SpyState, TamperState, TransmitterState,
+    spy_active, CartridgeCustody, OperativeCustody, Script, SpyDevice,
+    SpyOperative, SpyPhase, SpyState, TamperState, CrateState,
 };
 use crate::arc::discovery::{crew_sighting, report, where_seen, SIGHT_METRES};
 use crate::arc::Campaign;
@@ -32,12 +38,16 @@ use crate::lab::Solid;
 use crate::radio::{RadioChannel, RadioEntry, RadioLog};
 
 pub(super) fn register(app: &mut App) {
-    app.add_systems(
+    app.init_resource::<SpyCases>().add_systems(
         Update,
-        update_case
+        (
+            (update_case, run_panel_check, open_cases).run_if(spy_active),
+            // Ungated: a checker still walking when the arc ends goes back to
+            // work all the same.
+            return_walkers.after(crate::utility_ai::UtilityAiSet::Navigate),
+        )
             .run_if(crate::net::is_authority)
             .run_if(resource_exists::<MapReady>)
-            .run_if(spy_active)
             .run_if(in_state(crate::AppState::Playing))
             .run_if(crate::session::career_session),
     );
@@ -47,7 +57,7 @@ pub(super) fn register(app: &mut App) {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CaseFile {
     pub clamp_read: bool,
-    pub relay_read: bool,
+    pub crate_read: bool,
     /// The operative's cover name is on the board.
     pub named: bool,
 }
@@ -59,12 +69,14 @@ pub enum SpyLead {
     None,
     ClampOnLocker,
     ClampCut,
-    RelayAtCargo,
+    #[serde(alias = "RelayAtCargo")]
+    CrateAtCargo,
     CartridgeSafe,
     OperativeLoose,
     OperativeStranded,
     OperativeSurrendered,
-    RelayTransmitting,
+    #[serde(alias = "RelayTransmitting")]
+    CrateLoaded,
 }
 
 impl SpyLead {
@@ -78,8 +90,8 @@ impl SpyLead {
             SpyLead::ClampCut => {
                 "The clamp on the Bridge is dead. Whoever fitted it went to a lot of trouble."
             }
-            SpyLead::RelayAtCargo => {
-                "The dead clamp was paired to something else. Its tag carries a Cargo stores stamp."
+            SpyLead::CrateAtCargo => {
+                "The dead clamp was paired to a routing tag. It carries a Cargo outgoing-freight stamp."
             }
             SpyLead::CartridgeSafe => "Whatever was worth the clamp is in Chemistry's keeping now.",
             SpyLead::OperativeLoose => "A person of interest is still walking around the station.",
@@ -87,8 +99,8 @@ impl SpyLead {
                 "The person of interest is hanging around Cargo with nowhere left to go."
             }
             SpyLead::OperativeSurrendered => "The person of interest has stopped resisting.",
-            SpyLead::RelayTransmitting => {
-                "Something around Cargo is transmitting on a band nobody registered."
+            SpyLead::CrateLoaded => {
+                "One of the crates waiting to ship out of Cargo carries a tag that isn't on any manifest."
             }
         })
     }
@@ -98,8 +110,8 @@ fn lead(op: &super::SpyOperation) -> SpyLead {
     if op.phase == SpyPhase::Resolved {
         return SpyLead::None;
     }
-    if op.transmitter == TransmitterState::Transmitting && op.extraction_warned {
-        return SpyLead::RelayTransmitting;
+    if op.freight == CrateState::Loaded && op.crate_noticed {
+        return SpyLead::CrateLoaded;
     }
     if op.exposed {
         match op.custody {
@@ -111,8 +123,8 @@ fn lead(op: &super::SpyOperation) -> SpyLead {
             _ => {}
         }
     }
-    if op.case.clamp_read && op.transmitter == TransmitterState::Planted {
-        return SpyLead::RelayAtCargo;
+    if op.case.clamp_read && matches!(op.freight, CrateState::Tagged | CrateState::Loaded) {
+        return SpyLead::CrateAtCargo;
     }
     if op.cartridge == CartridgeCustody::World {
         return SpyLead::CartridgeSafe;
@@ -128,8 +140,6 @@ fn lead(op: &super::SpyOperation) -> SpyLead {
 
 /// How often the crew get a chance to notice something.
 const SIGHTING_SECONDS: f32 = 0.5;
-/// A transmitting relay is heard, not seen: through walls, but not far.
-const HEARING_METRES: f32 = 14.0;
 
 type Witnesses<'w, 's> = Query<
     'w,
@@ -139,7 +149,7 @@ type Witnesses<'w, 's> = Query<
         &'static Transform,
         Option<&'static Body>,
     ),
-    (Without<SpyOperative>, Without<SupportOfficer>),
+    Without<SpyOperative>,
 >;
 
 #[allow(clippy::too_many_arguments)]
@@ -152,6 +162,7 @@ pub(super) fn update_case(
     mut campaign: ResMut<Campaign>,
     mut radio: ResMut<RadioLog>,
     devices: Query<(Entity, &SpyDevice, &Transform, Option<&SpyLead>)>,
+    operatives: Query<&Transform, With<SpyOperative>>,
     crew: Witnesses,
     solids: Query<(&Transform, &Solid)>,
     mut clock: Local<f32>,
@@ -192,30 +203,37 @@ pub(super) fn update_case(
                 ));
             }
         }
-        // A transmitting relay is heard by whoever is near it.
-        if !op.extraction_warned && op.transmitter == TransmitterState::Transmitting {
-            let heard = device_at(|d| matches!(d, SpyDevice::Transmitter(_))).and_then(|at| {
-                standing()
-                    .filter(|(_, from)| from.distance(at) <= HEARING_METRES)
-                    .min_by(|a, b| a.1.distance(at).total_cmp(&b.1.distance(at)))
-                    .map(|(member, _)| {
-                        (
-                            crate::arc::discovery::Witness {
-                                name: member.name.clone(),
-                                role: member.role.clone(),
-                            },
-                            at,
-                        )
-                    })
+        // Caught at it: carrying the cassette. Plain enough that whoever sees
+        // it says who, and Security can act on it.
+        let caught_carrying = op.cartridge == CartridgeCustody::Operative;
+        if !op.exposed && op.custody == OperativeCustody::Free && caught_carrying {
+            let seen = operatives.single().ok().and_then(|transform| {
+                let at = transform.translation;
+                crew_sighting(at, SIGHT_METRES, standing(), &solids).map(|w| (w, at))
             });
+            if let Some((witness, at)) = seen {
+                op.exposed = true;
+                let text = op
+                    .cover(script)
+                    .fill(&script.lines.witnessed_carrying)
+                    .replace("{where}", &where_seen(areas.as_deref(), at));
+                radio.push(report(&witness, text).urgent());
+            }
+        }
+        // A loaded crate is noticed by Cargo's own people, who know what
+        // ought to be on the manifest: a place, not a person.
+        if !op.crate_noticed && op.freight == CrateState::Loaded {
+            let cargo = standing().filter(|(member, _)| member.role == "Cargo");
+            let heard = device_at(|d| matches!(d, SpyDevice::Crate(_)))
+                .and_then(|at| crew_sighting(at, SIGHT_METRES, cargo, &solids).map(|w| (w, at)));
             if let Some((witness, at)) = heard {
-                op.extraction_warned = true;
+                op.crate_noticed = true;
                 radio.push(
                     report(
                         &witness,
                         script
                             .lines
-                            .extraction_warning
+                            .crate_notice
                             .replace("{where}", &where_seen(areas.as_deref(), at)),
                     )
                     .urgent(),
@@ -228,25 +246,31 @@ pub(super) fn update_case(
     if op.tamper == TamperState::Cut && !op.case.clamp_read {
         op.case.clamp_read = true;
         if matches!(
-            op.transmitter,
-            TransmitterState::Planted | TransmitterState::Transmitting
+            op.freight,
+            CrateState::Tagged | CrateState::Loaded
         ) {
             radio.push(RadioEntry::new(RadioChannel::Lab, script.lines.clamp_tag.clone()).urgent());
         }
     }
-    // The relay's kit tag: read when it is seized, and it names someone.
-    if op.transmitter == TransmitterState::Seized
+    // The crate's routing tag: read when it is searched, and it names someone.
+    if op.freight == CrateState::Searched
         && op.cartridge != CartridgeCustody::Extracted
-        && !op.case.relay_read
+        && !op.case.crate_read
     {
-        op.case.relay_read = true;
+        op.case.crate_read = true;
         op.exposed = true;
-        radio.push(RadioEntry::new(RadioChannel::Lab, script.lines.relay_tag.clone()).urgent());
+        radio.push(
+            RadioEntry::new(
+                RadioChannel::Lab,
+                op.cover(script).fill(&script.lines.crate_tag),
+            )
+            .urgent(),
+        );
     }
     // However they were exposed, the board names them once.
     if op.exposed && !op.case.named {
         op.case.named = true;
-        let name = &script.operative.name;
+        let name = &op.cover(script).name;
         if let Some(arc) = campaign.active_by_id_mut(op.campaign) {
             if !arc.exposed.contains(name) {
                 arc.exposed.push(name.clone());
@@ -259,6 +283,265 @@ pub(super) fn update_case(
         if matches!(device, SpyDevice::Locker { .. }) && current != Some(&wanted) {
             commands.entity(entity).insert(wanted);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The routine panel check
+// ---------------------------------------------------------------------------
+
+/// A resident walking over to look at the Bridge panel.
+#[derive(Component)]
+pub(super) struct PanelCheck;
+
+/// Who can be sent on the check: an ordinary Engineering resident, at their
+/// own work, on their feet.
+type Checkers<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static CrewMember,
+        &'static Transform,
+        &'static Body,
+        Option<&'static crate::utility_ai::CurrentAction>,
+        &'static mut crate::utility_ai::ControlOwner,
+        &'static mut crate::utility_ai::LocomotionOwner,
+    ),
+    (
+        With<crate::crew::StationResident>,
+        With<crate::utility_ai::UtilityAgent>,
+        Without<SpyOperative>,
+    ),
+>;
+
+/// Sends an Engineering resident to the panel once a clamp has gone
+/// unreported for a while, and again later if that look missed it.
+pub(super) fn run_panel_check(
+    mut commands: Commands,
+    time: Res<Time>,
+    script: Option<Res<Script>>,
+    spots: Res<crate::lab::CrisisSpots>,
+    mut state: ResMut<SpyState>,
+    mut checkers: Checkers,
+    walking: Query<(), With<PanelCheck>>,
+) {
+    let (Some(script), Some(op)) = (script, state.0.as_mut()) else {
+        return;
+    };
+    let def = script.0.panel_check;
+    let clamp_on = matches!(op.tamper, TamperState::Installing | TamperState::Armed);
+    if !clamp_on || op.tamper_reported || op.phase == SpyPhase::Resolved {
+        op.panel_check_in = None;
+        return;
+    }
+    let left = op.panel_check_in.get_or_insert(def.after_seconds);
+    *left -= time.delta_secs();
+    if *left > 0.0 || !walking.is_empty() {
+        return;
+    }
+    let Some(panel) = script.0.site(&spots, super::SiteRole::Tamper) else {
+        return;
+    };
+    let nearest = checkers
+        .iter_mut()
+        .filter(|(_, member, _, body, _, owner, _)| {
+            member.role == "Engineering"
+                && !body.0.collapsed
+                && **owner == crate::utility_ai::ControlOwner::UtilityAction
+        })
+        .min_by(|a, b| {
+            a.2.translation
+                .distance(panel)
+                .total_cmp(&b.2.translation.distance(panel))
+        });
+    let Some((entity, _, _, _, action, mut owner, mut locomotion)) = nearest else {
+        // Everyone is busy or down: look again shortly.
+        op.panel_check_in = Some(def.retry_seconds);
+        return;
+    };
+    if crate::utility_ai::interrupt_utility_action(
+        &mut commands,
+        entity,
+        action,
+        &mut owner,
+        &mut locomotion,
+        crate::utility_ai::ControlOwner::ScriptedErrand,
+        crate::utility_ai::LocomotionOwner::Errand,
+    )
+    .is_err()
+    {
+        op.panel_check_in = Some(def.retry_seconds);
+        return;
+    }
+    // The floor beside the panel, never the clamp itself: an off-floor goal
+    // can never be reached.
+    crate::crew::send_on_errand(
+        &mut commands,
+        entity,
+        crate::crew::ErrandGoal::Point(Vec3::new(
+            panel.x,
+            crate::crew::BODY_OFFSET,
+            panel.z,
+        )),
+    );
+    commands.entity(entity).insert(PanelCheck);
+    // If this look misses it, the next one comes round in the same time.
+    op.panel_check_in = Some(def.after_seconds);
+}
+
+/// Hands a checker or an officer back to their own work the frame their walk
+/// ends, before the ownership invariants see a scripted errand with no errand.
+#[allow(clippy::type_complexity)]
+pub(super) fn return_walkers(
+    mut commands: Commands,
+    mut resolved: MessageReader<crate::crew::ErrandResolved>,
+    mut checkers: Query<
+        (
+            &mut crate::utility_ai::ControlOwner,
+            &mut crate::utility_ai::LocomotionOwner,
+        ),
+        Or<(With<PanelCheck>, With<super::support::SpyWalk>)>,
+    >,
+) {
+    for done in resolved.read() {
+        let Ok((mut owner, mut locomotion)) = checkers.get_mut(done.walker) else {
+            continue;
+        };
+        commands
+            .entity(done.walker)
+            .remove::<(PanelCheck, super::support::SpyWalk)>();
+        if crate::utility_ai::try_handoff(
+            &mut owner,
+            crate::utility_ai::ControlOwner::ScriptedErrand,
+            crate::utility_ai::ControlOwner::UtilityAction,
+        )
+        .is_ok()
+        {
+            *locomotion = crate::utility_ai::LocomotionOwner::None;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Security's cases
+// ---------------------------------------------------------------------------
+
+/// The station incidents this operation has opened, one per thing found.
+/// Not saved: the incident and investigation ledgers do not survive a reload
+/// either, so after one the cases are opened afresh and canvassed again.
+#[derive(Resource, Default)]
+pub(super) struct SpyCases {
+    campaign: Option<crate::arc::CampaignId>,
+    clamp: Option<crate::utility_ai::IncidentId>,
+    locker: Option<crate::utility_ai::IncidentId>,
+}
+
+/// Opens a real case for each thing found: the reported clamp (Tampering),
+/// and the emptied locker beside it once anyone knows to look (Theft).
+/// Security's investigators canvass them like any other covert incident, and
+/// a canvass that names the operative names him to the station.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn open_cases(
+    time: Res<Time>,
+    script: Option<Res<Script>>,
+    mut state: ResMut<SpyState>,
+    mut radio: ResMut<RadioLog>,
+    incidents: Option<ResMut<crate::utility_ai::IncidentLedger>>,
+    mut created: Option<ResMut<Messages<crate::utility_ai::IncidentCreated>>>,
+    mut cases: ResMut<SpyCases>,
+    devices: Query<(Entity, &SpyDevice, &Transform)>,
+    operatives: Query<Entity, With<SpyOperative>>,
+) {
+    use crate::utility_ai::{IncidentKind, JobDomain, Normalized};
+    let (Some(script), Some(op), Some(mut incidents)) = (script, state.0.as_mut(), incidents)
+    else {
+        return;
+    };
+    if cases.campaign != Some(op.campaign) {
+        *cases = SpyCases {
+            campaign: Some(op.campaign),
+            ..default()
+        };
+    }
+    if op.phase == SpyPhase::Resolved {
+        for id in [cases.clamp.take(), cases.locker.take()].into_iter().flatten() {
+            let _ = incidents.resolve(id);
+        }
+        return;
+    }
+    let cases = &mut *cases;
+    // A reload empties the ledger: open the case again.
+    for slot in [&mut cases.clamp, &mut cases.locker] {
+        if slot.is_some_and(|id| incidents.get(id).is_none()) {
+            *slot = None;
+        }
+    }
+
+    let found = |wanted: fn(&SpyDevice) -> bool| {
+        devices
+            .iter()
+            .find(|(_, device, _)| wanted(device))
+            .map(|(entity, _, transform)| (entity, transform.translation))
+    };
+    let mut open = |kind, (subject, at): (Entity, Vec3)| {
+        // The floor beneath it, in case anyone walks to the case's location.
+        let floor = Vec3::new(at.x, crate::crew::BODY_OFFSET, at.z);
+        let severity = Normalized::new(0.5).expect("a literal in range");
+        let id = incidents
+            .create(kind, JobDomain::Security, subject, None, floor, severity, time.elapsed_secs())
+            .ok()?;
+        if let Some(created) = created.as_deref_mut() {
+            created.write(crate::utility_ai::IncidentCreated {
+                id,
+                kind,
+                department: JobDomain::Security,
+                subject,
+                location: floor,
+                severity,
+            });
+        }
+        Some(id)
+    };
+    if cases.clamp.is_none()
+        && op.tamper_reported
+        && matches!(op.tamper, TamperState::Installing | TamperState::Armed)
+    {
+        if let Some(clamp) = found(|d| matches!(d, SpyDevice::Tamper(_))) {
+            cases.clamp = open(IncidentKind::Tampering, clamp);
+        }
+    }
+    if cases.locker.is_none() && op.tampering_known() {
+        if let Some(locker) = found(|d| {
+            matches!(
+                d,
+                SpyDevice::Locker {
+                    holds_cartridge: false
+                }
+            )
+        }) {
+            cases.locker = open(IncidentKind::Theft, locker);
+        }
+    }
+
+    // What the canvass concluded, read off the incident the way the Cult does.
+    let Ok(operative) = operatives.single() else {
+        return;
+    };
+    let named = [cases.clamp, cases.locker]
+        .into_iter()
+        .flatten()
+        .any(|id| incidents.get(id).is_some_and(|case| case.source == Some(operative)));
+    if named && !op.exposed && op.custody == OperativeCustody::Free {
+        op.exposed = true;
+        radio.push(
+            RadioEntry::new(
+                RadioChannel::Security,
+                op.cover(&script.0).fill(&script.0.lines.canvass_named),
+            )
+            .speaker("Warden Bex")
+            .urgent(),
+        );
     }
 }
 
@@ -286,26 +569,26 @@ mod tests {
     fn a_planted_relay_is_a_lead_only_once_the_clamp_is_read() {
         let mut op = op();
         op.phase = SpyPhase::Restock;
-        op.transmitter = TransmitterState::Planted;
+        op.freight = CrateState::Tagged;
         op.tamper = TamperState::Cut;
         assert_eq!(lead(&op), SpyLead::ClampCut);
         op.case.clamp_read = true;
-        assert_eq!(lead(&op), SpyLead::RelayAtCargo);
+        assert_eq!(lead(&op), SpyLead::CrateAtCargo);
     }
 
     #[test]
     fn a_transmitting_relay_outranks_everything_and_resolution_clears_it() {
         let mut op = op();
-        op.phase = SpyPhase::Extracting;
+        op.phase = SpyPhase::Shipping;
         op.exposed = true;
-        op.transmitter = TransmitterState::Transmitting;
+        op.freight = CrateState::Loaded;
         assert_eq!(
             lead(&op),
             SpyLead::OperativeLoose,
             "nobody has heard it yet"
         );
-        op.extraction_warned = true;
-        assert_eq!(lead(&op), SpyLead::RelayTransmitting);
+        op.crate_noticed = true;
+        assert_eq!(lead(&op), SpyLead::CrateLoaded);
         op.phase = SpyPhase::Resolved;
         assert_eq!(lead(&op), SpyLead::None);
     }
@@ -315,12 +598,12 @@ mod tests {
         for lead in [
             SpyLead::ClampOnLocker,
             SpyLead::ClampCut,
-            SpyLead::RelayAtCargo,
+            SpyLead::CrateAtCargo,
             SpyLead::CartridgeSafe,
             SpyLead::OperativeLoose,
             SpyLead::OperativeStranded,
             SpyLead::OperativeSurrendered,
-            SpyLead::RelayTransmitting,
+            SpyLead::CrateLoaded,
         ] {
             let text = lead.text().expect("text");
             for order in ["Lead:", "cut it", "seize", "secure them", "Stop"] {

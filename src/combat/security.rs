@@ -16,7 +16,7 @@ use crate::utility_ai::{ControlOwner, CurrentAction, LocomotionOwner};
 
 /// Slower than a walking chemist (4.2), so walking away works, slowly, and
 /// sprinting loses them. First pass, not playtested.
-const SECURITY_SPEED: f32 = 3.8;
+pub(crate) const SECURITY_SPEED: f32 = 3.8;
 /// One officer is a fight a chemist wins with bare fists; two are not.
 ///
 /// Fists land 3.75 damage a second (`melee::FISTS`), so an officer at S a
@@ -26,8 +26,8 @@ const SECURITY_SPEED: f32 = 3.8;
 /// both directions: you finish one officer with about a third of your health
 /// left, and two drop you before the first of them falls. Pinned by
 /// `tests::one_officer_is_a_fight_you_win_and_two_are_not`.
-const SECURITY_HIT_EVERY: f32 = 2.0;
-const SECURITY_HIT_BRUTE: i32 = 5;
+pub(crate) const SECURITY_HIT_EVERY: f32 = 2.0;
+pub(crate) const SECURITY_HIT_BRUTE: i32 = 5;
 
 #[allow(clippy::type_complexity)]
 pub(crate) fn security_responds(

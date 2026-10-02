@@ -43,6 +43,7 @@ const BOTANY_CAPABILITIES: [&str; 6] = [
 pub(super) const BOTANY_ROSTER: DepartmentRoster = DepartmentRoster {
     domain: JobDomain::Botany,
     core: &BOTANY_CORE,
+    expected_core: 2,
     support: &BOTANY_SUPPORT,
     expected_support: 2,
     capabilities: &BOTANY_CAPABILITIES,

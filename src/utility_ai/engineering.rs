@@ -41,6 +41,7 @@ const ENGINEERING_CAPABILITIES: [&str; 6] = [
 pub(super) const ENGINEERING_ROSTER: DepartmentRoster = DepartmentRoster {
     domain: JobDomain::Engineering,
     core: &ENGINEERING_CORE,
+    expected_core: 2,
     support: &ENGINEERING_SUPPORT,
     expected_support: 2,
     capabilities: &ENGINEERING_CAPABILITIES,

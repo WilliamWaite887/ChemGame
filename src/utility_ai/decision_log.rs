@@ -205,9 +205,13 @@ fn open_log(mut commands: Commands, time: Res<Time>) {
          rejected candidates and their scores.",
     );
     log.write(
-        "DONE = an action resolved. Anything other than Completed is worth \
-         reading: Unreachable and ReservationUnavailable are the two that \
-         strand a worker.",
+        "EXEC = travel/work resolved. Completed means the interval finished; \
+         it does not prove a domain effect committed. Unreachable and \
+         ReservationUnavailable can strand a worker.",
+    );
+    log.write(
+        "EFFECT = a covert adapter acknowledged the world consequence: \
+         Applied, Partial, or Prevented(reason), correlated by action instance.",
     );
     log.write(
         "STATION = periodic snapshot. tickets are shown available/claimed, and \
@@ -218,7 +222,7 @@ fn open_log(mut commands: Commands, time: Res<Time>) {
         "Reading it: an odd-looking choice is usually character, not a defect.          A cook who breaks for lunch mid-shift, someone who wanders to the bar,          a botanist who would rather chat, are all the system working.",
     );
     log.write(
-        "What is actually broken looks different, and looks the same every time:          a line that repeats forever, a DONE! that never becomes Completed, an          incident whose age keeps climbing, or a STATION snapshot whose numbers          stop moving.",
+        "What is actually broken looks different, and looks the same every time:          a line that repeats forever, repeated failed EXEC results, an          incident whose age keeps climbing, or a STATION snapshot whose numbers          stop moving.",
     );
     log.write("");
     info!("utility-AI decision log: {}", path.display());
@@ -318,13 +322,32 @@ fn log_resolutions(
             "!"
         };
         let line = format!(
-            "DONE{marker}{:<22} {:?}/{} = {:?}",
+            "EXEC{marker}{:<22} {:?}/{} instance={} = {:?}",
             name_of(&names, message.agent),
             message.key.action,
             message.key.target_key,
+            message.claim.action_instance,
             message.result,
         );
         log.write_collapsed(message.agent, now, line);
+    }
+}
+
+fn log_consequences(
+    mut outcomes: MessageReader<super::UtilityConsequenceResolved>,
+    names: Query<&CrewMember>,
+    log: Option<Res<AiLog>>,
+) {
+    let Some(log) = log else { return };
+    for outcome in outcomes.read() {
+        log.write(&format!(
+            "EFFECT {:<22} {:?}/{} instance={} = {:?}",
+            name_of(&names, outcome.agent),
+            outcome.key.action,
+            outcome.key.target_key,
+            outcome.claim.action_instance,
+            outcome.result
+        ));
     }
 }
 
@@ -526,6 +549,7 @@ pub(super) fn register(app: &mut App) {
         (
             log_decisions,
             log_resolutions,
+            log_consequences,
             log_incidents,
             log_station_snapshot,
         )

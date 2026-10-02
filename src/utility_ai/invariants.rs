@@ -8,8 +8,8 @@
 
 use bevy::prelude::*;
 
-use crate::crew::{CrewRoute, Errand};
 use crate::combat::Pursuit;
+use crate::crew::{CrewRoute, Errand};
 
 use super::medical::{MedicalPatient, MedicalTransportTask, TransportedPatient};
 use super::{
@@ -399,13 +399,52 @@ mod tests {
         app.world_mut().flush();
     }
 
+    /// The Spy playtest crash: an exposed operative mid-walk winds up a
+    /// punch. The strike must drop his action, not just his `Errand`.
+    #[test]
+    fn a_committed_strike_mid_walk_leaves_a_valid_owner() {
+        let mut app = app();
+        app.init_resource::<Time>()
+            .add_message::<bevy_replicon::prelude::ToClients<crate::hazards::HazardFelt>>()
+            .add_systems(Update, crate::combat::strike::run_committed_strikes);
+        let striker = app
+            .world_mut()
+            .spawn((
+                control(ControlOwner::UtilityAction, LocomotionOwner::Errand),
+                action(ActionPhase::Traveling),
+                Transform::default(),
+                crate::combat::CommittedStrike::new(9, 1.4, 1.2, 1.6, 3.5),
+            ))
+            .id();
+        give_errand(&mut app, striker);
+        app.world_mut().spawn((
+            crate::player::Chemist {
+                client: bevy_replicon::prelude::ClientId::Server,
+            },
+            Transform::from_xyz(0.8, 0.0, 0.0),
+            crate::body::Body::default(),
+        ));
+        // Panics in PostUpdate if the ownership is left half-taken.
+        app.update();
+        let world = app.world();
+        assert!(world.get::<CurrentAction>(striker).is_none());
+        assert!(world.get::<Errand>(striker).is_none());
+        assert_eq!(
+            world.get::<LocomotionOwner>(striker),
+            Some(&LocomotionOwner::None)
+        );
+        assert!(world
+            .get::<super::super::PendingUtilityInterruption>(striker)
+            .is_some());
+    }
+
     #[test]
     fn valid_controller_and_medical_transport_shapes_pass() {
         let mut app = app();
         app.world_mut().spawn((
             control(ControlOwner::UtilityAction, LocomotionOwner::None),
             CrewRoute::standing(),
-            super::super::PendingEmergencyReplacement {
+            super::super::PendingActionReplacement {
                 action: action(ActionPhase::Selected),
             },
         ));

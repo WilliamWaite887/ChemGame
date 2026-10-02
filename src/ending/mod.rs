@@ -233,7 +233,13 @@ fn report(
             .unwrap_or_else(|| campaign.antag.label().to_string()),
         won: false,
         countered: headline.countered,
-        counter_steps: headline.total,
+        // A replacement module's arc never ran the old department track; its
+        // step slots are bookkeeping, not countermeasures anyone asked for.
+        counter_steps: if campaign.module_owned() {
+            0
+        } else {
+            headline.total
+        },
         shifts: shift.shift_number,
         delivered: shift.succeeded,
         botched: shift.botched,

@@ -1113,7 +1113,7 @@ impl Department {
             Department::Security => &["Officer Reyes", "Warden Bex"],
             Department::Engineering => &["Tech Lindqvist", "Chief Engineer Morrow"],
             Department::Cargo => &["Miner Sato", "Quartermaster Rhee"],
-            Department::Service => &["Chef Dubois", "Steward Amari"],
+            Department::Service => &["Chef Dubois", "Steward Amari", crate::social::JANITOR],
             Department::Botany => &["Botanist Ivy", "Agronomist Vale"],
             Department::Bridge => &["Helmsman Odera", "Yeoman Sissel"],
         }
@@ -1743,6 +1743,16 @@ fn generate_orders(
     // plausibly make.
     let no_themes: &[String] = &[];
     let themes = forecast.as_ref().map(|f| f.themes()).unwrap_or(no_themes);
+    let cleaning: Vec<_> = pool
+        .iter()
+        .copied()
+        .filter(|request| request.themes.iter().any(|theme| theme == "cleaning"))
+        .collect();
+    let pool = if crew_def.name == crate::social::JANITOR && !cleaning.is_empty() {
+        &cleaning
+    } else {
+        pool
+    };
     let Some(request) = weighted_pick(pool, themes, rules.forecast_boost, rng.random::<f64>())
     else {
         return;
@@ -1924,7 +1934,17 @@ fn generate_specific_orders(
 
     let no_themes: &[String] = &[];
     let themes = forecast.as_ref().map(|f| f.themes()).unwrap_or(no_themes);
-    let Some(request) = weighted_pick(&in_reach, themes, rules.forecast_boost, rng.random::<f64>())
+    let cleaning: Vec<_> = in_reach
+        .iter()
+        .copied()
+        .filter(|request| request.themes.iter().any(|theme| theme == "cleaning"))
+        .collect();
+    let pool = if crew_def.name == crate::social::JANITOR && !cleaning.is_empty() {
+        &cleaning
+    } else {
+        &in_reach
+    };
+    let Some(request) = weighted_pick(pool, themes, rules.forecast_boost, rng.random::<f64>())
     else {
         return;
     };
@@ -5181,17 +5201,18 @@ mod tests {
             "the shown average moves by half the individual delta"
         );
 
-        let [dubois, amari] = Department::Service.members() else {
-            panic!("Service should have exactly two members");
+        let [dubois, amari, janitor] = Department::Service.members() else {
+            panic!("Service should have exactly three members");
         };
         shift.adjust_npc(dubois, 6);
 
         assert_eq!(shift.npc_standing(dubois), 6);
         assert_eq!(shift.npc_standing(amari), 0, "Amari must be untouched");
+        assert_eq!(shift.npc_standing(janitor), 0, "the janitor must be untouched");
         assert_eq!(
             shift.standing(Department::Service),
-            3,
-            "the shown average moves by half the individual delta"
+            2,
+            "the shown average moves by a third of the individual delta"
         );
     }
 

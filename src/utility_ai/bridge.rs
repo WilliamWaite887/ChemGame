@@ -49,6 +49,7 @@ const BRIDGE_CAPABILITIES: [&str; 4] = [
 pub(super) const BRIDGE_ROSTER: DepartmentRoster = DepartmentRoster {
     domain: JobDomain::Bridge,
     core: &BRIDGE_CORE,
+    expected_core: 2,
     support: &BRIDGE_SUPPORT,
     expected_support: 4,
     capabilities: &BRIDGE_CAPABILITIES,

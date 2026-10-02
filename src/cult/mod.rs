@@ -1173,6 +1173,8 @@ fn place_guard(
             tier: guard.tier,
         },
         Ambient::new(0.0),
+        // Without one, Focus never locks on, so no punch or splash lands.
+        Interactable::new(guard.name.clone()),
         // Where it walks back to after a chase ends.
         crate::combat::Home(transform.translation),
     ));

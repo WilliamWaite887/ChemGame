@@ -214,6 +214,12 @@
     // through anyway.
     requests: [
         (
+            reagent: "space_cleaner", amounts: [15, 20],
+            plea: "Service need cleaner for spill stains and the janitor's mop bucket.",
+            specific_plea: "Janitor Malik needs Space Cleaner for the next cleanup round.",
+            themes: ["service", "cleaning"], exact: true,
+        ),
+        (
             reagent: "firefighting_foam",
             amounts: [12, 18],
             plea: "Engineering need a non-slip cooling blanket for a live plasma-fire exercise.",

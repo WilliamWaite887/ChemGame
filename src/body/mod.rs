@@ -325,9 +325,14 @@ fn handle_apply_held(
     held: Query<(Entity, &crate::containers::InventorySlot)>,
     mut containers: Query<&mut Container>,
     // Paired only because this system is at Bevy's parameter limit.
-    (chemist_bodies, mut puddles): (
+    (chemist_bodies, mut puddles, residue): (
         Query<(), With<Chemist>>,
         Query<(Entity, &Transform, &mut crate::chem_world::ChemicalPuddle)>,
+        Query<(
+            Entity,
+            &Transform,
+            &crate::utility_ai::janitor::FloorResidue,
+        )>,
     ),
     test_subjects: Query<(), With<crate::character_lab::TestSubject>>,
     orders: Query<(
@@ -453,6 +458,29 @@ fn handle_apply_held(
                         .total_cmp(&b.translation.distance(point))
                 })
                 .map(|(entity, ..)| entity);
+            let nearest_residue = residue
+                .iter()
+                .filter(|(_, at, dirt)| {
+                    (at.translation.y - point.y).abs() < 0.5
+                        && crate::nav::flat_distance(at.translation, point) <= dirt.radius + 0.25
+                })
+                .min_by(|(_, a, _), (_, b, _)| {
+                    a.translation
+                        .distance(point)
+                        .total_cmp(&b.translation.distance(point))
+                });
+            if let Some((entity, at, _)) = nearest_residue {
+                let nearer = nearest
+                    .and_then(|entity| puddles.get(entity).ok())
+                    .is_none_or(|(_, puddle_at, _)| {
+                        at.translation.distance(point) <= puddle_at.translation.distance(point)
+                    });
+                if nearer {
+                    commands.entity(entity).despawn();
+                    emit_world_sfx(&mut sounds, Sfx::Splash, point);
+                    continue;
+                }
+            }
             let Some(Ok((_, _, mut spill))) = nearest.map(|spill| puddles.get_mut(spill)) else {
                 continue;
             };
@@ -2094,6 +2122,33 @@ mod tests {
             1,
             "a mop never leaves a spill of its own"
         );
+    }
+
+    #[test]
+    fn a_player_mop_removes_the_same_burn_and_blob_residue_as_the_janitor() {
+        use crate::utility_ai::janitor::{FloorResidue, ResidueKind};
+        for kind in [ResidueKind::BurnMark, ResidueKind::BlobGoo] {
+            let mut app = test_app();
+            let (_, mop) = chemist_holding(&mut app, ContainerKind::Mop, "water", 0);
+            let residue = app
+                .world_mut()
+                .spawn((
+                    FloorResidue { kind, radius: 0.6 },
+                    Transform::from_xyz(1.0, 0.018, 0.0),
+                ))
+                .id();
+            app.world_mut().write_message(FromClient {
+                client_id: ClientId::Server,
+                message: ApplyHeldRequested {
+                    hand: Hand::Right,
+                    target: None,
+                    point: Some(Vec3::new(1.1, 0.0, 0.0)),
+                },
+            });
+            app.update();
+            assert!(app.world().get_entity(residue).is_err());
+            assert!(contents_of(&app, mop).is_empty());
+        }
     }
 
     #[test]

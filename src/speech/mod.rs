@@ -563,7 +563,8 @@ impl SpokenAction {
             | UtilityActionId::PoisonFood
             | UtilityActionId::ConcealEvidence
             | UtilityActionId::TamperContainer
-            | UtilityActionId::Deface => None,
+            | UtilityActionId::Deface
+            | UtilityActionId::SpyAct => None,
             // Already voiced through their `NpcActivity` arrival pools, or
             // bookkeeping nobody notices.
             UtilityActionId::IdleObserve
@@ -1899,9 +1900,7 @@ impl StationMood<'_, '_> {
                         .spy
                         .as_ref()
                         .and_then(|spy| spy.0.as_ref())
-                        .is_some_and(|op| {
-                            op.tamper_reported || op.case.clamp_read || op.case.relay_read
-                        })
+                        .is_some_and(crate::spy::SpyOperation::tampering_known)
             }
             Knows::CultSighted => {
                 self.live(crate::arc::AntagId::Cult)
@@ -2038,6 +2037,8 @@ fn evidence_suspicion_line(
                 "Quiet warning: the next clean manifest is the suspicious one. Cargo is laundering a route.",
             crate::social::ResidentAntagonist::ReyesBentGuard =>
                 "Quiet warning: an inspection is being timed around the evidence locker. Do not leave it open.",
+            crate::social::ResidentAntagonist::MalikSaboteur =>
+                "Quiet warning: someone is rinsing batches without permission. Keep the finished glassware in sight.",
         };
         return Some((text.into(), SpeechTone::Wary));
     }

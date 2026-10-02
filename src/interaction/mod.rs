@@ -347,8 +347,9 @@ pub(crate) fn panel_input(
         keys.just_pressed(settings.bindings.social),
     );
     let blocks_escape = escape_blocked_by_evacuation(*screen, finished.as_deref());
-    if wheel.is_some_and(|w| w.open) {
-        free_the_cursor(cursor, true);
+    if let Some(wheel) = wheel.filter(|w| w.open) {
+        // A hold wheel aims with raw mouse travel, so the cursor stays captured.
+        free_the_cursor(cursor, !wheel.follows_mouse());
         return;
     }
 

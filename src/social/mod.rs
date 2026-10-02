@@ -33,6 +33,7 @@ pub const REYES: &str = "Officer Reyes";
 pub const BEX: &str = "Warden Bex";
 pub const DUBOIS: &str = "Chef Dubois";
 pub const AMARI: &str = "Steward Amari";
+pub const JANITOR: &str = "Janitor Malik";
 pub const IVY: &str = "Botanist Ivy";
 pub const VALE: &str = "Agronomist Vale";
 pub const LINDQVIST: &str = "Tech Lindqvist";
@@ -40,7 +41,7 @@ pub const MORROW: &str = "Chief Engineer Morrow";
 pub const ODERA: &str = "Helmsman Odera";
 pub const SISSEL: &str = "Yeoman Sissel";
 
-pub const RESIDENT_NAMES: [&str; 14] = [
+pub const RESIDENT_NAMES: [&str; 15] = [
     "Dr. Vance",
     OKONKWO,
     REYES,
@@ -51,6 +52,7 @@ pub const RESIDENT_NAMES: [&str; 14] = [
     RHEE,
     DUBOIS,
     AMARI,
+    JANITOR,
     IVY,
     VALE,
     ODERA,
@@ -71,7 +73,7 @@ pub fn resident_department(name: &str) -> Option<Department> {
         REYES | BEX => Some(Department::Security),
         LINDQVIST | MORROW => Some(Department::Engineering),
         SATO | RHEE => Some(Department::Cargo),
-        DUBOIS | AMARI => Some(Department::Service),
+        DUBOIS | AMARI | JANITOR => Some(Department::Service),
         IVY | VALE => Some(Department::Botany),
         ODERA | SISSEL => Some(Department::Bridge),
         _ => None,
@@ -131,16 +133,23 @@ pub enum ResidentAntagonist {
     OkonkwoQuack,
     SatoSmuggler,
     ReyesBentGuard,
+    MalikSaboteur,
 }
 
 impl ResidentAntagonist {
-    pub const ALL: [Self; 3] = [Self::OkonkwoQuack, Self::SatoSmuggler, Self::ReyesBentGuard];
+    pub const ALL: [Self; 4] = [
+        Self::OkonkwoQuack,
+        Self::SatoSmuggler,
+        Self::ReyesBentGuard,
+        Self::MalikSaboteur,
+    ];
 
     pub const fn resident(self) -> &'static str {
         match self {
             Self::OkonkwoQuack => OKONKWO,
             Self::SatoSmuggler => SATO,
             Self::ReyesBentGuard => REYES,
+            Self::MalikSaboteur => JANITOR,
         }
     }
 }
@@ -1199,12 +1208,14 @@ fn handle_evidence_resolution(
                     ResidentAntagonist::OkonkwoQuack => shift.requisition.quack_wards += 1,
                     ResidentAntagonist::SatoSmuggler => shift.requisition.smuggler_wards += 1,
                     ResidentAntagonist::ReyesBentGuard => shift.requisition.raid_wards += 1,
+                    ResidentAntagonist::MalikSaboteur => shift.requisition.saboteur_wards += 1,
                 }
             }
             AntagonistResolution::Turned => match selected {
                 ResidentAntagonist::OkonkwoQuack => shift.requisition.quack_wards += 1,
                 ResidentAntagonist::SatoSmuggler => shift.requisition.smuggler_wards += 1,
                 ResidentAntagonist::ReyesBentGuard => shift.requisition.raid_wards += 1,
+                ResidentAntagonist::MalikSaboteur => shift.requisition.saboteur_wards += 1,
             },
             _ => {}
         }
@@ -1378,6 +1389,7 @@ fn sync_antagonist_evidence(
     quack: Res<crate::quack::QuackProgress>,
     smuggler: Res<crate::smuggler::SmugglerProgress>,
     bent: Res<crate::bent_guard::BentGuardProgress>,
+    saboteur: Option<Res<crate::saboteur::SaboteurProgress>>,
 ) {
     let Some(selected) = social.resident_antagonist else {
         return;
@@ -1389,6 +1401,7 @@ fn sync_antagonist_evidence(
         ResidentAntagonist::OkonkwoQuack => quack.0,
         ResidentAntagonist::SatoSmuggler => smuggler.0,
         ResidentAntagonist::ReyesBentGuard => bent.0,
+        ResidentAntagonist::MalikSaboteur => saboteur.as_deref().map_or(0, |progress| progress.0),
     };
     social.evidence_progress = progress.min(3) as u8;
     if social.evidence_progress < 3 {
@@ -1413,6 +1426,9 @@ fn sync_antagonist_evidence(
                 ResidentAntagonist::SatoSmuggler => "False manifest and opened cargo sample",
                 ResidentAntagonist::ReyesBentGuard => {
                     "Unlogged requisition and retained evidence sample"
+                }
+                ResidentAntagonist::MalikSaboteur => {
+                    "Unrequested rinsing log and diluted retained sample"
                 }
             }
             .into(),
@@ -1508,7 +1524,7 @@ mod tests {
     }
 
     #[test]
-    fn all_three_antagonists_are_reachable_without_coupling_personality() {
+    fn all_resident_antagonists_are_reachable_without_coupling_personality() {
         let mut seen = BTreeSet::new();
         let mut pairs = BTreeSet::new();
         for seed in 0..512 {
@@ -1524,7 +1540,7 @@ mod tests {
                 ),
             ));
         }
-        assert_eq!(seen.len(), 3);
+        assert_eq!(seen.len(), ResidentAntagonist::ALL.len());
         for antagonist in seen {
             assert!(pairs.iter().filter(|(who, _)| who == &antagonist).count() > 1);
         }
@@ -1692,7 +1708,12 @@ mod tests {
 
     #[test]
     fn exactly_one_outsider_identity_is_replaced_for_each_assignment() {
-        let outsiders = ["Dr. Halloway", "Deckhand Prewitt", "Cadet Ferreira"];
+        let outsiders = [
+            "Dr. Halloway",
+            "Deckhand Prewitt",
+            "Cadet Ferreira",
+            "Tech Boyle",
+        ];
         for selected in ResidentAntagonist::ALL {
             let mut social = SocialState::fresh();
             social.resident_antagonist = Some(selected);

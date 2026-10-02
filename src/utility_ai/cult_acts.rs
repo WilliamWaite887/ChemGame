@@ -173,6 +173,8 @@ type Listeners<'w, 's> = Query<
         With<super::NpcJobProfile>,
         Without<crate::social::NpcCommitment>,
         Without<super::CovertGoal>,
+        // A Syndicate operative is already working for someone else.
+        Without<crate::spy::SpyOperative>,
     ),
 >;
 

@@ -52,6 +52,7 @@ const MEDICAL_CAPABILITIES: [&str; 4] = [
 pub(super) const MEDICAL_ROSTER: DepartmentRoster = DepartmentRoster {
     domain: JobDomain::Medical,
     core: &MEDICAL_CORE,
+    expected_core: 2,
     support: &MEDICAL_SUPPORT,
     expected_support: 2,
     capabilities: &MEDICAL_CAPABILITIES,

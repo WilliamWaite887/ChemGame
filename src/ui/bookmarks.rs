@@ -1,11 +1,15 @@
 //! The two ribbon tabs on the left edge of the lab.
 //!
-//! The field manual and the crew directory are the two screens a new chemist
-//! is least likely to find on their own: both are keyboard-only, and until now
-//! nothing on screen said either existed. Every *other* system in the lab
-//! announces itself — machines have panels, the hotbar draws its own slots —
-//! so these two were the only ones a player could finish a shift without ever
-//! learning about.
+//! They advertise the two hold wheels (`local_input::wheel`): MENUS for the
+//! menu wheel - the field manual, the crew directory, the radio - and BACKPACK
+//! for the backpack wheel. Those screens and the pack are what a new chemist is
+//! least likely to find on their own, and each wheel is the one key that
+//! reaches all of them. The direct keys (book, crew, radio, 1-4) still work;
+//! they just are not what the tabs teach.
+//!
+//! The MENUS tab still stands for the screens it leads to: opening the manual
+//! or the crew directory flies it out into that panel. BACKPACK has no screen
+//! of its own, so it never flies - it is a pure affordance.
 //!
 //! Each tab is drawn as the protruding ribbon of a closed book: flush with the
 //! screen edge, square on that side, rounded on the other, with a thick accent
@@ -88,17 +92,17 @@ const REST_Z: i32 = 15;
 /// in a way a machine panel is not.
 const FLIGHT_Z: i32 = 35;
 
-/// Which screen a tab stands for.
+/// Which wheel a tab stands for.
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Bookmark {
-    /// The chemistry field manual — [`InteractionMode::ReadingBook`].
-    Manual,
-    /// The crew directory and department shops — [`InteractionMode::Social`].
-    Crew,
+    /// The menu wheel, and the menu screens it opens.
+    Menus,
+    /// The backpack wheel.
+    Backpack,
 }
 
 impl Bookmark {
-    const ALL: [Self; 2] = [Self::Manual, Self::Crew];
+    const ALL: [Self; 2] = [Self::Menus, Self::Backpack];
 
     /// Position in [`Bookmark::ALL`], used to index the per-tab fade table.
     ///
@@ -106,32 +110,41 @@ impl Bookmark {
     /// tab cannot silently mis-index by picking up a default variant order.
     fn slot(self) -> usize {
         match self {
-            Self::Manual => 0,
-            Self::Crew => 1,
+            Self::Menus => 0,
+            Self::Backpack => 1,
         }
     }
 
-    /// The spine colour. Both are already in the palette: the manual takes the
-    /// book's own accent, and the crew tab takes the warm ink the game reserves
-    /// for things a *person* wrote, which is what a conversation record is.
+    /// The spine colour. Both are already in the palette: the menus take the
+    /// book's own accent, and the backpack the warm ink of handwritten labels -
+    /// the thing that tells its four beakers apart.
     fn accent(self) -> Color {
         match self {
-            Self::Manual => BOOK_ACCENT,
-            Self::Crew => LABEL_INK,
+            Self::Menus => BOOK_ACCENT,
+            Self::Backpack => LABEL_INK,
         }
     }
 
+    // ponytail: the icon set has no bag; a bottle stands in until one is drawn.
     fn icon(self) -> BookIcon {
         match self {
-            Self::Manual => BookIcon::Book,
-            Self::Crew => BookIcon::Orders,
+            Self::Menus => BookIcon::Book,
+            Self::Backpack => BookIcon::RawReagent,
         }
     }
 
     fn title(self) -> &'static str {
         match self {
-            Self::Manual => "MANUAL",
-            Self::Crew => "CREW",
+            Self::Menus => "MENUS",
+            Self::Backpack => "BACKPACK",
+        }
+    }
+
+    /// The controller wording for the chip; see [`update_bookmark_keys`].
+    fn token(self) -> &'static str {
+        match self {
+            Self::Menus => "{menu_wheel}",
+            Self::Backpack => "{pack_wheel}",
         }
     }
 
@@ -139,24 +152,24 @@ impl Bookmark {
     /// screen. The pair straddles centre rather than hanging below it.
     fn offset(self) -> f32 {
         match self {
-            Self::Manual => -(TAB_HEIGHT + 4.0),
-            Self::Crew => 4.0,
+            Self::Menus => -(TAB_HEIGHT + 4.0),
+            Self::Backpack => 4.0,
         }
     }
 
-    /// The key that opens this screen, honouring a rebind.
+    /// The key held for this wheel, honouring a rebind.
     ///
     /// The fallbacks match [`crate::settings::Bindings`]' own defaults, and are
     /// only ever reached before the settings file has loaded.
     fn key(self, settings: Option<&Settings>) -> KeyCode {
         match self {
-            Self::Manual => settings.map_or(KeyCode::KeyB, |s| s.bindings.book),
-            Self::Crew => settings.map_or(KeyCode::Tab, |s| s.bindings.social),
+            Self::Menus => settings.map_or(KeyCode::ControlLeft, |s| s.bindings.menu_wheel),
+            Self::Backpack => settings.map_or(KeyCode::Tab, |s| s.bindings.pack_wheel),
         }
     }
 }
 
-/// Whether this tab's screen is the one currently open.
+/// Whether one of this tab's screens is open. The backpack has none.
 ///
 /// A free function over the mode rather than a method on it, and pure, so the
 /// whole table is testable without a `World` — the same treatment
@@ -164,8 +177,11 @@ impl Bookmark {
 /// reason: it is one small decision that is easy to get subtly wrong.
 fn is_active(bookmark: Bookmark, mode: InteractionMode) -> bool {
     match bookmark {
-        Bookmark::Manual => matches!(mode, InteractionMode::ReadingBook(_)),
-        Bookmark::Crew => matches!(mode, InteractionMode::Social { .. }),
+        Bookmark::Menus => matches!(
+            mode,
+            InteractionMode::ReadingBook(_) | InteractionMode::Social { .. }
+        ),
+        Bookmark::Backpack => false,
     }
 }
 
@@ -502,7 +518,7 @@ pub(super) fn spawn_bookmarks(mut commands: Commands, icons: Res<BookIconAssets>
     }
 }
 
-/// Opens, closes or swaps a screen when its tab is clicked.
+/// Opens or closes a menu screen when the MENUS tab is clicked.
 ///
 /// Only while the cursor is actually free — inside either screen, or over a
 /// machine panel. While roaming the cursor is grabbed and locked to the centre
@@ -540,13 +556,13 @@ pub(super) fn click_bookmarks(
         if *interaction != Interaction::Pressed || !tab_accepts_click(tab.progress) {
             continue;
         }
-        // Clicking the tab of the screen already open closes it; clicking the
-        // other one swaps straight to it. `toggled_social`/`toggled_book`
-        // already do both — from inside the crew screen the book toggle steps
-        // to the book, and vice versa — so there is no separate swap path.
-        *mode = match tab.bookmark {
-            Bookmark::Manual => mode.toggled_book(),
-            Bookmark::Crew => mode.toggled_social(),
+        // From an open menu screen the tab closes it; from a machine panel it
+        // opens the manual over it. The backpack has nothing to open - its
+        // wheel only works while roaming, when there is no cursor to click.
+        *mode = match (tab.bookmark, *mode) {
+            (Bookmark::Backpack, _) => continue,
+            (Bookmark::Menus, InteractionMode::Social { .. }) => mode.toggled_social(),
+            (Bookmark::Menus, _) => mode.toggled_book(),
         };
         play.write(crate::audio::PlaySfx(crate::audio::Sfx::UiClick));
         return;
@@ -559,12 +575,8 @@ pub(super) fn update_bookmark_keys(
     mut chips: Query<(&BookmarkKeyText, &mut Text)>,
 ) {
     for (chip, mut text) in &mut chips {
-        let token = match chip.0 {
-            Bookmark::Manual => "{book}",
-            Bookmark::Crew => "{social}",
-        };
         let wanted = crate::local_input::presentation::binding_label(
-            token,
+            chip.0.token(),
             chip.0.key(settings.as_deref()),
             instructions.as_deref(),
         );
@@ -717,28 +729,19 @@ mod tests {
     }
 
     #[test]
-    fn bookmark_is_active_for_its_own_mode_only() {
-        // The manual, from the floor and from over a machine.
-        assert!(is_active(
-            Bookmark::Manual,
-            InteractionMode::ReadingBook(None)
-        ));
-        assert!(is_active(
-            Bookmark::Manual,
-            InteractionMode::ReadingBook(Some(machine()))
-        ));
-        assert!(!is_active(
-            Bookmark::Crew,
-            InteractionMode::ReadingBook(None)
-        ));
-
-        // The crew directory.
+    fn the_menus_tab_flies_for_either_menu_screen() {
         let social = InteractionMode::Social {
             machine: None,
             return_to_book: false,
         };
-        assert!(is_active(Bookmark::Crew, social));
-        assert!(!is_active(Bookmark::Manual, social));
+        for mode in [
+            InteractionMode::ReadingBook(None),
+            InteractionMode::ReadingBook(Some(machine())),
+            social,
+        ] {
+            assert!(is_active(Bookmark::Menus, mode), "{mode:?}");
+            assert!(!is_active(Bookmark::Backpack, mode), "{mode:?}");
+        }
 
         // Nothing else lights either tab.
         for mode in [
@@ -751,8 +754,8 @@ mod tests {
                 machine: None,
             },
         ] {
-            assert!(!is_active(Bookmark::Manual, mode), "{mode:?}");
-            assert!(!is_active(Bookmark::Crew, mode), "{mode:?}");
+            assert!(!is_active(Bookmark::Menus, mode), "{mode:?}");
+            assert!(!is_active(Bookmark::Backpack, mode), "{mode:?}");
         }
     }
 
@@ -888,32 +891,25 @@ mod tests {
         const { assert!(REST_Z < 20) };
     }
 
-    /// Swapping screens closes one tab as it opens the other, in one motion.
+    /// Crossing from the manual to the crew directory keeps the MENUS tab
+    /// landed: both are its screens, so it must not bounce home and back.
     #[test]
-    fn switching_screens_crosses_the_two_tabs() {
+    fn switching_menu_screens_keeps_the_tab_landed() {
         let social = InteractionMode::Social {
             machine: None,
-            return_to_book: false,
+            return_to_book: true,
         };
-        // Pressing Tab while the manual is open: the manual is no longer active
-        // and heads home, the crew tab becomes active and flies out. Both move
-        // on the same frame, so the two cross rather than queueing.
-        assert!(!is_active(Bookmark::Manual, social));
-        assert!(is_active(Bookmark::Crew, social));
-
-        let manual_going_home = stepped(1.0, false, 0.016);
-        let crew_flying_out = stepped(0.0, true, 0.016);
-        assert!(manual_going_home < 1.0, "the open tab must start closing");
-        assert!(crew_flying_out > 0.0, "the other must start opening");
+        assert!(is_active(Bookmark::Menus, InteractionMode::ReadingBook(None)));
+        assert!(is_active(Bookmark::Menus, social));
+        assert_eq!(stepped(1.0, true, 0.016), 1.0);
     }
 
-    /// The idle tab stays put and fully lit while the other screen is open.
+    /// The backpack tab stays put and fully lit while a menu screen is open.
     ///
-    /// It is the swap target — with the crew directory up, the manual's ribbon
-    /// is what you click to cross to the book. An earlier cut slid it off the
-    /// left edge to keep it clear of the panel, which left nothing to click.
+    /// An earlier cut slid an idle tab off the left edge to keep it clear of
+    /// the panel, which left the hint missing exactly when a screen was up.
     #[test]
-    fn the_idle_tab_stays_put_as_a_swap_target() {
+    fn the_idle_tab_stays_put() {
         // A tab that is not the active one never advances, so it sits at 0.0 —
         // on its edge, at full alpha, with nothing pulling it off screen.
         assert_eq!(stepped(0.0, false, 0.016), 0.0);
@@ -981,7 +977,7 @@ mod tests {
         app.world_mut().spawn((
             Interaction::Pressed,
             BookmarkTab {
-                bookmark: Bookmark::Manual,
+                bookmark: Bookmark::Menus,
                 progress: 1.0,
             },
         ));
@@ -1097,19 +1093,42 @@ mod tests {
     }
 
     #[test]
-    fn both_tabs_read_the_live_binding() {
+    fn both_tabs_name_their_wheel_key() {
         let mut settings = Settings::default();
-        assert_eq!(key_label(Bookmark::Manual.key(Some(&settings))), "B");
-        assert_eq!(key_label(Bookmark::Crew.key(Some(&settings))), "Tab");
+        assert_eq!(key_label(Bookmark::Menus.key(Some(&settings))), "Left Ctrl");
+        assert_eq!(key_label(Bookmark::Backpack.key(Some(&settings))), "Tab");
 
-        settings.bindings.book = KeyCode::KeyM;
-        settings.bindings.social = KeyCode::KeyN;
-        assert_eq!(key_label(Bookmark::Manual.key(Some(&settings))), "M");
-        assert_eq!(key_label(Bookmark::Crew.key(Some(&settings))), "N");
+        settings.bindings.menu_wheel = KeyCode::KeyG;
+        settings.bindings.pack_wheel = KeyCode::KeyZ;
+        assert_eq!(key_label(Bookmark::Menus.key(Some(&settings))), "G");
+        assert_eq!(key_label(Bookmark::Backpack.key(Some(&settings))), "Z");
 
         // Before the settings file loads, the tabs still name the real defaults.
-        assert_eq!(key_label(Bookmark::Manual.key(None)), "B");
-        assert_eq!(key_label(Bookmark::Crew.key(None)), "Tab");
+        assert_eq!(key_label(Bookmark::Menus.key(None)), "Left Ctrl");
+        assert_eq!(key_label(Bookmark::Backpack.key(None)), "Tab");
+    }
+
+    #[test]
+    fn clicking_the_backpack_tab_opens_nothing() {
+        let mut app = App::new();
+        app.add_message::<crate::audio::PlaySfx>()
+            .add_systems(Update, click_bookmarks);
+        let player = app
+            .world_mut()
+            .spawn((LocalPlayer, InteractionMode::ReadingBook(None)))
+            .id();
+        app.world_mut().spawn((
+            Interaction::Pressed,
+            BookmarkTab {
+                bookmark: Bookmark::Backpack,
+                progress: 0.0,
+            },
+        ));
+        app.update();
+        assert_eq!(
+            *app.world().entity(player).get::<InteractionMode>().unwrap(),
+            InteractionMode::ReadingBook(None)
+        );
     }
 
     /// The contents are clipped to the collapsed box (`Overflow::clip`), so a
@@ -1121,7 +1140,7 @@ mod tests {
         const SPINE: f32 = 4.0;
         const ICON: f32 = 22.0;
         const GAP: f32 = 8.0;
-        // "MANUAL" at 12px in the bundled monospace font, plus the key chip's
+        // "BACKPACK" at 12px in the bundled monospace font, plus the key chip's
         // own padding under it. Generous rather than exact: the point is that
         // the box is not *tighter* than its contents.
         let widest_title = Bookmark::ALL
@@ -1141,12 +1160,12 @@ mod tests {
 
     #[test]
     fn the_two_tabs_straddle_the_centre_without_overlapping() {
-        let manual = Bookmark::Manual.offset();
-        let crew = Bookmark::Crew.offset();
-        assert!(manual < 0.0, "the manual sits above centre");
-        assert!(crew > 0.0, "the crew tab sits below centre");
+        let menus = Bookmark::Menus.offset();
+        let backpack = Bookmark::Backpack.offset();
+        assert!(menus < 0.0, "the menus tab sits above centre");
+        assert!(backpack > 0.0, "the backpack tab sits below centre");
         assert!(
-            crew - (manual + TAB_HEIGHT) >= 0.0,
+            backpack - (menus + TAB_HEIGHT) >= 0.0,
             "the tabs must not overlap"
         );
     }

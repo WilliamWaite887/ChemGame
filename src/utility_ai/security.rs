@@ -47,6 +47,7 @@ const SECURITY_CAPABILITIES: [&str; 5] = [
 pub(super) const SECURITY_ROSTER: DepartmentRoster = DepartmentRoster {
     domain: JobDomain::Security,
     core: &SECURITY_CORE,
+    expected_core: 2,
     support: &SECURITY_SUPPORT,
     expected_support: 2,
     capabilities: &SECURITY_CAPABILITIES,

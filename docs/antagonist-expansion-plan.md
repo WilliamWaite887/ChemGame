@@ -616,7 +616,7 @@ Dependencies: P1.
   - *The board now shows a "Case file:" line (what is wrong, where, and one lead) from the replicated `SpyLead` on the locker. It uses only discovered facts, and a lead makes the notice public before the reveal tiers climb.*
   - *Test: an Engineering technician standing by the locker through the whole chain gets no intervention grounds and no board entry. `PROTOCOL_REVISION` is now 25.*
 - [x] Remote-control support (rule 4G): a delivered Security request (e.g. a sedative) lets Security attempt the interception themselves, slower and less reliably than a player in person. Verify a solo player can win without leaving the lab, and that doing it in person is clearly better. *Built in `src/spy/support.rs`; playtest reported passed by the user, 2026-09-30.*
-  - *Once the tampering is reported, a Security officer asks at the window for 5u of chloral hydrate. The request is exact, and its text gives the recipe.*
+  - *Once the tampering is known (reported, found, or the operative exposed), a Security officer asks at the window for 5u of chloral hydrate. The request is exact; its text names the reagent and hints at the recipe ("reeks of chlorine") without giving it.*
   - *The delivery rides the ordinary `CounterOrder` → `CounterSupportApplied` path. It banks 2 doses once, and they are saved with the operation.*
   - *When the operative is exposed or the relay starts transmitting, "Officer Dunn" walks over from Security. Each 2 s attempt has a 60% chance to sedate. A downed operative is then secured, which counts as a win.*
   - *Automated tests cover the request gating, success, both misses spending the doses, and banking once. Whether it is balanced (slower and weaker than doing it in person) has not been played yet.*
@@ -933,6 +933,15 @@ This is the 2026-09-26 snapshot. Section 17 supersedes its selection, map, Blob 
 - [x] Blob source pass: replicate saved partial rupture (current wire protocol revision 31), change the inspected site label, and show one or two restrained pixel-painted wound marks around the joint/core after effective melee hits. They persist when the chemical opening closes and fade with the site's death; no new 3D asset was introduced. Automated state/fade validation is separate from rendered and live visibility.
 - [ ] Blob live pass: verify that chemical opening, regrowth and partial rupture look distinct at first-person distance; branch severing must visibly fade downstream paint and reclaim department space. Check whether a player chooses a supply cut from what the world shows instead of cleaning isolated patches by habit. Retain the minimalist pixel-painted goo and restrained tissue animation.
 - [ ] Spy: tie the physical locker/clamp/relay/cartridge appearance and nearby crew behavior to tamper, theft, recovery and extraction states. The radio should report a distant discovery, while an investigator at the scene sees what changed and has a physical lead to pursue. Test with the radio hidden on a fresh Spy save, especially before the short-loss problem can recur.
+  - *Audit pass (2026-10-02, automated only):*
+    - *Officer Dunn no longer lingers after the arc ends; a new Spy arc starts with fresh fixtures.*
+    - *The relay stops "transmitting" (and frees its pressure lease) whenever extraction is interrupted; a restart is heard and warned again.*
+    - *Resuming a half-fitted clamp spends no second module. One `tampering_known()` gates Security's request, the locker pull and gossip.*
+    - *Fallback lead: a clamp unreported for 40 s gets a routine check by the nearest Engineering resident, who walks over and reports only by the usual sight test (`case::run_panel_check`).*
+    - *A Stranded carrier surrenders after 90 s (`stranded_surrender_seconds`, saved).*
+    - *Security called by the whine alone walks to the relay and names the operative only on sight.*
+    - *The cover varies per campaign (`operatives` pool, saved index; old saves keep Technician Hale), carries a resident-style name prompt, and device prompts no longer give orders. Exposure lines match what was witnessed.*
+    - *Live check still needed: watch the panel-check walk, the surrender timer and the new labels on a fresh Spy save with the radio hidden.*
 - [ ] Cult: audit the existing floor markings, conversion, pursuit and ritual cues with the same radio-hidden test. Keep the current Cult mechanics and art; add only a missing local cue revealed by observation.
 - [ ] Run fresh solo and guest playtests with radio hidden for one encounter each. After an action, ask "what changed here, why, and what can you try next?" Record the answer alongside `*log.txt` and a short clip. Do not check an arc complete from automated state or radio text alone.
 

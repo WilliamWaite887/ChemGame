@@ -345,6 +345,8 @@ fn arm_showdown(
                         script.showdown.hit_brute,
                     )
                     .relentless(),
+                    // Without one, Focus never locks on, so no punch lands.
+                    Interactable::new(guard_name.clone()),
                     Replicated,
                 ));
             }
@@ -360,7 +362,9 @@ fn arm_showdown(
                 color: *color,
             };
             let entity = spawn_crew_member(&mut commands, &def, 0.0);
-            commands.entity(entity).insert((Assailant, Replicated));
+            commands
+                .entity(entity)
+                .insert((Assailant, Interactable::new(name.clone()), Replicated));
         }
     }
 

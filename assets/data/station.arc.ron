@@ -145,9 +145,12 @@
 
         // -- The Syndicate Spy ---------------------------------------------
         //
-        // The hidden illicit thread in `src/antagonist` is already this: a
-        // buyer under an ordinary-sounding pretext, with a `sting_chance` that
-        // can turn one deal into an immediate raid.
+        // Every Spy arc now runs the replacement theft operation in `src/spy`
+        // (`station.spy.ron`); nothing below airs in a live game except
+        // `display`. The prose, the "A Quiet Man" showdown and steps 1-3 stay
+        // as the legacy-arc fixture the `arc` tests use. Step 0 is also the
+        // bookkeeping slot for Security's sedative request: the real order
+        // (chloral hydrate) comes from `station.spy.ron`, not from it.
         (
             id: Spy,
             display: "A Syndicate Agent",

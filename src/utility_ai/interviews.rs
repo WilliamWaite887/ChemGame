@@ -169,21 +169,36 @@ impl Investigation {
 #[derive(Resource, Default)]
 pub struct InvestigationLedger {
     cases: Vec<Investigation>,
+    // Retired findings must not reopen while their incident still exists.
+    // Pruned against the bounded incident ledger on each admission pass.
+    investigated: std::collections::HashSet<IncidentId>,
 }
 
 /// Keeps investigations bounded regardless of how eventful a shift is.
 const MAX_CASES: usize = 4;
+const MAX_HISTORY: usize = 16;
 
 impl InvestigationLedger {
     pub fn open(&mut self, investigation: Investigation) -> bool {
-        if self.cases.len() >= MAX_CASES
-            || self
-                .cases
-                .iter()
-                .any(|case| case.incident == investigation.incident)
+        if self.active().count() >= MAX_CASES || self.investigated.contains(&investigation.incident)
         {
             return false;
         }
+        while self
+            .cases
+            .iter()
+            .filter(|case| case.status != InvestigationStatus::Canvassing)
+            .count()
+            >= MAX_HISTORY
+        {
+            let oldest = self
+                .cases
+                .iter()
+                .position(|case| case.status != InvestigationStatus::Canvassing)
+                .expect("a full history contains a closed case");
+            self.cases.remove(oldest);
+        }
+        self.investigated.insert(investigation.incident);
         self.cases.push(investigation);
         true
     }
@@ -208,6 +223,7 @@ impl InvestigationLedger {
 
     pub fn clear(&mut self) {
         self.cases.clear();
+        self.investigated.clear();
     }
 }
 
@@ -216,10 +232,13 @@ pub(super) fn open_investigations(
     incidents: Res<IncidentLedger>,
     mut ledger: ResMut<InvestigationLedger>,
 ) {
+    ledger
+        .investigated
+        .retain(|id| incidents.get(*id).is_some());
     let mut fresh: Vec<_> = incidents
         .active()
         .filter(|incident| worth_investigating(incident.kind))
-        .filter(|incident| ledger.get(incident.id).is_none())
+        .filter(|incident| !ledger.investigated.contains(&incident.id))
         .cloned()
         .collect();
     fresh.sort_by_key(|incident| incident.id);
@@ -416,10 +435,7 @@ fn record_testimony(
             let fact = match subject {
                 Some(subject) => memory.best_about(subject, StimulusKind::SuspiciousHandling, now),
                 None => own_subject
-                    .and_then(|own| {
-                        memory.best_about(own, StimulusKind::SuspiciousHandling, now)
-                    })
-                    .or_else(|| memory.best(StimulusKind::SuspiciousHandling, now)),
+                    .and_then(|own| memory.best_about(own, StimulusKind::SuspiciousHandling, now)),
             };
             if let Some(fact) = fact {
                 case.testimony.push(Testimony {
@@ -515,10 +531,15 @@ mod tests {
         UtilityControlBundle,
     };
 
-    fn suspicious(actor: Option<Entity>, modality: Modality, confidence: f32) -> MemoryFact {
+    fn suspicious(
+        subject: Entity,
+        actor: Option<Entity>,
+        modality: Modality,
+        confidence: f32,
+    ) -> MemoryFact {
         MemoryFact {
             kind: StimulusKind::SuspiciousHandling,
-            subject: Some(Entity::from_raw_u32(500).unwrap()),
+            subject: Some(subject),
             actor,
             at: Vec3::ZERO,
             room_key: None,
@@ -665,6 +686,100 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unrelated_handling_never_names_a_suspect_for_another_object() {
+        let mut app = app();
+        let innocent = crew_at(&mut app, 1, 1.5);
+        let witness = crew_at(&mut app, 2, 0.5);
+        let investigator = crew_at(&mut app, 3, 0.0);
+        let handled = app.world_mut().spawn_empty().id();
+        let damaged = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .get_mut::<NpcMemory>(witness)
+            .unwrap()
+            .remember(suspicious(handled, Some(innocent), Modality::Seen, 0.9));
+        let incident = tampering(&mut app, damaged);
+        for _ in 0..4 {
+            finish_interview(&mut app, investigator, incident);
+        }
+        let case = app
+            .world()
+            .resource::<InvestigationLedger>()
+            .get(incident)
+            .unwrap();
+        assert!(case.testimony.is_empty());
+        assert_eq!(case.status, InvestigationStatus::Unsolved);
+        assert_eq!(
+            app.world()
+                .resource::<IncidentLedger>()
+                .get(incident)
+                .unwrap()
+                .source,
+            None
+        );
+    }
+
+    #[test]
+    fn closed_cases_leave_room_for_later_incidents_without_reopening() {
+        let mut app = app();
+        let incidents: Vec<_> = (0..8)
+            .map(|_| {
+                let object = app.world_mut().spawn_empty().id();
+                tampering(&mut app, object)
+            })
+            .collect();
+        // No witnesses: each real canvass closes Unsolved. The next frame
+        // admits the queued cases even though four historical cases remain.
+        for _ in 0..4 {
+            app.update();
+        }
+        let ledger = app.world().resource::<InvestigationLedger>();
+        for id in &incidents {
+            assert_eq!(
+                ledger.get(*id).unwrap().status,
+                InvestigationStatus::Unsolved
+            );
+        }
+        assert_eq!(ledger.iter().count(), incidents.len());
+        assert_eq!(ledger.active().count(), 0);
+    }
+
+    #[test]
+    fn history_is_bounded_but_retired_incidents_cannot_be_admitted_again() {
+        let mut ledger = InvestigationLedger::default();
+        for id in 1..=30 {
+            assert!(ledger.open(Investigation {
+                incident: IncidentId(id),
+                at: Vec3::ZERO,
+                status: InvestigationStatus::Canvassing,
+                interviewed: Vec::new(),
+                testimony: Vec::new()
+            }));
+            ledger.get_mut(IncidentId(id)).unwrap().status = InvestigationStatus::Unsolved;
+        }
+        assert_eq!(ledger.iter().count(), MAX_HISTORY);
+        assert!(!ledger.open(Investigation {
+            incident: IncidentId(1),
+            at: Vec3::ZERO,
+            status: InvestigationStatus::Canvassing,
+            interviewed: Vec::new(),
+            testimony: Vec::new()
+        }));
+        ledger.clear();
+        for id in 1..=5 {
+            assert_eq!(
+                ledger.open(Investigation {
+                    incident: IncidentId(id),
+                    at: Vec3::ZERO,
+                    status: InvestigationStatus::Canvassing,
+                    interviewed: Vec::new(),
+                    testimony: Vec::new()
+                }),
+                id <= 4
+            );
+        }
+    }
+
     /// The load-bearing claim: an interview reads *one witness's own memory*,
     /// so a case learns what that person saw and nothing else.
     #[test]
@@ -679,7 +794,7 @@ mod tests {
         app.world_mut()
             .get_mut::<NpcMemory>(witness)
             .unwrap()
-            .remember(suspicious(Some(culprit), Modality::Seen, 0.9));
+            .remember(suspicious(culprit, Some(culprit), Modality::Seen, 0.9));
 
         let incident = tampering(&mut app, culprit);
         app.update();
@@ -752,7 +867,7 @@ mod tests {
         app.world_mut()
             .get_mut::<NpcMemory>(witness)
             .unwrap()
-            .remember(suspicious(Some(culprit), Modality::Seen, 0.9));
+            .remember(suspicious(culprit, Some(culprit), Modality::Seen, 0.9));
 
         let incident = tampering(&mut app, culprit);
         app.update();

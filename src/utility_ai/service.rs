@@ -31,24 +31,26 @@ use crate::produce::{Produce, ProduceCatalog, ProduceId};
 
 pub const SERVICE_SECOND_CORE: &str = "Steward Amari";
 pub const SERVICE_SUPPORT: [&str; 2] = crate::crew::fluff::SERVICE_SUPPORT_NAMES;
-const SERVICE_CORE: [&str; 2] = ["Chef Dubois", SERVICE_SECOND_CORE];
+const SERVICE_CORE: [&str; 3] = ["Chef Dubois", SERVICE_SECOND_CORE, crate::social::JANITOR];
 
 const INTAKE_CAPABILITY: &str = "service.ingredient_intake";
 const PREPARE_CAPABILITY: &str = "service.prepare";
 const SERVE_CAPABILITY: &str = "service.serve";
 const HOST_CAPABILITY: &str = "service.host";
 const CLEAN_CAPABILITY: &str = "service.clean";
-const SERVICE_CAPABILITIES: [&str; 6] = [
+const SERVICE_CAPABILITIES: [&str; 7] = [
     INTAKE_CAPABILITY,
     PREPARE_CAPABILITY,
     SERVE_CAPABILITY,
     HOST_CAPABILITY,
     CLEAN_CAPABILITY,
+    super::janitor::CLEAN_FLOOR_CAPABILITY,
     super::aid::assessment_capability(JobDomain::Service),
 ];
 pub(super) const SERVICE_ROSTER: DepartmentRoster = DepartmentRoster {
     domain: JobDomain::Service,
     core: &SERVICE_CORE,
+    expected_core: 3,
     support: &SERVICE_SUPPORT,
     expected_support: 2,
     capabilities: &SERVICE_CAPABILITIES,
@@ -492,10 +494,11 @@ fn apply_eaten_servings(
         // What the contaminant looks like, if this meal was tampered with at
         // all. Measured *before* the serving so the dose that actually left the
         // bowl can be worked out afterwards.
-        let contaminant = contaminant
-            .as_deref()
-            .map(|c| c.reagent)
-            .filter(|_| tampered.as_deref().is_some_and(|t| t.culprit(meal).is_some()));
+        let contaminant = contaminant.as_deref().map(|c| c.reagent).filter(|_| {
+            tampered
+                .as_deref()
+                .is_some_and(|t| t.culprit(meal).is_some())
+        });
         let before = contaminant.map(|reagent| chemistry.solution.volume_of(reagent));
 
         if consume_meal_serving(&mut batch, &mut chemistry, &mut body, &mut blood, data).is_ok() {
@@ -547,6 +550,7 @@ fn service_profile(name: &str) -> Option<NpcJobProfile> {
     let capabilities: &[&str] = match name {
         "Chef Dubois" => &[PREPARE_CAPABILITY, CLEAN_CAPABILITY],
         SERVICE_SECOND_CORE => &[SERVE_CAPABILITY, HOST_CAPABILITY, CLEAN_CAPABILITY],
+        crate::social::JANITOR => &[CLEAN_CAPABILITY, super::janitor::CLEAN_FLOOR_CAPABILITY],
         "Cook Navarro" => &[INTAKE_CAPABILITY, PREPARE_CAPABILITY],
         "Attendant Mensah" => &[
             INTAKE_CAPABILITY,
@@ -830,6 +834,9 @@ fn apply_service_job_results(
         if work.domain != JobDomain::Service
             || work.state != JobTicketState::Completed(result.claim)
         {
+            continue;
+        }
+        if work.kind == super::janitor::CLEAN_FLOOR_KIND {
             continue;
         }
         let Some(kind) = ServiceJobKind::from_id(&work.kind) else {
@@ -1285,11 +1292,17 @@ mod tests {
         SERVICE_ROSTER.validate().unwrap();
         let dubois = service_profile("Chef Dubois").unwrap();
         let amari = service_profile(SERVICE_SECOND_CORE).unwrap();
+        let janitor = service_profile(crate::social::JANITOR).unwrap();
         let navarro = service_profile(SERVICE_SUPPORT[0]).unwrap();
         let mensah = service_profile(SERVICE_SUPPORT[1]).unwrap();
 
         assert_eq!(dubois.narrative_tier, NarrativeTier::Core);
         assert_eq!(amari.narrative_tier, NarrativeTier::Core);
+        assert_eq!(janitor.narrative_tier, NarrativeTier::Core);
+        assert!(janitor.can_do(&JobCapability::new(
+            super::super::janitor::CLEAN_FLOOR_CAPABILITY
+        )));
+        assert!(!janitor.can_do(&JobCapability::new(PREPARE_CAPABILITY)));
         assert_eq!(navarro.narrative_tier, NarrativeTier::Support);
         assert_eq!(mensah.narrative_tier, NarrativeTier::Support);
         assert!(dubois.can_do(&JobCapability::new(PREPARE_CAPABILITY)));
@@ -1300,12 +1313,13 @@ mod tests {
     }
 
     #[test]
-    fn only_the_four_authored_service_workers_migrate() {
+    fn only_the_five_authored_service_workers_migrate() {
         let mut app = App::new();
         app.add_systems(Update, (activate_service_work, ApplyDeferred).chain());
         for name in [
             "Chef Dubois",
             SERVICE_SECOND_CORE,
+            crate::social::JANITOR,
             SERVICE_SUPPORT[0],
             SERVICE_SUPPORT[1],
             "Botanist Ivy",
@@ -1328,7 +1342,7 @@ mod tests {
             .iter(world)
             .map(|member| member.name.as_str())
             .collect();
-        assert_eq!(names.len(), 4);
+        assert_eq!(names.len(), 5);
         assert!(!names.contains("Botanist Ivy"));
         assert!(SERVICE_CORE.into_iter().all(|name| names.contains(name)));
         assert!(SERVICE_SUPPORT.into_iter().all(|name| names.contains(name)));
@@ -1379,7 +1393,7 @@ mod tests {
     }
 
     #[test]
-    fn four_workers_run_the_bounded_physical_ingredient_to_cleanup_pipeline() {
+    fn five_workers_run_the_bounded_physical_ingredient_to_cleanup_pipeline() {
         let mut app = App::new();
         let data = chemistry();
         let areas = crate::lab::WalkableAreas::from_floor_plan();
@@ -1590,8 +1604,8 @@ mod tests {
             .collect();
         assert_eq!(
             workers.len(),
-            4,
-            "Service did not distribute work across all four residents: {:?}",
+            SERVICE_CORE.len() + SERVICE_SUPPORT.len(),
+            "Service did not distribute work across all residents: {:?}",
             app.world().resource::<CompletionLog>().0
         );
     }

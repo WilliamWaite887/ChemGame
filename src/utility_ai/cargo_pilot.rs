@@ -22,6 +22,8 @@ use crate::crew::{Ambient, CrewMember, StationResident};
 pub const CARGO_SECOND_CORE: &str = "Quartermaster Rhee";
 pub const CARGO_SUPPORT: [&str; 2] = crate::crew::fluff::CARGO_SUPPORT_NAMES;
 const CARGO_CORE: [&str; 2] = ["Miner Sato", CARGO_SECOND_CORE];
+/// [`CargoJobCompleted::kind`] for a freight unit sent out (the Spy reads it).
+pub const CARGO_DISPATCH_JOB: &str = "cargo.dispatch";
 const CARGO_CAPABILITY: &str = "cargo.operations";
 const MEDICAL_REQUEST_CAPABILITY: &str = "medical.request_treatment";
 const CARGO_CAPABILITIES: [&str; 3] = [
@@ -32,6 +34,7 @@ const CARGO_CAPABILITIES: [&str; 3] = [
 pub(super) const CARGO_ROSTER: DepartmentRoster = DepartmentRoster {
     domain: JobDomain::Cargo,
     core: &CARGO_CORE,
+    expected_core: 2,
     support: &CARGO_SUPPORT,
     expected_support: 2,
     capabilities: &CARGO_CAPABILITIES,
@@ -72,7 +75,7 @@ impl CargoJobKind {
             Self::ReviewManifest => "cargo.manifest",
             Self::WeighFreight => "cargo.weigh",
             Self::SortFreight => "cargo.sort",
-            Self::DispatchFreight => "cargo.dispatch",
+            Self::DispatchFreight => CARGO_DISPATCH_JOB,
             Self::ClearRequisition => "cargo.requisition",
         }
     }

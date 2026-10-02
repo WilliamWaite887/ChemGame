@@ -22,8 +22,8 @@ use crate::AppState;
 
 /// Lines kept in the log before the oldest scrolls off.
 ///
-/// Bigger than the small always-on HUD feed shows at once (`ui::RADIO_SLOTS`,
-/// 6) — this is the depth of history the standing board's scrollable radio
+/// Bigger than the small always-on HUD feed shows at once (`ui::RADIO_FEED_SLOTS`,
+/// 3) — this is the depth of history the standing board's scrollable radio
 /// section can show. `RadioEntry` is small and `broadcast_radio` already
 /// resends the whole buffer as one snapshot on every change, so 40 stays
 /// trivial next to everything else already crossing the wire per frame.

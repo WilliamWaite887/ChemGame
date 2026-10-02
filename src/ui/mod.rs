@@ -69,7 +69,11 @@ use tooltip::{accessibility_label, TooltipSource, TooltipState};
 /// the order that is about to expire, which is the one the player most needs.
 /// `the_order_queue_has_a_slot_for_every_concurrent_order` holds the two together.
 pub(crate) const ORDER_SLOTS: usize = 5;
+/// Feed lines allowed to wait for a slot before the oldest is counted missed.
 const RADIO_PENDING_CAPACITY: usize = 6;
+/// Routine and ambient radio lines on screen at once, bottom-left. More than
+/// one so a burst drains in parallel; few enough to stay out of the room.
+const RADIO_FEED_SLOTS: usize = 3;
 
 // Shared with the main menu, so the first screen the player sees and every
 // panel afterwards are visibly the same game.
@@ -280,7 +284,13 @@ impl Plugin for UiPlugin {
                 update_phase_banner,
                 update_order_queue,
                 (update_vitals_panel, update_hotbar, update_room_label),
-                (update_radio_dispatch, animate_radio_dispatch),
+                (
+                    toggle_radio_log,
+                    update_radio_dispatch,
+                    animate_radio_dispatch,
+                    draw_radio_log,
+                )
+                    .chain(),
                 scroll_active_pane,
                 announce_discoveries,
                 announce_accepting_toggle,
@@ -324,6 +334,7 @@ impl Plugin for UiPlugin {
         .init_resource::<LastSignState>()
         .init_resource::<ThermostatDrag>()
         .init_resource::<RadioDispatchQueue>()
+        .init_resource::<RadioLogOpen>()
         .add_message::<ShowToast>();
     }
 }
@@ -3079,47 +3090,52 @@ fn draw_radio_history(panel: &mut ChildSpawnerCommands, radio: &RadioLog) {
         return;
     }
     for entry in &radio.entries {
-        let accent = radio_channel_color(entry.channel);
-        let message = match entry.tone {
-            RadioTone::Positive => Color::srgb(0.70, 0.90, 0.72),
-            RadioTone::Negative => Color::srgb(0.92, 0.76, 0.72),
-            RadioTone::Neutral => TEXT,
-        };
-        let marker = match entry.priority {
-            RadioPriority::RedAlert => "  ·  RED ALERT",
-            RadioPriority::StationWide => "  ·  STATION-WIDE",
-            RadioPriority::Urgent => "  ·  URGENT",
-            _ if entry.announcement => "  ·  ANNOUNCEMENT",
-            _ => "",
-        };
-        let speaker = entry.speaker.as_deref().unwrap_or("Open carrier");
-        panel
-            .spawn((
-                Node {
-                    flex_direction: FlexDirection::Column,
-                    padding: UiRect::axes(px(10), px(7)),
-                    row_gap: px(3),
-                    border: UiRect::left(px(3)),
-                    ..default()
-                },
-                BackgroundColor(Color::srgba(0.09, 0.10, 0.12, 0.86)),
-                BorderColor::all(accent),
-            ))
-            .with_children(|row| {
-                row.spawn(label(
-                    format!(
-                        "{}  ·  {}  ·  {}{}",
-                        entry.channel.tag(),
-                        entry.channel.label(),
-                        speaker,
-                        marker
-                    ),
-                    12.0,
-                    accent,
-                ));
-                row.spawn(label(entry.text.clone(), 13.0, message));
-            });
+        draw_radio_row(panel, entry);
     }
+}
+
+/// One line of radio history, shared by the board and the recent-radio overlay.
+fn draw_radio_row(panel: &mut ChildSpawnerCommands, entry: &RadioEntry) {
+    let accent = radio_channel_color(entry.channel);
+    let message = match entry.tone {
+        RadioTone::Positive => Color::srgb(0.70, 0.90, 0.72),
+        RadioTone::Negative => Color::srgb(0.92, 0.76, 0.72),
+        RadioTone::Neutral => TEXT,
+    };
+    let marker = match entry.priority {
+        RadioPriority::RedAlert => "  ·  RED ALERT",
+        RadioPriority::StationWide => "  ·  STATION-WIDE",
+        RadioPriority::Urgent => "  ·  URGENT",
+        _ if entry.announcement => "  ·  ANNOUNCEMENT",
+        _ => "",
+    };
+    let speaker = entry.speaker.as_deref().unwrap_or("Open carrier");
+    panel
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::axes(px(10), px(7)),
+                row_gap: px(3),
+                border: UiRect::left(px(3)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.09, 0.10, 0.12, 0.86)),
+            BorderColor::all(accent),
+        ))
+        .with_children(|row| {
+            row.spawn(label(
+                format!(
+                    "{}  ·  {}  ·  {}{}",
+                    entry.channel.tag(),
+                    entry.channel.label(),
+                    speaker,
+                    marker
+                ),
+                12.0,
+                accent,
+            ));
+            row.spawn(label(entry.text.clone(), 13.0, message));
+        });
 }
 
 /// One department's standing, values, and live requisitions. The caller has
@@ -8873,7 +8889,7 @@ fn update_order_queue(
             "{social}",
             settings
                 .as_deref()
-                .map_or(KeyCode::Tab, |settings| settings.bindings.social),
+                .map_or(KeyCode::KeyN, |settings| settings.bindings.social),
             instructions.as_deref()
         ),
         shift.succeeded,
@@ -9134,6 +9150,22 @@ fn hotbar_label(marked: &crate::labels::Label) -> String {
     format!("\"{cut}…\"")
 }
 
+/// The short name a carried item shows in a hotbar cell or pack wheel wedge.
+/// The label wins over the kind: four identical beakers otherwise all read
+/// "Beaker", and telling them apart means opening each one.
+pub(crate) fn carried_item_name(
+    container: Option<&Container>,
+    interactable: Option<&Interactable>,
+    label: Option<&crate::labels::Label>,
+) -> String {
+    match (container, interactable, label) {
+        (_, _, Some(marked)) if !marked.0.trim().is_empty() => hotbar_label(marked),
+        (Some(container), _, _) => hotbar_container_name(container.kind).to_string(),
+        (None, Some(interactable), _) => interactable.label.clone(),
+        _ => "Item".to_string(),
+    }
+}
+
 fn spawn_hotbar(mut commands: Commands) {
     commands
         .spawn((
@@ -9286,18 +9318,14 @@ fn update_hotbar(
                 TEXT_DIM,
             ),
             HotbarText::Name(_) => match item {
-                // The label wins over the kind here, and this is the place it
-                // earns the whole feature: a hotbar of four identical beakers
-                // is otherwise four cells reading "Beaker", and telling them
-                // apart means opening each one.
-                Some((_, _, _, Some(marked))) if !marked.0.trim().is_empty() => {
-                    (hotbar_label(marked), LABEL_INK)
-                }
-                Some((_, Some(container), _, _)) => {
-                    (hotbar_container_name(container.kind).to_string(), TEXT)
-                }
-                Some((_, None, Some(interactable), _)) => (interactable.label.clone(), TEXT),
-                Some(_) => ("Item".to_string(), TEXT),
+                Some((_, container, interactable, marked)) => (
+                    carried_item_name(container, interactable, marked),
+                    if marked.is_some_and(|m| !m.0.trim().is_empty()) {
+                        LABEL_INK
+                    } else {
+                        TEXT
+                    },
+                ),
                 None => ("-".to_string(), Color::srgb(0.34, 0.37, 0.42)),
             },
             HotbarText::Amount(_) => match item {
@@ -9607,12 +9635,6 @@ fn update_room_label(
     }
 }
 
-/// Slot 0 shows the oldest of the `slots` most recent lines.
-///
-/// The HUD only ever shows a fixed-size trailing window onto a log that can
-/// now hold far more than that window - `log.entries.get(slot.0)` alone
-/// only read as "the most recent lines" back when the log's own capacity
-/// happened to equal the window size.
 #[derive(Clone)]
 struct DispatchItem {
     entry: RadioEntry,
@@ -9626,14 +9648,32 @@ impl DispatchItem {
             entry,
         }
     }
+
+    /// Fades in over 0.2s and out over the last 0.5s.
+    fn alpha(&self) -> f32 {
+        let elapsed = dispatch_seconds(&self.entry) - self.remaining;
+        (elapsed / 0.2).clamp(0.0, 1.0) * (self.remaining / 0.5).clamp(0.0, 1.0)
+    }
 }
 
+/// What the radio HUD is showing, and what is waiting for room.
+///
+/// Urgent-and-above lines take the one top banner, a higher priority preempting
+/// a lower one. Everything else shares a short stack bottom-left, so a burst
+/// drains several at a time instead of single file. Silent lines are the
+/// chemist's own action feedback rather than radio traffic: they skip both and
+/// show at once under the crosshair. A line that would wait too long is counted
+/// as missed instead of vanishing - it is still in the Standing Board's
+/// history, and the feed's chip says so.
 #[derive(Resource, Default)]
 struct RadioDispatchQueue {
     baselined: bool,
     cursor: Option<u64>,
     pending: VecDeque<DispatchItem>,
-    current: Option<DispatchItem>,
+    banner: Option<DispatchItem>,
+    feed: Vec<DispatchItem>,
+    note: Option<DispatchItem>,
+    missed: u32,
 }
 
 impl RadioDispatchQueue {
@@ -9658,25 +9698,37 @@ impl RadioDispatchQueue {
 
     fn enqueue(&mut self, entry: RadioEntry) {
         let incoming = DispatchItem::new(entry);
+        if incoming.entry.silent {
+            // Newest wins: it describes what the chemist just did.
+            self.note = Some(incoming);
+            return;
+        }
         let preempts = incoming.entry.priority >= RadioPriority::Urgent
             && self
-                .current
+                .banner
                 .as_ref()
-                .is_some_and(|current| incoming.entry.priority > current.entry.priority);
+                .is_some_and(|banner| incoming.entry.priority > banner.entry.priority);
         if preempts {
-            if let Some(interrupted) = self.current.take() {
+            if let Some(interrupted) = self.banner.take() {
                 self.pending.push_front(interrupted);
             }
-            self.current = Some(incoming);
+            self.banner = Some(incoming);
         } else {
             self.pending.push_back(incoming);
         }
         self.trim_pending();
     }
 
+    /// Only feed traffic is ever trimmed; an urgent line always gets its banner.
     fn trim_pending(&mut self) {
-        while self.pending.len() > RADIO_PENDING_CAPACITY {
-            let discard = self
+        let feed_waiting = |pending: &VecDeque<DispatchItem>| {
+            pending
+                .iter()
+                .filter(|item| item.entry.priority < RadioPriority::Urgent)
+                .count()
+        };
+        while feed_waiting(&self.pending) > RADIO_PENDING_CAPACITY {
+            let Some(discard) = self
                 .pending
                 .iter()
                 .position(|item| item.entry.priority == RadioPriority::Ambient)
@@ -9685,31 +9737,67 @@ impl RadioDispatchQueue {
                         .iter()
                         .position(|item| item.entry.priority == RadioPriority::Routine)
                 })
-                .unwrap_or(0);
+            else {
+                break;
+            };
             self.pending.remove(discard);
+            self.missed += 1;
         }
     }
 
-    fn start_next(&mut self) {
-        if self.current.is_some() || self.pending.is_empty() {
-            return;
+    fn tick(&mut self, delta: f32) {
+        for slot in [&mut self.banner, &mut self.note] {
+            if slot.as_mut().is_some_and(|item| {
+                item.remaining -= delta;
+                item.remaining <= 0.0
+            }) {
+                *slot = None;
+            }
         }
-        let highest = self
-            .pending
-            .iter()
-            .map(|item| item.entry.priority)
-            .max()
-            .unwrap_or_default();
-        let index = self
-            .pending
-            .iter()
-            .position(|item| item.entry.priority == highest)
-            .unwrap_or(0);
-        self.current = self.pending.remove(index);
+        self.feed.retain_mut(|item| {
+            item.remaining -= delta;
+            item.remaining > 0.0
+        });
+    }
+
+    fn start_next(&mut self) {
+        if self.banner.is_none() {
+            let highest = self
+                .pending
+                .iter()
+                .map(|item| item.entry.priority)
+                .filter(|priority| *priority >= RadioPriority::Urgent)
+                .max();
+            if let Some(highest) = highest {
+                let index = self
+                    .pending
+                    .iter()
+                    .position(|item| item.entry.priority == highest)
+                    .unwrap_or(0);
+                self.banner = self.pending.remove(index);
+            }
+        }
+        while self.feed.len() < RADIO_FEED_SLOTS {
+            let Some(index) = self
+                .pending
+                .iter()
+                .position(|item| item.entry.priority < RadioPriority::Urgent)
+            else {
+                break;
+            };
+            self.feed.extend(self.pending.remove(index));
+        }
+    }
+
+    fn shown(&self) -> impl Iterator<Item = &DispatchItem> {
+        self.banner.iter().chain(&self.feed).chain(&self.note)
     }
 }
 
 fn dispatch_seconds(entry: &RadioEntry) -> f32 {
+    if entry.silent {
+        return 3.5;
+    }
     let base: f32 = match entry.priority {
         RadioPriority::Ambient => 5.0,
         RadioPriority::Routine => 7.0,
@@ -9730,57 +9818,117 @@ fn dispatch_seconds(entry: &RadioEntry) -> f32 {
     }
 }
 
+/// The top banner's root, keyed by the line it shows.
 #[derive(Component)]
-struct RadioDispatchCard(u64);
+struct RadioBanner(u64);
 
-#[derive(Component)]
-struct RadioCardBackground(Color);
-
-#[derive(Component)]
-struct RadioCardText(Color);
-
-fn reset_radio_dispatch(mut queue: ResMut<RadioDispatchQueue>) {
-    *queue = RadioDispatchQueue::default();
+/// The bottom-left stack's root, keyed by everything that changes its layout.
+#[derive(Component, Clone, Default, PartialEq)]
+struct RadioFeed {
+    lines: Vec<u64>,
+    missed: u32,
 }
 
+#[derive(Component)]
+struct RadioFeedCard(u64);
+
+/// The silent-line note under the crosshair.
+#[derive(Component)]
+struct ActionNote(u64);
+
+/// Base colours, keyed by sequence so each card fades on its own clock.
+#[derive(Component)]
+struct RadioCardBackground(u64, Color);
+
+#[derive(Component)]
+struct RadioCardText(u64, Color);
+
+fn reset_radio_dispatch(
+    mut queue: ResMut<RadioDispatchQueue>,
+    mut log_open: ResMut<RadioLogOpen>,
+) {
+    *queue = RadioDispatchQueue::default();
+    *log_open = RadioLogOpen::default();
+}
+
+#[allow(clippy::too_many_arguments)]
 fn update_radio_dispatch(
     mut commands: Commands,
     time: Res<Time>,
     log: Res<RadioLog>,
     mut queue: ResMut<RadioDispatchQueue>,
-    cards: Query<(Entity, &RadioDispatchCard)>,
+    history_open: Query<(), With<RadioHistoryPane>>,
+    log_open: Res<RadioLogOpen>,
+    settings: Option<Res<crate::settings::Settings>>,
+    banners: Query<(Entity, &RadioBanner)>,
+    feeds: Query<(Entity, &RadioFeed)>,
+    notes: Query<(Entity, &ActionNote)>,
 ) {
     queue.ingest(&log);
+    queue.tick(time.delta_secs());
+    queue.start_next();
+    // Reading either history is catching up on what was missed.
+    if !history_open.is_empty() || log_open.0 {
+        queue.missed = 0;
+    }
 
-    if let Some(current) = queue.current.as_mut() {
-        current.remaining -= time.delta_secs();
-        if current.remaining <= 0.0 {
-            queue.current = None;
+    let banner = queue.banner.as_ref().map(|item| item.entry.sequence);
+    if banners.iter().next().map(|(_, shown)| shown.0) != banner {
+        for (entity, _) in &banners {
+            commands.entity(entity).despawn();
+        }
+        if let Some(item) = &queue.banner {
+            spawn_radio_banner(&mut commands, &item.entry);
         }
     }
-    queue.start_next();
 
-    let wanted = queue.current.as_ref().map(|item| item.entry.sequence);
-    let visible = cards.iter().next().map(|(_, card)| card.0);
-    if visible == wanted {
-        return;
+    // The overlay already shows these lines; the stack would sit under it.
+    let feed = if log_open.0 {
+        RadioFeed::default()
+    } else {
+        RadioFeed {
+            lines: queue.feed.iter().map(|item| item.entry.sequence).collect(),
+            missed: queue.missed,
+        }
+    };
+    let shown = feeds
+        .iter()
+        .next()
+        .map(|(_, shown)| shown.clone())
+        .unwrap_or_default();
+    if shown != feed {
+        for (entity, _) in &feeds {
+            commands.entity(entity).despawn();
+        }
+        if feed != RadioFeed::default() {
+            let key = radio_log_key(settings.as_deref());
+            spawn_radio_feed(&mut commands, &queue.feed, feed, key);
+        }
     }
-    for (entity, _) in &cards {
-        commands.entity(entity).despawn();
-    }
-    if let Some(current) = queue.current.as_ref() {
-        spawn_radio_dispatch_card(&mut commands, &current.entry);
+
+    let note = queue.note.as_ref().map(|item| item.entry.sequence);
+    if notes.iter().next().map(|(_, shown)| shown.0) != note {
+        for (entity, _) in &notes {
+            commands.entity(entity).despawn();
+        }
+        if let Some(item) = &queue.note {
+            spawn_action_note(&mut commands, &item.entry);
+        }
     }
 }
 
-fn spawn_radio_dispatch_card(commands: &mut Commands, entry: &RadioEntry) {
-    let elevated = entry.priority >= RadioPriority::Urgent;
-    let channel = radio_channel_color(entry.channel);
-    let body = match entry.tone {
+fn radio_body_color(entry: &RadioEntry) -> Color {
+    match entry.tone {
         RadioTone::Positive => Color::srgb(0.70, 0.93, 0.72),
         RadioTone::Negative => Color::srgb(0.96, 0.78, 0.70),
         RadioTone::Neutral => TEXT,
-    };
+    }
+}
+
+fn spawn_radio_banner(commands: &mut Commands, entry: &RadioEntry) {
+    let seq = entry.sequence;
+    let channel = radio_channel_color(entry.channel);
+    let body = radio_body_color(entry);
     let heading = match entry.priority {
         RadioPriority::RedAlert => "RED ALERT".to_string(),
         RadioPriority::StationWide => "BRIDGE PRIORITY".to_string(),
@@ -9793,98 +9941,320 @@ fn spawn_radio_dispatch_card(commands: &mut Commands, entry: &RadioEntry) {
     // most needs the treatment losing it.
     let background = if entry.priority >= RadioPriority::StationWide {
         Color::srgba(0.20, 0.07, 0.06, 0.96)
-    } else if entry.priority == RadioPriority::Urgent {
-        Color::srgba(0.18, 0.10, 0.07, 0.95)
     } else {
-        Color::srgba(0.05, 0.06, 0.08, 0.92)
+        Color::srgba(0.18, 0.10, 0.07, 0.95)
     };
 
     commands
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                top: if elevated { px(64) } else { Val::Auto },
-                bottom: if elevated { Val::Auto } else { px(16) },
-                left: if elevated { px(0) } else { px(16) },
-                width: if elevated { percent(100) } else { px(560) },
-                justify_content: if elevated {
-                    JustifyContent::Center
-                } else {
-                    JustifyContent::FlexStart
-                },
+                top: px(64),
+                left: px(0),
+                width: percent(100),
+                justify_content: JustifyContent::Center,
                 ..default()
             },
             GlobalZIndex(40),
-            RadioDispatchCard(entry.sequence),
+            RadioBanner(seq),
             crate::until_we_leave_the_lab(),
         ))
         .with_children(|outer| {
             outer
                 .spawn((
                     Node {
-                        width: if elevated { px(680) } else { percent(100) },
+                        width: px(680),
                         flex_direction: FlexDirection::Column,
                         padding: UiRect::all(px(14)),
                         row_gap: px(4),
-                        border: UiRect::left(px(if elevated { 6 } else { 4 })),
+                        border: UiRect::left(px(6)),
                         border_radius: BorderRadius::all(px(7)),
                         ..default()
                     },
                     BackgroundColor(background),
                     BorderColor::all(channel),
-                    RadioCardBackground(background),
+                    RadioCardBackground(seq, background),
                 ))
                 .with_children(|card| {
                     card.spawn((
                         Text::new(heading),
-                        TextFont::from_font_size(if elevated { 14.0 } else { 12.0 }),
+                        TextFont::from_font_size(14.0),
                         TextColor(channel),
-                        RadioCardText(channel),
+                        RadioCardText(seq, channel),
                     ));
                     card.spawn((
                         Text::new(speaker.to_string()),
                         TextFont::from_font_size(15.0),
                         TextColor(TEXT),
-                        RadioCardText(TEXT),
+                        RadioCardText(seq, TEXT),
                     ));
                     card.spawn((
                         Text::new(entry.text.clone()),
-                        TextFont::from_font_size(if elevated { 17.0 } else { 15.0 }),
+                        TextFont::from_font_size(17.0),
                         TextColor(body),
-                        RadioCardText(body),
+                        RadioCardText(seq, body),
                     ));
                 });
         });
 }
 
+/// Rebuilt whole whenever a line arrives, leaves or the missed count moves;
+/// each card's fade is keyed to its own line, so a rebuild never re-animates
+/// the cards that were already up.
+fn spawn_radio_feed(
+    commands: &mut Commands,
+    items: &[DispatchItem],
+    feed: RadioFeed,
+    key: KeyCode,
+) {
+    let missed = feed.missed;
+    commands
+        .spawn((
+            // Clear of the push-to-talk indicator, which owns the corner
+            // itself (`voice::capture::spawn_transmitting_indicator`).
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: px(52),
+                left: px(16),
+                width: px(480),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::FlexStart,
+                row_gap: px(6),
+                ..default()
+            },
+            GlobalZIndex(40),
+            feed,
+            crate::until_we_leave_the_lab(),
+        ))
+        .with_children(|column| {
+            if missed > 0 {
+                column
+                    .spawn((
+                        Node {
+                            padding: UiRect::axes(px(8), px(3)),
+                            border_radius: BorderRadius::all(px(5)),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.18, 0.15, 0.09, 0.92)),
+                    ))
+                    .with_children(|chip| {
+                        chip.spawn((
+                            Text::new(format!(
+                                "+{missed} missed  ·  {} for recent radio",
+                                crate::settings::key_label(key)
+                            )),
+                            TextFont::from_font_size(12.0),
+                            TextColor(Color::srgb(0.95, 0.85, 0.55)),
+                        ));
+                    });
+            }
+            // Oldest on top, newest nearest the screen edge.
+            for item in items {
+                spawn_feed_card(column, &item.entry);
+            }
+        });
+}
+
+fn spawn_feed_card(column: &mut ChildSpawnerCommands, entry: &RadioEntry) {
+    let seq = entry.sequence;
+    let channel = radio_channel_color(entry.channel);
+    let body = radio_body_color(entry);
+    let background = Color::srgba(0.05, 0.06, 0.08, 0.90);
+    let source = if entry.announcement {
+        "PA".to_string()
+    } else {
+        entry.channel.tag().to_string()
+    };
+    let heading = match entry.speaker.as_deref() {
+        Some(speaker) => format!("{source}  ·  {speaker}"),
+        None => source,
+    };
+    column
+        .spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::axes(px(12), px(8)),
+                row_gap: px(2),
+                border: UiRect::left(px(4)),
+                border_radius: BorderRadius::all(px(6)),
+                ..default()
+            },
+            BackgroundColor(background),
+            BorderColor::all(channel),
+            RadioCardBackground(seq, background),
+            RadioFeedCard(seq),
+        ))
+        .with_children(|card| {
+            card.spawn((
+                Text::new(heading),
+                TextFont::from_font_size(12.0),
+                TextColor(channel),
+                RadioCardText(seq, channel),
+            ));
+            card.spawn((
+                Text::new(entry.text.clone()),
+                TextFont::from_font_size(14.0),
+                TextColor(body),
+                RadioCardText(seq, body),
+            ));
+        });
+}
+
+/// Just under the crosshair, where the chemist is already looking when they
+/// do the thing it describes.
+fn spawn_action_note(commands: &mut Commands, entry: &RadioEntry) {
+    let seq = entry.sequence;
+    let background = Color::srgba(0.05, 0.06, 0.08, 0.75);
+    let body = radio_body_color(entry);
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                top: percent(56),
+                width: percent(100),
+                justify_content: JustifyContent::Center,
+                ..default()
+            },
+            GlobalZIndex(40),
+            ActionNote(seq),
+            crate::until_we_leave_the_lab(),
+        ))
+        .with_children(|outer| {
+            outer
+                .spawn((
+                    Node {
+                        max_width: px(560),
+                        padding: UiRect::axes(px(12), px(5)),
+                        border_radius: BorderRadius::all(px(5)),
+                        ..default()
+                    },
+                    BackgroundColor(background),
+                    RadioCardBackground(seq, background),
+                ))
+                .with_children(|note| {
+                    note.spawn((
+                        Text::new(entry.text.clone()),
+                        TextFont::from_font_size(15.0),
+                        TextColor(body),
+                        RadioCardText(seq, body),
+                    ));
+                });
+        });
+}
+
+/// Lines the recent-radio overlay shows; the board keeps the full history.
+const RADIO_LOG_LINES: usize = 8;
+
+/// The recent-radio overlay is up. Local and never saved. It takes neither the
+/// cursor nor the chemist's feet, so it can be read on the move - the moment it
+/// exists for is a line that scrolled past while you were across the station.
+#[derive(Resource, Default)]
+struct RadioLogOpen(bool);
+
+/// Keyed by the newest line drawn, so it redraws only when traffic lands.
+#[derive(Component)]
+struct RadioLogOverlay(Option<u64>);
+
+/// Falls back to the [`crate::settings::Bindings`] default before the settings
+/// file has loaded.
+fn radio_log_key(settings: Option<&crate::settings::Settings>) -> KeyCode {
+    settings.map_or(KeyCode::KeyM, |settings| settings.bindings.radio_log)
+}
+
+fn toggle_radio_log(
+    mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    settings: Option<Res<crate::settings::Settings>>,
+    mut open: ResMut<RadioLogOpen>,
+) {
+    let key = radio_log_key(settings.as_deref());
+    if crate::local_input::take_action(
+        &mut input,
+        crate::local_input::Action::RadioLog,
+        keys.just_pressed(key),
+    ) {
+        open.0 = !open.0;
+    }
+}
+
+fn draw_radio_log(
+    mut commands: Commands,
+    open: Res<RadioLogOpen>,
+    log: Res<RadioLog>,
+    settings: Option<Res<crate::settings::Settings>>,
+    overlays: Query<(Entity, &RadioLogOverlay)>,
+) {
+    let newest = log.entries.back().map(|entry| entry.sequence);
+    let shown = overlays.iter().next().map(|(_, overlay)| overlay.0);
+    if open.0 && shown == Some(newest) {
+        return;
+    }
+    for (entity, _) in &overlays {
+        commands.entity(entity).despawn();
+    }
+    if !open.0 {
+        return;
+    }
+    let key = crate::settings::key_label(radio_log_key(settings.as_deref()));
+    let recent = log.entries.len().saturating_sub(RADIO_LOG_LINES);
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                top: px(56),
+                left: px(16),
+                width: px(520),
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(px(10)),
+                row_gap: px(5),
+                border_radius: BorderRadius::all(px(7)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.05, 0.06, 0.08, 0.90)),
+            GlobalZIndex(45),
+            RadioLogOverlay(newest),
+            crate::until_we_leave_the_lab(),
+        ))
+        .with_children(|panel| {
+            panel.spawn(label(
+                format!("RECENT RADIO  ·  {key} to close  ·  full log at the Standing Board"),
+                12.0,
+                TEXT_DIM,
+            ));
+            if log.entries.is_empty() {
+                panel.spawn(label("Nothing on the wire yet.", 12.0, TEXT_DIM));
+            }
+            for entry in log.entries.iter().skip(recent) {
+                draw_radio_row(panel, entry);
+            }
+        });
+}
+
 fn animate_radio_dispatch(
     queue: Res<RadioDispatchQueue>,
-    mut cards: Query<(&RadioDispatchCard, &mut Node)>,
+    mut banners: Query<(&RadioBanner, &mut Node), Without<RadioFeedCard>>,
+    mut feed_cards: Query<(&RadioFeedCard, &mut Node), Without<RadioBanner>>,
     mut backgrounds: Query<(&RadioCardBackground, &mut BackgroundColor)>,
     mut texts: Query<(&RadioCardText, &mut TextColor)>,
 ) {
-    let Some(current) = queue.current.as_ref() else {
-        return;
+    let alpha = |seq: u64| {
+        queue
+            .shown()
+            .find(|item| item.entry.sequence == seq)
+            .map_or(0.0, DispatchItem::alpha)
     };
-    let Some((_, mut node)) = cards
-        .iter_mut()
-        .find(|(card, _)| card.0 == current.entry.sequence)
-    else {
-        return;
-    };
-    let duration = dispatch_seconds(&current.entry);
-    let elapsed = duration - current.remaining;
-    let alpha = (elapsed / 0.2).clamp(0.0, 1.0) * (current.remaining / 0.5).clamp(0.0, 1.0);
-    if current.entry.priority >= RadioPriority::Urgent {
-        node.top = px(64.0 - (1.0 - alpha) * 18.0);
-    } else {
-        node.left = px(16.0 - (1.0 - alpha) * 24.0);
+    for (banner, mut node) in &mut banners {
+        node.top = px(64.0 - (1.0 - alpha(banner.0)) * 18.0);
+    }
+    for (card, mut node) in &mut feed_cards {
+        node.left = px(-(1.0 - alpha(card.0)) * 24.0);
     }
     for (base, mut color) in &mut backgrounds {
-        color.0 = base.0.with_alpha(base.0.alpha() * alpha);
+        color.0 = base.1.with_alpha(base.1.alpha() * alpha(base.0));
     }
     for (base, mut color) in &mut texts {
-        color.0 = base.0.with_alpha(base.0.alpha() * alpha);
+        color.0 = base.1.with_alpha(base.1.alpha() * alpha(base.0));
     }
 }
 
@@ -11600,24 +11970,44 @@ mod tests {
     }
 
     #[test]
-    fn urgent_dispatch_preempts_and_resumes_routine_traffic() {
+    fn a_higher_priority_preempts_the_banner_and_resumes_it_after() {
         let mut queue = RadioDispatchQueue {
-            current: Some(DispatchItem::new(RadioEntry::new(
-                RadioChannel::Cargo,
-                "routine",
-            ))),
+            banner: Some(DispatchItem::new(
+                RadioEntry::new(RadioChannel::Medical, "urgent").urgent(),
+            )),
             ..default()
         };
-        queue.enqueue(
-            RadioEntry::new(RadioChannel::Medical, "urgent")
-                .negative()
-                .urgent(),
-        );
+        queue.enqueue(RadioEntry::new(RadioChannel::Bridge, "bridge").station_wide());
         assert_eq!(
-            queue.current.as_ref().unwrap().entry.priority,
-            RadioPriority::Urgent
+            queue.banner.as_ref().unwrap().entry.priority,
+            RadioPriority::StationWide
         );
-        assert_eq!(queue.pending.front().unwrap().entry.text, "routine");
+        assert_eq!(queue.pending.front().unwrap().entry.text, "urgent");
+    }
+
+    #[test]
+    fn a_burst_fills_the_feed_at_once_and_leaves_the_banner_free() {
+        let mut queue = RadioDispatchQueue::default();
+        for index in 0..RADIO_FEED_SLOTS + 1 {
+            queue.enqueue(RadioEntry::new(RadioChannel::Cargo, format!("routine {index}")));
+        }
+        queue.enqueue(RadioEntry::new(RadioChannel::Security, "urgent").urgent());
+        queue.start_next();
+        assert_eq!(queue.feed.len(), RADIO_FEED_SLOTS);
+        assert_eq!(queue.feed[0].entry.text, "routine 0");
+        assert_eq!(queue.banner.as_ref().unwrap().entry.text, "urgent");
+        assert_eq!(queue.pending.len(), 1);
+    }
+
+    #[test]
+    fn silent_lines_skip_the_radio_and_show_at_once() {
+        let mut queue = RadioDispatchQueue::default();
+        for index in 0..RADIO_FEED_SLOTS + RADIO_PENDING_CAPACITY {
+            queue.enqueue(RadioEntry::new(RadioChannel::Cargo, format!("routine {index}")));
+        }
+        queue.enqueue(RadioEntry::new(RadioChannel::Lab, "it barely notices").silent());
+        assert_eq!(queue.note.as_ref().unwrap().entry.text, "it barely notices");
+        assert!(queue.pending.iter().all(|item| !item.entry.silent));
     }
 
     #[test]
@@ -11632,7 +12022,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_congestion_discards_ambient_before_routine() {
+    fn dispatch_congestion_counts_ambient_missed_before_routine() {
         let mut queue = RadioDispatchQueue::default();
         queue.pending.push_back(DispatchItem::new(
             RadioEntry::new(RadioChannel::Bridge, "ambient").ambient(),
@@ -11643,12 +12033,17 @@ mod tests {
                 format!("routine {index}"),
             )));
         }
+        queue.pending.push_back(DispatchItem::new(
+            RadioEntry::new(RadioChannel::Security, "urgent").urgent(),
+        ));
         queue.trim_pending();
-        assert_eq!(queue.pending.len(), RADIO_PENDING_CAPACITY);
+        assert_eq!(queue.pending.len(), RADIO_PENDING_CAPACITY + 1);
         assert!(queue
             .pending
             .iter()
             .all(|item| item.entry.text != "ambient"));
+        assert!(queue.pending.iter().any(|item| item.entry.text == "urgent"));
+        assert_eq!(queue.missed, 1, "a trimmed line is counted, never lost silently");
     }
 
     #[test]

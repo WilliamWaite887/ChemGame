@@ -6715,8 +6715,8 @@ fn the_whole_authored_cast_can_maintain_a_post() {
         .collect();
     assert_eq!(
         cast.len(),
-        30,
-        "the station is authored for thirty residents; this test is covering {} \
+        31,
+        "the station is authored for thirty-one residents; this test is covering {} \
          and would silently miss the rest",
         cast.len(),
     );

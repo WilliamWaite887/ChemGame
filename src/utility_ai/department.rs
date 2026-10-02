@@ -16,6 +16,7 @@ use crate::crew::CrewRoute;
 pub struct DepartmentRoster {
     pub domain: JobDomain,
     pub core: &'static [&'static str],
+    pub expected_core: usize,
     pub support: &'static [&'static str],
     pub expected_support: usize,
     pub capabilities: &'static [&'static str],
@@ -50,7 +51,7 @@ impl DepartmentRoster {
     }
 
     pub fn validate(self) -> Result<(), DepartmentRosterError> {
-        if self.core.len() != 2 {
+        if self.core.len() != self.expected_core {
             return Err(DepartmentRosterError::CoreCount {
                 actual: self.core.len(),
             });
@@ -136,6 +137,7 @@ mod tests {
     const ROSTER: DepartmentRoster = DepartmentRoster {
         domain: JobDomain::Botany,
         core: CORE,
+        expected_core: 2,
         support: SUPPORT,
         expected_support: 2,
         capabilities: CAPABILITIES,

@@ -498,13 +498,25 @@ pub(super) fn body(
                         ScrollArea(4),
                     ))
                     .with_children(|field| {
-                        field.spawn(label(
-                            shown,
-                            15.0,
-                            if draft.text.is_empty() {
-                                TEXT_DIM
-                            } else {
-                                LABEL_INK
+                        field.spawn((
+                            label(
+                                shown,
+                                15.0,
+                                if draft.text.is_empty() {
+                                    TEXT_DIM
+                                } else {
+                                    LABEL_INK
+                                },
+                            ),
+                            // A typed label can be one long run with no spaces;
+                            // word-boundary wrapping would let it spill out of the box.
+                            TextLayout {
+                                linebreak: LineBreak::AnyCharacter,
+                                ..default()
+                            },
+                            Node {
+                                max_width: percent(100),
+                                ..default()
                             },
                         ));
                     });

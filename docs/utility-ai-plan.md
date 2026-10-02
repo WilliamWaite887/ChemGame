@@ -2,11 +2,17 @@
 
 Status: Living implementation plan
 
-Last updated: 2026-09-04
+Last updated: 2026-10-02
 
-Current phase: P3 five of seven departments complete (Cargo, Medical, Botany,
-Engineering, Service). Integration wave closed green; Security, Bridge, and the
-P5 opportunity buffer are the next packets.
+Current checkpoint: all seven department adapters, the opportunity buffer,
+needs/social, perception, covert reference actions and Cult integration exist.
+The October 2 audit fix wave adds evidence isolation, bounded investigation
+history, actor-based handling concealment, commit reach checks, correlated
+covert consequence acknowledgements and bounded active-action reconsideration.
+Spy integration remains in progress. Historical packet notes below describe
+their original checkpoints; headless verification does not establish live
+pacing, co-op presentation or performance acceptance. See the
+[current audit and implementation notes](utility-ai-audit-2026-10-02.md).
 
 Primary reference: [An introduction to Utility AI](https://shaggydev.com/2023/04/19/utility-ai/)
 
@@ -186,12 +192,11 @@ In the Cargo pilot:
   run, with an explicit command flush where Bevy deferred commands require it.
 - Deactivation completes cleanup and restores exactly one legacy controller.
 
-Before the wider department migration, split resident identity from legacy
-ambient decision state. `Ambient` currently does both jobs because
-`NotResident = Without<Ambient>` while `ambient_behaviour` also reads its dwell
-timer. Move residency filtering to the existing `StationResident` concept or a
-renamed public equivalent, move the legacy dwell value into a legacy-only
-component, then remove that component as the last department migrates.
+Resident identity is now split from legacy ambient decision state:
+`NotResident = Without<StationResident>`, while `Ambient` carries only the
+legacy dwell controller. Keep the residency marker through utility work,
+customer visits and treatment; removing a decision controller must never turn
+a resident into a counted visitor.
 
 ### Locomotion ownership
 
@@ -478,11 +483,11 @@ Consequential outcomes:
 
 The current station has eight core residents and six hardcoded Bridge support
 residents. The utility rollout expands this into an authored two-tier cast of
-30 stable residents.
+31 stable residents, including the Service janitor added below.
 
 Core residents:
 
-- Exactly two belong to every department.
+- Two belong to every department, with Service adding Janitor Malik as a third.
 - Keep unique names, personalities, relationship standing, authored dialogue,
   job perspectives, favors, order eligibility, and campaign relevance.
 - Directly talk to the player about their department, current work, remembered
@@ -509,16 +514,16 @@ Initial population target:
 | Security | Officer Reyes, Warden Bex | Patrol Officer Dlamini, Dispatcher Novak | 4 |
 | Engineering | Tech Lindqvist, Chief Engineer Morrow | Mechanic Torres, Systems Tech Adeyemi | 4 |
 | Cargo | Miner Sato, Quartermaster Rhee | Loader Bell, Clerk Nwosu | 4 |
-| Service | Chef Dubois, Steward Amari | Cook Navarro, Attendant Mensah | 4 |
+| Service | Chef Dubois, Steward Amari, Janitor Malik | Cook Navarro, Attendant Mensah | 5 |
 | Botany | Botanist Ivy, Agronomist Vale | Grower Chen, Technician Mbatha | 4 |
 | Bridge | Helmsman Odera, Yeoman Sissel | Ensign Park, Ensign Alvarez, Operator Fenn, Operator Ruiz | 6 |
-| Total | 14 | 16 | 30 |
+| Total | 15 | 16 | 31 |
 
 Security is not in the newly listed room set because it already satisfies the
 two-character rule. It remains a full department with its existing two core
 characters and supporting crew.
 
-The two core characters in a department must be complementary, not
+The core characters in a department must be complementary, not
 interchangeable portraits. Each pair needs:
 
 - Distinct job responsibilities and capability emphasis.
@@ -3167,10 +3172,10 @@ and full appropriate checks.
 | Witness interviews | Packet G | Implemented | `interviews.rs`: covert incidents open an investigation that canvasses witnesses one at a time, reading each one's own memory. Evidence ordered seen > heard > told; no name means `Unsolved`, never a guess. Seven tests, falsified — the per-witness read, the attribution no-overwrite guard, and the finding write-back each fail a specific test when removed | P7 consumes `IncidentRecord::source`; Security adapter owns the investigator role |
 | Spoken reports | Packet G | Implemented | `reports.rs`: a witness walks to the nearest crew member who does not know and tells them aloud. Nine tests, every mechanism falsified — kind filter, confidence floor, proximity gate, hearsay penalty, and the already-knows gate each fail a specific test when removed | Witness interviews (pull), then Security |
 | Memory-gated response | Packet G | Implemented | `JobTicket.subject` names what work is *about*; a subject-bearing ticket is answerable only by an agent whose `NpcMemory` holds it. Gates both `select_reference_actions` and `preempt_for_emergency_jobs`, the latter also ranking by a new `Awareness` fact. Falsified: the witness test fails when either mechanism is removed, and asserts the entity tie-break actively opposes awareness so it cannot pass by luck | Gate Security/Botany work as those adapters land |
-| Security jobs | Packet H | Not started | None | Adapt patrol and reports |
+| Security jobs | Packet H | Implemented headless | Routine tickets and witness interviews run through the shared job lifecycle | Live investigation and response acceptance |
 | Engineering jobs | Packet H | Implemented headless | Eleven tests cover the cast, support staying off the customer roster, four-worker migration, bounded per-asset tickets, exact-fact completion, a shift without claim collisions, forced power faults resolving through repair, stability-scaled fault frequency/severity, and shared ordered-schedule registration. Morrow is now authored in `station.crew.ron`, `Department::members`, and `RESIDENT_NAMES`, so all four workers migrate at runtime. A severe fault now arc-flashes its technician into a separate `Burn` case, falsified in both directions — the gate and the casualty stimulus each fail a specific test when removed | Add fault reporting and Bridge-side coordination |
-| Bridge duties | Packet H | Not started | None | Use qualified cross-role tickets |
-| Antagonist actions | Packet I | Not started | None | Poison food reference action |
+| Bridge duties | Packet H | Implemented headless | Qualified helm/comms tickets use the shared job lifecycle | Live coordination acceptance |
+| Antagonist actions | Packet I | Reference adapters implemented | Food poisoning, authorized glassware tampering and Cult offers use utility lifecycle seams; covert commits now acknowledge effects | Continue Spy integration and representative antagonist playtests |
 | Illicit player-only supply | Packet I | Planned | Physical player batch required | Classify special reagents |
 | Illicit deal incentives | Packet I | Planned | Underworld offers exist | Add required benefit schema |
 | Crew menu | Packet K | Implemented | Condition on the rail and the page | Recent-outcomes list |
@@ -5074,7 +5079,8 @@ This goal is complete only when:
 - Every staffed job domain, including Botany, has routine work and
   consequential responses.
 - Medical, Security, Engineering, Cargo, Service, Botany, and Bridge each have
-  exactly two unique core characters who directly interact with the player.
+  two unique core characters who directly interact with the player, with
+  Service adding Janitor Malik as its third.
 - Every resident selects actions through the shared utility framework.
 - Core and support residents use the same utility, job, health, social, and
   emergency systems, with narrative tier affecting only content eligibility.

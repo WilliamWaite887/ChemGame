@@ -1700,11 +1700,21 @@ fn restore_relationship_standing(shift: &mut Shift, save: &ProgressSave) {
         crate::social::LINDQVIST,
         crate::social::MORROW,
     );
-    // Engineering was a one-person department until Morrow joined it. Because
-    // department standing is the average over `members()`, seeding him from
-    // Lindqvist is what stops a returning career's Engineering reputation from
-    // halving the moment the save loads.
-
+    // The janitor joins an established Service roster. Seed only a missing
+    // personal value from the old pair's average, preserving the department
+    // reputation even when Dubois and Amari have different standings.
+    if !shift.npc_standing.contains_key(crate::social::JANITOR) {
+        let values: Vec<_> = [crate::social::DUBOIS, crate::social::AMARI]
+            .into_iter()
+            .filter_map(|name| shift.npc_standing.get(name).copied())
+            .collect();
+        if !values.is_empty() {
+            shift.npc_standing.insert(
+                crate::social::JANITOR.into(),
+                values.iter().sum::<i32>() / values.len() as i32,
+            );
+        }
+    }
     // Old opening snapshots predate Botany as a visible department. Give the
     // new page the same opening baseline Service had rather than reporting a
     // fictitious relationship swing as soon as the save loads.
@@ -2586,6 +2596,7 @@ mod tests {
             "seiver",
             "helbital",
             "calomel",
+            "space_cleaner",
         ]
         .into_iter()
         .collect();
@@ -2593,7 +2604,7 @@ mod tests {
         assert_eq!(actual, expected);
         assert_eq!(
             base.requests.len() + treated.len(),
-            46,
+            47,
             "order-facing medicines must be unique"
         );
     }
@@ -3907,6 +3918,30 @@ mod tests {
         restore_relationship_standing(&mut shift, &current);
         assert_eq!(shift.npc_standing(crate::social::VALE), -3);
         assert_eq!(shift.npc_standing(crate::social::AMARI), 9);
+    }
+
+    #[test]
+    fn adding_the_janitor_preserves_existing_service_standing() {
+        let mut save = ProgressSave {
+            npc_standing: [
+                (crate::social::DUBOIS.into(), 8),
+                (crate::social::AMARI.into(), -2),
+            ]
+            .into_iter()
+            .collect(),
+            ..default()
+        };
+        let mut shift = Shift::default();
+        restore_relationship_standing(&mut shift, &save);
+        assert_eq!(shift.npc_standing(crate::social::JANITOR), 3);
+        assert_eq!(shift.standing(Department::Service), 3);
+        save.npc_standing.insert(crate::social::JANITOR.into(), -6);
+        restore_relationship_standing(&mut shift, &save);
+        assert_eq!(
+            shift.npc_standing(crate::social::JANITOR),
+            -6,
+            "an established personal value wins"
+        );
     }
 
     /// Engineering was a one-person department until Morrow was authored into

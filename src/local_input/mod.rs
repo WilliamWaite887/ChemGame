@@ -49,9 +49,21 @@ pub(crate) enum Action {
     SwitchHand,
     /// Use the active hand's item on the other hand's item.
     CombineHands,
+    /// Toggle the recent-radio overlay.
+    RadioLog,
+    /// Held: the menu wheel. See [`HOLD_WHEELS`].
+    MenuWheel,
+    /// Held: the backpack wheel.
+    PackWheel,
 }
+
+/// Wheels that stay open only while their key is held, and choose on release.
+/// Their bits are exempt from the context-switch suppression below: opening
+/// the wheel is itself a context switch, and suppressing the key that opened
+/// it would read as an instant release.
+const HOLD_WHEELS: u64 = Action::MenuWheel.bit() | Action::PackWheel.bit();
 impl Action {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 32] = [
         Self::Interact,
         Self::Back,
         Self::Inspect,
@@ -81,6 +93,9 @@ impl Action {
         Self::UseHand,
         Self::SwitchHand,
         Self::CombineHands,
+        Self::RadioLog,
+        Self::MenuWheel,
+        Self::PackWheel,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -113,9 +128,12 @@ impl Action {
             Self::UseHand => "use_hand",
             Self::SwitchHand => "switch_hand",
             Self::CombineHands => "combine_hands",
+            Self::RadioLog => "radio_log",
+            Self::MenuWheel => "menu_wheel",
+            Self::PackWheel => "pack_wheel",
         }
     }
-    fn bit(self) -> u64 {
+    const fn bit(self) -> u64 {
         1 << self as u8
     }
 }
@@ -220,6 +238,21 @@ pub(crate) struct ActionWheelState {
     pub selected: usize,
     confirmed: bool,
     repeat: f32,
+    kind: wheel::WheelKind,
+    /// The key or button holding the wheel open, for a hold wheel.
+    hold: Option<Action>,
+    /// Accumulated mouse travel from the wheel's centre.
+    pointer: Vec2,
+    /// Something is under the pointer. Off in the centre dead zone, so
+    /// releasing without aiming closes the wheel having done nothing.
+    aimed: bool,
+}
+
+impl ActionWheelState {
+    /// A hold wheel aims with the mouse and keeps the cursor captured.
+    pub(crate) fn follows_mouse(&self) -> bool {
+        self.open && self.hold.is_some()
+    }
 }
 
 #[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
@@ -285,8 +318,11 @@ fn allowed(context: Context, action: Action) -> bool {
         Action::ProximityVoice | Action::HandsetVoice => {
             matches!(context, Context::Roaming | Context::Panels)
         }
-        Action::Book | Action::Crew | Action::Inspect => {
+        Action::Book | Action::Crew | Action::Inspect | Action::RadioLog => {
             matches!(context, Context::Roaming | Context::Panels)
+        }
+        Action::MenuWheel | Action::PackWheel => {
+            matches!(context, Context::Roaming | Context::Wheel)
         }
         Action::Up | Action::Down | Action::Left | Action::Right => matches!(
             context,
@@ -346,7 +382,7 @@ fn sample(
         }
     }
     if frame.context != context || frame.controller != controller.source {
-        frame.suppressed_controller |= controller.held;
+        frame.suppressed_controller |= controller.held & !HOLD_WHEELS;
         frame.controller_neutral_required = true;
     }
     frame.suppressed_controller &= controller.held;
@@ -373,6 +409,9 @@ fn sample(
         (Action::Apply, bind.apply),
         (Action::ProximityVoice, bind.push_to_talk),
         (Action::HandsetVoice, bind.handset_talk),
+        (Action::RadioLog, bind.radio_log),
+        (Action::MenuWheel, bind.menu_wheel),
+        (Action::PackWheel, bind.pack_wheel),
         (Action::PackSlot1, KeyCode::Digit1),
         (Action::PackSlot2, KeyCode::Digit2),
         (Action::PackSlot3, KeyCode::Digit3),
@@ -417,7 +456,7 @@ fn sample(
     // on a button that closes it (Accept) would otherwise arrive in roaming as
     // a fresh UseHand and punch the customer.
     if frame.initialized && frame.context != context {
-        frame.suppressed_keyboard |= keyboard;
+        frame.suppressed_keyboard |= keyboard & !HOLD_WHEELS;
     }
     frame.suppressed_keyboard &= keyboard;
     frame.previous_keyboard = keyboard;
@@ -438,12 +477,21 @@ fn sample(
     if frame.pressed(Action::Back) || frame.pressed(Action::Pause) {
         frame.consumed = !(Action::Back.bit() | Action::Pause.bit());
     }
-    frame.movement = if context == Context::Roaming {
-        (keyboard_movement(&keys, bind) + controller.left).clamp_length_max(1.0)
+    // A held wheel is a glance, not a stop: the chemist keeps walking while
+    // choosing. The mouse goes to the wheel's pointer instead of the camera -
+    // `wheel::wheel_input` takes it before anything turns the view.
+    let walking = context == Context::Roaming || (context == Context::Wheel && wheel.follows_mouse());
+    frame.movement = if walking {
+        keyboard_movement(&keys, bind).clamp_length_max(1.0)
+            + if context == Context::Roaming {
+                controller.left
+            } else {
+                Vec2::ZERO
+            }
     } else {
         Vec2::ZERO
     };
-    frame.mouse_displacement = if context == Context::Roaming {
+    frame.mouse_displacement = if matches!(context, Context::Roaming | Context::Wheel) {
         motion.delta
     } else {
         Vec2::ZERO
@@ -458,7 +506,10 @@ fn sample(
     } else {
         Vec2::ZERO
     };
-    frame.navigation = if matches!(
+    frame.navigation = if context == Context::Wheel && controller.left == Vec2::ZERO {
+        // Either stick aims a wheel - the one held in for it is the natural one.
+        controller.right
+    } else if matches!(
         context,
         Context::Menu | Context::Panels | Context::Wheel | Context::Editing
     ) {
@@ -513,6 +564,7 @@ fn fallback(entity: Entity, pad: &Gamepad, context: Context) -> ControllerFrame 
         (GamepadButton::Select, Action::Book),
         (GamepadButton::Start, Action::Pause),
         (GamepadButton::LeftThumb, Action::Sprint),
+        (GamepadButton::RightThumb, Action::PackWheel),
         (GamepadButton::LeftTrigger2, Action::ProximityVoice),
         (GamepadButton::RightTrigger2, Action::HandsetVoice),
         (GamepadButton::LeftTrigger, Action::PreviousTab),
@@ -638,7 +690,14 @@ mod tests {
         let root = "release/steam-input";
         let actions = std::fs::read_to_string(format!("{root}/actions.vdf"))
             .expect("Steam Input action manifest should be readable");
-        for action in ["apply", "use_hand", "switch_hand", "combine_hands"] {
+        for action in [
+            "apply",
+            "use_hand",
+            "switch_hand",
+            "combine_hands",
+            "menu_wheel",
+            "pack_wheel",
+        ] {
             assert!(
                 actions.contains(&format!("\"{action}\" \"#{action}\"")),
                 "action manifest is missing {action}"
@@ -659,6 +718,14 @@ mod tests {
                 assert!(
                     text.contains(&format!("game_action Gameplay {action}")),
                     "{kind} has no direct binding for {action}"
+                );
+            }
+            // A hold wheel opens into the Panels set; bound only in Gameplay,
+            // the hold would read as released the frame the wheel appeared.
+            for set in ["Gameplay", "Panels"] {
+                assert!(
+                    text.contains(&format!("game_action {set} pack_wheel")),
+                    "{kind} does not bind pack_wheel in {set}"
                 );
             }
             // Applying remains on the controller action wheel; declaring both

@@ -93,6 +93,8 @@ pub(crate) fn run_committed_strikes(
         &mut CommittedStrike,
         Option<&Body>,
         Option<&Bloodstream>,
+        Option<&crate::utility_ai::CurrentAction>,
+        Option<&mut crate::utility_ai::LocomotionOwner>,
     )>,
     mut chemists: Query<(Entity, &Transform, &mut Body, &Chemist), Without<CommittedStrike>>,
     solids: Solids,
@@ -100,7 +102,7 @@ pub(crate) fn run_committed_strikes(
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     let dt = time.delta_secs();
-    for (entity, mut transform, mut strike, body, blood) in &mut strikers {
+    for (entity, mut transform, mut strike, body, blood, action, mut locomotion) in &mut strikers {
         if !can_act(body, blood) {
             // Real incapacity interrupts; the next attempt starts over.
             strike.phase = StrikePhase::Ready {
@@ -135,9 +137,28 @@ pub(crate) fn run_committed_strikes(
                     None => StrikePhase::Ready { cooldown },
                     Some((target, at)) => {
                         super::face(&mut transform, at - from);
+                        // A utility resident's walk belongs to its action:
+                        // drop the action properly rather than pull the
+                        // `Errand` out from under it. A scripted walker just
+                        // loses its errand.
+                        match (action, locomotion.as_deref_mut()) {
+                            (Some(action), Some(locomotion)) => {
+                                crate::utility_ai::abandon_utility_action(
+                                    &mut commands,
+                                    entity,
+                                    action,
+                                    locomotion,
+                                );
+                            }
+                            // Another controller owns its walk (a scripted
+                            // fight closing in): leave the walk to it.
+                            (None, Some(_)) => {}
+                            (_, None) => {
+                                commands.entity(entity).remove::<crate::crew::Errand>();
+                            }
+                        }
                         commands
                             .entity(entity)
-                            .remove::<crate::crew::Errand>()
                             .insert(InterventionGrounds::ActivelyHostile);
                         crate::stagecraft::action(
                             &mut commands,

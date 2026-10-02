@@ -1,18 +1,20 @@
 //! The Syndicate spy: a physical theft operation, the first replacement arc
 //! from `docs/antagonist-expansion-plan.md` (section 5, packets P0–P1).
 //!
-//! Runs only for a campaign whose [`crate::arc::ArcLifecycle`] is `Module`,
-//! which today means the debug antagonist test save. Ordinary careers still
-//! draw the legacy Spy arc until this one passes its playtest gate.
+//! Runs for a campaign whose [`crate::arc::ArcLifecycle`] is `Module`, which
+//! is every Spy arc: the Spy is in `arc::REPLACEMENTS_READY` and the release
+//! roster, and an unresolved legacy Spy arc is adopted on load.
 //!
 //! One operative under a service cover walks the whole operation in person:
-//! plant an extraction transmitter in Cargo, clamp a tamper module on the
-//! Bridge assay locker, open the locker, carry the cartridge to the
-//! transmitter and send it. Every step is visible work at a real site and
-//! stops when they are interrupted — nothing happens where they are not.
+//! tag an outgoing crate in Cargo, clamp a tamper module on the Bridge assay
+//! locker, get the locker routine out of a Bridge resident (or lift a
+//! keycard), open the locker, and stash the cartridge in the tagged crate.
+//! Cargo's own dispatch work then ships it: the loss comes when Cargo has
+//! sent out enough freight, not on a timer. Every step is visible work at a
+//! real site and stops when they are interrupted.
 //!
-//! The player can stop it early (cut the tamper, seize the transmitter, take
-//! the cartridge into custody once the tampering is known), or catch them:
+//! The player can stop it early (cut the tamper, search the crate, take the
+//! cartridge into custody once the tampering is known), or catch them:
 //! once exposed they are fair game ([`InterventionGrounds`]), strike back with
 //! a warned [`CommittedStrike`], throw one smoke charge, and surrender when
 //! beaten. Capture is an explicit secure interaction, never mere collapse.
@@ -38,7 +40,7 @@ use crate::arc::director::PressureLeases;
 use crate::arc::{ArcOutcome, Campaign, CampaignId};
 use crate::body::{Bloodstream, Body};
 use crate::combat::{CommittedStrike, InterventionGrounds};
-use crate::crew::{CrewDef, CrewRoute, Errand, ErrandGoal};
+use crate::crew::{CrewDef, CrewRoute, StationResident};
 use crate::hazards::{SmokeCloud, SmokePayload};
 use crate::interaction::{InteractRequested, Interactable};
 use crate::lab::{CrisisSpots, MapReady, Solid};
@@ -47,7 +49,10 @@ use crate::net::is_authority;
 use crate::player::Chemist;
 use crate::radio::{RadioChannel, RadioEntry, RadioLog};
 use crate::threat;
-use crate::utility_ai::{Discharged, ReturnedOnDischarge};
+use crate::utility_ai::{
+    ActionPhase, ControlOwner, CurrentAction, JobCapability, JobDomain, LocomotionOwner,
+    NarrativeTier, NpcJobProfile, UtilityActionId, UtilityAgent, UtilityControlBundle,
+};
 use crate::AppState;
 
 pub struct SpyPlugin;
@@ -65,16 +70,20 @@ impl Plugin for SpyPlugin {
         app.add_systems(
             Update,
             (
-                (
-                    handle_spy_interactions,
-                    drive_operation,
-                    sync_world,
-                    admit_to_medical,
-                )
+                (handle_spy_interactions, drive_operation, sync_world)
                     .chain()
-                    // Admission lands the same frame Medical opens the case,
-                    // so the lent control state is never seen half-built.
+                    // The plan is settled before anyone scores this frame.
                     .before(crate::utility_ai::UtilityAiSet::BuildContext)
+                    .run_if(is_authority)
+                    .run_if(resource_exists::<MapReady>)
+                    .run_if(spy_active),
+                acts::offer_spy_acts
+                    .in_set(crate::utility_ai::OpportunityProviders)
+                    .run_if(is_authority)
+                    .run_if(resource_exists::<MapReady>)
+                    .run_if(spy_active),
+                acts::apply_spy_acts
+                    .in_set(crate::utility_ai::UtilityAiSet::Resolve)
                     .run_if(is_authority)
                     .run_if(resource_exists::<MapReady>)
                     .run_if(spy_active),
@@ -83,6 +92,8 @@ impl Plugin for SpyPlugin {
                     dress_cartridges,
                     dress_carried_cartridges,
                 ),
+                // Ungated, after the walk resolves, like `case::return_walkers`.
+                hold_fighters.after(crate::utility_ai::UtilityAiSet::Navigate),
             )
                 .run_if(in_state(AppState::Playing))
                 .run_if(crate::session::career_session),
@@ -105,7 +116,8 @@ fn spy_active(campaign: Option<Res<Campaign>>) -> bool {
 
 #[derive(Asset, TypePath, Deserialize, Clone, Debug)]
 pub struct SpyScript {
-    pub operative: OperativeDef,
+    /// Cover identities; each operation takes one ([`SpyOperation::cover`]).
+    pub operatives: Vec<CoverDef>,
     pub sites: Vec<SiteDef>,
     pub begin_after_seconds: f32,
     pub work: WorkTimes,
@@ -116,7 +128,15 @@ pub struct SpyScript {
     pub disruption_seconds: f32,
     pub strike: StrikeDef,
     pub surrender_damage: f32,
+    pub stranded_surrender_seconds: f32,
+    /// How long he waits for privacy before a covert step (clamp, lift,
+    /// locker) is done in front of whoever is watching.
+    pub covert_patience_seconds: f32,
+    /// Cargo dispatches after the stash before the tagged crate goes out.
+    pub freight_dispatches: u32,
     pub witness_metres: f32,
+    pub panel_check: PanelCheckDef,
+    pub mark: MarkDef,
     pub lines: SpyLines,
     pub support: support::SupportDef,
 }
@@ -128,9 +148,66 @@ pub struct OperativeDef {
     pub color: [f32; 3],
 }
 
+/// One cover identity for the operative.
+#[derive(Deserialize, Clone, Debug)]
+pub struct CoverDef {
+    pub name: String,
+    pub role: String,
+    pub color: [f32; 3],
+    /// How lines refer to them before a name is known: "technician".
+    pub noun: String,
+}
+
+impl CoverDef {
+    /// Fills `{name}`, `{role}` and `{noun}` in an authored line.
+    pub fn fill(&self, line: &str) -> String {
+        line.replace("{name}", &self.name)
+            .replace("{role}", &self.role)
+            .replace("{noun}", &self.noun)
+    }
+}
+
+/// Working a Bridge resident for the locker routine, and the keycard lift
+/// when that is closed to him.
+#[derive(Deserialize, Clone, Debug)]
+pub struct MarkDef {
+    /// Finished conversations that give him the routine.
+    pub conversations: u32,
+    pub talk_seconds: f32,
+    /// Between conversations: several short ones over a shift, not one long one.
+    pub cooldown_seconds: f32,
+    pub lift_seconds: f32,
+    /// What he asks and what the mark answers, one pair per conversation.
+    /// `{name}` is his cover, `{mark}` the mark.
+    pub asks: Vec<String>,
+    pub answers: Vec<String>,
+    /// The mark, talked to by the chemist once he has started on them.
+    pub tells: String,
+}
+
+impl MarkDef {
+    /// Line `index` of `lines`, the last one repeating.
+    fn line(lines: &[String], index: u32) -> &str {
+        lines
+            .get(index as usize)
+            .or(lines.last())
+            .map_or("", String::as_str)
+    }
+}
+
+/// The fallback lead: a routine Engineering look at an unreported clamp.
+#[derive(Deserialize, Clone, Copy, Debug)]
+pub struct PanelCheckDef {
+    pub after_seconds: f32,
+    pub retry_seconds: f32,
+}
+
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SiteRole {
-    Transmitter,
+    /// The outgoing freight in Cargo's loading bay (map marker
+    /// `spy.transmitter`, from when it was a relay).
+    #[serde(alias = "Transmitter")]
+    Freight,
     Tamper,
     Locker,
     Cache,
@@ -144,11 +221,13 @@ pub struct SiteDef {
 
 #[derive(Deserialize, Clone, Copy, Debug)]
 pub struct WorkTimes {
-    pub plant: f32,
+    /// Tagging an outgoing crate.
+    pub tag: f32,
     pub install: f32,
     pub restock: f32,
     pub theft: f32,
-    pub extraction: f32,
+    /// Stashing the cartridge in the tagged crate.
+    pub stash: f32,
 }
 
 #[derive(Deserialize, Clone, Copy, Debug)]
@@ -176,21 +255,34 @@ impl StrikeDef {
 pub struct SpyLines {
     /// A crew member who sees the clamp. What they saw, not what to do.
     pub tamper_report: String,
-    /// The chemist's own realisation on watching the operative at work.
-    pub exposed: String,
-    /// A crew member who hears the relay transmitting.
-    pub extraction_warning: String,
+    /// The chemist's own realisation, by what they caught the operative at:
+    /// clamping or opening the locker, lifting a keycard, carrying the
+    /// cartridge, or stashing it.
+    pub exposed_at_work: String,
+    pub exposed_lifting: String,
+    pub exposed_carrying: String,
+    pub exposed_stashing: String,
+    /// A crew member who sees the operative carrying the cartridge.
+    /// `{where}` is the room; this names them publicly.
+    pub witnessed_carrying: String,
+    /// A Cargo worker who notices the loaded crate's tag. A place, not a person.
+    pub crate_notice: String,
+    /// Security found the cartridge in the crate.
+    pub crate_searched: String,
     pub surrendered: String,
+    /// A named operative turning on a chemist who closed in.
+    pub cornered: String,
     /// An exposed operative back on their feet after Medical: the warning
     /// that they are about to be trouble again.
     pub recovered: String,
     pub secured: String,
     pub withdrawn: String,
     pub extracted: String,
-    /// Read off the cut clamp: points at the relay.
+    /// Read off the cut clamp: points at the crate.
     pub clamp_tag: String,
-    /// Read off the seized relay: names the operative.
-    pub relay_tag: String,
+    /// Read off the searched crate's tag: names the operative.
+    pub crate_tag: String,
+    pub canvass_named: String,
 }
 
 impl SpyScript {
@@ -215,14 +307,17 @@ pub struct SpyState(pub Option<SpyOperation>);
 pub enum SpyPhase {
     /// Not on the station yet.
     Cover,
-    PlantTransmitter,
+    #[serde(alias = "PlantTransmitter")]
+    TagCrate,
     InstallTamper,
     /// Fetching another tamper module after one was cut.
     Restock,
     TheftAttempt,
     CarryingObjective,
-    Extracting,
-    /// Holding the cartridge with no transmitter left to send it through.
+    /// Stashed: waiting for Cargo to ship the crate.
+    #[serde(alias = "Extracting")]
+    Shipping,
+    /// Holding the cartridge with the crate searched and nowhere to send it.
     Stranded,
     /// Gave up the operation and is leaving.
     Withdrawing,
@@ -239,12 +334,18 @@ pub enum TamperState {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TransmitterState {
+pub enum CrateState {
     #[default]
     None,
-    Planted,
-    Transmitting,
-    Seized,
+    /// Tagged for pickup, still empty.
+    #[serde(alias = "Planted")]
+    Tagged,
+    /// The cartridge is inside.
+    #[serde(alias = "Transmitting")]
+    Loaded,
+    /// Opened and checked by the chemist or Security.
+    #[serde(alias = "Seized")]
+    Searched,
 }
 
 /// Where the one cartridge is. `World` means the world snapshot owns it now.
@@ -252,6 +353,8 @@ pub enum TransmitterState {
 pub enum CartridgeCustody {
     Locker,
     Operative,
+    /// Stashed in the tagged crate, waiting to ship.
+    Crate,
     World,
     Extracted,
 }
@@ -270,12 +373,15 @@ pub struct SpyOperation {
     pub phase: SpyPhase,
     /// Seconds until the operative arrives, while in [`SpyPhase::Cover`].
     pub begin_in: f32,
-    /// Remaining work at the current site; `None` while travelling.
+    /// No longer used: step work is now timed by the utility action. Kept so
+    /// saves from before then still load.
+    #[serde(default)]
     pub work_left: Option<f32>,
     pub tamper_stock: u32,
     pub disruption_stock: u32,
     pub tamper: TamperState,
-    pub transmitter: TransmitterState,
+    #[serde(alias = "transmitter")]
+    pub freight: CrateState,
     pub cartridge: CartridgeCustody,
     /// Publicly exposed by a witnessed act. Never reset.
     pub exposed: bool,
@@ -286,7 +392,8 @@ pub struct SpyOperation {
     #[serde(default)]
     pub operative_damage: Damage,
     pub tamper_reported: bool,
-    pub extraction_warned: bool,
+    #[serde(alias = "extraction_warned")]
+    pub crate_noticed: bool,
     /// What Security can do on the chemist's behalf (rule 4G.2).
     #[serde(default)]
     pub support: support::SecuritySupport,
@@ -297,6 +404,41 @@ pub struct SpyOperation {
     /// before the operation resumes.
     #[serde(default)]
     pub recovering: f32,
+    /// Index into [`SpyScript::operatives`]. `None` on saves from before the
+    /// covers varied, which were all the first one.
+    #[serde(default)]
+    pub operative: Option<usize>,
+    /// Seconds spent stranded with the crate searched, towards giving up.
+    #[serde(default)]
+    pub stranded_for: f32,
+    /// Seconds until the routine panel check, while a clamp goes unreported.
+    #[serde(default)]
+    pub panel_check_in: Option<f32>,
+    /// Cargo dispatches left before the loaded crate goes out.
+    #[serde(default)]
+    pub dispatches_left: Option<u32>,
+    /// Medical had them last tick; leaving its care starts the warned pause.
+    #[serde(default)]
+    pub was_in_medical: bool,
+    /// The Bridge resident he works for the locker routine, by name so a
+    /// reload finds them again.
+    #[serde(default)]
+    pub mark: Option<String>,
+    /// Finished conversations with the mark.
+    #[serde(default)]
+    pub rapport: u32,
+    /// Seconds before he tries the mark again.
+    #[serde(default)]
+    pub talk_cooldown: f32,
+    /// The mark is no use to him: the chemist warned them, or they are gone.
+    #[serde(default)]
+    pub mark_lost: bool,
+    /// Lifted a Bridge keycard instead.
+    #[serde(default)]
+    pub keycard: bool,
+    /// Seconds spent waiting for privacy for the covert step in hand.
+    #[serde(default)]
+    pub covert_wait: f32,
 }
 
 impl SpyOperation {
@@ -309,18 +451,52 @@ impl SpyOperation {
             tamper_stock: script.tamper_modules,
             disruption_stock: script.disruption_charges,
             tamper: TamperState::None,
-            transmitter: TransmitterState::None,
+            freight: CrateState::None,
             cartridge: CartridgeCustody::Locker,
             exposed: false,
             custody: OperativeCustody::Free,
             operative_at: None,
             operative_damage: Damage::default(),
             tamper_reported: false,
-            extraction_warned: false,
+            crate_noticed: false,
             support: support::SecuritySupport::default(),
             case: case::CaseFile::default(),
             recovering: 0.0,
+            operative: Some(campaign.0 as usize % script.operatives.len().max(1)),
+            stranded_for: 0.0,
+            panel_check_in: None,
+            dispatches_left: None,
+            was_in_medical: false,
+            mark: None,
+            rapport: 0,
+            talk_cooldown: 0.0,
+            mark_lost: false,
+            keycard: false,
+            covert_wait: 0.0,
         }
+    }
+
+    /// He knows how to get into the locker: talked out of the mark, or a
+    /// lifted keycard.
+    pub(super) fn has_access(&self, script: &SpyScript) -> bool {
+        self.keycard || self.rapport >= script.mark.conversations
+    }
+
+    /// This operation's cover identity.
+    pub fn cover<'a>(&self, script: &'a SpyScript) -> &'a CoverDef {
+        let index = self.operative.unwrap_or(0);
+        script
+            .operatives
+            .get(index)
+            .or(script.operatives.first())
+            .expect("station.spy.ron lists at least one operative")
+    }
+
+    /// Whether the station has any reason to know something is being done
+    /// to the Bridge: a reported or found clamp, the crate, or the operative
+    /// themselves. One answer for Security's request, the locker and gossip.
+    pub fn tampering_known(&self) -> bool {
+        self.tamper_reported || self.case.clamp_read || self.case.crate_read || self.exposed
     }
 
     /// Whether the operative should currently be standing on the station.
@@ -340,20 +516,6 @@ impl SpyOperation {
                 || (self.custody == OperativeCustody::Free && down))
     }
 
-    fn destination(&self) -> Option<SiteRole> {
-        Some(match self.phase {
-            SpyPhase::PlantTransmitter
-            | SpyPhase::CarryingObjective
-            | SpyPhase::Extracting
-            | SpyPhase::Stranded
-            | SpyPhase::Withdrawing => SiteRole::Transmitter,
-            SpyPhase::InstallTamper => SiteRole::Tamper,
-            SpyPhase::Restock => SiteRole::Cache,
-            SpyPhase::TheftAttempt => SiteRole::Locker,
-            SpyPhase::Cover | SpyPhase::Resolved => return None,
-        })
-    }
-
     /// The strategic re-plan: what the operative should do given what the
     /// player has done to the operation. Pure, so it is testable alone.
     fn replan(&mut self) {
@@ -363,7 +525,9 @@ impl SpyOperation {
         }
         let before = self.phase;
         let carrying = self.cartridge == CartridgeCustody::Operative;
-        if self.transmitter == TransmitterState::Seized {
+        if self.cartridge == CartridgeCustody::Crate {
+            // Stashed: nothing to change his mind about until it ships.
+        } else if self.freight == CrateState::Searched {
             // Nowhere left to send it: hold on and hide, or give up.
             self.phase = if carrying { Stranded } else { Withdrawing };
         } else if !carrying && self.cartridge != CartridgeCustody::Locker {
@@ -393,24 +557,23 @@ impl SpyOperation {
 pub enum SpyDevice {
     Locker { holds_cartridge: bool },
     Tamper(TamperState),
-    Transmitter(TransmitterState),
+    Crate(CrateState),
 }
 
 impl SpyDevice {
-    fn label(self) -> &'static str {
+    /// What a device is, as anyone can see it. Never what to do about it:
+    /// the interact key is the verb.
+    pub(crate) fn label(self) -> &'static str {
         match self {
             SpyDevice::Locker {
                 holds_cartridge: true,
             } => "Restricted assay locker",
             SpyDevice::Locker { .. } => "Restricted assay locker (empty)",
-            SpyDevice::Tamper(TamperState::Installing) => "Someone is clamping this — cut it loose",
-            SpyDevice::Tamper(TamperState::Armed) => "Tamper module, armed — cut it loose",
+            SpyDevice::Tamper(TamperState::Installing) => "Tamper module (being fitted)",
+            SpyDevice::Tamper(TamperState::Armed) => "Tamper module, armed",
             SpyDevice::Tamper(_) => "Tamper module (cut)",
-            SpyDevice::Transmitter(TransmitterState::Planted) => "Folded relay — seize it",
-            SpyDevice::Transmitter(TransmitterState::Transmitting) => {
-                "Relay, transmitting — seize it"
-            }
-            SpyDevice::Transmitter(_) => "Relay (seized)",
+            SpyDevice::Crate(CrateState::Searched) => "Outgoing crate (opened)",
+            SpyDevice::Crate(_) => "Outgoing crate",
         }
     }
 
@@ -419,8 +582,7 @@ impl SpyDevice {
             SpyDevice::Locker { .. } => Color::srgb(0.30, 0.34, 0.40),
             SpyDevice::Tamper(TamperState::Installing) => Color::srgb(0.85, 0.62, 0.18),
             SpyDevice::Tamper(TamperState::Armed) => Color::srgb(0.95, 0.45, 0.10),
-            SpyDevice::Transmitter(TransmitterState::Transmitting) => Color::srgb(0.95, 0.25, 0.20),
-            SpyDevice::Transmitter(TransmitterState::Planted) => Color::srgb(0.45, 0.48, 0.52),
+            SpyDevice::Crate(_) => Color::srgb(0.55, 0.42, 0.26),
             _ => Color::srgb(0.18, 0.18, 0.20),
         }
     }
@@ -429,7 +591,7 @@ impl SpyDevice {
         match self {
             SpyDevice::Locker { .. } => Vec3::new(0.6, 1.2, 0.45),
             SpyDevice::Tamper(_) => Vec3::new(0.2, 0.12, 0.08),
-            SpyDevice::Transmitter(_) => Vec3::new(0.4, 0.45, 0.4),
+            SpyDevice::Crate(_) => Vec3::new(0.6, 0.5, 0.6),
         }
     }
 
@@ -457,6 +619,34 @@ pub struct CarriesCartridge;
 #[derive(Component)]
 pub struct SpyOperative;
 
+/// Opens the tagged crate. A stashed cartridge comes out beside it, and the
+/// tag is read either way (`case`). Whether there was anything to find.
+fn search_crate(commands: &mut Commands, op: &mut SpyOperation, at: Vec3) -> bool {
+    op.freight = CrateState::Searched;
+    op.dispatches_left = None;
+    if op.cartridge != CartridgeCustody::Crate {
+        return false;
+    }
+    op.cartridge = CartridgeCustody::World;
+    spawn_cartridge(commands, op.campaign, Vec3::new(at.x + 0.6, 0.1, at.z));
+    true
+}
+
+/// A secured operative with the cartridge already stashed tells them which
+/// crate: the arc ends with it recovered, not shipped.
+fn give_up_the_crate(
+    commands: &mut Commands,
+    script: &SpyScript,
+    op: &mut SpyOperation,
+    spots: &CrisisSpots,
+) {
+    if op.cartridge != CartridgeCustody::Crate {
+        return;
+    }
+    let at = script.site(spots, SiteRole::Freight).unwrap_or_default();
+    search_crate(commands, op, at);
+}
+
 fn spawn_cartridge(commands: &mut Commands, campaign: CampaignId, at: Vec3) -> Entity {
     commands
         .spawn((
@@ -478,17 +668,6 @@ fn spawn_cartridge(commands: &mut Commands, campaign: CampaignId, at: Vec3) -> E
 /// starts, so a guest joining mid-step does not swing it.
 fn pressure_scale(chemists: usize) -> f32 {
     (1.0 / (1.0 + 0.2 * chemists.saturating_sub(1) as f32)).max(0.6)
-}
-
-fn work_seconds(script: &SpyScript, phase: SpyPhase) -> f32 {
-    match phase {
-        SpyPhase::PlantTransmitter => script.work.plant,
-        SpyPhase::InstallTamper => script.work.install,
-        SpyPhase::Restock => script.work.restock,
-        SpyPhase::TheftAttempt => script.work.theft,
-        SpyPhase::Extracting => script.work.extraction,
-        _ => 0.0,
-    }
 }
 
 const ARRIVE_METRES: f32 = 1.3;
@@ -515,6 +694,11 @@ fn helpless(body: &Body, blood: Option<&Bloodstream>, in_medical: bool) -> bool 
     in_medical || !able(body, blood)
 }
 
+/// Medical has them: carried, bedded or being treated.
+fn under_medical(owner: Option<&ControlOwner>) -> bool {
+    owner.is_some_and(|owner| *owner == ControlOwner::MedicalTransport)
+}
+
 fn able(body: &Body, blood: Option<&Bloodstream>) -> bool {
     !body.0.collapsed
         && !blood.is_some_and(|blood| {
@@ -534,31 +718,155 @@ type OperativeQuery<'w, 's> = Query<
         &'static Transform,
         &'static Body,
         Option<&'static Bloodstream>,
-        Has<Errand>,
         Option<&'static CommittedStrike>,
-        Has<ReturnedOnDischarge>,
-        Has<Discharged>,
+        Option<&'static CurrentAction>,
+        Option<&'static mut ControlOwner>,
+        Option<&'static mut LocomotionOwner>,
+        Has<Fighting>,
     ),
     With<SpyOperative>,
 >;
 
-type ChemistBodies<'w, 's> = Query<'w, 's, (&'static Transform, &'static Body), With<Chemist>>;
+type ChemistBodies<'w, 's> =
+    Query<'w, 's, (Entity, &'static Transform, &'static Body), With<Chemist>>;
 
-/// Advances the operation by one tick.
+/// Host-only: a named operative who has turned on a chemist instead of
+/// walking on. Scripted-errand control: he closes on them, then stands and
+/// swings (his own `CommittedStrike`).
+#[derive(Component)]
+struct Fighting;
+
+/// How close a chemist must come before a named operative turns to fight.
+const FIGHT_METRES: f32 = 4.0;
+
+/// Takes the operative into a fight with `chemist`, or keeps one going: he
+/// closes on them, and once in reach stands still for his strike to land.
+#[allow(clippy::too_many_arguments)]
+fn fight(
+    commands: &mut Commands,
+    operative: Entity,
+    at: Vec3,
+    chemist: Entity,
+    chemist_at: Vec3,
+    reach: f32,
+    fighting: bool,
+    action: Option<&CurrentAction>,
+    owner: &mut ControlOwner,
+    locomotion: &mut LocomotionOwner,
+) -> bool {
+    if !fighting {
+        if crate::utility_ai::interrupt_utility_action(
+            commands,
+            operative,
+            action,
+            owner,
+            locomotion,
+            ControlOwner::ScriptedErrand,
+            LocomotionOwner::CrewRoute,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        commands
+            .entity(operative)
+            .insert((Fighting, CrewRoute::standing()));
+    }
+    if *owner != ControlOwner::ScriptedErrand {
+        return false;
+    }
+    let close = Vec2::new(chemist_at.x - at.x, chemist_at.z - at.z).length() <= reach * 0.8;
+    if close && *locomotion == LocomotionOwner::Errand {
+        commands
+            .entity(operative)
+            .remove::<crate::crew::Errand>()
+            .insert(CrewRoute::standing());
+        *locomotion = LocomotionOwner::CrewRoute;
+    } else if !close && *locomotion == LocomotionOwner::CrewRoute {
+        crate::crew::send_on_errand_with_reach(
+            commands,
+            operative,
+            crate::crew::ErrandGoal::Target(chemist),
+            reach * 0.6,
+        );
+        *locomotion = LocomotionOwner::Errand;
+    }
+    true
+}
+
+/// Back to his own business after a fight. Left for later while someone
+/// else (Medical, incapacity) holds him.
+fn stop_fighting(
+    commands: &mut Commands,
+    operative: Entity,
+    owner: Option<&mut ControlOwner>,
+    locomotion: Option<&mut LocomotionOwner>,
+) -> bool {
+    let (Some(owner), Some(locomotion)) = (owner, locomotion) else {
+        return false;
+    };
+    if crate::utility_ai::try_handoff(
+        owner,
+        ControlOwner::ScriptedErrand,
+        ControlOwner::UtilityAction,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    *locomotion = LocomotionOwner::None;
+    commands
+        .entity(operative)
+        .remove::<(Fighting, crate::crew::Errand, CrewRoute)>();
+    true
+}
+
+/// A fighter's walk ended (he reached them, or lost the way): he stands,
+/// before the ownership invariants see a scripted errand with no errand.
+fn hold_fighters(
+    mut commands: Commands,
+    mut resolved: MessageReader<crate::crew::ErrandResolved>,
+    mut fighters: Query<(&ControlOwner, &mut LocomotionOwner), With<Fighting>>,
+) {
+    for done in resolved.read() {
+        let Ok((owner, mut locomotion)) = fighters.get_mut(done.walker) else {
+            continue;
+        };
+        if *owner == ControlOwner::ScriptedErrand && *locomotion == LocomotionOwner::Errand {
+            commands.entity(done.walker).insert(CrewRoute::standing());
+            *locomotion = LocomotionOwner::CrewRoute;
+        }
+    }
+}
+
+/// Whether `action` is the operative visibly at work on `step` right now.
+fn performing(action: Option<&CurrentAction>, step: acts::Step, campaign: CampaignId) -> bool {
+    action.is_some_and(|action| {
+        action.key.action == UtilityActionId::SpyAct
+            && action.key.target_key == step.key(campaign)
+            && action.phase == ActionPhase::Performing
+    })
+}
+
+/// The operation's strategy, once a tick: when he arrives, what the plot
+/// needs next, and what the world can see him doing. The doing itself is
+/// `acts`: he walks and works as a utility resident, and this never moves him.
 #[allow(clippy::too_many_arguments)]
 fn drive_operation(
     mut commands: Commands,
     time: Res<Time>,
     script: Option<Res<Script>>,
-    arc: Option<Res<crate::arc::Script>>,
-    spots: Res<CrisisSpots>,
     mut state: ResMut<SpyState>,
     mut campaign: ResMut<Campaign>,
     mut radio: ResMut<RadioLog>,
     mut leases: ResMut<PressureLeases>,
-    operatives: OperativeQuery,
+    arc: Option<Res<crate::arc::Script>>,
+    mut operatives: OperativeQuery,
     chemists: ChemistBodies,
     solids: Query<(&Transform, &Solid)>,
+    devices: Query<Entity, With<SpyDevice>>,
+    residents: Query<&crate::crew::CrewMember, (With<StationResident>, Without<SpyOperative>)>,
+    mut dispatched: MessageReader<crate::utility_ai::CargoJobCompleted>,
 ) {
     let Some(script) = script else {
         return;
@@ -573,6 +881,13 @@ fn drive_operation(
     };
     // A new arc on the same career: the old operation is history.
     if state.0.as_ref().is_none_or(|op| op.campaign != arc_id) {
+        // An earlier operation's fixtures stayed as its aftermath. A new one
+        // starts from a clean Bridge and Cargo, so `sync_world` rebuilds them.
+        if state.0.is_some() {
+            for entity in &devices {
+                commands.entity(entity).despawn();
+            }
+        }
         state.0 = Some(SpyOperation::new(arc_id, script));
         // An arc saved under the old storyline (`arc::adopt_replacements`):
         // department help already delivered against it is banked, once, as
@@ -589,23 +904,78 @@ fn drive_operation(
         }
     }
     let Some(op) = state.0.as_mut() else {
+        dispatched.clear();
         return;
     };
-    // A transmitting relay is the Spy's countdown to a loss.
-    leases.set(arc_id, op.transmitter == TransmitterState::Transmitting);
+    // A loaded crate is the Spy's countdown to a loss.
+    leases.set(arc_id, op.freight == CrateState::Loaded);
+    // Cargo's own dispatch work is what ships it: each crate Cargo sends
+    // out brings the tagged one closer to the door, whatever happens to him.
+    let sent = dispatched
+        .read()
+        .filter(|job| job.kind == crate::utility_ai::CARGO_DISPATCH_JOB)
+        .count() as u32;
+    if op.cartridge == CartridgeCustody::Crate && op.phase != SpyPhase::Resolved {
+        let left = op.dispatches_left.get_or_insert(script.freight_dispatches);
+        *left = left.saturating_sub(sent);
+        if *left == 0 {
+            op.cartridge = CartridgeCustody::Extracted;
+            op.dispatches_left = None;
+            op.phase = SpyPhase::Resolved;
+            op.custody = OperativeCustody::Withdrawn;
+            leases.set(arc_id, false);
+            if let Ok((operative, ..)) = operatives.single() {
+                // Gone with it: there is nothing left for him here.
+                commands.entity(operative).despawn();
+            }
+            if let (Some(arc), Some(spy)) = (&arc, campaign.active_by_id_mut(op.campaign)) {
+                crate::arc::finish_with_line(
+                    arc,
+                    spy,
+                    ArcOutcome::PlotSucceeded,
+                    &mut radio,
+                    Some(&op.cover(script).fill(&script.lines.extracted)),
+                );
+            }
+            return;
+        }
+    }
     if op.phase == SpyPhase::Resolved {
         return;
     }
     if op.phase == SpyPhase::Cover {
         op.begin_in -= dt;
         if op.begin_in <= 0.0 {
-            op.phase = SpyPhase::PlantTransmitter;
+            op.phase = SpyPhase::TagCrate;
         }
         return;
     }
+    // His mark: one of the Bridge crew, the same one for the whole operation.
+    match &op.mark {
+        None => {
+            let mut bridge: Vec<&str> = residents
+                .iter()
+                .filter(|member| member.role == "Bridge")
+                .map(|member| member.name.as_str())
+                .collect();
+            bridge.sort_unstable();
+            if bridge.is_empty() {
+                // Nobody keeps the routine; the locker is his for the clamp.
+                op.keycard = true;
+            } else {
+                op.mark = Some(bridge[op.campaign.0 as usize % bridge.len()].to_string());
+            }
+        }
+        Some(mark) if !op.mark_lost => {
+            if !residents.iter().any(|member| &member.name == mark) {
+                op.mark_lost = true;
+            }
+        }
+        Some(_) => {}
+    }
 
-    let Ok((operative, transform, body, blood, walking, strike, in_medical, discharged)) =
-        operatives.single()
+    let Ok((operative, transform, body, blood, strike, action, mut owner, mut locomotion, fighting)) =
+        operatives.single_mut()
     else {
         // `sync_world` spawns them; the operation waits one frame.
         return;
@@ -614,13 +984,13 @@ fn drive_operation(
     op.operative_at = Some(at.to_array());
     op.operative_damage = body.0.damage;
     let busy = strike.is_some_and(CommittedStrike::busy);
+    let in_medical = under_medical(owner.as_deref());
+    let can_act = able(body, blood);
 
-    if discharged {
+    if op.was_in_medical && !in_medical {
         // Medical is done with them. They take a visible moment before they
         // are anyone's problem again, and an exposed one says so.
-        commands.entity(operative).remove::<Discharged>();
         op.recovering = RECOVERY_SECONDS;
-        op.work_left = None;
         if op.exposed && op.custody == OperativeCustody::Free {
             crate::speech::say(
                 &mut commands,
@@ -630,6 +1000,38 @@ fn drive_operation(
             );
         }
     }
+    op.was_in_medical = in_medical;
+
+    // What the station can see him doing. A clamp is "being fitted" from the
+    // moment he starts on it, and costs a module then; coming back to one he
+    // was already fitting costs nothing more.
+    if op.phase == SpyPhase::InstallTamper && op.tamper == TamperState::None {
+        if op.tamper_stock == 0 {
+            op.phase = SpyPhase::Withdrawing;
+        } else if performing(action, acts::Step::Fit, op.campaign) {
+            op.tamper_stock -= 1;
+            // Reported only when someone sees it (`case`).
+            op.tamper = TamperState::Installing;
+        }
+    }
+    // A fight lasts only while he is free, on his feet and named.
+    let mut fighting = fighting;
+    if fighting
+        && !(op.exposed
+            && op.custody == OperativeCustody::Free
+            && !in_medical
+            && can_act
+            && op.recovering <= 0.0)
+        && stop_fighting(
+            &mut commands,
+            operative,
+            owner.as_deref_mut(),
+            locomotion.as_deref_mut(),
+        )
+    {
+        fighting = false;
+    }
+
     if op.custody != OperativeCustody::Free || in_medical {
         // Nothing progresses while Medical has them: no theft, no
         // extraction, nothing done remotely from a bed.
@@ -640,7 +1042,6 @@ fn drive_operation(
         return;
     }
 
-    let can_act = able(body, blood);
     if !can_act {
         // Down: they let go of the cartridge, and nothing progresses.
         if op.cartridge == CartridgeCustody::Operative {
@@ -651,33 +1052,29 @@ fn drive_operation(
     }
 
     if op.exposed && body.0.total().as_f32() >= script.surrender_damage {
-        op.custody = OperativeCustody::Surrendered;
-        op.work_left = None;
-        if op.cartridge == CartridgeCustody::Operative {
-            op.cartridge = CartridgeCustody::World;
-            spawn_cartridge(&mut commands, op.campaign, Vec3::new(at.x, 0.1, at.z));
-        }
-        commands.entity(operative).remove::<Errand>();
-        crate::speech::say(
+        surrender(
             &mut commands,
+            script,
+            op,
             operative,
-            script.lines.surrendered.clone(),
-            crate::speech::SpeechTone::Wary,
+            at,
+            action,
+            owner.as_deref_mut(),
+            locomotion.as_deref_mut(),
         );
         return;
     }
 
-    // Witnessed illicit work exposes them. Planting a relay or fetching kit
-    // looks like ordinary maintenance; clamping a locker or carrying the
-    // cartridge does not.
+    // Witnessed illicit work exposes them. Tagging a crate or fetching kit
+    // looks like ordinary work; clamping a panel, lifting a keycard, opening
+    // the locker, or carrying or stashing the cartridge does not.
+    let at_work = |step| performing(action, step, op.campaign);
     let illicit = op.cartridge == CartridgeCustody::Operative
-        || (op.work_left.is_some()
-            && matches!(
-                op.phase,
-                SpyPhase::InstallTamper | SpyPhase::TheftAttempt | SpyPhase::Extracting
-            ));
+        || at_work(acts::Step::Fit)
+        || at_work(acts::Step::Open)
+        || at_work(acts::Step::Lift);
     if !op.exposed && illicit {
-        let seen = chemists.iter().any(|(chemist, chemist_body)| {
+        let seen = chemists.iter().any(|(_, chemist, chemist_body)| {
             !chemist_body.0.collapsed
                 && chemist.translation.distance(at) <= script.witness_metres
                 && (chemist.translation.y - at.y).abs() < SAME_DECK_BAND + crate::crew::BODY_OFFSET
@@ -685,16 +1082,26 @@ fn drive_operation(
         });
         if seen {
             op.exposed = true;
+            let lines = &script.lines;
+            let line = if at_work(acts::Step::Stash) {
+                &lines.exposed_stashing
+            } else if op.cartridge == CartridgeCustody::Operative {
+                &lines.exposed_carrying
+            } else if at_work(acts::Step::Lift) {
+                &lines.exposed_lifting
+            } else {
+                &lines.exposed_at_work
+            };
             radio.push(
                 // The chemist saw it themselves; nobody radioed it in.
-                RadioEntry::new(RadioChannel::Lab, script.lines.exposed.clone()).negative(),
+                RadioEntry::new(RadioChannel::Lab, op.cover(script).fill(line)).negative(),
             );
         }
     }
 
     // One smoke charge, thrown when someone closes in.
     if op.exposed && op.disruption_stock > 0 && !busy {
-        let close = chemists.iter().any(|(chemist, chemist_body)| {
+        let close = chemists.iter().any(|(_, chemist, chemist_body)| {
             !chemist_body.0.collapsed
                 && chemist.translation.distance(at) <= script.disruption_trigger_metres
         });
@@ -725,142 +1132,80 @@ fn drive_operation(
         }
     }
 
-    // Changes of plan are the operative's own business; the station only
-    // learns of them by seeing something (see `case`).
-    op.replan();
-
-    let Some(role) = op.destination() else {
-        return;
-    };
-    let Some(site) = script.site(&spots, role) else {
-        // Validated by the map tests; a missing marker suspends the operation
-        // rather than walking somewhere invented.
-        return;
-    };
-
-    if !at_site(at, site) {
-        op.work_left = None;
-        if !walking && !busy {
-            crate::crew::send_on_errand_with_reach(
-                &mut commands,
-                operative,
-                ErrandGoal::Point(Vec3::new(site.x, crate::crew::BODY_OFFSET, site.z)),
-                ARRIVE_METRES * 0.7,
-            );
-        }
-        return;
-    }
-    if busy {
-        return;
-    }
-
-    match op.phase {
-        SpyPhase::Stranded => return,
-        SpyPhase::Withdrawing => {
-            op.custody = OperativeCustody::Withdrawn;
-            op.phase = SpyPhase::Resolved;
-            commands.entity(operative).despawn();
-            if let (Some(arc), Some(spy)) = (&arc, campaign.active_by_id_mut(op.campaign)) {
-                crate::arc::finish_with_line(
-                    arc,
-                    spy,
-                    ArcOutcome::StoppedDirectly,
-                    &mut radio,
-                    Some(&script.lines.withdrawn),
-                );
-            }
-            return;
-        }
-        SpyPhase::CarryingObjective => {
-            op.phase = SpyPhase::Extracting;
-            op.work_left = None;
-        }
-        _ => {}
-    }
-
-    if op.work_left.is_none() {
-        // Starting work here. Some steps commit something up front.
-        match op.phase {
-            SpyPhase::InstallTamper => {
-                if op.tamper_stock == 0 {
-                    op.phase = SpyPhase::Withdrawing;
-                    return;
+    // Named and cornered: he turns on whoever closes in rather than walk on
+    // with his back to them. Backing off far enough ends it.
+    if op.exposed {
+        let threat = chemists
+            .iter()
+            .filter(|(_, chemist, chemist_body)| {
+                !chemist_body.0.collapsed
+                    && chemist.translation.distance(at) <= FIGHT_METRES
+                    && (chemist.translation.y - at.y).abs()
+                        < SAME_DECK_BAND + crate::crew::BODY_OFFSET
+                    && clear_line(chemist.translation, at, &solids)
+            })
+            .min_by(|a, b| {
+                a.1.translation
+                    .distance(at)
+                    .total_cmp(&b.1.translation.distance(at))
+            })
+            .map(|(chemist, transform, _)| (chemist, transform.translation));
+        match (threat, owner.as_deref_mut(), locomotion.as_deref_mut()) {
+            (Some((chemist, chemist_at)), Some(owner), Some(locomotion)) => {
+                let started = !fighting;
+                if fight(
+                    &mut commands,
+                    operative,
+                    at,
+                    chemist,
+                    chemist_at,
+                    script.strike.reach,
+                    fighting,
+                    action,
+                    owner,
+                    locomotion,
+                ) && started
+                {
+                    crate::speech::say(
+                        &mut commands,
+                        operative,
+                        script.lines.cornered.clone(),
+                        crate::speech::SpeechTone::Urgent,
+                    );
                 }
-                op.tamper_stock -= 1;
-                // Reported only when someone sees it (`case`).
-                op.tamper = TamperState::Installing;
             }
-            SpyPhase::TheftAttempt if op.tamper != TamperState::Armed => {
-                // No armed clamp to open it with: go back and fit one.
-                op.phase = SpyPhase::InstallTamper;
-                return;
-            }
-            SpyPhase::Extracting => {
-                // Another arc's urgent phase has the station's attention:
-                // wait at the relay, cartridge in hand, until it has room.
-                if !leases.room_for(arc_id, chemists.iter().count()) {
-                    return;
-                }
-                leases.set(arc_id, true);
-                // Reported only when someone hears it (`case`).
-                op.transmitter = TransmitterState::Transmitting;
+            (None, owner, locomotion) if fighting => {
+                stop_fighting(&mut commands, operative, owner, locomotion);
             }
             _ => {}
         }
-        op.work_left =
-            Some(work_seconds(script, op.phase) * pressure_scale(chemists.iter().count()));
-        crate::stagecraft::action(
-            &mut commands,
-            crate::stagecraft::ActionCue {
-                actor: operative,
-                item: None,
-                kind: crate::stagecraft::ActionKind::Apply,
-                target: site,
-            },
-        );
-        return;
     }
 
-    let left = op.work_left.unwrap_or(0.0) - dt;
-    if left > 0.0 {
-        op.work_left = Some(left);
-        return;
+    // Changes of plan are the operative's own business; the station only
+    // learns of them by seeing something (see `case`).
+    op.replan();
+    if op.phase == SpyPhase::TheftAttempt && op.tamper != TamperState::Armed {
+        // No armed clamp to open it with: go back and fit one.
+        op.phase = SpyPhase::InstallTamper;
     }
-    op.work_left = None;
-    match op.phase {
-        SpyPhase::PlantTransmitter => {
-            op.transmitter = TransmitterState::Planted;
-            op.phase = SpyPhase::InstallTamper;
+
+    op.talk_cooldown = (op.talk_cooldown - dt).max(0.0);
+
+    // Nowhere left to send it: holding on only goes so long.
+    if op.phase == SpyPhase::Stranded {
+        op.stranded_for += dt;
+        if op.stranded_for >= script.stranded_surrender_seconds {
+            surrender(
+                &mut commands,
+                script,
+                op,
+                operative,
+                at,
+                action,
+                owner.as_deref_mut(),
+                locomotion.as_deref_mut(),
+            );
         }
-        SpyPhase::InstallTamper => {
-            op.tamper = TamperState::Armed;
-            op.phase = SpyPhase::TheftAttempt;
-        }
-        SpyPhase::Restock => {
-            op.tamper = TamperState::None;
-            op.phase = SpyPhase::InstallTamper;
-        }
-        SpyPhase::TheftAttempt => {
-            op.cartridge = CartridgeCustody::Operative;
-            op.phase = SpyPhase::CarryingObjective;
-        }
-        SpyPhase::Extracting => {
-            op.cartridge = CartridgeCustody::Extracted;
-            op.transmitter = TransmitterState::Seized;
-            op.phase = SpyPhase::Resolved;
-            op.custody = OperativeCustody::Withdrawn;
-            commands.entity(operative).despawn();
-            if let (Some(arc), Some(spy)) = (&arc, campaign.active_by_id_mut(op.campaign)) {
-                crate::arc::finish_with_line(
-                    arc,
-                    spy,
-                    ArcOutcome::PlotSucceeded,
-                    &mut radio,
-                    Some(&script.lines.extracted),
-                );
-            }
-        }
-        _ => {}
     }
 }
 
@@ -868,7 +1213,7 @@ fn drive_operation(
 // Player interventions
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn handle_spy_interactions(
     mut commands: Commands,
     mut requests: MessageReader<FromClient<InteractRequested>>,
@@ -877,13 +1222,18 @@ fn handle_spy_interactions(
     mut state: ResMut<SpyState>,
     mut campaign: ResMut<Campaign>,
     mut radio: ResMut<RadioLog>,
+    spots: Res<CrisisSpots>,
     chemists: Query<(Entity, &Chemist)>,
     chemist_bodies: Query<(&Transform, &Body), With<Chemist>>,
     solids: Query<(&Transform, &Solid)>,
     devices: Query<(&SpyDevice, &Transform)>,
     operatives: Query<
-        (&Transform, &Body, Option<&Bloodstream>, Has<ReturnedOnDischarge>),
+        (&Transform, &Body, Option<&Bloodstream>, Option<&ControlOwner>),
         With<SpyOperative>,
+    >,
+    residents: Query<
+        (&crate::crew::CrewMember, &Transform),
+        (With<StationResident>, Without<SpyOperative>),
     >,
 ) {
     let (Some(script), Some(op)) = (script, state.0.as_mut()) else {
@@ -924,24 +1274,27 @@ fn handle_spy_interactions(
                             .positive(),
                     );
                 }
-                SpyDevice::Transmitter(
-                    TransmitterState::Planted | TransmitterState::Transmitting,
-                ) if op.transmitter != TransmitterState::Seized
-                    && op.cartridge != CartridgeCustody::Extracted =>
+                SpyDevice::Crate(CrateState::Tagged | CrateState::Loaded)
+                    if op.cartridge != CartridgeCustody::Extracted =>
                 {
-                    op.transmitter = TransmitterState::Seized;
+                    let found = search_crate(&mut commands, op, transform.translation);
                     radio.push(
                         RadioEntry::new(
                             RadioChannel::Lab,
-                            "You fold the relay shut and pull its power cell.",
+                            if found {
+                                "You pry the crate open. The assay cassette is packed in with the freight."
+                            } else {
+                                "You pry the crate open. Nothing in it but packing."
+                            },
                         )
                         .positive(),
                     );
                 }
                 SpyDevice::Locker { .. } if op.cartridge == CartridgeCustody::Locker => {
                     // Only once someone has reason to: the tampering is what
-                    // makes pulling a restricted sample defensible.
-                    if op.tamper == TamperState::None {
+                    // makes pulling a restricted sample defensible. A clamp on
+                    // record still counts after the operative took it away.
+                    if op.tamper == TamperState::None && !op.tampering_known() {
                         radio.push(RadioEntry::new(
                             RadioChannel::Lab,
                             "It's sealed, and nothing about it looks wrong.",
@@ -964,8 +1317,27 @@ fn handle_spy_interactions(
             continue;
         }
 
-        if let Ok((transform, body, blood, in_medical)) = operatives.get(request.target) {
-            let down = helpless(body, blood, in_medical);
+        // Talking to the mark once he has started on them: they mention it,
+        // and are no use to him after.
+        if let Ok((member, transform)) = residents.get(request.target) {
+            if op.mark.as_ref() == Some(&member.name)
+                && op.rapport > 0
+                && !op.mark_lost
+                && in_reach(transform.translation)
+            {
+                op.mark_lost = true;
+                // On the log rather than a bubble: talking to a resident
+                // already gets an ordinary reply, which would cover it.
+                radio.push(
+                    RadioEntry::new(RadioChannel::Lab, op.cover(script).fill(&script.mark.tells))
+                        .speaker(&member.name),
+                );
+            }
+            continue;
+        }
+
+        if let Ok((transform, body, blood, owner)) = operatives.get(request.target) {
+            let down = helpless(body, blood, under_medical(owner));
             if !in_reach(transform.translation) || !op.securable(down) {
                 continue;
             }
@@ -974,6 +1346,7 @@ fn handle_spy_interactions(
                 op.cartridge = CartridgeCustody::World;
                 spawn_cartridge(&mut commands, op.campaign, Vec3::new(at.x, 0.1, at.z));
             }
+            give_up_the_crate(&mut commands, script, op, &spots);
             op.custody = OperativeCustody::Secured;
             op.phase = SpyPhase::Resolved;
             op.work_left = None;
@@ -1002,7 +1375,7 @@ fn sync_world(
     spots: Res<CrisisSpots>,
     state: Res<SpyState>,
     mut devices: Query<(Entity, &mut SpyDevice, &mut Interactable)>,
-    operatives: Query<
+    mut operatives: Query<
         (
             Entity,
             &Body,
@@ -1010,10 +1383,10 @@ fn sync_world(
             Option<&InterventionGrounds>,
             Has<CommittedStrike>,
             Has<CarriesCartridge>,
-            Has<Interactable>,
-            Has<ReturnedOnDischarge>,
+            Option<&mut Interactable>,
+            Option<&ControlOwner>,
         ),
-        With<SpyOperative>,
+        (With<SpyOperative>, Without<SpyDevice>),
     >,
     mut missing_reported: Local<bool>,
 ) {
@@ -1029,8 +1402,8 @@ fn sync_world(
     if op.tamper != TamperState::None {
         want.push(SpyDevice::Tamper(op.tamper));
     }
-    if op.transmitter != TransmitterState::None {
-        want.push(SpyDevice::Transmitter(op.transmitter));
+    if op.freight != CrateState::None {
+        want.push(SpyDevice::Crate(op.freight));
     }
     for wanted in want {
         let same_kind =
@@ -1047,7 +1420,7 @@ fn sync_world(
         let role = match wanted {
             SpyDevice::Locker { .. } => SiteRole::Locker,
             SpyDevice::Tamper(_) => SiteRole::Tamper,
-            SpyDevice::Transmitter(_) => SiteRole::Transmitter,
+            SpyDevice::Crate(_) => SiteRole::Freight,
         };
         let Some(site) = script.site(&spots, role) else {
             if !*missing_reported {
@@ -1067,19 +1440,20 @@ fn sync_world(
     }
 
     // The operative.
-    let operative = operatives.single().ok();
+    let operative = operatives.single_mut().ok();
     if !op.operative_present() {
         if let Some((entity, ..)) = operative {
             commands.entity(entity).despawn();
         }
         return;
     }
-    let Some((entity, body, blood, grounds, has_strike, carries, prompt, in_medical)) = operative
+    let Some((entity, body, blood, grounds, has_strike, carries, prompt, owner)) = operative
     else {
         spawn_operative(&mut commands, script, op);
         return;
     };
 
+    let in_medical = under_medical(owner);
     let down = helpless(body, blood, in_medical);
     let wanted_grounds = match op.custody {
         OperativeCustody::Surrendered => Some(InterventionGrounds::Surrendered),
@@ -1110,101 +1484,131 @@ fn sync_world(
     } else if !wants_carry && carries {
         entity_commands.remove::<CarriesCartridge>();
     }
-    let wants_prompt = op.securable(down);
-    if wants_prompt && !prompt {
-        entity_commands.insert(Interactable::new("Secure the operative"));
-    } else if !wants_prompt && prompt {
-        entity_commands.remove::<Interactable>();
+    // Named like any resident until there is cause to secure them: a crew
+    // member nobody can point at would be a tell, and a sedative needs
+    // something to aim at.
+    let wanted_label = if op.securable(down) {
+        SECURE_LABEL.to_string()
+    } else {
+        resident_label(op.cover(script))
+    };
+    match prompt {
+        Some(mut prompt) if prompt.label != wanted_label => prompt.label = wanted_label,
+        Some(_) => {}
+        None => {
+            entity_commands.insert(Interactable::new(wanted_label));
+        }
     }
+}
+
+const SECURE_LABEL: &str = "Secure the operative";
+
+/// The same "Name — Role" every station resident carries.
+fn resident_label(cover: &CoverDef) -> String {
+    format!("{} — {}", cover.name, cover.role)
+}
+
+/// Gives up where they stand: drops the cartridge, stops working for anyone,
+/// says so. Off utility decisions for good: a surrendered operative waits to
+/// be secured, they do not wander back to their cover job.
+#[allow(clippy::too_many_arguments)]
+fn surrender(
+    commands: &mut Commands,
+    script: &SpyScript,
+    op: &mut SpyOperation,
+    operative: Entity,
+    at: Vec3,
+    action: Option<&CurrentAction>,
+    owner: Option<&mut ControlOwner>,
+    locomotion: Option<&mut LocomotionOwner>,
+) {
+    op.custody = OperativeCustody::Surrendered;
+    op.work_left = None;
+    if op.cartridge == CartridgeCustody::Operative {
+        op.cartridge = CartridgeCustody::World;
+        spawn_cartridge(commands, op.campaign, Vec3::new(at.x, 0.1, at.z));
+    }
+    if let (Some(owner), Some(locomotion)) = (owner, locomotion) {
+        if *owner == ControlOwner::ScriptedErrand {
+            // Mid-fight, already ours: stop where he stands.
+            commands
+                .entity(operative)
+                .remove::<(Fighting, crate::crew::Errand)>()
+                .insert(CrewRoute::standing());
+            *locomotion = LocomotionOwner::CrewRoute;
+        } else if crate::utility_ai::interrupt_utility_action(
+            commands,
+            operative,
+            action,
+            owner,
+            locomotion,
+            ControlOwner::ScriptedErrand,
+            LocomotionOwner::CrewRoute,
+        )
+        .is_ok()
+        {
+            commands.entity(operative).insert(CrewRoute::standing());
+        }
+    }
+    crate::speech::say(
+        commands,
+        operative,
+        script.lines.surrendered.clone(),
+        crate::speech::SpeechTone::Wary,
+    );
 }
 
 /// How long a discharged operative stands getting their bearings.
 const RECOVERY_SECONDS: f32 = 6.0;
 
-/// A down operative is a casualty like anyone else: Medical collects them,
-/// beds them and treats them. The operative is not a station resident, so
-/// they are lent Medical's control state for the stay (and handed back on
-/// discharge, see `utility_ai::ReturnedOnDischarge`). Custody stays with the
-/// operation throughout: treatment is not capture, and a patient can still be
-/// secured on the ward.
-#[allow(clippy::type_complexity)]
-fn admit_to_medical(
-    mut commands: Commands,
-    time: Res<Time>,
-    state: Res<SpyState>,
-    incidents: Option<ResMut<crate::utility_ai::IncidentLedger>>,
-    mut created: MessageWriter<crate::utility_ai::IncidentCreated>,
-    operatives: Query<
-        (Entity, &Transform, &Body, Option<&Bloodstream>),
-        (
-            With<SpyOperative>,
-            Without<ReturnedOnDischarge>,
-            Without<Discharged>,
+/// What the cover job lets him do between plot steps: the same kind of work
+/// the station's own assistants do in that department, so he is busy, visible
+/// and unremarkable. Never a department roster member, so no department's
+/// saved standing changes shape because he arrived.
+fn cover_profile(cover: &CoverDef) -> NpcJobProfile {
+    let (domain, capabilities): (JobDomain, &[&str]) = match cover.role.as_str() {
+        "Cargo" => (JobDomain::Cargo, &["cargo.operations"]),
+        _ => (
+            JobDomain::Engineering,
+            &["engineering.inspect", "engineering.maintain"],
         ),
-    >,
-) {
-    let (Some(op), Some(mut incidents)) = (state.0.as_ref(), incidents) else {
-        return;
     };
-    if !matches!(
-        op.custody,
-        OperativeCustody::Free | OperativeCustody::Surrendered
-    ) {
-        return;
-    }
-    for (entity, transform, body, blood) in &operatives {
-        if able(body, blood) {
-            continue;
-        }
-        let kind = crate::crew::utility_casualty_kind(body, blood);
-        let severity = crate::crew::utility_casualty_severity(body);
-        let location = transform.translation;
-        let department = crate::utility_ai::JobDomain::Medical;
-        let Ok(id) = incidents.create(
-            kind,
-            department,
-            entity,
-            None,
-            location,
-            severity,
-            time.elapsed_secs(),
-        ) else {
-            // The ledger is full or already tracks them; try again later.
-            continue;
-        };
-        created.write(crate::utility_ai::IncidentCreated {
-            id,
-            kind,
-            department,
-            subject: entity,
-            location,
-            severity,
-        });
-        let seed = op.campaign.0 ^ 0x5350_5900;
-        let mut control = crate::utility_ai::UtilityControlBundle::new(
-            crate::utility_ai::UtilityAgent::new(seed, 0),
-        );
-        // Medical's own state from the first frame; it opens the case before
-        // the frame ends (see the `.before` on this system's registration).
-        control.control = crate::utility_ai::ControlOwner::MedicalTransport;
-        commands
-            .entity(entity)
-            .remove::<Errand>()
-            .remove::<CommittedStrike>()
-            .insert((control, ReturnedOnDischarge));
-    }
+    NpcJobProfile::new(
+        domain,
+        NarrativeTier::Support,
+        capabilities.iter().map(|name| JobCapability::new(*name)),
+    )
 }
 
+/// The operative's body: an ordinary utility resident in their cover role.
+/// Medical treats them like anyone else when they go down (see
+/// `crew::handle_crew_collapse`); custody stays with the operation throughout,
+/// because treatment is not capture.
 fn spawn_operative(commands: &mut Commands, script: &SpyScript, op: &SpyOperation) {
+    let cover = op.cover(script);
     let def = CrewDef {
-        name: script.operative.name.clone(),
-        role: script.operative.role.clone(),
-        color: script.operative.color,
+        name: cover.name.clone(),
+        role: cover.role.clone(),
+        color: cover.color,
     };
     let entity = crate::crew::spawn_crew_member(commands, &def, 0.0);
-    // Never a counter visitor: `drive_operation` owns where they walk.
+    let seed = crate::utility_ai::stable_text_key(&cover.name) ^ op.campaign.0;
+    let mut control = UtilityControlBundle::new(UtilityAgent::new(seed, (seed % 500) as u16));
     let mut entity_commands = commands.entity(entity);
-    entity_commands.remove::<CrewRoute>().insert(SpyOperative);
+    entity_commands.remove::<CrewRoute>();
+    if op.custody == OperativeCustody::Surrendered {
+        // Still waiting to be secured after a reload: not back to work.
+        control.control = ControlOwner::ScriptedErrand;
+        control.locomotion = LocomotionOwner::CrewRoute;
+        entity_commands.insert(CrewRoute::standing());
+    }
+    entity_commands.insert((
+        SpyOperative,
+        StationResident,
+        control,
+        cover_profile(cover),
+        Interactable::new(resident_label(cover)),
+    ));
     if let Some(at) = op.operative_at {
         entity_commands
             .remove::<crate::crew::NeedsDepartmentPlacement>()
@@ -1235,7 +1639,7 @@ struct SpyDeviceDressed;
 struct SpyVisualAssets {
     locker: Handle<WorldAsset>,
     tamper: Handle<WorldAsset>,
-    relay: Handle<WorldAsset>,
+    freight_crate: Handle<WorldAsset>,
     cartridge: Handle<WorldAsset>,
 }
 
@@ -1244,7 +1648,7 @@ impl SpyVisualAssets {
         match device {
             SpyDevice::Locker { .. } => self.locker.clone(),
             SpyDevice::Tamper(_) => self.tamper.clone(),
-            SpyDevice::Transmitter(_) => self.relay.clone(),
+            SpyDevice::Crate(_) => self.freight_crate.clone(),
         }
     }
 }
@@ -1256,7 +1660,11 @@ fn load_spy_visuals(mut commands: Commands, assets: Res<AssetServer>) {
     commands.insert_resource(SpyVisualAssets {
         locker: scene("spy_assay_locker"),
         tamper: scene("spy_tamper"),
-        relay: scene("spy_relay"),
+        // The station kit's own parcel, so it sits among the real freight.
+        freight_crate: assets.load(
+            GltfAssetLabel::Scene(0)
+                .from_asset("3dassets/station_starter_kit/glb/decor_cargo_parcel.glb"),
+        ),
         cartridge: scene("spy_assay_cartridge"),
     });
 }
@@ -1375,6 +1783,7 @@ fn dress_carried_cartridges(
     }
 }
 
+mod acts;
 mod case;
 mod support;
 

@@ -36,6 +36,7 @@ mod incidents;
 mod interviews;
 #[cfg(any(debug_assertions, test))]
 mod invariants;
+pub mod janitor;
 mod jobs;
 mod medical;
 mod perception;
@@ -57,15 +58,18 @@ pub use botany::{
     BOTANY_SECOND_CORE,
 };
 pub use capacity::{work_capacity, work_risk};
-pub use cargo_pilot::{CargoJobCompleted, CargoWorkState, ForcedWorkplaceOutcome};
-pub use covert::{
-    CovertContaminant, CovertGoal, CustodyRecord, CustodyState, IllicitCustody, IllicitStock,
-    PrivateGoal, TamperAuthorization, TamperedMeals,
+pub use cargo_pilot::{
+    CargoJobCompleted, CargoWorkState, ForcedWorkplaceOutcome, CARGO_DISPATCH_JOB,
 };
+pub(crate) use covert::CovertSight;
 #[cfg(test)]
 pub use covert::{
     complete_offered_tampering, offered_tampering, tampering_targets, CovertTestHarness,
     CovertTestSystems,
+};
+pub use covert::{
+    CovertContaminant, CovertGoal, CustodyRecord, CustodyState, IllicitCustody, IllicitStock,
+    PrivateGoal, TamperAuthorization, TamperedMeals,
 };
 pub use deals::{
     grant as grant_deal, recover as recover_batch, AnswerApproachRequested, DealOutcome,
@@ -86,16 +90,16 @@ pub use jobs::{
     JobBoard, JobCapability, JobDomain, JobTicket, JobTicketId, JobTicketState, NarrativeTier,
     NpcJobProfile, UtilitySpotDef, UtilitySpots,
 };
+#[cfg(test)]
+pub(crate) use medical::grounded_treatments;
 pub(crate) use medical::CONFIDENT_ENOUGH_TO_FILE;
 pub use medical::{
     Discharged, MedicalCase, MedicalCaseId, MedicalCaseLedger, MedicalCaseStatus,
     ReturnedOnDischarge,
 };
-#[cfg(test)]
-pub(crate) use medical::grounded_treatments;
 pub use perception::{
-    can_see, MemoryFact, Modality, NpcMemory, Stimulus, StimulusKind, EARSHOT, EYE_HEIGHT,
-    SIGHT_RANGE,
+    can_see, concealed_sight_range, MemoryFact, Modality, NpcMemory, Stimulus, StimulusKind,
+    EARSHOT, EYE_HEIGHT, SIGHT_RANGE,
 };
 pub use public::{
     ConditionReason, DepartmentCondition, DepartmentWorkState, PublicActivity, PublicCrewStatus,
@@ -136,12 +140,14 @@ impl Plugin for UtilityAiPlugin {
             .init_resource::<ReservationBook>()
             .init_resource::<jobs::StandingPostCooldowns>()
             .init_resource::<UtilityDecisionLog>()
+            .init_resource::<UtilityConsequenceLedger>()
             .init_resource::<JobBoard>()
             .init_resource::<UtilitySpots>()
             .init_resource::<IncidentLedger>()
             .init_resource::<DepartmentProblemDirector>()
             .init_resource::<UtilityOpportunityBuffer>()
             .add_message::<UtilityActionResolved>()
+            .add_message::<UtilityConsequenceResolved>()
             .add_message::<IncidentCreated>()
             .add_message::<IncidentResolved>()
             .replicate::<NpcActivity>()
@@ -198,6 +204,7 @@ impl Plugin for UtilityAiPlugin {
                 Update,
                 (
                     preempt_for_emergency_jobs,
+                    reconsider_active_actions,
                     ApplyDeferred,
                     select_reference_actions,
                     ApplyDeferred,
@@ -238,6 +245,7 @@ impl Plugin for UtilityAiPlugin {
         engineering::register(app);
         medical::register(app);
         service::register(app);
+        janitor::register(app);
         perception::register(app);
         interviews::register(app);
         reports::register(app);
@@ -261,9 +269,13 @@ fn prune_orphaned_utility_claims(
     living: Query<()>,
     mut reservations: ResMut<ReservationBook>,
     mut jobs: ResMut<JobBoard>,
+    mut consequences: ResMut<UtilityConsequenceLedger>,
 ) {
     reservations.prune_agents(|entity| living.get(entity).is_ok());
     jobs.reopen_orphaned_claims(|entity| living.get(entity).is_ok());
+    consequences
+        .per_agent
+        .retain(|entity, _| living.get(*entity).is_ok());
 }
 
 /// Repairs stale or raced action state without stealing locomotion from the
@@ -631,6 +643,30 @@ pub(crate) fn interrupt_utility_action(
     Ok(())
 }
 
+/// Drops a utility action where it stands, staying under utility control:
+/// the walk stops, the claim is released by [`release_interrupted_actions`],
+/// and the selector chooses afresh. For a system that must stop a body for a
+/// moment without taking it over (a committed strike's wind-up).
+pub(crate) fn abandon_utility_action(
+    commands: &mut Commands,
+    entity: Entity,
+    action: &CurrentAction,
+    locomotion: &mut LocomotionOwner,
+) {
+    commands
+        .entity(entity)
+        .insert(PendingUtilityInterruption {
+            claim: ReservationOwner {
+                agent: entity,
+                action_instance: action.instance,
+            },
+            key: action.key,
+        })
+        .remove::<CurrentAction>()
+        .remove::<Errand>();
+    *locomotion = LocomotionOwner::None;
+}
+
 fn legal_handoff(from: ControlOwner, to: ControlOwner) -> bool {
     if from == to {
         return false;
@@ -700,6 +736,9 @@ pub enum UtilityActionId {
     KeepVigil = 18,
     /// A convert putting one of the Cult's marks up by hand. See `cult_acts`.
     Deface = 19,
+    /// One step of the Syndicate operative's plot, at its site. The step is
+    /// in the opportunity's `target_key`. See `spy::acts`.
+    SpyAct = 20,
 }
 
 /// True priority classes. Only candidates in the highest non-empty bucket are
@@ -1331,6 +1370,88 @@ pub struct UtilityActionResolved {
     pub result: ActionResult,
 }
 
+/// A provider's acknowledgement of the actual world effect, separate from
+/// finishing travel/work. Authority-only; consumers must not infer success
+/// from `UtilityActionResolved::Completed` alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsequenceFailure {
+    Execution(ActionResult),
+    InvalidTarget,
+    OutOfReach,
+    OutOfSight,
+    Observed,
+    Unauthorized,
+    SupplyUnavailable,
+    Incapacitated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsequenceResult {
+    Applied,
+    /// Some material moved, but the complete intended effect did not occur.
+    Partial,
+    Prevented(ConsequenceFailure),
+}
+
+#[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UtilityConsequenceResolved {
+    pub agent: Entity,
+    pub key: ActionKey,
+    pub claim: ReservationOwner,
+    pub result: ConsequenceResult,
+}
+
+/// Bounded acknowledgement history. Providers use it to prevent duplicate
+/// execution messages from committing the same action instance twice.
+#[derive(Resource, Default)]
+pub struct UtilityConsequenceLedger {
+    per_agent: HashMap<Entity, VecDeque<UtilityConsequenceResolved>>,
+}
+
+impl UtilityConsequenceLedger {
+    pub fn contains(&self, claim: ReservationOwner) -> bool {
+        self.per_agent
+            .get(&claim.agent)
+            .is_some_and(|entries| entries.iter().any(|entry| entry.claim == claim))
+    }
+
+    pub fn record(&mut self, outcome: UtilityConsequenceResolved) -> bool {
+        if self.contains(outcome.claim) {
+            return false;
+        }
+        let entries = self.per_agent.entry(outcome.agent).or_default();
+        if entries.len() == 16 {
+            entries.pop_front();
+        }
+        entries.push_back(outcome);
+        true
+    }
+
+    pub fn entries(&self, agent: Entity) -> impl Iterator<Item = &UtilityConsequenceResolved> {
+        self.per_agent.get(&agent).into_iter().flatten()
+    }
+}
+
+impl UtilityActionResolved {
+    pub fn consequence(self, result: ConsequenceResult) -> UtilityConsequenceResolved {
+        UtilityConsequenceResolved {
+            agent: self.agent,
+            key: self.key,
+            claim: self.claim,
+            result,
+        }
+    }
+}
+
+/// Reach for manipulating a loose object, including shelf-height targets and
+/// the spacing needed beside an occupied workstation.
+pub const HANDLING_REACH: f32 = 1.2;
+
+pub fn in_handling_reach(actor: Vec3, target: Vec3) -> bool {
+    crate::nav::flat_distance(actor, target) <= HANDLING_REACH
+        && (actor.y - target.y).abs() <= HANDLING_REACH
+}
+
 #[derive(Component, Clone, Copy, Debug)]
 struct PendingUtilityInterruption {
     claim: ReservationOwner,
@@ -1341,7 +1462,7 @@ struct PendingUtilityInterruption {
 /// cleanup to finish. The new claim is acquired before the old action is
 /// removed, so a losing responder never has to abandon its current work.
 #[derive(Component, Clone, Debug)]
-struct PendingEmergencyReplacement {
+struct PendingActionReplacement {
     action: CurrentAction,
 }
 
@@ -1716,7 +1837,7 @@ struct EmergencyActionProposal {
 /// reservation before its previous action is interrupted. Failed and losing
 /// proposals therefore retain their old action, route, and claims.
 fn preempt_for_emergency_jobs(world: &mut World) {
-    promote_pending_emergency_replacements(world);
+    promote_pending_action_replacements(world);
 
     let mut emergency_tickets: Vec<JobTicket> = world
         .get_resource::<JobBoard>()
@@ -1750,7 +1871,7 @@ fn preempt_for_emergency_jobs(world: &mut World) {
     ), (
         With<UtilityAgent>,
         Without<PendingUtilityInterruption>,
-        Without<PendingEmergencyReplacement>,
+        Without<PendingActionReplacement>,
     )>();
     for (entity, owner, action, profile, _transform, body, blood, memory) in agents.iter(world) {
         let can_act = !body.is_some_and(|body| body.0.collapsed)
@@ -1830,10 +1951,10 @@ fn preempt_for_emergency_jobs(world: &mut World) {
     }
 }
 
-fn promote_pending_emergency_replacements(world: &mut World) {
+fn promote_pending_action_replacements(world: &mut World) {
     let mut query = world.query::<(
         Entity,
-        &PendingEmergencyReplacement,
+        &PendingActionReplacement,
         Has<PendingUtilityInterruption>,
     )>();
     let pending: Vec<(Entity, CurrentAction, bool)> = query
@@ -1851,11 +1972,12 @@ fn promote_pending_emergency_replacements(world: &mut World) {
             agent: entity,
             action_instance: action.instance,
         };
-        let ticket_is_held = world.get_resource::<JobBoard>().is_some_and(|jobs| {
-            jobs.ticket(JobTicketId(action.key.target_key))
-                .is_some_and(|ticket| ticket.state == JobTicketState::Claimed(claim))
-        });
-        let reservation_is_held = action.reservation.as_ref().is_some_and(|key| {
+        let ticket_is_held = action.key.action != UtilityActionId::PerformJob
+            || world.get_resource::<JobBoard>().is_some_and(|jobs| {
+                jobs.ticket(JobTicketId(action.key.target_key))
+                    .is_some_and(|ticket| ticket.state == JobTicketState::Claimed(claim))
+            });
+        let reservation_is_held = action.reservation.as_ref().is_none_or(|key| {
             world
                 .get_resource::<ReservationBook>()
                 .is_some_and(|reservations| reservations.is_reserved_by(key, claim))
@@ -1873,7 +1995,7 @@ fn promote_pending_emergency_replacements(world: &mut World) {
 
         if ticket_is_held && reservation_is_held && actor_may_resume {
             if let Ok(mut actor) = world.get_entity_mut(entity) {
-                actor.insert(action).remove::<PendingEmergencyReplacement>();
+                actor.insert(action).remove::<PendingActionReplacement>();
             }
             continue;
         }
@@ -1882,191 +2004,428 @@ fn promote_pending_emergency_replacements(world: &mut World) {
             reservations.release_owner(claim);
         }
         if let Some(mut jobs) = world.get_resource_mut::<JobBoard>() {
-            let _ = jobs.release_claim(JobTicketId(action.key.target_key), claim);
+            if action.key.action == UtilityActionId::PerformJob {
+                let _ = jobs.release_claim(JobTicketId(action.key.target_key), claim);
+            }
         }
         if let Ok(mut actor) = world.get_entity_mut(entity) {
-            actor.remove::<PendingEmergencyReplacement>();
+            actor.remove::<PendingActionReplacement>();
         }
     }
 }
 
+fn action_for_ticket(ticket: &JobTicket) -> CurrentAction {
+    CurrentAction {
+        key: ActionKey {
+            action: UtilityActionId::PerformJob,
+            target_key: ticket.id.0,
+        },
+        bucket: ticket.bucket,
+        phase: ActionPhase::Selected,
+        target: Some(ticket.target),
+        reservation: Some(ticket.reservation.clone()),
+        reservation_capacity: ticket.reservation_capacity,
+        elapsed: 0.0,
+        phase_elapsed: 0.0,
+        perform_for: ticket.perform_seconds,
+        minimum_commitment: ticket.perform_seconds,
+        timeout: ticket.perform_seconds + 60.0,
+        interrupt_policy: InterruptPolicy::Emergency,
+        instance: 0,
+        result: None,
+    }
+}
+
+fn action_for_offer(offer: &UtilityOpportunity) -> CurrentAction {
+    CurrentAction {
+        key: offer.key(),
+        bucket: offer.bucket,
+        phase: ActionPhase::Selected,
+        target: offer.target,
+        reservation: offer.reservation.clone(),
+        reservation_capacity: offer.reservation_capacity,
+        elapsed: 0.0,
+        phase_elapsed: 0.0,
+        perform_for: offer.perform_seconds,
+        minimum_commitment: offer.minimum_commitment,
+        timeout: offer.timeout,
+        interrupt_policy: offer.interrupt_policy,
+        instance: 0,
+        result: None,
+    }
+}
+
 fn try_commit_emergency_proposal(world: &mut World, proposal: &EmergencyActionProposal) -> bool {
-    let exact_action_still_owned = world.get::<ControlOwner>(proposal.agent)
-        == Some(&ControlOwner::UtilityAction)
-        && world
-            .get::<CurrentAction>(proposal.agent)
-            .is_some_and(|action| {
-                action.key == proposal.expected_key
-                    && action.instance == proposal.expected_instance
-                    && action.phase != ActionPhase::Resolving
-                    && action.bucket != UtilityBucket::Emergency
-                    && action.may_interrupt_for(UtilityBucket::Emergency)
-            })
-        && world
-            .get::<NpcJobProfile>(proposal.agent)
-            .is_some_and(|profile| proposal.ticket.available_to(profile))
-        && world
-            .get::<PendingUtilityInterruption>(proposal.agent)
-            .is_none()
-        && world
-            .get::<PendingEmergencyReplacement>(proposal.agent)
-            .is_none()
-        && !world
-            .get::<Body>(proposal.agent)
+    try_commit_replacement(
+        world,
+        proposal.agent,
+        proposal.expected_key,
+        proposal.expected_instance,
+        action_for_ticket(&proposal.ticket),
+        Some(&proposal.ticket),
+        proposal.score,
+    )
+}
+
+/// Acquires the replacement before relinquishing anything. The same transaction
+/// serves emergency tickets and reconsidered opportunities; losing a claim is
+/// never a reason to abandon the current action.
+fn try_commit_replacement(
+    world: &mut World,
+    entity: Entity,
+    expected_key: ActionKey,
+    expected_instance: u64,
+    mut replacement: CurrentAction,
+    ticket: Option<&JobTicket>,
+    score: Normalized,
+) -> bool {
+    if world.get::<ControlOwner>(entity) != Some(&ControlOwner::UtilityAction)
+        || world.get::<PendingUtilityInterruption>(entity).is_some()
+        || world.get::<PendingActionReplacement>(entity).is_some()
+        || world
+            .get::<Body>(entity)
             .is_some_and(|body| body.0.collapsed)
-        && !world
-            .get::<Bloodstream>(proposal.agent)
-            .is_some_and(|blood| blood.0.incapacitated());
-    let ticket_is_still_available = world.get_resource::<JobBoard>().is_some_and(|jobs| {
-        jobs.ticket(proposal.ticket.id)
-            .is_some_and(|ticket| ticket == &proposal.ticket)
-    });
-    if !exact_action_still_owned || !ticket_is_still_available {
+        || world
+            .get::<Bloodstream>(entity)
+            .is_some_and(|blood| blood.0.incapacitated())
+    {
         return false;
     }
-
-    let old_action = world
-        .get::<CurrentAction>(proposal.agent)
-        .expect("the exact action was just rechecked")
-        .clone();
-    let old_claim = ReservationOwner {
-        agent: proposal.agent,
-        action_instance: old_action.instance,
-    };
-    let Some(agent) = world.get::<UtilityAgent>(proposal.agent) else {
+    let Some(old_action) = world
+        .get::<CurrentAction>(entity)
+        .filter(|action| {
+            action.key == expected_key
+                && action.instance == expected_instance
+                && action.phase != ActionPhase::Resolving
+                && action.bucket != UtilityBucket::Emergency
+                && action.may_interrupt_for(replacement.bucket)
+        })
+        .cloned()
+    else {
         return false;
     };
-    let previous_decision_serial = agent.decision_serial;
-    let mut next_instance = previous_decision_serial.wrapping_add(1);
+    if let Some(ticket) = ticket {
+        if !world
+            .get::<NpcJobProfile>(entity)
+            .is_some_and(|profile| ticket.available_to(profile))
+            || !world
+                .get_resource::<JobBoard>()
+                .is_some_and(|jobs| jobs.ticket(ticket.id) == Some(ticket))
+        {
+            return false;
+        }
+    }
+    let Some(agent) = world.get::<UtilityAgent>(entity) else {
+        return false;
+    };
+    let mut next_instance = agent.decision_serial.wrapping_add(1);
     if next_instance == old_action.instance {
         next_instance = next_instance.wrapping_add(1);
     }
-    let new_claim = ReservationOwner {
-        agent: proposal.agent,
+    let old_claim = ReservationOwner {
+        agent: entity,
+        action_instance: old_action.instance,
+    };
+    let claim = ReservationOwner {
+        agent: entity,
         action_instance: next_instance,
     };
-
-    let ticket_claimed = world
-        .get_resource_mut::<JobBoard>()
-        .is_some_and(|mut jobs| jobs.claim(proposal.ticket.id, new_claim).is_ok());
-    if !ticket_claimed {
-        return false;
-    }
-
-    let reused_old_reservation = old_action.reservation.as_ref()
-        == Some(&proposal.ticket.reservation)
-        && world
-            .get_resource::<ReservationBook>()
-            .is_some_and(|reservations| {
-                reservations.is_reserved_by(&proposal.ticket.reservation, old_claim)
-            });
-    let reservation_claimed =
-        world
-            .get_resource_mut::<ReservationBook>()
-            .is_some_and(|mut reservations| {
-                if reused_old_reservation {
-                    reservations
-                        .replace_owner(
-                            &proposal.ticket.reservation,
-                            proposal.ticket.reservation_capacity.max(1),
-                            old_claim,
-                            new_claim,
-                        )
-                        .is_ok()
-                } else {
-                    reservations
-                        .reserve(
-                            proposal.ticket.reservation.clone(),
-                            proposal.ticket.reservation_capacity.max(1),
-                            new_claim,
-                        )
-                        .is_ok()
-                }
-            });
-    if !reservation_claimed {
-        if let Some(mut jobs) = world.get_resource_mut::<JobBoard>() {
-            let _ = jobs.release_claim(proposal.ticket.id, new_claim);
+    if let Some(ticket) = ticket {
+        if !world
+            .resource_mut::<JobBoard>()
+            .claim(ticket.id, claim)
+            .is_ok()
+        {
+            return false;
         }
-        return false;
     }
-
-    let target = match proposal.ticket.target {
-        ActionTarget::Point(point) => {
-            let y = world
-                .get::<Transform>(proposal.agent)
-                .map_or(point.y, |transform| transform.translation.y);
-            ActionTarget::Point(point.with_y(y))
+    if let Some(ActionTarget::Point(point)) = replacement.target {
+        let y = world
+            .get::<Transform>(entity)
+            .map_or(point.y, |at| at.translation.y);
+        replacement.target = Some(ActionTarget::Point(point.with_y(y)));
+    }
+    if replacement.target.is_some() && replacement.reservation.is_none() {
+        replacement.reservation = Some(ReservationKey(format!(
+            "utility.target.{:016x}",
+            replacement.key.target_key
+        )));
+    }
+    if let Some(key) = &replacement.reservation {
+        let mut reservations = world.resource_mut::<ReservationBook>();
+        let acquired = if old_action.reservation.as_ref() == Some(key)
+            && reservations.is_reserved_by(key, old_claim)
+        {
+            reservations.replace_owner(
+                key,
+                replacement.reservation_capacity.max(1),
+                old_claim,
+                claim,
+            )
+        } else {
+            reservations.reserve(key.clone(), replacement.reservation_capacity.max(1), claim)
+        };
+        if acquired.is_err() {
+            if let Some(ticket) = ticket {
+                let _ = world
+                    .resource_mut::<JobBoard>()
+                    .release_claim(ticket.id, claim);
+            }
+            return false;
         }
-        target @ ActionTarget::Entity(_) => target,
-    };
-    let replacement = CurrentAction {
-        key: ActionKey {
-            action: UtilityActionId::PerformJob,
-            target_key: proposal.ticket.id.0,
-        },
-        bucket: proposal.ticket.bucket,
-        phase: ActionPhase::Selected,
-        target: Some(target),
-        reservation: Some(proposal.ticket.reservation.clone()),
-        reservation_capacity: proposal.ticket.reservation_capacity,
-        elapsed: 0.0,
-        phase_elapsed: 0.0,
-        perform_for: proposal.ticket.perform_seconds,
-        minimum_commitment: proposal.ticket.perform_seconds,
-        timeout: proposal.ticket.perform_seconds + 60.0,
-        interrupt_policy: InterruptPolicy::Emergency,
-        instance: next_instance,
-        result: None,
-    };
-
+    }
+    replacement.instance = next_instance;
+    let selected = replacement.key;
+    let bucket = replacement.bucket;
     let mut actor = world
-        .get_entity_mut(proposal.agent)
-        .expect("an exclusively rechecked actor cannot disappear");
+        .get_entity_mut(entity)
+        .expect("the rechecked actor exists");
     actor
         .insert((
             PendingUtilityInterruption {
                 claim: old_claim,
                 key: old_action.key,
             },
-            PendingEmergencyReplacement {
+            PendingActionReplacement {
                 action: replacement,
             },
         ))
         .remove::<CurrentAction>()
         .remove::<Errand>();
-    actor
-        .get_mut::<UtilityAgent>()
-        .expect("an emergency proposal requires UtilityAgent")
-        .decision_serial = next_instance;
-    *actor
-        .get_mut::<LocomotionOwner>()
-        .expect("a utility-controlled actor has locomotion ownership") = LocomotionOwner::None;
-    *actor
-        .get_mut::<NpcActivity>()
-        .expect("a utility-controlled actor has public activity") = NpcActivity::Idle;
-
+    actor.get_mut::<UtilityAgent>().unwrap().decision_serial = next_instance;
+    *actor.get_mut::<LocomotionOwner>().unwrap() = LocomotionOwner::None;
+    *actor.get_mut::<NpcActivity>().unwrap() = NpcActivity::Idle;
     if let Some(mut log) = world.get_resource_mut::<UtilityDecisionLog>() {
         log.push(
-            proposal.agent,
+            entity,
             DecisionRecord {
-                decision_serial: previous_decision_serial,
-                selected: Some(ActionKey {
-                    action: UtilityActionId::PerformJob,
-                    target_key: proposal.ticket.id.0,
-                }),
+                decision_serial: next_instance,
+                selected: Some(selected),
                 scores: vec![CandidateScore {
                     index: 0,
-                    key: ActionKey {
-                        action: UtilityActionId::PerformJob,
-                        target_key: proposal.ticket.id.0,
-                    },
-                    bucket: proposal.ticket.bucket,
-                    score: proposal.score,
+                    key: selected,
+                    bucket,
+                    score,
                 }],
             },
         );
     }
     true
+}
+
+/// Filter occupied alternatives without relinquishing the current claim. A
+/// shared slot already held by this action can be transferred atomically.
+fn replacement_reservation_available(
+    world: &World,
+    entity: Entity,
+    current: &CurrentAction,
+    replacement: &CurrentAction,
+) -> bool {
+    let synthesized;
+    let key = match replacement.reservation.as_ref() {
+        Some(key) => key,
+        None if replacement.target.is_some() => {
+            synthesized = ReservationKey(format!(
+                "utility.target.{:016x}",
+                replacement.key.target_key
+            ));
+            &synthesized
+        }
+        None => return true,
+    };
+    world.get_resource::<ReservationBook>().is_some_and(|book| {
+        book.slots.get(key).is_none_or(|slot| {
+            slot.capacity == replacement.reservation_capacity.max(1)
+                && (slot.owners.len() < slot.capacity
+                    || (current.reservation.as_ref() == Some(key)
+                        && slot.owners.contains(&ReservationOwner {
+                            agent: entity,
+                            action_instance: current.instance,
+                        })))
+        })
+    })
+}
+
+/// Bounded reconsideration. Commitment and the ordinary hysteresis policy apply
+/// to real current actions; emergency offers may bypass the cadence. Routine
+/// variety does not get a fresh entropy roll merely because work is ongoing.
+fn reconsider_active_actions(world: &mut World, mut next_at: Local<HashMap<Entity, f32>>) {
+    let now = world
+        .get_resource::<Time>()
+        .map_or(0.0, |time| time.elapsed_secs());
+    let mut query = world
+        .query_filtered::<(Entity, &CurrentAction, &UtilityAgent, &ControlOwner), (
+            Without<PendingUtilityInterruption>,
+            Without<PendingActionReplacement>,
+        )>();
+    let actors: Vec<_> = query
+        .iter(world)
+        .filter(|(_, action, _, owner)| {
+            **owner == ControlOwner::UtilityAction
+                && action.phase != ActionPhase::Resolving
+                && action.bucket != UtilityBucket::Emergency
+        })
+        .map(|(entity, action, agent, _)| (entity, action.clone(), agent.clone()))
+        .collect();
+    next_at.retain(|entity, _| world.get::<UtilityAgent>(*entity).is_some());
+    for (entity, current, agent) in actors {
+        if world
+            .get::<Body>(entity)
+            .is_some_and(|body| body.0.collapsed)
+            || world
+                .get::<Bloodstream>(entity)
+                .is_some_and(|blood| blood.0.incapacitated())
+        {
+            continue;
+        }
+        let mut facts = UtilityFacts::default();
+        facts.set(UtilityFactId::CanAct, 1.0).unwrap();
+        facts.set(UtilityFactId::DutyPressure, 0.75).unwrap();
+        facts.set(UtilityFactId::PersonalNeed, 0.35).unwrap();
+        let offers: Vec<_> = world
+            .get_resource::<UtilityOpportunityBuffer>()
+            .into_iter()
+            .flat_map(|buffer| buffer.for_agent(entity))
+            .cloned()
+            .collect();
+        let urgent = offers.iter().any(|offer| {
+            offer.bucket == UtilityBucket::Emergency && current.may_interrupt_for(offer.bucket)
+        });
+        if !urgent && now < *next_at.entry(entity).or_insert(0.0) {
+            continue;
+        }
+        next_at.insert(
+            entity,
+            now + decision_interval(agent.seed, agent.decision_serial),
+        );
+        let held_score = if current.key.action == UtilityActionId::PerformJob {
+            world
+                .get_resource::<JobBoard>()
+                .and_then(|jobs| jobs.ticket(JobTicketId(current.key.target_key)))
+                .map(|ticket| ticket.urgency)
+        } else {
+            offers
+                .iter()
+                .find(|offer| offer.key() == current.key)
+                .map(|offer| {
+                    UtilityCandidate {
+                        action: offer.action,
+                        bucket: offer.bucket,
+                        target_key: offer.target_key,
+                        base_weight: offer.base_weight,
+                        considerations: offer.considerations.clone(),
+                    }
+                    .score(&facts)
+                })
+        }
+        .or_else(|| {
+            world.get_resource::<UtilityDecisionLog>().and_then(|log| {
+                log.entries(entity)
+                    .filter(|entry| entry.selected == Some(current.key))
+                    .last()
+                    .and_then(|entry| {
+                        entry
+                            .scores
+                            .iter()
+                            .find(|score| score.key == current.key)
+                            .map(|score| score.score)
+                    })
+            })
+        })
+        .unwrap_or(Normalized::ONE);
+        let mut candidates = vec![UtilityCandidate {
+            action: current.key.action,
+            bucket: current.bucket,
+            target_key: current.key.target_key,
+            base_weight: held_score,
+            considerations: Vec::new(),
+        }];
+        let mut replacements = Vec::new();
+        if let (Some(jobs), Some(profile)) = (
+            world.get_resource::<JobBoard>(),
+            world.get::<NpcJobProfile>(entity),
+        ) {
+            for ticket in jobs.available_for(profile).filter(|ticket| {
+                ticket.bucket >= current.bucket
+                    && current.may_interrupt_for(ticket.bucket)
+                    && perception::may_respond_to(
+                        world.get::<NpcMemory>(entity),
+                        ticket.subject,
+                        now,
+                    )
+            }) {
+                let replacement = action_for_ticket(ticket);
+                if !replacement_reservation_available(world, entity, &current, &replacement) {
+                    continue;
+                }
+                candidates.push(UtilityCandidate {
+                    action: UtilityActionId::PerformJob,
+                    bucket: ticket.bucket,
+                    target_key: ticket.id.0,
+                    base_weight: ticket.urgency,
+                    considerations: Vec::new(),
+                });
+                replacements.push((replacement, Some(ticket.clone())));
+            }
+        }
+        for offer in &offers {
+            if offer.key() == current.key
+                || offer.bucket < current.bucket
+                || !current.may_interrupt_for(offer.bucket)
+            {
+                continue;
+            }
+            let replacement = action_for_offer(offer);
+            if !replacement_reservation_available(world, entity, &current, &replacement) {
+                continue;
+            }
+            candidates.push(UtilityCandidate {
+                action: offer.action,
+                bucket: offer.bucket,
+                target_key: offer.target_key,
+                base_weight: offer.base_weight,
+                considerations: offer.considerations.clone(),
+            });
+            replacements.push((replacement, None));
+        }
+        let Some(selection) = select_candidate(
+            &candidates,
+            &facts,
+            SelectionPolicy::default(),
+            agent.seed ^ agent.decision_serial,
+            Some(CurrentSelection {
+                key: current.key,
+                may_switch: true,
+            }),
+        ) else {
+            continue;
+        };
+        if selection.index == 0 {
+            continue;
+        }
+        let score = selection.scores[selection.index].score;
+        let (replacement, ticket) = replacements.swap_remove(selection.index - 1);
+        let committed = try_commit_replacement(
+            world,
+            entity,
+            current.key,
+            current.instance,
+            replacement,
+            ticket.as_ref(),
+            score,
+        );
+        if committed {
+            if let Some(mut log) = world.get_resource_mut::<UtilityDecisionLog>() {
+                if let Some(record) = log
+                    .per_agent
+                    .get_mut(&entity)
+                    .and_then(|entries| entries.back_mut())
+                {
+                    record.scores = selection.scores;
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -2553,7 +2912,7 @@ fn commit_selected_action(world: &mut World, entity: Entity, action: CurrentActi
         && !actor.contains::<CurrentAction>()
         && !actor.contains::<Errand>()
         && !actor.contains::<PendingUtilityInterruption>()
-        && !actor.contains::<PendingEmergencyReplacement>();
+        && !actor.contains::<PendingActionReplacement>();
     if !may_commit {
         return false;
     }
@@ -2605,7 +2964,7 @@ fn department_spread(slot: usize, occupants: usize, radius: f32) -> Vec3 {
     Vec3::new(turn.cos() * radius, 0.0, turn.sin() * radius)
 }
 
-fn stable_text_key(text: &str) -> u64 {
+pub(crate) fn stable_text_key(text: &str) -> u64 {
     text.as_bytes()
         .iter()
         .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
@@ -2729,8 +3088,7 @@ fn begin_reference_actions(
         // not the target kind, because the produce case is an *object* target.
         // For a person it changes nothing: they already get the body reach.
         let shared_spot = shared_spot
-            || destination
-                .is_some_and(|point| point_is_taken(entity, point, &standing, &heading));
+            || destination.is_some_and(|point| point_is_taken(entity, point, &standing, &heading));
         // Whichever rule is more permissive wins: a shared spot and a body are
         // the same physical problem — something is already standing where this
         // worker was told to go.
@@ -2848,7 +3206,18 @@ fn play_action_gestures(
             .flatten()
             .and_then(|board| board.ticket(JobTicketId(action.key.target_key)))
             .map(|ticket| ticket.domain);
-        let Some(kind) = gesture_for(action.key.action, domain) else {
+        let floor_cleaning = board
+            .as_deref()
+            .and_then(|board| board.ticket(JobTicketId(action.key.target_key)))
+            .is_some_and(|ticket| {
+                action.key.action == UtilityActionId::PerformJob
+                    && ticket.kind == janitor::CLEAN_FLOOR_KIND
+            });
+        let Some(kind) = (if floor_cleaning {
+            Some(crate::stagecraft::ActionKind::Apply)
+        } else {
+            gesture_for(action.key.action, domain)
+        }) else {
             continue;
         };
         crate::stagecraft::action(
@@ -2918,7 +3287,8 @@ fn activity_for(action: UtilityActionId) -> NpcActivity {
         | UtilityActionId::PoisonFood
         | UtilityActionId::ConcealEvidence
         | UtilityActionId::TamperContainer
-        | UtilityActionId::Deface => NpcActivity::Working,
+        | UtilityActionId::Deface
+        | UtilityActionId::SpyAct => NpcActivity::Working,
     }
 }
 
@@ -3567,6 +3937,322 @@ mod tests {
                 .advance_by(std::time::Duration::from_secs_f32(0.1));
             app.update();
         }
+    }
+
+    fn reconsideration_app() -> (App, Entity) {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<ReservationBook>()
+            .init_resource::<JobBoard>()
+            .init_resource::<UtilityDecisionLog>()
+            .init_resource::<UtilityOpportunityBuffer>()
+            .add_message::<UtilityActionResolved>()
+            .add_systems(
+                Update,
+                (
+                    tick_current_actions,
+                    preempt_for_emergency_jobs,
+                    reconsider_active_actions,
+                    release_interrupted_actions,
+                    ApplyDeferred,
+                )
+                    .chain(),
+            );
+        let mut action = performing_on(UtilityActionId::Rest, JobTicketId(1));
+        action.reservation = Some(ReservationKey("old".into()));
+        action.target = Some(ActionTarget::Point(Vec3::ZERO));
+        let actor = app
+            .world_mut()
+            .spawn((
+                UtilityControlBundle::new(UtilityAgent::new(1, 0)),
+                Transform::default(),
+                CrewRoute::standing(),
+                action,
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<ReservationBook>()
+            .reserve(
+                ReservationKey("old".into()),
+                1,
+                ReservationOwner {
+                    agent: actor,
+                    action_instance: 1,
+                },
+            )
+            .unwrap();
+        (app, actor)
+    }
+
+    fn offer_replacement(app: &mut App, actor: Entity, bucket: UtilityBucket, weight: f32) {
+        app.world_mut()
+            .resource_mut::<UtilityOpportunityBuffer>()
+            .offer(
+                UtilityOpportunity::new(
+                    actor,
+                    UtilityActionId::ReportIncident,
+                    bucket,
+                    2,
+                    Normalized::new(weight).unwrap(),
+                )
+                .with_target(ActionTarget::Point(Vec3::ZERO))
+                .with_reservation(ReservationKey("new".into()), 1)
+                .with_timing(3.0, 30.0),
+            );
+    }
+
+    #[test]
+    fn important_opportunity_waits_for_commitment_then_replaces_the_action() {
+        let (mut app, actor) = reconsideration_app();
+        app.world_mut()
+            .get_mut::<CurrentAction>(actor)
+            .unwrap()
+            .minimum_commitment = 1.0;
+        offer_replacement(&mut app, actor, UtilityBucket::Important, 0.8);
+        tick_for(&mut app, 0.5);
+        assert_eq!(
+            app.world()
+                .get::<CurrentAction>(actor)
+                .unwrap()
+                .key
+                .target_key,
+            1
+        );
+        tick_for(&mut app, 1.0);
+        let current = app.world().get::<CurrentAction>(actor).unwrap();
+        assert_eq!(current.key.target_key, 2);
+        assert_eq!(current.bucket, UtilityBucket::Important);
+        assert_eq!(
+            app.world()
+                .resource::<UtilityDecisionLog>()
+                .entries(actor)
+                .last()
+                .unwrap()
+                .scores
+                .len(),
+            2,
+            "reconsideration must retain the old and replacement scores for diagnostics"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<ReservationBook>()
+                .claims_on(&ReservationKey("old".into())),
+            0
+        );
+        assert!(app.world().resource::<ReservationBook>().is_reserved_by(
+            &ReservationKey("new".into()),
+            ReservationOwner {
+                agent: actor,
+                action_instance: current.instance
+            }
+        ));
+    }
+
+    #[test]
+    fn emergency_opportunity_bypasses_commitment_and_uses_exact_claim_cleanup() {
+        let (mut app, actor) = reconsideration_app();
+        {
+            let mut current = app.world_mut().get_mut::<CurrentAction>(actor).unwrap();
+            current.minimum_commitment = 20.0;
+            current.interrupt_policy = InterruptPolicy::Emergency;
+        }
+        offer_replacement(&mut app, actor, UtilityBucket::Emergency, 0.8);
+        app.update();
+        assert!(app.world().get::<PendingActionReplacement>(actor).is_some());
+        assert!(app.world().get::<CurrentAction>(actor).is_none());
+        app.update();
+        assert_eq!(
+            app.world().get::<CurrentAction>(actor).unwrap().bucket,
+            UtilityBucket::Emergency
+        );
+        assert_eq!(
+            app.world()
+                .resource::<ReservationBook>()
+                .claims_on(&ReservationKey("old".into())),
+            0
+        );
+        assert_eq!(
+            app.world()
+                .resource::<ReservationBook>()
+                .claims_on(&ReservationKey("new".into())),
+            1
+        );
+    }
+
+    #[test]
+    fn a_lost_replacement_reservation_preserves_current_action_and_claim() {
+        let (mut app, actor) = reconsideration_app();
+        let blocker = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<ReservationBook>()
+            .reserve(
+                ReservationKey("new".into()),
+                1,
+                ReservationOwner {
+                    agent: blocker,
+                    action_instance: 99,
+                },
+            )
+            .unwrap();
+        offer_replacement(&mut app, actor, UtilityBucket::Important, 0.8);
+        let offer = app
+            .world()
+            .resource::<UtilityOpportunityBuffer>()
+            .for_agent(actor)
+            .next()
+            .unwrap()
+            .clone();
+        let current = app.world().get::<CurrentAction>(actor).unwrap().clone();
+        assert!(!try_commit_replacement(
+            app.world_mut(),
+            actor,
+            current.key,
+            current.instance,
+            action_for_offer(&offer),
+            None,
+            Normalized::new(0.8).unwrap(),
+        ));
+        tick_for(&mut app, 1.0);
+        assert_eq!(app.world().get::<CurrentAction>(actor).unwrap().instance, 1);
+        assert!(app.world().resource::<ReservationBook>().is_reserved_by(
+            &ReservationKey("old".into()),
+            ReservationOwner {
+                agent: actor,
+                action_instance: 1
+            }
+        ));
+        assert!(app.world().get::<PendingActionReplacement>(actor).is_none());
+    }
+
+    #[test]
+    fn an_occupied_best_offer_does_not_block_an_available_replacement() {
+        let (mut app, actor) = reconsideration_app();
+        let blocker = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<ReservationBook>()
+            .reserve(
+                ReservationKey("new".into()),
+                1,
+                ReservationOwner {
+                    agent: blocker,
+                    action_instance: 99,
+                },
+            )
+            .unwrap();
+        offer_replacement(&mut app, actor, UtilityBucket::Important, 0.9);
+        app.world_mut()
+            .resource_mut::<UtilityOpportunityBuffer>()
+            .offer(
+                UtilityOpportunity::new(
+                    actor,
+                    UtilityActionId::ReportIncident,
+                    UtilityBucket::Important,
+                    3,
+                    Normalized::new(0.6).unwrap(),
+                )
+                .with_target(ActionTarget::Point(Vec3::ZERO))
+                .with_reservation(ReservationKey("available".into()), 1),
+            );
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<CurrentAction>(actor)
+                .unwrap()
+                .key
+                .target_key,
+            3
+        );
+    }
+
+    #[test]
+    fn runtime_hysteresis_keeps_close_scores_but_accepts_a_material_improvement() {
+        let (mut app, actor) = reconsideration_app();
+        app.world_mut()
+            .resource_mut::<UtilityOpportunityBuffer>()
+            .offer(UtilityOpportunity::new(
+                actor,
+                UtilityActionId::Rest,
+                UtilityBucket::Routine,
+                1,
+                Normalized::new(0.5).unwrap(),
+            ));
+        offer_replacement(&mut app, actor, UtilityBucket::Routine, 0.51);
+        tick_for(&mut app, 1.0);
+        assert_eq!(
+            app.world()
+                .get::<CurrentAction>(actor)
+                .unwrap()
+                .key
+                .target_key,
+            1
+        );
+        app.world_mut()
+            .resource_mut::<UtilityOpportunityBuffer>()
+            .clear();
+        offer_replacement(&mut app, actor, UtilityBucket::Routine, 0.8);
+        app.world_mut()
+            .resource_mut::<UtilityOpportunityBuffer>()
+            .offer(UtilityOpportunity::new(
+                actor,
+                UtilityActionId::Rest,
+                UtilityBucket::Routine,
+                1,
+                Normalized::new(0.5).unwrap(),
+            ));
+        tick_for(&mut app, 1.0);
+        assert_eq!(
+            app.world()
+                .get::<CurrentAction>(actor)
+                .unwrap()
+                .key
+                .target_key,
+            2
+        );
+        let instance = app.world().get::<CurrentAction>(actor).unwrap().instance;
+        tick_for(&mut app, 1.0);
+        assert_eq!(
+            app.world().get::<CurrentAction>(actor).unwrap().instance,
+            instance
+        );
+    }
+
+    #[test]
+    fn important_job_uses_the_same_transaction_as_opportunities() {
+        let (mut app, actor) = reconsideration_app();
+        let capability = JobCapability::new("cargo.work");
+        app.world_mut().entity_mut(actor).insert(NpcJobProfile::new(
+            JobDomain::Cargo,
+            NarrativeTier::Support,
+            [capability.clone()],
+        ));
+        let mut ticket = scale_ticket(9, JobDomain::Cargo, &capability);
+        ticket.bucket = UtilityBucket::Important;
+        app.world_mut()
+            .resource_mut::<JobBoard>()
+            .publish(ticket)
+            .unwrap();
+        app.update();
+        app.update();
+        let action = app.world().get::<CurrentAction>(actor).unwrap();
+        assert_eq!(
+            action.key,
+            ActionKey {
+                action: UtilityActionId::PerformJob,
+                target_key: 9
+            }
+        );
+        assert_eq!(
+            app.world()
+                .resource::<JobBoard>()
+                .ticket(JobTicketId(9))
+                .unwrap()
+                .state,
+            JobTicketState::Claimed(ReservationOwner {
+                agent: actor,
+                action_instance: action.instance
+            })
+        );
     }
 
     /// A long walk must not use up a job's time budget.
@@ -4233,7 +4919,7 @@ mod tests {
         assert!(app.world().get::<CurrentAction>(winner).is_none());
         assert!(app
             .world()
-            .get::<PendingEmergencyReplacement>(winner)
+            .get::<PendingActionReplacement>(winner)
             .is_some());
         let losing_action = app
             .world()
@@ -5059,7 +5745,10 @@ mod tests {
     #[test]
     fn a_department_out_of_supplies_takes_longer_over_the_same_job() {
         let stocked = job_length_with_cargo_supplies(1.0);
-        assert_eq!(stocked, 4.0, "a stocked department works at the authored pace");
+        assert_eq!(
+            stocked, 4.0,
+            "a stocked department works at the authored pace"
+        );
         let mut empty = DepartmentSupplies::default();
         empty.restore(&HashMap::from([(crate::orders::Department::Cargo, 0.0)]));
         let expected = 4.0 * empty.pace_scale(crate::orders::Department::Cargo);
@@ -5235,7 +5924,10 @@ mod tests {
     /// `Unreachable`.
     #[test]
     fn a_worker_sent_to_an_occupied_point_stops_beside_it_and_works() {
-        assert_eq!(work_at_an_occupied_place(false), Some(ActionResult::Completed));
+        assert_eq!(
+            work_at_an_occupied_place(false),
+            Some(ActionResult::Completed)
+        );
     }
 
     /// The same failure through an *object* target. Service collects produce
@@ -5246,7 +5938,10 @@ mod tests {
     /// only for `Point` targets: the result becomes `Unreachable`.
     #[test]
     fn a_worker_sent_for_an_item_someone_stands_over_still_collects_it() {
-        assert_eq!(work_at_an_occupied_place(true), Some(ActionResult::Completed));
+        assert_eq!(
+            work_at_an_occupied_place(true),
+            Some(ActionResult::Completed)
+        );
     }
 
     /// A worker is sent to work at a place somebody is already standing on —
@@ -5319,7 +6014,11 @@ mod tests {
             // Produce lies a few centimetres off the spot, on the shelf.
             let item = app
                 .world_mut()
-                .spawn(Transform::from_xyz(workstation.x + 0.11, 0.9, workstation.z))
+                .spawn(Transform::from_xyz(
+                    workstation.x + 0.11,
+                    0.9,
+                    workstation.z,
+                ))
                 .id();
             ActionTarget::Entity(item)
         } else {

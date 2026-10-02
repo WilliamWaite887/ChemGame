@@ -658,9 +658,9 @@
         (role: Some("Security"), when: [TamperingReported], weight: 81, tone: Wary,
          text: "I can't just grab someone on a hunch. Give me something that sticks."),
         (role: Some("Cargo"), when: [TamperingReported], weight: 81, tone: Wary,
-         text: "Something on the dock hums when nobody's using it."),
+         text: "Cargo's been told to keep its eyes open. For what, nobody says."),
         (role: Some("Engineering"), when: [TamperingReported], weight: 81, tone: Wary,
-         text: "That wasn't wear and tear. Someone knew exactly where to cut."),
+         text: "That wasn't wear and tear. Someone knew exactly which contacts to clamp."),
 
         // ---- The Cult ------------------------------------------------------
         (when: [CultSighted], weight: 80, tone: Wary,

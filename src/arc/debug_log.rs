@@ -158,10 +158,12 @@ fn spy_status(spy: Option<&crate::spy::SpyState>, campaign: u64) -> Option<Strin
         return None;
     }
     Some(format!(
-        "phase={:?} tamper={:?} relay={:?} cartridge={:?} custody={:?} exposed={} kit={} smoke={} tamper_clue={} extraction_warning={}",
-        op.phase, op.tamper, op.transmitter, op.cartridge, op.custody,
+        "phase={:?} tamper={:?} relay={:?} cartridge={:?} custody={:?} exposed={} kit={} smoke={} tamper_clue={} extraction_warning={} cover={:?} stranded={:.0}s panel_check={:?} dispatches_left={:?} mark={:?} rapport={} mark_lost={} keycard={} covert_wait={:.0}s",
+        op.phase, op.tamper, op.freight, op.cartridge, op.custody,
         op.exposed, op.tamper_stock, op.disruption_stock,
-        op.tamper_reported, op.extraction_warned,
+        op.tamper_reported, op.crate_noticed,
+        op.operative, op.stranded_for, op.panel_check_in.map(|t| t.round()),
+        op.dispatches_left, op.mark, op.rapport, op.mark_lost, op.keycard, op.covert_wait,
     ))
 }
 

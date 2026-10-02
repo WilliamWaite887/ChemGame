@@ -1188,6 +1188,17 @@ impl Settings {
                 settings.bindings.migrate_handset_talk_binding();
             }
         }
+        // Outside the version gate: the key postdates version 1, and the
+        // repair only moves it on a collision, so rerunning it is harmless.
+        if !presence.bindings.radio_log {
+            settings.bindings.migrate_radio_log_binding();
+        }
+        if !presence.bindings.pack_wheel {
+            settings.bindings.migrate_pack_wheel_binding();
+        }
+        if !presence.bindings.menu_wheel {
+            settings.bindings.migrate_menu_wheel_binding();
+        }
         settings.version = 1;
         settings.ui_scale = if settings.ui_scale.is_finite() {
             settings.ui_scale.clamp(0.75, 1.5)
@@ -1213,6 +1224,12 @@ struct BindingPresence {
     push_to_talk: bool,
     #[serde(deserialize_with = "binding_present")]
     handset_talk: bool,
+    #[serde(deserialize_with = "binding_present")]
+    radio_log: bool,
+    #[serde(deserialize_with = "binding_present")]
+    menu_wheel: bool,
+    #[serde(deserialize_with = "binding_present")]
+    pack_wheel: bool,
 }
 fn binding_present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     KeyCode::deserialize(deserializer).map(|_| true)
@@ -1273,6 +1290,14 @@ pub struct Bindings {
     /// and holding both at once has to mean something definite (`voice::capture`
     /// gives the handset priority) rather than requiring careful timing.
     pub handset_talk: KeyCode,
+    /// Toggles the recent-radio overlay - see `ui::RadioLogOpen`.
+    pub radio_log: KeyCode,
+    /// Held: the menu wheel (book, crew, radio). Aim with the mouse, release
+    /// to open - see `local_input::wheel`.
+    pub menu_wheel: KeyCode,
+    /// Held: the backpack wheel. Releasing over a cell swaps it with the
+    /// active hand.
+    pub pack_wheel: KeyCode,
 }
 
 impl Default for Bindings {
@@ -1288,11 +1313,15 @@ impl Default for Bindings {
             drink: KeyCode::KeyR,
             apply: KeyCode::KeyF,
             book: KeyCode::KeyB,
-            social: KeyCode::Tab,
+            // Not Tab any more: that is the backpack wheel's.
+            social: KeyCode::KeyN,
             label: KeyCode::KeyL,
             inspect: KeyCode::KeyI,
             push_to_talk: KeyCode::KeyV,
             handset_talk: KeyCode::KeyC,
+            radio_log: KeyCode::KeyM,
+            menu_wheel: KeyCode::ControlLeft,
+            pack_wheel: KeyCode::Tab,
         }
     }
 }
@@ -1356,6 +1385,89 @@ impl Bindings {
             {
                 self.handset_talk = key;
             }
+        }
+    }
+
+    /// The same repair for the radio log key.
+    fn migrate_radio_log_binding(&mut self) {
+        let old: Vec<_> = BindingSlot::ALL
+            .iter()
+            .filter(|s| **s != BindingSlot::RadioLog)
+            .map(|s| s.read(self))
+            .collect();
+        if old.contains(&self.radio_log) {
+            if let Some(key) = [
+                KeyCode::KeyM,
+                KeyCode::KeyH,
+                KeyCode::KeyJ,
+                KeyCode::KeyK,
+                KeyCode::KeyN,
+                KeyCode::KeyT,
+                KeyCode::F2,
+                KeyCode::F3,
+            ]
+            .into_iter()
+            .find(|k| !old.contains(k))
+            {
+                self.radio_log = key;
+            }
+        }
+    }
+
+    /// The first of `candidates` no slot but `slot` holds.
+    fn free_key(&self, slot: BindingSlot, candidates: &[KeyCode]) -> Option<KeyCode> {
+        let taken: Vec<_> = BindingSlot::ALL
+            .iter()
+            .filter(|s| **s != slot)
+            .map(|s| s.read(self))
+            .collect();
+        candidates.iter().copied().find(|k| !taken.contains(k))
+    }
+
+    /// Unlike the other repairs, this one takes the key from whoever has it.
+    /// Every existing save wrote `social: Tab` out explicitly - it was the
+    /// default - so yielding to it would mean no player who already has a
+    /// settings file ever gets the backpack wheel where it is advertised.
+    fn migrate_pack_wheel_binding(&mut self) {
+        let Some(holder) = BindingSlot::ALL
+            .into_iter()
+            .find(|s| *s != BindingSlot::PackWheel && s.read(self) == self.pack_wheel)
+        else {
+            return;
+        };
+        let moved = self.free_key(
+            holder,
+            &[
+                KeyCode::KeyN,
+                KeyCode::KeyK,
+                KeyCode::KeyJ,
+                KeyCode::KeyH,
+                KeyCode::KeyT,
+                KeyCode::KeyY,
+                KeyCode::KeyU,
+                KeyCode::KeyO,
+                KeyCode::KeyP,
+            ],
+        );
+        if let Some(key) = moved.filter(|key| *key != self.pack_wheel) {
+            holder.write(self, key);
+        }
+    }
+
+    fn migrate_menu_wheel_binding(&mut self) {
+        if let Some(key) = self.free_key(
+            BindingSlot::MenuWheel,
+            &[
+                self.menu_wheel,
+                KeyCode::ControlLeft,
+                KeyCode::AltLeft,
+                KeyCode::CapsLock,
+                KeyCode::KeyG,
+                KeyCode::KeyZ,
+                KeyCode::KeyX,
+            ],
+        ) {
+            self.menu_wheel = key;
         }
     }
 
@@ -1431,12 +1543,15 @@ enum BindingSlot {
     Inspect,
     PushToTalk,
     HandsetTalk,
+    RadioLog,
+    MenuWheel,
+    PackWheel,
 }
 
 impl BindingSlot {
     /// In the order the Controls screen reads best — movement, then the
     /// hands, then the book, then voice last since it is the newest.
-    const ALL: [BindingSlot; 15] = [
+    const ALL: [BindingSlot; 18] = [
         BindingSlot::Forward,
         BindingSlot::Back,
         BindingSlot::Left,
@@ -1452,6 +1567,9 @@ impl BindingSlot {
         BindingSlot::Inspect,
         BindingSlot::PushToTalk,
         BindingSlot::HandsetTalk,
+        BindingSlot::RadioLog,
+        BindingSlot::MenuWheel,
+        BindingSlot::PackWheel,
     ];
 
     fn title(self) -> &'static str {
@@ -1471,6 +1589,9 @@ impl BindingSlot {
             BindingSlot::Inspect => "Inspect held item",
             BindingSlot::PushToTalk => "Push to talk",
             BindingSlot::HandsetTalk => "Handset (station-wide)",
+            BindingSlot::RadioLog => "Recent radio",
+            BindingSlot::MenuWheel => "Menu wheel (hold)",
+            BindingSlot::PackWheel => "Backpack wheel (hold)",
         }
     }
 
@@ -1491,6 +1612,9 @@ impl BindingSlot {
             BindingSlot::Inspect => bindings.inspect,
             BindingSlot::PushToTalk => bindings.push_to_talk,
             BindingSlot::HandsetTalk => bindings.handset_talk,
+            BindingSlot::RadioLog => bindings.radio_log,
+            BindingSlot::MenuWheel => bindings.menu_wheel,
+            BindingSlot::PackWheel => bindings.pack_wheel,
         }
     }
 
@@ -1511,6 +1635,9 @@ impl BindingSlot {
             BindingSlot::Inspect => bindings.inspect = key,
             BindingSlot::PushToTalk => bindings.push_to_talk = key,
             BindingSlot::HandsetTalk => bindings.handset_talk = key,
+            BindingSlot::RadioLog => bindings.radio_log = key,
+            BindingSlot::MenuWheel => bindings.menu_wheel = key,
+            BindingSlot::PackWheel => bindings.pack_wheel = key,
         }
     }
 }
@@ -1703,7 +1830,8 @@ mod tests {
         assert_eq!(settings.bindings.drink, KeyCode::KeyR);
         assert_eq!(settings.bindings.apply, KeyCode::KeyF);
         assert_eq!(settings.bindings.book, KeyCode::KeyB);
-        assert_eq!(settings.bindings.social, KeyCode::Tab);
+        assert_eq!(settings.bindings.social, KeyCode::KeyN);
+        assert_eq!(settings.bindings.pack_wheel, KeyCode::Tab);
         assert_eq!(settings.bindings.push_to_talk, KeyCode::KeyV);
         assert_eq!(settings.bindings.handset_talk, KeyCode::KeyC);
         assert_eq!(settings.voice_volume, 1.0);
@@ -1875,7 +2003,7 @@ mod tests {
         // `label` had no row on the old `described()`-based Controls screen —
         // no way for a player to ever discover it existed. `BindingSlot::ALL`
         // enumerating every field of `Bindings` fixes that by construction.
-        assert_eq!(BindingSlot::ALL.len(), 15);
+        assert_eq!(BindingSlot::ALL.len(), 18);
         assert!(BindingSlot::ALL.iter().all(|slot| !slot.title().is_empty()));
         assert!(
             BindingSlot::ALL.contains(&BindingSlot::Label),
@@ -2217,6 +2345,30 @@ mod tests {
         // inert — a shipped build must not be carrying a clock multiplier.
         assert_eq!(speed_after(Some(LaunchMode::Singleplayer), None), 1.0);
         assert_eq!(speed_after(None, None), 1.0);
+    }
+
+    #[test]
+    fn an_existing_save_hands_tab_to_the_backpack_wheel() {
+        // Every save written before the wheels stores `social: Tab` explicitly.
+        let old = Settings::decode("(version: 1, bindings: (social: Tab, radio_log: KeyM))").unwrap();
+        assert_eq!(old.bindings.pack_wheel, KeyCode::Tab);
+        assert_eq!(old.bindings.social, KeyCode::KeyN);
+        assert_eq!(old.bindings.menu_wheel, KeyCode::ControlLeft);
+        // Push-to-talk can already sit on Left Ctrl from its own repair.
+        let ptt = Settings::decode("(version: 1, bindings: (push_to_talk: ControlLeft))").unwrap();
+        assert_eq!(ptt.bindings.push_to_talk, KeyCode::ControlLeft);
+        assert_eq!(ptt.bindings.menu_wheel, KeyCode::AltLeft);
+    }
+
+    #[test]
+    fn a_save_already_using_m_gets_a_free_radio_log_key() {
+        // A version-1 file predates the key, so the repair must run past the
+        // version gate - decode a real one rather than calling the helper.
+        let old = Settings::decode("(version: 1, bindings: (book: KeyM))").unwrap();
+        assert_eq!(old.bindings.book, KeyCode::KeyM, "the rebound key must survive");
+        assert_eq!(old.bindings.radio_log, KeyCode::KeyH);
+        let explicit = Settings::decode("(version: 1, bindings: (radio_log: KeyM))").unwrap();
+        assert_eq!(explicit.bindings.radio_log, KeyCode::KeyM);
     }
 
     #[test]

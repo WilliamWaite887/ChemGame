@@ -54,6 +54,10 @@ impl InstructionBindings {
             ("{pause}", Action::Pause),
             ("{back}", Action::Back),
             ("{switch}", Action::SwitchHand),
+            // The Y wheel carries the menus on a controller; the MENUS tab
+            // names it rather than the keyboard-only menu wheel.
+            ("{menu_wheel}", Action::Wheel),
+            ("{pack_wheel}", Action::PackWheel),
         ] {
             labels.insert(token, label(action));
         }
@@ -194,6 +198,7 @@ fn fallback(action: Action) -> &'static str {
         Action::PackSlot4 => "D-pad Left",
         // The bundled Steam configs bind it to the left bumper in gameplay.
         Action::SwitchHand => "LB",
+        Action::PackWheel => "Right stick click",
         _ => "Controller",
     }
 }

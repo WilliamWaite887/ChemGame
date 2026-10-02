@@ -9,8 +9,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1] / "release"
 OUT = ROOT / "steam-input"
 TYPES = ("neptune", "xboxone", "xbox360", "ps4", "ps5", "switch_pro", "generic")
-GAME = "interact back inspect wheel book pause sprint proximity_voice handset_voice pack_slot_1 pack_slot_2 pack_slot_3 pack_slot_4 crew label drop drink apply use_hand switch_hand combine_hands".split()
-PANELS = "confirm back book pause inspect crew proximity_voice handset_voice up down left right previous_tab next_tab text_entry".split()
+GAME = "interact back inspect wheel book pause sprint proximity_voice handset_voice pack_slot_1 pack_slot_2 pack_slot_3 pack_slot_4 crew label drop drink apply use_hand switch_hand combine_hands menu_wheel pack_wheel".split()
+PANELS = "confirm back book pause inspect crew proximity_voice handset_voice up down left right previous_tab next_tab text_entry menu_wheel pack_wheel".split()
 
 def block(key, children, indent=0):
     pad = "    " * indent
@@ -56,7 +56,11 @@ def controller(kind):
         group("left_trigger", "trigger", [("edge", "proximity_voice")])
         group("right_trigger", "trigger", [("edge", "handset_voice")])
         group("joystick", "joystick_move", [("click", "sprint")] if roaming else [], "move")
-        group("right_joystick", "joystick_mouse" if roaming else "joystick_move", analog="look" if roaming else "panel_look")
+        # pack_wheel is a hold wheel: the open wheel switches Steam to the
+        # Panels set, so the click must be bound in both or the hold drops.
+        # menu_wheel is declared but unbound until sprint's new home is chosen.
+        group("right_joystick", "joystick_mouse" if roaming else "joystick_move", [("click", "pack_wheel")],
+              "look" if roaming else "panel_look")
         group("dpad", "dpad", list(zip(("dpad_north", "dpad_east", "dpad_south", "dpad_west"),
                                        ("pack_slot_1", "pack_slot_2", "pack_slot_3", "pack_slot_4") if roaming else ("up", "right", "down", "left"))))
         # Mouse-only verbs need a pad home. Use-hand remains available through

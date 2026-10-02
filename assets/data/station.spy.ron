@@ -2,21 +2,49 @@
 // `docs/antagonist-expansion-plan.md` section 5.
 //
 // One embodied operative under a service cover, one assay cartridge in a
-// restricted Bridge locker, one tamper module to open it, one extraction
-// transmitter in Cargo. Every step is physical: walk there, work visibly,
-// and stop the moment they are interrupted. Greybox numbers, not playtested.
+// restricted Bridge locker, one tamper module to open it, one tagged crate
+// in Cargo's outgoing freight. Every step is physical: walk there, work
+// visibly, and stop the moment they are interrupted. The loss comes when
+// Cargo has shipped enough freight, not on a timer. Greybox numbers.
 (
-    // A synthetic visitor, never on `station.crew.ron`, so the ordinary
-    // roster can never pick this identity for anything else.
-    operative: (
-        name: "Technician Hale",
-        role: "Engineering",
-        color: (0.78, 0.55, 0.20),
-    ),
+    // Synthetic visitors, never on `station.crew.ron` or the fluff residents,
+    // so the ordinary roster can never pick one of these identities for
+    // anything else. Each operation takes one, fixed by its campaign id, so a
+    // repeat career does not meet the same face. `noun` is how the lines below
+    // refer to them before anyone knows a name. The first entry is the cover
+    // older saves were already using.
+    operatives: [
+        (
+            name: "Technician Hale",
+            role: "Engineering",
+            color: (0.78, 0.55, 0.20),
+            noun: "technician",
+        ),
+        (
+            name: "Rigger Castellan",
+            role: "Engineering",
+            color: (0.70, 0.50, 0.24),
+            noun: "rigger",
+        ),
+        (
+            name: "Porter Nkemelu",
+            role: "Cargo",
+            color: (0.62, 0.48, 0.30),
+            noun: "porter",
+        ),
+        (
+            name: "Clerk Aldana",
+            role: "Cargo",
+            color: (0.58, 0.52, 0.34),
+            noun: "clerk",
+        ),
+    ],
 
     sites: [
+        // The outgoing freight. The map marker keeps the name it had when
+        // this was a relay.
         (
-            role: Transmitter,
+            role: Freight,
             spot: "spy.transmitter",
         ),
         (
@@ -35,19 +63,22 @@
 
     // Quiet time after the arc starts before the operative walks on. This is
     // short so a test run reveals its first actionable clue early.
-    // Give a fresh test save an early lead. The longer extraction work below
-    // is the actual response window after the audible Cargo warning.
     begin_after_seconds: 45.0,
 
     // Seconds of visible work at each site, solo. Co-op shortens them (rule
     // 4G.3 in the plan), sampled when each step starts.
     work: (
-        plant: 8.0,
+        tag: 8.0,
         install: 14.0,
         restock: 10.0,
         theft: 10.0,
-        extraction: 150.0,
+        stash: 6.0,
     ),
+
+    // Cargo dispatches after the stash before the tagged crate goes out. At
+    // a steady pipeline that is roughly 45 s each; a short-handed or busy
+    // Cargo is slower, which is the counterplay. Measure in ailog.txt.
+    freight_dispatches: 3,
 
     // Modules in total, including the first. A cut module costs a trip to
     // the cache for the next; with none left the operation is abandoned.
@@ -70,52 +101,98 @@
 
     // Damage past which an exposed operative gives up rather than fighting on.
     surrender_damage: 45.0,
+    // A carrier whose crate has been searched has nowhere left to go. This
+    // long standing about with the cartridge and they give up instead.
+    stranded_surrender_seconds: 90.0,
+    // He waits this long for nobody to be watching before a covert step
+    // (fitting the clamp, opening the locker, lifting a keycard). Past it he
+    // does it anyway, and whoever saw it remembers him for Security's canvass.
+    covert_patience_seconds: 60.0,
     // How far a chemist can see illicit work, with nothing solid between.
     witness_metres: 9.0,
 
+    // The fallback lead. A clamp nobody has walked past this long after it
+    // went on gets a routine Engineering check: a resident walks over to the
+    // panel, and if they see it, they report it like any other witness.
+    // Nothing is aired when they set off.
+    panel_check: (
+        after_seconds: 40.0,
+        retry_seconds: 20.0,
+    ),
+
+    // Act 1: the locker routine, talked out of one Bridge resident over a few
+    // short conversations. Closed to him (warned, or gone), he lifts a
+    // keycard off one of the Bridge crew instead.
+    mark: (
+        conversations: 3,
+        talk_seconds: 5.0,
+        cooldown_seconds: 40.0,
+        lift_seconds: 3.0,
+        asks: [
+            "Busy up here today? I'm only in for the panels.",
+            "That assay locker, who signs for it at shift change?",
+            "And the seal, is that keyed to you or the whole Bridge?",
+        ],
+        answers: [
+            "Always. You're the {noun} from {role}?",
+            "I do, mostly. Why?",
+            "Bridge codes. Honestly, you ask a lot of questions.",
+        ],
+        tells: "That {noun}, {name}. Keeps asking me how the assay locker's signed for. Is that normal?",
+    ),
+
     // Reports hint; they never say exactly where or what to do. Crew lines
     // are spoken by whoever actually noticed, and `{where}` is filled from the
-    // room they saw it in.
+    // room they saw it in. `{name}` and `{noun}` are the operative's cover.
     lines: (
         tamper_report: "Someone's had a panel open {where}. There's a clamp on the contacts, and nobody signed for the work.",
-        exposed: "You watch the technician work at the locker. That isn't maintenance.",
-        extraction_warning: "There's a thin whine coming from somewhere {where}. Sounds like something pushing a lot of data out.",
+        // The chemist's own realisation, by what they caught the operative at.
+        exposed_at_work: "You watch the {noun} work at the Bridge panels. That isn't maintenance.",
+        exposed_lifting: "The {noun} just lifted something off one of the Bridge crew, neat as you like.",
+        exposed_carrying: "The {noun} is walking off with a sealed cassette from the Bridge. Nobody carries one of those for maintenance.",
+        exposed_stashing: "The {noun} is packing a sealed cassette into an outgoing crate. That isn't on any manifest.",
+        // A crew member who catches the operative at it, in their own voice.
+        // Seeing it is what names them: Security can act on a sighting.
+        witnessed_carrying: "Just saw a {noun} come through {where} with a sealed case under one arm. Nothing like that leaves the Bridge without a signature.",
+        // A Cargo worker who notices the loaded crate: a place, not a person.
+        crate_notice: "One of the outgoing crates {where} has a routing tag I didn't write. It's heavier than the manifest says, too.",
+        crate_searched: "Went through that crate in the bay. There's an assay cassette packed in with the freight.",
         surrendered: "Alright! Alright. I'm done.",
+        cornered: "You should have kept walking.",
         recovered: "Back off. I'm not finished here.",
         secured: "Operative secured and the cartridge accounted for. Security is taking them off your hands.",
-        withdrawn: "The technician walked off through Cargo and hasn't come back. Whatever they were after, they didn't get it.",
-        extracted: "The Cargo relay went quiet a second ago. The assay cartridge is gone, and so is whoever sent it.",
-        clamp_tag: "The dead clamp has a pairing tag on it, still warm. Whatever it was paired to carries a Cargo stores stamp.",
-        relay_tag: "The relay's kit tag was signed out of Engineering stores by Technician Hale.",
+        withdrawn: "The {noun} walked off through Cargo and hasn't come back. Whatever they were after, they didn't get it.",
+        extracted: "Cargo's last shipment just went out. The assay cartridge was in it, and the {noun} is nowhere to be found.",
+        clamp_tag: "The dead clamp has a pairing tag on it. It matches a routing tag on something in Cargo's outgoing freight.",
+        crate_tag: "The crate's routing tag was signed for out of {role} stores by {name}.",
+        // Security's canvass came back with a name.
+        canvass_named: "We've asked around. More than one witness puts {name} at it. We're going to have a word.",
     ),
 
     // Rule 4G.2: the order window as a remote control. Once the tampering is
-    // known, Security asks for a sedative. Delivered, it lets an officer try
-    // the interception in person: slower (they walk from Security) and less
-    // sure (each attempt can miss) than a chemist doing it themselves.
+    // known, Security asks for a sedative. Delivered, the officers hunting a
+    // named operative carry it: each attempt can miss. Without it they brawl,
+    // which is slower. A chemist in person is faster and surer.
     support: (
         // Asked for by name, since it is a specific order. The plea hints at
         // the recipe rather than giving it.
         reagent: "chloral_hydrate",
         amount: 5,
         plea: "Somebody's up to something on the Bridge. If it comes to it, I'd rather put them to sleep than brawl. Chloral hydrate, if you can make it. The stuff reeks of chlorine.",
-        delivered_line: "Security has the sedative. If that technician shows their hand, we'll go for them.",
+        delivered_line: "Security has the sedative. If whoever's behind this shows their hand, we'll go for them.",
         doses: 2,
         first_request_seconds: 20.0,
         retry_seconds: 90.0,
         patience_seconds: 240.0,
-        officer: (
-            name: "Officer Dunn",
-            role: "Security",
-            color: (0.20, 0.28, 0.55),
-        ),
         success_chance: 0.6,
         attempt_seconds: 2.0,
         sedation_seconds: 25.0,
         sedation_intensity: 3.0,
-        dispatched_line: "Dunn's gone after the technician with a sedative.",
+        // Said once Security moves on a named operative.
+        dispatched_line: "Officers are moving on {name}.",
+        halt_line: "{name}! Stay right where you are.",
         missed_line: "They twisted out of it. I'm going again.",
-        dry_line: "Dunn's out of sedative, and the technician is still on their feet.",
-        secured_line: "Dunn has the operative cuffed and the cartridge back. Good call sending us the dose.",
+        dry_line: "We're out of sedative, and {name}'s still on their feet.",
+        secured_line: "{officer} has {name} in cuffs.",
     ),
 )

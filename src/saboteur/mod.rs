@@ -129,6 +129,31 @@ pub struct SaboteurVisitDef {
 /// This thread's authored script, once loaded.
 type Script = threat::Authored<SaboteurScript>;
 
+/// Reuse the shared visit/authorization contract for the career's selected
+/// Service antagonist; established saves keep their existing assignment.
+fn effective_script<'a>(
+    script: &'a SaboteurScript,
+    social: Option<&crate::social::SocialState>,
+) -> Option<&'a SaboteurScript> {
+    use crate::social::ResidentAntagonist;
+    if social
+        .is_some_and(|social| social.resident_antagonist == Some(ResidentAntagonist::MalikSaboteur))
+    {
+        if !social
+            .unwrap()
+            .threat_runs(ResidentAntagonist::MalikSaboteur)
+        {
+            return None;
+        }
+        static JANITOR_SCRIPT: std::sync::OnceLock<SaboteurScript> = std::sync::OnceLock::new();
+        return Some(JANITOR_SCRIPT.get_or_init(|| {
+            ron::from_str(include_str!("../../assets/data/station.janitor.ron"))
+                .expect("janitor sabotage script must be valid")
+        }));
+    }
+    Some(script)
+}
+
 #[derive(Resource)]
 struct SaboteurSpawner {
     timer: Timer,
@@ -156,8 +181,12 @@ fn generate_saboteur_visit(
     chemists: Query<(), With<Chemist>>,
     mut intake: crate::order_intake::Intake,
     mut residents: crate::crew::AvailableResidents,
+    social: Option<Res<crate::social::SocialState>>,
 ) {
     let (Some(station), Some(script), Some(spawner)) = (station, script, spawner.as_mut()) else {
+        return;
+    };
+    let Some(script) = effective_script(&script.0, social.as_deref()) else {
         return;
     };
 
@@ -241,8 +270,13 @@ fn handle_saboteur_resolution(
     // an antagonist who silently never does anything again. The identity is the
     // name; residency is orthogonal to it.
     tech: Query<(Entity, &CrewMember, &Transform)>,
+    social: Option<Res<crate::social::SocialState>>,
 ) {
     let Some(script) = script else {
+        resolved.clear();
+        return;
+    };
+    let Some(script) = effective_script(&script.0, social.as_deref()) else {
         resolved.clear();
         return;
     };
@@ -338,7 +372,10 @@ fn handle_saboteur_resolution(
                 Units::whole(script.contaminant_units as i32),
                 time.elapsed_secs(),
             ));
-        info!("saboteur: {} is in the mood to 'check' something", script.name);
+        info!(
+            "saboteur: {} is in the mood to 'check' something",
+            script.name
+        );
     }
 }
 
@@ -357,8 +394,13 @@ fn air_meddling_aftermath(
     mut stimuli: MessageReader<crate::utility_ai::Stimulus>,
     mut radio: ResMut<RadioLog>,
     crew: Query<&CrewMember>,
+    social: Option<Res<crate::social::SocialState>>,
 ) {
     let Some(script) = script else {
+        stimuli.clear();
+        return;
+    };
+    let Some(script) = effective_script(&script.0, social.as_deref()) else {
         stimuli.clear();
         return;
     };
@@ -468,7 +510,10 @@ mod tests {
             // a reader placed earlier in the frame sees the previous frame's
             // messages and reports the act one tick late.
             .add_systems(Update, handle_saboteur_resolution)
-            .add_systems(Update, air_meddling_aftermath.after(crate::utility_ai::CovertTestSystems));
+            .add_systems(
+                Update,
+                air_meddling_aftermath.after(crate::utility_ai::CovertTestSystems),
+            );
         app
     }
 
@@ -493,9 +538,9 @@ mod tests {
                 CrewMember { name, role },
                 Transform::from_translation(at),
                 crate::crew::StationResident,
-                crate::utility_ai::UtilityControlBundle::new(
-                    crate::utility_ai::UtilityAgent::new(1, 0),
-                ),
+                crate::utility_ai::UtilityControlBundle::new(crate::utility_ai::UtilityAgent::new(
+                    1, 0,
+                )),
             ))
             .id()
     }
@@ -592,9 +637,45 @@ mod tests {
     }
 
     #[test]
+    fn selected_janitor_uses_the_shared_physical_sabotage_thread() {
+        use crate::social::{AntagonistResolution, ResidentAntagonist, SocialState};
+        let mut app = saboteur_app();
+        app.insert_resource(SocialState {
+            resident_antagonist: Some(ResidentAntagonist::MalikSaboteur),
+            ..default()
+        });
+        let walker = tech(&mut app, on_the_bench() + Vec3::new(-0.2, 0.9, 0.0));
+        *app.world_mut().get_mut::<CrewMember>(walker).unwrap() = CrewMember {
+            name: crate::social::JANITOR.into(),
+            role: "Service".into(),
+        };
+        let beaker = loose_batch(&mut app, on_the_bench());
+        let before = volume(&app, beaker);
+        resolve(&mut app, crate::social::JANITOR, Outcome::Expired);
+        assert!(armed(&app, walker));
+        assert_eq!(
+            volume(&app, beaker),
+            before,
+            "the ignored order is only an authorization"
+        );
+        assert!(let_them_act(&mut app, walker));
+        assert_eq!(volume(&app, beaker), before + Units::whole(12));
+        app.world_mut()
+            .resource_mut::<SocialState>()
+            .antagonist_resolution = AntagonistResolution::Reported;
+        resolve(&mut app, crate::social::JANITOR, Outcome::Expired);
+        assert!(
+            !armed(&app, walker),
+            "a reported janitor cannot arm another act"
+        );
+    }
+
+    #[test]
     fn an_unobserved_opportunity_ruins_the_batch() {
         let mut app = saboteur_app();
-        let walker = tech(&mut app, in_the_bay());
+        // This harness injects completion rather than walking the actor. Put
+        // them at the bench so completion exercises a valid physical commit.
+        let walker = tech(&mut app, on_the_bench() + Vec3::new(-0.2, 0.9, 0.0));
         let beaker = loose_batch(&mut app, on_the_bench());
         let before = volume(&app, beaker);
 
@@ -725,7 +806,9 @@ mod tests {
         let mut app = saboteur_app();
         let walker = tech(&mut app, in_the_bay());
         assert!(
-            app.world().get::<crate::crew::StationResident>(walker).is_some(),
+            app.world()
+                .get::<crate::crew::StationResident>(walker)
+                .is_some(),
             "this test is only meaningful for an embodied resident",
         );
         loose_batch(&mut app, on_the_bench());

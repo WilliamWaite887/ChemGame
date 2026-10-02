@@ -14,8 +14,8 @@
 
 mod intervention;
 mod melee;
-mod security;
-mod strike;
+pub(crate) mod security;
+pub(crate) mod strike;
 
 pub use intervention::{force_permitted, InterventionGrounds};
 pub use melee::{spawn_melee_weapon, Assaulted, MeleeKind, MeleeWeapon};
@@ -224,7 +224,7 @@ pub(crate) fn run_pursuers(
             Entity,
             &Transform,
             &mut Body,
-            &Chemist,
+            Option<&Chemist>,
             Option<&Bloodstream>,
         ),
         Without<Pursuit>,
@@ -282,9 +282,13 @@ pub(crate) fn run_pursuers(
         // Nearest by squared distance — the square root would only be needed
         // to compare against `REACH`, which is cheaper to square.
         let mut nearest: Option<(f32, Entity, Vec3, f32)> = None;
-        for (entity, chemist_transform, chemist_body, _, chemist_blood) in &chemists {
-            if pursuit.target.is_some_and(|target| target != entity) {
-                continue;
+        for (entity, chemist_transform, chemist_body, chemist, chemist_blood) in &chemists {
+            // A named target can be anyone with a body (Security after the
+            // Spy's operative); otherwise only chemists are hunted.
+            match pursuit.target {
+                Some(target) if target != entity => continue,
+                None if chemist.is_none() => continue,
+                _ => {}
             }
             // Someone on the floor is not a target. A hunter that kept
             // standing over them would still be there, swinging, the moment
@@ -412,14 +416,16 @@ pub(crate) fn run_pursuers(
                 DamageKind::Brute,
                 Units::whole(pursuit.hit_brute),
             ));
-            felt.write(ToClients {
-                targets: SendTargets::Single(chemist.client),
-                message: HazardFelt {
-                    kind: HazardKind::Assault,
-                    strength: 0.9,
-                    from: Some(transform.translation),
-                },
-            });
+            if let Some(chemist) = chemist {
+                felt.write(ToClients {
+                    targets: SendTargets::Single(chemist.client),
+                    message: HazardFelt {
+                        kind: HazardKind::Assault,
+                        strength: 0.9,
+                        from: Some(transform.translation),
+                    },
+                });
+            }
             if let Some(sounds) = &mut sounds {
                 sounds.write(EmitWorldSfx::new(Sfx::AssaultImpact, transform.translation));
             }
@@ -895,6 +901,29 @@ mod tests {
         assert!(
             app.world().get::<Transform>(hunter).unwrap().translation.x < 0.0,
             "walks toward whoever it is after, not whoever is nearest"
+        );
+    }
+
+    #[test]
+    fn only_a_named_hunt_goes_after_someone_who_is_not_a_chemist() {
+        let mut areas = WalkableAreas::default();
+        areas.push(corridor(-10.0, 10.0), None);
+        let mut app = pursuit_app(areas);
+        let (hunter, chemist) = spawn_pursuit_pair(&mut app, Vec3::ZERO, Vec3::new(8.0, 0.0, 0.0));
+        // A crew body right beside the hunter: no Chemist, so no hunt by default.
+        let crew = app
+            .world_mut()
+            .spawn((Body::default(), Transform::from_xyz(-3.0, 0.0, 0.0)))
+            .id();
+        advance(&mut app, 0.3);
+        assert!(app.world().get::<Transform>(hunter).unwrap().translation.x > 0.0);
+        app.world_mut().entity_mut(chemist).despawn();
+        *app.world_mut().get_mut::<Pursuit>(hunter).unwrap() =
+            Pursuit::new(3.0, 10.0, 8).at(crew);
+        advance(&mut app, 0.3);
+        assert!(
+            app.world().get::<Transform>(hunter).unwrap().translation.x < 0.5,
+            "a named target is hunted whoever they are"
         );
     }
 

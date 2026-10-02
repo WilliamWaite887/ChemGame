@@ -348,6 +348,11 @@ impl CrewPosts {
         Self::random_post_of(&self.visit)
     }
 
+    /// Authored public destinations for deterministic utility rounds.
+    pub fn visit_points(&self) -> impl Iterator<Item = Vec3> + '_ {
+        self.visit.iter().map(|post| post.at)
+    }
+
     /// A random communal work spot, if the station has authored any.
     pub fn random_duty(&self) -> Option<Vec3> {
         Self::random_post_of(&self.duty)
@@ -2970,6 +2975,25 @@ pub fn send_on_errand_with_reach(
 ) {
     let mut errand = Errand::new(goal);
     errand.arrive_within = arrive_within.max(ARRIVE_EPSILON);
+    commands.entity(walker).remove::<CrewRoute>().insert(errand);
+}
+
+/// How fast someone moves when the errand is an emergency: a responder
+/// going to an active threat. Still under a chemist's own 4.2 m/s walk, so
+/// doing it yourself stays faster.
+pub const HURRY_SPEED: f32 = 3.4;
+
+/// [`send_on_errand_with_reach`] at [`HURRY_SPEED`]: the walker visibly
+/// hurries rather than strolling.
+pub fn send_on_urgent_errand(
+    commands: &mut Commands,
+    walker: Entity,
+    goal: ErrandGoal,
+    arrive_within: f32,
+) {
+    let mut errand = Errand::new(goal);
+    errand.arrive_within = arrive_within.max(ARRIVE_EPSILON);
+    errand.speed = HURRY_SPEED;
     commands.entity(walker).remove::<CrewRoute>().insert(errand);
 }
 

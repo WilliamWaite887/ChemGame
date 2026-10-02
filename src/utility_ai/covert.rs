@@ -459,7 +459,7 @@ impl TamperAuthorization {
 /// disagree about what counts as visible, and the resulting behaviour would be
 /// impossible to explain from the player's chair.
 #[derive(bevy::ecs::system::SystemParam)]
-pub(super) struct CovertSight<'w, 's> {
+pub(crate) struct CovertSight<'w, 's> {
     areas: Option<Res<'w, crate::lab::WalkableAreas>>,
     solids: Query<'w, 's, (&'static Transform, &'static crate::lab::Solid)>,
     /// Everyone who could witness something: conscious crew and players alike.
@@ -480,7 +480,7 @@ pub(super) struct CovertSight<'w, 's> {
 
 impl CovertSight<'_, '_> {
     /// The solid geometry, resolved once per use rather than per question.
-    pub(super) fn boxes(&self) -> Vec<(Vec3, Vec3)> {
+    pub(crate) fn boxes(&self) -> Vec<(Vec3, Vec3)> {
         self.solids
             .iter()
             .map(|(transform, solid)| (transform.translation, solid.half_extents))
@@ -498,7 +498,7 @@ impl CovertSight<'_, '_> {
     ///
     /// Full strength: this is an actor looking deliberately at a thing it is
     /// considering, not a bystander catching a glimpse.
-    pub(super) fn can_see(&self, boxes: &[(Vec3, Vec3)], from: Vec3, point: Vec3) -> bool {
+    pub(crate) fn can_see(&self, boxes: &[(Vec3, Vec3)], from: Vec3, point: Vec3) -> bool {
         let Some(areas) = self.areas.as_deref() else {
             return false;
         };
@@ -527,7 +527,20 @@ impl CovertSight<'_, '_> {
     /// Someone the actor failed to notice can still witness the act through
     /// ordinary sensing afterwards. That is not a contradiction: it is what
     /// getting caught looks like.
-    pub(super) fn observed(&self, actor: Entity, from: Vec3, handling: Vec3) -> bool {
+    pub(crate) fn observed(&self, actor: Entity, from: Vec3, handling: Vec3) -> bool {
+        self.observed_except(actor, None, from, handling)
+    }
+
+    /// [`Self::observed`], not counting `victim`: someone having their pocket
+    /// picked is the one person the act is done *to*, not a watcher it waits
+    /// out. They still witness it through ordinary sensing.
+    pub(crate) fn observed_except(
+        &self,
+        actor: Entity,
+        victim: Option<Entity>,
+        from: Vec3,
+        handling: Vec3,
+    ) -> bool {
         let Some(areas) = self.areas.as_deref() else {
             // No map to reason about. Refuse rather than assume privacy.
             return true;
@@ -537,7 +550,7 @@ impl CovertSight<'_, '_> {
         let watched_range = super::perception::concealed_sight_range(hidden, 1.0);
 
         self.observers.iter().any(|(who, at, blood)| {
-            if who == actor {
+            if who == actor || Some(who) == victim {
                 return false;
             }
             // An unconscious body witnesses nothing, and a collapsed one is a
@@ -650,8 +663,11 @@ fn offer_food_poisoning(
                 // Seeing it now is first-hand and gives current detail:
                 // servings included, because the actor is looking at the bowl.
                 if sight.can_see(&boxes, here, live) {
-                    return (live.distance(here) <= REACH)
-                        .then_some((meal, live, batch.servings_remaining));
+                    return (live.distance(here) <= REACH).then_some((
+                        meal,
+                        live,
+                        batch.servings_remaining,
+                    ));
                 }
                 // Otherwise a memory, at its remembered location. Servings are
                 // deliberately not read here — ranking an unseen meal by its
@@ -659,8 +675,11 @@ fn offer_food_poisoning(
                 // exists to remove, so a remembered meal is scored at the
                 // threshold it had to clear to be worth remembering.
                 let remembered = known_target(memory, meal, now)?;
-                (remembered.distance(here) <= REACH)
-                    .then_some((meal, remembered, WORTHWHILE_SERVINGS))
+                (remembered.distance(here) <= REACH).then_some((
+                    meal,
+                    remembered,
+                    WORTHWHILE_SERVINGS,
+                ))
             })
             .collect();
         if reachable.is_empty() {
@@ -742,13 +761,22 @@ pub struct CovertContaminant {
 fn apply_food_poisoning(
     time: Res<Time>,
     mut results: MessageReader<UtilityActionResolved>,
+    mut consequences: MessageWriter<crate::utility_ai::UtilityConsequenceResolved>,
+    mut acknowledgements: ResMut<super::UtilityConsequenceLedger>,
     mut custody: ResMut<IllicitCustody>,
     contaminant: Option<Res<CovertContaminant>>,
     mut tampered: ResMut<TamperedMeals>,
     mut cooldowns: ResMut<CovertCooldowns>,
     mut witnessed: MessageWriter<super::Stimulus>,
     sight: CovertSight,
-    actors: Query<&Transform, With<CovertGoal>>,
+    actors: Query<
+        (
+            &Transform,
+            Option<&crate::body::Body>,
+            Option<&crate::body::Bloodstream>,
+        ),
+        With<CovertGoal>,
+    >,
     mut goals: Query<&mut CovertGoal>,
     mut meals: Query<(
         Entity,
@@ -757,100 +785,91 @@ fn apply_food_poisoning(
         &mut super::service::MealChemistry,
     )>,
 ) {
-    let Some(contaminant) = contaminant else {
-        return;
-    };
+    use super::{ConsequenceFailure as Failure, ConsequenceResult as Outcome};
     let now = time.elapsed_secs();
-
-    for result in results.read() {
-        if result.key.action != UtilityActionId::PoisonFood {
+    for result in results
+        .read()
+        .filter(|result| result.key.action == UtilityActionId::PoisonFood)
+    {
+        if acknowledgements.contains(result.claim) {
             continue;
         }
-        if result.result != ActionResult::Completed {
-            // Interrupted, unreachable, timed out, or the claim was lost. Any
-            // of those means the moment has passed; wait before looking again.
+        let outcome = (|| {
+            if result.result != ActionResult::Completed {
+                return Outcome::Prevented(Failure::Execution(result.result));
+            }
+            let Some(contaminant) = contaminant.as_deref() else {
+                return Outcome::Prevented(Failure::SupplyUnavailable);
+            };
+            if !goals
+                .get(result.agent)
+                .is_ok_and(|goal| !goal.achieved && goal.goal.served_by_poisoning())
+            {
+                return Outcome::Prevented(Failure::Unauthorized);
+            }
+            let Some((meal, meal_at)) = meals.iter().find_map(|(meal, at, batch, _)| {
+                (stable_text_key(&format!("covert.poison.{:016x}", meal.to_bits()))
+                    == result.key.target_key
+                    && batch.stage == super::service::MealStage::Served
+                    && batch.servings_remaining > 0)
+                    .then_some((meal, at.translation))
+            }) else {
+                return Outcome::Prevented(Failure::InvalidTarget);
+            };
+            let Ok((actor_at, body, blood)) = actors.get(result.agent) else {
+                return Outcome::Prevented(Failure::InvalidTarget);
+            };
+            if body.is_some_and(|body| body.0.collapsed)
+                || blood.is_some_and(|blood| blood.0.incapacitated())
+            {
+                return Outcome::Prevented(Failure::Incapacitated);
+            }
+            let actor_at = actor_at.translation;
+            if !super::in_handling_reach(actor_at, meal_at) {
+                return Outcome::Prevented(Failure::OutOfReach);
+            }
+            let boxes = sight.boxes();
+            if !sight.can_see(&boxes, actor_at, meal_at) {
+                return Outcome::Prevented(Failure::OutOfSight);
+            }
+            if sight.observed(result.agent, actor_at, meal_at) {
+                return Outcome::Prevented(Failure::Observed);
+            }
+            let Ok((_, _, _, mut chemistry)) = meals.get_mut(meal) else {
+                return Outcome::Prevented(Failure::InvalidTarget);
+            };
+            let moved = custody.spend(
+                result.agent,
+                contaminant.reagent,
+                chem_sim::Units::from_f64(EFFECTIVE_DOSE_ML),
+                &mut chemistry.solution,
+            );
+            if !moved.is_positive() {
+                return Outcome::Prevented(Failure::SupplyUnavailable);
+            }
+            tampered.record(meal, result.agent);
+            witnessed.write(
+                super::Stimulus::new(super::StimulusKind::SuspiciousHandling, meal_at)
+                    .about(meal)
+                    .by(result.agent)
+                    .with_strength(0.8),
+            );
+            if moved < chem_sim::Units::from_f64(EFFECTIVE_DOSE_ML) {
+                Outcome::Partial
+            } else {
+                if let Ok(mut goal) = goals.get_mut(result.agent) {
+                    goal.achieved = true;
+                }
+                Outcome::Applied
+            }
+        })();
+        if outcome != Outcome::Applied {
             cooldowns.begin(result.agent, UtilityActionId::PoisonFood, now);
-            continue;
         }
-
-        // Re-resolve the meal from the action's own key rather than trusting a
-        // stored handle: the batch may have been eaten or cleared during the
-        // walk, and a spent action on a gone meal must simply do nothing.
-        let Some((meal, meal_at)) = meals.iter().find_map(|(meal, at, batch, _)| {
-            (stable_text_key(&format!("covert.poison.{:016x}", meal.to_bits()))
-                == result.key.target_key
-                && batch.stage == super::service::MealStage::Served
-                && batch.servings_remaining > 0)
-                .then_some((meal, at.translation))
-        }) else {
-            continue;
-        };
-        // Reacquire before acting.
-        //
-        // Selection happened at least a walk ago, and the world moves. The
-        // actor has to be able to see the bowl it is standing over — someone
-        // may have carried it into another room, or closed a door between, or
-        // simply be standing there now. Choosing a target is not permission to
-        // act on it later.
-        let Ok(actor_at) = actors.get(result.agent).map(|at| at.translation) else {
-            continue;
-        };
-        let boxes = sight.boxes();
-        if !sight.can_see(&boxes, actor_at, meal_at)
-            || sight.observed(result.agent, actor_at, meal_at)
-        {
-            // The bowl moved out of view, or somebody arrived while they were
-            // walking. This is the moment a player interrupting an act actually
-            // interrupts it — and the actor waits before trying again rather
-            // than hovering until the room happens to empty.
-            cooldowns.begin(result.agent, UtilityActionId::PoisonFood, now);
-            continue;
+        let acknowledgement = result.consequence(outcome);
+        if acknowledgements.record(acknowledgement) {
+            consequences.write(acknowledgement);
         }
-
-        // Physical transfer. If custody has nothing left, nothing moves and the
-        // action was simply wasted effort — no flag flips on an empty batch.
-        let Ok((_, _, _, mut chemistry)) = meals.get_mut(meal) else {
-            continue;
-        };
-        let moved = custody.spend(
-            result.agent,
-            contaminant.reagent,
-            chem_sim::Units::from_f64(EFFECTIVE_DOSE_ML),
-            &mut chemistry.solution,
-        );
-        // An effective dose or nothing.
-        //
-        // `spend` returns overflow to custody when the destination is at its
-        // volume cap, so topping up a full bowl lands a token amount and leaves
-        // the batch nearly intact. That is not a poisoning, and marking it as
-        // one used to satisfy the motive permanently for a few drops.
-        if moved < chem_sim::Units::from_f64(EFFECTIVE_DOSE_ML) {
-            continue;
-        }
-
-        // The act happened. Note what this does *not* claim: that anybody was
-        // hurt. The meal may be recovered before a single serving is eaten —
-        // the actor took its risk and does not get to know how it turned out.
-        if let Ok(mut goal) = goals.get_mut(result.agent) {
-            goal.achieved = true;
-        }
-
-        // Ground truth for later pricing. Recorded here because this is the
-        // only moment anything knows a person chose it: once the contaminant is
-        // in the bowl it is ordinary solution, which is the whole point.
-        tampered.record(meal, result.agent);
-
-        // Only observers who could actually perceive it learn anything, and
-        // what they learn is deliberately ambiguous: `SuspiciousHandling` is
-        // the same kind innocent food handling would produce. Separating the
-        // two is an investigation's job, not a stimulus's.
-        witnessed.write(
-            super::Stimulus::new(super::StimulusKind::SuspiciousHandling, meal_at)
-                .about(meal)
-                .by(result.agent)
-                .with_strength(0.8),
-        );
-        let _ = now;
     }
 }
 
@@ -959,10 +978,16 @@ fn apply_container_tampering(
     time: Res<Time>,
     db: Option<Res<crate::chem_data::ChemDb>>,
     mut results: MessageReader<UtilityActionResolved>,
+    mut consequences: MessageWriter<crate::utility_ai::UtilityConsequenceResolved>,
+    mut acknowledgements: ResMut<super::UtilityConsequenceLedger>,
     mut cooldowns: ResMut<CovertCooldowns>,
     mut witnessed: MessageWriter<super::Stimulus>,
     sight: CovertSight,
-    actors: Query<&Transform>,
+    actors: Query<(
+        &Transform,
+        Option<&crate::body::Body>,
+        Option<&crate::body::Bloodstream>,
+    )>,
     mut authorizations: Query<&mut TamperAuthorization>,
     mut glassware: Query<
         (Entity, &mut crate::containers::Container, &Transform),
@@ -973,80 +998,87 @@ fn apply_container_tampering(
         ),
     >,
 ) {
-    let Some(db) = db else {
-        return;
-    };
+    use super::{ConsequenceFailure as Failure, ConsequenceResult as Outcome};
     let now = time.elapsed_secs();
-
-    for result in results.read() {
-        if result.key.action != UtilityActionId::TamperContainer {
+    for result in results
+        .read()
+        .filter(|result| result.key.action == UtilityActionId::TamperContainer)
+    {
+        if acknowledgements.contains(result.claim) {
             continue;
         }
-        if result.result != ActionResult::Completed {
+        let outcome = (|| {
+            if result.result != ActionResult::Completed {
+                return Outcome::Prevented(Failure::Execution(result.result));
+            }
+            let Some(db) = db.as_deref() else {
+                return Outcome::Prevented(Failure::SupplyUnavailable);
+            };
+            let Ok(mut authorization) = authorizations.get_mut(result.agent) else {
+                return Outcome::Prevented(Failure::Unauthorized);
+            };
+            if authorization.expired(now) || !authorization.allotment.is_positive() {
+                return Outcome::Prevented(Failure::Unauthorized);
+            }
+            let Some((beaker, beaker_at)) = glassware.iter().find_map(|(beaker, _, at)| {
+                (stable_text_key(&format!("covert.tamper.{:016x}", beaker.to_bits()))
+                    == result.key.target_key)
+                    .then_some((beaker, at.translation))
+            }) else {
+                return Outcome::Prevented(Failure::InvalidTarget);
+            };
+            let Ok((actor_at, body, blood)) = actors.get(result.agent) else {
+                return Outcome::Prevented(Failure::InvalidTarget);
+            };
+            if body.is_some_and(|body| body.0.collapsed)
+                || blood.is_some_and(|blood| blood.0.incapacitated())
+            {
+                return Outcome::Prevented(Failure::Incapacitated);
+            }
+            let actor_at = actor_at.translation;
+            if !super::in_handling_reach(actor_at, beaker_at) {
+                return Outcome::Prevented(Failure::OutOfReach);
+            }
+            let boxes = sight.boxes();
+            if !sight.can_see(&boxes, actor_at, beaker_at) {
+                return Outcome::Prevented(Failure::OutOfSight);
+            }
+            if sight.observed(result.agent, actor_at, beaker_at) {
+                return Outcome::Prevented(Failure::Observed);
+            }
+            let Ok((_, mut container, _)) = glassware.get_mut(beaker) else {
+                return Outcome::Prevented(Failure::InvalidTarget);
+            };
+            let amount = authorization.allotment;
+            let reagent = authorization.reagent;
+            let ph = db.reagents.get(reagent).ph;
+            let (overflow, _) = container.mutate(db, |solution| {
+                solution.add_profiled(reagent, amount, 1.0, ph)
+            });
+            let moved = amount - overflow;
+            if !moved.is_positive() {
+                return Outcome::Prevented(Failure::SupplyUnavailable);
+            }
+            authorization.allotment = overflow;
+            witnessed.write(
+                super::Stimulus::new(super::StimulusKind::SuspiciousHandling, beaker_at)
+                    .about(beaker)
+                    .by(result.agent)
+                    .with_strength(0.8),
+            );
+            if overflow.is_positive() {
+                Outcome::Partial
+            } else {
+                Outcome::Applied
+            }
+        })();
+        if outcome != Outcome::Applied {
             cooldowns.begin(result.agent, UtilityActionId::TamperContainer, now);
-            continue;
         }
-
-        // Verify the authorization independently, so a stale or duplicated
-        // result message cannot act on a licence that has since expired.
-        let Ok(mut authorization) = authorizations.get_mut(result.agent) else {
-            continue;
-        };
-        if authorization.expired(now) || !authorization.allotment.is_positive() {
-            continue;
+        let acknowledgement = result.consequence(outcome);
+        if acknowledgements.record(acknowledgement) {
+            consequences.write(acknowledgement);
         }
-
-        // Re-resolve the exact container this action set out for. A beaker now
-        // held, slotted or stored is simply absent from this query — which is
-        // the protection working, not a failure.
-        let Some((beaker, beaker_at)) = glassware.iter().find_map(|(beaker, _, at)| {
-            (stable_text_key(&format!("covert.tamper.{:016x}", beaker.to_bits()))
-                == result.key.target_key)
-                .then_some((beaker, at.translation))
-        }) else {
-            cooldowns.begin(result.agent, UtilityActionId::TamperContainer, now);
-            continue;
-        };
-
-        let Ok(actor_at) = actors.get(result.agent).map(|at| at.translation) else {
-            continue;
-        };
-        let boxes = sight.boxes();
-        if !sight.can_see(&boxes, actor_at, beaker_at)
-            || sight.observed(result.agent, actor_at, beaker_at)
-        {
-            // Somebody arrived, or the beaker went out of view, while they were
-            // walking. This is the moment an interruption actually interrupts.
-            cooldowns.begin(result.agent, UtilityActionId::TamperContainer, now);
-            continue;
-        }
-
-        let Ok((_, mut container, _)) = glassware.get_mut(beaker) else {
-            continue;
-        };
-        let amount = authorization.allotment;
-        let reagent = authorization.reagent;
-        // Through `mutate`, not a raw `solution.add`, so the splash resolves
-        // reactions and re-tints the liquid exactly as if the player had poured
-        // it in themselves. The tell is real and visible to anyone who looks.
-        let ph = db.reagents.get(reagent).ph;
-        container.mutate(&db, |solution| {
-            let _ = solution.add_profiled(reagent, amount, 1.0, ph);
-        });
-        // Spent. One authorization, one dose — an interrupted attempt does not
-        // refill it, and the window closing discards whatever is left.
-        authorization.allotment = chem_sim::Units::ZERO;
-
-        // Ambiguous by construction: `SuspiciousHandling` is the same kind
-        // innocent handling produces. Separating the two is an investigation's
-        // job. Note this is new — the old arrival path emitted nothing at all,
-        // so a witness standing right there learned nothing.
-        witnessed.write(
-            super::Stimulus::new(super::StimulusKind::SuspiciousHandling, beaker_at)
-                .about(beaker)
-                .by(result.agent)
-                .with_strength(0.8),
-        );
     }
 }
 
@@ -1403,7 +1435,9 @@ fn reset_covert_state(
 }
 
 pub(super) fn register(app: &mut App) {
-    app.init_resource::<IllicitCustody>()
+    app.add_message::<crate::utility_ai::UtilityConsequenceResolved>()
+        .init_resource::<crate::utility_ai::UtilityConsequenceLedger>()
+        .init_resource::<IllicitCustody>()
         .init_resource::<TamperedMeals>()
         .init_resource::<CovertCooldowns>()
         .add_systems(
@@ -1478,6 +1512,8 @@ impl Plugin for CovertTestHarness {
             .init_resource::<CovertCooldowns>()
             .init_resource::<UtilityOpportunityBuffer>()
             .add_message::<UtilityActionResolved>()
+            .add_message::<crate::utility_ai::UtilityConsequenceResolved>()
+            .init_resource::<crate::utility_ai::UtilityConsequenceLedger>()
             .add_systems(
                 Update,
                 (
@@ -1996,65 +2032,66 @@ mod tests {
         // standing in one room would each see the other three and all correctly
         // refuse — for reasons that have nothing to do with custody. Isolating
         // the cases keeps this test about what it says it is about.
-        let offer_for = |goal: CovertGoal, stocked: bool| -> Option<(UtilityActionId, UtilityBucket)> {
-            let mut app = App::new();
-            app.init_resource::<Time>()
-                .init_resource::<UtilityOpportunityBuffer>()
-                .init_resource::<IllicitCustody>()
-                .init_resource::<CovertCooldowns>()
-                .insert_resource(CovertContaminant { reagent })
-                // Real room geometry, because selection now depends on what an
-                // actor can see. Without it nothing is visible and every
-                // candidate is refused on sight rather than on supply.
-                .insert_resource(crate::lab::WalkableAreas::from_floor_plan())
-                .add_systems(Update, offer_food_poisoning);
+        let offer_for =
+            |goal: CovertGoal, stocked: bool| -> Option<(UtilityActionId, UtilityBucket)> {
+                let mut app = App::new();
+                app.init_resource::<Time>()
+                    .init_resource::<UtilityOpportunityBuffer>()
+                    .init_resource::<IllicitCustody>()
+                    .init_resource::<CovertCooldowns>()
+                    .insert_resource(CovertContaminant { reagent })
+                    // Real room geometry, because selection now depends on what an
+                    // actor can see. Without it nothing is visible and every
+                    // candidate is refused on sight rather than on supply.
+                    .insert_resource(crate::lab::WalkableAreas::from_floor_plan())
+                    .add_systems(Update, offer_food_poisoning);
 
-            let mut solution = chem_sim::Solution::unbounded();
-            let _ = solution.add(reagent, chem_sim::Units::from_f64(1.0));
-            app.world_mut().spawn((
-                MealBatch {
-                    id: 1,
-                    recipe: ServiceRecipe::GardenPlate,
-                    stage: MealStage::Served,
-                    servings_remaining: 4,
-                    hosted: true,
-                    quality_percent: 80,
-                },
-                MealChemistry {
-                    solution,
-                    ingredients: Vec::new(),
-                    prepared_by: Entity::from_raw_u32(90).unwrap(),
-                    prepared_at: 0.0,
-                },
-                Transform::from_xyz(1.0, 0.0, 0.0),
-            ));
-
-            let actor = app
-                .world_mut()
-                .spawn((
-                    CrewMember {
-                        name: "Grower".into(),
-                        role: "Botany".into(),
+                let mut solution = chem_sim::Solution::unbounded();
+                let _ = solution.add(reagent, chem_sim::Units::from_f64(1.0));
+                app.world_mut().spawn((
+                    MealBatch {
+                        id: 1,
+                        recipe: ServiceRecipe::GardenPlate,
+                        stage: MealStage::Served,
+                        servings_remaining: 4,
+                        hosted: true,
+                        quality_percent: 80,
                     },
-                    Transform::default(),
-                    UtilityControlBundle::new(UtilityAgent::new(1, 0)),
-                    goal,
-                ))
-                .id();
-            if stocked {
-                app.world_mut()
-                    .resource_mut::<IllicitCustody>()
-                    .receive_from_player(actor, stock(reagent, EFFECTIVE_DOSE_ML * 4.0));
-            }
-            app.update();
-            let found = app
-                .world()
-                .resource::<UtilityOpportunityBuffer>()
-                .for_agent(actor)
-                .next()
-                .map(|offer| (offer.action, offer.bucket));
-            found
-        };
+                    MealChemistry {
+                        solution,
+                        ingredients: Vec::new(),
+                        prepared_by: Entity::from_raw_u32(90).unwrap(),
+                        prepared_at: 0.0,
+                    },
+                    Transform::from_xyz(1.0, 0.0, 0.0),
+                ));
+
+                let actor = app
+                    .world_mut()
+                    .spawn((
+                        CrewMember {
+                            name: "Grower".into(),
+                            role: "Botany".into(),
+                        },
+                        Transform::default(),
+                        UtilityControlBundle::new(UtilityAgent::new(1, 0)),
+                        goal,
+                    ))
+                    .id();
+                if stocked {
+                    app.world_mut()
+                        .resource_mut::<IllicitCustody>()
+                        .receive_from_player(actor, stock(reagent, EFFECTIVE_DOSE_ML * 4.0));
+                }
+                app.update();
+                let found = app
+                    .world()
+                    .resource::<UtilityOpportunityBuffer>()
+                    .for_agent(actor)
+                    .next()
+                    .map(|offer| (offer.action, offer.bucket));
+                found
+            };
 
         let discredit = CovertGoal::new(PrivateGoal::DiscreditDepartment, 0.9);
         let (action, bucket) = offer_for(discredit, true).expect("a stocked antagonist can act");
@@ -2254,6 +2291,8 @@ mod tests {
             // declines to touch it.
             .insert_resource(crate::lab::WalkableAreas::from_floor_plan())
             .add_message::<UtilityActionResolved>()
+            .add_message::<crate::utility_ai::UtilityConsequenceResolved>()
+            .init_resource::<crate::utility_ai::UtilityConsequenceLedger>()
             .add_message::<super::super::Stimulus>()
             .add_systems(Update, apply_food_poisoning);
 
@@ -2337,6 +2376,15 @@ mod tests {
     /// The point of the recheck is that selection and commitment are separated
     /// by a walk, so these cases arrange the world as it is *on arrival*.
     fn act_lands(observers: &[Vec3], walls: &[(Vec3, Vec3)], meal_capacity: Option<f64>) -> bool {
+        act_lands_at(observers, walls, meal_capacity, Vec3::ZERO).0
+    }
+
+    fn act_lands_at(
+        observers: &[Vec3],
+        walls: &[(Vec3, Vec3)],
+        meal_capacity: Option<f64>,
+        actor_at: Vec3,
+    ) -> (bool, super::super::ConsequenceResult, chem_sim::Units) {
         let data = chem();
         let reagent = contaminant(&data);
 
@@ -2348,6 +2396,8 @@ mod tests {
             .insert_resource(CovertContaminant { reagent })
             .insert_resource(crate::lab::WalkableAreas::from_floor_plan())
             .add_message::<UtilityActionResolved>()
+            .add_message::<crate::utility_ai::UtilityConsequenceResolved>()
+            .init_resource::<crate::utility_ai::UtilityConsequenceLedger>()
             .add_message::<super::super::Stimulus>()
             .add_systems(Update, apply_food_poisoning);
 
@@ -2409,7 +2459,7 @@ mod tests {
                     name: "Grower".into(),
                     role: "Botany".into(),
                 },
-                Transform::default(),
+                Transform::from_translation(actor_at),
                 UtilityControlBundle::new(UtilityAgent::new(1, 0)),
                 CovertGoal::new(PrivateGoal::DiscreditDepartment, 0.9),
             ))
@@ -2455,7 +2505,61 @@ mod tests {
             landed,
             "a prevented attempt must not satisfy the motive"
         );
-        landed
+        assert_eq!(
+            app.world().resource::<TamperedMeals>().culprit(meal),
+            (after > before).then_some(actor),
+            "even a partial physical transfer must retain its provenance"
+        );
+        let stimuli = app.world().resource::<Messages<super::super::Stimulus>>();
+        let mut stimulus_cursor = stimuli.get_cursor();
+        assert_eq!(
+            stimulus_cursor.read(stimuli).count(),
+            usize::from(after > before),
+            "a real partial handling act remains observable"
+        );
+        let messages = app
+            .world()
+            .resource::<Messages<crate::utility_ai::UtilityConsequenceResolved>>();
+        let mut cursor = messages.get_cursor();
+        let outcomes: Vec<_> = cursor.read(messages).collect();
+        assert_eq!(outcomes.len(), 1);
+        let remaining = app
+            .world()
+            .resource::<IllicitCustody>()
+            .held_by(actor)
+            .map(|stock| stock.solution.volume_of(reagent))
+            .fold(chem_sim::Units::ZERO, |sum, volume| sum + volume);
+        (landed, outcomes[0].result, remaining)
+    }
+
+    #[test]
+    fn a_partial_meal_transfer_keeps_stock_and_reports_the_actual_effect() {
+        let (landed, outcome, remaining) = act_lands_at(&[], &[], Some(10.0), Vec3::ZERO);
+        assert!(!landed);
+        assert_eq!(outcome, super::super::ConsequenceResult::Partial);
+        assert_eq!(
+            remaining,
+            chem_sim::Units::from_f64(EFFECTIVE_DOSE_ML * 4.0 - 0.5)
+        );
+    }
+
+    #[test]
+    fn a_visible_meal_beyond_handling_reach_keeps_the_stock_and_reports_prevention() {
+        let (landed, outcome, remaining) = act_lands_at(&[], &[], None, Vec3::new(-2.0, 0.0, 0.0));
+        assert!(!landed);
+        assert_eq!(
+            outcome,
+            super::super::ConsequenceResult::Prevented(
+                super::super::ConsequenceFailure::OutOfReach
+            )
+        );
+        assert_eq!(
+            remaining,
+            chem_sim::Units::from_f64(EFFECTIVE_DOSE_ML * 4.0)
+        );
+        let (landed, outcome, _) = act_lands_at(&[], &[], None, Vec3::ZERO);
+        assert!(landed);
+        assert_eq!(outcome, super::super::ConsequenceResult::Applied);
     }
 
     /// Selection and commitment are separated by a walk, and the world moves in
@@ -2498,11 +2602,19 @@ mod tests {
         cooldowns.begin(actor, UtilityActionId::PoisonFood, 0.0);
 
         assert!(
-            cooldowns.blocked(actor, UtilityActionId::PoisonFood, COVERT_RETRY_COOLDOWN - 0.1),
+            cooldowns.blocked(
+                actor,
+                UtilityActionId::PoisonFood,
+                COVERT_RETRY_COOLDOWN - 0.1
+            ),
             "the whole point is that they wait"
         );
         assert!(
-            !cooldowns.blocked(actor, UtilityActionId::PoisonFood, COVERT_RETRY_COOLDOWN + 0.1),
+            !cooldowns.blocked(
+                actor,
+                UtilityActionId::PoisonFood,
+                COVERT_RETRY_COOLDOWN + 0.1
+            ),
             "and that they eventually stop waiting"
         );
         // Being scared off one thing does not postpone an unrelated one.

@@ -14,8 +14,9 @@
 //! costs at most two handle swaps per particle.
 //!
 //! One-shot bursts (an ignition flare, a slip splash, a corroding door, a
-//! freezing floor) and fading scorch marks are derived locally from
+//! freezing floor) are derived locally from
 //! replicated state edges, exactly as `audio::play_status_sfx` derives sound.
+//! Persistent, cleanable scorch marks are authoritative sanitation residue.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -47,8 +48,6 @@ const SPRITE_SCALE: f32 = 2.6;
 /// Beyond these camera distances an emitter thins out, then stops.
 const LOD_NEAR: f32 = 10.0;
 const LOD_FAR: f32 = 32.0;
-/// How long a burnt-out fire's mark stays on the floor.
-const SCORCH_SECONDS: f32 = 45.0;
 /// A spill draws up to this many independent layers: a fire is a white core,
 /// an orange body, sparks and smoke, each with its own motion and material.
 const PUDDLE_LAYERS: usize = 4;
@@ -71,7 +70,6 @@ impl Plugin for ChemicalParticlePlugin {
                     spawn_bursts,
                     present_blasts,
                     animate_particles,
-                    fade_scorches,
                     fade_blast_effects,
                     clean_removed_emitter_materials,
                 )
@@ -89,18 +87,16 @@ pub(crate) struct FxOnly;
 #[derive(Resource)]
 struct ParticleAssets {
     quad: Handle<Mesh>,
-    scorch: Handle<Mesh>,
     shockwave: Handle<Mesh>,
     sprites: [Handle<Image>; Sprite::ALL.len()],
 }
 
 impl FromWorld for ParticleAssets {
     fn from_world(world: &mut World) -> Self {
-        let (quad, scorch, shockwave) = {
+        let (quad, shockwave) = {
             let mut meshes = world.resource_mut::<Assets<Mesh>>();
             (
                 meshes.add(Rectangle::new(1.0, 1.0)),
-                meshes.add(Cylinder::new(1.0, 0.004)),
                 meshes.add(Torus::new(0.9, 1.0)),
             )
         };
@@ -108,7 +104,6 @@ impl FromWorld for ParticleAssets {
         let sprites = Sprite::ALL.map(|sprite| images.add(sprite_image(sprite)));
         Self {
             quad,
-            scorch,
             shockwave,
             sprites,
         }
@@ -1372,15 +1367,11 @@ fn burst(
 #[derive(Clone, Copy, Default)]
 struct SpillMemo {
     ignited: bool,
-    burnt: bool,
     chilled: bool,
-    at: Vec3,
-    radius: f32,
 }
 
 /// One-shot moments, read off replicated state on every peer: a spill
-/// catching fire, a floor freezing, somebody going down, a door corroding,
-/// and the scorch a fire leaves when its spill is gone.
+/// catching fire, a floor freezing, somebody going down, a door corroding.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn spawn_bursts(
     mut commands: Commands,
@@ -1462,21 +1453,10 @@ fn spawn_bursts(
             );
         }
         memo.ignited = puddle.ignited;
-        memo.burnt |= puddle.ignited;
         memo.chilled = chilled;
-        memo.at = at;
-        memo.radius = puddle.radius;
     }
-    // A spill that burned leaves its mark where it lay.
-    spills.retain(|entity, memo| {
-        if seen.contains(entity) {
-            return true;
-        }
-        if memo.burnt {
-            spawn_scorch(&mut commands, &assets, &mut materials, memo.at, memo.radius);
-        }
-        false
-    });
+    // Persistent burn marks are authority-owned FloorResidue, not local FX.
+    spills.retain(|entity, _| seen.contains(entity));
 
     let mut still_down = HashSet::new();
     for (entity, transform, blood, player) in &bodies {
@@ -1610,7 +1590,7 @@ fn floor_below(areas: Option<&crate::lab::WalkableAreas>, point: Vec3) -> f32 {
 
 /// Draws every blast, scaled by its power: a white flash and a light, a
 /// fireball, a smoke column, sparks and spinning debris, a shockwave ring on
-/// the floor, and a scorch where it went off if that was near the floor.
+/// the floor. Cleanable burn residue is created by the authority separately.
 /// Presentation only; damage and knockback are the authority's business
 /// (`hazards::spawn_hazards`).
 fn present_blasts(
@@ -1749,15 +1729,6 @@ fn present_blasts(
             BlastLight { age: 0.0, peak },
             crate::until_we_leave_the_lab(),
         ));
-        if at.y - floor < 1.8 {
-            spawn_scorch(
-                &mut commands,
-                &assets,
-                &mut materials,
-                Vec3::new(at.x, floor + 0.018, at.z),
-                reach * 0.35,
-            );
-        }
     }
 }
 
@@ -1791,63 +1762,6 @@ fn fade_blast_effects(
             continue;
         }
         light.intensity = blast.peak * (1.0 - t).powi(3);
-    }
-}
-
-#[derive(Component)]
-struct Scorch {
-    age: f32,
-    material: Handle<StandardMaterial>,
-}
-
-const SCORCH_ALPHA: f32 = 0.7;
-
-fn spawn_scorch(
-    commands: &mut Commands,
-    assets: &ParticleAssets,
-    materials: &mut Assets<StandardMaterial>,
-    at: Vec3,
-    radius: f32,
-) {
-    let material = materials.add(StandardMaterial {
-        base_color: Color::srgba(0.05, 0.04, 0.03, SCORCH_ALPHA),
-        alpha_mode: AlphaMode::Blend,
-        perceptual_roughness: 1.0,
-        reflectance: 0.0,
-        ..default()
-    });
-    commands.spawn((
-        Mesh3d(assets.scorch.clone()),
-        MeshMaterial3d(material.clone()),
-        // Just under where the spill sat, so it never fights a fresh one.
-        Transform::from_translation(at - Vec3::Y * 0.012).with_scale(Vec3::new(
-            radius * 1.15,
-            1.0,
-            radius * 1.15,
-        )),
-        Visibility::default(),
-        FxOnly,
-        Scorch { age: 0.0, material },
-        crate::until_we_leave_the_lab(),
-    ));
-}
-
-fn fade_scorches(
-    mut commands: Commands,
-    time: Res<Time>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut scorches: Query<(Entity, &mut Scorch)>,
-) {
-    for (entity, mut scorch) in &mut scorches {
-        scorch.age += time.delta_secs();
-        let left = 1.0 - scorch.age / SCORCH_SECONDS;
-        if left <= 0.0 {
-            commands.entity(entity).despawn();
-            continue;
-        }
-        if let Some(mut material) = materials.get_mut(&scorch.material) {
-            material.base_color.set_alpha(SCORCH_ALPHA * left.min(1.0));
-        }
     }
 }
 
@@ -2163,7 +2077,7 @@ mod tests {
     }
 
     #[test]
-    fn ignition_flares_and_a_burnt_out_spill_leaves_a_fading_scorch() {
+    fn ignition_flares_when_a_spill_catches_fire() {
         let mut app = App::new();
         app.init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<Image>>()
@@ -2171,7 +2085,7 @@ mod tests {
             .init_resource::<Time>()
             .init_resource::<ParticleAssets>()
             .insert_resource(chemistry())
-            .add_systems(Update, (spawn_bursts, fade_scorches).chain());
+            .add_systems(Update, spawn_bursts);
         let db = chemistry();
         let mut fire = ChemicalPuddle::from_solution(solution(&db, "oil"), None);
         fire.ignited = true;
@@ -2186,18 +2100,6 @@ mod tests {
         assert!(flare > 0, "catching fire throws a flare");
 
         app.world_mut().despawn(spill);
-        app.update();
-        assert_eq!(
-            app.world_mut().query::<&Scorch>().iter(app.world()).count(),
-            1,
-            "the fire leaves its mark"
-        );
-
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(std::time::Duration::from_secs_f32(SCORCH_SECONDS + 1.0));
-        app.update();
-        assert_eq!(app.world_mut().query::<&Scorch>().iter(app.world()).count(), 0);
     }
 
     #[test]
@@ -2222,15 +2124,23 @@ mod tests {
         app.update();
         let count = |app: &mut App| {
             (
-                app.world_mut().query::<&ChemicalParticle>().iter(app.world()).count(),
-                app.world_mut().query::<&Shockwave>().iter(app.world()).count(),
-                app.world_mut().query::<&BlastLight>().iter(app.world()).count(),
-                app.world_mut().query::<&Scorch>().iter(app.world()).count(),
+                app.world_mut()
+                    .query::<&ChemicalParticle>()
+                    .iter(app.world())
+                    .count(),
+                app.world_mut()
+                    .query::<&Shockwave>()
+                    .iter(app.world())
+                    .count(),
+                app.world_mut()
+                    .query::<&BlastLight>()
+                    .iter(app.world())
+                    .count(),
             )
         };
-        let (particles, rings, lights, scorches) = count(&mut app);
+        let (particles, rings, lights) = count(&mut app);
         assert!(particles > 0);
-        assert_eq!((rings, lights, scorches), (3, 3, 3), "capped at three blasts a frame");
+        assert_eq!((rings, lights), (3, 3), "capped at three blasts a frame");
 
         // Particle animation caps its step at 0.1s, so walk the clock.
         for _ in 0..60 {
@@ -2239,7 +2149,7 @@ mod tests {
                 .advance_by(std::time::Duration::from_millis(100));
             app.update();
         }
-        let (particles, rings, lights, _) = count(&mut app);
+        let (particles, rings, lights) = count(&mut app);
         assert_eq!((particles, rings, lights), (0, 0, 0));
     }
 

@@ -47,6 +47,8 @@
                 "use_hand" "#use_hand"
                 "switch_hand" "#switch_hand"
                 "combine_hands" "#combine_hands"
+                "menu_wheel" "#menu_wheel"
+                "pack_wheel" "#pack_wheel"
             }
         }
         "Panels"
@@ -83,6 +85,8 @@
                 "previous_tab" "#previous_tab"
                 "next_tab" "#next_tab"
                 "text_entry" "#text_entry"
+                "menu_wheel" "#menu_wheel"
+                "pack_wheel" "#pack_wheel"
             }
         }
     }
@@ -109,12 +113,14 @@
             "label" "Label"
             "left" "Left"
             "look" "Look"
+            "menu_wheel" "Menu wheel"
             "move" "Move"
             "next_tab" "Next tab"
             "pack_slot_1" "Pack slot 1"
             "pack_slot_2" "Pack slot 2"
             "pack_slot_3" "Pack slot 3"
             "pack_slot_4" "Pack slot 4"
+            "pack_wheel" "Pack wheel"
             "pause" "Pause"
             "previous_tab" "Previous tab"
             "proximity_voice" "Proximity voice"
@@ -298,6 +304,19 @@
         "mode" "joystick_mouse"
         "inputs"
         {
+            "click"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Gameplay pack_wheel"
+                        }
+                    }
+                }
+            }
         }
         "settings"
         {
@@ -573,6 +592,19 @@
         "mode" "joystick_move"
         "inputs"
         {
+            "click"
+            {
+                "activators"
+                {
+                    "Full_Press"
+                    {
+                        "bindings"
+                        {
+                            "binding" "game_action Panels pack_wheel"
+                        }
+                    }
+                }
+            }
         }
         "settings"
         {

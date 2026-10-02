@@ -125,6 +125,273 @@ mod tests {
         Vec3::new(-2.0, crate::crew::BODY_OFFSET, 6.0)
     }
 
+    fn sanitation_station() -> (App, Entity) {
+        let mut app = station();
+        app.add_systems(
+            Update,
+            crate::crew::run_errands.in_set(super::super::UtilityAiSet::Navigate),
+        );
+        let janitor = app
+            .world_mut()
+            .spawn((
+                CrewMember {
+                    name: crate::social::JANITOR.into(),
+                    role: "Service".into(),
+                },
+                Transform::from_translation(sanitation_point() - Vec3::X * 1.8),
+                StationResident,
+                crate::crew::Ambient::new(0.0),
+                crate::crew::CrewRoute::standing(),
+            ))
+            .id();
+        (app, janitor)
+    }
+
+    fn sanitation_point() -> Vec3 {
+        let center = crate::lab::ROOMS[crate::lab::REACTION_BAY].center();
+        Vec3::new(center.x, crate::crew::BODY_OFFSET, center.z)
+    }
+
+    #[test]
+    fn janitor_makes_rounds_when_no_dirt_is_yet_in_sight() {
+        let (mut app, janitor) = sanitation_station();
+        let checkpoints = [sanitation_point() - Vec3::X, sanitation_point() + Vec3::X];
+        for (index, point) in checkpoints.iter().enumerate() {
+            app.world_mut()
+                .resource_mut::<super::super::jobs::UtilitySpots>()
+                .insert(format!("round.{index}"), *point, 1);
+        }
+        let mut seen = [false; 2];
+        for _ in 0..200 {
+            tick(&mut app, 0.1);
+            let at = app.world().get::<Transform>(janitor).unwrap().translation;
+            for (index, point) in checkpoints.iter().enumerate() {
+                seen[index] |= at.distance(*point) < 0.5;
+            }
+            if seen.iter().all(|seen| *seen) {
+                break;
+            }
+        }
+        assert!(
+            seen.iter().all(|seen| *seen),
+            "the janitor must discover work by making rounds, visited {seen:?}"
+        );
+    }
+
+    #[test]
+    fn janitor_walks_with_a_mop_and_cleans_each_real_floor_target() {
+        use super::super::janitor::{FloorResidue, ResidueKind};
+        for kind in 0..3 {
+            let (mut app, janitor) = sanitation_station();
+            let target = app
+                .world_mut()
+                .spawn(Transform::from_translation(
+                    sanitation_point() - Vec3::Y * 0.9,
+                ))
+                .id();
+            if kind == 0 {
+                let reagent = app.world().resource::<ChemDb>().reagent("space_lube");
+                let mut solution = chem_sim::Solution::unbounded();
+                let _ = solution.add(reagent, chem_sim::Units::whole(30));
+                app.world_mut().entity_mut(target).insert(
+                    crate::chem_world::ChemicalPuddle::from_solution(solution, None),
+                );
+            } else {
+                app.world_mut().entity_mut(target).insert(FloorResidue {
+                    kind: if kind == 1 {
+                        ResidueKind::BurnMark
+                    } else {
+                        ResidueKind::BlobGoo
+                    },
+                    radius: 0.7,
+                });
+            }
+            let start = app.world().get::<Transform>(janitor).unwrap().translation;
+            for _ in 0..180 {
+                tick(&mut app, 0.1);
+                if app.world().get_entity(target).is_err() {
+                    break;
+                }
+            }
+            assert!(
+                app.world().get_entity(target).is_err(),
+                "target kind {kind} was not cleaned: profile {:?}, action {:?}, jobs {:?}, outcomes {:?}",
+                app.world().get::<super::super::jobs::NpcJobProfile>(janitor),
+                app.world().get::<super::super::CurrentAction>(janitor),
+                app.world().resource::<super::super::jobs::JobBoard>().iter().collect::<Vec<_>>(),
+                app.world().resource::<super::super::UtilityConsequenceLedger>().entries(janitor).collect::<Vec<_>>()
+            );
+            assert!(
+                app.world()
+                    .get::<Transform>(janitor)
+                    .unwrap()
+                    .translation
+                    .distance(start)
+                    > 0.3
+            );
+            let world = app.world_mut();
+            assert_eq!(
+                world
+                    .query::<(&Container, &crate::containers::HeldBy)>()
+                    .iter(world)
+                    .filter(|(item, holder)| item.kind == ContainerKind::Mop && holder.0 == janitor)
+                    .count(),
+                1
+            );
+            assert!(world
+                .resource::<super::super::UtilityConsequenceLedger>()
+                .entries(janitor)
+                .any(|outcome| outcome.agent == janitor
+                    && outcome.key.action == super::super::UtilityActionId::PerformJob
+                    && outcome.result == super::super::ConsequenceResult::Applied));
+        }
+    }
+
+    #[test]
+    fn janitor_rechecks_physical_reach_before_removing_residue() {
+        use super::super::{
+            janitor::{FloorResidue, ResidueKind},
+            ActionPhase, CurrentAction,
+        };
+        let (mut app, janitor) = sanitation_station();
+        let target = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(sanitation_point() - Vec3::Y * 0.9),
+                FloorResidue {
+                    kind: ResidueKind::BlobGoo,
+                    radius: 0.7,
+                },
+            ))
+            .id();
+        let mut performing = false;
+        for _ in 0..100 {
+            tick(&mut app, 0.1);
+            if app
+                .world()
+                .get::<CurrentAction>(janitor)
+                .is_some_and(|action| {
+                    action.phase == ActionPhase::Performing
+                        && action.target == Some(super::super::ActionTarget::Entity(target))
+                })
+            {
+                performing = true;
+                break;
+            }
+        }
+        assert!(
+            performing,
+            "action {:?}, jobs {:?}",
+            app.world().get::<CurrentAction>(janitor),
+            app.world()
+                .resource::<super::super::jobs::JobBoard>()
+                .iter()
+                .collect::<Vec<_>>()
+        );
+        app.world_mut()
+            .get_mut::<Transform>(target)
+            .unwrap()
+            .translation += Vec3::X * 3.0;
+        for _ in 0..55 {
+            tick(&mut app, 0.1);
+        }
+        assert!(app.world().get::<FloorResidue>(target).is_some());
+        assert!(app
+            .world()
+            .resource::<super::super::UtilityConsequenceLedger>()
+            .entries(janitor)
+            .any(|outcome| outcome.agent == janitor
+                && outcome.result
+                    == super::super::ConsequenceResult::Prevented(
+                        super::super::ConsequenceFailure::OutOfReach
+                    )));
+    }
+
+    #[test]
+    fn reporting_the_janitor_revokes_an_outstanding_sabotage_authorization() {
+        let (mut app, janitor) = sanitation_station();
+        tick(&mut app, 0.1);
+        app.insert_resource(crate::social::SocialState {
+            resident_antagonist: Some(crate::social::ResidentAntagonist::MalikSaboteur),
+            antagonist_resolution: crate::social::AntagonistResolution::Reported,
+            ..default()
+        });
+        arm(&mut app, janitor, 12, 0.1);
+        tick(&mut app, 0.1);
+        assert!(app.world().get::<TamperAuthorization>(janitor).is_none());
+        assert!(
+            app.world()
+                .get::<super::super::jobs::NpcJobProfile>(janitor)
+                .is_some(),
+            "legitimate Service work remains available"
+        );
+    }
+
+    #[test]
+    fn janitor_leaves_burning_spills_and_vetoes_a_new_fire_during_cleanup() {
+        use super::super::{janitor::CLEAN_FLOOR_KIND, ActionPhase, CurrentAction};
+        let (mut app, janitor) = sanitation_station();
+        let reagent = app.world().resource::<ChemDb>().reagent("oil");
+        let mut solution = chem_sim::Solution::unbounded();
+        let _ = solution.add(reagent, chem_sim::Units::whole(30));
+        let mut puddle = crate::chem_world::ChemicalPuddle::from_solution(solution, None);
+        puddle.ignited = true;
+        let target = app
+            .world_mut()
+            .spawn((
+                puddle,
+                Transform::from_translation(sanitation_point() - Vec3::Y * 0.9),
+            ))
+            .id();
+        tick(&mut app, 0.1);
+        assert!(!app
+            .world()
+            .resource::<super::super::jobs::JobBoard>()
+            .iter()
+            .any(|job| job.kind == CLEAN_FLOOR_KIND));
+        app.world_mut()
+            .get_mut::<crate::chem_world::ChemicalPuddle>(target)
+            .unwrap()
+            .ignited = false;
+        let mut performing = false;
+        for _ in 0..120 {
+            tick(&mut app, 0.1);
+            if app
+                .world()
+                .get::<CurrentAction>(janitor)
+                .is_some_and(|action| {
+                    action.phase == ActionPhase::Performing
+                        && action.target == Some(super::super::ActionTarget::Entity(target))
+                })
+            {
+                performing = true;
+                break;
+            }
+        }
+        assert!(performing);
+        app.world_mut()
+            .get_mut::<crate::chem_world::ChemicalPuddle>(target)
+            .unwrap()
+            .ignited = true;
+        for _ in 0..55 {
+            tick(&mut app, 0.1);
+        }
+        assert!(
+            app.world()
+                .get::<crate::chem_world::ChemicalPuddle>(target)
+                .unwrap()
+                .ignited
+        );
+        assert!(app
+            .world()
+            .resource::<super::super::UtilityConsequenceLedger>()
+            .entries(janitor)
+            .any(|outcome| outcome.result
+                == super::super::ConsequenceResult::Prevented(
+                    super::super::ConsequenceFailure::InvalidTarget
+                )));
+    }
+
     /// A bench spot in that same room. Room identity matters: `can_see` refuses
     /// across rooms, and the bay is only six metres wide.
     fn on_the_bench() -> Vec3 {
@@ -328,7 +595,15 @@ mod tests {
         tick(&mut app, 0.05);
 
         let before = volume(&app, beaker);
-        assert!(crate::utility_ai::complete_offered_tampering(&mut app, boyle));
+        // A completed lifecycle implies arrival. This fixture bypasses travel,
+        // so arrange actual handling reach before publishing its completion.
+        app.world_mut()
+            .get_mut::<Transform>(boyle)
+            .unwrap()
+            .translation = on_the_bench() + Vec3::new(-0.5, 0.9, 0.0);
+        assert!(crate::utility_ai::complete_offered_tampering(
+            &mut app, boyle
+        ));
         tick(&mut app, 0.016);
 
         assert!(
@@ -338,6 +613,193 @@ mod tests {
         assert!(
             app.world().get::<TamperAuthorization>(boyle).is_none(),
             "one authorization funds one act"
+        );
+    }
+
+    fn consequences(app: &App) -> Vec<crate::utility_ai::UtilityConsequenceResolved> {
+        let messages = app
+            .world()
+            .resource::<Messages<crate::utility_ai::UtilityConsequenceResolved>>();
+        let mut cursor = messages.get_cursor();
+        cursor.read(messages).copied().collect()
+    }
+
+    #[test]
+    fn moving_visible_glassware_out_of_reach_prevents_the_real_commit() {
+        use crate::utility_ai::{
+            ActionPhase, ConsequenceFailure, ConsequenceResult, CurrentAction,
+        };
+        let mut app = station();
+        let boyle = resident(
+            &mut app,
+            "Tech Boyle",
+            "Engineering",
+            on_the_bench() + Vec3::new(-0.2, 0.9, 0.0),
+        );
+        let beaker = loose_batch(&mut app, on_the_bench());
+        arm(&mut app, boyle, 6, 0.0);
+        tick(&mut app, 0.05);
+        let action = app.world().get::<CurrentAction>(boyle).unwrap();
+        assert_eq!(
+            action.key.action,
+            crate::utility_ai::UtilityActionId::TamperContainer
+        );
+        assert_eq!(action.phase, ActionPhase::Performing);
+        let before = volume(&app, beaker);
+        app.world_mut()
+            .get_mut::<Transform>(beaker)
+            .unwrap()
+            .translation += Vec3::new(-3.0, 0.0, 0.0);
+        assert!(
+            crate::utility_ai::can_see(
+                app.world().get::<Transform>(boyle).unwrap().translation,
+                app.world().get::<Transform>(beaker).unwrap().translation,
+                app.world().resource::<WalkableAreas>(),
+                &[],
+                crate::utility_ai::SIGHT_RANGE,
+            ),
+            "the moved target must still be visible: this is a reach regression"
+        );
+        tick(&mut app, 5.0);
+        assert_eq!(volume(&app, beaker), before);
+        assert_eq!(
+            app.world()
+                .get::<TamperAuthorization>(boyle)
+                .unwrap()
+                .allotment,
+            chem_sim::Units::whole(6)
+        );
+        let outcomes = consequences(&app);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(
+            outcomes[0].result,
+            ConsequenceResult::Prevented(ConsequenceFailure::OutOfReach)
+        );
+        assert_eq!(
+            app.world()
+                .resource::<crate::utility_ai::ReservationBook>()
+                .active_claim_count(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_real_completed_interval_acknowledges_the_committed_effect() {
+        let mut app = station();
+        let boyle = resident(
+            &mut app,
+            "Tech Boyle",
+            "Engineering",
+            on_the_bench() + Vec3::new(-0.2, 0.9, 0.0),
+        );
+        let beaker = loose_batch(&mut app, on_the_bench());
+        arm(&mut app, boyle, 6, 0.0);
+        tick(&mut app, 0.05);
+        let before = volume(&app, beaker);
+        tick(&mut app, 5.0);
+        assert_eq!(volume(&app, beaker), before + chem_sim::Units::whole(6));
+        assert!(app.world().get::<TamperAuthorization>(boyle).is_none());
+        let outcomes = consequences(&app);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(
+            outcomes[0].result,
+            crate::utility_ai::ConsequenceResult::Applied
+        );
+        assert_eq!(
+            app.world()
+                .resource::<crate::utility_ai::ReservationBook>()
+                .active_claim_count(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_watcher_arriving_during_real_work_gets_a_prevented_outcome() {
+        let mut app = station();
+        let boyle = resident(
+            &mut app,
+            "Tech Boyle",
+            "Engineering",
+            on_the_bench() + Vec3::new(-0.2, 0.9, 0.0),
+        );
+        let beaker = loose_batch(&mut app, on_the_bench());
+        arm(&mut app, boyle, 6, 0.0);
+        tick(&mut app, 0.05);
+        let before = volume(&app, beaker);
+        resident(&mut app, "Dr. Vance", "Medical", beside_the_bench());
+        tick(&mut app, 5.0);
+        assert_eq!(volume(&app, beaker), before);
+        assert_eq!(
+            consequences(&app)[0].result,
+            crate::utility_ai::ConsequenceResult::Prevented(
+                crate::utility_ai::ConsequenceFailure::Observed
+            )
+        );
+    }
+
+    #[test]
+    fn a_partial_transfer_is_acknowledged_once_and_duplicate_execution_cannot_spend_again() {
+        use crate::utility_ai::{
+            ConsequenceResult, UtilityActionResolved, UtilityConsequenceLedger,
+        };
+        let mut app = station();
+        let boyle = resident(
+            &mut app,
+            "Tech Boyle",
+            "Engineering",
+            on_the_bench() + Vec3::new(-0.2, 0.9, 0.0),
+        );
+        let beaker = loose_batch(&mut app, on_the_bench());
+        let spill = app
+            .world_mut()
+            .get_mut::<Container>(beaker)
+            .unwrap()
+            .solution
+            .set_max_volume(chem_sim::Units::whole(32));
+        assert_eq!(spill, chem_sim::Units::ZERO);
+        arm(&mut app, boyle, 6, 0.0);
+        tick(&mut app, 0.05);
+        tick(&mut app, 5.0);
+        let outcome = consequences(&app)[0];
+        assert_eq!(outcome.result, ConsequenceResult::Partial);
+        assert_eq!(volume(&app, beaker), chem_sim::Units::whole(32));
+        assert_eq!(
+            app.world()
+                .get::<TamperAuthorization>(boyle)
+                .unwrap()
+                .allotment,
+            chem_sim::Units::whole(4)
+        );
+        // Make space through the real solution API, then replay the old
+        // completion. This must not turn its leftover allotment into a new act.
+        let reagent = app.world().resource::<ChemDb>().reagent("kelotane");
+        app.world_mut()
+            .get_mut::<Container>(beaker)
+            .unwrap()
+            .solution
+            .remove(reagent, chem_sim::Units::whole(6));
+        let before = volume(&app, beaker);
+        app.world_mut().write_message(UtilityActionResolved {
+            agent: outcome.agent,
+            key: outcome.key,
+            claim: outcome.claim,
+            result: crate::utility_ai::ActionResult::Completed,
+        });
+        tick(&mut app, 0.05);
+        assert_eq!(volume(&app, beaker), before);
+        assert_eq!(
+            app.world()
+                .get::<TamperAuthorization>(boyle)
+                .unwrap()
+                .allotment,
+            chem_sim::Units::whole(4)
+        );
+        assert_eq!(
+            app.world()
+                .resource::<UtilityConsequenceLedger>()
+                .entries(boyle)
+                .count(),
+            1
         );
     }
 
@@ -515,12 +977,7 @@ mod tests {
         let mut destination = chem_sim::Solution::new(chem_sim::Units::whole(10));
         let _ = destination.add(reagent, chem_sim::Units::whole(8));
 
-        let landed = custody.spend(
-            holder,
-            reagent,
-            chem_sim::Units::whole(8),
-            &mut destination,
-        );
+        let landed = custody.spend(holder, reagent, chem_sim::Units::whole(8), &mut destination);
 
         assert_eq!(
             landed,
