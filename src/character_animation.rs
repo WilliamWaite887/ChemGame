@@ -910,7 +910,11 @@ impl ReactionSelection {
         dt: f32,
     ) -> CharacterAnimation {
         use CharacterAnimation::*;
-        if context.collapsed || blood.incapacitated() || blood.appears_dead() {
+        if context.collapsed
+            || blood.incapacitated()
+            || blood.knocked_down()
+            || blood.appears_dead()
+        {
             *self = Self::default();
             return Collapsed;
         }

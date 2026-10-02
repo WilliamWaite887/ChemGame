@@ -61,17 +61,79 @@ pub(super) fn connected(
         })
 }
 
+/// Kelvin per second a fire of intensity 1 pours into a spill it touches.
+/// Thermite (750K) beside an ordinary fire takes about two seconds to catch,
+/// which reads as a fuse rather than an instant flash.
+const FIRE_HEATING: f32 = 220.0;
+/// Fraction of the gap to room temperature a spill closes each second.
+const SPILL_COOLING: f32 = 0.05;
+const MAX_SPILL_TEMPERATURE: f32 = 2000.0;
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn react_puddles(
     mut commands: Commands,
     db: Res<ChemDb>,
     time: Res<Time>,
     mut clocks: Local<HashMap<Entity, f32>>,
     mut puddles: Query<(Entity, &Transform, &mut ChemicalPuddle)>,
+    solids: Query<(Entity, &Transform, &crate::lab::Solid)>,
     mut reports: MessageWriter<crate::machines::ReactionsFired>,
 ) {
     clocks.retain(|entity, _| puddles.contains(*entity));
+    // Heat is the one way spills light each other: a fire warms whatever it
+    // touches, and each chemical's own fuel, detonation or recipe gate decides
+    // what that warmth means.
+    let fires: Vec<(Entity, Vec3, f32, f32)> = puddles
+        .iter()
+        .filter(|(_, _, puddle)| puddle.ignited)
+        .map(|(entity, transform, puddle)| {
+            (entity, transform.translation, puddle.radius, puddle.ignition_intensity.max(0.75))
+        })
+        .collect();
+    // Cold crosses the same boundary: a cryogenic spill draws the heat out of
+    // whatever it touches, which is how a wet floor beside one turns to ice.
+    let colds: Vec<(Entity, Vec3, f32, f32)> = puddles
+        .iter()
+        .filter(|(_, _, puddle)| puddle.chill_intensity > 0.0)
+        .map(|(entity, transform, puddle)| {
+            (entity, transform.translation, puddle.radius, puddle.solution.temperature.0)
+        })
+        .collect();
+    let elapsed = time.delta_secs();
     for (entity, transform, mut stored) in &mut puddles {
         let mut puddle = stored.clone();
+        if !puddle.ignited {
+            let heating: f32 = fires
+                .iter()
+                .filter(|(source, position, radius, _)| {
+                    touching(*position, *radius, transform.translation, puddle.radius)
+                        && connected(*position, transform.translation, &solids, *source, entity)
+                })
+                .map(|(.., intensity)| intensity * FIRE_HEATING)
+                .sum();
+            let coldest = colds
+                .iter()
+                .filter(|(source, position, radius, _)| {
+                    *source != entity
+                        && touching(*position, *radius, transform.translation, puddle.radius)
+                        && connected(*position, transform.translation, &solids, *source, entity)
+                })
+                .map(|(.., kelvin)| *kelvin)
+                .fold(f32::INFINITY, f32::min);
+            let temperature = &mut puddle.solution.temperature;
+            *temperature = if heating <= 0.0 && coldest < temperature.0 {
+                chem_sim::thermal::approach(*temperature, chem_sim::Kelvin(coldest), 0.6, elapsed)
+            } else if heating > 0.0 {
+                chem_sim::Kelvin((temperature.0 + heating * elapsed).min(MAX_SPILL_TEMPERATURE))
+            } else {
+                chem_sim::thermal::approach(
+                    *temperature,
+                    chem_sim::Kelvin::AMBIENT,
+                    SPILL_COOLING,
+                    elapsed,
+                )
+            };
+        }
         let dt = clocks.entry(entity).or_default();
         *dt = (*dt + time.delta_secs()).min(2.0);
         let before = puddle.solution.clone();
@@ -90,13 +152,18 @@ pub(super) fn react_puddles(
                 None,
                 &mut environment,
             );
-            if report
+            let burn: f32 = report
                 .effects
                 .iter()
-                .any(|e| matches!(e, chem_sim::ReactionEffect::Burn(p) if *p > 0.0))
-            {
+                .filter_map(|e| match e {
+                    chem_sim::ReactionEffect::Burn(p) if *p > 0.0 => Some(*p),
+                    _ => None,
+                })
+                .sum();
+            if burn > 0.0 {
+                // A fire is as fierce as the energy it is releasing.
                 puddle.ignited = true;
-                puddle.ignition_intensity = 0.75;
+                puddle.ignition_intensity = (burn * 4.0).clamp(0.75, 4.0);
             }
             if let Some(mut message) = crate::machines::ReactionsFired::from_report(entity, &report)
             {
@@ -143,6 +210,7 @@ pub(super) fn react_puddles(
         }
         if !has(|e| matches!(e, WorldEffect::Slippery { .. })) {
             puddle.slippery = 0.0;
+            puddle.slip_strength = 0.0;
         }
         if !has(|e| matches!(e, WorldEffect::Chill { .. })) {
             puddle.chill_intensity = 0.0;

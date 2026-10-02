@@ -128,18 +128,20 @@ pub enum ContainerKind {
     /// The cheap sibling of [`Self::PressureSprayer`]: same cone, weaker
     /// per-target dose (see [`Self::application_dose`]).
     WaterGun,
+    /// Clears floor spills a swipe at a time. Holds nothing and never fills.
+    Mop,
 }
 
 impl ContainerKind {
     /// Ordered wire schema. Container variants are append-only because serde's
     /// binary representation uses their discriminants in multiplayer.
-    pub const NETWORK_SCHEMA: &'static str = "Beaker|LargeBeaker|Bottle|Pill|Syringe|ChemicalCharge5|ChemicalCharge10|ChemicalCharge20|SprayBottle|Patch|PhPaper|PhPaperStrongAcid|PhPaperAcid|PhPaperNeutral|PhPaperBase|PhPaperStrongBase|SmokeProjector|SyringeGun|PressureSprayer|WaterGun";
+    pub const NETWORK_SCHEMA: &'static str = "Beaker|LargeBeaker|Bottle|Pill|Syringe|ChemicalCharge5|ChemicalCharge10|ChemicalCharge20|SprayBottle|Patch|PhPaper|PhPaperStrongAcid|PhPaperAcid|PhPaperNeutral|PhPaperBase|PhPaperStrongBase|SmokeProjector|SyringeGun|PressureSprayer|WaterGun|Mop";
 
     /// Every variant, in no particular order. Unlike [`Self::NETWORK_SCHEMA`]
     /// this is not wire-sensitive — it only drives which label textures
     /// `load_container_assets` loads up front — so nothing stops it being
     /// reordered or extended freely.
-    pub const ALL: [ContainerKind; 20] = [
+    pub const ALL: [ContainerKind; 21] = [
         ContainerKind::Beaker,
         ContainerKind::LargeBeaker,
         ContainerKind::Bottle,
@@ -160,6 +162,7 @@ impl ContainerKind {
         ContainerKind::SyringeGun,
         ContainerKind::PressureSprayer,
         ContainerKind::WaterGun,
+        ContainerKind::Mop,
     ];
 
     pub fn capacity(self) -> Units {
@@ -179,6 +182,8 @@ impl ContainerKind {
             // shots before a trip back to refill.
             ContainerKind::PressureSprayer => Units::whole(45),
             ContainerKind::WaterGun => Units::whole(45),
+            // Never holds anything; see `body::handle_apply_held`.
+            ContainerKind::Mop => Units::ZERO,
             ContainerKind::Patch => Units::whole(10),
             ContainerKind::PhPaper
             | ContainerKind::PhPaperStrongAcid
@@ -212,6 +217,7 @@ impl ContainerKind {
             ContainerKind::SyringeGun => "Syringe Gun",
             ContainerKind::PressureSprayer => "Pressure Sprayer",
             ContainerKind::WaterGun => "Water Gun",
+            ContainerKind::Mop => "Mop",
         }
     }
 
@@ -242,6 +248,9 @@ impl ContainerKind {
             ContainerKind::SyringeGun => "textures/items/syringe_gun.png",
             ContainerKind::PressureSprayer => "textures/items/pressure_sprayer.png",
             ContainerKind::WaterGun => "textures/items/water_gun.png",
+            // Drawn from plain shapes in `dress_containers`; this texture is
+            // only loaded because every kind gets a material.
+            ContainerKind::Mop => "textures/items/bottle.png",
         }
     }
 
@@ -268,6 +277,7 @@ impl ContainerKind {
             ContainerKind::SyringeGun => (0.02, 0.16),
             ContainerKind::PressureSprayer => (0.05, 0.20),
             ContainerKind::WaterGun => (0.045, 0.14),
+            ContainerKind::Mop => (0.06, 0.8),
         }
     }
 
@@ -849,7 +859,9 @@ pub(crate) fn dress_containers(
                 ChildOf(entity),
             ))
             .id();
-        if let Some(scene) = assets.scenes.get(&kind) {
+        if kind == ContainerKind::Mop {
+            dress_mop(&mut commands, visual, &mut meshes, &mut materials, height);
+        } else if let Some(scene) = assets.scenes.get(&kind) {
             commands
                 .entity(visual)
                 .insert(WorldAssetRoot(scene.clone()));
@@ -888,6 +900,41 @@ pub(crate) fn dress_containers(
             ChildOf(visual),
         ));
     }
+}
+
+/// A mop: a steel pole and a ragged head at its foot, centred on the item so
+/// it stands on a bench and hangs from a hand like any other container.
+fn dress_mop(
+    commands: &mut Commands,
+    visual: Entity,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    height: f32,
+) {
+    let pole = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.55, 0.58, 0.62),
+        metallic: 0.6,
+        perceptual_roughness: 0.4,
+        ..default()
+    });
+    let head = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.82, 0.80, 0.70),
+        perceptual_roughness: 1.0,
+        reflectance: 0.1,
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(meshes.add(Cylinder::new(0.012, height))),
+        MeshMaterial3d(pole),
+        Transform::default(),
+        ChildOf(visual),
+    ));
+    commands.spawn((
+        Mesh3d(meshes.add(Cylinder::new(0.06, 0.12))),
+        MeshMaterial3d(head),
+        Transform::from_xyz(0.0, -height * 0.5 + 0.06, 0.0),
+        ChildOf(visual),
+    ));
 }
 
 fn spawn_starting_glassware(
@@ -936,6 +983,13 @@ fn spawn_starting_glassware(
             Vec3::new(x, bench_top, -1.2),
         );
     }
+    // Spills are part of the job, so the lab owns a mop.
+    let (_, mop_height) = ContainerKind::Mop.dimensions();
+    spawn_container(
+        &mut commands,
+        ContainerKind::Mop,
+        Vec3::new(0.25, bench_top + mop_height * 0.5, -1.2),
+    );
 }
 
 /// A chemist wants to put down whatever they are carrying.

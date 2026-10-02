@@ -868,7 +868,7 @@ fn mouse_look(
     for (mut look, mode, body, blood) in &mut players {
         if !mode.is_roaming()
             || body.is_some_and(|body| body.0.collapsed)
-            || blood.is_some_and(|blood| blood.0.incapacitated())
+            || blood.is_some_and(|blood| blood.0.incapacitated() || blood.0.knocked_down())
         {
             continue;
         }
@@ -1181,7 +1181,8 @@ pub(crate) fn follow_chemist(
             &mut camera,
             look,
             body.is_some_and(|body| body.0.collapsed),
-            blood.is_some_and(|blood| blood.0.incapacitated()),
+            // A slip falls and gets back up exactly like waking from sedation.
+            blood.is_some_and(|blood| blood.0.incapacitated() || blood.0.knocked_down()),
             time.delta_secs(),
         );
     }

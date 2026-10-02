@@ -162,7 +162,6 @@ impl Plugin for StagecraftPlugin {
             .add_systems(
                 Update,
                 (
-                    receive_blasts,
                     machine_cues,
                     tag_hand_anchors,
                     dress_charge_lamps,
@@ -489,50 +488,6 @@ fn fizz_agitated_batches(
         commands.entity(bubble).insert(ChildOf(glass));
     }
 }
-fn receive_blasts(
-    mut commands: Commands,
-    mut cues: MessageReader<BlastCue>,
-    assets: Res<EffectAssets>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    parts: Query<(), With<EffectPart>>,
-) {
-    let mut budget = 160usize.saturating_sub(parts.iter().count());
-    for cue in cues.read() {
-        if !cue.position.is_finite() || !cue.power.is_finite() || cue.power <= 0.0 || budget < 14 {
-            continue;
-        }
-        budget -= 14;
-        let radius = chem_sim::body::blast_radius(cue.power).clamp(0.15, 8.0);
-        part(
-            &mut commands,
-            &assets,
-            &mut materials,
-            cue.position,
-            Color::srgb(1.0, 0.78, 0.36),
-            0.20,
-            0.05,
-            radius * 0.45,
-            Vec3::ZERO,
-            0.9,
-        );
-        for i in 0..12 {
-            let angle = i as f32 * std::f32::consts::TAU / 12.0;
-            let direction = Vec3::new(angle.cos(), 0.25 + (i % 3) as f32 * 0.10, angle.sin());
-            part(
-                &mut commands,
-                &assets,
-                &mut materials,
-                cue.position,
-                Color::srgb(0.25, 0.28, 0.30),
-                1.8 + (i % 3) as f32 * 0.25,
-                0.05,
-                radius * 0.20,
-                direction * radius * 0.32,
-                0.42,
-            );
-        }
-    }
-}
 fn machine_cues(
     mut commands: Commands,
     mut cues: MessageReader<WorldSfx>,
@@ -756,7 +711,6 @@ mod tests {
                 (
                     receive_actions,
                     expire_performances,
-                    receive_blasts,
                     animate_items,
                     animate_effects,
                 )
@@ -864,34 +818,6 @@ mod tests {
             .advance_by(std::time::Duration::from_secs_f32(2.0));
         app.update();
         assert!(app.world().get::<Performance>(actor).is_none());
-    }
-    #[test]
-    fn blast_effects_are_bounded_and_expire() {
-        let mut app = app();
-        for _ in 0..100 {
-            app.world_mut().write_message(BlastCue {
-                position: Vec3::ZERO,
-                power: 10.0,
-            });
-        }
-        app.update();
-        let count = app
-            .world_mut()
-            .query::<&EffectPart>()
-            .iter(app.world())
-            .count();
-        assert!(count > 0 && count <= 160);
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(std::time::Duration::from_secs(5));
-        app.update();
-        assert_eq!(
-            app.world_mut()
-                .query::<&EffectPart>()
-                .iter(app.world())
-                .count(),
-            0
-        );
     }
     #[test]
     fn presentation_relay_preserves_the_validated_actor_and_target() {

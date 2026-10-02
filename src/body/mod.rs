@@ -99,6 +99,7 @@ impl Plugin for BodyPlugin {
                         run_metabolism,
                         forward_body_reactions.before(crate::hazards::ReactionHazards),
                         handle_chemical_incapacitation,
+                        drop_items_when_knocked_down,
                         handle_collapse,
                         run_medbay_retrieval.run_if(crate::session::career_session),
                     )
@@ -323,7 +324,11 @@ fn handle_apply_held(
     // player holding" has two answers, and the request names which one.
     held: Query<(Entity, &crate::containers::InventorySlot)>,
     mut containers: Query<&mut Container>,
-    chemist_bodies: Query<(), With<Chemist>>,
+    // Paired only because this system is at Bevy's parameter limit.
+    (chemist_bodies, mut puddles): (
+        Query<(), With<Chemist>>,
+        Query<(Entity, &Transform, &mut crate::chem_world::ChemicalPuddle)>,
+    ),
     test_subjects: Query<(), With<crate::character_lab::TestSubject>>,
     orders: Query<(
         &crate::orders::Order,
@@ -425,6 +430,34 @@ fn handle_apply_held(
             commands
                 .entity(held_entity)
                 .insert(crate::interaction::Interactable::new(reading.label()));
+            continue;
+        }
+
+        // A mop clears the nearest spill under it, a swipe at a time. It
+        // holds nothing and never fills up: the spill is simply gone.
+        if kind == ContainerKind::Mop {
+            let Some(point) = request.point.filter(|_| request.target.is_none()) else {
+                continue;
+            };
+            let nearest = puddles
+                .iter()
+                .filter(|(_, at, spill)| {
+                    (at.translation.y - point.y).abs() < 0.5
+                        && Vec2::new(at.translation.x - point.x, at.translation.z - point.z)
+                            .length()
+                            <= spill.radius + 0.25
+                })
+                .min_by(|(_, a, _), (_, b, _)| {
+                    a.translation
+                        .distance(point)
+                        .total_cmp(&b.translation.distance(point))
+                })
+                .map(|(entity, ..)| entity);
+            let Some(Ok((_, _, mut spill))) = nearest.map(|spill| puddles.get_mut(spill)) else {
+                continue;
+            };
+            let _ = spill.solution.take(HAND_TRANSFER);
+            emit_world_sfx(&mut sounds, Sfx::Splash, point);
             continue;
         }
 
@@ -994,6 +1027,44 @@ pub(crate) fn forward_body_reactions(
 #[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct MedbayRetrieval(pub f32);
 
+/// Whatever `holder` is carrying lands on the floor just ahead of them.
+/// Shared by passing out and by slipping.
+pub(crate) fn drop_held_items(
+    commands: &mut Commands,
+    holder: Entity,
+    transform: &Transform,
+    held: &Query<(Entity, &HeldBy)>,
+) {
+    for (container, held_by) in held {
+        if held_by.0 != holder {
+            continue;
+        }
+        let ahead = transform.translation + transform.forward() * 0.4;
+        commands
+            .entity(container)
+            .remove::<HeldBy>()
+            .remove::<InventorySlot>()
+            .insert(Transform::from_xyz(ahead.x, 0.08, ahead.z));
+    }
+}
+
+/// Going down, from a slip, a blast or a jolt of current, means letting go of
+/// whatever you were holding. Once per fall.
+pub(crate) fn drop_items_when_knocked_down(
+    mut commands: Commands,
+    bodies: Query<(Entity, &Transform, &Bloodstream), Changed<Bloodstream>>,
+    held: Query<(Entity, &HeldBy)>,
+    mut down: Local<std::collections::HashSet<Entity>>,
+) {
+    for (entity, transform, blood) in &bodies {
+        if !blood.0.knocked_down() {
+            down.remove(&entity);
+        } else if down.insert(entity) {
+            drop_held_items(&mut commands, entity, transform, &held);
+        }
+    }
+}
+
 /// Edge marker for status-driven incapacity. Unlike damage collapse this does
 /// not summon Medical or penalize the shift; it exists so the server performs
 /// the one-time drop/claim release when sedation crosses its threshold.
@@ -1033,17 +1104,7 @@ fn handle_chemical_incapacitation(
         if body.0.collapsed {
             continue;
         }
-        for (container, holder) in &held {
-            if holder.0 != player {
-                continue;
-            }
-            let ahead = transform.translation + transform.forward() * 0.4;
-            commands
-                .entity(container)
-                .remove::<HeldBy>()
-                .remove::<InventorySlot>()
-                .insert(Transform::from_xyz(ahead.x, 0.08, ahead.z));
-        }
+        drop_held_items(&mut commands, player, transform, &held);
         if let Ok(mut mode) = modes.get_mut(player) {
             crate::interaction::release_claim(player, &mut mode, &mut machines);
         }
@@ -1981,6 +2042,58 @@ mod tests {
             .iter(app.world())
             .count();
         assert_eq!(puddles, 1);
+    }
+
+    #[test]
+    fn a_mop_clears_a_spill_freely_and_never_pours() {
+        let mut app = test_app();
+        let (_, mop) = chemist_holding(&mut app, ContainerKind::Mop, "water", 0);
+        let db = app.world().resource::<ChemDb>();
+        let oil = db.reagent("oil");
+        let mut spilled = chem_sim::Solution::unbounded();
+        let _ = spilled.add(oil, Units::whole(45));
+        let spill = app
+            .world_mut()
+            .spawn((
+                crate::chem_world::ChemicalPuddle::from_solution(spilled, None),
+                Transform::from_xyz(1.0, 0.0, 0.0),
+            ))
+            .id();
+        let swipe = || FromClient {
+            client_id: ClientId::Server,
+            message: ApplyHeldRequested {
+                hand: Hand::Right,
+                target: None,
+                point: Some(Vec3::new(1.1, 0.0, 0.0)),
+            },
+        };
+        let left = |app: &App| {
+            app.world()
+                .get::<crate::chem_world::ChemicalPuddle>(spill)
+                .unwrap()
+                .solution
+                .volume_of(oil)
+        };
+
+        app.world_mut().write_message(swipe());
+        app.update();
+        assert_eq!(left(&app), Units::whole(35));
+
+        // No capacity: it keeps going until the floor is clean.
+        for _ in 0..4 {
+            app.world_mut().write_message(swipe());
+            app.update();
+        }
+        assert_eq!(left(&app), Units::ZERO);
+        assert!(contents_of(&app, mop).is_empty(), "the mop holds nothing");
+        assert_eq!(
+            app.world_mut()
+                .query::<&crate::chem_world::ChemicalPuddle>()
+                .iter(app.world())
+                .count(),
+            1,
+            "a mop never leaves a spill of its own"
+        );
     }
 
     #[test]

@@ -28,6 +28,7 @@ use crate::settings::Settings;
 use crate::AppState;
 
 mod chem_particles;
+pub(crate) use chem_particles::FxOnly;
 
 pub struct FxPlugin;
 
@@ -350,6 +351,7 @@ fn status_color(kind: StatusKind) -> Color {
         StatusKind::Obscured => Color::srgb(0.18, 0.07, 0.30),
         StatusKind::Muted => Color::srgb(0.72, 0.78, 0.82),
         StatusKind::Pacified => Color::srgb(0.58, 0.78, 0.72),
+        StatusKind::KnockedDown => Color::srgb(0.86, 0.86, 0.90),
     }
 }
 
@@ -873,7 +875,7 @@ fn animate_test_subject(
             continue;
         };
         let (mut offset, mut roll) = gait_offset(&blood.0, t, symptom.and_then(|s| s.0));
-        if blood.0.incapacitated() || blood.0.appears_dead() {
+        if blood.0.incapacitated() || blood.0.knocked_down() || blood.0.appears_dead() {
             // The imported rig owns its authored collapsed pose. Primitive
             // characters still use gait_offset's whole-body fall, but layering
             // that over the rig would rotate and lower this subject twice.

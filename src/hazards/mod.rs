@@ -473,6 +473,9 @@ struct HazardMessages<'w> {
     electrical: MessageWriter<'w, ElectricalPulse>,
 }
 
+/// Share of a blast's reach, from the centre, that knocks people down.
+const BLAST_KNOCKDOWN_SHARE: f32 = 0.6;
+
 fn pulse_radius(power: f32) -> f32 {
     (1.5 + power.sqrt() * 1.25).clamp(1.5, 8.0)
 }
@@ -557,7 +560,52 @@ fn container_context(
 struct ReactionSolutions<'w, 's> {
     containers: Query<'w, 's, &'static mut Container>,
     buffers: Query<'w, 's, &'static mut crate::machines::Buffer>,
-    puddles: Query<'w, 's, &'static mut crate::chem_world::ChemicalPuddle>,
+    puddles: Query<'w, 's, (Entity, &'static mut crate::chem_world::ChemicalPuddle)>,
+    solids: Query<'w, 's, (&'static Transform, &'static crate::lab::Solid)>,
+}
+
+/// How many spills an exploding vessel's leftovers land as, at most.
+const SPRAY_SPLATS: usize = 6;
+
+/// Flings what was left in an exploded vessel out across the floor as several
+/// spills, so a beaker of acid or fuel that goes off leaves its contents
+/// behind. A splat that would cross a wall lands short instead.
+fn spray_contents(
+    commands: &mut Commands,
+    mut contents: Solution,
+    origin: Vec3,
+    reach: f32,
+    owner: Option<Entity>,
+    solids: &Query<(&Transform, &crate::lab::Solid)>,
+) {
+    let total = contents.total_volume();
+    if !total.is_positive() {
+        return;
+    }
+    let splats = ((total.as_f32() / 8.0).ceil() as usize).clamp(2, SPRAY_SPLATS);
+    let share = Units::from_f64(total.as_f64() / splats as f64);
+    for index in 0..splats {
+        let portion = if index + 1 == splats {
+            contents.split(contents.total_volume())
+        } else {
+            contents.split(share)
+        };
+        // Deterministic spread: evenly round the blast, alternating near and far.
+        let angle = index as f32 / splats as f32 * std::f32::consts::TAU + 0.4;
+        let throw = reach * if index % 2 == 0 { 0.25 } else { 0.5 };
+        let mut target = origin + Vec3::new(angle.cos(), 0.0, angle.sin()) * throw;
+        if solids.iter().any(|(transform, solid)| {
+            crate::interaction::authority_segment_blocked(
+                origin,
+                target,
+                transform.translation,
+                solid.half_extents,
+            )
+        }) {
+            target = origin + (target - origin).normalize_or_zero() * 0.3;
+        }
+        crate::chem_world::spawn_puddle(commands, portion, target, owner);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -679,7 +727,7 @@ fn spawn_hazards(
                 container.mutate(&db, |s| s.split(SMOKE_PAYLOAD)).0
             } else if let Ok(mut buffer) = solutions.buffers.get_mut(report.container) {
                 buffer.0.split(SMOKE_PAYLOAD)
-            } else if let Ok(mut puddle) = solutions.puddles.get_mut(report.container) {
+            } else if let Ok((_, mut puddle)) = solutions.puddles.get_mut(report.container) {
                 puddle.solution.split(SMOKE_PAYLOAD)
             } else if let Ok((_, _, Some(mut blood), _)) = bodies.get_mut(report.container) {
                 match kind {
@@ -723,18 +771,41 @@ fn spawn_hazards(
                     sounds.write(EmitWorldSfx::new(Sfx::HazardExplosion, origin));
                 }
             }
+            let reach = blast_radius(power);
             // Glassware is destroyed; a fixed machine loses only its batch.
+            // Either way what was left in it is flung across the floor.
             if kind == ReactionSource::Buffer && power >= 1.0 {
                 if let Ok(mut buffer) = solutions.buffers.get_mut(report.container) {
-                    buffer.0.clear();
+                    let amount = buffer.0.total_volume();
+                    let leftovers = buffer.0.split(amount);
+                    spray_contents(
+                        &mut commands,
+                        leftovers,
+                        origin,
+                        reach,
+                        operator,
+                        &solutions.solids,
+                    );
                 }
             } else if kind == ReactionSource::Container && power >= 1.0 {
+                if let Ok(mut container) = solutions.containers.get_mut(report.container) {
+                    let leftovers = container
+                        .mutate(&db, |solution| solution.split(solution.total_volume()))
+                        .0;
+                    spray_contents(
+                        &mut commands,
+                        leftovers,
+                        origin,
+                        reach,
+                        operator,
+                        &solutions.solids,
+                    );
+                }
                 if let Ok(mut entity) = commands.get_entity(report.container) {
                     entity.despawn();
                 }
             }
 
-            let reach = blast_radius(power);
             for (entity, mut body, mut blood, chemist) in &mut bodies {
                 let Ok(transform) = transforms.get(entity) else {
                     continue;
@@ -750,6 +821,32 @@ fn spawn_hazards(
                     blood
                         .0
                         .reconcile_collapse(&mut body.0, previously_collapsed);
+                    // The inner part of a blast puts you on the floor.
+                    if distance < reach * BLAST_KNOCKDOWN_SHARE && power >= 0.5 {
+                        blood.0.add_status(
+                            chem_sim::StatusKind::KnockedDown,
+                            (0.8 + power * 0.5).min(3.0),
+                            1.0,
+                        );
+                    }
+                }
+                // ...and throws you away from it. Point blank (a beaker
+                // going off in your own hand) throws you backwards.
+                let mut away = transform.translation - origin;
+                away.y = 0.0;
+                let direction = if away.length() < 0.1 {
+                    let back = transform.back();
+                    Vec3::new(back.x, 0.0, back.z).normalize_or_zero()
+                } else {
+                    away.normalize()
+                };
+                let closeness = (1.0 - distance / reach).clamp(0.0, 1.0);
+                let travel = (0.6 + power.sqrt() * 0.8).min(3.5) * closeness;
+                if travel > 0.05 {
+                    messages.impulses.write(ChemicalImpulse {
+                        target: entity,
+                        displacement: direction * travel,
+                    });
                 }
                 if let Some(chemist) = chemist {
                     messages.felt.write(ToClients {
@@ -766,6 +863,17 @@ fn spawn_hazards(
             // The inner half of a blast breaches doors and explicitly
             // reactive scenery. Core machines are not in either query.
             let breach_radius = reach * 0.5;
+            // ...and flash-heats every spill it washes over, so a bang beside
+            // fuel or thermite lights it.
+            for (puddle_entity, mut puddle) in solutions.puddles.iter_mut() {
+                if transforms
+                    .get(puddle_entity)
+                    .is_ok_and(|t| t.translation.distance(origin) <= breach_radius)
+                {
+                    let temperature = &mut puddle.solution.temperature.0;
+                    *temperature = (*temperature + 400.0 * power.min(3.0)).min(2000.0);
+                }
+            }
             for (entity, transform) in &doors {
                 if transform.translation.distance(origin) <= breach_radius {
                     commands
@@ -1146,7 +1254,9 @@ fn build_smoke_visuals(
     for (entity, cloud, payload) in &new_clouds {
         let [r, g, b] = payload.0.color(&db.reagents);
         let material = materials.add(StandardMaterial {
-            base_color: Color::srgba(r, g, b, 0.28),
+            // Only a faint hint of the cloud's extent; the drifting puffs
+            // (`fx::chem_particles`) are what make it read as smoke.
+            base_color: Color::srgba(r, g, b, 0.10),
             alpha_mode: AlphaMode::Blend,
             unlit: true,
             ..default()
@@ -1655,6 +1765,37 @@ mod tests {
         assert!(hurt(near) > hurt(far), "closer should hurt more");
         assert!(hurt(far).is_positive());
         assert_eq!(hurt(clear), Units::ZERO, "and the blast has a limit");
+    }
+
+    #[test]
+    fn a_blast_throws_people_floors_the_closest_and_flings_its_contents() {
+        let mut app = test_app();
+        let beaker = beaker_at(&mut app, Vec3::ZERO, &[("oil", 40)]);
+        let near = chemist_at(&mut app, Vec3::new(1.0, 0.0, 0.0));
+        let clear = chemist_at(&mut app, Vec3::new(20.0, 0.0, 0.0));
+
+        report(&mut app, beaker, vec![ReactionEffect::Explosion(3.0)]);
+        app.update();
+
+        let at = |entity| app.world().get::<Transform>(entity).unwrap().translation;
+        assert!(at(near).x > 1.5, "thrown away from the blast, to {}", at(near));
+        assert!(app.world().get::<Bloodstream>(near).unwrap().0.knocked_down());
+        assert_eq!(at(clear), Vec3::new(20.0, 0.0, 0.0));
+        assert!(!app.world().get::<Bloodstream>(clear).unwrap().0.knocked_down());
+
+        let oil = app.world().resource::<ChemDb>().reagent("oil");
+        let splats: Vec<_> = app
+            .world_mut()
+            .query::<&crate::chem_world::ChemicalPuddle>()
+            .iter(app.world())
+            .map(|spill| spill.solution.volume_of(oil))
+            .collect();
+        assert!(splats.len() >= 2, "flung out as several spills");
+        assert_eq!(
+            splats.iter().copied().sum::<Units>(),
+            Units::whole(40),
+            "none of it vanishes"
+        );
     }
 
     #[test]

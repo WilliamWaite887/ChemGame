@@ -9,7 +9,7 @@
 
 mod reactions;
 use reactions::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
 use bevy_replicon::prelude::*;
@@ -30,6 +30,9 @@ use crate::AppState;
 /// a warning before it is a death sentence.
 const PUDDLE_TOUCH_DOSE: Units = Units::whole(2);
 const PUDDLE_LIFETIME: f32 = 50.0;
+const FUEL_LIFETIME: f32 = 300.0;
+/// Cleaning strength from which a cleaner also puts a burning spill out.
+const SMOTHER_STRENGTH: f32 = 1.5;
 const MIN_RADIUS: f32 = 0.28;
 const MAX_RADIUS: f32 = 1.35;
 const MERGE_PADDING: f32 = 0.10;
@@ -45,6 +48,20 @@ pub struct ChemWorldPlugin;
 
 impl Plugin for ChemWorldPlugin {
     fn build(&self, app: &mut App) {
+        app.add_systems(
+            Update,
+            (
+                publish_spill_hazards.before(crate::npc_motion::snapshot),
+                // Same slot as blast displacement: after every walker has
+                // moved, before Medical attaches anyone.
+                step_out_of_spills
+                    .after(crate::utility_ai::UtilityAiSet::Navigate)
+                    .before(crate::utility_ai::UtilityAiSet::Attach),
+                complain_about_mess.run_if(crate::session::career_session),
+            )
+                .run_if(is_authority)
+                .run_if(in_state(AppState::Playing)),
+        );
         app.add_message::<ChemicalExposure>()
             .add_message::<crate::combat::Assaulted>()
             .add_message::<EmitWorldSfx>()
@@ -60,8 +77,10 @@ impl Plugin for ChemWorldPlugin {
                         spread_puddle_ignition,
                         finish_activations,
                         merge_puddles,
+                        slip_bodies_in_puddles,
                         react_puddles.before(crate::hazards::ReactionHazards),
                         expose_bodies_to_puddles,
+                        apply_lingering_effects,
                         age_puddles.after(crate::hazards::ReactionHazards),
                         respond_to_unwanted_exposure.run_if(crate::session::career_session),
                     )
@@ -74,6 +93,7 @@ impl Plugin for ChemWorldPlugin {
                         .chain(),
                     build_puddle_visuals,
                     update_puddle_visuals,
+                    update_puddle_lights,
                 )
                     .run_if(in_state(AppState::Playing)),
             );
@@ -94,8 +114,11 @@ pub struct ChemicalPuddle {
     #[entities]
     pub owner: Option<Entity>,
     pub ignited: bool,
-    /// Remaining slippery-surface lifetime. Zero means ordinary footing.
+    /// Nonzero while the spill holds a slippery reagent.
     pub slippery: f32,
+    /// How hard it throws somebody: below 1 only catches a runner.
+    #[serde(default)]
+    pub slip_strength: f32,
     /// Fuel strength and remaining lifetime, set by oil/napalm profiles.
     pub flammable_intensity: f32,
     pub flammable_remaining: f32,
@@ -128,6 +151,7 @@ impl ChemicalPuddle {
             owner,
             ignited: false,
             slippery: 0.0,
+            slip_strength: 0.0,
             flammable_intensity: 0.0,
             flammable_remaining: 0.0,
             ignition_intensity: 0.0,
@@ -415,6 +439,10 @@ fn initialize_puddle_profile(
 
         for (reagent, amount) in contents {
             let purity = active.purity_of(reagent).clamp(0.0, 1.0);
+            // Fuel does not evaporate in a minute; a laid charge or fuse waits.
+            if db.reagents.get(reagent).material.fuel.is_some() {
+                puddle.remaining = puddle.remaining.max(FUEL_LIFETIME);
+            }
             for effect in &db.reagents.get(reagent).world_effects {
                 match *effect {
                     WorldEffect::Clean { strength } => {
@@ -436,14 +464,19 @@ fn initialize_puddle_profile(
                         smoke_radius = smoke_radius.max(radius * purity.sqrt());
                         smoke_seconds = smoke_seconds.max(seconds * purity);
                     }
-                    WorldEffect::Slippery { seconds } => {
+                    // Slick and fuel spills are what traps are built from, so
+                    // their authored seconds are also how long the spill lasts.
+                    WorldEffect::Slippery { seconds, strength } => {
                         puddle.slippery = puddle.slippery.max(seconds * purity);
+                        puddle.slip_strength = puddle.slip_strength.max(strength * purity);
+                        puddle.remaining = puddle.remaining.max(seconds);
                     }
                     WorldEffect::Flammable { intensity, seconds } => {
                         puddle.flammable_intensity =
                             puddle.flammable_intensity.max(intensity * purity);
                         puddle.flammable_remaining =
                             puddle.flammable_remaining.max(seconds * purity);
+                        puddle.remaining = puddle.remaining.max(seconds);
                     }
                     WorldEffect::Chill { kelvin_per_unit } => {
                         puddle.solution.temperature.0 = (puddle.solution.temperature.0
@@ -476,7 +509,11 @@ fn initialize_puddle_profile(
                     }
                     WorldEffect::Corrode { .. }
                     | WorldEffect::Flash { .. }
-                    | WorldEffect::Extinguish { .. } => {}
+                    | WorldEffect::Extinguish { .. }
+                    | WorldEffect::Aura { .. }
+                    | WorldEffect::Glow { .. }
+                    | WorldEffect::Electrify { .. }
+                    | WorldEffect::Sticky { .. } => {}
                 }
             }
         }
@@ -650,6 +687,13 @@ fn clean_with_new_puddles(
             .collect();
         for target in targets {
             if let Ok((_, _, mut puddle)) = sets.p1().get_mut(target) {
+                // A strong cleaner or absorbent smothers a burning spill as
+                // it soaks it up; weak bleach just feeds the flames' fuel less.
+                if strength >= SMOTHER_STRENGTH {
+                    puddle.ignited = false;
+                    puddle.ignition_intensity = 0.0;
+                    puddle.solution.temperature.0 = puddle.solution.temperature.0.min(293.15);
+                }
                 let removed = Units::from_f64((strength * 12.0) as f64);
                 puddle.solution.take(removed);
                 puddle.radius = radius_for(puddle.solution.total_volume());
@@ -778,8 +822,7 @@ fn spread_puddle_ignition(
         }
         if flames.iter().any(|(source, position, radius)| {
             connected(*position, transform.translation, &solids, *source, entity)
-                && horizontal_distance(*position, transform.translation)
-                    <= *radius + puddle.radius + MERGE_PADDING
+                && touching(*position, *radius, transform.translation, puddle.radius)
         }) {
             puddle.ignited = true;
             puddle.ignition_intensity = puddle.ignition_intensity.max(puddle.flammable_intensity);
@@ -793,6 +836,7 @@ fn spread_puddle_ignition(
 /// being consumed a second time before deferred commands apply.
 fn merge_puddles(
     mut commands: Commands,
+    db: Res<ChemDb>,
     solids: Query<(Entity, &Transform, &crate::lab::Solid)>,
     mut puddles: Query<(Entity, &Transform, &mut ChemicalPuddle)>,
 ) {
@@ -813,11 +857,13 @@ fn merge_puddles(
             snapshot[index + 1..]
                 .iter()
                 .find(|(right, position, radius, cleaner)| {
+                    let distance = horizontal_distance(left_position, *position);
                     !*cleaner
                         && !merged.contains(right)
                         && connected(left_position, *position, &solids, left, *right)
-                        && horizontal_distance(left_position, *position)
-                            <= left_radius + *radius + MERGE_PADDING
+                        && (distance <= left_radius.max(*radius)
+                            || distance <= left_radius + *radius + MERGE_PADDING
+                                && would_react(&puddles, &db, left, *right))
                 })
         else {
             continue;
@@ -828,11 +874,19 @@ fn merge_puddles(
             continue;
         };
         let amount = consume.solution.total_volume();
+        let kept = keep.solution.total_volume().as_f32();
+        if let Some(&(_, right_position, _, _)) = snapshot.iter().find(|entry| entry.0 == right) {
+            let share = amount.as_f32() / (kept + amount.as_f32()).max(f32::EPSILON);
+            commands.entity(left).insert(Transform::from_translation(
+                left_position.lerp(right_position, share),
+            ));
+        }
         consume.solution.transfer_to(&mut keep.solution, amount);
         keep.radius = radius_for(keep.solution.total_volume());
         keep.remaining = keep.remaining.max(consume.remaining);
         keep.ignited |= consume.ignited;
         keep.slippery = keep.slippery.max(consume.slippery);
+        keep.slip_strength = keep.slip_strength.max(consume.slip_strength);
         keep.flammable_intensity = keep.flammable_intensity.max(consume.flammable_intensity);
         keep.flammable_remaining = keep.flammable_remaining.max(consume.flammable_remaining);
         keep.ignition_intensity = keep.ignition_intensity.max(consume.ignition_intensity);
@@ -862,6 +916,34 @@ fn merge_puddles(
     }
 }
 
+/// Touching spills combine only when their chemistry interacts. Inert or
+/// identical neighbours stay separate, which is what lets a poured line of
+/// fuel or lube remain a line instead of collapsing into one blob.
+// ponytail: probes a clone per touching pair per frame; cache by contents if
+// puddle counts ever grow into the hundreds.
+fn would_react(
+    puddles: &Query<(Entity, &Transform, &mut ChemicalPuddle)>,
+    db: &ChemDb,
+    left: Entity,
+    right: Entity,
+) -> bool {
+    let (Ok((_, _, left)), Ok((_, _, right))) = (puddles.get(left), puddles.get(right)) else {
+        return false;
+    };
+    let mut probe = left.solution.clone();
+    let mut other = right.solution.clone();
+    let amount = other.total_volume();
+    other.transfer_to(&mut probe, amount);
+    let report = chem_sim::resolve_in_environment(
+        &mut probe,
+        &db.reactions,
+        0.1,
+        None,
+        &mut chem_sim::ReactionEnvironment::room(0.1),
+    );
+    !report.events.is_empty() || !report.materials.is_empty()
+}
+
 /// Dose everybody standing in a puddle on the metabolism beat.
 #[allow(clippy::too_many_arguments)]
 fn expose_bodies_to_puddles(
@@ -888,16 +970,11 @@ fn expose_bodies_to_puddles(
             continue;
         }
         for (target, body_transform, mut body, mut blood) in &mut bodies {
-            if (puddle_transform.translation.y
-                - (body_transform.translation.y
-                    - if chemists.contains(target) {
-                        crate::player::EYE_HEIGHT
-                    } else {
-                        0.0
-                    }))
-            .abs()
-                > 0.8
-                || horizontal_distance(puddle_transform.translation, body_transform.translation)
+            if !underfoot(
+                puddle_transform.translation.y,
+                body_transform.translation.y,
+                chemists.contains(target),
+            ) || horizontal_distance(puddle_transform.translation, body_transform.translation)
                     > puddle.radius
             {
                 continue;
@@ -909,9 +986,6 @@ fn expose_bodies_to_puddles(
             let snapshot = dose.clone();
             let assessment = assess_exposure(&snapshot, Route::Touched, &body, &blood, &db);
             blood.0.receive(&mut dose, Route::Touched, &mut body.0, &db);
-            if puddle.slippery > 0.0 {
-                blood.0.add_status(StatusKind::Unsteady, 3.0, 1.0);
-            }
             if puddle.chill_intensity > 0.0 {
                 blood
                     .0
@@ -961,6 +1035,367 @@ fn expose_bodies_to_puddles(
     }
 }
 
+/// The disc an NPC should keep out of, if this spill is one worth avoiding.
+///
+/// Burning, slick, harmful-on-contact or giving off a harmful aura. Plain
+/// water (which only catches a runner) and spilled medicine are not.
+fn hazard_extent(puddle: &ChemicalPuddle, db: &ChemDb) -> Option<f32> {
+    let mut extent = None::<f32>;
+    let mut mark = |radius: f32| extent = Some(extent.map_or(radius, |e| e.max(radius)));
+    if puddle.ignited || puddle.slip_strength >= 1.0 {
+        mark(puddle.radius);
+    }
+    for (id, _) in puddle.solution.iter() {
+        let reagent = db.reagents.get(id);
+        let purity = puddle.solution.purity_of(id).clamp(0.0, 1.0);
+        if reagent.effects.iter().any(|effect| effect.is_harmful()) {
+            mark(puddle.radius);
+        }
+        for effect in &reagent.world_effects {
+            match *effect {
+                WorldEffect::Aura {
+                    status, radius, ..
+                } if status.is_harmful() => mark(radius * purity.sqrt()),
+                WorldEffect::Slippery { .. } => {}
+                effect if effect.is_harmful() => mark(puddle.radius),
+                _ => {}
+            }
+        }
+    }
+    extent
+}
+
+/// Hands the walkers this frame's dangerous spills to steer around.
+fn publish_spill_hazards(
+    db: Res<ChemDb>,
+    puddles: Query<(&Transform, &ChemicalPuddle)>,
+    motion: Option<ResMut<crate::npc_motion::NpcMotion>>,
+) {
+    let Some(mut motion) = motion else {
+        return;
+    };
+    motion.set_hazards(
+        puddles
+            .iter()
+            .filter_map(|(transform, puddle)| {
+                hazard_extent(puddle, &db).map(|radius| (transform.translation, radius))
+            })
+            .collect(),
+    );
+}
+
+/// How fast a crew member backs out of a spill that formed around them.
+const STEP_OUT_SPEED: f32 = 1.3;
+
+/// Crew already standing in a dangerous spill (it was poured at them, or a
+/// fire spread to their post) move out of it. Walkers avoid entering one on
+/// their own; this covers the people who were there first.
+fn step_out_of_spills(
+    time: Res<Time>,
+    motion: Option<Res<crate::npc_motion::NpcMotion>>,
+    areas: Option<Res<crate::lab::WalkableAreas>>,
+    mut crew: Query<(&mut Transform, &Body, &Bloodstream), With<crate::crew::CrewMember>>,
+) {
+    let Some(motion) = motion else {
+        return;
+    };
+    if motion.hazards().is_empty() {
+        return;
+    }
+    let step = STEP_OUT_SPEED * time.delta_secs();
+    for (mut transform, body, blood) in &mut crew {
+        if body.0.collapsed || blood.0.movement_multiplier() <= 0.0 {
+            continue;
+        }
+        let at = transform.translation;
+        let Some(&(centre, radius)) = motion.hazards().iter().find(|(centre, radius)| {
+            (at.y - centre.y).abs() < 1.5 && horizontal_distance(at, *centre) < *radius
+        }) else {
+            continue;
+        };
+        let mut away = at - centre;
+        away.y = 0.0;
+        let away = if away.length_squared() < 0.0001 {
+            Vec3::X
+        } else {
+            away.normalize()
+        };
+        let candidate = at + away * step.min(radius);
+        transform.translation = areas.as_deref().map_or(candidate, |areas| {
+            areas.contain_on_surface(candidate, crate::nav::NAV_RADIUS, crate::crew::BODY_OFFSET)
+        });
+    }
+}
+
+/// How long a chemist's spill may lie before passing crew complain about it.
+const MESS_GRACE: f32 = 45.0;
+/// How close crew have to come to a spill to notice it.
+const MESS_NOTICE_RANGE: f32 = 2.5;
+
+/// Crew who walk past a spill a chemist left lying around call it out, and
+/// their department thinks a little less of Chemistry. Once per spill, and
+/// only for spills a chemist made: an accident nobody caused is no one's mess,
+/// and a cleaner wash is the opposite of one.
+#[allow(clippy::too_many_arguments)]
+fn complain_about_mess(
+    time: Res<Time>,
+    puddles: Query<(Entity, &Transform, &ChemicalPuddle)>,
+    crew: Query<(&Transform, &CrewMember), Without<ChemicalPuddle>>,
+    chemists: Query<(), With<Chemist>>,
+    areas: Option<Res<crate::lab::WalkableAreas>>,
+    mut shift: Option<ResMut<Shift>>,
+    mut radio: Option<ResMut<RadioLog>>,
+    mut ages: Local<HashMap<Entity, f32>>,
+    mut reported: Local<HashSet<Entity>>,
+) {
+    ages.retain(|entity, _| puddles.contains(*entity));
+    reported.retain(|entity| puddles.contains(*entity));
+    for (entity, transform, puddle) in &puddles {
+        let age = ages.entry(entity).or_default();
+        *age += time.delta_secs();
+        if *age < MESS_GRACE
+            || puddle.cleaner
+            || reported.contains(&entity)
+            || !puddle.owner.is_some_and(|owner| chemists.contains(owner))
+        {
+            continue;
+        }
+        let at = transform.translation;
+        let Some((_, member)) = crew.iter().find(|(crew_at, _)| {
+            (crew_at.translation.y - at.y).abs() < 2.5
+                && horizontal_distance(crew_at.translation, at) <= MESS_NOTICE_RANGE
+        }) else {
+            continue;
+        };
+        reported.insert(entity);
+        if let (Some(shift), Some(department)) =
+            (shift.as_deref_mut(), Department::from_role(&member.role))
+        {
+            shift.adjust(department, -1);
+        }
+        if let Some(radio) = radio.as_deref_mut() {
+            let room = areas.as_deref().and_then(|areas| areas.room_at(at));
+            radio.push(
+                RadioEntry::new(
+                    crate::radio::RadioChannel::Lab,
+                    format!(
+                        "Somebody's left a chemical spill {}. Chemistry, clean up after yourselves.",
+                        crate::crew::in_room(room)
+                    ),
+                )
+                .speaker(member.name.clone())
+                .negative(),
+            );
+        }
+    }
+}
+
+/// Walking pace, below which nobody is moving fast enough to lose their feet.
+const SLIP_MIN_SPEED: f32 = 0.8;
+/// A sprint, the only thing a `strength < 1` spill (water) can catch.
+const SLIP_RUNNING_SPEED: f32 = 5.0;
+/// Seconds after getting up before the same floor can take you down again.
+const SLIP_GRACE: f32 = 1.5;
+
+/// Anybody moving across a slick spill goes down, slides the way they were
+/// going, and lets go of what they were carrying. Every frame rather than on
+/// the dosing beat: a slip is about the step you took, not a dose.
+///
+/// Movement is read as the change in position since last frame, which treats
+/// chemists and crew identically without reaching into either's controller.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn slip_bodies_in_puddles(
+    time: Res<Time>,
+    puddles: Query<(&Transform, &ChemicalPuddle)>,
+    mut bodies: Query<
+        (Entity, &mut Transform, &mut Bloodstream),
+        (With<Body>, Without<ChemicalPuddle>),
+    >,
+    chemists: Query<(), With<Chemist>>,
+    solids: Query<(&Transform, &crate::lab::Solid), (Without<Body>, Without<ChemicalPuddle>)>,
+    areas: Option<Res<crate::lab::WalkableAreas>>,
+    mut tracked: Local<HashMap<Entity, (Vec3, f32)>>,
+    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
+) {
+    let dt = time.delta_secs();
+    let now = time.elapsed_secs();
+    tracked.retain(|entity, _| bodies.contains(*entity));
+    for (entity, mut transform, mut blood) in &mut bodies {
+        let position = transform.translation;
+        let (last, immune_until) = tracked.get(&entity).copied().unwrap_or((position, 0.0));
+        tracked.insert(entity, (position, immune_until));
+        if dt <= 0.0 || now < immune_until {
+            continue;
+        }
+        let mut step = position - last;
+        step.y = 0.0;
+        let speed = step.length() / dt;
+        if speed < SLIP_MIN_SPEED {
+            continue;
+        }
+        let chemist = chemists.contains(entity);
+        let strength = puddles
+            .iter()
+            .filter(|(puddle_transform, puddle)| {
+                puddle.slip_strength > 0.0
+                    && underfoot(puddle_transform.translation.y, position.y, chemist)
+                    && horizontal_distance(puddle_transform.translation, position) <= puddle.radius
+            })
+            .map(|(_, puddle)| puddle.slip_strength)
+            .fold(0.0f32, f32::max);
+        if strength <= 0.0 || (strength < 1.0 && speed < SLIP_RUNNING_SPEED) {
+            continue;
+        }
+
+        let down = (0.8 + strength * 0.8).min(3.0);
+        blood.0.add_status(StatusKind::KnockedDown, down, 1.0);
+        let slide = step.normalize_or_zero() * (0.5 + strength * 0.9).min(3.0);
+        transform.translation = crate::player::resolve_forced_body_position(
+            position,
+            slide,
+            solids.iter(),
+            areas.as_deref(),
+        );
+        // `body::drop_items_when_knocked_down` lets go of what they carried.
+        tracked.insert(entity, (transform.translation, now + down + SLIP_GRACE));
+        emit_world_sfx(&mut sounds, Sfx::Slip, position);
+    }
+}
+
+/// Whether a spill at `floor` is on the floor this body is standing on.
+///
+/// A chemist's root is at eye height and a crew member's at body centre
+/// (`crew::BODY_OFFSET`), so the spill must lie between just below the feet
+/// and just above the root. Treating every root as feet used to put crew
+/// 0.93m "above" any spill, so no NPC was ever dosed, slipped or shocked.
+fn underfoot(floor: f32, root: f32, chemist: bool) -> bool {
+    let offset = if chemist {
+        crate::player::EYE_HEIGHT
+    } else {
+        crate::crew::BODY_OFFSET
+    };
+    floor >= root - offset - 0.8 && floor <= root + 0.8
+}
+
+/// The strongest value `pick` finds among a spill's reagents, scaled by
+/// each reagent's purity.
+fn strongest(solution: &Solution, db: &ChemDb, pick: impl Fn(WorldEffect) -> Option<f32>) -> f32 {
+    let mut best = 0.0f32;
+    for (id, _) in solution.iter() {
+        let purity = solution.purity_of(id).clamp(0.0, 1.0);
+        for effect in &db.reagents.get(id).world_effects {
+            if let Some(value) = pick(*effect) {
+                best = best.max(value * purity);
+            }
+        }
+    }
+    best
+}
+
+/// Spills that keep acting on the room for as long as they lie there, without
+/// dosing anyone: auras, sticky floors and live current. On the metabolism
+/// beat, the same cadence as puddle contact, and topped up by exactly one
+/// beat so a status lasts as long as you stay and fades once you leave.
+#[allow(clippy::type_complexity)]
+fn apply_lingering_effects(
+    db: Res<ChemDb>,
+    clock: Res<MetabolismClock>,
+    puddles: Query<(Entity, &Transform, &ChemicalPuddle)>,
+    solids: Query<(Entity, &Transform, &crate::lab::Solid)>,
+    mut bodies: Query<(Entity, &Transform, &mut Body, &mut Bloodstream), Without<ChemicalPuddle>>,
+    chemists: Query<(), With<Chemist>>,
+) {
+    if !clock.0.just_finished() {
+        return;
+    }
+    let beat = chem_sim::body::TICK_SECONDS;
+
+    // Current starts in every electrified spill and runs on through any
+    // touching spill with water in it, weakening a little at each hop.
+    let mut live: HashMap<Entity, f32> = HashMap::new();
+    let mut frontier = Vec::new();
+    for (entity, _, puddle) in &puddles {
+        let charge = strongest(&puddle.solution, &db, |effect| match effect {
+            WorldEffect::Electrify { intensity } => Some(intensity),
+            _ => None,
+        });
+        if charge > 0.0 {
+            live.insert(entity, charge);
+            frontier.push(entity);
+        }
+    }
+    while let Some(source) = frontier.pop() {
+        let Ok((_, from, from_puddle)) = puddles.get(source) else {
+            continue;
+        };
+        let charge = live[&source] * 0.8;
+        for (entity, to, puddle) in &puddles {
+            if live.contains_key(&entity)
+                || !puddle
+                    .solution
+                    .iter()
+                    .any(|(id, _)| db.reagents.get(id).material.water)
+                || !touching(from.translation, from_puddle.radius, to.translation, puddle.radius)
+                || !connected(from.translation, to.translation, &solids, source, entity)
+            {
+                continue;
+            }
+            live.insert(entity, charge);
+            frontier.push(entity);
+        }
+    }
+
+    for (entity, transform, mut body, mut blood) in &mut bodies {
+        let chemist = chemists.contains(entity);
+        for (puddle_entity, puddle_transform, puddle) in &puddles {
+            let at_feet = underfoot(puddle_transform.translation.y, transform.translation.y, chemist);
+            // Fumes and radiation reach a little further up and down.
+            let height = (puddle_transform.translation.y - transform.translation.y).abs();
+            let distance = horizontal_distance(puddle_transform.translation, transform.translation);
+            if at_feet && distance <= puddle.radius {
+                if let Some(&charge) = live.get(&puddle_entity) {
+                    let previous = body.0.collapsed;
+                    body.0.apply(chem_sim::Damage::of(
+                        chem_sim::DamageKind::Burn,
+                        Units::from_f64((charge * 2.0) as f64),
+                    ));
+                    blood.0.reconcile_collapse(&mut body.0, previous);
+                    if charge >= 1.5 {
+                        blood.0.add_status(StatusKind::KnockedDown, 1.5, 1.0);
+                    } else {
+                        blood.0.add_status(StatusKind::Unsteady, beat, charge);
+                    }
+                }
+                let drag = strongest(&puddle.solution, &db, |effect| match effect {
+                    WorldEffect::Sticky { strength } => Some(strength),
+                    _ => None,
+                });
+                if drag > 0.0 {
+                    blood.0.add_status(StatusKind::Sluggish, beat, drag);
+                }
+            }
+            if height > 2.5 {
+                continue;
+            }
+            for (id, _) in puddle.solution.iter() {
+                let purity = puddle.solution.purity_of(id).clamp(0.0, 1.0);
+                for effect in &db.reagents.get(id).world_effects {
+                    if let WorldEffect::Aura {
+                        status,
+                        radius,
+                        intensity,
+                    } = *effect
+                    {
+                        if distance <= radius * purity.sqrt() {
+                            blood.0.add_status(status, beat, intensity * purity);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn age_puddles(
     mut commands: Commands,
     time: Res<Time>,
@@ -968,8 +1403,12 @@ fn age_puddles(
 ) {
     for (entity, mut puddle) in &mut puddles {
         puddle.remaining -= time.delta_secs();
-        puddle.slippery = (puddle.slippery - time.delta_secs()).max(0.0);
-        puddle.flammable_remaining = (puddle.flammable_remaining - time.delta_secs()).max(0.0);
+        // Fuel only burns down while lit; a laid trap keeps until somebody
+        // lights it or it evaporates.
+        if puddle.ignited {
+            puddle.flammable_remaining =
+                (puddle.flammable_remaining - time.delta_secs()).max(0.0);
+        }
         // Ignited spills burn off faster; the damaging world-effect pass can
         // set this flag without inventing a separate fire entity.
         if puddle.ignited {
@@ -1294,20 +1733,143 @@ fn update_puddle_visuals(
                 transform.scale = Vec3::new(puddle.radius, height, puddle.radius);
                 if let Some(mut material) = materials.get_mut(&visual.material) {
                     let [r, g, b] = puddle.solution.color(&db.reagents);
+                    // A burning spill is a dark bed of embers under the flames,
+                    // not a lit orange disc that drowns them out.
+                    let icy = puddle.chill_intensity > 0.0 && puddle.slip_strength >= 1.5;
+                    let slick = puddle.slip_strength > 0.0;
                     material.base_color = if puddle.ignited {
-                        Color::srgba(1.0, 0.28, 0.04, 0.78)
+                        Color::srgba(0.10, 0.05, 0.03, 0.88)
+                    } else if icy {
+                        // Frozen: pale and nearly opaque, the floor barely
+                        // showing through.
+                        Color::srgba(
+                            r * 0.3 + 0.62,
+                            g * 0.3 + 0.67,
+                            b * 0.3 + 0.70,
+                            0.86,
+                        )
                     } else {
                         Color::srgba(r, g, b, 0.58)
                     };
                     material.emissive = if puddle.ignited {
-                        LinearRgba::new(2.0, 0.18, 0.01, 1.0)
+                        LinearRgba::new(0.9, 0.16, 0.02, 1.0)
                     } else {
-                        LinearRgba::BLACK
+                        heat_glow(puddle.solution.temperature.0)
+                    };
+                    // Slick spills shine like a wet floor; ice is glassy.
+                    (material.perceptual_roughness, material.reflectance) = if puddle.ignited {
+                        (0.9, 0.2)
+                    } else if icy {
+                        (0.12, 0.7)
+                    } else if slick {
+                        (0.04, 0.9)
+                    } else {
+                        (0.18, 0.5)
                     };
                 }
             }
         }
     }
+}
+
+/// Two spills whose edges meet. Fire, heat, cold and current cross this
+/// boundary; chemistry only crosses it by merging.
+fn touching(left: Vec3, left_radius: f32, right: Vec3, right_radius: f32) -> bool {
+    horizontal_distance(left, right) <= left_radius + right_radius + MERGE_PADDING
+}
+
+/// A spill's own light: firelight that flickers with the flames, or the
+/// steady colour of something that glows. Local presentation, rebuilt from the
+/// replicated puddle on every peer.
+#[derive(Component)]
+struct PuddleLight;
+
+// ponytail: one point light per lit spill, no cap; budget them if a scene
+// ever holds dozens of fires at once.
+fn update_puddle_lights(
+    mut commands: Commands,
+    db: Option<Res<ChemDb>>,
+    time: Res<Time>,
+    puddles: Query<(Entity, &ChemicalPuddle, Option<&Children>)>,
+    mut lights: Query<&mut PointLight, With<PuddleLight>>,
+) {
+    let Some(db) = db else {
+        return;
+    };
+    let now = time.elapsed_secs();
+    for (entity, puddle, children) in &puddles {
+        let existing =
+            children.and_then(|children| children.iter().find(|child| lights.contains(*child)));
+        let wanted = if puddle.ignited {
+            let seed = (entity.to_bits() % 17) as f32;
+            let flicker = 1.0
+                + 0.18 * (now * 13.0 + seed).sin()
+                + 0.10 * (now * 29.0 + seed * 2.3).sin();
+            Some((
+                Color::srgb(1.0, 0.55, 0.20),
+                45_000.0 * puddle.ignition_intensity.max(0.75) * flicker,
+                3.5 + puddle.ignition_intensity * 1.5,
+            ))
+        } else {
+            let glow = strongest(&puddle.solution, &db, |effect| match effect {
+                WorldEffect::Glow { intensity, .. } => Some(intensity),
+                _ => None,
+            });
+            let range = strongest(&puddle.solution, &db, |effect| match effect {
+                WorldEffect::Glow { radius, .. } => Some(radius),
+                _ => None,
+            });
+            (glow > 0.0).then(|| {
+                let [r, g, b] = puddle.solution.color(&db.reagents);
+                (Color::srgb(r, g, b), 14_000.0 * glow, range.max(1.0))
+            })
+        };
+        match (wanted, existing) {
+            (Some((color, intensity, range)), Some(light)) => {
+                if let Ok(mut light) = lights.get_mut(light) {
+                    light.color = color;
+                    light.intensity = intensity;
+                    light.range = range;
+                }
+            }
+            (Some((color, intensity, range)), None) => {
+                commands.spawn((
+                    PointLight {
+                        color,
+                        intensity,
+                        range,
+                        shadow_maps_enabled: false,
+                        ..default()
+                    },
+                    Transform::from_xyz(0.0, 0.35, 0.0),
+                    PuddleLight,
+                    ChildOf(entity),
+                ));
+            }
+            (None, Some(light)) => commands.entity(light).despawn(),
+            (None, None) => {}
+        }
+    }
+}
+
+/// Incandescence of a spill at `kelvin`: nothing below a dull red heat, then
+/// red, orange and nearly white. Slag left by thermite cools back down
+/// through the same ramp, and thermite being heated toward ignition visibly
+/// warms first.
+fn heat_glow(kelvin: f32) -> LinearRgba {
+    let t = ((kelvin - 650.0) / 900.0).clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return LinearRgba::BLACK;
+    }
+    let (red, green, blue) = if t < 0.5 {
+        let k = t / 0.5;
+        (1.0, 0.12 + 0.33 * k, 0.02 + 0.06 * k)
+    } else {
+        let k = (t - 0.5) / 0.5;
+        (1.0, 0.45 + 0.40 * k, 0.08 + 0.52 * k)
+    };
+    let strength = 0.4 + t * 2.6;
+    LinearRgba::new(red * strength, green * strength, blue * strength, 1.0)
 }
 
 fn horizontal_distance(left: Vec3, right: Vec3) -> f32 {
@@ -1560,7 +2122,7 @@ mod tests {
     fn overlapping_puddles_merge_without_losing_chemistry() {
         let db = chemistry();
         let mut app = App::new();
-        app.add_systems(Update, merge_puddles);
+        app.insert_resource(chemistry()).add_systems(Update, merge_puddles);
         app.world_mut().spawn((
             ChemicalPuddle::from_solution(solution(&db, "water", 10), None),
             Transform::default(),
@@ -1582,37 +2144,78 @@ mod tests {
     }
 
     #[test]
-    fn puddles_merge_when_their_edges_overlap() {
-        let db = chemistry();
-        let mut app = App::new();
-        app.add_systems(Update, merge_puddles);
-        let left = ChemicalPuddle::from_solution(solution(&db, "water", 10), None);
-        let right = ChemicalPuddle::from_solution(solution(&db, "sugar", 10), None);
-        let distance = left.radius + right.radius - 0.02;
-        assert!(
-            distance > left.radius.max(right.radius) + MERGE_PADDING,
-            "fixture must catch max-radius rather than sum-radius merging",
-        );
-        app.world_mut().spawn((left, Transform::default()));
-        app.world_mut()
-            .spawn((right, Transform::from_xyz(distance, 0.0, 0.0)));
-
-        app.update();
-
-        assert_eq!(
+    fn touching_puddles_merge_only_when_their_chemistry_reacts() {
+        for (left_key, right_key, merges) in [("potassium", "water", true), ("oil", "oil", false)] {
+            let db = chemistry();
+            let mut app = App::new();
+            app.insert_resource(chemistry()).add_systems(Update, merge_puddles);
+            let left = ChemicalPuddle::from_solution(solution(&db, left_key, 10), None);
+            let right = ChemicalPuddle::from_solution(solution(&db, right_key, 10), None);
+            let distance = left.radius + right.radius - 0.02;
+            assert!(
+                distance > left.radius.max(right.radius),
+                "fixture must sit in the touching-but-not-on-top band",
+            );
+            app.world_mut().spawn((left, Transform::default()));
             app.world_mut()
+                .spawn((right, Transform::from_xyz(distance, 0.0, 0.0)));
+
+            app.update();
+
+            let count = app
+                .world_mut()
                 .query::<&ChemicalPuddle>()
                 .iter(app.world())
-                .count(),
-            1,
+                .count();
+            assert_eq!(count, if merges { 1 } else { 2 }, "{left_key} + {right_key}");
+        }
+    }
+
+    #[test]
+    fn a_poured_fuel_line_stays_a_line_and_carries_fire() {
+        let db = chemistry();
+        let mut app = App::new();
+        let ends: Vec<Entity> = (0..4)
+            .map(|step| {
+                app.world_mut()
+                    .spawn((
+                        ChemicalPuddle::from_solution(solution(&db, "oil", 10), None),
+                        Transform::from_xyz(step as f32 * 0.8, 0.0, 0.0),
+                    ))
+                    .id()
+            })
+            .collect();
+        app.insert_resource(db).init_resource::<Time>().add_systems(
+            Update,
+            (initialize_puddle_profile, merge_puddles, spread_puddle_ignition, age_puddles)
+                .chain(),
         );
+        app.update();
+        // Left long enough that the old countdown would have expired the fuel.
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_secs_f32(30.0));
+        app.update();
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::ZERO);
+        app.world_mut()
+            .get_mut::<ChemicalPuddle>(ends[0])
+            .unwrap()
+            .ignited = true;
+        for _ in 0..4 {
+            app.update();
+        }
+        assert!(ends
+            .iter()
+            .all(|end| app.world().get::<ChemicalPuddle>(*end).unwrap().ignited));
     }
 
     #[test]
     fn mixed_attribution_becomes_unknown_when_puddles_merge() {
         let db = chemistry();
         let mut app = App::new();
-        app.add_systems(Update, merge_puddles);
+        app.insert_resource(chemistry()).add_systems(Update, merge_puddles);
         let owner = app.world_mut().spawn_empty().id();
         app.world_mut().spawn((
             ChemicalPuddle::from_solution(solution(&db, "water", 10), Some(owner)),
@@ -1679,7 +2282,7 @@ mod tests {
 
         let residue = app.world().get::<ChemicalPuddle>(residue).unwrap();
         assert!(residue.solution.is_empty());
-        assert!(residue.remaining < PUDDLE_LIFETIME);
+        assert!(residue.remaining < FUEL_LIFETIME);
     }
 
     #[test]
@@ -1839,7 +2442,7 @@ mod tests {
     }
 
     #[test]
-    fn thermite_marks_a_nearby_door_as_corroded() {
+    fn spilled_thermite_is_inert_until_heated() {
         let db = chemistry();
         let mut app = App::new();
         app.world_mut().spawn((
@@ -1860,20 +2463,41 @@ mod tests {
             ))
             .id();
         app.insert_resource(db)
-            .add_systems(Update, affect_world_with_new_puddles);
+            .init_resource::<Time>()
+            .add_message::<crate::machines::ReactionsFired>()
+            .add_systems(
+                Update,
+                (initialize_puddle_profile, affect_world_with_new_puddles, react_puddles).chain(),
+            );
 
-        app.update();
+        for _ in 0..30 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_millis(100));
+            app.update();
+        }
 
-        assert!(app.world().get::<crate::door::Corroded>(door).is_some());
+        assert!(app.world().get::<crate::door::Corroded>(door).is_none());
+        let mut puddles = app.world_mut().query::<&ChemicalPuddle>();
+        assert!(!puddles.single(app.world()).unwrap().ignited);
     }
 
     #[test]
-    fn thermite_dissolves_the_designated_station_locker_prop() {
+    fn fire_beside_thermite_lights_it_and_the_slag_dissolves_the_locker() {
         let db = chemistry();
+        let slag = db.reagent("slag");
         let mut app = App::new();
+        let thermite = app
+            .world_mut()
+            .spawn((
+                ChemicalPuddle::from_solution(solution(&db, "thermite", 10), None),
+                Transform::default(),
+            ))
+            .id();
+        // Touching, not on top: the fire has to cross by heat.
         app.world_mut().spawn((
-            ChemicalPuddle::from_solution(solution(&db, "thermite", 10), None),
-            Transform::default(),
+            ChemicalPuddle::from_solution(solution(&db, "phlogiston", 10), None),
+            Transform::from_xyz(-0.9, 0.0, 0.0),
         ));
         let locker = app
             .world_mut()
@@ -1882,33 +2506,318 @@ mod tests {
                 Transform::from_xyz(0.4, 0.0, 0.0),
                 Visibility::default(),
                 crate::lab::Solid {
-                    half_extents: Vec3::splat(0.5),
+                    half_extents: Vec3::splat(0.3),
                 },
                 crate::interaction::Interactable::new("Storage Locker"),
             ))
             .id();
-        app.insert_resource(db).add_systems(
-            Update,
-            (
-                mark_reactive_station_props,
-                affect_world_with_new_puddles,
-                present_corroded_props,
-            )
-                .chain(),
-        );
+        app.insert_resource(db)
+            .init_resource::<Time>()
+            .add_message::<crate::machines::ReactionsFired>()
+            .add_systems(
+                Update,
+                (
+                    mark_reactive_station_props,
+                    initialize_puddle_profile,
+                    affect_world_with_new_puddles,
+                    finish_activations,
+                    react_puddles,
+                    present_corroded_props,
+                )
+                    .chain(),
+            );
 
-        app.update();
+        let mut lit_after = None;
+        for step in 0..60 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_millis(100));
+            app.update();
+            if lit_after.is_none() && app.world().get::<ChemicalPuddle>(thermite).unwrap().ignited {
+                lit_after = Some(step);
+            }
+        }
 
-        assert!(app.world().get::<crate::door::Corroded>(locker).is_some());
-        assert!(app.world().get::<crate::lab::Solid>(locker).is_none());
+        let lit_after = lit_after.expect("the neighbouring fire heats thermite until it lights");
+        assert!(lit_after > 2, "heat takes a moment to cross, like a fuse");
         assert!(app
             .world()
-            .get::<crate::interaction::Interactable>(locker)
-            .is_none());
+            .get::<ChemicalPuddle>(thermite)
+            .unwrap()
+            .solution
+            .volume_of(slag)
+            .is_positive());
+        assert!(app.world().get::<crate::lab::Solid>(locker).is_none());
         assert_eq!(
             *app.world().get::<Visibility>(locker).unwrap(),
             Visibility::Hidden
         );
+    }
+
+    /// Spills `reagent`, then moves a body across it at `speed` for one
+    /// 0.1s frame. Returns whether it went down and what it let go of.
+    fn cross_spill(reagent: &str, speed: f32) -> (bool, bool) {
+        let db = chemistry();
+        let mut app = App::new();
+        app.world_mut().spawn((
+            ChemicalPuddle::from_solution(solution(&db, reagent, 20), None),
+            Transform::default(),
+        ));
+        let body = app
+            .world_mut()
+            .spawn((
+                // A crew member: root at body centre, as `walk_route` keeps it.
+                Transform::from_xyz(-0.2, crate::crew::BODY_OFFSET, 0.0),
+                Body::default(),
+                Bloodstream::default(),
+            ))
+            .id();
+        let beaker = app
+            .world_mut()
+            .spawn(crate::containers::HeldBy(body))
+            .id();
+        app.insert_resource(db).init_resource::<Time>().add_systems(
+            Update,
+            (
+                initialize_puddle_profile,
+                slip_bodies_in_puddles,
+                crate::body::drop_items_when_knocked_down,
+            )
+                .chain(),
+        );
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_secs(10));
+        app.update();
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(100));
+        app.world_mut().get_mut::<Transform>(body).unwrap().translation.x += speed * 0.1;
+        app.update();
+        let down = app.world().get::<Bloodstream>(body).unwrap().0.knocked_down();
+        let dropped = app.world().get::<crate::containers::HeldBy>(beaker).is_none();
+        (down, dropped)
+    }
+
+    #[test]
+    fn lube_floors_a_walker_and_takes_what_they_carry() {
+        assert_eq!(cross_spill("space_lube", 3.0), (true, true));
+        assert_eq!(cross_spill("space_lube", 0.0), (false, false), "standing still is safe");
+    }
+
+    #[test]
+    fn a_wet_floor_only_catches_a_runner() {
+        assert_eq!(cross_spill("water", 3.0).0, false);
+        assert_eq!(cross_spill("water", 6.5).0, true);
+    }
+
+    #[test]
+    fn a_slip_is_not_a_medical_case() {
+        let mut blood = Bloodstream::default();
+        blood.0.add_status(StatusKind::KnockedDown, 2.0, 1.0);
+        assert!(blood.0.knocked_down());
+        assert!(!crate::crew::wants_medical_attention(&Body::default(), Some(&blood)));
+        assert_eq!(blood.0.movement_multiplier(), 0.0);
+    }
+
+    /// Lays spills, puts one body at `body_at`, and runs one lingering beat.
+    fn one_beat(spills: &[(&str, Vec3)], body_at: Vec3) -> Bloodstream {
+        let db = chemistry();
+        let mut app = App::new();
+        for (reagent, at) in spills {
+            app.world_mut().spawn((
+                ChemicalPuddle::from_solution(solution(&db, reagent, 10), None),
+                Transform::from_translation(*at),
+            ));
+        }
+        let body = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(body_at + Vec3::Y * crate::crew::BODY_OFFSET),
+                Body::default(),
+                Bloodstream::default(),
+            ))
+            .id();
+        let mut clock = MetabolismClock::default();
+        clock
+            .0
+            .tick(Duration::from_secs_f32(chem_sim::body::TICK_SECONDS));
+        app.insert_resource(db)
+            .insert_resource(clock)
+            .add_systems(Update, apply_lingering_effects);
+        app.update();
+        app.world_mut().entity_mut(body).take::<Bloodstream>().unwrap()
+    }
+
+    #[test]
+    fn radium_irradiates_bystanders_without_dosing_them() {
+        let near = one_beat(&[("radium", Vec3::ZERO)], Vec3::new(2.0, 0.0, 0.0));
+        assert!(near.0.status(StatusKind::Irradiated).intensity > 0.0);
+        assert!(near.0.blood.is_empty() && near.0.stomach.is_empty());
+        let far = one_beat(&[("radium", Vec3::ZERO)], Vec3::new(4.0, 0.0, 0.0));
+        assert_eq!(far.0.status(StatusKind::Irradiated).intensity, 0.0);
+    }
+
+    #[test]
+    fn current_runs_through_touching_water_but_not_dry_floor() {
+        let wet = one_beat(
+            &[("teslium", Vec3::ZERO), ("water", Vec3::new(0.9, 0.0, 0.0))],
+            Vec3::new(1.1, 0.0, 0.0),
+        );
+        assert!(wet.0.knocked_down() || wet.0.status(StatusKind::Unsteady).intensity > 0.0);
+        let dry = one_beat(
+            &[("teslium", Vec3::ZERO), ("oil", Vec3::new(0.9, 0.0, 0.0))],
+            Vec3::new(1.1, 0.0, 0.0),
+        );
+        assert!(!dry.0.knocked_down() && dry.0.status(StatusKind::Unsteady).intensity == 0.0);
+    }
+
+    #[test]
+    fn cryostylane_beside_a_wet_floor_freezes_it_into_slick_ice() {
+        let db = chemistry();
+        let ice = db.reagent("ice");
+        let mut app = App::new();
+        app.world_mut().spawn((
+            ChemicalPuddle::from_solution(solution(&db, "cryostylane", 20), None),
+            Transform::default(),
+        ));
+        let wet = app
+            .world_mut()
+            .spawn((
+                ChemicalPuddle::from_solution(solution(&db, "water", 10), None),
+                Transform::from_xyz(1.0, 0.0, 0.0),
+            ))
+            .id();
+        app.insert_resource(db)
+            .init_resource::<Time>()
+            .add_message::<crate::machines::ReactionsFired>()
+            .add_systems(
+                Update,
+                (initialize_puddle_profile, finish_activations, react_puddles).chain(),
+            );
+        for _ in 0..80 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_millis(100));
+            app.update();
+        }
+        let floor = app.world().get::<ChemicalPuddle>(wet).unwrap();
+        assert!(floor.solution.volume_of(ice).is_positive());
+        assert!(floor.slip_strength >= 1.0, "ice floors walkers, not just runners");
+    }
+
+    /// The real plugin, in the Playing state, so a query conflict in any
+    /// spill system panics here instead of on the first frame of a shift.
+    #[test]
+    fn the_spill_schedule_builds_without_query_conflicts() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::state::app::StatesPlugin,
+            AssetPlugin::default(),
+        ))
+        .init_state::<crate::AppState>()
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .add_message::<crate::machines::ReactionsFired>()
+        .insert_resource(chemistry())
+        .init_resource::<MetabolismClock>()
+        .add_plugins(ChemWorldPlugin);
+        app.world_mut()
+            .resource_mut::<NextState<crate::AppState>>()
+            .set(crate::AppState::Playing);
+        app.update();
+        app.update();
+    }
+
+    #[test]
+    fn npcs_steer_clear_of_dangerous_spills_but_not_water_or_medicine() {
+        let db = chemistry();
+        let spill = |key: &str| ChemicalPuddle::from_solution(solution(&db, key, 10), None);
+        assert!(hazard_extent(&spill("water"), &db).is_none());
+        assert!(hazard_extent(&spill("bicaridine"), &db).is_none());
+        assert!(hazard_extent(&spill("sulphuric_acid"), &db).is_some());
+        let mut lube = spill("space_lube");
+        lube.slip_strength = 2.5;
+        assert!(hazard_extent(&lube, &db).is_some());
+        let radium = spill("radium");
+        assert!(
+            hazard_extent(&radium, &db).unwrap() > radium.radius,
+            "radiation is avoided from further away than the spill's edge"
+        );
+    }
+
+    #[test]
+    fn crew_complain_once_about_a_chemists_abandoned_spill() {
+        let db = chemistry();
+        let mut app = App::new();
+        app.insert_resource(chemistry())
+            .init_resource::<Shift>()
+            .init_resource::<RadioLog>()
+            .init_resource::<Time>()
+            .add_systems(Update, complain_about_mess);
+        let chemist = app.world_mut().spawn(Chemist { client: ClientId::Server }).id();
+        app.world_mut().spawn((
+            ChemicalPuddle::from_solution(solution(&db, "oil", 10), Some(chemist)),
+            Transform::default(),
+        ));
+        // Nobody made this one; it must never be blamed on Chemistry.
+        app.world_mut().spawn((
+            ChemicalPuddle::from_solution(solution(&db, "oil", 10), None),
+            Transform::from_xyz(0.5, 0.0, 0.0),
+        ));
+        app.world_mut().spawn((
+            CrewMember {
+                name: "Passer-by".to_string(),
+                role: "Engineering".to_string(),
+            },
+            Transform::from_xyz(1.0, crate::crew::BODY_OFFSET, 0.0),
+        ));
+        let before = app.world().resource::<Shift>().standing(Department::Engineering);
+
+        app.update();
+        assert_eq!(
+            app.world().resource::<Shift>().standing(Department::Engineering),
+            before,
+            "a fresh spill is not yet a mess"
+        );
+        for _ in 0..3 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_secs_f32(MESS_GRACE));
+            app.update();
+        }
+
+        assert_eq!(
+            app.world().resource::<Shift>().standing(Department::Engineering),
+            before - 1,
+            "one complaint, for the chemist's spill only"
+        );
+    }
+
+    #[test]
+    fn absorbent_smothers_a_fire_but_weak_bleach_does_not() {
+        for (cleaner, smothers) in [("absorbent_powder", true), ("hydrogen_peroxide", false)] {
+            let db = chemistry();
+            let mut app = App::new();
+            let mut burning = ChemicalPuddle::from_solution(solution(&db, "oil", 40), None);
+            burning.ignited = true;
+            let fire = app.world_mut().spawn((burning, Transform::default())).id();
+            app.world_mut().spawn((
+                ChemicalPuddle::from_solution(solution(&db, cleaner, 10), None),
+                Transform::from_xyz(0.2, 0.0, 0.0),
+            ));
+            app.insert_resource(db).add_systems(
+                Update,
+                (initialize_puddle_profile, clean_with_new_puddles).chain(),
+            );
+            app.update();
+            assert_eq!(
+                !app.world().get::<ChemicalPuddle>(fire).unwrap().ignited,
+                smothers,
+                "{cleaner}"
+            );
+        }
     }
 
     #[test]

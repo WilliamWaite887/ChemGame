@@ -247,6 +247,7 @@ fn drive_viewmodel(
     };
     let down = body.is_some_and(|body| body.0.collapsed)
         || blood.0.incapacitated()
+        || blood.0.knocked_down()
         || blood.0.appears_dead();
     let wanted = if down {
         CharacterAnimation::Collapsed

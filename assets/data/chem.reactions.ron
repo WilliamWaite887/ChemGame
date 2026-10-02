@@ -578,6 +578,17 @@
             "Equal parts ammonia and water.",
         ],
     ),
+    (
+        id: "absorbent_powder",
+        reactants: [("plant_fibre", 1), ("silicon", 1)],
+        products: [("absorbent_powder", 2)],
+        priority: 8,
+        hints: [
+            "Something grown and something mined. It drinks a spill.",
+            "Ground plant matter, bulked out with a base reagent.",
+            "Equal parts plant fibre and silicon.",
+        ],
+    ),
 
     // ---- Illicit --------------------------------------------------------
     //

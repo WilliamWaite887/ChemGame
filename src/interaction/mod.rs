@@ -655,6 +655,7 @@ fn update_focus(
     hazards: Query<(), With<HazardVisual>>,
     puddles: Query<(), With<PuddleVisual>>,
     ai_warnings: Query<(), With<crate::rogue_ai::AiWarning>>,
+    effects: Query<(), With<crate::fx::FxOnly>>,
 ) {
     for (camera_transform, camera) in &cameras {
         let Ok((mut focus, mode)) = players.get_mut(camera.chemist) else {
@@ -692,6 +693,7 @@ fn update_focus(
                 && !smoke.contains(entity)
                 && !hazards.contains(entity)
                 && !puddles.contains(entity)
+                && !effects.contains(entity)
                 && !has_ancestor(entity, &ai_warnings, &parents)
         };
         let settings = MeshRayCastSettings::default().with_filter(&filter);
@@ -941,6 +943,9 @@ fn update_prompt(
                             (ContainerKind::Syringe | ContainerKind::SyringeGun, false) => {
                                 Some(format!("[{apply}]  inject"))
                             }
+                            (ContainerKind::Mop, _) => (focus.target.is_none()
+                                && focus.point.is_some())
+                            .then(|| format!("[{apply}]  mop up spill")),
                             (_, true) => None,
                             (ContainerKind::Pill, false) => Some(format!("[{drink}]  swallow")),
                             (ContainerKind::Patch, false) => {

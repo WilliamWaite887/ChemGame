@@ -109,6 +109,10 @@ pub enum StatusKind {
     /// Prevents hostile NPC pursuit and attacks without sedating, slowing, or
     /// taking ordinary movement/control away from the affected character.
     Pacified,
+    /// Flat on the floor for a moment: a slip or a jolt. Movement stops, but
+    /// unlike sedation this is never a casualty, so it stays out of
+    /// `Bloodstream::incapacitated` and Medical is never called for it.
+    KnockedDown,
 }
 
 impl StatusKind {
@@ -117,12 +121,12 @@ impl StatusKind {
     /// The network compatibility fingerprint includes this literal. Keep it
     /// in the same append-only order as [`Self::ALL`] so a status addition or
     /// reorder cannot silently connect peers that disagree about enum tags.
-    pub const NETWORK_SCHEMA: &'static str = "Sluggish|Hastened|Blurred|Unsteady|Drunk|Irradiated|Stabilized|Sedated|Euphoric|Hallucinating|Paranoid|Analgesic|Burning|Chilled|RadiationShield|Choking|Mutating|Focused|Happiness|Sadness|Obscured|Muted|Pacified";
+    pub const NETWORK_SCHEMA: &'static str = "Sluggish|Hastened|Blurred|Unsteady|Drunk|Irradiated|Stabilized|Sedated|Euphoric|Hallucinating|Paranoid|Analgesic|Burning|Chilled|RadiationShield|Choking|Mutating|Focused|Happiness|Sadness|Obscured|Muted|Pacified|KnockedDown";
 
     /// Stable iteration order for audits, replication registration and UI.
     /// New variants are appended so existing binary enum discriminants remain
     /// stable for old statuses.
-    pub const ALL: [StatusKind; 23] = [
+    pub const ALL: [StatusKind; 24] = [
         StatusKind::Sluggish,
         StatusKind::Hastened,
         StatusKind::Blurred,
@@ -146,6 +150,7 @@ impl StatusKind {
         StatusKind::Obscured,
         StatusKind::Muted,
         StatusKind::Pacified,
+        StatusKind::KnockedDown,
     ];
 
     /// Damage this status deals per metabolism tick at the given intensity.
@@ -215,6 +220,7 @@ impl StatusKind {
             StatusKind::Obscured => "Obscured",
             StatusKind::Muted => "Muted",
             StatusKind::Pacified => "Pacified",
+            StatusKind::KnockedDown => "Knocked down",
         }
     }
 
@@ -234,6 +240,7 @@ impl StatusKind {
             StatusKind::Choking => (1.0 - 0.08 * intensity).max(0.65),
             StatusKind::Focused => (1.0 + 0.03 * intensity).min(1.12),
             StatusKind::Sadness => (1.0 - 0.08 * intensity).max(0.65),
+            StatusKind::KnockedDown if intensity > 0.0 => 0.0,
             _ => 1.0,
         }
     }
@@ -316,6 +323,7 @@ impl StatusKind {
                 | StatusKind::Sadness
                 | StatusKind::Muted
                 | StatusKind::Pacified
+                | StatusKind::KnockedDown
         )
     }
 }
@@ -461,6 +469,10 @@ impl ReagentEffect {
     }
 }
 
+fn one() -> f32 {
+    1.0
+}
+
 /// What a reagent does to the station when released from a container.
 ///
 /// These are intentionally declarative: `chem_sim` defines and validates the
@@ -476,8 +488,14 @@ pub enum WorldEffect {
     Ignite { intensity: f32, seconds: f32 },
     /// Releases a cloud which carries the source solution to touched bodies.
     ReleaseSmoke { radius: f32, seconds: f32 },
-    /// Makes a puddle slippery for the given lifetime.
-    Slippery { seconds: f32 },
+    /// Makes a puddle slippery for the given lifetime. `strength` below 1
+    /// only catches somebody running (water); above 1 it floors anyone who
+    /// moves and slides them further (lube).
+    Slippery {
+        seconds: f32,
+        #[serde(default = "one")]
+        strength: f32,
+    },
     /// Marks a puddle as fuel without igniting it immediately. Contact with a
     /// flame turns this into a `Burning` exposure at the declared intensity.
     Flammable { intensity: f32, seconds: f32 },
@@ -495,6 +513,21 @@ pub enum WorldEffect {
     },
     /// Suppresses burning bodies and ignited chemical material in an area.
     Extinguish { radius: f32, seconds: f32 },
+    /// For as long as the spill lies there, everyone within `radius` feels
+    /// `status` without ever being dosed: radiation off radium, fumes off
+    /// ammonia, calm off pax.
+    Aura {
+        status: StatusKind,
+        radius: f32,
+        intensity: f32,
+    },
+    /// Casts the spill's own colour as light. Presentation only.
+    Glow { radius: f32, intensity: f32 },
+    /// Shocks whoever stands in it. Current carries through any touching
+    /// spill that holds water.
+    Electrify { intensity: f32 },
+    /// Drags at the feet of whoever wades through it.
+    Sticky { strength: f32 },
 }
 
 impl WorldEffect {
@@ -510,19 +543,29 @@ impl WorldEffect {
                 radius, seconds, ..
             }
             | WorldEffect::Extinguish { radius, seconds } => radius.min(seconds),
-            WorldEffect::Slippery { seconds } => seconds,
+            WorldEffect::Slippery { seconds, strength } => seconds.min(strength),
             WorldEffect::Flammable { intensity, seconds } => intensity.min(seconds),
             WorldEffect::Chill { kelvin_per_unit } => kelvin_per_unit,
+            WorldEffect::Aura {
+                radius, intensity, ..
+            }
+            | WorldEffect::Glow { radius, intensity } => radius.min(intensity),
+            WorldEffect::Electrify { intensity } => intensity,
+            WorldEffect::Sticky { strength } => strength,
         }
     }
 
     pub fn is_harmful(self) -> bool {
-        !matches!(
-            self,
-            WorldEffect::Clean { .. }
-                | WorldEffect::Extinguish { .. }
-                | WorldEffect::ExpandFoam { solid: false, .. }
-        )
+        match self {
+            WorldEffect::Aura { status, .. } => status.is_harmful(),
+            _ => !matches!(
+                self,
+                WorldEffect::Clean { .. }
+                    | WorldEffect::Extinguish { .. }
+                    | WorldEffect::ExpandFoam { solid: false, .. }
+                    | WorldEffect::Glow { .. }
+            ),
+        }
     }
 }
 

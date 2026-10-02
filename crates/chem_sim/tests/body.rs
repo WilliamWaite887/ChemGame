@@ -1551,7 +1551,7 @@ fn every_crafted_compound_has_an_explicit_identity() {
 
     assert_eq!(
         products.len(),
-        146,
+        147,
         "the audit should cover every shipped product"
     );
     for id in products {
@@ -1761,9 +1761,17 @@ fn flagship_compounds_expose_their_new_systemic_profiles() {
         .world_effects
         .iter()
         .any(|effect| matches!(effect, WorldEffect::Clean { .. })));
+    // Thermite is inert until lit; what eats the bulkhead is the slag it
+    // burns into.
+    let thermite = data.reagents.get(data.reagent("thermite"));
+    assert!(thermite.world_effects.is_empty());
+    assert_eq!(
+        thermite.material.fuel.as_ref().map(|fuel| fuel.product.as_str()),
+        Some("slag")
+    );
     assert!(data
         .reagents
-        .get(data.reagent("thermite"))
+        .get(data.reagent("slag"))
         .world_effects
         .iter()
         .any(|effect| matches!(effect, WorldEffect::Corrode { .. })));
@@ -1894,4 +1902,32 @@ fn every_new_field_round_trips_through_ron() {
         data.reactions.find("wasted").unwrap().overheat,
         chem_sim::Overheat::Ruin
     );
+}
+
+/// Pyrotechnics and utility chemicals exist to do something to the station.
+/// One with no world behaviour, no detonation and no documented inertness is
+/// a chemical the player has no reason to make.
+#[test]
+fn every_pyrotechnic_and_utility_reagent_does_something_to_the_world() {
+    let data = real();
+    for reagent in data.reagents.iter() {
+        if !reagent
+            .categories
+            .iter()
+            .any(|c| matches!(c, chem_sim::Category::Pyrotechnics | chem_sim::Category::Utility))
+        {
+            continue;
+        }
+        assert!(
+            !reagent.world_effects.is_empty()
+                || reagent.explosive.is_some()
+                || reagent.material.fuel.is_some()
+                || reagent.intentionally_inert
+                // A utility drink (hooch) is used on a body; that is its job.
+                || (!reagent.effects.is_empty()
+                    && !reagent.categories.contains(&chem_sim::Category::Pyrotechnics)),
+            "'{}' is filed as pyrotechnic/utility but does nothing outside a body",
+            reagent.key
+        );
+    }
 }

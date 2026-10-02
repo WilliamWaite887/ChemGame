@@ -40,6 +40,9 @@ pub const BODY_RADIUS: f32 = crate::nav::NAV_RADIUS;
 /// silently stops controlling. 0.54 keeps a margin above that edge.
 pub const CLEARANCE: f32 = 0.54;
 
+/// How wide a berth a walker gives a dangerous spill's edge.
+const HAZARD_MARGIN: f32 = 0.3;
+
 #[derive(Resource, Default)]
 pub struct NpcMotion {
     bodies: HashMap<Entity, Vec3>,
@@ -47,6 +50,10 @@ pub struct NpcMotion {
     waiting: HashSet<Entity>,
     detours: HashMap<Entity, Detour>,
     now: f64,
+    /// Dangerous spills (centre, radius) published by `chem_world` each
+    /// frame. Walkers steer around them like a stationary body, but never
+    /// so hard that a spill across the only doorway strands anyone.
+    hazards: Vec<(Vec3, f32)>,
 }
 
 struct Detour {
@@ -225,6 +232,25 @@ impl NpcMotion {
     }
     pub fn waiting(&self, entity: Entity) -> bool {
         self.waiting.contains(&entity)
+    }
+
+    pub fn set_hazards(&mut self, hazards: Vec<(Vec3, f32)>) {
+        self.hazards = hazards;
+    }
+
+    pub fn hazards(&self) -> &[(Vec3, f32)] {
+        &self.hazards
+    }
+
+    /// Whether stepping `from` to `to` goes into, or deeper into, a hazard.
+    /// Stepping *out* of one is always allowed, so nobody is pinned in a fire.
+    fn enters_hazard(&self, from: Vec3, to: Vec3) -> bool {
+        self.hazards.iter().any(|&(at, radius)| {
+            (to.y - at.y).abs() < 1.5 && {
+                let next = flat(to - at).length();
+                next < radius + HAZARD_MARGIN && next <= flat(from - at).length()
+            }
+        })
     }
 
     /// Follow a short, collision-checked detour around a stationary group.
@@ -411,57 +437,69 @@ impl NpcMotion {
         let mut crowd = false;
         for _ in 0..steps {
             let mut next = None;
-            // Keep right when passing. Opposite headings choose opposite sides.
-            for angle in [0.0_f32, -0.65, -1.15, 0.65, 1.15, -1.57, 1.57] {
-                let d = Vec2::from_angle(angle).rotate(direction);
-                let candidate = position + Vec3::new(d.x, 0.0, d.y) * stride;
-                let candidate = areas.map_or(candidate, |a| {
-                    a.contain_on_surface(candidate, BODY_RADIUS, body_offset)
-                });
-                if flat(candidate - position).length() < stride * 0.3 {
-                    continue;
-                }
-                // Refuses a containment jump into another room, but not the
-                // few centimetres containment slides a body along a wall
-                // corner. Rejecting that slide at the throat of the
-                // Chemistry entrance made the fallback angles back away from
-                // it, and the walker jittered on the spot every frame.
-                // Rooms are at least a wall plus two body radii apart, so
-                // 0.1 m cannot cross one.
-                if flat(candidate - position).length() > stride * 1.05 + 0.1 {
-                    continue;
-                }
-                let blocked = self.bodies.iter().any(|(&other, &at)| {
-                    if other == entity {
-                        return false;
+            // First look for a heading that keeps clear of hazards; only if
+            // none exists (a spill across a whole corridor) walk on through.
+            for respect_hazards in [true, false] {
+                let mut hazard = false;
+                // Keep right when passing. Opposite headings choose opposite sides.
+                for angle in [0.0_f32, -0.65, -1.15, 0.65, 1.15, -1.57, 1.57] {
+                    let d = Vec2::from_angle(angle).rotate(direction);
+                    let candidate = position + Vec3::new(d.x, 0.0, d.y) * stride;
+                    let candidate = areas.map_or(candidate, |a| {
+                        a.contain_on_surface(candidate, BODY_RADIUS, body_offset)
+                    });
+                    if flat(candidate - position).length() < stride * 0.3 {
+                        continue;
                     }
-                    // Existing bad spawn positions may only move toward greater separation.
-                    let old = flat(position - at).length();
-                    if old < CLEARANCE && (position.y - at.y).abs() < 1.2 {
-                        return flat(candidate - at).length() <= old + 0.00001;
+                    // Refuses a containment jump into another room, but not the
+                    // few centimetres containment slides a body along a wall
+                    // corner. Rejecting that slide at the throat of the
+                    // Chemistry entrance made the fallback angles back away from
+                    // it, and the walker jittered on the spot every frame.
+                    // Rooms are at least a wall plus two body radii apart, so
+                    // 0.1 m cannot cross one.
+                    if flat(candidate - position).length() > stride * 1.05 + 0.1 {
+                        continue;
                     }
-                    sweeps_body(position, candidate, at)
-                });
-                if blocked {
-                    crowd = true;
-                    continue;
+                    let blocked = self.bodies.iter().any(|(&other, &at)| {
+                        if other == entity {
+                            return false;
+                        }
+                        // Existing bad spawn positions may only move toward greater separation.
+                        let old = flat(position - at).length();
+                        if old < CLEARANCE && (position.y - at.y).abs() < 1.2 {
+                            return flat(candidate - at).length() <= old + 0.00001;
+                        }
+                        sweeps_body(position, candidate, at)
+                    });
+                    if blocked {
+                        crowd = true;
+                        continue;
+                    }
+                    if respect_hazards && self.enters_hazard(position, candidate) {
+                        hazard = true;
+                        continue;
+                    }
+                    // Give an outgoing body room to reach the doorway before entering.
+                    if !self.departing.contains(&entity)
+                        && angle == 0.0
+                        && self.bodies.iter().any(|(e, at)| {
+                            self.departing.contains(e)
+                                && (at.y - position.y).abs() < 1.2
+                                && flat(*at - position).length() < 1.2
+                                && flat(candidate - *at).length() < flat(position - *at).length()
+                        })
+                    {
+                        crowd = true;
+                        continue;
+                    }
+                    next = Some(candidate);
+                    diverted |= angle != 0.0;
+                    break;
                 }
-                // Give an outgoing body room to reach the doorway before entering.
-                if !self.departing.contains(&entity)
-                    && angle == 0.0
-                    && self.bodies.iter().any(|(e, at)| {
-                        self.departing.contains(e)
-                            && (at.y - position.y).abs() < 1.2
-                            && flat(*at - position).length() < 1.2
-                            && flat(candidate - *at).length() < flat(position - *at).length()
-                    })
-                {
-                    crowd = true;
-                    continue;
+                if next.is_some() || !hazard {
+                    break;
                 }
-                next = Some(candidate);
-                diverted |= angle != 0.0;
-                break;
             }
             match next {
                 Some(at) => position = at,
@@ -483,6 +521,58 @@ impl NpcMotion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Walks `entity` toward `goal` for `frames` 0.1m steps.
+    fn walk(motion: &mut NpcMotion, entity: Entity, mut at: Vec3, goal: Vec3, frames: usize) -> Vec<Vec3> {
+        let mut trail = vec![at];
+        for _ in 0..frames {
+            let toward = (goal - at).normalize_or_zero() * 0.1;
+            at = motion.step(entity, at, at + toward, None, 0.0);
+            trail.push(at);
+        }
+        trail
+    }
+
+    #[test]
+    fn walkers_go_around_a_dangerous_spill_and_still_arrive() {
+        let mut motion = NpcMotion::default();
+        let spill = Vec3::new(2.0, 0.0, 0.0);
+        motion.set_hazards(vec![(spill, 0.6)]);
+        let goal = Vec3::new(4.0, 0.0, 0.0);
+        let trail = walk(&mut motion, Entity::from_bits(1), Vec3::ZERO, goal, 120);
+        assert!(trail.iter().all(|at| flat(*at - spill).length() >= 0.6));
+        assert!(flat(*trail.last().unwrap() - goal).length() < 0.2);
+    }
+
+    #[test]
+    fn nobody_is_pinned_inside_a_spill_or_stranded_by_one() {
+        let mut motion = NpcMotion::default();
+        motion.set_hazards(vec![(Vec3::ZERO, 1.0)]);
+        let out = motion.step(Entity::from_bits(1), Vec3::ZERO, Vec3::X * 0.1, None, 0.0);
+        assert!(out.x > 0.05, "walking out of a fire is always allowed");
+
+        // A spill across the whole of a 2m corridor: the walker crosses it
+        // rather than standing at its edge forever.
+        let mut areas = WalkableAreas::default();
+        areas.push(
+            crate::lab::Bounds {
+                min_x: 0.0,
+                max_x: 2.0,
+                min_z: -5.0,
+                max_z: 5.0,
+            },
+            None,
+        );
+        motion.set_hazards(vec![(Vec3::new(1.0, 0.0, 0.0), 1.6)]);
+        let walker = Entity::from_bits(2);
+        let goal = Vec3::new(1.0, 0.0, 4.0);
+        let mut at = Vec3::new(1.0, 0.0, -4.0);
+        for _ in 0..200 {
+            let toward = (goal - at).normalize_or_zero() * 0.1;
+            at = motion.step(walker, at, at + toward, Some(&areas), 0.0);
+        }
+        assert!(at.z > 3.5, "stranded at {at}");
+    }
     #[test]
     fn sweep_detects_a_body_between_clear_endpoints() {
         assert!(sweeps_body(Vec3::ZERO, Vec3::X * 5.0, Vec3::X * 2.5));

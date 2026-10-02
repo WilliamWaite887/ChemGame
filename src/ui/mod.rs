@@ -265,7 +265,7 @@ impl Plugin for UiPlugin {
                     bookmarks::update_bookmark_keys,
                     bookmarks::animate_bookmarks,
                 ),
-                sync_panel,
+                (sync_panel, restore_panel_scroll).chain(),
                 // After the spawn, so a panel drawn this frame takes its first
                 // entrance step now rather than flashing at full size for one
                 // frame - the same reason `sync_thermostat_slider` sits here.
@@ -320,6 +320,7 @@ impl Plugin for UiPlugin {
         .init_resource::<HplcView>()
         .init_resource::<SocialView>()
         .init_resource::<LastPanel>()
+        .init_resource::<CarriedScroll>()
         .init_resource::<LastSignState>()
         .init_resource::<ThermostatDrag>()
         .init_resource::<RadioDispatchQueue>()
@@ -408,6 +409,9 @@ enum PanelAction {
     SetBookPage(usize),
     OpenRecipe(ReactionId),
     CloseRecipe,
+    /// Open or close a made ingredient's recipe in the tree screen, by its
+    /// place in the tree - see [`BookView::tree_open`].
+    ToggleTreeNode(u64),
     /// Prop a recipe up on the machine reference rail. Distinct from
     /// [`PanelAction::OpenRecipe`] so that picking one beside the machine does
     /// not also navigate the book to that recipe's tree screen.
@@ -618,6 +622,12 @@ struct BookView {
     page: usize,
     /// The recipe whose tree screen is open, if any. `None` is the list.
     open_recipe: Option<ReactionId>,
+    /// Made ingredients whose own recipe is opened out in the tree screen,
+    /// keyed by their path from the product rather than by recipe: a shared
+    /// precursor (sulphuric acid) feeds several branches, and opening it on
+    /// one must not open every copy. Cleared whenever a different recipe is
+    /// opened.
+    tree_open: Vec<u64>,
     /// The recipe the machine reference rail is showing, when the player
     /// picked one from the rail's own list. Separate from `open_recipe` so
     /// that browsing the book does not disturb what a chemist has propped up
@@ -661,6 +671,46 @@ struct PanelViews<'w, 's> {
     packaging: Res<'w, mixing::PackagingDraft>,
     mixing_scroll: Query<'w, 's, (&'static mixing::ScrollArea, &'static ScrollPosition)>,
     reports: Query<'w, 's, &'static crate::analysis_reports::AnalyzerSnapshot>,
+    panes: Query<'w, 's, &'static ScrollPosition, With<ScrollPane>>,
+    children: Query<'w, 's, &'static Children>,
+    carried: ResMut<'w, CarriedScroll>,
+}
+
+/// Scroll offsets of the panel `sync_panel` just tore down, depth-first, for
+/// [`restore_panel_scroll`] to hand to the rebuilt panes. Empty when the
+/// rebuild was a navigation (new screen, page, tab), which should start at the
+/// top.
+#[derive(Resource, Default)]
+struct CarriedScroll(Vec<f32>);
+
+/// A rebuild because a radio line landed or a standing ticked must not yank a
+/// player reading a long list back to the top - `sync_panel` despawns every
+/// pane, and a fresh one starts at zero.
+fn restore_panel_scroll(
+    mut carried: ResMut<CarriedScroll>,
+    roots: Query<Entity, Added<PanelRoot>>,
+    children: Query<&Children>,
+    mut panes: Query<&mut ScrollPosition, With<ScrollPane>>,
+) {
+    if carried.0.is_empty() {
+        return;
+    }
+    let offsets = std::mem::take(&mut carried.0);
+    let fresh: Vec<Entity> = roots
+        .iter()
+        .flat_map(|root| children.iter_descendants_depth_first(root))
+        .filter(|entity| panes.contains(*entity))
+        .collect();
+    // A different pane count means a different layout; matching by position
+    // would scroll the wrong list.
+    if fresh.len() != offsets.len() {
+        return;
+    }
+    for (entity, y) in fresh.into_iter().zip(offsets) {
+        if let Ok(mut position) = panes.get_mut(entity) {
+            position.y = y;
+        }
+    }
 }
 
 /// Everything the open panel displays, flattened for comparison.
@@ -753,6 +803,7 @@ struct PanelSignature {
     /// The recipe whose tree screen is open, if any - same rationale as
     /// `book_category`: opening or closing it changes what the panel shows.
     book_recipe: Option<ReactionId>,
+    book_tree_open: Vec<u64>,
     /// The recipe propped up on the machine reference rail, and the heading it
     /// is browsing. Same rationale again: both change what the panel shows.
     rail_recipe: Option<ReactionId>,
@@ -864,6 +915,7 @@ impl Default for PanelSignature {
             book_filter: BookFilter::All,
             book_page: 0,
             book_recipe: None,
+            book_tree_open: Vec::new(),
             rail_recipe: None,
             rail_category: None,
             department_standing: Vec::new(),
@@ -1551,7 +1603,7 @@ fn sync_panel(
     containers: SlotContents,
     storage: StorageView,
     knowledge: Res<Knowledge>,
-    views: PanelViews,
+    mut views: PanelViews,
     catalog: Option<Res<ProduceCatalog>>,
     campaign: Option<Res<Campaign>>,
     arc_script: Option<Res<crate::arc::Script>>,
@@ -1714,6 +1766,7 @@ fn sync_panel(
         book_filter: views.book.filter,
         book_page: views.book.page,
         book_recipe: views.book.open_recipe,
+        book_tree_open: views.book.tree_open.clone(),
         rail_recipe: views.book.rail_recipe,
         rail_category: views.book.rail_category,
         department_standing: Department::ALL
@@ -1758,7 +1811,33 @@ fn sync_panel(
     } else {
         bookmarks::PanelEntrance::arriving()
     };
+    let same_view = previous.0.mode == signature.mode
+        && previous.0.container == signature.container
+        && previous.0.container_b == signature.container_b
+        && previous.0.container_c == signature.container_c
+        && previous.0.book_category == signature.book_category
+        && previous.0.book_tab == signature.book_tab
+        && previous.0.book_held_slot == signature.book_held_slot
+        && previous.0.book_filter == signature.book_filter
+        && previous.0.book_page == signature.book_page
+        && previous.0.book_recipe == signature.book_recipe
+        && previous.0.rail_recipe == signature.rail_recipe
+        && previous.0.rail_category == signature.rail_category
+        && previous.0.social_view == signature.social_view
+        && previous.0.hplc_selection == signature.hplc_selection;
     previous.into_inner().0 = signature;
+
+    let offsets = if same_view {
+        existing
+            .iter()
+            .flat_map(|root| views.children.iter_descendants_depth_first(root))
+            .filter_map(|entity| views.panes.get(entity).ok())
+            .map(|position| position.y)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    views.carried.0 = offsets;
 
     for panel in &existing {
         commands.entity(panel).despawn();
@@ -2967,11 +3046,9 @@ fn draw_resident_record(panel: &mut ChildSpawnerCommands, resident: &ResidentSoc
 /// lines.
 ///
 /// Rendered declaratively from whatever snapshot `BoardView` supplied this
-/// rebuild, not patched in place: `sync_panel` resets `ScrollPosition` to
-/// zero on every rebuild, and radio lines land on their own clock throughout
-/// play, so wiring live updates in here would mean a player reading old
-/// chatter gets yanked back to the top on almost every delivery anywhere in
-/// the lab. `PanelSignature.department_standing` already forces a rebuild on
+/// rebuild, not patched in place: `radio_scroll_state` carries the reader's
+/// offset (or bottom-pinning) across each rebuild, and
+/// `PanelSignature.department_standing` already forces a rebuild on
 /// essentially every delivery anyway, so this is current whenever the board
 /// legitimately redraws for any other reason.
 #[derive(Component)]
@@ -5984,6 +6061,7 @@ fn spawn_reference_book(
                                 knowledge,
                                 &progress,
                                 db.reactions.get(id),
+                                &view.tree_open,
                                 icons,
                             ),
                             (BookTab::Recipes, None) => {
@@ -6813,12 +6891,9 @@ fn recipe_complexity_line(reaction: &chem_sim::Reaction) -> String {
     traits.join("  ·  ")
 }
 
-/// How many levels of "what feeds this" the tree draws before giving up and
-/// saying so. Current data's deepest chain (arithrazine ← hyronalin ←
-/// dylovene) is 2; this leaves generous headroom without being unbounded.
+/// How many levels of "what feeds this" the tree will open. Current data's
+/// deepest chain is a handful; this leaves headroom without being unbounded.
 const MAX_TREE_DEPTH: usize = 8;
-/// Horizontal shift per nesting level.
-const TREE_INDENT: f32 = 22.0;
 
 fn section_header(
     parent: &mut ChildSpawnerCommands,
@@ -7595,19 +7670,40 @@ fn world_effect_icon(effect: &chem_sim::WorldEffect) -> (BookIcon, &'static str,
             "Extinguish",
             Color::srgb(0.44, 0.72, 0.96),
         ),
+        chem_sim::WorldEffect::Aura {
+            status: chem_sim::StatusKind::Irradiated,
+            ..
+        } => (BookIcon::Radiation, "Radiates", Color::srgb(0.45, 0.90, 0.40)),
+        chem_sim::WorldEffect::Aura { .. } => (BookIcon::Smoke, "Fumes", TEXT_DIM),
+        chem_sim::WorldEffect::Glow { .. } => {
+            (BookIcon::Flash, "Glows", Color::srgb(0.95, 0.90, 0.58))
+        }
+        chem_sim::WorldEffect::Electrify { .. } => {
+            (BookIcon::Flash, "Electrified", Color::srgb(0.40, 0.80, 1.00))
+        }
+        chem_sim::WorldEffect::Sticky { .. } => (
+            BookIcon::Slippery,
+            "Sticky",
+            Color::srgb(0.78, 0.60, 0.30),
+        ),
     }
 }
 
-/// The formula screen for one recipe: itself, then - only while known, so a
-/// locked step's own ingredients stay the same spoiler the hint system
-/// already withholds everywhere else - everything that feeds it, one level
-/// deeper per step back through the chain.
+/// The formula screen for one recipe: a horizontal dependency tree reading
+/// left to right into the product, then the product's full write-up.
+///
+/// Only the product's direct inputs show at first; a made-not-dispensed input
+/// opens its own recipe and inputs when clicked. Drawing every step at once
+/// repeated a shared precursor (sulphuric acid) at full size on every branch
+/// and buried the chain. A locked step never opens: its ingredients stay the
+/// same spoiler the hint system withholds everywhere else.
 fn spawn_recipe_tree(
     columns: &mut ChildSpawnerCommands,
     db: &ChemDb,
     knowledge: &Knowledge,
     progress: &RecipeProgress,
     root: &chem_sim::Reaction,
+    open: &[u64],
     icons: &BookIconAssets,
 ) {
     columns
@@ -7634,44 +7730,321 @@ fn spawn_recipe_tree(
                     ScrollPane,
                 ))
                 .with_children(|pane| {
-                    let mut visited = HashSet::new();
-                    render_recipe_node(pane, db, knowledge, progress, root, 0, &mut visited, icons);
+                    if knowledge.is_known(root.id) {
+                        section_header(
+                            pane,
+                            icons,
+                            BookIcon::Dependency,
+                            "DEPENDENCY MAP",
+                            "Inputs flow left into the product on the right. Click a made ingredient to show its recipe.",
+                        );
+                        pane.spawn((
+                            Node {
+                                flex_direction: FlexDirection::Row,
+                                flex_shrink: 0.0,
+                                padding: UiRect::vertical(px(6)),
+                                overflow: Overflow::scroll_x(),
+                                ..default()
+                            },
+                            ScrollPosition::default(),
+                            ScrollPane,
+                        ))
+                        .with_children(|tree| {
+                            let mut visited = HashSet::new();
+                            tree_branch(
+                                tree,
+                                db,
+                                knowledge,
+                                progress,
+                                open,
+                                TreeStep::Root(root),
+                                0,
+                                0,
+                                &mut visited,
+                                icons,
+                            );
+                        });
+                    }
+                    recipe_detail(pane, db, knowledge, progress, root, icons);
                 });
         });
 }
 
-/// One node in the formula tree: itself, then its ingredients one level
-/// deeper if it's known.
+/// What a [`tree_branch`] is drawing.
+#[derive(Clone, Copy)]
+enum TreeStep<'a> {
+    /// The recipe the screen is about. Drawn through its own reaction rather
+    /// than `producer_of` its product, which may name a different method.
+    Root(&'a chem_sim::Reaction),
+    Input {
+        reagent: ReagentId,
+        amount: Units,
+        catalyst: bool,
+    },
+}
+
+/// One step of the horizontal tree: its inputs in a column on the left when
+/// it is open, a connector, then its own card on the right.
 ///
 /// `visited` tracks reactions open on the *current branch* only (inserted on
-/// entry, removed before returning) - not the whole tree, since two branches
-/// legitimately sharing an ingredient (bicaridine and tricordrazine both need
-/// dylovene) must both still render it. Nothing in `chem_sim`'s types rules
-/// out an actual cycle, so this must not panic if one appears; it prints a
-/// line and stops instead.
-fn render_recipe_node(
+/// entry, removed before returning) - two branches legitimately sharing an
+/// ingredient must both still draw it. Nothing in `chem_sim`'s types rules out
+/// an actual cycle, so a repeat simply stays closed rather than recursing.
+#[allow(clippy::too_many_arguments)]
+fn tree_branch(
+    parent: &mut ChildSpawnerCommands,
+    db: &ChemDb,
+    knowledge: &Knowledge,
+    progress: &RecipeProgress,
+    open: &[u64],
+    step: TreeStep,
+    depth: usize,
+    path: u64,
+    visited: &mut HashSet<ReactionId>,
+    icons: &BookIconAssets,
+) {
+    let producer = match step {
+        TreeStep::Root(reaction) => Some(reaction),
+        TreeStep::Input { reagent, .. } => db.reactions.producer_of(reagent),
+    };
+    let expanded = producer.filter(|_| depth == 0 || open.contains(&path));
+    let feeds = expanded.filter(|reaction| {
+        knowledge.is_known(reaction.id) && depth < MAX_TREE_DEPTH && !visited.contains(&reaction.id)
+    });
+
+    parent
+        .spawn(Node {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            flex_shrink: 0.0,
+            margin: UiRect::vertical(px(3)),
+            ..default()
+        })
+        .with_children(|branch| {
+            if let Some(reaction) = feeds {
+                visited.insert(reaction.id);
+                branch
+                    .spawn(Node {
+                        flex_direction: FlexDirection::Column,
+                        ..default()
+                    })
+                    .with_children(|inputs| {
+                        let reactants = reaction.reactants.iter().map(|&(id, amount)| (id, amount, false));
+                        let catalysts = reaction.catalysts.iter().map(|&(id, amount)| (id, amount, true));
+                        let all: Vec<_> = reactants.chain(catalysts).collect();
+                        for (index, &(reagent, amount, catalyst)) in all.iter().enumerate() {
+                            // Where this input sits, not which reagent it is:
+                            // see `BookView::tree_open`.
+                            let child = {
+                                use std::hash::{Hash, Hasher};
+                                let mut hasher = std::hash::DefaultHasher::new();
+                                (path, index).hash(&mut hasher);
+                                hasher.finish()
+                            };
+                            // Right-aligned so a short branch (a raw leaf beside
+                            // an opened sibling) still meets the same bracket,
+                            // and its card sits in its own depth's column.
+                            inputs
+                                .spawn(Node {
+                                    flex_direction: FlexDirection::Row,
+                                    justify_content: JustifyContent::FlexEnd,
+                                    ..default()
+                                })
+                                .with_children(|input| {
+                                    tree_branch(
+                                        input,
+                                        db,
+                                        knowledge,
+                                        progress,
+                                        open,
+                                        TreeStep::Input { reagent, amount, catalyst },
+                                        depth + 1,
+                                        child,
+                                        visited,
+                                        icons,
+                                    );
+                                    input.spawn(tree_bracket(index == 0, index + 1 == all.len()));
+                                });
+                        }
+                    });
+                branch.spawn(tree_connector());
+                visited.remove(&reaction.id);
+            }
+            tree_card(branch, db, knowledge, progress, step, producer, expanded.is_some(), depth, path, icons);
+        });
+}
+
+/// One input's slice of the bracket gathering a step's inputs: a stub out of
+/// the input, and the vertical run only between the first input and the last,
+/// so the bracket stops at the outermost stubs instead of overshooting them.
+fn tree_bracket(first: bool, last: bool) -> impl Bundle {
+    let half = |open: bool| {
+        (
+            Node {
+                flex_grow: 1.0,
+                border: UiRect::right(px(if open { 0 } else { 2 })),
+                ..default()
+            },
+            BorderColor::all(TEXT_DIM),
+        )
+    };
+    (
+        Node {
+            width: px(14),
+            flex_shrink: 0.0,
+            flex_direction: FlexDirection::Column,
+            ..default()
+        },
+        children![
+            half(first),
+            (
+                Node {
+                    height: px(2),
+                    ..default()
+                },
+                BackgroundColor(TEXT_DIM),
+            ),
+            half(last),
+        ],
+    )
+}
+
+/// The short horizontal line joining a card to the bracket beside it.
+fn tree_connector() -> impl Bundle {
+    (
+        Node {
+            width: px(14),
+            height: px(2),
+            flex_shrink: 0.0,
+            ..default()
+        },
+        BackgroundColor(TEXT_DIM),
+    )
+}
+
+/// One card in the tree. A made ingredient is a button that opens or closes
+/// its recipe; a raw one is a plain leaf.
+#[allow(clippy::too_many_arguments)]
+fn tree_card(
+    branch: &mut ChildSpawnerCommands,
+    db: &ChemDb,
+    knowledge: &Knowledge,
+    progress: &RecipeProgress,
+    step: TreeStep,
+    producer: Option<&chem_sim::Reaction>,
+    expanded: bool,
+    depth: usize,
+    path: u64,
+    icons: &BookIconAssets,
+) {
+    let (reagent, amount, catalyst) = match step {
+        TreeStep::Root(reaction) => (
+            reaction.products.first().map(|(id, _)| *id),
+            None,
+            false,
+        ),
+        TreeStep::Input { reagent, amount, catalyst } => (Some(reagent), Some(amount), catalyst),
+    };
+    let definition = reagent.map(|id| db.reagents.get(id));
+    let mut node = section();
+    // A fixed width rather than a min/max range: wrapped text is measured
+    // against a definite width, and a range let the card size itself to the
+    // unwrapped line and then come up short once the text wrapped.
+    node.width = px(if expanded { 250 } else { 180 });
+    node.flex_shrink = 0.0;
+    node.border = UiRect::all(px(1));
+    let mut card = branch.spawn((
+        node,
+        BackgroundColor(SECTION_BG),
+        BorderColor::all(if depth == 0 { BOOK_ACCENT } else { TEXT_DIM }),
+    ));
+    if producer.is_some() && depth > 0 {
+        let (background, _) = button_colors(ButtonTone::Choice, Interaction::None, false);
+        card.insert((
+            Button,
+            BackgroundColor(background),
+            PanelAction::ToggleTreeNode(path),
+        ));
+    }
+    card.with_children(|card| {
+        card.spawn(row()).with_children(|heading| {
+            if let Some(definition) = definition {
+                let [r, g, b] = definition.color;
+                heading.spawn(swatch_chip(Color::srgb(r, g, b)));
+            }
+            let name = match (definition, producer) {
+                (Some(definition), _) => definition.name.clone(),
+                (None, Some(reaction)) => product_name(db, reaction.id),
+                (None, None) => String::new(),
+            };
+            heading.spawn(label(
+                match amount {
+                    Some(amount) => format!(" {amount} {name}"),
+                    None => format!(" {name}"),
+                },
+                if depth == 0 { 18.0 } else { 14.0 },
+                TEXT,
+            ));
+        });
+        if catalyst {
+            card.spawn(label(
+                "catalyst, not consumed",
+                12.0,
+                Color::srgb(0.82, 0.70, 0.38),
+            ));
+        }
+        let Some(reaction) = producer else {
+            card.spawn(label("raw reagent", 12.0, TEXT_DIM));
+            if let (Some(definition), Some(reagent)) = (definition, reagent) {
+                if definition.dispensable && !knowledge.is_reagent_unlocked(db, reagent) {
+                    card.spawn(label(
+                        format!("locked at ChemMaster 5000 / tier {}", definition.tier),
+                        12.0,
+                        Color::srgb(0.80, 0.60, 0.45),
+                    ));
+                }
+            }
+            return;
+        };
+        let state = progress.state(knowledge, reaction);
+        card.spawn(label(state.label(), 12.0, state.color()));
+        if !expanded {
+            card.spawn(label("+ show recipe", 12.0, BOOK_ACCENT));
+            return;
+        }
+        if knowledge.is_known(reaction.id) {
+            card.spawn(label(recipe_line(db, reaction), 12.0, TEXT));
+            card.spawn(wrap_row()).with_children(|facts| {
+                fact_chip(
+                    facts,
+                    icons,
+                    reaction_process_icon(reaction),
+                    reaction_process_label(reaction),
+                    "Process",
+                    preparation_line(db, reaction),
+                    reaction_process_color(reaction),
+                );
+            });
+        } else {
+            card.spawn(label(state.explanation(), 12.0, TEXT_DIM));
+        }
+        if depth > 0 {
+            card.spawn(label("- hide recipe", 12.0, BOOK_ACCENT));
+        }
+    });
+}
+
+/// The product's full write-up under the tree: properties, formula, process,
+/// overdose and effects while known; state, hints and the study button while
+/// not.
+fn recipe_detail(
     pane: &mut ChildSpawnerCommands,
     db: &ChemDb,
     knowledge: &Knowledge,
     progress: &RecipeProgress,
     reaction: &chem_sim::Reaction,
-    depth: usize,
-    visited: &mut HashSet<ReactionId>,
     icons: &BookIconAssets,
 ) {
-    if depth > MAX_TREE_DEPTH {
-        pane.spawn(label("…chain too deep to show.", 12.0, TEXT_DIM));
-        return;
-    }
-    if !visited.insert(reaction.id) {
-        pane.spawn(label(
-            "…already shown further up this branch.",
-            12.0,
-            TEXT_DIM,
-        ));
-        return;
-    }
-
     let known = knowledge.is_known(reaction.id);
     let state = progress.state(knowledge, reaction);
     let title = product_name(db, reaction.id);
@@ -7681,7 +8054,6 @@ fn render_recipe_node(
         .map(|(id, _)| db.reagents.get(*id));
 
     let mut node = section();
-    node.margin.left = px(depth as f32 * TREE_INDENT);
     node.border = UiRect::left(px(2.0));
 
     pane.spawn((
@@ -7696,90 +8068,38 @@ fn render_recipe_node(
                 let [r, g, b] = product.color;
                 heading.spawn(swatch_chip(Color::srgb(r, g, b)));
             }
-            heading.spawn(label(
-                title.clone(),
-                if depth == 0 { 22.0 } else { 16.0 },
-                TEXT,
-            ));
-            if depth > 0 {
-                heading
-                    .spawn(icon_badge(
-                        "Dependency",
-                        "This recorded method produces an ingredient required further up the chain.",
-                        30.0,
-                    ))
-                    .with_children(|badge| {
-                        badge.spawn(icon_image(
-                            icons,
-                            BookIcon::Dependency,
-                            17.0,
-                            BOOK_ACCENT,
-                        ));
-                    });
-            }
+            heading.spawn(label(title.clone(), 22.0, TEXT));
         });
 
-        if depth == 0 {
-            if let Some(product) = product {
-                let properties = product.material.description();
-                if !properties.is_empty() { entry.spawn(label(properties, 13.0, TEXT_DIM)); }
-                for behavior in db.reactions.iter().filter(|r| r.residue && !r.material_only && r.reactants.iter().any(|(id,_)| *id == product.id)) {
-                    entry.spawn(label(format!("Reaction hazard: {}", behavior.hints.first().map_or("Leaves residue.", String::as_str)), 12.0, HPLC_IMPURITY));
-                }
+        if let Some(product) = product {
+            let properties = product.material.description();
+            if !properties.is_empty() { entry.spawn(label(properties, 13.0, TEXT_DIM)); }
+            for behavior in db.reactions.iter().filter(|r| r.residue && !r.material_only && r.reactants.iter().any(|(id,_)| *id == product.id)) {
+                entry.spawn(label(format!("Reaction hazard: {}", behavior.hints.first().map_or("Leaves residue.", String::as_str)), 12.0, HPLC_IMPURITY));
             }
-            if let Some(treats) = product.and_then(|p| p.treats.as_ref()) {
-                entry.spawn(label(treats.clone(), 15.0, TEXT_DIM));
-            }
+        }
+        if let Some(treats) = product.and_then(|p| p.treats.as_ref()) {
+            entry.spawn(label(treats.clone(), 15.0, TEXT_DIM));
         }
 
         if known {
-            if depth == 0 {
-                formula_strip(entry, db, reaction, icons);
-                process_dashboard(entry, db, reaction, icons);
-                if let Some(overdose) = product.and_then(|p| p.overdose) {
-                    entry.spawn(wrap_row()).with_children(|warning| {
-                        fact_chip(
-                            warning,
-                            icons,
-                            BookIcon::Overdose,
-                            format!(">{overdose} / dose"),
-                            "Overdose threshold",
-                            "A single administered dose above this quantity activates overdose effects.",
-                            Color::srgb(0.90, 0.62, 0.45),
-                        );
-                    });
-                }
-                if let Some(product) = product {
-                    effects_dashboard(entry, product, icons);
-                }
-            } else {
-                // Dependencies remain useful as a tree, but do not repeat the
-                // full workstation, overdose and material profile at every
-                // level. Their own detail screen is one click away from the
-                // browse view when that information is needed.
-                entry.spawn(label(recipe_line(db, reaction), 13.0, TEXT));
-                entry.spawn(wrap_row()).with_children(|facts| {
+            formula_strip(entry, db, reaction, icons);
+            process_dashboard(entry, db, reaction, icons);
+            if let Some(overdose) = product.and_then(|p| p.overdose) {
+                entry.spawn(wrap_row()).with_children(|warning| {
                     fact_chip(
-                        facts,
+                        warning,
                         icons,
-                        reaction_process_icon(reaction),
-                        reaction_process_label(reaction),
-                        "Dependency process",
-                        preparation_line(db, reaction),
-                        BOOK_ACCENT,
+                        BookIcon::Overdose,
+                        format!(">{overdose} / dose"),
+                        "Overdose threshold",
+                        "A single administered dose above this quantity activates overdose effects.",
+                        Color::srgb(0.90, 0.62, 0.45),
                     );
-                    if !reaction.catalysts.is_empty() {
-                        fact_chip(
-                            facts,
-                            icons,
-                            BookIcon::Catalyst,
-                            reaction.catalysts.len().to_string(),
-                            "Catalyst",
-                            "Required but not consumed.",
-                            Color::srgb(0.82, 0.70, 0.38),
-                        );
-                    }
                 });
+            }
+            if let Some(product) = product {
+                effects_dashboard(entry, product, icons);
             }
             return;
         }
@@ -7814,148 +8134,6 @@ fn render_recipe_node(
                         TEXT_DIM,
                     ));
                 }
-            });
-        }
-    });
-
-    // A locked node's own ingredients stay hidden - the same spoiler
-    // discipline the hint system already enforces everywhere else.
-    if known {
-        if depth == 0 {
-            section_header(
-                pane,
-                icons,
-                BookIcon::Dependency,
-                "DEPENDENCY MAP",
-                "Recorded precursor methods and raw materials feeding the selected formula.",
-            );
-        }
-        for &(reagent_id, amount) in &reaction.reactants {
-            render_ingredient_node(
-                pane,
-                db,
-                knowledge,
-                progress,
-                reagent_id,
-                amount,
-                false,
-                depth + 1,
-                visited,
-                icons,
-            );
-        }
-        for &(reagent_id, amount) in &reaction.catalysts {
-            render_ingredient_node(
-                pane,
-                db,
-                knowledge,
-                progress,
-                reagent_id,
-                amount,
-                true,
-                depth + 1,
-                visited,
-                icons,
-            );
-        }
-    }
-
-    visited.remove(&reaction.id);
-}
-
-/// One ingredient row under a known node: recurses one level deeper if
-/// something produces it, otherwise a leaf naming the raw reagent and,
-/// read-only, whether it's still locked at the ChemMaster 5000 - unlocking
-/// still only happens there, so this is a note, not a button.
-#[allow(clippy::too_many_arguments)]
-fn render_ingredient_node(
-    pane: &mut ChildSpawnerCommands,
-    db: &ChemDb,
-    knowledge: &Knowledge,
-    progress: &RecipeProgress,
-    reagent: ReagentId,
-    amount: Units,
-    catalyst: bool,
-    depth: usize,
-    visited: &mut HashSet<ReactionId>,
-    icons: &BookIconAssets,
-) {
-    if let Some(producer) = db.reactions.producer_of(reagent) {
-        if catalyst {
-            let mut note = section();
-            note.margin.left = px(depth as f32 * TREE_INDENT);
-            pane.spawn(note).with_children(|entry| {
-                entry.spawn(label("catalyst, not consumed:", 13.0, TEXT_DIM));
-            });
-        }
-        render_recipe_node(
-            pane, db, knowledge, progress, producer, depth, visited, icons,
-        );
-        return;
-    }
-
-    let definition = db.reagents.get(reagent);
-    let mut line = format!("{amount} {}", definition.name);
-    if catalyst {
-        line.push_str("   (catalyst, not consumed)");
-    }
-
-    let mut node = section();
-    node.margin.left = px(depth as f32 * TREE_INDENT);
-    node.border = UiRect::left(px(2.0));
-
-    pane.spawn((
-        node,
-        BackgroundColor(SECTION_BG),
-        BorderColor::from(TEXT_DIM),
-    ))
-    .with_children(|entry| {
-        entry.spawn(row()).with_children(|ingredient| {
-            ingredient
-                .spawn(icon_badge(
-                    if catalyst {
-                        "Raw catalyst"
-                    } else {
-                        "Raw reagent"
-                    },
-                    if catalyst {
-                        "A base material required by this dependency chain and not consumed."
-                    } else {
-                        "A base material with no recorded precursor method."
-                    },
-                    32.0,
-                ))
-                .with_children(|badge| {
-                    badge.spawn(icon_image(
-                        icons,
-                        if catalyst {
-                            BookIcon::Catalyst
-                        } else {
-                            BookIcon::RawReagent
-                        },
-                        18.0,
-                        if catalyst {
-                            Color::srgb(0.82, 0.70, 0.38)
-                        } else {
-                            TEXT_DIM
-                        },
-                    ));
-                });
-            ingredient.spawn(label(line, 14.0, TEXT));
-        });
-        if definition.dispensable && !knowledge.is_reagent_unlocked(db, reagent) {
-            entry.spawn(row()).with_children(|locked| {
-                locked.spawn(icon_image(
-                    icons,
-                    BookIcon::Locked,
-                    16.0,
-                    Color::srgb(0.80, 0.60, 0.45),
-                ));
-                locked.spawn(label(
-                    format!("locked at ChemMaster 5000  /  tier {}", definition.tier),
-                    12.0,
-                    Color::srgb(0.80, 0.60, 0.45),
-                ));
             });
         }
     });
@@ -8057,13 +8235,17 @@ fn scroll_active_pane(
         .next()
         .and_then(Window::physical_cursor_position);
     // A board contains a radio pane inside its page. Wheel input goes to the
-    // smallest pane under the pointer, so scrolling the radio does not also
-    // move the surrounding service controls.
+    // smallest pane under the pointer that has somewhere to go, so scrolling
+    // the radio does not also move the surrounding service controls, and a
+    // recipe tree that fits does not swallow the page's scroll.
+    let travel = |node: &ComputedNode| (node.content_size() - node.size()).max(Vec2::ZERO);
     let hovered = cursor.and_then(|cursor| {
         book.iter()
             .filter(|(_, _, node, transform)| {
-                node.normalize_point(**transform, cursor)
-                    .is_some_and(|p| p.x.abs() <= 0.5 && p.y.abs() <= 0.5)
+                travel(node) != Vec2::ZERO
+                    && node
+                        .normalize_point(**transform, cursor)
+                        .is_some_and(|p| p.x.abs() <= 0.5 && p.y.abs() <= 0.5)
             })
             .min_by(|a, b| (a.2.size().x * a.2.size().y).total_cmp(&(b.2.size().x * b.2.size().y)))
             .map(|(entity, ..)| entity)
@@ -8073,10 +8255,15 @@ fn scroll_active_pane(
         if Some(entity) != hovered.or(only) {
             continue;
         }
-        // Content taller than the box is exactly how far it can travel.
-        let limit = (computed.content_size().y - computed.size().y).max(0.0)
-            * computed.inverse_scale_factor();
-        position.y = (position.y - scrolled).clamp(0.0, limit);
+        // Content bigger than the box is exactly how far it can travel. A pane
+        // that only overflows sideways - the recipe tree - takes the wheel
+        // horizontally.
+        let limit = travel(computed) * computed.inverse_scale_factor();
+        if limit.y == 0.0 && limit.x > 0.0 {
+            position.x = (position.x - scrolled).clamp(0.0, limit.x);
+        } else {
+            position.y = (position.y - scrolled).clamp(0.0, limit.y);
+        }
     }
 }
 
@@ -8337,8 +8524,22 @@ fn world_effect_text(effect: &chem_sim::WorldEffect) -> String {
         chem_sim::WorldEffect::ReleaseSmoke { radius, seconds } => {
             format!("vents smoke {radius:.1}m for {seconds:.0}s")
         }
-        chem_sim::WorldEffect::Slippery { seconds } => {
-            format!("slippery surface for {seconds:.0}s")
+        chem_sim::WorldEffect::Slippery { seconds, strength } if *strength < 1.0 => {
+            format!("slippery underfoot at a run, for {seconds:.0}s")
+        }
+        chem_sim::WorldEffect::Aura {
+            status, radius, ..
+        } => format!(
+            "anyone within {radius:.1}m feels it: {}",
+            status.label().to_lowercase()
+        ),
+        chem_sim::WorldEffect::Glow { radius, .. } => format!("glows, lighting {radius:.1}m"),
+        chem_sim::WorldEffect::Electrify { .. } => {
+            "shocks anyone standing in it; touching water carries the current".to_string()
+        }
+        chem_sim::WorldEffect::Sticky { .. } => "drags at the feet of anyone wading through".to_string(),
+        chem_sim::WorldEffect::Slippery { seconds, .. } => {
+            format!("slippery enough to floor anyone who walks through it, for {seconds:.0}s")
         }
         chem_sim::WorldEffect::Flammable { intensity, seconds } => {
             format!("flammable fuel x{intensity:.1} for {seconds:.0}s")
@@ -10618,10 +10819,20 @@ fn handle_panel_clicks(
             }
             PanelAction::OpenRecipe(reaction) => {
                 book.open_recipe = Some(*reaction);
+                book.tree_open.clear();
                 continue;
             }
             PanelAction::CloseRecipe => {
                 book.open_recipe = None;
+                book.tree_open.clear();
+                continue;
+            }
+            PanelAction::ToggleTreeNode(path) => {
+                if book.tree_open.contains(path) {
+                    book.tree_open.retain(|open| open != path);
+                } else {
+                    book.tree_open.push(*path);
+                }
                 continue;
             }
             // The rail lives on the machine panel, but its selection is pure
@@ -10837,6 +11048,7 @@ fn handle_panel_clicks(
             | PanelAction::SetBookPage(_)
             | PanelAction::OpenRecipe(_)
             | PanelAction::CloseRecipe
+            | PanelAction::ToggleTreeNode(_)
             | PanelAction::ShowRailRecipe(_)
             | PanelAction::CloseRailRecipe
             | PanelAction::ShowRailCategory(_)
@@ -11248,6 +11460,21 @@ mod tests {
         })));
         assert!(visible.contains("Burns: stocked"), "{visible}");
         assert!(visible.contains("Poison: out"), "{visible}");
+    }
+
+    #[test]
+    fn a_rebuilt_panel_keeps_its_scroll() {
+        let mut app = App::new();
+        app.insert_resource(CarriedScroll(vec![120.0]))
+            .add_systems(Update, restore_panel_scroll);
+        let pane = app
+            .world_mut()
+            .spawn((ScrollPane, ScrollPosition::default()))
+            .id();
+        app.world_mut().spawn(PanelRoot).add_child(pane);
+        app.update();
+        assert_eq!(app.world().get::<ScrollPosition>(pane).unwrap().y, 120.0);
+        assert!(app.world().resource::<CarriedScroll>().0.is_empty());
     }
 
     /// An app that can run `handle_panel_clicks`.
@@ -12337,7 +12564,7 @@ mod tests {
         let (db, _) = book_fixture();
         assert_eq!(
             db.reactions.recipe_count(),
-            146,
+            147,
             "update the visual audit when recipe breadth changes"
         );
 

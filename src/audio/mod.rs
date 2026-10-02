@@ -599,21 +599,53 @@ fn fanout_world_sfx(
     }
 }
 
+/// Most fire crackle loops playing at once.
+const MAX_FIRE_LOOPS: usize = 3;
+
+/// A world sound still playing, so new copies of it can be counted.
+#[derive(Component)]
+struct PlayingWorldSfx(Sfx);
+
+/// Most copies of one sound allowed to overlap. A row of spills, or several
+/// fires catching at once, otherwise stack dozens of identical clips and clip.
+const MAX_SAME_SFX: usize = 3;
+/// The same sound never restarts sooner than this.
+const SAME_SFX_GAP: f32 = 0.06;
+
 fn play_world_sfx(
     mut commands: Commands,
     assets: Res<SfxAssets>,
+    time: Res<Time>,
     mut requests: MessageReader<WorldSfx>,
+    playing: Query<&PlayingWorldSfx>,
+    mut last_started: Local<HashMap<Sfx, f32>>,
 ) {
+    let now = time.elapsed_secs();
+    let mut live: HashMap<Sfx, usize> = HashMap::new();
+    for sound in &playing {
+        *live.entry(sound.0).or_default() += 1;
+    }
     for request in requests.read() {
         if !request.position.is_finite() {
             continue;
         }
+        let count = live.entry(request.sound).or_default();
+        if *count >= MAX_SAME_SFX
+            || last_started
+                .get(&request.sound)
+                .is_some_and(|then| now - then < SAME_SFX_GAP)
+        {
+            continue;
+        }
+        *count += 1;
+        last_started.insert(request.sound, now);
         commands.spawn((
             AudioPlayer::new(assets.handle(request.sound, request.variant)),
             PlaybackSettings::DESPAWN
                 .with_volume(Volume::Linear(request.sound.volume()))
                 .with_spatial(true),
             Transform::from_translation(request.position),
+            PlayingWorldSfx(request.sound),
             crate::until_we_leave_the_lab(),
         ));
     }
@@ -644,18 +676,34 @@ fn play_reaction_sfx(
 ) {
     last.retain(|entity, _| transforms.contains(*entity));
     for report in fired.read() {
+        // A recipe completing chimes. Material chemistry speaks for itself:
+        // burning has its own crackle loop (`sync_machine_loops`), a
+        // water-reactive bang is the hazard's explosion, and only
+        // neutralization is left to sizzle.
+        let sound = if !report.reactions.is_empty() {
+            Sfx::ReactionOccurred
+        } else if report.effects.iter().any(|effect| {
+            matches!(
+                effect,
+                chem_sim::ReactionEffect::Burn(_) | chem_sim::ReactionEffect::Explosion(_)
+            )
+        }) {
+            continue;
+        } else {
+            Sfx::Corrosion
+        };
         if report.reactions.is_empty() {
             let now = time.elapsed_secs();
             if last
                 .get(&report.container)
-                .is_some_and(|then| now - then < 0.75)
+                .is_some_and(|then| now - then < 1.5)
             {
                 continue;
             }
             last.insert(report.container, now);
         }
         if let Some(origin) = report.source {
-            play.write(EmitWorldSfx::new(Sfx::ReactionOccurred, origin.position));
+            play.write(EmitWorldSfx::new(sound, origin.position));
             continue;
         }
         let source = held
@@ -666,10 +714,7 @@ fn play_reaction_sfx(
             .or_else(|| slots_b.get(report.container).ok().map(|slot| slot.0))
             .unwrap_or(report.container);
         if let Ok(transform) = transforms.get(source) {
-            play.write(EmitWorldSfx::new(
-                Sfx::ReactionOccurred,
-                transform.translation,
-            ));
+            play.write(EmitWorldSfx::new(sound, transform.translation));
         }
     }
 }
@@ -750,6 +795,8 @@ fn play_status_sfx(
 enum MachineLoopKind {
     Agitation,
     Heater,
+    /// A burning spill crackles for as long as it burns.
+    Fire,
 }
 
 #[derive(Component)]
@@ -783,9 +830,25 @@ fn sync_machine_loops(
         (Entity, &Transform),
         (With<AgitationRun>, Without<Machine>, Without<MachineLoop>),
     >,
+    fires: Query<(Entity, &Transform, &crate::chem_world::ChemicalPuddle), Without<MachineLoop>>,
+    listeners: Query<&GlobalTransform, With<SpatialListener>>,
     mut playing: Query<(Entity, &MachineLoop, &mut Transform)>,
 ) {
     let mut desired = HashMap::new();
+    // Only the few fires nearest the listener crackle; a dozen identical
+    // loops add nothing but clipping.
+    let ear = listeners.iter().next().map(GlobalTransform::translation);
+    let mut burning: Vec<(Entity, Vec3)> = fires
+        .iter()
+        .filter(|(_, _, spill)| spill.ignited)
+        .map(|(puddle, transform, _)| (puddle, transform.translation))
+        .collect();
+    if let Some(ear) = ear {
+        burning.sort_by(|a, b| a.1.distance(ear).total_cmp(&b.1.distance(ear)));
+    }
+    for (puddle, position) in burning.into_iter().take(MAX_FIRE_LOOPS) {
+        desired.insert((puddle, MachineLoopKind::Fire), position);
+    }
     // A batch agitated in a chemist's hands bubbles just as a chamber does.
     for (chemist, transform) in &in_hand {
         desired.insert((chemist, MachineLoopKind::Agitation), transform.translation);
@@ -822,6 +885,7 @@ fn sync_machine_loops(
         let (handle, volume) = match kind {
             MachineLoopKind::Agitation => (assets.agitation_loop.clone(), 0.28),
             MachineLoopKind::Heater => (assets.heater_loop.clone(), 0.20),
+            MachineLoopKind::Fire => (assets.ignite.clone(), 0.32),
         };
         commands.spawn((
             MachineLoop { owner, kind },

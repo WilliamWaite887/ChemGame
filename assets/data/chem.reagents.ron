@@ -97,6 +97,8 @@
         tier: 1,
         // The only thing in the lab that sobers you up.
         effects: [Counter(kind: Drunk, seconds: 2.0, intensity: 0.25)],
+        // A wet floor only catches somebody running across it.
+        world_effects: [Slippery(seconds: 20.0, strength: 0.5)],
     ),
 
     // ---- Tier 2: 27 points --------------------------------------------------
@@ -115,6 +117,7 @@
         dispensable: true,
         family: GasNonmetal,
         tier: 2,
+        world_effects: [Glow(radius: 2.5, intensity: 0.5), Flammable(intensity: 1.0, seconds: 20.0)],
     ),
     (
         id: "sulfur",
@@ -143,6 +146,7 @@
         family: Halogen,
         tier: 3,
         effects: [Harm(Brute, 1)],
+        world_effects: [Aura(status: Choking, radius: 2.0, intensity: 0.6)],
     ),
     (
         id: "ethanol", material: (fuel: Some((product: "ash", activation_temp: 600.0, rate: Some(4.0), energy: 2.0))),
@@ -155,6 +159,8 @@
         // problem for the next twenty minutes of a shift.
         metabolism: Some(0.2),
         effects: [Status(kind: Drunk, seconds: 2.0, intensity: 0.65)],
+        // A poured line of it is a fuse.
+        world_effects: [Flammable(intensity: 0.8, seconds: 15.0)],
     ),
     (
         id: "iodine",
@@ -179,6 +185,7 @@
         // cost you the catalyst that recipe needed.
         boils_at: Some((323.15)),
         effects: [Harm(Toxin, 3)],
+        world_effects: [Glow(radius: 3.0, intensity: 0.7), Flammable(intensity: 1.5, seconds: 20.0)],
     ),
 
     // ---- Tier 5: 54 points --------------------------------------------------
@@ -190,6 +197,7 @@
         family: Radioactive,
         tier: 5,
         effects: [Harm(Toxin, 2)],
+        world_effects: [Aura(status: Irradiated, radius: 2.5, intensity: 0.6), Glow(radius: 3.0, intensity: 0.6)],
     ),
     (
         id: "lithium", material: (water_reactive: Some((product: "ash", activation_temp: 250.0, rate: Some(0.5), energy: 0.4))),
@@ -210,6 +218,8 @@
         // Drinkable in the sense that a mouthful will not kill you outright.
         // It is still the worst decision available at the ChemMaster 5000.
         effects: [Harm(Toxin, 1)],
+        // The classic fuse: pour a line, light one end.
+        world_effects: [Flammable(intensity: 1.2, seconds: 25.0)],
     ),
 
     // ---- Tier 6: 21 points --------------------------------------------------
@@ -224,6 +234,7 @@
         // harder than phlogiston.
         tier: 6,
         effects: [Harm(Toxin, 1)],
+        world_effects: [Corrode(strength: 1.0), Aura(status: Choking, radius: 1.5, intensity: 0.5)],
     ),
 
     // ---- Tier 7: 24 points --------------------------------------------------
@@ -456,6 +467,7 @@
             Harm(Toxin, 2),
             Status(kind: Sedated, seconds: 10.0, intensity: 3.0),
         ],
+        world_effects: [Aura(status: Sedated, radius: 1.5, intensity: 0.5)],
     ),
     (
         id: "phlogiston",
@@ -480,6 +492,7 @@
             Status(kind: Mutating, seconds: 8.0, intensity: 1.5),
             Status(kind: Irradiated, seconds: 4.0, intensity: 1.0),
         ],
+        world_effects: [Aura(status: Mutating, radius: 1.5, intensity: 0.5), Glow(radius: 1.5, intensity: 0.4)],
     ),
     (
         id: "cyanide",
@@ -493,6 +506,7 @@
             Harm(Toxin, 1),
             Status(kind: Choking, seconds: 6.0, intensity: 4.0),
         ],
+        world_effects: [Aura(status: Choking, radius: 1.0, intensity: 0.4)],
     ),
 
     // ---- Stimulants -------------------------------------------------------
@@ -567,6 +581,7 @@
             Harm(Toxin, 0.5),
             Status(kind: Choking, seconds: 5.0, intensity: 1.5),
         ],
+        world_effects: [Aura(status: Choking, radius: 1.8, intensity: 0.4)],
     ),
     (
         id: "sodium_chloride",
@@ -582,7 +597,7 @@
         color: (0.68, 0.80, 0.90),
         treats: Some("Nothing on its own. Half of a saline drip."),
         categories: [Precursors],
-        intentionally_inert: true,
+        world_effects: [Slippery(seconds: 20.0, strength: 0.5)],
     ),
     (
         id: "ice",
@@ -591,7 +606,7 @@
         treats: Some("Nothing. Water that had a hard time. Keeps its cool."),
         categories: [Precursors],
         effects: [Status(kind: Chilled, seconds: 5.0, intensity: 0.8)],
-        world_effects: [Chill(kelvin_per_unit: 0.8)],
+        world_effects: [Chill(kelvin_per_unit: 0.8), Slippery(seconds: 60.0, strength: 2.0)],
     ),
     (
         id: "stabilizing_agent",
@@ -631,19 +646,26 @@
     // Nothing here treats anything. They exist because a chemist who has never
     // set the lab on fire has not finished learning the job.
     (
+        // Inert until something hot reaches it: a fire beside it, a lit fuse,
+        // a blast, or a chamber dialled past 750K. Then it burns into slag,
+        // and the slag is what eats the bulkhead.
         id: "thermite",
+        material: (fuel: Some((product: "slag", activation_temp: 750.0, rate: Some(3.0), energy: 10.0))),
         name: "Thermite",
         color: (0.52, 0.36, 0.22),
-        treats: Some("Nothing. It burns through a bulkhead, and through you."),
+        treats: Some("Nothing until it is lit. Then it burns through a bulkhead, and through you."),
         categories: [Pyrotechnics],
-        effects: [
-            Status(kind: Burning, seconds: 8.0, intensity: 1.5),
-            Contact(Burn, 3),
-        ],
-        world_effects: [
-            Corrode(strength: 3.0),
-            Ignite(intensity: 1.5, seconds: 10.0),
-        ],
+        effects: [Contact(Burn, 1)],
+    ),
+    (
+        id: "slag",
+        material: (residue: true),
+        name: "Molten Slag",
+        color: (1.0, 0.62, 0.22),
+        treats: Some("Nothing. What is left of burning thermite, and of whatever it was burning."),
+        categories: [Pyrotechnics],
+        effects: [Contact(Burn, 4), Status(kind: Burning, seconds: 6.0, intensity: 1.5)],
+        world_effects: [Corrode(strength: 4.0)],
     ),
     (
         id: "flash_powder",
@@ -736,6 +758,16 @@
         effects: [Harm(Toxin, 1)],
         world_effects: [Clean(strength: 2.0)],
     ),
+    (
+        // Sawdust, near enough. Thrown on a spill it drinks it up, and on a
+        // burning spill it smothers the flames.
+        id: "absorbent_powder",
+        name: "Absorbent Powder",
+        color: (0.78, 0.70, 0.52),
+        treats: Some("Nothing. Throw it on a spill, or on a fire."),
+        categories: [Utility],
+        world_effects: [Clean(strength: 3.0)],
+    ),
 
     // ---- Illicit ------------------------------------------------------
     //
@@ -799,6 +831,7 @@
             Status(kind: Sluggish, seconds: 14.0, intensity: 1.2),
             Status(kind: Unsteady, seconds: 8.0, intensity: 0.8),
         ],
+        world_effects: [Aura(status: Hallucinating, radius: 1.2, intensity: 0.3)],
     ),
     (
         id: "bath_salts",
@@ -869,6 +902,7 @@
             Status(kind: Unsteady, seconds: 8.0, intensity: 1.5),
         ],
         overdose_effects: [Harm(Toxin, 2)],
+        world_effects: [Aura(status: Hallucinating, radius: 2.0, intensity: 0.8)],
     ),
     (
         // Low, not zero: nobody enjoys this one, but people still come back
@@ -895,10 +929,10 @@
     // ---- Expanded base stock --------------------------------------------
     // The ChemMaster 5000 is complete from a fresh save. Difficulty now lives in
     // synthesis, control, equipment and external ingredient sources.
-    (id: "bromine", name: "Bromine", color: (0.55, 0.18, 0.10), ph: 5.5, dispensable: true, family: Halogen, effects: [Harm(Toxin, 0.5)]),
+    (id: "bromine", name: "Bromine", color: (0.55, 0.18, 0.10), ph: 5.5, dispensable: true, family: Halogen, effects: [Harm(Toxin, 0.5)], world_effects: [Aura(status: Choking, radius: 1.5, intensity: 0.4)]),
     (id: "silver", name: "Silver", color: (0.78, 0.80, 0.84), dispensable: true, family: Metal),
     (id: "gold", name: "Gold", color: (0.94, 0.72, 0.18), dispensable: true, family: Metal),
-    (id: "uranium", name: "Uranium", color: (0.34, 0.72, 0.28), dispensable: true, family: Radioactive, effects: [Status(kind: Irradiated, seconds: 5.0, intensity: 1.0)]),
+    (id: "uranium", name: "Uranium", color: (0.34, 0.72, 0.28), dispensable: true, family: Radioactive, effects: [Status(kind: Irradiated, seconds: 5.0, intensity: 1.0)], world_effects: [Aura(status: Irradiated, radius: 2.0, intensity: 0.5), Glow(radius: 2.5, intensity: 0.4)]),
     (id: "acidic_buffer", name: "Acidic Buffer", color: (0.88, 0.42, 0.34), ph: 0.0, dispensable: true, family: AcidBaseBuffer),
     (id: "basic_buffer", name: "Basic Buffer", color: (0.34, 0.50, 0.90), ph: 14.0, dispensable: true, family: AcidBaseBuffer),
 
@@ -918,13 +952,14 @@
         explosive: Some((strength: 0.1, modifier: 5.0, activation_temp: (474.0))),
         treats: Some("A low explosive that initiates when heated to 474K."), categories: [Pyrotechnics],
         effects: [Harm(Toxin, 0.5)],
+        world_effects: [Flammable(intensity: 1.0, seconds: 10.0)],
     ),
     (id: "acetone", material: (fuel: Some((product: "ash", activation_temp: 550.0, rate: Some(4.0), energy: 3.0))), name: "Acetone", color: (0.82, 0.82, 0.76), treats: Some("A volatile solvent and explosive precursor."), categories: [Precursors], world_effects: [Flammable(intensity: 1.0, seconds: 15.0)]),
-    (id: "phenol", name: "Phenol", color: (0.72, 0.68, 0.56), ph: 5.5, treats: Some("A toxic aromatic precursor."), categories: [Precursors, Poisons], effects: [Harm(Toxin, 1), Contact(Burn, 1)]),
+    (id: "phenol", name: "Phenol", color: (0.72, 0.68, 0.56), ph: 5.5, treats: Some("A toxic aromatic precursor."), categories: [Precursors, Poisons], effects: [Harm(Toxin, 1), Contact(Burn, 1)], world_effects: [Corrode(strength: 0.5)]),
     (id: "fluorosulfuric_acid", name: "Fluorosulfuric Acid", color: (0.82, 0.90, 0.44), ph: 0.2, treats: Some("A superacid used in advanced energetic chemistry."), categories: [Precursors, Poisons], effects: [Harm(Toxin, 2), Contact(Burn, 4)], world_effects: [Corrode(strength: 3.5)]),
     (id: "nitric_acid", material: (acid_base: 1.0, neutral_product: Some("neutralized_salts")), name: "Nitric Acid", color: (0.90, 0.82, 0.42), ph: 0.5, treats: Some("A strong oxidizing acid used in nitration."), categories: [Precursors, Poisons], effects: [Harm(Toxin, 1), Contact(Burn, 3)], world_effects: [Corrode(strength: 2.5)]),
     (id: "glycerol", name: "Glycerol", color: (0.76, 0.72, 0.62), treats: Some("A viscous component for advanced explosives."), categories: [Precursors], world_effects: [Slippery(seconds: 30.0)]),
-    (id: "acetone_oxide", name: "Acetone Oxide", color: (0.92, 0.88, 0.72), treats: Some("A shock-sensitive peroxide intermediate."), categories: [Precursors, Pyrotechnics], effects: [Contact(Burn, 4)]),
+    (id: "acetone_oxide", name: "Acetone Oxide", color: (0.92, 0.88, 0.72), treats: Some("A shock-sensitive peroxide intermediate."), categories: [Precursors, Pyrotechnics], effects: [Contact(Burn, 4)], world_effects: [Flammable(intensity: 1.0, seconds: 10.0)]),
     (
         id: "nitroglycerin", name: "Nitroglycerin", color: (0.86, 0.78, 0.36), controlled: true,
         explosive: Some((strength: 0.5, modifier: 0.0, activation_temp: (474.0))),
@@ -936,12 +971,13 @@
         explosive: Some((strength: 0.25, modifier: 4.0, activation_temp: (474.0))),
         treats: Some("A compact high explosive intended for controlled demolition."), categories: [Pyrotechnics],
         effects: [Harm(Toxin, 1)],
+        world_effects: [Flammable(intensity: 0.8, seconds: 10.0)],
     ),
 
     // ---- Component and medicine expansion -------------------------------
     (id: "lye", material: (acid_base: -1.0, neutral_product: Some("neutralized_salts")), name: "Lye", color: (0.80, 0.82, 0.72), ph: 13.0, treats: Some("A caustic base used by medicines and cleaners."), categories: [Precursors, Poisons], effects: [Contact(Burn, 2)], world_effects: [Corrode(strength: 1.0)]),
-    (id: "formaldehyde", name: "Formaldehyde", color: (0.76, 0.72, 0.70), ph: 4.0, treats: Some("A preservative and specialized synthesis component."), categories: [Precursors, Poisons], effects: [Harm(Toxin, 1)]),
-    (id: "diethylamine", name: "Diethylamine", color: (0.72, 0.76, 0.58), ph: 11.0, treats: Some("An alkaline component used throughout advanced medicine."), categories: [Precursors], effects: [Harm(Toxin, 0.5)]),
+    (id: "formaldehyde", name: "Formaldehyde", color: (0.76, 0.72, 0.70), ph: 4.0, treats: Some("A preservative and specialized synthesis component."), categories: [Precursors, Poisons], effects: [Harm(Toxin, 1)], world_effects: [Aura(status: Choking, radius: 1.2, intensity: 0.3)]),
+    (id: "diethylamine", name: "Diethylamine", color: (0.72, 0.76, 0.58), ph: 11.0, treats: Some("An alkaline component used throughout advanced medicine."), categories: [Precursors], effects: [Harm(Toxin, 0.5)], world_effects: [Aura(status: Choking, radius: 1.0, intensity: 0.3)]),
     (id: "salicylic_acid", name: "Salicylic Acid", color: (0.92, 0.86, 0.82), ph: 3.0, overdose: Some(25), treats: Some("Reliable treatment for moderate physical trauma."), categories: [Trauma], potency: 2, effects: [Heal(Brute, 2)], overdose_effects: [Harm(Toxin, 1)]),
     (id: "oxandrolone", name: "Oxandrolone", color: (0.90, 0.64, 0.40), overdose: Some(15), treats: Some("Superior treatment for severe burns."), categories: [Burns], potency: 3, effects: [Heal(Burn, 4)], overdose_effects: [Harm(Toxin, 2)]),
     (id: "salbutamol", name: "Salbutamol", color: (0.60, 0.82, 0.94), overdose: Some(20), treats: Some("Rapid treatment for oxygen deprivation."), categories: [Airloss], potency: 3, effects: [Heal(Oxygen, 4), Counter(kind: Choking, seconds: 3.0, intensity: 1.0)], overdose_effects: [Harm(Toxin, 1)]),
@@ -949,16 +985,16 @@
     (id: "atropine", name: "Atropine", color: (0.76, 0.82, 0.62), overdose: Some(15), treats: Some("Critical-care antitoxin and stabilizer."), categories: [Antitoxins, Airloss], potency: 3, effects: [Heal(Toxin, 2), Heal(Oxygen, 2), Purge(0.5), Status(kind: Stabilized, seconds: 6.0, intensity: 1.5)], overdose_effects: [Harm(Toxin, 2)]),
     (id: "pentetic_acid", name: "Pentetic Acid", color: (0.62, 0.86, 0.64), ph: 3.5, overdose: Some(20), treats: Some("Aggressive toxin and radiation chelation."), categories: [Antitoxins, Radiation], potency: 3, effects: [Heal(Toxin, 3), Purge(2), Counter(kind: Irradiated, seconds: 4.0, intensity: 2.0)], overdose_effects: [Harm(Brute, 1)]),
     (id: "cryoxadone", name: "Cryoxadone", color: (0.66, 0.88, 0.98), overdose: Some(25), treats: Some("Broad recovery medicine associated with controlled cooling."), categories: [Trauma, Burns, Airloss], potency: 2, effects: [Heal(Brute, 2), Heal(Burn, 2), Heal(Oxygen, 2), Status(kind: Chilled, seconds: 3.0, intensity: 0.4)], overdose_effects: [Status(kind: Chilled, seconds: 8.0, intensity: 2.0)]),
-    (id: "synthflesh", name: "Synthflesh", color: (0.86, 0.48, 0.42), treats: Some("Topical repair for trauma and burns."), categories: [Trauma, Burns], potency: 3, effects: [Heal(Brute, 3), Heal(Burn, 3)]),
+    (id: "synthflesh", name: "Synthflesh", color: (0.86, 0.48, 0.42), treats: Some("Topical repair for trauma and burns."), categories: [Trauma, Burns], potency: 3, effects: [Heal(Brute, 3), Heal(Burn, 3)], world_effects: [Sticky(strength: 0.8)]),
 
     // ---- Additional narcotics, controls and utility ---------------------
     (id: "morphine", name: "Morphine", color: (0.76, 0.74, 0.82), controlled: true, addictive: 0.8, overdose: Some(20), treats: Some("A medical analgesic and sedative with serious overdose risk."), categories: [Stimulants], potency: 1, effects: [Status(kind: Analgesic, seconds: 8.0, intensity: 1.5), Status(kind: Sedated, seconds: 4.0, intensity: 0.8)], overdose_effects: [Harm(Oxygen, 3), Status(kind: Sedated, seconds: 10.0, intensity: 3.0)]),
     (id: "ephedrine", name: "Ephedrine", color: (0.86, 0.84, 0.70), controlled: true, addictive: 0.4, overdose: Some(20), treats: Some("A rough stimulant used in emergency synthesis."), categories: [Stimulants], potency: 1, effects: [Status(kind: Hastened, seconds: 5.0, intensity: 1.0), Status(kind: Focused, seconds: 4.0, intensity: 0.8)], overdose_effects: [Harm(Toxin, 2)]),
     (id: "haloperidol", name: "Haloperidol", color: (0.80, 0.86, 0.88), overdose: Some(20), treats: Some("Suppresses hallucination, paranoia, and severe stimulation."), categories: [Antitoxins, Stimulants], potency: 2, effects: [Counter(kind: Hallucinating, seconds: 5.0, intensity: 3.0), Counter(kind: Paranoid, seconds: 5.0, intensity: 3.0), Counter(kind: Hastened, seconds: 3.0, intensity: 1.0)], overdose_effects: [Status(kind: Sedated, seconds: 8.0, intensity: 2.0)]),
-    (id: "space_lube", name: "Space Lube", color: (0.58, 0.72, 0.90), treats: Some("A persistent industrial lubricant."), categories: [Utility], world_effects: [Slippery(seconds: 55.0)]),
+    (id: "space_lube", name: "Space Lube", color: (0.58, 0.72, 0.90), treats: Some("A persistent industrial lubricant."), categories: [Utility], world_effects: [Slippery(seconds: 180.0, strength: 2.5)]),
     (id: "sterilizine", name: "Sterilizine", color: (0.68, 0.88, 0.88), treats: Some("A strong surface sterilizer."), categories: [Utility], effects: [Harm(Toxin, 0.5)], world_effects: [Clean(strength: 4.0)]),
-    (id: "foaming_agent", name: "Foaming Agent", color: (0.88, 0.90, 0.92), treats: Some("A lightweight precursor used to form temporary metal-foam barriers."), categories: [Utility, Precursors], intentionally_inert: true),
-    (id: "fluorosurfactant", name: "Fluorosurfactant", color: (0.76, 0.92, 0.95), ph: 5.5, treats: Some("A concentrated surfactant that becomes a mixture-carrying chemical foam when combined with Water."), categories: [Utility, Precursors], intentionally_inert: true),
+    (id: "foaming_agent", name: "Foaming Agent", color: (0.88, 0.90, 0.92), treats: Some("A lightweight precursor used to form temporary metal-foam barriers."), categories: [Utility, Precursors], world_effects: [Slippery(seconds: 40.0, strength: 1.2)]),
+    (id: "fluorosurfactant", name: "Fluorosurfactant", color: (0.76, 0.92, 0.95), ph: 5.5, treats: Some("A concentrated surfactant that becomes a mixture-carrying chemical foam when combined with Water."), categories: [Utility, Precursors], world_effects: [Slippery(seconds: 40.0, strength: 1.2)]),
     (id: "chemical_foam", name: "Chemical Foam", color: (0.82, 0.94, 0.96), ph: 6.5, treats: Some("An expanding slippery carrier that spreads its complete mixture, purity, and ownership across a broad area when released."), categories: [Utility], world_effects: [ExpandFoam(radius: 3.0, seconds: 24.0, solid: false), Slippery(seconds: 18.0)]),
     (id: "metal_foam", name: "Metal Foam", color: (0.62, 0.67, 0.70), ph: 7.0, treats: Some("An expanding lightweight metal foam that forms a temporary movement barrier and carries the rest of its mixture."), categories: [Utility], world_effects: [ExpandFoam(radius: 2.2, seconds: 36.0, solid: true)]),
     (id: "firefighting_foam", name: "Firefighting Foam", color: (0.76, 0.88, 0.94), treats: Some("Expands without becoming slippery, cools fires, and suppresses burning on contact."), categories: [Utility], effects: [Counter(kind: Burning, seconds: 8.0, intensity: 3.0)], world_effects: [Chill(kelvin_per_unit: 4.0), ExpandFoam(radius: 2.8, seconds: 20.0, solid: false)]),
@@ -1169,6 +1205,7 @@
             Status(kind: Unsteady, seconds: 3.0, intensity: 0.5),
             Harm(Oxygen, 0.5),
         ],
+        world_effects: [Aura(status: Sedated, radius: 2.5, intensity: 0.8)],
     ),
     (
         // ChemGame has no liver-organ simulation or IV-only reagent
@@ -1224,12 +1261,14 @@
         treats: Some("An unstable regenerative substrate extracted from Glowshrooms."),
         categories: [Precursors, Trauma, Poisons], metabolism: Some(0.4),
         effects: [Heal(Brute, 1), Harm(Toxin, 0.5)],
+        world_effects: [Sticky(strength: 1.2), Glow(radius: 1.5, intensity: 0.3)],
     ),
     (
         id: "regenerative_jelly", name: "Regenerative Jelly", color: (0.80, 0.14, 1.00), ph: 7.0,
         treats: Some("A purified biological medicine that repairs all four basic damage types."),
         categories: [Trauma, Burns, Antitoxins, Airloss], potency: 4, metabolism: Some(0.4),
         effects: [Heal(Brute, 1.5), Heal(Burn, 1.5), Heal(Toxin, 1.5), Heal(Oxygen, 1.5)],
+        world_effects: [Sticky(strength: 0.6), Glow(radius: 1.5, intensity: 0.3)],
     ),
     (
         id: "acetaldehyde", name: "Acetaldehyde", color: (0.82, 0.79, 0.68), ph: 7.0,
@@ -1379,6 +1418,7 @@
             Status(kind: Sadness, seconds: 5.0, intensity: 1.0),
             Status(kind: Hallucinating, seconds: 5.0, intensity: 0.8),
         ],
+        world_effects: [Aura(status: Happiness, radius: 2.0, intensity: 0.6)],
     ),
     (
         // TG's sanity and depression systems become their own visible mood
@@ -1394,6 +1434,7 @@
             Counter(kind: Focused, seconds: 3.0, intensity: 1.0),
         ],
         targeted_purges: [("happiness", 5), ("psicodine", 5)],
+        world_effects: [Aura(status: Sadness, radius: 2.0, intensity: 0.6)],
     ),
     (
         // Coffee is deliberately botanical rather than ChemMaster 5000 stock. It is
@@ -1446,6 +1487,7 @@
             Status(kind: Blurred, seconds: 6.0, intensity: 1.0),
             Status(kind: Unsteady, seconds: 6.0, intensity: 1.0),
         ],
+        world_effects: [Aura(status: Hallucinating, radius: 1.5, intensity: 0.5)],
     ),
     (
         id: "tea", name: "Tea", color: (0.46, 0.27, 0.10), ph: 5.5,
@@ -1465,7 +1507,8 @@
         // Plant Fibre and fuel preserve the same dirty organic preparation.
         id: "organic_slurry", name: "Organic Slurry", color: (0.33, 0.31, 0.00), ph: 5.5,
         treats: Some("A foul maintenance precursor produced by fuel-treating plant waste."),
-        categories: [Precursors], intentionally_inert: true,
+        categories: [Precursors],
+        world_effects: [Sticky(strength: 0.6)],
     ),
     (
         // Liver damage maps to toxin damage. The small Stabilized effect and
@@ -1480,6 +1523,7 @@
             Harm(Toxin, 1.5),
         ],
         overdose_effects: [Harm(Toxin, 8)],
+        world_effects: [Sticky(strength: 1.5), Flammable(intensity: 0.8, seconds: 30.0)],
     ),
     (
         // Wound resistance becomes analgesic collapse headroom. The overdose
@@ -1494,6 +1538,7 @@
             Harm(Toxin, 0.5),
         ],
         overdose_effects: [Harm(Toxin, 1.5)],
+        world_effects: [Sticky(strength: 1.0), Aura(status: Choking, radius: 1.2, intensity: 0.2)],
     ),
     (
         // There is no generic skill-XP system, so faster learning is expressed
@@ -1726,6 +1771,7 @@
             Status(kind: Sluggish, seconds: 3.0, intensity: 0.7),
             DelayedStatus(after_ticks: 10, kind: Sedated, seconds: 10.0, intensity: 3.0),
         ],
+        world_effects: [Aura(status: Sedated, radius: 1.5, intensity: 0.8)],
     ),
     (
         // The unsupported mushroom-extraction step is represented by a dirty
@@ -1776,6 +1822,7 @@
         treats: Some("A slow-clearing radiological poison that creates intense persistent irradiation countered by radiation medicines."),
         categories: [Poisons], metabolism: Some(0.05),
         effects: [Status(kind: Irradiated, seconds: 8.0, intensity: 4.0)],
+        world_effects: [Aura(status: Irradiated, radius: 3.0, intensity: 1.0)],
     ),
     (
         // Brain damage has no separate health channel, so the opiate's acute
@@ -1845,6 +1892,7 @@
             Harm(Brute, 0.2),
             Status(kind: Unsteady, seconds: 3.0, intensity: 0.25),
         ],
+        world_effects: [Aura(status: Unsteady, radius: 1.5, intensity: 0.6)],
     ),
     (
         // The guide's repeated internal shocks become readable burn damage
@@ -1858,6 +1906,7 @@
             Harm(Burn, 1),
             Status(kind: Unsteady, seconds: 3.0, intensity: 0.6),
         ],
+        world_effects: [Electrify(intensity: 2.0), Glow(radius: 2.0, intensity: 0.5)],
     ),
     (
         // The screen-rotation effect is represented through the same readable
@@ -1886,29 +1935,34 @@
             Status(kind: Choking, seconds: 4.0, intensity: 1.0),
             Status(kind: Burning, seconds: 3.0, intensity: 0.5),
         ],
+        world_effects: [Ignite(intensity: 0.8, seconds: 6.0)],
     ),
     (
         id: "depleted_oxygen", name: "Depleted Oxygen", color: (0.42, 0.47, 0.51), ph: 7.0,
         treats: Some("An inert spent oxidizer left after Pyrosium converts liquid Oxygen into heat; HPLC can remove it."),
-        categories: [Utility], intentionally_inert: true,
+        categories: [Utility],
+        world_effects: [Aura(status: Choking, radius: 2.5, intensity: 0.8)],
     ),
     (
         id: "sonic_powder", name: "Sonic Powder", color: (0.86, 0.78, 0.26), ph: 7.0,
         controlled: true,
         treats: Some("A stabilized concussive powder that deafens and disorients nearby people when heated to 374K."),
-        categories: [Pyrotechnics], intentionally_inert: true,
+        categories: [Pyrotechnics],
+        world_effects: [Aura(status: Unsteady, radius: 2.0, intensity: 0.6)],
     ),
     (
         id: "sorium", name: "Sorium", color: (0.55, 0.80, 0.94), ph: 7.0,
         controlled: true,
         treats: Some("A stabilized reaction agent that throws nearby people away when heated to 474K."),
-        categories: [Utility, Pyrotechnics], intentionally_inert: true,
+        categories: [Utility, Pyrotechnics],
+        world_effects: [Aura(status: Unsteady, radius: 1.5, intensity: 0.6)],
     ),
     (
         id: "liquid_dark_matter", name: "Liquid Dark Matter", color: (0.18, 0.07, 0.29), ph: 7.0,
         controlled: true,
         treats: Some("A stabilized reaction agent that pulls nearby people inward when heated to 474K."),
-        categories: [Utility, Pyrotechnics], intentionally_inert: true,
+        categories: [Utility, Pyrotechnics],
+        world_effects: [Glow(radius: 2.5, intensity: 0.5)],
     ),
     (
         // TG obtains this from a geyser. ChemGame's cargo/salvage courier is
@@ -1932,6 +1986,7 @@
         treats: Some("An exceptionally sensitive expert explosive stabilized during synthesis and detonated at 550K."),
         categories: [Pyrotechnics],
         effects: [Harm(Burn, 5)],
+        world_effects: [Flammable(intensity: 0.6, seconds: 8.0)],
     ),
     (
         id: "emp_residue", name: "EMP Residue", color: (0.33, 0.38, 0.32), ph: 7.0,
@@ -1965,6 +2020,7 @@
             Counter(kind: Paranoid, seconds: 4.0, intensity: 2.0),
             Status(kind: Pacified, seconds: 4.0, intensity: 1.0),
         ],
+        world_effects: [Aura(status: Pacified, radius: 2.5, intensity: 0.8)],
     ),
     // Inspectable family products, not substitutes for named recipe ingredients.
     (id: "neutralized_salts", material: (residue: true), name: "Neutralized Salts", color: (0.83, 0.83, 0.78), ph: 7.0, intentionally_inert: true, categories: [Utility], treats: Some("Residue from neutralization. Not a substitute for a named recipe ingredient.")),

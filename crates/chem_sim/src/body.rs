@@ -280,6 +280,12 @@ impl Bloodstream {
         self.status(StatusKind::Sedated).intensity >= 2.0
     }
 
+    /// Briefly on the floor from a slip or a jolt. Poses like a collapse but
+    /// is deliberately not [`Self::incapacitated`]: nobody calls Medical.
+    pub fn knocked_down(&self) -> bool {
+        self.status(StatusKind::KnockedDown).intensity > 0.0
+    }
+
     /// The strongest sedative tier presents as apparent death while preserving
     /// actual vitals. Zombie powder uses this; chloral hydrate does not.
     pub fn appears_dead(&self) -> bool {
