@@ -1,24 +1,53 @@
 //! Shared, client-local equipment dressing. Only public AiDevice state drives it.
-use super::{AiDevice, AiWarning, DeviceRole, REQUIRED_STRIKES};
+//!
+//! The core is free-standing and double-faced (it is reached from two
+//! concourses). Everything else is wall-mounted and single-faced: its origin
+//! sits on the wall face and the map marker's yaw turns it to its room.
+use super::{AiDevice, AiWarning, DeviceRole, HEAT_WARNING};
 use bevy::{gltf::GltfAssetLabel, prelude::*};
 
-pub(super) const MODEL_NAMES: [&str; 9] = [
+pub(super) const MODEL_NAMES: [&str; 11] = [
     "ai_command_core",
-    "ai_discharge_terminal",
-    "ai_vent_bypass",
-    "ai_monitor_mount",
+    "ai_terminal_wall",
+    "ai_vent_wall",
+    "ai_camera_bracket",
+    "ai_hub_air",
+    "ai_hub_cameras",
     "ai_monitor_bar",
     "ai_isolation_handle",
     "ai_coupling_guard",
     "ai_coupling_link",
     "ai_vent_louver",
 ];
+const BAR: usize = 6;
+const HANDLE: usize = 7;
+const GUARD: usize = 8;
+const LINK: usize = 9;
+const LOUVER: usize = 10;
+/// The core's three links: one per purge stage.
+const LINKS: u8 = 3;
+/// The core's collision box around its root (1 m up), in its own frame: the
+/// housing's 1.16 x 0.74 m footprint, floor to just above its cap.
+pub(super) const CORE_HALF_EXTENTS: Vec3 = Vec3::new(0.58, 1.0, 0.37);
+
+/// The core's collision box in world axes. Only X/Z turn with its yaw, the
+/// same rule decoration envelopes follow.
+pub(super) fn core_solid(at: &Transform) -> crate::lab::Solid {
+    let footprint = at.rotation * Vec3::new(CORE_HALF_EXTENTS.x, 0.0, CORE_HALF_EXTENTS.z);
+    let turned = at.rotation * Vec3::new(CORE_HALF_EXTENTS.x, 0.0, -CORE_HALF_EXTENTS.z);
+    crate::lab::Solid {
+        half_extents: Vec3::new(
+            footprint.x.abs().max(turned.x.abs()),
+            CORE_HALF_EXTENTS.y,
+            footprint.z.abs().max(turned.z.abs()),
+        ),
+    }
+}
 
 #[derive(Resource)]
 pub(super) struct AiVisuals {
-    models: [Handle<WorldAsset>; 9],
+    models: [Handle<WorldAsset>; 11],
     lamp: Handle<Mesh>,
-    floor_mark: Handle<Mesh>,
     warning_floor: Handle<Mesh>,
     warning_vent: Handle<Mesh>,
     idle: Handle<StandardMaterial>,
@@ -40,7 +69,6 @@ pub(super) fn prepare_visuals(
             assets.load(GltfAssetLabel::Scene(0).from_asset(format!("3dassets/glb/{name}.glb")))
         }),
         lamp: meshes.add(Cuboid::new(0.17, 0.018, 0.012)),
-        floor_mark: meshes.add(Cylinder::new(0.065, 0.012)),
         warning_floor: meshes.add(Cylinder::new(1.0, 0.025)),
         warning_vent: meshes.add(Cuboid::new(1.6, 1.3, 3.5)),
         idle: materials.add(Color::srgb(0.33, 0.43, 0.45)),
@@ -79,55 +107,100 @@ pub(super) enum DeviceVisualPart {
     Cover(i8),
     Link { index: u8, face: i8 },
     Louver { row: u8, face: i8 },
-    MonitorHead,
+    CameraHead,
     Status,
     LinkLight(u8),
+}
+
+fn shell(role: DeviceRole) -> usize {
+    match role {
+        DeviceRole::Core => 0,
+        DeviceRole::Terminal => 1,
+        DeviceRole::Vent => 2,
+        DeviceRole::Camera => 3,
+        DeviceRole::AirHub => 4,
+        DeviceRole::CameraHub => 5,
+    }
+}
+
+/// The faces a role is dressed on: both for the free-standing core, the
+/// front only for a wall unit.
+fn faces(role: DeviceRole) -> &'static [i8] {
+    if role == DeviceRole::Core {
+        &[-1, 1]
+    } else {
+        &[1]
+    }
+}
+
+/// A drifting fixture's indicator flicks amber for a moment every few
+/// seconds, out of step with its neighbours.
+fn blinking(device: &AiDevice, seconds: f32) -> bool {
+    let phase = device.spot.bytes().map(f32::from).sum::<f32>() * 0.37;
+    device.glitch && (seconds + phase).rem_euclid(4.3) < 0.15
 }
 
 fn indicator_material(
     device: &AiDevice,
     hit: Option<u8>,
+    seconds: f32,
     visuals: &AiVisuals,
 ) -> Handle<StandardMaterial> {
-    if device.isolated || hit.is_some_and(|index| index < device.damage) {
+    if device.isolated || device.offline || hit.is_some_and(|index| index < device.damage) {
         visuals.dead.clone()
     } else if device.exposed || device.broken {
         visuals.exposed.clone()
     } else if device.charging {
         visuals.charging.clone()
-    } else if device.rogue {
+    } else if device.rogue || blinking(device, seconds) {
         visuals.live.clone()
     } else {
         visuals.idle.clone()
     }
 }
 
-pub(super) fn handle_transform(device: &AiDevice) -> Transform {
-    match device.role {
-        // Side-mounted channel clears the guard's entire downward sweep.
-        DeviceRole::Core => Transform::from_xyz(
-            0.46,
-            if device.isolated {
-                -0.21
-            } else if device.broken {
-                -0.14
-            } else {
-                -0.07
-            },
-            0.39,
-        ),
-        // The full-size grip is taller than this slot's available travel.
-        DeviceRole::Vent => {
-            Transform::from_xyz(0.0, if device.isolated { 0.165 } else { 0.205 }, 0.184)
-                .with_scale(Vec3::splat(0.7))
-        }
-        _ => Transform::from_xyz(0.0, if device.isolated { -0.08 } else { 0.12 }, 0.19),
+/// Where a role's isolation grip sits: (x, live y, pulled y, z, scale).
+fn handle_mount(role: DeviceRole) -> (f32, f32, f32, f32, f32) {
+    match role {
+        DeviceRole::Core => (0.46, -0.07, -0.21, 0.39, 1.0),
+        // The full-size grip is taller than the vent slot's travel.
+        DeviceRole::Vent => (0.0, 0.205, 0.165, 0.153, 0.7),
+        DeviceRole::Terminal => (0.20, 0.06, -0.08, 0.177, 1.0),
+        DeviceRole::AirHub | DeviceRole::CameraHub => (0.30, 0.23, 0.10, 0.533, 1.0),
+        DeviceRole::Camera => (0.0, 0.0, 0.0, 0.0, 0.0),
     }
 }
 
-fn monitor_status_at(face: i8) -> Vec3 {
-    // The support is offset towards the rear: its faces are Z=0.03/-0.11.
-    Vec3::new(0.0, -0.08, -0.04 + f32::from(face) * 0.076)
+pub(super) fn handle_transform(device: &AiDevice) -> Transform {
+    let (x, live, pulled, z, scale) = handle_mount(device.role);
+    let y = if device.isolated {
+        pulled
+    } else if device.role == DeviceRole::Core && device.broken {
+        // The completed purge leaves the grip in its ready pose.
+        (live + pulled) * 0.5
+    } else {
+        live
+    };
+    Transform::from_xyz(x, y, z).with_scale(Vec3::splat(scale))
+}
+
+/// Where a role's louvers sit: (x, z), for the two roles that burst.
+fn louver_mount(role: DeviceRole) -> Option<(f32, f32)> {
+    match role {
+        DeviceRole::Vent => Some((0.0, 0.152)),
+        DeviceRole::AirHub => Some((-0.08, 0.524)),
+        _ => None,
+    }
+}
+
+fn status_at(role: DeviceRole, face: i8) -> Vec3 {
+    match role {
+        DeviceRole::Core => Vec3::new(0.19, 0.66, f32::from(face) * 0.34),
+        DeviceRole::Terminal => Vec3::new(-0.08, 0.31, 0.142),
+        DeviceRole::Vent => Vec3::new(-0.22, 0.22, 0.118),
+        DeviceRole::Camera => Vec3::new(0.0, -0.07, 0.026),
+        DeviceRole::AirHub | DeviceRole::CameraHub => Vec3::new(0.30, 0.50, 0.497),
+    }
 }
 
 pub(super) fn cover_transform(device: &AiDevice, face: i8) -> Transform {
@@ -169,23 +242,24 @@ fn part_transform(device: &AiDevice, part: DeviceVisualPart, seconds: f32) -> Op
             )
         }
         DeviceVisualPart::Louver { row, face } => {
-            // A wide open grille signals the impending burst. Manual isolation
+            // A wide open grille signals the impending burst. Isolation
             // settles it back to a small, harmless ventilation opening.
+            let (x, z) = louver_mount(device.role)?;
             let tilt = if device.charging {
                 0.95
-            } else if device.isolated {
+            } else if device.isolated || device.offline {
                 0.15
             } else {
                 0.35
             };
             Some(
-                Transform::from_xyz(0.0, -0.05 - f32::from(row) * 0.095, f32::from(face) * 0.18)
+                Transform::from_xyz(x, -0.05 - f32::from(row) * 0.095, f32::from(face) * z)
                     .with_rotation(rear_rotation(face) * Quat::from_rotation_x(tilt)),
             )
         }
-        DeviceVisualPart::MonitorHead => Some(Transform::from_xyz(0.0, 0.12, 0.0).with_rotation(
+        DeviceVisualPart::CameraHead => Some(Transform::from_xyz(0.0, -0.11, 0.22).with_rotation(
             Quat::from_rotation_y(if device.rogue && !device.isolated {
-                (seconds * 0.65).sin() * 0.32
+                (seconds * 0.65).sin() * 0.45
             } else {
                 0.0
             }),
@@ -196,88 +270,80 @@ fn part_transform(device: &AiDevice, part: DeviceVisualPart, seconds: f32) -> Op
 
 pub(super) fn dress_devices(
     mut commands: Commands,
+    time: Res<Time>,
     visuals: Option<Res<AiVisuals>>,
-    devices: Query<(Entity, &AiDevice), Without<Dressed>>,
+    devices: Query<(Entity, &AiDevice, &Transform), Without<Dressed>>,
 ) {
     let Some(visuals) = visuals else { return };
-    for (entity, device) in &devices {
+    let seconds = time.elapsed_secs();
+    for (entity, device, at) in &devices {
+        if device.role == DeviceRole::Core {
+            // Movement and reach treat it as solid on every peer, like a
+            // decoration's envelope. The wall units sit flush and need none.
+            commands.entity(entity).insert(core_solid(at));
+        }
         commands
             .entity(entity)
             .insert(Dressed)
             .with_children(|parent| {
-                let shell = match device.role {
-                    DeviceRole::Core => 0,
-                    DeviceRole::Terminal => 1,
-                    DeviceRole::Vent => 2,
-                    DeviceRole::Monitor => 3,
-                };
+                let shell = shell(device.role);
                 parent.spawn((
                     Name::new(MODEL_NAMES[shell]),
                     WorldAssetRoot(visuals.models[shell].clone()),
                     DeviceVisualPart::Shell,
                     Transform::default(),
                 ));
-                if device.role == DeviceRole::Monitor {
-                    let part = DeviceVisualPart::MonitorHead;
+                if device.role == DeviceRole::Camera {
+                    let part = DeviceVisualPart::CameraHead;
                     parent.spawn((
-                        WorldAssetRoot(visuals.models[4].clone()),
+                        WorldAssetRoot(visuals.models[BAR].clone()),
                         part,
-                        part_transform(device, part, 0.0).unwrap(),
+                        part_transform(device, part, seconds).unwrap(),
                     ));
                 }
-                for face in [-1_i8, 1] {
-                    if device.role != DeviceRole::Monitor {
+                for &face in faces(device.role) {
+                    if device.role != DeviceRole::Camera {
                         let part = DeviceVisualPart::Handle(face);
                         parent.spawn((
-                            WorldAssetRoot(visuals.models[5].clone()),
+                            WorldAssetRoot(visuals.models[HANDLE].clone()),
                             part,
-                            part_transform(device, part, 0.0).unwrap(),
+                            part_transform(device, part, seconds).unwrap(),
                         ));
                     }
-                    let status_at = match device.role {
-                        DeviceRole::Core => Vec3::new(0.19, 0.66, f32::from(face) * 0.34),
-                        DeviceRole::Terminal => Vec3::new(0.0, -0.18, f32::from(face) * 0.196),
-                        DeviceRole::Vent => Vec3::new(0.0, 0.29, f32::from(face) * 0.166),
-                        DeviceRole::Monitor => monitor_status_at(face),
-                    };
-                    let circle = device.role == DeviceRole::Terminal;
                     parent.spawn((
-                        Mesh3d(if circle {
-                            visuals.floor_mark.clone()
-                        } else {
-                            visuals.lamp.clone()
-                        }),
-                        MeshMaterial3d(indicator_material(device, None, &visuals)),
+                        Mesh3d(visuals.lamp.clone()),
+                        MeshMaterial3d(indicator_material(device, None, seconds, &visuals)),
                         DeviceVisualPart::Status,
-                        Transform::from_translation(status_at)
-                            .with_scale(if device.role == DeviceRole::Monitor {
-                                Vec3::new(0.6, 1.0, 1.0)
+                        Transform::from_translation(status_at(device.role, face)).with_scale(
+                            if device.role == DeviceRole::Camera {
+                                Vec3::new(0.5, 1.0, 1.0)
                             } else {
                                 Vec3::ONE
-                            })
-                            .with_rotation(if circle {
-                                Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)
-                            } else {
-                                Quat::IDENTITY
-                            }),
+                            },
+                        ),
                     ));
                     if device.role == DeviceRole::Core {
                         let part = DeviceVisualPart::Cover(face);
                         parent.spawn((
-                            WorldAssetRoot(visuals.models[6].clone()),
+                            WorldAssetRoot(visuals.models[GUARD].clone()),
                             part,
                             cover_transform(device, face),
                         ));
-                        for index in 0..REQUIRED_STRIKES {
+                        for index in 0..LINKS {
                             let part = DeviceVisualPart::Link { index, face };
                             parent.spawn((
-                                WorldAssetRoot(visuals.models[7].clone()),
+                                WorldAssetRoot(visuals.models[LINK].clone()),
                                 part,
-                                part_transform(device, part, 0.0).unwrap(),
+                                part_transform(device, part, seconds).unwrap(),
                             ));
                             parent.spawn((
                                 Mesh3d(visuals.lamp.clone()),
-                                MeshMaterial3d(indicator_material(device, Some(index), &visuals)),
+                                MeshMaterial3d(indicator_material(
+                                    device,
+                                    Some(index),
+                                    seconds,
+                                    &visuals,
+                                )),
                                 DeviceVisualPart::LinkLight(index),
                                 Transform::from_xyz(
                                     (f32::from(index) - 1.0) * 0.22,
@@ -288,13 +354,13 @@ pub(super) fn dress_devices(
                             ));
                         }
                     }
-                    if device.role == DeviceRole::Vent {
+                    if louver_mount(device.role).is_some() {
                         for row in 0..3 {
                             let part = DeviceVisualPart::Louver { row, face };
                             parent.spawn((
-                                WorldAssetRoot(visuals.models[8].clone()),
+                                WorldAssetRoot(visuals.models[LOUVER].clone()),
                                 part,
-                                part_transform(device, part, 0.0).unwrap(),
+                                part_transform(device, part, seconds).unwrap(),
                             ));
                         }
                     }
@@ -316,11 +382,12 @@ pub(super) fn refresh_devices(
 ) {
     let Some(visuals) = visuals else { return };
     let blend = 1.0 - (-time.delta_secs() * 14.0).exp();
+    let seconds = time.elapsed_secs();
     for (part, parent, mut transform, material) in &mut parts {
         let Ok(device) = devices.get(parent.parent()) else {
             continue;
         };
-        if let Some(target) = part_transform(device, *part, time.elapsed_secs()) {
+        if let Some(target) = part_transform(device, *part, seconds) {
             transform.translation = transform.translation.lerp(target.translation, blend);
             transform.rotation = transform.rotation.slerp(target.rotation, blend);
         }
@@ -329,7 +396,10 @@ pub(super) fn refresh_devices(
                 DeviceVisualPart::LinkLight(index) => Some(*index),
                 _ => None,
             };
-            material.0 = indicator_material(device, hit, &visuals);
+            let wanted = indicator_material(device, hit, seconds, &visuals);
+            if material.0 != wanted {
+                material.0 = wanted;
+            }
         }
     }
 }
@@ -341,18 +411,22 @@ pub(super) fn dress_warnings(
 ) {
     let Some(visuals) = visuals else { return };
     for (entity, warning) in &warnings {
+        let (mesh, scale) = match warning.kind {
+            1 => (visuals.warning_vent.clone(), Vec3::ONE),
+            HEAT_WARNING => {
+                let r = super::attacks::HEAT_RADIUS;
+                (visuals.warning_floor.clone(), Vec3::new(r, 1.0, r))
+            }
+            _ => (visuals.warning_floor.clone(), Vec3::ONE),
+        };
         commands
             .entity(entity)
             .insert(Dressed)
             .with_children(|parent| {
                 parent.spawn((
-                    Mesh3d(if warning.kind == 0 {
-                        visuals.warning_floor.clone()
-                    } else {
-                        visuals.warning_vent.clone()
-                    }),
+                    Mesh3d(mesh),
                     MeshMaterial3d(visuals.warning.clone()),
-                    Transform::default(),
+                    Transform::from_scale(scale),
                 ));
             });
     }
@@ -407,35 +481,36 @@ mod tests {
         (low, high)
     }
 
+    fn device(role: DeviceRole) -> AiDevice {
+        AiDevice::idle("mount.test", role)
+    }
+
     #[test]
     fn exported_handles_stay_mounted_and_clear_the_guard_and_louvers() {
-        for role in [DeviceRole::Core, DeviceRole::Vent] {
-            let shell = if role == DeviceRole::Core {
-                "ai_command_core"
-            } else {
-                "ai_vent_bypass"
-            };
-            let slot = if role == DeviceRole::Core {
-                "handle slide channel"
-            } else {
-                "bypass lever slot"
-            };
+        for (role, shell, slot) in [
+            (DeviceRole::Core, "ai_command_core", "handle slide channel"),
+            (DeviceRole::Vent, "ai_vent_wall", "bypass lever slot"),
+            (DeviceRole::Terminal, "ai_terminal_wall", "handle guide"),
+            (DeviceRole::AirHub, "ai_hub_air", "handle guide"),
+            (DeviceRole::CameraHub, "ai_hub_cameras", "handle guide"),
+        ] {
             let (slot_low, slot_high) = model_bounds(shell, Some(slot), Transform::IDENTITY);
-            for face in [-1, 1] {
+            for &face in faces(role) {
                 for stage in 0..4 {
                     let device = AiDevice {
-                        spot: "mount.test".into(),
-                        role,
                         rogue: true,
                         isolated: stage == 3,
                         exposed: stage >= 1,
                         broken: stage >= 2,
-                        damage: 0,
                         charging: stage == 0,
+                        ..device(role)
                     };
                     let at = part_transform(&device, DeviceVisualPart::Handle(face), 0.0).unwrap();
                     let (low, high) = model_bounds("ai_isolation_handle", None, at);
-                    assert!(low.x >= slot_low.x - 0.001 && high.x <= slot_high.x + 0.001);
+                    assert!(
+                        low.x >= slot_low.x - 0.001 && high.x <= slot_high.x + 0.001,
+                        "{role:?} grip leaves its channel sideways"
+                    );
                     assert!(
                         low.y >= slot_low.y - 0.001 && high.y <= slot_high.y + 0.001,
                         "{role:?} stage {stage} grip must remain inside its channel"
@@ -453,7 +528,8 @@ mod tests {
                         let (_, guard_high) =
                             model_bounds("ai_coupling_guard", None, cover_transform(&device, face));
                         assert!(low.x > guard_high.x + 0.02, "guard covers isolation grip");
-                    } else {
+                    }
+                    if louver_mount(role).is_some() {
                         for row in 0..3 {
                             let at = part_transform(
                                 &device,
@@ -461,8 +537,12 @@ mod tests {
                                 0.0,
                             )
                             .unwrap();
-                            let (_, louver_high) = model_bounds("ai_vent_louver", None, at);
-                            assert!(low.y > louver_high.y + 0.02, "grip strikes louver");
+                            let (louver_low, louver_high) = model_bounds("ai_vent_louver", None, at);
+                            let overlaps_x = louver_low.x < high.x && louver_high.x > low.x;
+                            assert!(
+                                !overlaps_x || low.y > louver_high.y + 0.02,
+                                "{role:?} grip strikes louver"
+                            );
                         }
                     }
                 }
@@ -471,22 +551,16 @@ mod tests {
     }
 
     #[test]
-    fn monitor_lamps_touch_both_exported_post_faces() {
-        let (low, high) = model_bounds(
-            "ai_monitor_mount",
-            Some("monitor support"),
-            Transform::IDENTITY,
-        );
-        for face in [-1, 1] {
-            let at = monitor_status_at(face);
-            assert!(at.x - 0.051 >= low.x && at.x + 0.051 <= high.x);
-            assert!(at.y - 0.009 >= low.y && at.y + 0.009 <= high.y);
-            let gap = if face > 0 {
-                at.z - 0.006 - high.z
-            } else {
-                low.z - (at.z + 0.006)
-            };
-            assert!(gap.abs() < 0.001, "floating monitor lamp: {gap}");
+    fn wall_units_stand_entirely_in_front_of_their_wall() {
+        for name in [
+            "ai_terminal_wall",
+            "ai_vent_wall",
+            "ai_camera_bracket",
+            "ai_hub_air",
+            "ai_hub_cameras",
+        ] {
+            let (low, _) = model_bounds(name, None, Transform::IDENTITY);
+            assert!(low.z >= -0.001, "{name} pokes {:.3} m into its wall", -low.z);
         }
     }
 
@@ -497,7 +571,6 @@ mod tests {
         AiVisuals {
             models: std::array::from_fn(|_| Handle::default()),
             lamp: lamp.clone(),
-            floor_mark: lamp.clone(),
             warning_floor: lamp.clone(),
             warning_vent: lamp,
             idle: materials.add(Color::srgb(0.3, 0.4, 0.4)),
@@ -542,13 +615,10 @@ mod tests {
             .add_systems(Update, (dress_devices, refresh_devices).chain());
         let core = AiDevice {
             spot: "test.core".into(),
-            role: DeviceRole::Core,
-            rogue: false,
             isolated: true,
-            exposed: false,
             broken: true,
             damage: 3,
-            charging: false,
+            ..device(DeviceRole::Core)
         };
         let first_at = Transform::from_xyz(2.0, 1.0, 3.0);
         let first = app.world_mut().spawn((core.clone(), first_at)).id();
@@ -618,5 +688,16 @@ mod tests {
                 .iter(world)
                 .all(|parent| parent.parent() != first)
         );
+    }
+
+    #[test]
+    fn a_drifting_terminal_blinks_only_for_a_moment() {
+        let device = AiDevice {
+            glitch: true,
+            ..device(DeviceRole::Terminal)
+        };
+        let lit = (0..430).filter(|tick| blinking(&device, *tick as f32 * 0.01)).count();
+        assert!(lit > 0 && lit < 30, "blinked {lit} of 430 ticks");
+        assert!(!blinking(&AiDevice { glitch: false, ..device }, 0.0));
     }
 }

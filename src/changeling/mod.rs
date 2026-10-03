@@ -1,35 +1,42 @@
 //! The Changeling: a borrowed face, a real victim, a warned reveal and a
-//! finite biological finish. First greybox slice of
-//! `docs/antagonist-expansion-plan.md` section 8 (packets P7-P8).
+//! finite biological finish. Greybox slice of
+//! `docs/antagonist-expansion-plan.md` section 8 (packets P7-P8), patched
+//! after the second playtest (2026-10-02).
 //!
 //! Runs only for a campaign whose [`crate::arc::ArcLifecycle`] is `Module`,
 //! which today means the debug antagonist test save.
 //!
 //! **Scope, by the plan's own reductions.** The impostor is a visitor under a
-//! cover identity ("Courier Vance"), not a copy of a resident, so no social
+//! cover identity ("Courier Brandt"), not a copy of a resident, so no social
 //! surface has to learn two names for one person. Its `CrewMember` name is its
 //! own and never changes. A witnessed transformation and a physical tissue
 //! scrap stand in for a DNA assay.
 //!
-//! **The loop.** The copying has already happened when the arc opens: the
-//! victim is down in the west maintenance hall, a scrap of skin beside them.
-//! Treated (by the chemist or by Medical), they say who did it. The courier
-//! waits at Service, then makes for the Receiving dock and works the hatch;
-//! finishing is the loss. Confronting it with evidence, or catching it at the
-//! hatch, makes it change in the open (a warning, never damage) and fight
-//! with a committed strike. Put down after that, its tissue is exposed: chill
-//! it (anything that chills), tear it open with blows while it is stiff, and
-//! seal it in the containment case. Left alone, the tissue knits it back up,
-//! once.
+//! **The loop.** It has fed, once, when the arc opens: a real resident is down
+//! in the west maintenance hall with a scrap of skin beside them, and nobody
+//! knows ([`take_victim`]). Their department notices they are missing and
+//! says so. Whoever finds them reports it the ordinary way and Medical treats
+//! them like anyone else; awake, they say who did it. The courier waits at
+//! Service, then makes for the Receiving dock and works the hatch where anyone
+//! can see and hear it; finishing is the loss. Confronting it with evidence,
+//! or catching it at the hatch, makes it change in the open (a warning, never
+//! damage) and fight with a committed strike. While anyone is fighting it, the
+//! hatch waits. Put down after that, its tissue is exposed: chill it (anything
+//! that chills), tear it open with blows while it is stiff, and seal it in the
+//! containment case. Left alone, the tissue knits it back up, once. Security
+//! answers a revealed organism and can finish it too, on a roll of the dice
+//! ([`support`]).
 //!
 //! **Fairness.** Down or drugged before its reveal, the courier is an
 //! ordinary casualty: Medical takes it like anyone else and nothing on it
-//! gives the species away. Its prompt never changes with what it is.
+//! gives the species away. Its prompt never changes with what it is, and it
+//! never barks: the module owns everything it says.
 //!
 //! **Private versus public.** [`ChangelingState`] is host-only and saved in
 //! `progress.ron`. Peers see [`ChangelingForm`] on the actor, the
 //! [`ChangelingTissue`] knot, the [`TissueScrap`] and the [`ContainmentCase`].
-//! [`sync_world`] rebuilds all of them from the saved operation.
+//! [`sync_world`] rebuilds all of them from the saved operation, and
+//! [`take_victim`] puts the victim back where they were left.
 
 use bevy::prelude::*;
 use bevy_replicon::prelude::*;
@@ -37,11 +44,15 @@ use chem_sim::{Damage, DamageKind, ReagentEffect, StatusKind, Units};
 use serde::{Deserialize, Serialize};
 
 use crate::arc::{AntagId, ArcOutcome, Campaign, CampaignId};
+use crate::audio::{EmitWorldSfx, Sfx};
 use crate::body::{ApplyHeldRequested, Bloodstream, Body};
 use crate::chem_data::ChemDb;
 use crate::combat::{CommittedStrike, InterventionGrounds};
 use crate::containers::{item_in_hand, CarrySlot, Container, ContainerKind, InventorySlot};
-use crate::crew::{CrewDef, CrewRoute, Errand, ErrandGoal};
+use crate::crew::{
+    CrewCollapseReported, CrewDef, CrewMember, CrewRoute, Errand, ErrandGoal, StationResident,
+    UnannouncedCasualty,
+};
 use crate::interaction::{InteractRequested, Interactable};
 use crate::lab::{CrisisSpots, MapReady, Solid};
 use crate::machines::chemist_entity;
@@ -50,8 +61,11 @@ use crate::player::Chemist;
 use crate::radio::{RadioChannel, RadioEntry, RadioLog};
 use crate::spy::{OperativeDef, StrikeDef};
 use crate::threat;
-use crate::utility_ai::{Discharged, ReturnedOnDischarge};
+use crate::utility_ai::reports::CasualtyReported;
+use crate::utility_ai::{ControlOwner, Discharged, ReturnedOnDischarge, UtilityAgent};
 use crate::AppState;
+
+pub mod support;
 
 pub struct ChangelingPlugin;
 
@@ -70,6 +84,7 @@ impl Plugin for ChangelingPlugin {
                     handle_interactions,
                     apply_chemistry,
                     receive_strikes,
+                    take_victim,
                     drive_operation,
                     sync_world,
                     admit_to_medical,
@@ -84,11 +99,12 @@ impl Plugin for ChangelingPlugin {
                 clear_resolved
                     .run_if(is_authority)
                     .run_if(resource_exists::<MapReady>),
-                (dress_forms, dress_tissue, dress_items),
+                (dress_forms, tint_forms, dress_tissue, dress_items),
             )
                 .run_if(in_state(AppState::Playing))
                 .run_if(crate::session::career_session),
         );
+        support::register(app);
     }
 }
 
@@ -108,7 +124,8 @@ fn changeling_active(campaign: Option<Res<Campaign>>) -> bool {
 #[derive(Asset, TypePath, Deserialize, Clone, Debug)]
 pub struct ChangelingScript {
     pub impostor: OperativeDef,
-    pub victim: OperativeDef,
+    /// Departments the resident it fed on is drawn from.
+    pub victim_roles: Vec<String>,
     pub sites: Vec<SiteDef>,
     pub begin_after_seconds: f32,
     pub escape_after_seconds: f32,
@@ -123,6 +140,9 @@ pub struct ChangelingScript {
     pub chill_units: f32,
     pub rupture_strikes: u8,
     pub starter_ice_units: i32,
+    /// What the victim's department says while nobody knows where they are.
+    pub missing: Vec<MissingLine>,
+    pub security: support::SecurityDef,
     pub lines: Lines,
 }
 
@@ -141,22 +161,41 @@ pub struct SiteDef {
 }
 
 #[derive(Deserialize, Clone, Debug)]
+pub struct MissingLine {
+    /// Seconds after the victim was left.
+    pub after: f32,
+    pub line: String,
+}
+
+/// `{victim}` is the resident it fed on and `{where}` the room they were left
+/// in, wherever either appears.
+#[derive(Deserialize, Clone, Debug)]
 pub struct Lines {
     pub victim_account: String,
+    /// Whoever finds the victim, on the radio.
+    pub victim_found: String,
     pub cover_chat: String,
+    /// Narration from here down: the Lab annunciator, never the courier.
     pub confronted: String,
+    /// Down after the reveal, its tissue exposed.
+    pub exposed: String,
+    /// Standing, and worn half way down.
+    pub flagging: String,
+    /// The exposed tissue is about to knit it back up.
+    pub knitting: String,
+    pub regenerated: String,
     /// `{where}` is the room the hatch is heard in.
     pub escape_heard: String,
     pub escape_half: String,
     pub escape_final: String,
     /// `{where}` is the room it was seen leaving.
     pub departure_seen: String,
-    pub regenerated: String,
     pub contained: String,
     pub escaped: String,
     pub scrap: String,
     /// The board's case line, one per thing the station has found out.
-    /// `{where}` in `lead_attack` is the victim's room.
+    pub lead_missing: String,
+    pub lead_found: String,
     pub lead_attack: String,
     pub lead_named: String,
     pub lead_departed: String,
@@ -166,7 +205,7 @@ pub struct Lines {
 
 impl Lines {
     /// What the board says, from what the station has actually found out.
-    fn lead(&self, op: &Operation, victim_room: &str) -> Option<String> {
+    fn lead(&self, op: &Operation, victim: &str, victim_room: &str) -> Option<String> {
         let line = if op.resolved() {
             return None;
         } else if op.revealed {
@@ -179,11 +218,19 @@ impl Lines {
             &self.lead_named
         } else if op.evidence {
             &self.lead_attack
+        } else if op.victim_found {
+            &self.lead_found
+        } else if op.missing_said > 0 {
+            &self.lead_missing
         } else {
             return None;
         };
-        Some(line.replace("{where}", victim_room))
+        Some(fill(line, victim, victim_room))
     }
+}
+
+fn fill(line: &str, victim: &str, place: &str) -> String {
+    line.replace("{victim}", victim).replace("{where}", place)
 }
 
 impl ChangelingScript {
@@ -222,10 +269,11 @@ pub enum Phase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VictimState {
-    /// Down where they were left.
+    /// Down, where they were left or in Medical's hands.
     Down,
-    /// Treated and has said what happened; leaving.
+    /// Awake, and has said what happened.
     Recovered,
+    /// Old saves only: the synthetic victim who walked off.
     Gone,
 }
 
@@ -253,12 +301,21 @@ pub struct Operation {
     /// Blows landed on stiff tissue. Durable.
     pub rupture: u8,
     pub victim: VictimState,
-    /// Seconds a recovered victim stays after speaking, so the account is
-    /// heard before they go.
-    #[serde(default)]
-    pub victim_linger: f32,
+    /// The victim's injuries, kept so a reload can leave them as they were.
     #[serde(default)]
     pub victim_damage: Damage,
+    /// The resident it fed on, by name: the same person all operation.
+    #[serde(default)]
+    pub victim_name: Option<String>,
+    /// Somebody found the victim: a report, a fall someone saw, or treatment.
+    #[serde(default)]
+    pub victim_found: bool,
+    /// Seconds the victim has been missing, and how many of their
+    /// department's lines have been said.
+    #[serde(default)]
+    pub missing_for: f32,
+    #[serde(default)]
+    pub missing_said: u8,
     pub impostor_at: Option<[f32; 3]>,
     #[serde(default)]
     pub impostor_damage: Damage,
@@ -270,9 +327,29 @@ pub struct Operation {
     /// Later hatch warnings already given: halfway, then nearly through.
     #[serde(default)]
     pub hatch_warnings: u8,
-    /// The victim is in Medical's hands (for the playtest log).
+    /// Narration already given for this fall: down, then about to knit.
     #[serde(default)]
-    pub victim_admitted: bool,
+    pub exposed_said: bool,
+    #[serde(default)]
+    pub knitting_said: bool,
+    /// Narration already given for this standing: worn half way down.
+    #[serde(default)]
+    pub flagging_said: bool,
+    #[serde(default)]
+    pub security: support::SecurityRecord,
+    /// For the playtest log; rebuilt every frame, never saved.
+    #[serde(skip)]
+    pub watch: Watch,
+}
+
+/// What the playtest log reports about the bodies, refreshed every frame.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Watch {
+    pub impostor_room: String,
+    pub impostor_state: &'static str,
+    pub victim_room: String,
+    /// Someone is fighting it at the hatch, so the work waits.
+    pub engaged: bool,
 }
 
 impl Operation {
@@ -291,7 +368,6 @@ impl Operation {
             suppressed_left: 0.0,
             rupture: 0,
             victim: VictimState::Down,
-            victim_linger: 0.0,
             victim_damage: {
                 let mut left = chem_sim::Vitals::default();
                 left.apply(Damage::of(
@@ -304,12 +380,20 @@ impl Operation {
                 ));
                 left.damage
             },
+            victim_name: None,
+            victim_found: false,
+            missing_for: 0.0,
+            missing_said: 0,
             impostor_at: None,
             impostor_damage: Damage::default(),
             kit_placed: false,
             departure_seen: false,
             hatch_warnings: 0,
-            victim_admitted: false,
+            exposed_said: false,
+            knitting_said: false,
+            flagging_said: false,
+            security: support::SecurityRecord::default(),
+            watch: Watch::default(),
         }
     }
 
@@ -386,6 +470,8 @@ pub struct ChangelingForm {
     pub changing: bool,
     /// Changed. Public for good.
     pub revealed: bool,
+    /// Rearing back for a blow that has not landed yet.
+    pub winding: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,6 +521,8 @@ pub struct ContainmentCase {
 #[derive(Component)]
 pub struct Impostor;
 
+/// On the resident it fed on, for as long as the operation tracks them. A
+/// marker only: they stay a resident throughout.
 #[derive(Component)]
 pub struct Victim;
 
@@ -451,12 +539,14 @@ pub struct TissueHit {
 
 const ARRIVE_METRES: f32 = 1.3;
 const SAME_DECK_BAND: f32 = 1.2 + crate::crew::BODY_OFFSET;
-/// A recovered victim leaves once no chemist is this close...
-const VICTIM_LEAVES_METRES: f32 = 14.0;
-/// ...and not before they have had time to say what happened.
-const VICTIM_LINGER_SECONDS: f32 = 12.0;
 /// Receiving's last warning comes with this much hatch work left.
 const FINAL_HATCH_WARNING_SECONDS: f32 = 20.0;
+/// The exposed knot warns this long before it knits the organism back up.
+const KNIT_WARNING_SECONDS: f32 = 8.0;
+/// Damage at which a standing, revealed organism visibly flags.
+const FLAGGING_DAMAGE: i32 = 50;
+/// One visible push at the hatch, and one cycle of its doors, this often.
+const HATCH_BEAT_SECONDS: f32 = 1.6;
 
 fn at_site(from: Vec3, site: Vec3) -> bool {
     Vec2::new(from.x - site.x, from.z - site.z).length() <= ARRIVE_METRES
@@ -479,6 +569,11 @@ fn able(body: &Body, blood: Option<&Bloodstream>) -> bool {
         && !blood.is_some_and(|blood| {
             blood.0.incapacitated() || blood.0.status(StatusKind::Sedated).intensity > 0.0
         })
+}
+
+/// What the Lab annunciator says about something happening in the open.
+fn narration(line: &str) -> RadioEntry {
+    RadioEntry::new(RadioChannel::Lab, line.to_string()).negative()
 }
 
 /// Chilling reagent in a dose, weighted by purity: anything whose effects
@@ -571,12 +666,7 @@ fn handle_interactions(
             }
             if op.evidence {
                 op.reveal_left = Some(script.reveal_seconds);
-                crate::speech::say(
-                    &mut commands,
-                    request.target,
-                    script.lines.confronted.clone(),
-                    crate::speech::SpeechTone::Urgent,
-                );
+                radio.push(narration(&script.lines.confronted).urgent());
             } else {
                 crate::speech::say(
                     &mut commands,
@@ -720,6 +810,106 @@ fn receive_strikes(
 }
 
 // ---------------------------------------------------------------------------
+// The victim
+// ---------------------------------------------------------------------------
+
+/// Residents it could have fed on: on their feet and at their own work.
+#[allow(clippy::type_complexity)]
+type Residents<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static CrewMember,
+        &'static mut Transform,
+        &'static mut Body,
+        Option<&'static Bloodstream>,
+        &'static ControlOwner,
+        Has<crate::social::NpcCommitment>,
+        Has<CrewCollapseReported>,
+    ),
+    (
+        With<StationResident>,
+        With<UtilityAgent>,
+        Without<Chemist>,
+        Without<Solid>,
+        Without<Impostor>,
+        Without<Victim>,
+    ),
+>;
+
+/// Leaves the resident it fed on down at the victim site, out of sight: when
+/// the arc opens, and again after a reload (bodies are not saved, the damage
+/// is). The same person all operation, picked once and saved by name. Never
+/// in front of a chemist: they wait until nobody is looking.
+///
+/// From there everything is the ordinary path. A resident who falls where
+/// nobody sees is a casualty nobody knows about (`crew::UnannouncedCasualty`)
+/// until someone walks past, and Medical answers only once it is reported.
+#[allow(clippy::too_many_arguments)]
+fn take_victim(
+    mut commands: Commands,
+    script: Option<Res<Script>>,
+    spots: Res<CrisisSpots>,
+    mut state: ResMut<ChangelingState>,
+    taken: Query<(), With<Victim>>,
+    chemists: Query<&Transform, With<Chemist>>,
+    solids: Query<(&Transform, &Solid)>,
+    mut residents: Residents,
+) {
+    let (Some(script), Some(op)) = (script, state.0.as_mut()) else {
+        return;
+    };
+    let script = &script.0;
+    if op.resolved() || op.victim != VictimState::Down || !taken.is_empty() {
+        return;
+    }
+    let Some(site) = script.site(&spots, SiteRole::Victim) else {
+        return;
+    };
+    let free = |owner: &ControlOwner, committed: bool, hurt: bool| {
+        *owner == ControlOwner::UtilityAction && !committed && !hurt
+    };
+    if op.victim_name.is_none() {
+        let mut pool: Vec<&str> = residents
+            .iter()
+            .filter(|(_, member, _, body, blood, owner, committed, hurt)| {
+                script.victim_roles.contains(&member.role)
+                    && able(body, *blood)
+                    && free(owner, *committed, *hurt)
+            })
+            .map(|(_, member, ..)| member.name.as_str())
+            .collect();
+        pool.sort_unstable();
+        pool.dedup();
+        if pool.is_empty() {
+            return;
+        }
+        op.victim_name = Some(pool[op.campaign.0 as usize % pool.len()].to_string());
+    }
+    let Some(name) = op.victim_name.as_deref() else {
+        return;
+    };
+    let Some((entity, _, mut transform, mut body, _, owner, committed, hurt)) = residents
+        .iter_mut()
+        .find(|(_, member, ..)| member.name == name)
+    else {
+        return;
+    };
+    let watched = chemists.iter().any(|chemist| {
+        chemist.translation.distance(transform.translation) <= crate::arc::discovery::SIGHT_METRES
+            && clear_line(chemist.translation, transform.translation, &solids)
+    });
+    if watched || !free(owner, committed, hurt) {
+        return;
+    }
+    transform.translation = Vec3::new(site.x, crate::crew::BODY_OFFSET, site.z);
+    *body = Body::default();
+    body.0.apply(op.victim_damage);
+    commands.entity(entity).insert(Victim);
+}
+
+// ---------------------------------------------------------------------------
 // The organism
 // ---------------------------------------------------------------------------
 
@@ -739,12 +929,13 @@ type ImpostorQuery<'w, 's> = Query<
     (With<Impostor>, Without<Victim>),
 >;
 
-/// Crew who might see the courier leave. Never the courier or its victim.
+/// Crew who might see or say something. Never the courier or its victim.
 type CrewWitnesses<'w, 's> = Query<
     'w,
     's,
     (
-        &'static crate::crew::CrewMember,
+        Entity,
+        &'static CrewMember,
         &'static Transform,
         Option<&'static Body>,
     ),
@@ -759,19 +950,29 @@ type VictimQuery<'w, 's> = Query<
         &'static Transform,
         &'static Body,
         Option<&'static Bloodstream>,
-        Has<ReturnedOnDischarge>,
-        Has<Discharged>,
+        &'static CrewMember,
+        Has<UnannouncedCasualty>,
+        Has<CrewCollapseReported>,
     ),
     (With<Victim>, Without<Impostor>),
 >;
 
-#[allow(clippy::too_many_arguments)]
+/// Whoever could be fighting it: chemists, and the officers hunting it.
+#[allow(clippy::type_complexity)]
+type Fighters<'w, 's> = (
+    Query<'w, 's, (&'static Transform, &'static Body), (With<Chemist>, Without<Impostor>)>,
+    Query<'w, 's, &'static Transform, (With<support::ChangelingHunter>, Without<Impostor>)>,
+);
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn drive_operation(
     mut commands: Commands,
     time: Res<Time>,
-    script: Option<Res<Script>>,
-    arc: Option<Res<crate::arc::Script>>,
-    db: Option<Res<ChemDb>>,
+    (script, arc, db): (
+        Option<Res<Script>>,
+        Option<Res<crate::arc::Script>>,
+        Option<Res<ChemDb>>,
+    ),
     spots: Res<CrisisSpots>,
     areas: Option<Res<crate::lab::WalkableAreas>>,
     mut state: ResMut<ChangelingState>,
@@ -779,19 +980,22 @@ fn drive_operation(
     mut radio: ResMut<RadioLog>,
     mut impostors: ImpostorQuery,
     victims: VictimQuery,
-    chemists: Query<&Transform, With<Chemist>>,
+    (chemists, hunters): Fighters,
     crew: CrewWitnesses,
     solids: Query<(&Transform, &Solid)>,
+    mut reports: MessageReader<CasualtyReported>,
+    (mut sounds, mut hatch_beat): (Option<ResMut<Messages<EmitWorldSfx>>>, Local<f32>),
 ) {
+    let reports: Vec<CasualtyReported> = reports.read().copied().collect();
     let Some(script) = script else { return };
     let script = &script.0;
     let dt = time.delta_secs();
+    let where_seen = |at: Vec3| crate::arc::discovery::where_seen(areas.as_deref(), at);
     // The hatch is loud: Receiving hears it, whoever is watching.
     let receiving = |line: &str, at: Vec3| {
-        let place = crate::arc::discovery::where_seen(areas.as_deref(), at);
         RadioEntry::new(
             crate::radio::channel_for("Cargo"),
-            line.replace("{where}", &place),
+            line.replace("{where}", &where_seen(at)),
         )
         .speaker("Receiving")
         .negative()
@@ -832,35 +1036,87 @@ fn drive_operation(
         }
     }
 
-    // The victim: treated, they say what happened, once, then leave.
-    if let Ok((victim, at, body, blood, in_medical, discharged)) = victims.single() {
+    // The victim: missing until somebody finds them, then a patient like
+    // anyone else; awake, they say what happened.
+    let left_in = script
+        .site(&spots, SiteRole::Victim)
+        .map_or_else(String::new, where_seen);
+    if let Ok((victim, at, body, blood, member, unannounced, collapse_reported)) = victims.single()
+    {
         op.victim_damage = body.0.damage;
-        op.victim_admitted = in_medical;
-        if discharged {
-            commands.entity(victim).remove::<Discharged>();
-        }
-        match op.victim {
-            VictimState::Down if able(body, blood) && !in_medical => {
+        op.watch.victim_room = where_seen(at.translation);
+        let say_it = |line: &str| fill(line, &member.name, &left_in);
+        if op.victim == VictimState::Down {
+            let awake = able(body, blood);
+            let reporter = reports
+                .iter()
+                .find(|report| report.subject == victim)
+                .map(|report| report.reporter);
+            // Found: somebody reported them, or saw them fall, or they are up.
+            if !op.victim_found
+                && (awake || reporter.is_some() || (collapse_reported && !unannounced))
+            {
+                op.victim_found = true;
+                if !awake {
+                    let line = say_it(&script.lines.victim_found);
+                    let entry = match reporter.and_then(|reporter| crew.get(reporter).ok()) {
+                        Some((_, finder, ..)) => {
+                            RadioEntry::new(crate::radio::channel_for(&finder.role), line)
+                                .speaker(finder.name.clone())
+                        }
+                        None => RadioEntry::new(RadioChannel::Medical, line),
+                    };
+                    radio.push(entry.negative());
+                }
+            }
+            if awake {
                 op.victim = VictimState::Recovered;
-                op.victim_linger = VICTIM_LINGER_SECONDS;
                 op.evidence = true;
+                let account = say_it(&script.lines.victim_account);
                 crate::speech::say(
                     &mut commands,
                     victim,
-                    script.lines.victim_account.clone(),
+                    account.clone(),
                     crate::speech::SpeechTone::Urgent,
                 );
-            }
-            VictimState::Recovered => {
-                op.victim_linger -= dt;
-                let watched = chemists
-                    .iter()
-                    .any(|c| c.translation.distance(at.translation) < VICTIM_LEAVES_METRES);
-                if op.victim_linger <= 0.0 && !watched {
-                    op.victim = VictimState::Gone;
+                radio.push(
+                    RadioEntry::new(crate::radio::channel_for(&member.role), account)
+                        .speaker(member.name.clone())
+                        .urgent(),
+                );
+            } else if !op.victim_found {
+                // Their own department notices first, and says so.
+                op.missing_for += dt;
+                let due = script
+                    .missing
+                    .get(usize::from(op.missing_said))
+                    .filter(|next| op.missing_for >= next.after);
+                if let Some(next) = due {
+                    let mut colleagues: Vec<_> = crew
+                        .iter()
+                        .filter(|(_, other, _, body)| {
+                            other.role == member.role && !body.is_some_and(|body| body.0.collapsed)
+                        })
+                        .collect();
+                    colleagues.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+                    if !colleagues.is_empty() {
+                        let (speaker, colleague, ..) =
+                            colleagues[usize::from(op.missing_said) % colleagues.len()];
+                        op.missing_said += 1;
+                        let line = say_it(&next.line);
+                        crate::speech::say(
+                            &mut commands,
+                            speaker,
+                            line.clone(),
+                            crate::speech::SpeechTone::Wary,
+                        );
+                        radio.push(
+                            RadioEntry::new(crate::radio::channel_for(&colleague.role), line)
+                                .speaker(colleague.name.clone()),
+                        );
+                    }
                 }
             }
-            _ => {}
         }
     }
 
@@ -891,6 +1147,25 @@ fn drive_operation(
     let at = transform.translation;
     op.impostor_at = Some(at.to_array());
     op.impostor_damage = body.0.damage;
+    op.watch.impostor_room = where_seen(at);
+    op.watch.impostor_state = if in_medical {
+        "in_medical"
+    } else if body.0.collapsed {
+        "collapsed"
+    } else if blood
+        .as_deref()
+        .is_some_and(|blood| blood.0.status(StatusKind::Sedated).intensity > 0.0)
+    {
+        "sedated"
+    } else if blood
+        .as_deref()
+        .is_some_and(|blood| blood.0.status(StatusKind::Chilled).intensity > 0.0)
+    {
+        "chilled"
+    } else {
+        "standing"
+    };
+    op.watch.engaged = false;
     if discharged {
         commands.entity(impostor).remove::<Discharged>();
     }
@@ -907,6 +1182,10 @@ fn drive_operation(
         if !op.revealed {
             return;
         }
+        if !op.exposed_said {
+            op.exposed_said = true;
+            radio.push(narration(&script.lines.exposed));
+        }
         // Down in the open: the tissue is exposed. Torn open, it never gets
         // up again; otherwise it may knit itself back up, once.
         if op.ruptured(script) {
@@ -921,19 +1200,31 @@ fn drive_operation(
             if let Some(mut blood) = blood {
                 *blood = Bloodstream::default();
             }
-            crate::speech::say(
-                &mut commands,
-                impostor,
-                script.lines.regenerated.clone(),
-                crate::speech::SpeechTone::Urgent,
-            );
+            radio.push(narration(&script.lines.regenerated).urgent());
+        } else if !op.knitting_said
+            && op.suppressed_left <= 0.0
+            && op
+                .regen_left
+                .is_some_and(|left| left <= KNIT_WARNING_SECONDS)
+        {
+            op.knitting_said = true;
+            radio.push(narration(&script.lines.knitting));
         }
         return;
     }
     // Standing: cold on a closed seam does nothing, and a new exposure starts
-    // its own recovery clock.
+    // its own recovery clock and its own narration.
+    if op.exposed_said {
+        op.flagging_said = false;
+    }
     op.suppressed_left = 0.0;
     op.regen_left = None;
+    op.exposed_said = false;
+    op.knitting_said = false;
+    if op.revealed && !op.flagging_said && body.0.damage.total() >= Units::whole(FLAGGING_DAMAGE) {
+        op.flagging_said = true;
+        radio.push(narration(&script.lines.flagging));
+    }
 
     if let Some(left) = op.reveal_left.as_mut() {
         *left -= dt;
@@ -961,18 +1252,20 @@ fn drive_operation(
         if op.phase == Phase::Escaping && !op.revealed && !op.departure_seen {
             let standing = crew
                 .iter()
-                .filter(|(_, _, body)| !body.is_some_and(|body| body.0.collapsed))
-                .map(|(member, transform, _)| (member, transform.translation));
+                .filter(|(_, _, _, body)| !body.is_some_and(|body| body.0.collapsed))
+                .map(|(_, member, transform, _)| (member, transform.translation));
             let sight = crate::arc::discovery::SIGHT_METRES;
             if let Some(witness) =
                 crate::arc::discovery::crew_sighting(at, sight, standing, &solids)
             {
                 op.departure_seen = true;
-                let place = crate::arc::discovery::where_seen(areas.as_deref(), at);
                 radio.push(
                     crate::arc::discovery::report(
                         &witness,
-                        script.lines.departure_seen.replace("{where}", &place),
+                        script
+                            .lines
+                            .departure_seen
+                            .replace("{where}", &where_seen(at)),
                     )
                     .negative(),
                 );
@@ -999,23 +1292,56 @@ fn drive_operation(
     }
     // Caught at it: it changes in the open.
     if !op.revealed && op.reveal_left.is_none() {
-        let seen = chemists.iter().any(|chemist| {
+        let seen = chemists.iter().any(|(chemist, _)| {
             chemist.translation.distance(at) <= script.witness_metres
                 && (chemist.translation.y - at.y).abs() < SAME_DECK_BAND
                 && clear_line(chemist.translation, at, &solids)
         });
         if seen {
             op.reveal_left = Some(script.reveal_seconds);
-            crate::speech::say(
-                &mut commands,
-                impostor,
-                script.lines.confronted.clone(),
-                crate::speech::SpeechTone::Urgent,
-            );
+            radio.push(narration(&script.lines.confronted).urgent());
             return;
         }
     }
+    // Anyone close enough to hit it, or be hit, has its attention: the hatch
+    // waits while it fights.
+    let in_reach = |from: Vec3| {
+        crate::interaction::authority_target_in_reach(from, at, script.strike.reach)
+            && (from.y - at.y).abs() < SAME_DECK_BAND
+            && clear_line(from, at, &solids)
+    };
+    op.watch.engaged = chemists
+        .iter()
+        .any(|(chemist, body)| !body.0.collapsed && in_reach(chemist.translation))
+        || hunters.iter().any(|hunter| in_reach(hunter.translation));
+    if op.watch.engaged {
+        return;
+    }
     op.work_left -= dt;
+    // Working it where anyone can see and hear: a push at the panel and the
+    // outer doors cycling.
+    *hatch_beat -= dt;
+    if *hatch_beat <= 0.0 {
+        *hatch_beat = HATCH_BEAT_SECONDS;
+        crate::stagecraft::action(
+            &mut commands,
+            crate::stagecraft::ActionCue {
+                actor: impostor,
+                item: None,
+                kind: crate::stagecraft::ActionKind::Charge,
+                target: departure,
+            },
+        );
+        if let Some(sounds) = sounds.as_deref_mut() {
+            let opening = (op.work_left / HATCH_BEAT_SECONDS) as i32 % 2 == 0;
+            let sfx = if opening {
+                Sfx::DoorOpen
+            } else {
+                Sfx::DoorClosed
+            };
+            sounds.write(EmitWorldSfx::new(sfx, departure));
+        }
+    }
     // It keeps going, and Receiving keeps hearing it: halfway, then nearly
     // through.
     if op.hatch_warnings == 0 && op.work_left <= script.escape_work_seconds * 0.5 {
@@ -1059,13 +1385,12 @@ fn sync_world(
             Option<&Bloodstream>,
             Option<&ChangelingForm>,
             Option<&InterventionGrounds>,
-            Has<CommittedStrike>,
+            Option<&CommittedStrike>,
             Has<Interactable>,
             Has<ReturnedOnDischarge>,
         ),
         With<Impostor>,
     >,
-    victims: Query<Entity, With<Victim>>,
     mut scraps: Query<(Entity, &mut ChangelingLead), With<TissueScrap>>,
     areas: Option<Res<crate::lab::WalkableAreas>>,
     mut tissue: Query<
@@ -1091,22 +1416,14 @@ fn sync_world(
         }
     };
 
-    // The victim and the scrap beside them.
-    let victim_here = !op.resolved() && op.victim != VictimState::Gone;
-    match (victims.single().ok(), victim_here) {
-        (Some(victim), false) => commands.entity(victim).despawn(),
-        (None, true) => match script.site(&spots, SiteRole::Victim) {
-            Some(site) => spawn_victim(&mut commands, script, op, site),
-            None => missing(SiteRole::Victim, missing_reported),
-        },
-        _ => {}
-    }
-    // The scrap carries the board's case line, so a guest's board agrees.
+    // The scrap beside where the victim was left. It carries the board's
+    // case line, so a guest's board agrees.
     let victim_site = script.site(&spots, SiteRole::Victim);
     let victim_room = victim_site.map_or_else(String::new, |site| {
         crate::arc::discovery::where_seen(areas.as_deref(), site)
     });
-    let wanted_lead = ChangelingLead(script.lines.lead(op, &victim_room));
+    let victim = op.victim_name.as_deref().unwrap_or("Someone");
+    let wanted_lead = ChangelingLead(script.lines.lead(op, victim, &victim_room));
     match (scraps.single_mut().ok(), op.resolved()) {
         (Some((scrap, ..)), true) => commands.entity(scrap).despawn(),
         (Some((_, mut lead)), false) => {
@@ -1114,8 +1431,8 @@ fn sync_world(
                 *lead = wanted_lead;
             }
         }
-        (None, false) => {
-            if let Some(site) = victim_site {
+        (None, false) => match victim_site {
+            Some(site) => {
                 commands.spawn((
                     TissueScrap,
                     wanted_lead,
@@ -1126,7 +1443,8 @@ fn sync_world(
                     crate::until_we_leave_the_lab(),
                 ));
             }
-        }
+            None => missing(SiteRole::Victim, missing_reported),
+        },
         (None, true) => {}
     }
 
@@ -1141,7 +1459,7 @@ fn sync_world(
         }
         return;
     }
-    let Some((entity, at, body, blood, form, grounds, has_strike, prompt, in_medical)) = impostor
+    let Some((entity, at, body, blood, form, grounds, strike, prompt, in_medical)) = impostor
     else {
         match script.site(&spots, SiteRole::Cover) {
             Some(cover) => spawn_impostor(&mut commands, script, op, cover),
@@ -1153,6 +1471,7 @@ fn sync_world(
     let wanted_form = ChangelingForm {
         changing: op.reveal_left.is_some(),
         revealed: op.revealed,
+        winding: strike.is_some_and(CommittedStrike::winding_up),
     };
     let mut entity_commands = commands.entity(entity);
     if form != Some(&wanted_form) {
@@ -1164,9 +1483,9 @@ fn sync_world(
         entity_commands.insert(InterventionGrounds::ExposedFleeing);
     }
     let wants_strike = op.revealed && can_act && !in_medical;
-    if wants_strike && !has_strike {
+    if wants_strike && strike.is_none() {
         entity_commands.insert(script.strike());
-    } else if !wants_strike && has_strike {
+    } else if !wants_strike && strike.is_some() {
         entity_commands.remove::<CommittedStrike>();
     }
     // The same prompt on a courier and on the thing wearing one.
@@ -1210,43 +1529,33 @@ fn sync_world(
     }
 }
 
-/// Contained or escaped: the organism, its tissue, the scrap and the victim
-/// leave with the arc. The case and the ice stay where they were put.
+/// Contained or escaped: the organism, its tissue and the scrap leave with
+/// the arc. The case and the ice stay where they were put, and the victim is
+/// just a resident again, hurt or not.
 #[allow(clippy::type_complexity)]
 fn clear_resolved(
     mut commands: Commands,
     state: Res<ChangelingState>,
-    owned: Query<
-        Entity,
-        Or<(
-            With<Impostor>,
-            With<Victim>,
-            With<TissueScrap>,
-            With<ChangelingTissue>,
-        )>,
-    >,
+    owned: Query<Entity, Or<(With<Impostor>, With<TissueScrap>, With<ChangelingTissue>)>>,
+    victims: Query<Entity, With<Victim>>,
 ) {
     if state.0.as_ref().is_some_and(Operation::resolved) {
         for entity in &owned {
             commands.entity(entity).despawn();
         }
+        for entity in &victims {
+            commands.entity(entity).remove::<Victim>();
+        }
     }
 }
 
-fn spawn_actor(commands: &mut Commands, def: &OperativeDef) -> Entity {
+fn spawn_impostor(commands: &mut Commands, script: &ChangelingScript, op: &Operation, cover: Vec3) {
     let def = CrewDef {
-        name: def.name.clone(),
-        role: def.role.clone(),
-        color: def.color,
+        name: script.impostor.name.clone(),
+        role: script.impostor.role.clone(),
+        color: script.impostor.color,
     };
     let entity = crate::crew::spawn_crew_member(commands, &def, 0.0);
-    // Never a counter visitor: this module owns where it stands and walks.
-    commands.entity(entity).remove::<CrewRoute>();
-    entity
-}
-
-fn spawn_impostor(commands: &mut Commands, script: &ChangelingScript, op: &Operation, cover: Vec3) {
-    let entity = spawn_actor(commands, &script.impostor);
     let at = op.impostor_at.map(Vec3::from_array).unwrap_or(Vec3::new(
         cover.x,
         crate::crew::BODY_OFFSET,
@@ -1254,8 +1563,10 @@ fn spawn_impostor(commands: &mut Commands, script: &ChangelingScript, op: &Opera
     ));
     let mut body = Body::default();
     body.0.apply(op.impostor_damage);
+    // Never a counter visitor: this module owns where it stands and walks.
     commands
         .entity(entity)
+        .remove::<CrewRoute>()
         .remove::<crate::crew::NeedsDepartmentPlacement>()
         .insert((
             Impostor,
@@ -1265,25 +1576,12 @@ fn spawn_impostor(commands: &mut Commands, script: &ChangelingScript, op: &Opera
         ));
 }
 
-fn spawn_victim(commands: &mut Commands, script: &ChangelingScript, op: &Operation, site: Vec3) {
-    let entity = spawn_actor(commands, &script.victim);
-    let mut body = Body::default();
-    body.0.apply(op.victim_damage);
-    commands
-        .entity(entity)
-        .remove::<crate::crew::NeedsDepartmentPlacement>()
-        .insert((
-            Victim,
-            body,
-            Transform::from_translation(Vec3::new(site.x, crate::crew::BODY_OFFSET, site.z)),
-        ));
-}
-
-/// A down victim, or a down courier nobody has seen change, is a casualty
-/// like anyone else: Medical collects, beds and treats them. Neither is a
-/// resident, so each is lent Medical's control state for the stay and handed
-/// back on discharge (`utility_ai::ReturnedOnDischarge`). A revealed
-/// organism is never admitted: its tissue belongs to this module.
+/// A down courier nobody has seen change is a casualty like anyone else:
+/// Medical collects, beds and treats it. It is not a resident, so it is lent
+/// Medical's control state for the stay and handed back on discharge
+/// (`utility_ai::ReturnedOnDischarge`). A revealed organism is never
+/// admitted: its tissue belongs to this module. The victim is a resident and
+/// needs none of this.
 #[allow(clippy::type_complexity)]
 fn admit_to_medical(
     mut commands: Commands,
@@ -1291,16 +1589,10 @@ fn admit_to_medical(
     state: Res<ChangelingState>,
     incidents: Option<ResMut<crate::utility_ai::IncidentLedger>>,
     mut created: MessageWriter<crate::utility_ai::IncidentCreated>,
-    actors: Query<
+    impostors: Query<
+        (Entity, &Transform, &Body, Option<&Bloodstream>),
         (
-            Entity,
-            &Transform,
-            &Body,
-            Option<&Bloodstream>,
-            Has<Impostor>,
-        ),
-        (
-            Or<(With<Impostor>, With<Victim>)>,
+            With<Impostor>,
             Without<ReturnedOnDischarge>,
             Without<Discharged>,
         ),
@@ -1309,8 +1601,8 @@ fn admit_to_medical(
     let (Some(op), Some(mut incidents)) = (state.0.as_ref(), incidents) else {
         return;
     };
-    for (entity, transform, body, blood, impostor) in &actors {
-        if able(body, blood) || (impostor && (op.revealed || op.reveal_left.is_some())) {
+    for (entity, transform, body, blood) in &impostors {
+        if able(body, blood) || op.revealed || op.reveal_left.is_some() {
             continue;
         }
         let kind = crate::crew::utility_casualty_kind(body, blood);
@@ -1336,11 +1628,11 @@ fn admit_to_medical(
             location,
             severity,
         });
-        let seed = op.campaign.0 ^ 0x4348_4c47 ^ u64::from(impostor);
+        let seed = op.campaign.0 ^ 0x4348_4c47 ^ 1;
         let mut control = crate::utility_ai::UtilityControlBundle::new(
             crate::utility_ai::UtilityAgent::new(seed, 0),
         );
-        control.control = crate::utility_ai::ControlOwner::MedicalTransport;
+        control.control = ControlOwner::MedicalTransport;
         commands
             .entity(entity)
             .remove::<Errand>()
@@ -1356,41 +1648,86 @@ fn admit_to_medical(
 #[derive(Component)]
 struct FormVisual;
 
-/// The unfolded forearm: a pale segmented limb off the right shoulder.
+/// The arm's own material, so its colour can follow the body's wear.
+#[derive(Component)]
+struct FormMaterial(Handle<StandardMaterial>);
+
+/// Pale and whole, then darker and wetter as it takes damage.
+fn arm_color(body: Option<&Body>) -> Color {
+    let worn = body.map_or(0.0, |body| {
+        (body.0.damage.total().as_f32() / chem_sim::COLLAPSE.as_f32()).clamp(0.0, 1.0)
+    });
+    let mix = |fresh: f32, spent: f32| fresh + (spent - fresh) * worn;
+    Color::srgb(mix(0.86, 0.48), mix(0.82, 0.20), mix(0.72, 0.18))
+}
+
+/// The unfolded forearm: a pale segmented limb off the shoulder. It hangs
+/// half out while changing, fully out once changed, and rears up and back
+/// for the whole of a strike's warning.
 fn dress_forms(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    forms: Query<(Entity, &ChangelingForm), Changed<ChangelingForm>>,
+    forms: Query<(Entity, &ChangelingForm, Option<&Body>), Changed<ChangelingForm>>,
     visuals: Query<(Entity, &ChildOf), With<FormVisual>>,
 ) {
-    for (entity, form) in &forms {
+    for (entity, form, body) in &forms {
         for (visual, parent) in &visuals {
             if parent.parent() == entity {
                 commands.entity(visual).despawn();
             }
         }
         if !(form.changing || form.revealed) {
+            commands.entity(entity).remove::<FormMaterial>();
             continue;
         }
-        // Half-unfolded while changing, fully out once changed.
-        let length = if form.revealed { 0.95 } else { 0.45 };
+        // Bodies face +Z. Pitch about X swings the arm from hanging forward
+        // to raised behind the shoulder.
+        let (length, pitch) = if form.winding {
+            (0.95, 2.2)
+        } else if form.revealed {
+            (0.95, -0.5)
+        } else {
+            (0.45, -0.3)
+        };
         let material = materials.add(StandardMaterial {
-            base_color: Color::srgb(0.86, 0.82, 0.72),
+            base_color: arm_color(body),
             perceptual_roughness: 0.7,
             ..default()
         });
-        for segment in 0..3 {
-            let t = segment as f32 / 3.0;
-            commands.spawn((
+        commands
+            .entity(entity)
+            .insert(FormMaterial(material.clone()));
+        let shoulder = commands
+            .spawn((
                 FormVisual,
-                Mesh3d(meshes.add(Cuboid::new(0.09, length / 3.0, 0.09))),
-                MeshMaterial3d(material.clone()),
-                Transform::from_xyz(0.32 + t * 0.12, 0.45 - t * length, -0.08 - t * 0.15)
-                    .with_rotation(Quat::from_rotation_x(-0.5 - t * 0.4)),
+                Transform::from_xyz(0.32, 0.45, 0.0).with_rotation(Quat::from_rotation_x(pitch)),
                 Visibility::Inherited,
                 ChildOf(entity),
+            ))
+            .id();
+        let segment = length / 3.0;
+        for joint in 0..3 {
+            commands.spawn((
+                Mesh3d(meshes.add(Cuboid::new(0.09, segment, 0.09))),
+                MeshMaterial3d(material.clone()),
+                Transform::from_xyz(0.0, -segment * (joint as f32 + 0.5), 0.0)
+                    .with_rotation(Quat::from_rotation_x(0.12 * joint as f32)),
+                Visibility::Inherited,
+                ChildOf(shoulder),
             ));
+        }
+    }
+}
+
+/// Every blow that lands shows on the arm.
+fn tint_forms(
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    forms: Query<(&Body, &FormMaterial), Changed<Body>>,
+) {
+    for (body, material) in &forms {
+        if let Some(mut material) = materials.get_mut(&material.0) {
+            material.base_color = arm_color(Some(body));
         }
     }
 }

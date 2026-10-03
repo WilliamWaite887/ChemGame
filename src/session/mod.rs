@@ -121,6 +121,7 @@ pub(crate) fn clear_session_state(world: &mut World) {
     reset::<crate::spy::SpyState>(world);
     reset::<crate::changeling::ChangelingState>(world);
     reset::<crate::rogue_ai::AiProgress>(world);
+    reset::<crate::rogue_ai::AiStation>(world);
 
     // System state that used to be `Local` and had to stop being, precisely
     // because a `Local` cannot be reached from here. See each type's own doc.

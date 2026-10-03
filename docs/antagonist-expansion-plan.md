@@ -759,6 +759,47 @@ Exit: the player can explain what the AI currently controls, remove a capability
   - Protocol revision 37.
 - **Still to judge on the next run:** whether the 120 s hatch time is long enough once the warnings are audible.
 
+**Second playtest (`Chemist 3`, 2026-10-02): the warnings worked, the fight did not read.**
+- **What happened:**
+  - The arc opened at t=546 s. Nobody radioed anything, and the board stayed empty because its first line needed the scrap inspected.
+  - Rook never woke (105 damage throughout). Medical's Bicaridine request was delivered as an overdose, and the sign was down from t=788 s, so no retry reached the window.
+  - The departure sighting (t=936 s) and Receiving's hatch reports (from t=976 s) both landed. The player reached the dock 31 s after the first hatch report and caught it there.
+  - The player fought it for about 40 s and took three strikes. Between strikes it kept working the hatch, and it was never put down.
+  - It escaped at t=1113 s. William: "I couldn't really tell what was going on."
+- **Bugs found:**
+  - A strike played the 0.5 s punch clip at the start of its 1.2 s warning, so the visible punch and the damage were 0.7 s apart.
+  - After the reveal it barked errand lines. Every strike took its `Errand`, and re-sending the walk triggered `speech::notice_errands`.
+  - It radioed spill complaints about the player's splashes.
+  - "Courier Vance" collided with Dr. Vance on the radio.
+  - The reveal narration was spoken by the courier.
+  - The log wrote an EVENT every second and never recorded the creature's state.
+- **William's calls:**
+  - Patch this slice rather than rebuild it on the utility AI. The rebuild is drafted in `docs/changeling-npc-rebuild-plan.md` and deferred.
+  - The victim is a real resident, and their department talks about them being missing.
+  - It feeds once.
+  - Security can finish it, but only on a roll of the dice.
+- **Patch (same day; automated tests only, not yet replayed):**
+  - **The victim is a real resident.** `take_victim` picks one from `victim_roles` by campaign id, saves the name, and leaves them collapsed at `changeling.victim`, never in front of a chemist.
+    - From there it is the ordinary unwitnessed-casualty path: Medical answers only once someone finds and reports them.
+    - Their department says they are missing at 60, 150 and 240 s, aloud and on its channel. The last line names the room they were last seen in.
+    - Whoever reports them radios a hint about the scrap. Awake, the victim says the account aloud and on the radio.
+    - A reload puts them back down with their saved damage. `admit_to_medical` is now the courier's only.
+  - **Fight readability.**
+    - `CommittedStrike` (shared with the Spy) cues a brace at commitment and the punch 0.3 s before impact.
+    - `ChangelingForm.winding` rears the greybox arm up and back for the whole warning, and the arm darkens with damage (`tint_forms`).
+    - Fighting it in reach (a chemist or a hunting officer) holds the hatch.
+    - Hatch work shows a work gesture and cycling-door sounds every 1.6 s.
+    - Lab narration covers the change, going down ("a knot of tissue keeps pulsing"), flagging at 50 damage, 8 s before it knits, and the knit itself. The courier never speaks it.
+  - **Security (`changeling/support.rs`).** Once it is revealed and standing, up to two officers hunt it with `Pursuit::at`, and one farther off walks over. An officer standing over it while it is down rolls `success_chance` (0.4), at most `attempts` (2) times, 10 s apart. A success is `StoppedByDepartments`.
+  - **Quieter courier.** It never barks or takes generic talk replies. Only crew with a department complain about spills.
+  - **Rename.** The courier is now Courier Brandt.
+  - **Log.** EVENT lines carry state only: the victim and their room, and the creature's state, damage and room. The clocks moved to SNAP lines.
+  - Protocol revision 38.
+- **Still to judge on the next run:**
+  - whether the wind-up reads at fighting distance;
+  - whether the missing-colleague lines lead anywhere before the courier leaves;
+  - whether Security's two tries feel like a roll rather than a free win or a formality.
+
 ### P7 — Changeling identity spike
 
 Dependencies: P2 evidence/custody lessons; recommended after accepted AI/Blob slices. This packet can fail without invalidating earlier antagonists.

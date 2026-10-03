@@ -26,6 +26,10 @@ pub(super) fn register(app: &mut App) {
     );
 }
 
+/// The fixtures each shot is about, by spot.
+const BRIDGE_TERMINAL: &str = "ai.terminal.bridge";
+const BRIDGE_VENT: &str = "ai.vent.bridge_mid";
+
 fn seed(
     mut commands: Commands,
     spots: Res<CrisisSpots>,
@@ -35,31 +39,17 @@ fn seed(
     warnings: Query<Entity, With<AiWarning>>,
 ) {
     if !review.ready {
-        if spots.get(CORE).is_none()
-            || spots.get("ai.terminal.engineering").is_none()
-            || spots.get("ai.vent.engineering").is_none()
-            || spots.get(MONITOR).is_none()
-        {
+        let ids: Vec<(&str, Transform)> = spots
+            .with_prefix("ai.")
+            .into_iter()
+            .filter(|(id, _)| DeviceRole::of_spot(id).is_some())
+            .collect();
+        if spots.get(CORE).is_none() || spots.get(BRIDGE_TERMINAL).is_none() {
             return;
         }
-        let mut fixtures: Vec<(&str, Transform)> = [CORE, MONITOR]
-            .into_iter()
-            .filter_map(|id| spots.get(id).map(|at| (id, at)))
-            .collect();
-        fixtures.extend(spots.with_prefix(TERMINALS));
-        fixtures.extend(spots.with_prefix(VENTS));
-        for (spot, at) in fixtures {
+        for (spot, at) in ids {
             commands.spawn((
-                AiDevice {
-                    spot: spot.into(),
-                    role: DeviceRole::of_spot(spot).unwrap(),
-                    rogue: false,
-                    isolated: false,
-                    exposed: false,
-                    broken: false,
-                    damage: 0,
-                    charging: false,
-                },
+                AiDevice::idle(spot, DeviceRole::of_spot(spot).unwrap()),
                 at,
                 Visibility::default(),
                 crate::until_we_leave_the_lab(),
@@ -72,37 +62,45 @@ fn seed(
         return;
     }
     review.last_shot = Some(tour.shot);
+    let shot = tour.shot;
     for mut device in &mut devices {
-        device.rogue = tour.shot > 0;
-        device.exposed = device.role == DeviceRole::Core && (2..=5).contains(&tour.shot);
-        device.damage = if device.role == DeviceRole::Core {
-            match tour.shot {
-                3 => 1,
-                4.. => REQUIRED_STRIKES,
+        let core = device.role == DeviceRole::Core;
+        device.rogue = shot > 0 && shot != 6;
+        device.damage = if core {
+            match shot {
+                2 => 1,
+                3 => 2,
+                4.. => 3,
                 _ => 0,
             }
         } else {
             0
         };
-        device.broken = device.damage == REQUIRED_STRIKES;
-        device.isolated = match device.role {
-            DeviceRole::Core => tour.shot >= 5,
-            DeviceRole::Terminal => tour.shot == 8,
-            DeviceRole::Vent => tour.shot == 10,
-            DeviceRole::Monitor => false,
-        };
-        device.charging = (device.role == DeviceRole::Terminal && tour.shot == 7)
-            || (device.role == DeviceRole::Vent && tour.shot == 9);
-        if tour.shot == 6 && device.role == DeviceRole::Terminal {
-            device.rogue = false;
-        }
+        device.exposed = core && shot == 3;
+        device.broken = core && (4..=5).contains(&shot);
+        device.isolated = core && shot == 5;
+        device.charging = (device.spot == BRIDGE_TERMINAL && shot == 7)
+            || (device.spot == BRIDGE_VENT && shot == 8);
+        device.glitch = shot == 6;
     }
     for entity in &warnings {
         commands.entity(entity).despawn();
     }
-    let warning = match tour.shot {
-        7 => Some((0, Vec3::new(-94.5, 0.04, 28.7), Quat::IDENTITY)),
-        9 => Some((1, Vec3::new(-67.5, 1.65, 18.25), Quat::IDENTITY)),
+    let lane_center = spots
+        .get(BRIDGE_VENT)
+        .map(|at| attacks::emitter(at) + at.rotation * Vec3::Z * 1.75);
+    let warning = match shot {
+        7 => Some((0, Vec3::new(-54.25, 0.04, 8.2), Quat::IDENTITY)),
+        8 => lane_center.map(|at| {
+            (
+                1,
+                Vec3::new(at.x, 0.65, at.z),
+                Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            )
+        }),
+        11 => spots
+            .get(CORE)
+            .map(|at| (HEAT_WARNING, at.translation - Vec3::Y * 0.91, Quat::IDENTITY)),
         _ => None,
     };
     if let Some((kind, at, rotation)) = warning {
@@ -119,25 +117,18 @@ fn seed(
     }
 }
 
+/// Eye-height poses in game coordinates (x = -map y / 40, z = -map x / 40).
 pub(crate) const VIEWS: &[(&str, [f32; 3], [f32; 3])] = &[
-    ("ai-core-idle", [-84.2, 1.65, 21.2], [-85.0, 1.2, 19.0]),
-    ("ai-core-energized", [-84.2, 1.65, 21.2], [-85.0, 1.2, 19.0]),
-    ("ai-core-disrupted", [-84.2, 1.65, 21.2], [-85.0, 1.2, 19.0]),
-    ("ai-core-partial", [-84.2, 1.65, 21.2], [-85.0, 1.2, 19.0]),
-    ("ai-core-broken", [-84.2, 1.65, 21.2], [-85.0, 1.2, 19.0]),
-    ("ai-core-isolated", [-84.2, 1.65, 21.2], [-85.0, 1.2, 19.0]),
-    ("ai-terminal-idle", [-94.3, 1.65, 29.7], [-95.0, 1.0, 27.5]),
-    (
-        "ai-terminal-charging",
-        [-94.3, 1.65, 29.7],
-        [-95.0, 1.0, 27.5],
-    ),
-    (
-        "ai-terminal-isolated",
-        [-94.3, 1.65, 29.7],
-        [-95.0, 1.0, 27.5],
-    ),
-    ("ai-vent-charging", [-66.8, 1.65, 18.9], [-67.5, 1.0, 16.5]),
-    ("ai-vent-isolated", [-66.8, 1.65, 18.9], [-67.5, 1.0, 16.5]),
-    ("ai-monitor-active", [-74.0, 1.65, 27.6], [-75.0, 1.1, 25.0]),
+    ("ai-core-idle", [-78.75, 1.65, 5.0], [-81.75, 1.2, 2.35]),
+    ("ai-core-rogue", [-78.75, 1.65, 5.0], [-81.75, 1.2, 2.35]),
+    ("ai-core-purge-1", [-78.75, 1.65, 5.0], [-81.75, 1.2, 2.35]),
+    ("ai-core-shield-down", [-78.75, 1.65, 5.0], [-81.75, 1.2, 2.35]),
+    ("ai-core-purged", [-78.75, 1.65, 5.0], [-81.75, 1.2, 2.35]),
+    ("ai-core-isolated", [-78.75, 1.65, 5.0], [-81.75, 1.2, 2.35]),
+    ("ai-lab-terminal", [-2.5, 1.65, -0.5], [-7.375, 1.2, -0.5]),
+    ("ai-bridge-terminal-charging", [-54.25, 1.65, 6.5], [-54.25, 1.1, 9.875]),
+    ("ai-bridge-vent-charging", [-77.5, 1.65, 3.6], [-83.4, 0.6, 5.0]),
+    ("ai-lab-camera", [-1.0, 1.65, -1.5], [-7.375, 2.5, -5.375]),
+    ("ai-air-handler", [-60.25, 1.65, 19.5], [-60.25, 1.0, 15.125]),
+    ("ai-core-heat", [-77.5, 2.4, 5.5], [-81.75, 0.4, 2.35]),
 ];

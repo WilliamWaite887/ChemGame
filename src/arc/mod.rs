@@ -286,6 +286,15 @@ fn rollable(script: &Script) -> Vec<AntagId> {
         .collect()
 }
 
+/// Drops the rogue AI until its purge is winnable: until the chemists can
+/// make an EMP and the coolant (see `rogue_ai::AiReady`). Missing means the
+/// AI module is not running, so nothing is gated.
+pub(crate) fn gate_ai(available: &mut Vec<AntagId>, ready: Option<&crate::rogue_ai::AiReady>) {
+    if ready.is_some_and(|ready| !ready.0) {
+        available.retain(|id| *id != AntagId::Ai);
+    }
+}
+
 /// What the stability director may bring in beside a live arc: rollable
 /// replacements that have passed their own playtest gate.
 fn admissible(script: &Script) -> Vec<AntagId> {
@@ -998,6 +1007,7 @@ fn assign_campaign(
     blob: Option<Res<crate::blob::Script>>,
     spy: Option<Res<crate::spy::Script>>,
     spots: Option<Res<crate::lab::CrisisSpots>>,
+    ai_ready: Option<Res<crate::rogue_ai::AiReady>>,
 ) {
     let (Some(script), None) = (script, campaign) else {
         return;
@@ -1010,7 +1020,8 @@ fn assign_campaign(
         return;
     }
 
-    let available = rollable(&script);
+    let mut available = rollable(&script);
+    gate_ai(&mut available, ai_ready.as_deref());
     let antag = match choice.and_then(|c| c.antag) {
         Some(forced) => forced,
         None => {
@@ -1092,6 +1103,7 @@ fn reroll_campaign(
     script: Option<Res<Script>>,
     campaign: Option<ResMut<Campaign>>,
     thwarted: Res<ThwartedAntags>,
+    ai_ready: Option<Res<crate::rogue_ai::AiReady>>,
     mut cooldown: Local<Option<Timer>>,
 ) {
     let (Some(script), Some(mut campaign)) = (script, campaign) else {
@@ -1116,6 +1128,7 @@ fn reroll_campaign(
     // Not the same antagonist straight back, unless it is the only one left.
     let ended: Vec<AntagId> = campaign.arcs().map(|arc| arc.antag).collect();
     let mut available = rollable(&script);
+    gate_ai(&mut available, ai_ready.as_deref());
     if available.iter().any(|id| !ended.contains(id)) {
         available.retain(|id| !ended.contains(id));
     }

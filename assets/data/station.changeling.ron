@@ -1,26 +1,27 @@
-// The Changeling: first greybox slice (docs/antagonist-expansion-plan.md,
-// section 8, packets P7-P8).
+// The Changeling: greybox slice (docs/antagonist-expansion-plan.md, section 8,
+// packets P7-P8), patched after the second playtest (2026-10-02).
 //
 // By the plan's own reductions: the impostor wears a visitor's cover, not a
 // resident's face, and a witnessed transformation stands in for a DNA assay.
-// The copying has already happened when the arc opens; a real, treatable
-// victim is down in the west maintenance hall with a scrap of the thing's
-// tissue beside them.
+// It has fed once when the arc opens: a real resident from one of
+// `victim_roles` is down in the west maintenance hall with a scrap of the
+// thing's tissue beside them, and nobody knows until someone finds them.
 //
 // Required finish: once the revealed organism is down, its exposed tissue is
 // chilled (any reagent that chills: ice, cryostylane), torn open with melee
 // while stiff, then sealed in the containment case. It regenerates once.
+// Security can finish it too, on a roll of the dice (`security`).
+//
+// `{victim}` is the resident it fed on and `{where}` the room they were left
+// in, wherever either appears below.
 (
     impostor: (
-        name: "Courier Vance",
+        name: "Courier Brandt",
         role: "Courier",
         color: (0.38, 0.40, 0.36),
     ),
-    victim: (
-        name: "Deckhand Rook",
-        role: "Cargo",
-        color: (0.52, 0.44, 0.30),
-    ),
+    // The resident it fed on comes from one of these departments.
+    victim_roles: ["Cargo", "Engineering", "Botany", "Service"],
     sites: [
         (role: Cover, spot: "changeling.cover"),
         (role: Victim, spot: "changeling.victim"),
@@ -32,7 +33,7 @@
     // Then waits out its cover this long before making for the dock.
     escape_after_seconds: 360.0,
     // Work at the dock hatch before it is gone. Pauses, never resets, when it
-    // is interrupted, down or away from the hatch.
+    // is down, away from the hatch, or fighting someone in reach.
     escape_work_seconds: 120.0,
     // The visible transformation before it can strike: warning, not damage.
     reveal_seconds: 1.5,
@@ -52,26 +53,53 @@
     rupture_strikes: 3,
     // The starter kit beside the case: a bottle of ice.
     starter_ice_units: 30,
+    // The victim's own department, on the radio and aloud, while nobody has
+    // found them. Seconds after they were left.
+    missing: [
+        (after: 60.0, line: "Has anyone seen {victim}? Stepped out a while ago and never came back."),
+        (after: 150.0, line: "Still no sign of {victim}. Not answering the radio, either."),
+        (after: 240.0, line: "Last anyone saw, {victim} was {where}. Somebody should go and look."),
+    ],
+    // Security answers a revealed organism: up to two officers chase it, and
+    // one standing over it once it is down tries to finish it. Each try is a
+    // roll; after `attempts` they leave it to whoever has something better.
+    security: (
+        attempts: 2,
+        success_chance: 0.4,
+        retry_seconds: 10.0,
+        dispatched_line: "All officers: whatever that courier was, it isn't one now. Bring it down.",
+        halt_line: "Down on the deck! Now!",
+        missed_line: "It tore loose. Going again.",
+        spent_line: "We can't keep it down. It just knits itself back together.",
+        contained_line: "{officer} has it pinned and sealed. Whatever wore that courier is going nowhere.",
+    ),
     lines: (
         victim_account: "That courier from Service. It grabbed my arm and its hand went... wrong. Like it was drinking me. There was skin left on the floor.",
+        victim_found: "Found {victim} {where}. Out cold and grey, and there's a scrap of pale skin on the floor that isn't theirs.",
         cover_chat: "Just waiting on a signature. Don't mind me.",
+        // Narration from here on: the Lab annunciator, never the courier.
         confronted: "The courier's shoulder splits along a seam and something unfolds out of it.",
+        exposed: "It folds to the deck. At its chest, a knot of tissue keeps pulsing.",
+        flagging: "Pale fluid is running from the seam. It's flagging.",
+        knitting: "The knot at its chest clenches harder. It's pulling itself back together.",
+        regenerated: "The knot clenches, the seam seals over, and it drags itself upright.",
         escape_heard: "Receiving's outer hatch is cycling {where} and nobody signed for it.",
         // The hatch is loud: Receiving hears it keep going, then about to give.
         escape_half: "That outer hatch {where} is still cycling. Something is working it, patiently.",
         escape_final: "The outer hatch {where} is nearly through its cycle. Whatever is at it is almost out.",
         // A crew member who sees the courier leave its post.
         departure_seen: "The courier who was waiting {where} just walked off in a hurry, toward Cargo.",
-        // The board's case line: what the station has found out, never what
-        // to do. `{where}` is the room.
-        lead_attack: "Someone was left for dead {where}. The scrap of skin beside them goes stiff where it's cold.",
-        lead_named: "The victim says the courier waiting in Service did it, and its hand went wrong.",
-        lead_departed: "The courier has left Service, heading toward Cargo.",
-        lead_hatch: "Receiving's outer hatch is cycling and nobody signed for it.",
-        lead_revealed: "It has shown what it is, and it's making for the Receiving dock.",
-        regenerated: "The knot clenches, the seam seals over, and it drags itself upright.",
         contained: "The case latch drops. Whatever wore that courier won't be leaving.",
         escaped: "Receiving's hatch cycled shut behind something. It's gone, wearing someone else's face.",
         scrap: "A fold of pale, ridged skin, still warm. Where it touched the cold deck plating it has gone stiff and still.",
+        // The board's case line: what the station has found out, never what
+        // to do.
+        lead_missing: "{victim} has gone missing. Their department hasn't seen them in a while.",
+        lead_found: "{victim} was found {where}, drained, with a scrap of strange skin beside them.",
+        lead_attack: "{victim} was left for dead {where}. The scrap of skin beside them goes stiff where it's cold.",
+        lead_named: "{victim} says the courier waiting in Service did it, and its hand went wrong.",
+        lead_departed: "The courier has left Service, heading toward Cargo.",
+        lead_hatch: "Receiving's outer hatch is cycling and nobody signed for it.",
+        lead_revealed: "It has shown what it is, and it's making for the Receiving dock.",
     ),
 )

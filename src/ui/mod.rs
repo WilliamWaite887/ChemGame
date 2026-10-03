@@ -432,6 +432,9 @@ enum PanelAction {
     /// [`PanelAction::ShowCategory`], which also clears the book's open recipe
     /// and would drop whatever the chemist has propped up.
     ShowRailCategory(Option<Category>),
+    /// The rail's way into the full manual. The same toggle as the book key,
+    /// so the machine claim survives and closing the book returns here.
+    OpenBook,
     CloseBook,
     ToggleAcceptingOrders,
     CallItAShift,
@@ -685,6 +688,10 @@ struct PanelViews<'w, 's> {
     panes: Query<'w, 's, &'static ScrollPosition, With<ScrollPane>>,
     children: Query<'w, 's, &'static Children>,
     carried: ResMut<'w, CarriedScroll>,
+    /// For the rail's full-book button, which names the book key now that
+    /// the side tabs advertise the wheels instead.
+    settings: Option<Res<'w, crate::settings::Settings>>,
+    instructions: Option<Res<'w, crate::local_input::presentation::InstructionBindings>>,
 }
 
 /// Scroll offsets of the panel `sync_panel` just tore down, depth-first, for
@@ -1248,6 +1255,8 @@ struct BoardView<'w, 's> {
     spy_lead: Query<'w, 's, &'static crate::spy::SpyLead>,
     /// The replacement Changeling's, likewise.
     changeling_lead: Query<'w, 's, &'static crate::changeling::ChangelingLead>,
+    /// The rogue AI's, carried on the command core.
+    ai_lead: Query<'w, 's, &'static crate::rogue_ai::AiLead>,
     /// Every order on its way, at the window, or accepted — all replicated, so
     /// the directory's order lists draw on a guest too.
     orders: Query<'w, 's, DepartmentOrderData>,
@@ -1321,7 +1330,12 @@ impl BoardView<'_, '_> {
             .iter()
             .find_map(|lead| lead.0.clone())
             .map(|line| (crate::arc::AntagId::Changeling, line));
-        spy.into_iter().chain(changeling).collect()
+        let ai = self
+            .ai_lead
+            .iter()
+            .find_map(|lead| lead.0.clone())
+            .map(|line| (crate::arc::AntagId::Ai, line));
+        spy.into_iter().chain(changeling).chain(ai).collect()
     }
 
     fn stage(&self, knowledge: &Knowledge) -> BoardStage {
@@ -2188,7 +2202,22 @@ fn sync_panel(
                         });
 
                     if rail {
-                        machine_reference_rail(screen, &db, &knowledge, &views.book, &views.icons);
+                        let book_key = crate::local_input::presentation::binding_label(
+                            "{book}",
+                            views
+                                .settings
+                                .as_deref()
+                                .map_or(KeyCode::KeyB, |settings| settings.bindings.book),
+                            views.instructions.as_deref(),
+                        );
+                        machine_reference_rail(
+                            screen,
+                            &db,
+                            &knowledge,
+                            &views.book,
+                            &views.icons,
+                            &book_key,
+                        );
                     }
                 });
         });
@@ -7016,6 +7045,7 @@ fn machine_reference_rail(
     knowledge: &Knowledge,
     view: &BookView,
     icons: &BookIconAssets,
+    book_key: &str,
 ) {
     let subject = rail_subject(view);
 
@@ -7047,12 +7077,33 @@ fn machine_reference_rail(
             shell_chrome(category_color(view.rail_category)),
         ))
         .with_children(|rail| {
-            rail.spawn(row()).with_children(|header| {
+            // Wraps so the button drops under the title on a narrow rail
+            // rather than being clipped off its edge.
+            rail.spawn(Node {
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                align_items: AlignItems::Center,
+                column_gap: px(4),
+                flex_shrink: 0.0,
+                ..default()
+            })
+            .with_children(|header| {
                 header.spawn(icon_image(icons, BookIcon::Book, 20.0, BOOK_ACCENT));
                 header.spawn(label(
                     "BENCH REFERENCE",
                     15.0,
                     Color::srgb(0.90, 0.94, 0.96),
+                ));
+                header.spawn(Node {
+                    flex_grow: 1.0,
+                    ..default()
+                });
+                // The rail only shows recorded methods; the full manual is
+                // one press away, and the button names the key that also
+                // opens it from here.
+                header.spawn(button(
+                    format!("Full book  ·  {book_key}"),
+                    PanelAction::OpenBook,
                 ));
             });
 
@@ -11220,7 +11271,7 @@ fn handle_panel_clicks(
                 book.rail_category = *category;
                 continue;
             }
-            PanelAction::CloseBook => {
+            PanelAction::OpenBook | PanelAction::CloseBook => {
                 *mode = mode.toggled_book();
                 return;
             }
@@ -11422,6 +11473,7 @@ fn handle_panel_clicks(
             | PanelAction::ShowRailRecipe(_)
             | PanelAction::CloseRailRecipe
             | PanelAction::ShowRailCategory(_)
+            | PanelAction::OpenBook
             | PanelAction::CloseBook
             | PanelAction::ShowSocialDepartment(_)
             | PanelAction::SelectSocialResident(_)

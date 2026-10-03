@@ -138,18 +138,27 @@ impl CrisisSpots {
     }
 
     /// Every `id`-carrying marker in the real `lab.map`, at its authored
-    /// position (orientation dropped), for tests that need real placement.
+    /// position and yaw, for tests that need real placement.
     #[cfg(test)]
     pub fn authored() -> Self {
         let map = include_str!("../../assets/maps/lab.map");
         let mut spots = Self::default();
         let mut id = None;
         let mut origin = None;
+        let mut yaw = 0.0_f32;
         for line in map.lines() {
             let line = line.trim();
             if line == "{" {
                 id = None;
                 origin = None;
+                yaw = 0.0;
+            } else if let Some(rest) = line.strip_prefix("\"angles\" \"") {
+                yaw = rest
+                    .trim_end_matches('"')
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0.0);
             } else if let Some(rest) = line.strip_prefix("\"id\" \"") {
                 id = Some(rest.trim_end_matches('"').to_string());
             } else if let Some(rest) = line.strip_prefix("\"origin\" \"") {
@@ -161,7 +170,11 @@ impl CrisisSpots {
                 origin = (v.len() == 3).then(|| Vec3::new(-v[1] / 40.0, v[2] / 40.0, -v[0] / 40.0));
             } else if line == "}" {
                 if let (Some(id), Some(at)) = (id.take(), origin.take()) {
-                    spots.insert(id, Transform::from_translation(at));
+                    spots.insert(
+                        id,
+                        Transform::from_translation(at)
+                            .with_rotation(Quat::from_rotation_y(yaw.to_radians())),
+                    );
                 }
             }
         }

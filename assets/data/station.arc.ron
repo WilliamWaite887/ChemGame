@@ -266,9 +266,7 @@
 
         // -- The Malfunctioning AI -----------------------------------------
         //
-        // No bespoke thread yet. Reads as the station's own systems turning:
-        // the siege form is a good fit because the threat is the room, not a
-        // person in it.
+        // JOYEUSE turning: see src/rogue_ai and assets/data/station.ai.ron.
         (
             id: Ai,
             display: "The Station's Own Systems",
@@ -284,7 +282,18 @@
             named_line: "The AI is not answering correctly. Assume every door and vent is hostile.",
             victory_line: "Every bulkhead on the station just closed at once. It has the whole ring now.",
             thwarted_line: "They got into the core and pulled it. The doors are ours again.",
+            // JOYEUSE (src/rogue_ai) owns this arc. It uses only step 0, the
+            // Bridge crew's request: filling it authorizes a chemist at the
+            // core console, the safe route to the purge. Steps 1-3 and the
+            // siege fields above serve only a legacy-lifecycle arc.
             counter_steps: [
+                (
+                    role: "Bridge",
+                    reagent: "space_cleaner",
+                    amount: 20,
+                    plea: "The core locked the Bridge out of its own console. If I can strip the gunk off the key contacts I can re-key the command terminal by hand.",
+                    delivered_line: "The command terminal took the new key. Whoever goes up to the core has Bridge authority now.",
+                ),
                 (
                     role: "Engineering",
                     reagent: "kelotane",
@@ -301,13 +310,6 @@
                     amount: 25,
                     plea: "It vented a section with people in it. I need them breathing long enough to get out.",
                     delivered_line: "Everyone in the vented section made it. Nobody is going to let it happen twice.",
-                ),
-                (
-                    role: "Engineering",
-                    reagent: "thermite",
-                    amount: 25,
-                    plea: "The core's behind a bulkhead it won't open and we're not asking it nicely again.",
-                    delivered_line: "The bulkhead's gone. There's a way into the core that the AI doesn't control.",
                 ),
                 (
                     role: "Cargo",

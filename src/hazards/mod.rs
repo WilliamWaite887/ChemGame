@@ -459,11 +459,12 @@ struct ChemicalImpulse {
     displacement: Vec3,
 }
 
+/// Also read by `rogue_ai`, whose fixtures an EMP silences.
 #[derive(Message, Clone, Copy, Debug)]
-struct ElectricalPulse {
-    origin: Vec3,
-    emp_power: f32,
-    arc_power: f32,
+pub(crate) struct ElectricalPulse {
+    pub(crate) origin: Vec3,
+    pub(crate) emp_power: f32,
+    pub(crate) arc_power: f32,
 }
 
 #[derive(SystemParam)]
@@ -986,7 +987,7 @@ fn spawn_hazards(
     }
 }
 
-fn electrical_radius(power: f32) -> f32 {
+pub(crate) fn electrical_radius(power: f32) -> f32 {
     (2.0 + power.sqrt() * 1.4).clamp(2.0, 9.0)
 }
 

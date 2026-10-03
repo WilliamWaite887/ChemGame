@@ -3088,7 +3088,7 @@
 {
 "classname" "func_walkable"
 "room" "Bridge"
-// Four rectangles, not one. The mission-control pass fills the room
+// Five rectangles, not one. The mission-control pass fills the room
 // with furniture rows, and a floor fixture has to stand in ground
 // carved *out* of the walkable volume or crew path straight through
 // it. What is left walkable is three transverse concourses plus the
@@ -3129,6 +3129,18 @@
 ( -400 2292 20 ) ( -400 2492 20 ) ( 132 2292 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
 ( -400 2492 0 ) ( 132 2492 0 ) ( -400 2492 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
 ( 132 2292 0 ) ( 132 2292 20 ) ( 132 2492 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+// brush 4: the apron round the command core (rogue_ai), so a chemist can
+// walk right up to it. It overlaps the second and third concourses rather
+// than touching them, so there is no seam; the core's own Solid keeps
+// bodies out of the core itself.
+{
+( -200 3150 0 ) ( -200 3340 0 ) ( -200 3150 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -200 3150 0 ) ( -200 3150 20 ) ( 12 3150 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -200 3150 0 ) ( 12 3150 0 ) ( -200 3340 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -200 3150 20 ) ( -200 3340 20 ) ( 12 3150 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -200 3340 0 ) ( 12 3340 0 ) ( -200 3340 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 12 3150 0 ) ( 12 3150 20 ) ( 12 3340 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
 }
 }
 // entity 51
@@ -7010,19 +7022,8 @@
 "kind" "bridge.tactical_rail"
 "angles" "0 180 0"
 }
-// Row 2 -- the command row: the dais centred in the west wing, ops desks east.
-{
-"classname" "decoration_spot"
-"origin" "-94 3290 0"
-"kind" "bridge.holomap_island"
-"angles" "0 180 0"
-}
-{
-"classname" "decoration_spot"
-"origin" "-94 3186 0"
-"kind" "bridge.tactical_rail"
-"angles" "0 180 0"
-}
+// Row 2 -- the command row: the station command core (crisis_spot ai.core)
+// heads it, then the dais centred in the west wing, ops desks east.
 {
 "classname" "decoration_spot"
 "origin" "-94 3082 0"
@@ -7310,13 +7311,13 @@
 }
 {
 "classname" "decoration_spot"
-"origin" "-200 3340 0"
+"origin" "-300 3340 0"
 "kind" "bridge.comms_console"
 "angles" "0 90 0"
 }
 {
 "classname" "decoration_spot"
-"origin" "12 3340 0"
+"origin" "184 3340 0"
 "kind" "bridge.crew_roster_board"
 "angles" "0 90 0"
 }
@@ -9090,103 +9091,179 @@
 "origin" "-1760 2960 40"
 "id" "blob.d_cargo_2"
 }
+// Station control (rogue_ai): wall-mounted, faced by `angles`. Parents and
+// roles live in assets/data/station.ai.ron.
 {
 "classname" "crisis_spot"
-"origin" "-760 3400 40"
+"origin" "-94 3270 40"
+"angles" "0 0 0"
 "id" "ai.core"
 }
 {
 "classname" "crisis_spot"
-"origin" "-1000 3000 40"
-"id" "ai.monitor"
-}
-{
-"classname" "crisis_spot"
-"origin" "-640 3300 40"
-"id" "ai.supplies"
-}
-{
-"classname" "crisis_spot"
-"origin" "-1100 3800 40"
-"id" "ai.terminal.engineering"
-}
-{
-"classname" "crisis_spot"
-"origin" "-1420 2900 40"
-"id" "ai.terminal.cargo"
-}
-{
-"classname" "crisis_spot"
-"origin" "-360 4340 40"
-"id" "ai.terminal.security"
-}
-{
-"classname" "crisis_spot"
-"origin" "-360 1000 40"
-"id" "ai.terminal.medical"
-}
-{
-"classname" "crisis_spot"
-"origin" "-1520 1000 40"
-"id" "ai.terminal.service"
-}
-{
-"classname" "crisis_spot"
-"origin" "0 2310 40"
+"origin" "-395 2170 48"
+"angles" "0 180 0"
 "id" "ai.terminal.bridge"
 }
 {
 "classname" "crisis_spot"
-"origin" "-620 2400 40"
-"id" "ai.terminal.atmos"
+"origin" "-200 3335 20"
+"angles" "0 90 0"
+"id" "ai.vent.bridge_mid"
 }
 {
 "classname" "crisis_spot"
-"origin" "-660 2700 40"
-"id" "ai.vent.engineering"
+"origin" "12 3335 20"
+"angles" "0 90 0"
+"id" "ai.vent.bridge_east"
 }
 {
 "classname" "crisis_spot"
-"origin" "-1860 2300 40"
-"id" "ai.vent.cargo"
+"origin" "-605 2410 40"
+"angles" "0 0 0"
+"id" "ai.hub.air"
 }
 {
 "classname" "crisis_spot"
-"origin" "-1300 4300 40"
-"id" "ai.vent.receiving"
+"origin" "-395 3460 40"
+"angles" "0 180 0"
+"id" "ai.hub.cameras"
 }
 {
 "classname" "crisis_spot"
-"origin" "80 1400 40"
+"origin" "20 295 48"
+"angles" "0 90 0"
+"id" "ai.terminal.chemistry"
+}
+{
+"classname" "crisis_spot"
+"origin" "-395 960 48"
+"angles" "0 180 0"
+"id" "ai.terminal.medical"
+}
+{
+"classname" "crisis_spot"
+"origin" "75 3650 48"
+"angles" "0 0 0"
+"id" "ai.terminal.security"
+}
+{
+"classname" "crisis_spot"
+"origin" "-605 3480 48"
+"angles" "0 0 0"
+"id" "ai.terminal.engineering"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1400 2105 48"
+"angles" "0 -90 0"
+"id" "ai.terminal.cargo"
+}
+{
+"classname" "crisis_spot"
+"origin" "-605 1600 48"
+"angles" "0 0 0"
+"id" "ai.terminal.service"
+}
+{
+"classname" "crisis_spot"
+"origin" "-605 -260 48"
+"angles" "0 0 0"
+"id" "ai.terminal.botany"
+}
+{
+"classname" "crisis_spot"
+"origin" "-395 1360 20"
+"angles" "0 180 0"
 "id" "ai.vent.medical"
 }
 {
 "classname" "crisis_spot"
-"origin" "-640 700 40"
+"origin" "-395 4260 20"
+"angles" "0 180 0"
+"id" "ai.vent.security"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1251 3060 20"
+"angles" "0 180 0"
+"id" "ai.vent.engineering"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1700 3755 20"
+"angles" "0 90 0"
+"id" "ai.vent.cargo"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1320 950 20"
+"angles" "0 -90 0"
+"id" "ai.vent.service"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1180 735 20"
+"angles" "0 90 0"
 "id" "ai.vent.botany"
 }
 {
 "classname" "crisis_spot"
-"origin" "-1200 2080 40"
-"id" "ai.vent.loop_north"
+"origin" "-395 3335 100"
+"angles" "0 135 0"
+"id" "ai.camera.bridge_nw"
 }
 {
 "classname" "crisis_spot"
-"origin" "-1000 760 40"
-"id" "ai.vent.loop_south"
+"origin" "355 1665 100"
+"angles" "0 -45 0"
+"id" "ai.camera.bridge_se"
 }
 {
 "classname" "crisis_spot"
-"origin" "420 1000 40"
-"id" "ai.vent.maint_east"
+"origin" "215 295 100"
+"angles" "0 45 0"
+"id" "ai.camera.chemistry"
 }
 {
 "classname" "crisis_spot"
-"origin" "-2100 3000 40"
-"id" "ai.vent.maint_west"
+"origin" "115 1440 100"
+"angles" "0 45 0"
+"id" "ai.camera.medical"
 }
 {
 "classname" "crisis_spot"
-"origin" "-1200 2000 -104"
-"id" "ai.vent.maint_lower"
+"origin" "75 4375 100"
+"angles" "0 45 0"
+"id" "ai.camera.security"
+}
+{
+"classname" "crisis_spot"
+"origin" "-605 4375 100"
+"angles" "0 45 0"
+"id" "ai.camera.engineering"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1261 3755 100"
+"angles" "0 45 0"
+"id" "ai.camera.cargo"
+}
+{
+"classname" "crisis_spot"
+"origin" "-605 1895 100"
+"angles" "0 45 0"
+"id" "ai.camera.service"
+}
+{
+"classname" "crisis_spot"
+"origin" "-605 735 100"
+"angles" "0 45 0"
+"id" "ai.camera.botany"
+}
+{
+"classname" "crisis_spot"
+"origin" "-605 2635 100"
+"angles" "0 45 0"
+"id" "ai.camera.atmos"
 }

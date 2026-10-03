@@ -1531,6 +1531,10 @@ struct ProgressSave {
     blob_progress: crate::blob::BlobProgress,
     #[serde(default)]
     ai_progress: crate::rogue_ai::AiProgress,
+    /// JOYEUSE across the career: trust, its open request, how the last
+    /// AI arc ended. See `rogue_ai::station`.
+    #[serde(default)]
+    ai_station: crate::rogue_ai::AiStation,
     /// The replacement Changeling's private organism. See
     /// `changeling::ChangelingState`.
     #[serde(default)]
@@ -1881,6 +1885,9 @@ fn load_progress(
     if let Some(blob) = covert.blob.as_mut() {
         **blob = save.blob_progress.clone();
     }
+    if let Some(station) = covert.ai_station.as_mut() {
+        **station = save.ai_station.clone();
+    }
     if let Some(ai) = covert.ai.as_mut() {
         **ai = save.ai_progress.clone();
     }
@@ -1984,6 +1991,9 @@ pub struct CovertPersistence<'w> {
     pub spy: Option<ResMut<'w, crate::spy::SpyState>>,
     pub blob: Option<ResMut<'w, crate::blob::BlobProgress>>,
     pub ai: Option<ResMut<'w, crate::rogue_ai::AiProgress>>,
+    /// JOYEUSE's trust and requests. Same ceiling; a reload must not
+    /// forgive a lapsed request.
+    pub ai_station: Option<ResMut<'w, crate::rogue_ai::AiStation>>,
     /// The Changeling's organism. Same ceiling; a reload must not renew its
     /// regeneration or undo a rupture.
     pub changeling: Option<ResMut<'w, crate::changeling::ChangelingState>>,
@@ -2080,6 +2090,11 @@ fn persist_progress(
             .unwrap_or_default(),
         blob_progress: covert.blob.as_ref().map(|blob| (**blob).clone()).unwrap_or_default(),
         ai_progress: covert.ai.as_ref().map(|ai| (**ai).clone()).unwrap_or_default(),
+        ai_station: covert
+            .ai_station
+            .as_ref()
+            .map(|station| (**station).clone())
+            .unwrap_or_default(),
         changeling_operation: covert
             .changeling
             .as_ref()

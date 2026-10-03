@@ -505,6 +505,8 @@ pub enum InteractionMode {
     },
     OrderConversation(Entity, u64),
     SecurityConversation,
+    /// At a JOYEUSE terminal or the command core. See `rogue_ai`.
+    AiConsole,
 }
 
 impl InteractionMode {
@@ -537,7 +539,9 @@ impl InteractionMode {
             // word being typed. Answering "no change" rather than panicking
             // keeps that a presentation decision rather than an invariant.
             InteractionMode::Inspecting { .. } => self,
-            InteractionMode::SecurityConversation | InteractionMode::OrderConversation(..) => self,
+            InteractionMode::SecurityConversation
+            | InteractionMode::OrderConversation(..)
+            | InteractionMode::AiConsole => self,
             InteractionMode::Labelling(container) => InteractionMode::Labelling(container),
         }
     }
@@ -569,7 +573,9 @@ impl InteractionMode {
                 }
             }
             InteractionMode::Inspecting { .. } => self,
-            InteractionMode::SecurityConversation | InteractionMode::OrderConversation(..) => self,
+            InteractionMode::SecurityConversation
+            | InteractionMode::OrderConversation(..)
+            | InteractionMode::AiConsole => self,
             InteractionMode::Labelling(container) => InteractionMode::Labelling(container),
         }
     }
@@ -591,7 +597,8 @@ impl InteractionMode {
             InteractionMode::Roaming
             | InteractionMode::Labelling(_)
             | InteractionMode::SecurityConversation
-            | InteractionMode::OrderConversation(..) => None,
+            | InteractionMode::OrderConversation(..)
+            | InteractionMode::AiConsole => None,
         }
     }
 }

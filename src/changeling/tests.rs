@@ -140,6 +140,18 @@ fn the_operation_round_trips_as_a_save() {
     assert_eq!(ron::from_str::<Operation>(&text).unwrap(), op);
 }
 
+#[test]
+fn an_operation_saved_before_the_real_victim_still_loads() {
+    let (_, op) = fresh();
+    let text = ron::to_string(&op).unwrap();
+    let old = format!(
+        "{},victim_linger:3.0,victim_admitted:true)",
+        text.strip_suffix(')').unwrap()
+    );
+    let loaded = ron::from_str::<Operation>(&old).expect("the dropped fields are ignored");
+    assert_eq!(loaded.victim_name, None);
+}
+
 // -- The live systems --------------------------------------------------------
 
 const COVER: Vec3 = Vec3::new(10.0, 0.0, 0.0);
@@ -148,6 +160,10 @@ const DEPARTURE: Vec3 = Vec3::new(0.0, 0.0, -20.0);
 const CASE: Vec3 = Vec3::new(3.0, 0.0, -20.0);
 
 fn app() -> App {
+    app_with(script())
+}
+
+fn app_with(script: ChangelingScript) -> App {
     let mut campaign = Campaign::new(AntagId::Changeling, Mode::Chemist, 0);
     campaign.sole_mut().lifecycle = ArcLifecycle::Module;
     let mut spots = CrisisSpots::default();
@@ -162,7 +178,7 @@ fn app() -> App {
     let arc: crate::arc::ArcScript =
         ron::from_str(include_str!("../../assets/data/station.arc.ron")).unwrap();
     let mut app = App::new();
-    app.insert_resource(threat::Authored(script()))
+    app.insert_resource(threat::Authored(script))
         .insert_resource(threat::Authored(arc))
         .insert_resource(data())
         .insert_resource(campaign)
@@ -174,6 +190,7 @@ fn app() -> App {
         .add_message::<FromClient<InteractRequested>>()
         .add_message::<FromClient<ApplyHeldRequested>>()
         .add_message::<TissueHit>()
+        .add_message::<CasualtyReported>()
         .add_systems(
             Update,
             (
@@ -181,6 +198,7 @@ fn app() -> App {
                     handle_interactions,
                     apply_chemistry,
                     receive_strikes,
+                    take_victim,
                     drive_operation,
                     sync_world,
                 )
@@ -261,6 +279,37 @@ fn chemist(app: &mut App, at: Vec3) -> Entity {
         .id()
 }
 
+/// A station resident at their own work, as `take_victim` finds them.
+fn resident(app: &mut App, name: &str, role: &str, at: Vec3) -> Entity {
+    app.world_mut()
+        .spawn((
+            CrewMember {
+                name: name.into(),
+                role: role.into(),
+            },
+            StationResident,
+            crate::utility_ai::UtilityControlBundle::new(crate::utility_ai::UtilityAgent::new(
+                7, 0,
+            )),
+            Transform::from_translation(Vec3::new(at.x, crate::crew::BODY_OFFSET, at.z)),
+            Body::default(),
+            Bloodstream::default(),
+        ))
+        .id()
+}
+
+/// Far from every site and every chemist the tests place.
+const AT_WORK: Vec3 = Vec3::new(0.0, 0.0, 40.0);
+
+fn collapsed(app: &App, entity: Entity) -> bool {
+    app.world().get::<Body>(entity).unwrap().0.collapsed
+}
+
+fn flat(app: &App, entity: Entity) -> Vec3 {
+    let at = app.world().get::<Transform>(entity).unwrap().translation;
+    Vec3::new(at.x, 0.0, at.z)
+}
+
 fn interact(app: &mut App, target: Entity) {
     app.world_mut().write_message(FromClient {
         client_id: ClientId::Server,
@@ -301,35 +350,156 @@ fn revealed(app: &mut App) -> Entity {
 #[test]
 fn the_kit_and_the_victim_are_set_out_once() {
     let mut app = app();
+    let bell = resident(&mut app, "Loader Bell", "Cargo", AT_WORK);
     step(&mut app, 2.0);
     assert_eq!(count::<ContainmentCase>(&mut app), 1);
     assert_eq!(count::<Container>(&mut app), 1, "one bottle of ice");
-    assert_eq!(count::<Victim>(&mut app), 1);
     assert_eq!(count::<TissueScrap>(&mut app), 1);
-    let victim = one::<Victim>(&mut app).unwrap();
-    assert!(app.world().get::<Body>(victim).unwrap().0.collapsed);
+    assert_eq!(one::<Victim>(&mut app), Some(bell), "a real resident");
+    assert_eq!(op(&app).victim_name.as_deref(), Some("Loader Bell"));
+    assert!(collapsed(&app, bell));
+    assert!(
+        flat(&app, bell).distance(VICTIM) < 0.1,
+        "left at the victim site"
+    );
     step(&mut app, 2.0);
     assert_eq!(count::<ContainmentCase>(&mut app), 1);
+    assert_eq!(count::<Victim>(&mut app), 1);
+}
+
+#[test]
+fn only_the_named_departments_are_fed_on() {
+    let mut app = app();
+    resident(&mut app, "Dr. Ames", "Medical", AT_WORK);
+    step(&mut app, 2.0);
+    assert_eq!(count::<Victim>(&mut app), 0);
+    assert_eq!(op(&app).victim_name, None);
+}
+
+#[test]
+fn nobody_vanishes_in_front_of_a_chemist() {
+    let mut app = app();
+    let bell = resident(&mut app, "Loader Bell", "Cargo", AT_WORK);
+    let player = chemist(&mut app, AT_WORK + Vec3::X * 3.0);
+    step(&mut app, 2.0);
+    assert_eq!(count::<Victim>(&mut app), 0);
+    assert!(!collapsed(&app, bell));
+    teleport(&mut app, player, Vec3::new(40.0, 0.0, -40.0));
+    step(&mut app, 0.5);
+    assert_eq!(
+        one::<Victim>(&mut app),
+        Some(bell),
+        "taken once nobody looks"
+    );
 }
 
 #[test]
 fn a_treated_victim_names_the_courier() {
     let mut app = app();
+    let bell = resident(&mut app, "Loader Bell", "Cargo", AT_WORK);
     step(&mut app, 1.0);
     assert!(!op(&app).evidence);
-    let victim = one::<Victim>(&mut app).unwrap();
-    *app.world_mut().get_mut::<Body>(victim).unwrap() = Body::default();
+    *app.world_mut().get_mut::<Body>(bell).unwrap() = Body::default();
     step(&mut app, 0.5);
     assert_eq!(op(&app).victim, VictimState::Recovered);
-    assert!(op(&app).evidence);
-    assert!(app.world().get::<crate::speech::Speech>(victim).is_some());
+    assert!(op(&app).evidence && op(&app).victim_found);
+    assert!(app.world().get::<crate::speech::Speech>(bell).is_some());
+    assert!(
+        app.world()
+            .resource::<RadioLog>()
+            .entries
+            .iter()
+            .any(|entry| entry.speaker.as_deref() == Some("Loader Bell")
+                && entry.text.contains("courier")),
+        "and says it on the radio, where it reaches the chemist"
+    );
+    // Still a resident, going back to their life.
+    step(&mut app, 30.0);
+    assert!(app.world().get_entity(bell).is_ok());
+}
 
-    // They stay long enough to be heard, then leave.
-    step(&mut app, VICTIM_LINGER_SECONDS - 1.0);
-    assert_eq!(count::<Victim>(&mut app), 1);
-    step(&mut app, 2.0);
-    assert_eq!(op(&app).victim, VictimState::Gone);
-    assert_eq!(count::<Victim>(&mut app), 0);
+#[test]
+fn their_department_notices_they_are_missing_until_someone_finds_them() {
+    let mut app = app();
+    let bell = resident(&mut app, "Loader Bell", "Cargo", AT_WORK);
+    let sato = resident(&mut app, "Miner Sato", "Cargo", Vec3::new(30.0, 0.0, 30.0));
+    step(&mut app, 1.0);
+    // Either can be the one it fed on (picked by campaign); the other misses them.
+    let victim = one::<Victim>(&mut app).expect("one of them was taken");
+    let colleague = if victim == bell { sato } else { bell };
+    let name = |app: &App, who: Entity| app.world().get::<CrewMember>(who).unwrap().name.clone();
+    let (victim_name, colleague_name) = (name(&app, victim), name(&app, colleague));
+    let missing = script().missing;
+    step(&mut app, missing[0].after);
+    assert_eq!(op(&app).missing_said, 1);
+    assert!(radio_lines(&app)
+        .iter()
+        .any(|line| line.contains(&format!("Has anyone seen {victim_name}"))));
+    assert!(
+        app.world()
+            .get::<crate::speech::Speech>(colleague)
+            .is_some(),
+        "said aloud too"
+    );
+    let scrap = one::<TissueScrap>(&mut app).unwrap();
+    assert!(app
+        .world()
+        .get::<ChangelingLead>(scrap)
+        .unwrap()
+        .0
+        .as_deref()
+        .is_some_and(|lead| lead.contains(&format!("{victim_name} has gone missing"))));
+
+    // Found: the ordinary report route.
+    app.world_mut().write_message(CasualtyReported {
+        reporter: colleague,
+        subject: victim,
+        at: VICTIM,
+        confidence: 1.0,
+    });
+    step(&mut app, 0.5);
+    assert!(op(&app).victim_found);
+    assert!(app
+        .world()
+        .resource::<RadioLog>()
+        .entries
+        .iter()
+        .any(|entry| {
+            entry.speaker.as_deref() == Some(colleague_name.as_str())
+                && entry.text.contains("isn't theirs")
+        }));
+    step(&mut app, missing[missing.len() - 1].after);
+    assert_eq!(
+        op(&app).missing_said,
+        1,
+        "nobody misses someone already found"
+    );
+}
+
+#[test]
+fn a_reload_leaves_the_victim_where_they_were() {
+    let mut app = app();
+    let first = resident(&mut app, "Loader Bell", "Cargo", AT_WORK);
+    step(&mut app, 1.0);
+    let saved = op(&app);
+
+    // Bodies are not saved: the resident comes back healthy at work.
+    let mut reloaded = self::app();
+    let bell = resident(&mut reloaded, "Loader Bell", "Cargo", AT_WORK);
+    reloaded.world_mut().resource_mut::<ChangelingState>().0 = Some(saved.clone());
+    step(&mut reloaded, 0.5);
+    assert_eq!(one::<Victim>(&mut reloaded), Some(bell));
+    assert!(collapsed(&reloaded, bell));
+    assert_eq!(
+        app.world().get::<Body>(first).unwrap().0.damage,
+        reloaded.world().get::<Body>(bell).unwrap().0.damage,
+    );
+    assert_eq!(
+        op(&reloaded).victim,
+        VictimState::Down,
+        "not a free account"
+    );
+    assert!(!op(&reloaded).evidence);
 }
 
 #[test]
@@ -370,6 +540,11 @@ fn confronted_with_evidence_it_changes_first_and_then_fights() {
     step(&mut app, 0.25);
     let form = *app.world().get::<ChangelingForm>(courier).unwrap();
     assert!(form.changing && !form.revealed, "a warning first");
+    assert!(
+        app.world().get::<crate::speech::Speech>(courier).is_none(),
+        "the change is narrated, not spoken by the courier"
+    );
+    assert!(radio_lines(&app).contains(&script().lines.confronted));
     assert!(app.world().get::<CommittedStrike>(courier).is_none());
 
     step(&mut app, script().reveal_seconds);
@@ -453,12 +628,17 @@ fn nobody_there_means_nobody_reports_it_leaving() {
 #[test]
 fn the_board_line_follows_only_what_the_station_found_out() {
     let (script, mut op) = fresh();
-    let lead = |op: &Operation| script.lines.lead(op, "in the west hall");
+    let lead = |op: &Operation| script.lines.lead(op, "Loader Bell", "in the west hall");
     assert_eq!(lead(&op), None, "nothing found, nothing posted");
-    op.evidence = true;
+    op.missing_said = 1;
+    let missing = lead(&op).unwrap();
+    assert!(missing.contains("Loader Bell") && !missing.contains("west hall"));
+    op.victim_found = true;
     assert!(lead(&op).unwrap().contains("in the west hall"));
+    op.evidence = true;
+    assert!(lead(&op).unwrap().contains("stiff where it's cold"));
     op.victim = VictimState::Recovered;
-    assert_eq!(lead(&op).as_deref(), Some(script.lines.lead_named.as_str()));
+    assert!(lead(&op).unwrap().starts_with("Loader Bell says"));
     op.departure_seen = true;
     assert_eq!(
         lead(&op).as_deref(),
@@ -622,4 +802,120 @@ fn a_reload_rebuilds_the_organism_without_renewing_anything() {
         0,
         "the kit is the world snapshot's, never re-issued"
     );
+}
+
+#[test]
+fn the_hatch_waits_while_someone_is_fighting_it() {
+    let mut app = app();
+    let courier = revealed(&mut app);
+    let player = one::<Chemist>(&mut app).unwrap();
+    teleport(&mut app, courier, DEPARTURE);
+    teleport(&mut app, player, DEPARTURE + Vec3::X);
+    step(&mut app, 10.0);
+    assert!(op(&app).watch.engaged);
+    assert_eq!(
+        op(&app).work_left,
+        script().escape_work_seconds,
+        "toe to toe, it never gets back to the hatch"
+    );
+
+    // Step back out of its reach and it goes straight back to work.
+    teleport(&mut app, player, DEPARTURE + Vec3::X * 5.0);
+    step(&mut app, 5.0);
+    assert!(!op(&app).watch.engaged);
+    assert!(op(&app).work_left < script().escape_work_seconds - 4.0);
+}
+
+#[test]
+fn going_down_and_getting_up_are_narrated() {
+    let mut app = app();
+    let courier = revealed(&mut app);
+    knock_down(&mut app, courier);
+    step(&mut app, 0.5);
+    let lines = script().lines;
+    assert!(radio_lines(&app).contains(&lines.exposed));
+    step(
+        &mut app,
+        script().regen_seconds - KNIT_WARNING_SECONDS + 0.5,
+    );
+    assert!(
+        radio_lines(&app).contains(&lines.knitting),
+        "a warning before it rises"
+    );
+    step(&mut app, KNIT_WARNING_SECONDS);
+    assert!(radio_lines(&app).contains(&lines.regenerated));
+    assert!(app.world().get::<crate::speech::Speech>(courier).is_none());
+}
+
+// -- Security ------------------------------------------------------------------
+
+fn security_app(success_chance: f64) -> App {
+    let mut script = script();
+    script.security.success_chance = success_chance;
+    let mut app = app_with(script);
+    app.add_message::<crate::crew::ErrandResolved>()
+        .add_systems(
+            Update,
+            (support::respond, support::return_walkers)
+                .chain()
+                .after(drive_operation)
+                .run_if(changeling_active),
+        );
+    app
+}
+
+#[test]
+fn officers_hunt_it_once_it_has_shown_itself() {
+    let mut app = security_app(0.0);
+    let reyes = resident(&mut app, "Officer Reyes", "Security", COVER + Vec3::Z * 4.0);
+    step(&mut app, 1.0);
+    assert!(
+        app.world().get::<crate::combat::Pursuit>(reyes).is_none(),
+        "a courier is no one's business"
+    );
+
+    revealed(&mut app);
+    step(&mut app, 0.25);
+    assert!(app.world().get::<crate::combat::Pursuit>(reyes).is_some());
+    assert!(app
+        .world()
+        .get::<support::ChangelingHunter>(reyes)
+        .is_some());
+    assert_eq!(
+        app.world().get::<ControlOwner>(reyes),
+        Some(&ControlOwner::Pursuit)
+    );
+    assert!(radio_lines(&app).contains(&script().security.dispatched_line));
+}
+
+#[test]
+fn an_officer_over_it_can_finish_it_on_a_good_roll() {
+    let mut app = security_app(1.0);
+    let courier = revealed(&mut app);
+    knock_down(&mut app, courier);
+    resident(&mut app, "Officer Reyes", "Security", COVER + Vec3::X);
+    step(&mut app, 0.5);
+    assert_eq!(outcome(&app), Some(ArcOutcome::StoppedByDepartments));
+    assert_eq!(op(&app).phase, Phase::Contained);
+    assert!(radio_lines(&app)
+        .iter()
+        .any(|line| line.contains("Officer Reyes has it pinned")));
+}
+
+#[test]
+fn security_gets_only_a_few_tries() {
+    let mut app = security_app(0.0);
+    let courier = revealed(&mut app);
+    knock_down(&mut app, courier);
+    resident(&mut app, "Officer Reyes", "Security", COVER + Vec3::X);
+    step(&mut app, 0.5);
+    assert_eq!(op(&app).security.attempts, 1);
+    assert!(radio_lines(&app).contains(&script().security.missed_line));
+    step(&mut app, script().security.retry_seconds + 0.5);
+    assert_eq!(op(&app).security.attempts, 2);
+    assert!(radio_lines(&app).contains(&script().security.spent_line));
+    knock_down(&mut app, courier);
+    step(&mut app, 30.0);
+    assert_eq!(op(&app).security.attempts, 2, "no more rolls");
+    assert_eq!(outcome(&app), None, "the finish is the chemist's again");
 }

@@ -175,14 +175,40 @@ fn changeling_status(
     if op.campaign.0 != campaign {
         return None;
     }
+    // State only: the clocks tick every frame, so they ride the SNAP lines
+    // (`changeling_clocks`) instead of making every second an EVENT.
+    let w = &op.watch;
     Some(format!(
-        "phase={:?} clock={:.0}s work_left={:.0}s revealed={} changing={} evidence={} victim={:?} victim_in_medical={} victim_damage={:.0} departure_seen={} hatch_warnings={} regen_allowance={} regen_left={:?} chilled={:.0}s rupture={} escape_warned={} kit={}",
-        op.phase, op.clock, op.work_left, op.revealed, op.reveal_left.is_some(),
-        op.evidence, op.victim, op.victim_admitted, op.victim_damage.total().as_f32(),
-        op.departure_seen, op.hatch_warnings, op.regen_allowance,
-        op.regen_left.map(|t| t.round()), op.suppressed_left, op.rupture,
-        op.escape_warned, op.kit_placed,
+        "phase={:?} revealed={} changing={} evidence={} victim={} victim_state={:?} victim_found={} missing_said={} victim_damage={:.0} victim_room=\"{}\" impostor={} impostor_damage={:.0} impostor_room=\"{}\" engaged={} departure_seen={} escape_warned={} hatch_warnings={} regen_allowance={} knitting={} stiff={} rupture={} security_tries={} kit={}",
+        op.phase, op.revealed, op.reveal_left.is_some(), op.evidence,
+        op.victim_name.as_deref().unwrap_or("none"), op.victim, op.victim_found,
+        op.missing_said, op.victim_damage.total().as_f32(), w.victim_room,
+        w.impostor_state, op.impostor_damage.total().as_f32(), w.impostor_room,
+        w.engaged, op.departure_seen, op.escape_warned, op.hatch_warnings,
+        op.regen_allowance, op.regen_left.is_some(), op.suppressed_left > 0.0,
+        op.rupture, op.security.attempts, op.kit_placed,
     ))
+}
+
+fn changeling_clocks(
+    changeling: Option<&crate::changeling::ChangelingState>,
+    campaign: u64,
+) -> String {
+    changeling
+        .and_then(|state| state.0.as_ref())
+        .filter(|op| op.campaign.0 == campaign)
+        .map(|op| {
+            format!(
+                " clock={:.0}s work_left={:.0}s missing_for={:.0}s chilled={:.0}s regen_left={:?} security_retry={:.0}s",
+                op.clock.max(0.0),
+                op.work_left.max(0.0),
+                op.missing_for,
+                op.suppressed_left,
+                op.regen_left.map(|t| t.round()),
+                op.security.retry_in,
+            )
+        })
+        .unwrap_or_default()
 }
 
 fn blob_status(blob: Option<&crate::blob::BlobProgress>, campaign: u64) -> Option<String> {
@@ -238,21 +264,35 @@ fn ai_status(ai: Option<&crate::rogue_ai::AiProgress>, campaign: u64) -> Option<
             let spot = fixture.spot.trim_start_matches("ai.");
             if fixture.isolated {
                 format!("{spot}:isolated")
+            } else if fixture.orphaned {
+                format!("{spot}:offline")
+            } else if fixture.silenced > 0.0 {
+                format!("{spot}:silenced")
             } else {
                 format!("{spot}:{}", phase(fixture.attack))
             }
         })
         .collect();
     Some(format!(
-        "sync_left={:.0} damage={} isolated={} warned={} chemical={}/{} melee={}/{} fixtures=[{}]",
+        "phase={:?} drift_left={:.0} sync_left={:.0} paused={:.0} discovered={} reported={} access={:?} purge=stage{}/{:?} hold={:.1} fed={} bargain={} ceasefires={} lockdown={:.0} shut_down={} consoles={} pulses={} isolations={} fixtures=[{}]",
+        ai.phase,
+        ai.drift_left,
         ai.sync_left,
-        ai.damage,
+        ai.sync_paused,
+        ai.discovered,
+        ai.reported.len(),
+        ai.access,
+        ai.purge.stage,
+        ai.purge.counter,
+        ai.purge.hold,
+        ai.fed,
+        ai.bargain.is_some(),
+        ai.ceasefires.len(),
+        ai.lockdown_left,
         ai.isolated,
-        ai.warned,
-        ai.effective_doses,
-        ai.chemical_attempts,
-        ai.effective_hits,
-        ai.melee_attempts,
+        ai.consoles_opened,
+        ai.pulses,
+        ai.isolations,
         fixtures.join(","),
     ))
 }
@@ -368,18 +408,19 @@ fn log_arc(
         .filter(|ai| ai.campaign == Some(campaign.id))
         .map(|ai| {
             format!(
-                " sync_left={:.1}s disruption_left={:.1}s",
-                ai.sync_left, ai.disruption_left
+                " sync_left={:.1}s sync_paused={:.1}s",
+                ai.sync_left, ai.sync_paused
             )
         })
         .unwrap_or_default();
+    let changeling_clocks = changeling_clocks(changeling, campaign.id.0);
     log.write(&format!(
-        "SNAP t={now:.1}s | {:?} {:?} {:?} campaign #{} | stability {} | plot {} reveal {:?} outcome {:?} | shop {} | {}{}",
+        "SNAP t={now:.1}s | {:?} {:?} {:?} campaign #{} | stability {} | plot {} reveal {:?} outcome {:?} | shop {} | {}{spy_work}{blob_clocks}{ai_clocks}{changeling_clocks}",
         campaign.antag, campaign.mode, campaign.lifecycle, campaign.id.0,
         stability.map_or("?".to_string(), |s| format!("{:.0} {:?}", s.value, s.band)),
         campaign.plot, campaign.reveal, campaign.outcome,
         if shift.is_some_and(|s| s.accepting_orders) { "OPEN" } else { "CLOSED" },
-        seen.operation.as_deref().unwrap_or("operation=legacy/unimplemented"), format!("{spy_work}{blob_clocks}{ai_clocks}"),
+        seen.operation.as_deref().unwrap_or("operation=legacy/unimplemented"),
     ));
 }
 

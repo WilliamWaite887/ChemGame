@@ -997,11 +997,13 @@ fn station_v2_keeps_its_department_and_route_footprints() {
     // only thing joining the concourses to each other, which is why it runs
     // the room's full depth at a full 5 m and why both doors sit on it: pinch
     // it and the room falls into three disconnected strips.
+    // The fifth rectangle is the apron round the command core at the head
+    // of the room, joining the second and third concourses there.
     let bridge = named_bounds("Bridge");
     assert_eq!(
         bridge.len(),
-        4,
-        "Bridge should be three transverse concourses plus the central aisle",
+        5,
+        "Bridge should be three transverse concourses, the central aisle and the core apron",
     );
     for expected in [
         Bounds {
@@ -1027,6 +1029,12 @@ fn station_v2_keeps_its_department_and_route_footprints() {
             max_x: -57.3,
             min_z: -3.3,
             max_z: 10.0,
+        },
+        Bounds {
+            min_x: -83.5,
+            max_x: -78.75,
+            min_z: -0.3,
+            max_z: 5.0,
         },
     ] {
         assert!(
@@ -2760,24 +2768,6 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         // Row 2 -- the command row: the dais centred in the west wing, ops desks east.
         Placement {
-            kind: "bridge.holomap_island",
-            origin: "-94 3290 0",
-            angles: "0 180 0",
-            mount: Mount::Floor,
-            room: BRIDGE,
-            width: 2.20,
-            depth: 2.20,
-        },
-        Placement {
-            kind: "bridge.tactical_rail",
-            origin: "-94 3186 0",
-            angles: "0 180 0",
-            mount: Mount::Floor,
-            room: BRIDGE,
-            width: 3.00,
-            depth: 1.60,
-        },
-        Placement {
             kind: "bridge.briefing_table",
             origin: "-94 3082 0",
             angles: "0 180 0",
@@ -3205,7 +3195,7 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "bridge.comms_console",
-            origin: "-200 3340 0",
+            origin: "-300 3340 0",
             angles: "0 90 0",
             mount: Mount::Wall,
             room: BRIDGE,
@@ -3214,10 +3204,10 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "bridge.crew_roster_board",
-            origin: "12 3340 0",
+            origin: "184 3340 0",
             angles: "0 90 0",
             mount: Mount::Wall,
-            room: BRIDGE,
+            room: BRIDGE_OPERATIONS,
             width: 1.20,
             depth: 0.12,
         },

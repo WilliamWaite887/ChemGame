@@ -204,6 +204,7 @@ fn tabs_are_unavailable(mode: InteractionMode) -> bool {
             | InteractionMode::Inspecting { .. }
             | InteractionMode::OrderConversation(..)
             | InteractionMode::SecurityConversation
+            | InteractionMode::AiConsole
     )
 }
 

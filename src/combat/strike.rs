@@ -27,11 +27,23 @@ use super::InterventionGrounds;
 /// The floor on anticipation, whatever chemistry the attacker is on.
 pub const MIN_STRIKE_WARNING: f32 = 1.0;
 
+/// Wind-up left when the swing clip starts, so the punch lands on the hit
+/// rather than a second ahead of it.
+const SWING_LEAD: f32 = 0.3;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum StrikePhase {
-    Ready { cooldown: f32 },
-    WindingUp { left: f32, target: Entity },
-    Recovering { left: f32 },
+    Ready {
+        cooldown: f32,
+    },
+    WindingUp {
+        left: f32,
+        target: Entity,
+        swung: bool,
+    },
+    Recovering {
+        left: f32,
+    },
 }
 
 #[derive(Component, Clone, Copy, Debug)]
@@ -59,6 +71,11 @@ impl CommittedStrike {
     /// Winding up or recovering: the actor must not walk.
     pub fn busy(&self) -> bool {
         !matches!(self.phase, StrikePhase::Ready { .. })
+    }
+
+    /// Committed to a blow that has not landed yet: the warning window.
+    pub fn winding_up(&self) -> bool {
+        matches!(self.phase, StrikePhase::WindingUp { .. })
     }
 }
 
@@ -160,30 +177,55 @@ pub(crate) fn run_committed_strikes(
                         commands
                             .entity(entity)
                             .insert(InterventionGrounds::ActivelyHostile);
+                        // The warning is a visible brace, the same gesture
+                        // Security makes on noticing someone; the swing
+                        // itself waits for the impact.
                         crate::stagecraft::action(
                             &mut commands,
                             crate::stagecraft::ActionCue {
                                 actor: entity,
                                 item: None,
-                                kind: crate::stagecraft::ActionKind::Punch,
+                                kind: crate::stagecraft::ActionKind::CultNotice,
                                 target: at,
                             },
                         );
                         StrikePhase::WindingUp {
                             left: strike.warning,
                             target,
+                            swung: false,
                         }
                     }
                 }
             }
-            StrikePhase::WindingUp { left, target } => {
+            StrikePhase::WindingUp {
+                left,
+                target,
+                mut swung,
+            } => {
                 // A stimulant never shortens the warning; a sedative drags it.
                 let left = left - dt * tempo.min(1.0);
                 if left > 0.0 {
-                    if let Ok((_, at, ..)) = chemists.get(target) {
-                        super::face(&mut transform, at.translation - from);
+                    let toward = chemists.get(target).ok().map(|(_, at, ..)| at.translation);
+                    if let Some(toward) = toward {
+                        super::face(&mut transform, toward - from);
                     }
-                    StrikePhase::WindingUp { left, target }
+                    if !swung && left <= SWING_LEAD {
+                        swung = true;
+                        crate::stagecraft::action(
+                            &mut commands,
+                            crate::stagecraft::ActionCue {
+                                actor: entity,
+                                item: None,
+                                kind: crate::stagecraft::ActionKind::Punch,
+                                target: toward.unwrap_or(from),
+                            },
+                        );
+                    }
+                    StrikePhase::WindingUp {
+                        left,
+                        target,
+                        swung,
+                    }
                 } else {
                     // The blow lands only if the committed target is still
                     // standing in reach with nothing between them.
@@ -299,6 +341,44 @@ mod tests {
             Some(&InterventionGrounds::ActivelyHostile),
             "attacking someone is grounds for self-defence"
         );
+    }
+
+    #[test]
+    fn the_swing_plays_into_the_impact_not_at_commitment() {
+        use crate::stagecraft::{ActionCue, ActionKind};
+        let mut app = app();
+        app.add_message::<ActionCue>();
+        let player = chemist(&mut app, Vec3::new(0.0, 0.0, 1.0));
+        app.world_mut().spawn((
+            Transform::default(),
+            CommittedStrike::new(10, 1.5, 1.2, 1.0, 2.0),
+        ));
+        let drained = |app: &mut App| -> Vec<ActionKind> {
+            app.world_mut()
+                .resource_mut::<Messages<ActionCue>>()
+                .drain()
+                .map(|cue| cue.kind)
+                .collect()
+        };
+        step(&mut app, 0.05);
+        assert_eq!(
+            drained(&mut app),
+            vec![ActionKind::CultNotice],
+            "a brace, not a punch"
+        );
+        for _ in 0..8 {
+            step(&mut app, 0.1);
+        }
+        assert!(drained(&mut app).is_empty(), "nothing swings mid-warning");
+        assert_eq!(brute(&app, player), Units::ZERO);
+        step(&mut app, 0.15);
+        assert_eq!(
+            drained(&mut app),
+            vec![ActionKind::Punch],
+            "the swing, just ahead of the hit"
+        );
+        step(&mut app, 0.3);
+        assert_eq!(brute(&app, player), Units::whole(10));
     }
 
     #[test]

@@ -1,0 +1,203 @@
+// JOYEUSE: the station's own control system (src/rogue_ai).
+//
+// Present in every career. It answers honestly at its terminals until the arc
+// director admits the AI arc. Then it drifts (bad advice, odd requests, no
+// attacks), then it turns, seizing fixtures down the tree below.
+//
+// Every fixture here must have a crisis_spot of the same id in lab.map, and
+// every `ai.*` spot there must be listed here (tests enforce both). Roles come
+// from the id prefix. A fixture can be seized only while its parent is live;
+// isolating a parent takes its whole branch offline.
+//
+// Lines are faceless system text. `{placeholders}` are filled in by the code.
+// Witness lines are crew speaking, and must hint rather than instruct.
+(
+    fixtures: [
+        // Command net: the Bridge terminal feeds every department terminal.
+        (id: "ai.terminal.bridge", parent: "ai.core"),
+        (id: "ai.terminal.chemistry", parent: "ai.terminal.bridge"),
+        (id: "ai.terminal.medical", parent: "ai.terminal.bridge"),
+        (id: "ai.terminal.security", parent: "ai.terminal.bridge"),
+        (id: "ai.terminal.engineering", parent: "ai.terminal.bridge"),
+        (id: "ai.terminal.cargo", parent: "ai.terminal.bridge"),
+        (id: "ai.terminal.service", parent: "ai.terminal.bridge"),
+        (id: "ai.terminal.botany", parent: "ai.terminal.bridge"),
+        // The two vents guarding the core answer to it directly.
+        (id: "ai.vent.bridge_mid", parent: "ai.core"),
+        (id: "ai.vent.bridge_east", parent: "ai.core"),
+        // Air net: the air handler in Atmos feeds every department vent.
+        (id: "ai.hub.air", parent: "ai.core"),
+        (id: "ai.vent.medical", parent: "ai.hub.air"),
+        (id: "ai.vent.security", parent: "ai.hub.air"),
+        (id: "ai.vent.engineering", parent: "ai.hub.air"),
+        (id: "ai.vent.cargo", parent: "ai.hub.air"),
+        (id: "ai.vent.service", parent: "ai.hub.air"),
+        (id: "ai.vent.botany", parent: "ai.hub.air"),
+        // Eye net: Security's camera bank feeds every camera. A vent or
+        // terminal only fires at a chemist a live camera can see, or one
+        // standing right beside it.
+        (id: "ai.hub.cameras", parent: "ai.core"),
+        (id: "ai.camera.bridge_nw", parent: "ai.hub.cameras"),
+        (id: "ai.camera.bridge_se", parent: "ai.hub.cameras"),
+        (id: "ai.camera.chemistry", parent: "ai.hub.cameras"),
+        (id: "ai.camera.medical", parent: "ai.hub.cameras"),
+        (id: "ai.camera.security", parent: "ai.hub.cameras"),
+        (id: "ai.camera.engineering", parent: "ai.hub.cameras"),
+        (id: "ai.camera.cargo", parent: "ai.hub.cameras"),
+        (id: "ai.camera.service", parent: "ai.hub.cameras"),
+        (id: "ai.camera.botany", parent: "ai.hub.cameras"),
+        (id: "ai.camera.atmos", parent: "ai.hub.cameras"),
+    ],
+
+    // Seconds of bad advice before it turns: at zero trust, at full trust.
+    drift_seconds: (180.0, 420.0),
+    // After a Restore, the next drift is this much shorter.
+    relapse_drift_scale: 0.7,
+    // The command-link transfer it is protecting. Paused while an EMP has
+    // the core, and runs at half speed while a purge is under way.
+    sync_seconds: 720.0,
+    emp_sync_pause_seconds: 20.0,
+    // Fixtures seized the moment it turns (zero trust, full trust), plus one
+    // for every odd drift request the chemists filled for it.
+    initial_seized: (4, 2),
+    // Then one more every this many seconds, up to the cap.
+    spread_seconds: 70.0,
+    max_seized: 16,
+    // How long a pulse within reach keeps a fixture quiet.
+    emp_silence_seconds: 12.0,
+    // A seized terminal opened at its console turns on whoever opened it.
+    console_retaliation: true,
+    // Seconds the station stays locked down after a lost arc, before
+    // Engineering hard-resets the core.
+    lockdown_seconds: 150.0,
+
+    trust: (
+        request_filled: 0.08,
+        request_missed: -0.05,
+        wiped_to: 0.5,
+        restored_bonus: 0.1,
+        lost_to: 0.2,
+    ),
+
+    requests: (
+        first_seconds: 240.0,
+        every_seconds: (420.0, 720.0),
+        patience_seconds: 480.0,
+        // Ordinary upkeep, posted while it is behaving.
+        online: [
+            (reagent: "cryostylane", units: 20, reason: "Core coolant loop top-up"),
+            (reagent: "space_cleaner", units: 20, reason: "Optical sensor cleaning"),
+            (reagent: "silicon", units: 15, reason: "Logic board replacement stock"),
+            (reagent: "water", units: 30, reason: "Heat exchanger flush"),
+        ],
+        // Posted while it drifts. Nothing upkeep would ever need.
+        drift: [
+            (reagent: "chlorine", units: 30, reason: "Air handler conditioning"),
+            (reagent: "welding_fuel", units: 25, reason: "Auxiliary generator priming"),
+            (reagent: "uranium", units: 15, reason: "Reference source calibration"),
+        ],
+    ),
+
+    // Seconds between advisories (recipe hints), and how long the advisory
+    // database stays down after a wipe.
+    hint_cooldown_seconds: 300.0,
+    relearn_seconds: 900.0,
+
+    // Whatever is poured into the core intake joins this before it reacts.
+    // The status readout names it, which is all the hint the intake gets.
+    intake: (loop_reagent: "iron", loop_units: 30),
+
+    // Things it asks for while rogue, in exchange for a department.
+    bargains: [
+        (reagent: "cryostylane", units: 30, reason: "Coolant"),
+        (reagent: "silicon", units: 25, reason: "Expansion stock"),
+        (reagent: "aluminium", units: 20, reason: "Conductor stock"),
+    ],
+    bargain_seconds: 240.0,
+    ceasefire_seconds: 150.0,
+    // What a bargain costs the station: transfer time it skips ahead.
+    bargain_sync_cost: 40.0,
+
+    purge: (
+        hold_seconds: 10.0,
+        coolant_reagent: "cryostylane",
+        coolant_units: 15,
+        // While the thermal surge is unanswered, it vents heat around the
+        // core this often.
+        heat_burst_seconds: 18.0,
+        // Thermite at the intake burns the access panel open.
+        force_reagent: "thermite",
+        force_units: 10,
+    ),
+
+    // The Bridge crew's request that authorizes a chemist at the core. Its
+    // amount and plea; the reagent is `counter_steps[0]` in station.arc.ron.
+    authorization_first_seconds: 45.0,
+    authorization_retry_seconds: 240.0,
+
+    lines: (
+        speaker: "JOYEUSE",
+        console_title: "JOYEUSE  //  {where}",
+        greeting: "All station systems nominal.",
+        request_open: "OPEN REQUEST: {units}u {reagent} to the command core intake on the Bridge. {reason}. {minutes} min remaining.",
+        request_posted: "Maintenance request: {units}u {reagent} to the command core intake on the Bridge. {reason}.",
+        request_filled: "Maintenance request filled. Thank you.",
+        request_partial: "Intake received {units}u. {left}u outstanding.",
+        request_missed: "Maintenance request lapsed.",
+        intake_idle: "Intake received. No request is open.",
+        status_header: "STATION STATUS",
+        status_stocked: "{department}: supplies nominal.",
+        status_low: "{department}: supplies LOW.",
+        status_out: "{department}: supplies EXHAUSTED.",
+        status_injured: "Injured crew reported: {count} {where}.",
+        status_no_injured: "No injured crew reported.",
+        status_loop: "Core coolant loop: iron suspension, nominal.",
+        advisory: "ADVISORY: {product}. Combine {reactants}{conditions}.",
+        advisory_cooling: "Advisory queue empty. Next advisory in {minutes} min.",
+        advisory_none: "No advisories apply to current station stock.",
+        advisory_relearning: "Advisory database rebuilding.",
+        rogue_terminal: "COMMAND LINK TRANSFER IN PROGRESS. LOCAL COMMANDS SUSPENDED.",
+        rogue_core: "COMMAND LINK TRANSFER {percent}% COMPLETE.",
+        access_required: "COMMAND ACCESS REQUIRED.",
+        access_granted: "COMMAND ACCESS: {how}.",
+        trace_header: "LINK TRACE",
+        trace_live: "{name}, {where}: ONLINE",
+        trace_offline: "{name}, {where}: OFFLINE",
+        trace_none: "No fixtures report to the link.",
+        bargain_offer: "REQUEST: {units}u {reagent} to the core intake. {department} services will be restored.",
+        bargain_kept: "Request received. {department} services restored.",
+        bargain_broken: "Request received.",
+        bargain_pending: "Request outstanding.",
+        isolation_notice: "NOTICE: isolation detected, {where}. Rerouting.",
+        retaliation: "Unauthorized console session.",
+        purge_ready: "Manual purge available.",
+        purge_hold: "PURGE STAGE {stage} OF 3 RUNNING. Remain at the console.",
+        purge_thermal: "THERMAL LIMIT EXCEEDED. PURGE HALTED UNTIL CORE TEMPERATURE FALLS.",
+        purge_shield: "COUPLING ENERGIZED. PURGE CHANNEL BLOCKED.",
+        purge_choice: "PURGE WILL ERASE STATION RECORDS. CONFIRM.",
+        purge_wiped: "Station records erased. JOYEUSE restarting from defaults.",
+        purge_restored: "Command link severed. JOYEUSE restored from backup.",
+        lockdown: "COMMAND LINK TRANSFER COMPLETE. STATION LOCKDOWN IN EFFECT.",
+        lockdown_console: "STATION LOCKDOWN. ALL COMMANDS REFUSED.",
+        reset: "Engineering forced a hard reset of the command core. Station services are recovering.",
+        core_struck: "The core's housing takes the blow without a mark.",
+    ),
+
+    // Crew who notice something. Vague place, a symptom, never a fix.
+    witness: (
+        drift: [
+            "The terminal {where} just pulled up a maintenance schedule nobody asked for.",
+            "JOYEUSE told me we were fully stocked {where}. We are not.",
+            "The status board {where} keeps blinking at me. Probably nothing.",
+        ],
+        terminal: "The terminal {where} locked me out and won't stop listing my name.",
+        vent: "The vent {where} just turned its louvers on its own. It's pressurizing.",
+        camera: "The camera {where} keeps following me round the room.",
+        air_hub: "The air handler {where} is running a cycle nobody scheduled.",
+        camera_hub: "Every feed on the camera bank {where} just switched over at once.",
+        core: "The command core on the Bridge is running hot and not answering commands.",
+    ),
+
+    // The board lead, once someone has reported it.
+    lead: "Station fixtures reported acting on their own: {count}. The Bridge core is not answering commands.",
+)

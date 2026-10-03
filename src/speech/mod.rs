@@ -973,26 +973,29 @@ fn notice_arrivals(
     supplies: Option<Res<DepartmentSupplies>>,
     mut last_seen: Local<HashMap<Entity, String>>,
     chemists: Query<&Transform, (With<Chemist>, Without<CrewMember>)>,
-    mut crew: Query<(
-        Entity,
-        &CrewMember,
-        &Transform,
-        Option<&mut SpeechCooldown>,
-        Has<Errand>,
-        Has<Pursuit>,
-        Has<Ambient>,
-        Has<Order>,
-        // Public, replicated presentation only. Deliberately `Option`: crew
-        // the utility AI has not taken over do not carry it, and they are
-        // exactly the bodies the four visitor states above already describe.
-        Option<&NpcActivity>,
-        // Their own memory, read only to ask "is this person still unsettled".
-        // Authority-only and unreplicated, which is sound here because the
-        // whole decision half of this module runs `is_authority` and `Speech`
-        // itself carries nothing but words.
-        Option<&NpcMemory>,
-        Option<&NpcNeeds>,
-    )>,
+    mut crew: Query<
+        (
+            Entity,
+            &CrewMember,
+            &Transform,
+            Option<&mut SpeechCooldown>,
+            Has<Errand>,
+            Has<Pursuit>,
+            Has<Ambient>,
+            Has<Order>,
+            // Public, replicated presentation only. Deliberately `Option`: crew
+            // the utility AI has not taken over do not carry it, and they are
+            // exactly the bodies the four visitor states above already describe.
+            Option<&NpcActivity>,
+            // Their own memory, read only to ask "is this person still unsettled".
+            // Authority-only and unreplicated, which is sound here because the
+            // whole decision half of this module runs `is_authority` and `Speech`
+            // itself carries nothing but words.
+            Option<&NpcMemory>,
+            Option<&NpcNeeds>,
+        ),
+        Without<crate::changeling::Impostor>,
+    >,
 ) {
     let Some(script) = script else {
         return;
@@ -1119,6 +1122,7 @@ fn notice_arrivals(
 /// intended user, so every future errand gets its line for free — and this is
 /// the line that turns the saboteur's walk into something the player has the
 /// length of the walk to answer.
+#[allow(clippy::type_complexity)]
 fn notice_errands(
     mut commands: Commands,
     script: Option<Res<Script>>,
@@ -1128,7 +1132,8 @@ fn notice_errands(
             &CrewMember,
             Option<&crate::utility_ai::ControlOwner>,
         ),
-        Added<Errand>,
+        // The changeling's walks are its module's; it never barks.
+        (Added<Errand>, Without<crate::changeling::Impostor>),
     >,
 ) {
     let Some(script) = script else {
@@ -2090,7 +2095,7 @@ fn evidence_suspicion_line(
 /// The other half of the rule is the player's: a full hand means business, an
 /// empty one means conversation. That is already how `[F]` disambiguates
 /// itself, and the prompt says which you are about to get.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn handle_talk(
     mut commands: Commands,
     script: Option<Res<Script>>,
@@ -2098,13 +2103,17 @@ fn handle_talk(
     mut requests: MessageReader<FromClient<InteractRequested>>,
     chemists: Query<(Entity, &Chemist, &crate::containers::ActiveHand)>,
     inventory: Query<&crate::containers::InventorySlot>,
-    crew: Query<(
-        &CrewMember,
-        Option<&Remarks>,
-        Option<&SpeechTimer>,
-        Option<&crate::social::PersonalFavor>,
-        Option<&SocialRemarks>,
-    )>,
+    // The changeling answers for itself (`changeling::handle_interactions`).
+    crew: Query<
+        (
+            &CrewMember,
+            Option<&Remarks>,
+            Option<&SpeechTimer>,
+            Option<&crate::social::PersonalFavor>,
+            Option<&SocialRemarks>,
+        ),
+        Without<crate::changeling::Impostor>,
+    >,
     social: Option<Res<crate::social::SocialState>>,
 ) {
     let Some(script) = script else {

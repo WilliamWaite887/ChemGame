@@ -377,6 +377,20 @@ impl Knowledge {
         false
     }
 
+    /// Reveals one more hint for free: a JOYEUSE advisory. Returns false
+    /// if there is nothing left to reveal.
+    pub fn grant_hint(&mut self, data: &ChemData, reaction: ReactionId) -> bool {
+        if !self.hint_available(data, reaction) {
+            return false;
+        }
+        let hints_revealed = match self.entry(reaction) {
+            Entry::Locked { hints_revealed } => hints_revealed + 1,
+            Entry::Known => return false,
+        };
+        self.entries.insert(reaction, Entry::Locked { hints_revealed });
+        true
+    }
+
     /// Every dispensable reagent the chemist can actually draw from right
     /// now — everything at or below the current dispenser tier. Not
     /// necessarily all of them.

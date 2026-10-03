@@ -469,7 +469,11 @@ fn sample(
     }
     if matches!(
         mode,
-        Some(InteractionMode::OrderConversation(..) | InteractionMode::SecurityConversation)
+        Some(
+            InteractionMode::OrderConversation(..)
+                | InteractionMode::SecurityConversation
+                | InteractionMode::AiConsole
+        )
     ) {
         held &= !(Action::Book.bit() | Action::Crew.bit() | Action::Inspect.bit());
     }

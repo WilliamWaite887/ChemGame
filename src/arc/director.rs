@@ -432,6 +432,7 @@ fn track_admission(
     mut state: ResMut<Admission>,
     mut log: ResMut<RosterLog>,
     mut leases: ResMut<PressureLeases>,
+    ai_ready: Option<Res<crate::rogue_ai::AiReady>>,
 ) {
     let (Some(mut campaign), Some(stability)) = (campaign, stability) else {
         return;
@@ -479,10 +480,11 @@ fn track_admission(
         .and(blob_progress.run.as_ref())
         .map(|run| run.core);
     let claims = claims(&spots, blob.as_deref(), blob_core, spy.as_deref());
-    let eligible = arc_script
+    let mut eligible = arc_script
         .as_deref()
         .map(super::admissible)
         .unwrap_or_default();
+    super::gate_ai(&mut eligible, ai_ready.as_deref());
     let decision = decide(&state, &arcs, time.is_paused(), &eligible, &claims);
     match &decision {
         Ok(Decision::Retire) => {

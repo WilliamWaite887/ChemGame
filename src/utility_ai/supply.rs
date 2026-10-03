@@ -61,6 +61,12 @@ const DEBRIEF_SLOWDOWN: f32 = 3.0;
 const INFESTED_PACE_COST: f32 = 3.0;
 /// How much likelier an accident is in a fully covered department.
 const INFESTED_RISK_BONUS: f32 = 3.0;
+/// How much longer a job takes while the rogue AI holds the department's
+/// terminal: 1.0 is twice as long. Lighter than the Blob, which is physically
+/// in the room.
+const INTERFERED_PACE_COST: f32 = 1.0;
+/// How much likelier an accident is with the terminal seized.
+const INTERFERED_RISK_BONUS: f32 = 1.0;
 
 #[derive(Resource, Clone, Debug, Default)]
 pub struct DepartmentSupplies {
@@ -75,6 +81,9 @@ pub struct DepartmentSupplies {
     /// (the Blob), 0 to 1. Work slows and accidents rise with it. Session
     /// state, rewritten every tick by whoever owns the growth; never saved.
     infestation: HashMap<Department, f32>,
+    /// Departments whose terminal the rogue AI holds, 0 to 1. Session state,
+    /// rewritten every tick by `rogue_ai`; never saved.
+    interference: HashMap<Department, f32>,
 }
 
 impl DepartmentSupplies {
@@ -95,12 +104,14 @@ impl DepartmentSupplies {
     pub fn pace_scale(&self, department: Department) -> f32 {
         (1.0 + EMPTY_PACE_COST * self.shortage(department))
             * (1.0 + INFESTED_PACE_COST * self.infestation(department))
+            * (1.0 + INTERFERED_PACE_COST * self.interference(department))
     }
 
     /// Multiplier on a job's authored accident risk.
     pub fn risk_scale(&self, department: Department) -> f32 {
         (1.0 + EMPTY_RISK_BONUS * self.shortage(department))
             * (1.0 + INFESTED_RISK_BONUS * self.infestation(department))
+            * (1.0 + INTERFERED_RISK_BONUS * self.interference(department))
     }
 
     /// Relative chance this department's crew is the next to place an order.
@@ -133,6 +144,23 @@ impl DepartmentSupplies {
             .collect();
         if self.infestation != coverage {
             self.infestation = coverage;
+        }
+    }
+
+    /// How much of this department's control the rogue AI holds, 0 to 1.
+    pub fn interference(&self, department: Department) -> f32 {
+        self.interference.get(&department).copied().unwrap_or(0.0)
+    }
+
+    /// Replaces every department's interference. Missing means clear.
+    pub fn set_interference(&mut self, held: HashMap<Department, f32>) {
+        let held: HashMap<Department, f32> = held
+            .into_iter()
+            .filter(|(_, share)| *share > 0.0)
+            .map(|(department, share)| (department, share.min(1.0)))
+            .collect();
+        if self.interference != held {
+            self.interference = held;
         }
     }
 

@@ -1161,8 +1161,11 @@ fn complain_about_mess(
             continue;
         }
         let at = transform.translation;
-        let Some((_, member)) = crew.iter().find(|(crew_at, _)| {
-            (crew_at.translation.y - at.y).abs() < 2.5
+        // Only someone with a department, and so a radio and an opinion of
+        // Chemistry: a passing visitor is not who calls it in.
+        let Some((_, member)) = crew.iter().find(|(crew_at, member)| {
+            Department::from_role(&member.role).is_some()
+                && (crew_at.translation.y - at.y).abs() < 2.5
                 && horizontal_distance(crew_at.translation, at) <= MESS_NOTICE_RANGE
         }) else {
             continue;
