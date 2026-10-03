@@ -28,10 +28,13 @@ pub(super) fn register(app: &mut App) {
     app.add_systems(
         Update,
         (
-            (respond, return_walkers)
-                .chain()
+            respond
                 .after(super::drive_operation)
                 .run_if(changeling_active),
+            // Ungated, and after the walk resolves in the same frame: the
+            // ownership invariants (PostUpdate) must never see an officer
+            // under a scripted errand whose errand is already gone.
+            return_walkers.after(crate::utility_ai::UtilityAiSet::Navigate),
             // Outside the gate on purpose: it is what runs once the arc is over.
             stand_down_resolved,
         )
@@ -340,10 +343,12 @@ pub(super) fn respond(
     {
         return;
     }
+    // Toward where it is, not toward it: an errand cannot take a body that is
+    // on an errand of its own as its goal, and gives up the same frame.
     crate::crew::send_on_urgent_errand(
         &mut commands,
         entity,
-        ErrandGoal::Target(organism),
+        ErrandGoal::Point(Vec3::new(at.x, crate::crew::BODY_OFFSET, at.z)),
         OFFICER_REACH * 0.7,
     );
     commands.entity(entity).insert(ChangelingWalk);

@@ -2922,6 +2922,11 @@ impl Errand {
     pub fn is_moving(&self) -> bool {
         self.moving
     }
+
+    /// Where it is headed.
+    pub fn goal(&self) -> ErrandGoal {
+        self.goal
+    }
 }
 
 /// How an errand ended.

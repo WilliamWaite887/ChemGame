@@ -185,6 +185,7 @@ fn app_with(script: ChangelingScript) -> App {
         .insert_resource(spots)
         .insert_resource(MapReady)
         .init_resource::<ChangelingState>()
+        .init_resource::<crate::arc::director::PressureLeases>()
         .init_resource::<RadioLog>()
         .init_resource::<Time>()
         .add_message::<FromClient<InteractRequested>>()
@@ -199,6 +200,7 @@ fn app_with(script: ChangelingScript) -> App {
                     apply_chemistry,
                     receive_strikes,
                     take_victim,
+                    chemist_finds_victim,
                     drive_operation,
                     sync_world,
                 )
@@ -477,6 +479,124 @@ fn their_department_notices_they_are_missing_until_someone_finds_them() {
 }
 
 #[test]
+fn a_chemist_finding_the_victim_radios_medical_once_and_stops_the_search() {
+    use crate::utility_ai::{Modality, NpcMemory, StimulusKind};
+    let mut app = app();
+    let bell = resident(&mut app, "Loader Bell", "Cargo", AT_WORK);
+    step(&mut app, 0.5);
+    resident(&mut app, "Miner Sato", "Cargo", Vec3::new(30.0, 0.0, 30.0));
+    let medic = resident(&mut app, "Dr. Vance", "Medical", AT_WORK);
+    let player = chemist(&mut app, VICTIM + Vec3::X * 30.0);
+    step(&mut app, script().missing[0].after + 0.5);
+    assert_eq!(op(&app).missing_said, 1);
+    assert!(!op(&app).victim_found);
+
+    teleport(&mut app, player, VICTIM + Vec3::X * 3.0);
+    step(&mut app, 0.25);
+    assert!(op(&app).victim_found);
+    assert_eq!(op(&app).victim, VictimState::Down);
+    assert!(
+        !op(&app).evidence,
+        "finding them does not identify the attacker"
+    );
+    let reports: Vec<_> = app
+        .world()
+        .resource::<Messages<CasualtyReported>>()
+        .iter_current_update_messages()
+        .copied()
+        .collect();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].reporter, player);
+    assert_eq!(reports[0].subject, bell);
+    assert_eq!(
+        reports[0].at,
+        app.world().get::<Transform>(bell).unwrap().translation
+    );
+    assert_eq!(reports[0].confidence, 1.0);
+    let now = app.world().resource::<Time>().elapsed_secs();
+    let fact = app
+        .world()
+        .get::<NpcMemory>(medic)
+        .unwrap()
+        .best_about(bell, StimulusKind::Casualty, now)
+        .unwrap();
+    assert_eq!(fact.at, reports[0].at);
+    assert_eq!(fact.modality, Modality::Heard);
+    assert_eq!(fact.source, Some(player));
+    assert_eq!(fact.actor, None, "the finder is not the attacker");
+    let found_lines = |app: &App| {
+        app.world()
+            .resource::<RadioLog>()
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.speaker.as_deref() == Some("Chemistry")
+                    && entry.channel == RadioChannel::Medical
+            })
+            .count()
+    };
+    assert_eq!(found_lines(&app), 1);
+    step(&mut app, script().missing.last().unwrap().after);
+    assert_eq!(op(&app).missing_said, 1);
+    assert_eq!(found_lines(&app), 1);
+    assert_eq!(
+        app.world()
+            .resource::<Messages<CasualtyReported>>()
+            .iter_current_update_messages()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn chemists_must_be_conscious_on_the_same_deck_and_see_the_victim() {
+    let mut app = app();
+    resident(&mut app, "Loader Bell", "Cargo", AT_WORK);
+    step(&mut app, 0.5);
+    let player = chemist(&mut app, VICTIM + Vec3::X * 3.0);
+    knock_down(&mut app, player);
+    step(&mut app, 0.25);
+    assert!(!op(&app).victim_found, "a collapsed chemist cannot radio");
+    *app.world_mut().get_mut::<Body>(player).unwrap() = Body::default();
+    app.world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation
+        .y += 4.0;
+    step(&mut app, 0.25);
+    assert!(!op(&app).victim_found, "the victim is on a different deck");
+    teleport(&mut app, player, VICTIM + Vec3::X * 3.0);
+    let wall = app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(VICTIM + Vec3::new(1.5, crate::crew::BODY_OFFSET, 0.0)),
+            Solid {
+                half_extents: Vec3::new(0.2, 2.0, 3.0),
+            },
+        ))
+        .id();
+    step(&mut app, 0.25);
+    assert!(!op(&app).victim_found, "a wall blocks discovery");
+    app.world_mut().despawn(wall);
+    step(&mut app, 0.25);
+    assert!(
+        op(&app).victim_found,
+        "they report once the victim is visible"
+    );
+}
+
+/// Shared with Medical's integration test: a real Changeling victim, an
+/// approaching chemist, and a doctor too far away to witness the casualty.
+pub(crate) fn discovery_app() -> (App, Entity, Entity) {
+    let mut app = app();
+    let victim = resident(&mut app, "Loader Bell", "Cargo", AT_WORK);
+    step(&mut app, 0.5);
+    let medic = resident(&mut app, "Dr. Vance", "Medical", VICTIM + Vec3::X * 25.0);
+    chemist(&mut app, VICTIM + Vec3::X * 3.0);
+    (app, victim, medic)
+}
+
+#[test]
 fn a_reload_leaves_the_victim_where_they_were() {
     let mut app = app();
     let first = resident(&mut app, "Loader Bell", "Cargo", AT_WORK);
@@ -584,6 +704,33 @@ fn uninterrupted_it_leaves_by_the_dock_after_a_warning() {
         .count();
     assert_eq!(heard, 4, "three warnings, then the loss itself");
     assert_eq!(op(&app).hatch_warnings, 2);
+}
+
+#[test]
+fn it_keeps_its_cover_while_another_arc_holds_the_pressure_lease() {
+    use crate::arc::director::PressureLeases;
+    let mut app = app();
+    arrived(&mut app);
+    let other = crate::arc::CampaignId(99);
+    app.world_mut()
+        .resource_mut::<PressureLeases>()
+        .set(other, true);
+    edit(&mut app, |op| op.clock = 0.0);
+    step(&mut app, 5.0);
+    assert_eq!(
+        op(&app).phase,
+        Phase::Cover,
+        "solo: one urgent phase at a time"
+    );
+
+    app.world_mut()
+        .resource_mut::<PressureLeases>()
+        .set(other, false);
+    step(&mut app, 0.5);
+    assert_eq!(op(&app).phase, Phase::Escaping);
+    let me = op(&app).campaign;
+    assert!(!app.world().resource::<PressureLeases>().room_for(other, 1));
+    assert!(app.world().resource::<PressureLeases>().room_for(me, 1));
 }
 
 fn radio_lines(app: &App) -> Vec<String> {
@@ -886,6 +1033,59 @@ fn officers_hunt_it_once_it_has_shown_itself() {
         Some(&ControlOwner::Pursuit)
     );
     assert!(radio_lines(&app).contains(&script().security.dispatched_line));
+}
+
+#[test]
+fn a_distant_officer_walks_to_where_it_is_not_to_it() {
+    let mut app = security_app(0.0);
+    let courier = revealed(&mut app);
+    assert!(
+        app.world().get::<Errand>(courier).is_some(),
+        "it is on its way to the dock"
+    );
+    let mut areas = crate::lab::WalkableAreas::default();
+    areas.push(
+        crate::lab::Bounds {
+            min_x: -60.0,
+            max_x: 60.0,
+            min_z: -60.0,
+            max_z: 60.0,
+        },
+        None,
+    );
+    app.insert_resource(crate::nav::NavGraph::build(&areas, crate::nav::NAV_RADIUS))
+        .insert_resource(areas)
+        .add_systems(
+            Update,
+            crate::crew::run_errands
+                .after(support::respond)
+                .before(support::return_walkers),
+        );
+    let reyes = resident(
+        &mut app,
+        "Officer Reyes",
+        "Security",
+        COVER + Vec3::Z * 30.0,
+    );
+    step(&mut app, 0.25);
+    // Too far to chase, so sent walking. Aimed at the courier itself, the walk
+    // ends the same frame (a body on its own errand is no errand's goal) and
+    // leaves a scripted officer with no errand: the 2026-10-02 crash.
+    assert_eq!(
+        app.world().get::<ControlOwner>(reyes),
+        Some(&ControlOwner::ScriptedErrand)
+    );
+    let goal = app.world().get::<Errand>(reyes).map(Errand::goal);
+    assert!(
+        matches!(goal, Some(ErrandGoal::Point(_))),
+        "walking toward a place, got {goal:?}"
+    );
+    let first = flat(&app, reyes);
+    step(&mut app, 1.0);
+    assert!(
+        flat(&app, reyes).distance(first) > 1.0,
+        "the walk keeps advancing while the organism is on its own errand"
+    );
 }
 
 #[test]

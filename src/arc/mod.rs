@@ -263,27 +263,19 @@ pub enum ArcLifecycle {
     Module,
 }
 
-/// Replacement arcs that exist but have not passed their playtest gate. Release
-/// builds never roll them; a debug build gets the real module whether it rolled
-/// one or the debug antagonist test save forced it, because the legacy arc for
-/// these is an empty plot counter that tests nothing.
-const REPLACEMENTS_IN_DEVELOPMENT: &[AntagId] = &[AntagId::Ai, AntagId::Changeling];
+/// Antagonists whose own module ends their arc. The Cult still runs on the
+/// shared plot/counter/showdown spine.
+const REPLACEMENTS_READY: &[AntagId] = &[
+    AntagId::Spy,
+    AntagId::Blob,
+    AntagId::Ai,
+    AntagId::Changeling,
+];
 
-/// Replacement arcs accepted for ordinary chemist careers.
-const REPLACEMENTS_READY: &[AntagId] = &[AntagId::Spy, AntagId::Blob];
-
-/// The only antagonists a release build rolls. Debug builds roll the whole
-/// script so unfinished ones stay testable.
-const RELEASE_ROSTER: &[AntagId] = &[AntagId::Cult, AntagId::Spy, AntagId::Blob];
-
-/// What a new or re-rolled campaign may draw from.
+/// What a new or re-rolled campaign may draw from, and what the stability
+/// director may bring in beside a live arc.
 fn rollable(script: &Script) -> Vec<AntagId> {
-    script
-        .antagonists
-        .iter()
-        .map(|def| def.id)
-        .filter(|id| cfg!(debug_assertions) || RELEASE_ROSTER.contains(id))
-        .collect()
+    script.antagonists.iter().map(|def| def.id).collect()
 }
 
 /// Drops the rogue AI until its purge is winnable: until the chemists can
@@ -295,20 +287,9 @@ pub(crate) fn gate_ai(available: &mut Vec<AntagId>, ready: Option<&crate::rogue_
     }
 }
 
-/// What the stability director may bring in beside a live arc: rollable
-/// replacements that have passed their own playtest gate.
-fn admissible(script: &Script) -> Vec<AntagId> {
-    rollable(script)
-        .into_iter()
-        .filter(|id| REPLACEMENTS_READY.contains(id))
-        .collect()
-}
-
 /// Which lifecycle a new arc gets.
-fn lifecycle_for(antag: AntagId, forced: bool) -> ArcLifecycle {
-    if REPLACEMENTS_READY.contains(&antag)
-        || ((forced || cfg!(debug_assertions)) && REPLACEMENTS_IN_DEVELOPMENT.contains(&antag))
-    {
+fn lifecycle_for(antag: AntagId) -> ArcLifecycle {
+    if REPLACEMENTS_READY.contains(&antag) {
         ArcLifecycle::Module
     } else {
         ArcLifecycle::Legacy
@@ -1037,8 +1018,7 @@ fn assign_campaign(
         .antagonist(antag)
         .map(|def| def.counter_steps.len())
         .unwrap_or(0);
-    let forced = choice.is_some_and(|c| c.antag.is_some());
-    let lifecycle = lifecycle_for(antag, forced);
+    let lifecycle = lifecycle_for(antag);
     let mut campaign = Campaign::new(antag, Mode::Chemist, steps);
     for arc in campaign.arcs_mut() {
         arc.lifecycle = lifecycle;
@@ -1060,9 +1040,8 @@ fn assign_campaign(
     commands.insert_resource(campaign);
 }
 
-/// Adds a second forced arc to a fresh roster, when the second has passed its
-/// standalone gate and the director accepts it beside the first. As in live
-/// admission, the first may be a legacy arc (the Cult).
+/// Adds a second forced arc to a fresh roster when the director accepts it
+/// beside the first.
 fn admit_pair(
     script: &ArcScript,
     roster: &mut CampaignRoster,
@@ -1074,14 +1053,11 @@ fn admit_pair(
         .filter(|arc| arc.outcome.is_none())
         .map(|arc| arc.antag)
         .collect();
-    if !REPLACEMENTS_READY.contains(&second) {
-        return Err(director::Rejection::NotOverlapReady);
-    }
     director::candidate(second, &active, claims)?;
     let steps = script
         .antagonist(second)
         .map_or(0, |def| def.counter_steps.len());
-    roster.begin(second, steps, lifecycle_for(second, true));
+    roster.begin(second, steps, lifecycle_for(second));
     roster.max_active = roster.max_active.max(roster.active.len());
     Ok(())
 }
@@ -1142,9 +1118,7 @@ fn reroll_campaign(
         .unwrap_or(0);
 
     campaign.retire_resolved();
-    // A re-roll is never forced; an in-development replacement still runs its
-    // real module here in a debug build (see `lifecycle_for`).
-    campaign.begin(antag, steps, lifecycle_for(antag, false));
+    campaign.begin(antag, steps, lifecycle_for(antag));
     // A forced debug pair is not carried into the career's next arc either.
     campaign.max_active = 1;
     *cooldown = None;
@@ -2967,10 +2941,20 @@ mod tests {
     }
 
     #[test]
-    fn spy_replacement_runs_in_ordinary_careers() {
-        assert_eq!(lifecycle_for(AntagId::Spy, true), ArcLifecycle::Module);
-        assert_eq!(lifecycle_for(AntagId::Spy, false), ArcLifecycle::Module);
-        assert_eq!(lifecycle_for(AntagId::Cult, true), ArcLifecycle::Legacy);
+    fn every_antagonist_but_the_cult_runs_its_own_module() {
+        for antag in AntagId::ALL {
+            let expected = if antag == AntagId::Cult {
+                ArcLifecycle::Legacy
+            } else {
+                ArcLifecycle::Module
+            };
+            assert_eq!(lifecycle_for(antag), expected, "{antag:?}");
+        }
+        assert_eq!(
+            rollable(&threat::Authored(script())),
+            AntagId::ALL,
+            "every build rolls all five"
+        );
     }
 
     #[test]
@@ -3028,25 +3012,38 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_pair_waits_for_both_scripts_and_refuses_unready_partners() {
+    fn a_forced_pair_waits_for_both_scripts_and_refuses_a_duplicate() {
         let app = pair_app(AntagId::Spy, AntagId::Blob, false);
         assert!(app.world().get_resource::<Campaign>().is_none());
 
-        for (antag, with) in [
-            (AntagId::Spy, AntagId::Cult),
-            (AntagId::Spy, AntagId::Ai),
-            (AntagId::Blob, AntagId::Blob),
-        ] {
-            let app = pair_app(antag, with, true);
-            let roster = app.world().resource::<Campaign>();
-            assert_eq!(roster.sole().antag, antag, "{antag:?}+{with:?}");
-            assert_eq!(roster.max_active, 1);
-        }
+        let app = pair_app(AntagId::Blob, AntagId::Blob, true);
+        let roster = app.world().resource::<Campaign>();
+        assert_eq!(roster.sole().antag, AntagId::Blob);
+        assert_eq!(roster.max_active, 1);
     }
 
     #[test]
-    fn a_ready_replacement_may_join_a_forced_legacy_cult() {
-        for with in [AntagId::Spy, AntagId::Blob] {
+    fn the_cult_pairs_either_way_round() {
+        let app = pair_app(AntagId::Spy, AntagId::Cult, true);
+        let arcs: Vec<_> = app
+            .world()
+            .resource::<Campaign>()
+            .arcs()
+            .map(|arc| (arc.antag, arc.lifecycle))
+            .collect();
+        assert_eq!(
+            arcs,
+            [
+                (AntagId::Spy, ArcLifecycle::Module),
+                (AntagId::Cult, ArcLifecycle::Legacy)
+            ]
+        );
+        for with in [
+            AntagId::Spy,
+            AntagId::Blob,
+            AntagId::Ai,
+            AntagId::Changeling,
+        ] {
             let app = pair_app(AntagId::Cult, with, true);
             let arcs: Vec<_> = app
                 .world()
@@ -3141,28 +3138,6 @@ mod tests {
     }
 
     #[test]
-    fn blob_replacement_runs_in_ordinary_careers() {
-        assert_eq!(lifecycle_for(AntagId::Blob, true), ArcLifecycle::Module);
-        assert_eq!(lifecycle_for(AntagId::Blob, false), ArcLifecycle::Module);
-    }
-
-    #[test]
-    fn in_development_replacements_run_for_real_in_debug_and_never_roll_in_release() {
-        // A debug career that rolls one must not get the legacy arc: for these
-        // it is a bare plot counter, and a whole playtest went by on it.
-        let expected = if cfg!(debug_assertions) {
-            ArcLifecycle::Module
-        } else {
-            ArcLifecycle::Legacy
-        };
-        for antag in REPLACEMENTS_IN_DEVELOPMENT {
-            assert_eq!(lifecycle_for(*antag, true), ArcLifecycle::Module);
-            assert_eq!(lifecycle_for(*antag, false), expected);
-            assert!(!RELEASE_ROSTER.contains(antag));
-        }
-    }
-
-    #[test]
     fn a_re_roll_gets_the_lifecycle_of_what_it_drew() {
         let mut app = module_owned_app(AntagId::Spy);
         app.world_mut()
@@ -3175,7 +3150,7 @@ mod tests {
         assert_eq!(campaign.sole().id, CampaignId(2));
         assert_eq!(
             campaign.sole().lifecycle,
-            lifecycle_for(campaign.sole().antag, false)
+            lifecycle_for(campaign.sole().antag)
         );
     }
 
@@ -3293,13 +3268,17 @@ mod tests {
             .into_iter()
             .map(|a| a.1)
             .collect();
-        assert_eq!(adopted, [AntagId::Spy, AntagId::Blob]);
+        assert_eq!(adopted, [AntagId::Spy, AntagId::Blob, AntagId::Ai]);
         let spy = roster.arcs().next().unwrap();
         assert!(spy.module_owned());
         assert_eq!((spy.plot, spy.reveal), (0, Reveal::Hidden));
         assert!(spy.countered[1], "old help is kept for the module to bank");
-        for antag in [AntagId::Cult, AntagId::Ai, AntagId::Changeling] {
-            assert!(!roster.active_by_antag(antag).unwrap().module_owned(), "{antag:?}");
+        // The Cult has no replacement; a resolved Changeling is history.
+        for antag in [AntagId::Cult, AntagId::Changeling] {
+            assert!(
+                !roster.active_by_antag(antag).unwrap().module_owned(),
+                "{antag:?}"
+            );
         }
         assert!(!roster.active_by_id(done).unwrap().module_owned());
         assert!(roster.adopt_replacements().is_empty(), "once");

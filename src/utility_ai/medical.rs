@@ -2647,6 +2647,104 @@ mod tests {
     }
 
     #[test]
+    fn a_chemist_discovering_the_changeling_victim_brings_a_distant_medic() {
+        let (mut app, patient, responder) = crate::changeling::discovery_app();
+        let mut areas = crate::lab::WalkableAreas::default();
+        areas.push(
+            crate::lab::Bounds {
+                min_x: -60.0,
+                max_x: 60.0,
+                min_z: -60.0,
+                max_z: 60.0,
+            },
+            None,
+        );
+        app.init_resource::<CrewPosts>()
+            .init_resource::<crate::crew::Departments>()
+            .init_resource::<ReservationBook>()
+            .init_resource::<UtilityDecisionLog>()
+            .init_resource::<JobBoard>()
+            .init_resource::<UtilitySpots>()
+            .init_resource::<IncidentLedger>()
+            .init_resource::<MedicalCaseLedger>()
+            .insert_resource(crate::nav::NavGraph::build(&areas, crate::nav::NAV_RADIUS))
+            .insert_resource(areas)
+            .add_message::<ErrandResolved>()
+            .add_message::<UtilityActionResolved>()
+            .add_message::<IncidentCreated>()
+            .add_message::<super::super::Stimulus>()
+            .add_systems(
+                Update,
+                (
+                    tick_current_actions,
+                    open_cases_from_reports,
+                    open_cases_from_incidents,
+                    publish_medical_response_jobs,
+                    select_reference_actions,
+                    begin_reference_actions,
+                    crate::crew::run_errands,
+                    consume_utility_arrivals,
+                    perform_reference_actions,
+                    resolve_reference_actions,
+                    begin_medical_transport,
+                )
+                    .chain(),
+            );
+        app.world_mut().resource_mut::<UtilitySpots>().insert(
+            MEDICAL_BEDS[0],
+            Vec3::new(3.0, 0.0, 0.0),
+            1,
+        );
+        app.world_mut()
+            .entity_mut(responder)
+            .insert(medical_profile("Dr. Vance").unwrap());
+        assert!(
+            app.world()
+                .get::<super::super::NpcMemory>(responder)
+                .unwrap()
+                .best_about(patient, super::super::StimulusKind::Casualty, 0.5)
+                .is_none()
+        );
+
+        // No perception pass or injected report: the chemist's actual discovery
+        // must tell the doctor, file the case, and permit the response ticket.
+        for _ in 0..300 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(0.1));
+            app.update();
+            if app.world().get::<MedicalTransportTask>(responder).is_some() {
+                break;
+            }
+        }
+        let cases: Vec<_> = app
+            .world()
+            .resource::<MedicalCaseLedger>()
+            .active()
+            .collect();
+        assert_eq!(cases.len(), 1, "the discovery files exactly one case");
+        assert_eq!(cases[0].patient, patient);
+        assert!(
+            matches!(cases[0].status,
+            MedicalCaseStatus::Transporting { responder: who, .. } if who == responder),
+            "the distant doctor reaches and collects the victim: {:?}",
+            cases[0].status
+        );
+        assert!(
+            app.world()
+                .resource::<crate::changeling::ChangelingState>()
+                .0
+                .as_ref()
+                .unwrap()
+                .victim_found
+        );
+        assert!(
+            app.world().resource::<Time>().elapsed_secs() < UNANSWERED_ALARM_SECONDS,
+            "the radio report brings help before the fallback alarm"
+        );
+    }
+
+    #[test]
     fn medical_responder_escorts_the_exact_casualty_to_a_reserved_bed() {
         let mut app = App::new();
         let areas = crate::lab::WalkableAreas::from_floor_plan();

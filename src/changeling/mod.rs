@@ -85,6 +85,7 @@ impl Plugin for ChangelingPlugin {
                     apply_chemistry,
                     receive_strikes,
                     take_victim,
+                    chemist_finds_victim,
                     drive_operation,
                     sync_world,
                     admit_to_medical,
@@ -909,6 +910,82 @@ fn take_victim(
     commands.entity(entity).insert(Victim);
 }
 
+/// A chemist who comes across the victim calls it in, the same as a crew
+/// member who finds them: the radio says so, the casualty is no longer
+/// unknown (the same `CasualtyReported` a crew report files), and Medical,
+/// having heard it, knows where to go.
+#[allow(clippy::too_many_arguments)]
+fn chemist_finds_victim(
+    time: Res<Time>,
+    script: Option<Res<Script>>,
+    areas: Option<Res<crate::lab::WalkableAreas>>,
+    mut state: ResMut<ChangelingState>,
+    mut radio: ResMut<RadioLog>,
+    mut reported: MessageWriter<CasualtyReported>,
+    victims: Query<(Entity, &Transform, &Body, Option<&Bloodstream>, &CrewMember), With<Victim>>,
+    chemists: Query<(Entity, &Transform, &Body, Option<&Bloodstream>), With<Chemist>>,
+    solids: Query<(&Transform, &Solid)>,
+    mut medics: Query<(&CrewMember, &mut crate::utility_ai::NpcMemory), Without<Victim>>,
+) {
+    let (Some(script), Some(op)) = (script, state.0.as_mut()) else {
+        return;
+    };
+    let script = &script.0;
+    if op.resolved() || op.victim != VictimState::Down || op.victim_found {
+        return;
+    }
+    let Ok((victim, at, body, blood, member)) = victims.single() else {
+        return;
+    };
+    // Already up: `drive_operation` hears it from them.
+    if able(body, blood) {
+        return;
+    }
+    let at = at.translation;
+    let finder = chemists.iter().find(|(_, chemist, body, blood)| {
+        able(body, *blood)
+            && chemist.translation.distance(at) <= crate::arc::discovery::SIGHT_METRES
+            && (chemist.translation.y - at.y).abs() < SAME_DECK_BAND
+            && clear_line(chemist.translation, at, &solids)
+    });
+    let Some((chemist, ..)) = finder else {
+        return;
+    };
+    op.victim_found = true;
+    let left_in = crate::arc::discovery::where_seen(areas.as_deref(), at);
+    radio.push(
+        RadioEntry::new(
+            RadioChannel::Medical,
+            fill(&script.lines.victim_found, &member.name, &left_in),
+        )
+        .speaker("Chemistry")
+        .negative(),
+    );
+    reported.write(CasualtyReported {
+        reporter: chemist,
+        subject: victim,
+        at,
+        confidence: 1.0,
+    });
+    let now = time.elapsed_secs();
+    for (medic, mut memory) in &mut medics {
+        if medic.role != "Medical" {
+            continue;
+        }
+        memory.remember(crate::utility_ai::MemoryFact {
+            kind: crate::utility_ai::StimulusKind::Casualty,
+            subject: Some(victim),
+            actor: None,
+            at,
+            room_key: None,
+            modality: crate::utility_ai::Modality::Heard,
+            source: Some(chemist),
+            confidence: 1.0,
+            learned_at: now,
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The organism
 // ---------------------------------------------------------------------------
@@ -983,8 +1060,12 @@ fn drive_operation(
     (chemists, hunters): Fighters,
     crew: CrewWitnesses,
     solids: Query<(&Transform, &Solid)>,
-    mut reports: MessageReader<CasualtyReported>,
+    (mut reports, cases): (
+        MessageReader<CasualtyReported>,
+        Option<Res<crate::utility_ai::MedicalCaseLedger>>,
+    ),
     (mut sounds, mut hatch_beat): (Option<ResMut<Messages<EmitWorldSfx>>>, Local<f32>),
+    mut leases: ResMut<crate::arc::director::PressureLeases>,
 ) {
     let reports: Vec<CasualtyReported> = reports.read().copied().collect();
     let Some(script) = script else { return };
@@ -1052,14 +1133,31 @@ fn drive_operation(
                 .iter()
                 .find(|report| report.subject == victim)
                 .map(|report| report.reporter);
-            // Found: somebody reported them, or saw them fall, or they are up.
+            // Medical answering an unreported casualty on its own (its alarm
+            // horizon) finds them too: whoever comes to carry them off.
+            let collected = cases.as_deref().and_then(|cases| {
+                let case = cases.active().find(|case| case.patient == victim)?;
+                match case.status {
+                    crate::utility_ai::MedicalCaseStatus::AwaitingResponder => None,
+                    crate::utility_ai::MedicalCaseStatus::Transporting { responder, .. } => {
+                        Some(Some(responder))
+                    }
+                    _ => Some(None),
+                }
+            });
+            let finder = reporter.or(collected.flatten());
+            // Found: somebody reported them, saw them fall or came for them,
+            // or they are up.
             if !op.victim_found
-                && (awake || reporter.is_some() || (collapse_reported && !unannounced))
+                && (awake
+                    || reporter.is_some()
+                    || collected.is_some()
+                    || (collapse_reported && !unannounced))
             {
                 op.victim_found = true;
                 if !awake {
                     let line = say_it(&script.lines.victim_found);
-                    let entry = match reporter.and_then(|reporter| crew.get(reporter).ok()) {
+                    let entry = match finder.and_then(|finder| crew.get(finder).ok()) {
                         Some((_, finder, ..)) => {
                             RadioEntry::new(crate::radio::channel_for(&finder.role), line)
                                 .speaker(finder.name.clone())
@@ -1131,12 +1229,16 @@ fn drive_operation(
         }
         Phase::Cover if !op.revealed => {
             op.clock -= dt;
-            if op.clock <= 0.0 {
+            // The hatch is a countdown to a loss: under another arc's urgent
+            // phase it keeps its cover at Service, in plain sight, until there
+            // is room. Found out, it runs regardless.
+            if op.clock <= 0.0 && leases.room_for(op.campaign, chemists.iter().count()) {
                 op.phase = Phase::Escaping;
             }
         }
         _ => {}
     }
+    leases.set(op.campaign, op.phase == Phase::Escaping);
 
     let Ok((impostor, transform, mut body, blood, walking, strike, in_medical, discharged)) =
         impostors.single_mut()
@@ -1820,3 +1922,6 @@ fn dress_items(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::discovery_app;

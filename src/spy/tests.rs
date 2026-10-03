@@ -1161,6 +1161,81 @@ fn a_named_operative_nobody_is_near_is_fetched() {
 }
 
 #[test]
+fn security_walks_over_while_the_named_operative_is_on_an_errand() {
+    let mut app = support_app(1.0);
+    to_carrying(&mut app);
+    let mut areas = crate::lab::WalkableAreas::default();
+    areas.push(
+        crate::lab::Bounds {
+            min_x: -60.0,
+            max_x: 60.0,
+            min_z: -60.0,
+            max_z: 60.0,
+        },
+        None,
+    );
+    app.insert_resource(crate::nav::NavGraph::build(&areas, crate::nav::NAV_RADIUS))
+        .insert_resource(areas)
+        .add_systems(
+            Update,
+            crate::crew::run_errands
+                .after(support::respond)
+                .before(case::return_walkers),
+        );
+    let spy = operative(&mut app).unwrap();
+    {
+        let mut commands = app.world_mut().commands();
+        crate::crew::send_on_urgent_errand(
+            &mut commands,
+            spy,
+            crate::crew::ErrandGoal::Point(CACHE + Vec3::Y * crate::crew::BODY_OFFSET),
+            0.3,
+        );
+    }
+    app.world_mut().flush();
+    app.world_mut()
+        .entity_mut(spy)
+        .insert(crate::utility_ai::LocomotionOwner::Errand);
+    let start = CACHE + Vec3::Z * 30.0;
+    let reyes = officer(&mut app, "Officer Reyes", start);
+    expose(&mut app);
+    step(&mut app, 0.25);
+    assert!(
+        app.world().get::<Errand>(spy).is_some(),
+        "the target is also walking"
+    );
+    assert!(walking(&app, reyes));
+    assert!(matches!(
+        app.world().get::<Errand>(reyes).map(Errand::goal),
+        Some(crate::crew::ErrandGoal::Point(_))
+    ));
+    assert_eq!(
+        app.world().get::<ControlOwner>(reyes),
+        Some(&ControlOwner::ScriptedErrand)
+    );
+    let after = app.world().get::<Transform>(reyes).unwrap().translation;
+    assert!(
+        after.z < start.z,
+        "the real walk advances on its first frame"
+    );
+    // He reaches the cache while Security first walks to his last seen point,
+    // then walks over again. Allow both real legs to finish.
+    for _ in 0..160 {
+        step(&mut app, 0.25);
+        if hunting(&app, reyes) {
+            break;
+        }
+    }
+    assert!(
+        hunting(&app, reyes),
+        "walking over leads into pursuit; officer={:?}, operative={:?}, goal={:?}",
+        app.world().get::<Transform>(reyes),
+        app.world().get::<Transform>(spy),
+        app.world().get::<Errand>(reyes).map(Errand::goal),
+    );
+}
+
+#[test]
 fn support_is_banked_once_and_survives_a_save() {
     let mut app = support_app(1.0);
     start(&mut app);

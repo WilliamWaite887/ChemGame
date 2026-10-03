@@ -537,8 +537,11 @@ pub(super) fn respond(
 
     // Where nobody is near enough: someone walks over, briskly. A named
     // operative is fetched; a crate Cargo flagged is gone through.
+    // Toward where he is, not toward him: an errand cannot take a body on an
+    // errand of its own (any walk he is making) as its goal, and gives up the
+    // same frame.
     let goal = if (hunt && hunters == 0) || cuff {
-        Some(ErrandGoal::Target(operative))
+        Some(ErrandGoal::Point(Vec3::new(at.x, crate::crew::BODY_OFFSET, at.z)))
     } else if op.crate_noticed && op.freight == super::CrateState::Loaded {
         freight_site.map(|site| {
             ErrandGoal::Point(Vec3::new(site.x, crate::crew::BODY_OFFSET, site.z))

@@ -3,8 +3,9 @@
 //!
 //! `assign_campaign`/`reroll_campaign` still start a career's first arc and
 //! replace a roster whose arcs have all ended. This module (M3) adds the
-//! rest: as stability falls it admits a second accepted replacement beside a
-//! live one, and it frees a resolved arc's slot after the quiet interval.
+//! rest: as stability falls it admits more antagonists beside the live ones,
+//! one of each type, and it frees a resolved arc's slot after the quiet
+//! interval.
 //! [`decide`] is the whole rule, pure, and every verdict and action is written
 //! to `rosterlog.txt`.
 //!
@@ -39,13 +40,6 @@ pub const SAME_TYPE_RETURN_SECONDS: f32 = 300.0;
 const HISTORY_LEN: usize = 8;
 const SNAPSHOT_SECONDS: f32 = 20.0;
 const VERDICT_SECONDS: f32 = 1.0;
-
-/// Arcs whose saved state, world entities and cleanup are already keyed to
-/// their own campaign, so they may arrive beside any live arc, legacy ones
-/// included. Cult's own module and the AI fixtures have not had their pair
-/// review (M4), and Changeling has no replacement yet, so those never arrive
-/// as the second arc.
-const OVERLAP_READY: &[AntagId] = &[AntagId::Spy, AntagId::Blob];
 
 /// Most unresolved major arcs a band permits. `Evacuating` admits nothing.
 pub fn ceiling(band: StabilityBand) -> usize {
@@ -111,7 +105,6 @@ pub enum Rejection {
     ArrivalSpacing,
     Quiet,
     AlreadyActive,
-    NotOverlapReady,
     SiteConflict,
     /// Nothing is running: bringing in a fresh arc is the re-roll's job.
     NoLiveArc,
@@ -264,14 +257,6 @@ pub fn candidate(antag: AntagId, active: &[AntagId], claims: &Claims) -> Result<
     if active.contains(&antag) {
         return Err(Rejection::AlreadyActive);
     }
-    if active.is_empty() {
-        return Ok(());
-    }
-    // Only the newcomer must be overlap-ready: it keeps its own state and
-    // sites, and every legacy arc it might join is handled by id since M1.
-    if !OVERLAP_READY.contains(&antag) {
-        return Err(Rejection::NotOverlapReady);
-    }
     let layouts = claims.get(&antag).map_or(&[][..], Vec::as_slice);
     if !layouts.is_empty() && !layouts.iter().any(|mine| clear_of(mine, active, claims)) {
         return Err(Rejection::SiteConflict);
@@ -280,7 +265,7 @@ pub fn candidate(antag: AntagId, active: &[AntagId], claims: &Claims) -> Result<
 }
 
 /// The director's whole rule. `arcs` is the roster as it is now; `eligible`
-/// is what may arrive beside a live arc (see `arc::admissible`).
+/// is what may arrive beside a live arc (see `arc::rollable`).
 ///
 /// A freed slot needs the quiet interval first. An arrival needs a live arc
 /// to join, every station gate open, and a candidate that is not the
@@ -374,6 +359,12 @@ pub(crate) fn claims(
         .map(|(_, t)| t.translation)
         .collect();
     claims.insert(AntagId::Cult, vec![cult]);
+    let changeling = spots
+        .with_prefix("changeling.")
+        .into_iter()
+        .map(|(_, t)| t.translation)
+        .collect();
+    claims.insert(AntagId::Changeling, vec![changeling]);
     if let Some(blob) = blob {
         let cores = blob_core.map_or_else(|| blob.cores(), |core| vec![core]);
         let trees = cores
@@ -482,7 +473,7 @@ fn track_admission(
     let claims = claims(&spots, blob.as_deref(), blob_core, spy.as_deref());
     let mut eligible = arc_script
         .as_deref()
-        .map(super::admissible)
+        .map(super::rollable)
         .unwrap_or_default();
     super::gate_ai(&mut eligible, ai_ready.as_deref());
     let decision = decide(&state, &arcs, time.is_paused(), &eligible, &claims);
@@ -500,7 +491,7 @@ fn track_admission(
                 let steps = script
                     .antagonist(antag)
                     .map_or(0, |def| def.counter_steps.len());
-                let id = campaign.begin(antag, steps, super::lifecycle_for(antag, false));
+                let id = campaign.begin(antag, steps, super::lifecycle_for(antag));
                 campaign.max_active = campaign.max_active.max(campaign.active.len());
                 info!("director: {antag:?} arrives as campaign #{}", id.0);
                 log.write(&format!(
@@ -685,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn candidates_need_one_per_type_overlap_readiness_and_free_sites() {
+    fn candidates_need_one_per_type_and_free_sites() {
         let mut claims = Claims::new();
         // Two alternative Blob trees: one on top of the Cult's altar.
         claims.insert(
@@ -712,11 +703,8 @@ mod tests {
         );
         assert_eq!(
             candidate(AntagId::Cult, &[AntagId::Spy], &claims),
-            Err(Rejection::NotOverlapReady)
-        );
-        assert_eq!(
-            candidate(AntagId::Changeling, &[AntagId::Spy], &claims),
-            Err(Rejection::NotOverlapReady)
+            Err(Rejection::SiteConflict),
+            "a conflict blocks either arrival order"
         );
         assert!(
             candidate(AntagId::Spy, &[AntagId::Ai], &claims).is_ok(),
@@ -741,9 +729,9 @@ mod tests {
     }
 
     #[test]
-    fn the_live_map_separates_spy_ai_blob_and_cult() {
+    fn the_live_map_separates_every_antagonist() {
         let claims = live_map(None);
-        for antag in [AntagId::Ai, AntagId::Blob, AntagId::Cult, AntagId::Spy] {
+        for antag in AntagId::ALL {
             assert!(
                 claims[&antag].iter().all(|layout| !layout.is_empty()),
                 "{antag:?} has no markers on the map"
@@ -773,6 +761,31 @@ mod tests {
         // The AI's fixtures are station equipment with their own markers.
         for other in [AntagId::Blob, AntagId::Spy] {
             assert_eq!(candidate(other, &[AntagId::Ai], &claims), Ok(()));
+        }
+    }
+
+    #[test]
+    fn the_live_map_seats_all_five_at_once() {
+        let claims = live_map(None);
+        let others = [
+            AntagId::Spy,
+            AntagId::Cult,
+            AntagId::Ai,
+            AntagId::Changeling,
+        ];
+        assert_eq!(candidate(AntagId::Blob, &others, &claims), Ok(()));
+        // A Blob grown on a tree clear of them all leaves room for each of
+        // the others to arrive last.
+        for core in ["c_core", "d_core"] {
+            let grown = live_map(Some(core));
+            for antag in others {
+                let rest: Vec<_> = AntagId::ALL.into_iter().filter(|a| *a != antag).collect();
+                assert_eq!(
+                    candidate(antag, &rest, &grown),
+                    Ok(()),
+                    "{antag:?} on {core}"
+                );
+            }
         }
     }
 
@@ -918,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn any_live_arc_can_be_joined_but_only_by_a_ready_replacement() {
+    fn any_live_arc_can_be_joined_by_any_other_type() {
         let state = settled(StabilityBand::Critical);
         let eligible = [AntagId::Spy, AntagId::Blob];
         let done = [(CampaignId(1), AntagId::Spy, Some(ArcOutcome::PlotSucceeded))];
@@ -944,8 +957,8 @@ mod tests {
                 &[AntagId::Cult, AntagId::Ai],
                 &HashMap::new()
             ),
-            Err(Rejection::NoCandidate),
-            "never a second arc of a type without its pair review"
+            Ok(Decision::Admit(vec![AntagId::Ai])),
+            "never a second arc of the same type"
         );
         assert_eq!(
             decide(&state, &done, false, &eligible, &HashMap::new()),
@@ -995,7 +1008,11 @@ mod tests {
         app.update();
         let roster = app.world().resource::<Campaign>();
         let arcs: Vec<_> = roster.arcs().map(|a| (a.antag, a.module_owned())).collect();
-        assert_eq!(arcs, [(AntagId::Spy, true), (AntagId::Blob, true)]);
+        assert_eq!(arcs.len(), 2);
+        assert_eq!(arcs[0], (AntagId::Spy, true));
+        let (partner, module) = arcs[1];
+        assert_ne!(partner, AntagId::Spy);
+        assert_eq!(module, partner != AntagId::Cult);
         assert_eq!(roster.max_active, 2);
 
         app.update();

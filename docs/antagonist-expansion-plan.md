@@ -1055,7 +1055,14 @@ Implementation packets for another agent, in order:
     - **AI (for its own review later):** the AI claims only its core, monitor and supplies. Its seizable terminals and vents sit 2–3 m from `spy.cache` and several Blob sites. Decide whether they count as claims before AI overlap.
   - **Showdown pressure lease:** the generic showdown (Cult's ritual finale, legacy Siege) now holds a `PressureLeases` hold. A showdown triggered only by the plot threshold waits for room. One the player starts at the Cult focus goes ahead at once, because the player chose that pressure.
   - **Debug pairs:** the antagonist test screen adds "the Cult + the Syndicate" and "the Cult + the Blob". `admit_pair` now follows the live rule: only the newcomer must be a ready replacement, so a legacy Cult may come first.
-  - **Still gated:** `OVERLAP_READY` does not include Cult, so the director never brings a Cult in as a second arc. Add it after the two Cult pairs are played.
+  - ~~**Still gated:** `OVERLAP_READY` does not include Cult, so the director never brings a Cult in as a second arc. Add it after the two Cult pairs are played.~~
+  - **All five opened (2026-10-02, at the user's call; not yet observed in a live run):**
+    - **Gates removed:** `OVERLAP_READY`, `REPLACEMENTS_IN_DEVELOPMENT`, `RELEASE_ROSTER` and `admissible` are gone. Every build rolls all five, and the director may bring in any type the roster lacks. AI and Changeling always run their own module; only the Cult is `Legacy`. The AI still waits for `AiReady`.
+    - **Old saves:** an unresolved legacy AI arc is adopted by its module on load.
+    - **Changeling claims:** it claims its `changeling.*` markers. On the real map none of them, nor `ai.core`, is within 8 m of another antagonist's site. A test seats all five at once when the Blob grows tree C or D.
+    - **Crew review:** Changeling victims (Cargo, Engineering, Botany, Service) never include the Spy's Bridge mark. Spy and Changeling Security hunts both skip an officer who is already pursuing.
+    - **Changeling pressure lease:** working the hatch (`Phase::Escaping`) now holds a lease. Without room, the courier keeps its cover at Service. Once found out, it runs regardless.
+    - **Not settled:** whether the AI's seizable terminals and vents count as claims. They are treated as station equipment, so they don't.
   - **Tests:** 6 new or reworked:
     - positional candidates;
     - the real-map review, including the tree-B/clamp and tree-A/altar cases;
