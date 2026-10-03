@@ -77,6 +77,8 @@
         victim_account: "That courier from Service. It grabbed my arm and its hand went... wrong. Like it was drinking me. There was skin left on the floor.",
         victim_found: "Found {victim} {where}. Out cold and grey, and there's a scrap of pale skin on the floor that isn't theirs.",
         cover_chat: "Just waiting on a signature. Don't mind me.",
+        // Its prompt once it has changed: what the crosshair names.
+        revealed_label: "The thing that was the courier",
         // Narration from here on: the Lab annunciator, never the courier.
         confronted: "The courier's shoulder splits along a seam and something unfolds out of it.",
         exposed: "It folds to the deck. At its chest, a knot of tissue keeps pulsing.",

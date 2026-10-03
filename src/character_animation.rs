@@ -455,14 +455,19 @@ struct PendingCharacterGraph {
 }
 
 pub(crate) struct CharacterAnimationPlugin;
+/// Local socket attachments read the completed animation and ragdoll pose.
+#[derive(SystemSet, Clone, Debug, Hash, PartialEq, Eq)]
+pub(crate) struct CharacterPoseApplied;
 impl Plugin for CharacterAnimationPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, finish_character_graphs).add_systems(
-            PostUpdate,
-            flop_ragdolls
-                .after(bevy::app::AnimationSystems)
-                .before(bevy::transform::TransformSystems::Propagate),
-        );
+        app.add_systems(Update, finish_character_graphs)
+            .add_systems(
+                PostUpdate,
+                flop_ragdolls
+                    .in_set(CharacterPoseApplied)
+                    .after(bevy::app::AnimationSystems)
+                    .before(bevy::transform::TransformSystems::Propagate),
+            );
     }
 }
 
@@ -592,12 +597,16 @@ pub(crate) fn fall_curve(age: f32) -> (f32, f32) {
 /// `rig` is the pelvis's parent's world transform, `bed` from `bed_pelvis`.
 fn bed_pose(age: f32, rig: &Transform, bed: &Transform) -> Transform {
     let (tip, bounce) = fall_curve(age);
-    let target = rig.compute_affine().inverse().transform_point3(bed.translation)
+    let target = rig
+        .compute_affine()
+        .inverse()
+        .transform_point3(bed.translation)
         + rig.rotation.inverse() * Vec3::Y * bounce;
-    Transform::from_translation(Vec3::new(0.0, STAND_PELVIS_Y, 0.0).lerp(target, tip)).with_rotation(
-        Quat::IDENTITY.slerp(rig.rotation.inverse() * bed.rotation, tip)
-            * Quat::from_rotation_x(bounce * 2.5),
-    )
+    Transform::from_translation(Vec3::new(0.0, STAND_PELVIS_Y, 0.0).lerp(target, tip))
+        .with_rotation(
+            Quat::IDENTITY.slerp(rig.rotation.inverse() * bed.rotation, tip)
+                * Quat::from_rotation_x(bounce * 2.5),
+        )
 }
 
 /// The pelvis, `age` seconds into the fall: tipped over backwards under
@@ -1703,5 +1712,96 @@ mod tests {
                 "{name} accidentally exported a static pose"
             );
         }
+    }
+}
+
+/// Current local transforms, after animation, rather than last frame's globals.
+/// Stop at the actor so its authoritative world transform is never copied back.
+pub(crate) fn actor_socket<F: bevy::ecs::query::QueryFilter>(
+    actor: Entity,
+    name: &str,
+    children: &Query<&Children>,
+    nodes: &Query<(&Transform, Option<&Name>, Option<&ChildOf>), F>,
+) -> Option<Transform> {
+    let bone = children.iter_descendants(actor).find(|entity| {
+        nodes
+            .get(*entity)
+            .is_ok_and(|(_, n, _)| n.is_some_and(|n| n.as_str() == name))
+    })?;
+    let mut current = bone;
+    let mut matrix = Mat4::IDENTITY;
+    while current != actor {
+        let (transform, _, parent) = nodes.get(current).ok()?;
+        matrix = transform.to_matrix() * matrix;
+        current = parent?.parent();
+    }
+    Some(Transform::from_matrix(matrix))
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+
+    #[derive(Resource)]
+    struct SocketReview {
+        actor: Entity,
+        pose: Option<Transform>,
+    }
+
+    fn sample(
+        children: Query<&Children>,
+        nodes: Query<(&Transform, Option<&Name>, Option<&ChildOf>)>,
+        mut review: ResMut<SocketReview>,
+    ) {
+        review.pose = actor_socket(review.actor, "hand.R", &children, &nodes);
+    }
+
+    #[test]
+    fn held_props_follow_current_collapsed_locals_without_moving_the_actor() {
+        let mut app = App::new();
+        app.add_systems(Update, sample);
+        let actor_at = Transform::from_xyz(20.0, 1.0, -10.0);
+        let actor = app.world_mut().spawn(actor_at).id();
+        let chest = app
+            .world_mut()
+            .spawn((
+                Name::new("chest"),
+                Transform::from_xyz(0.0, 0.4, 0.0),
+                GlobalTransform::IDENTITY,
+                ChildOf(actor),
+            ))
+            .id();
+        app.world_mut().spawn((
+            Name::new("hand.R"),
+            Transform::from_xyz(0.3, 0.2, 0.0),
+            GlobalTransform::IDENTITY,
+            ChildOf(chest),
+        ));
+        app.insert_resource(SocketReview { actor, pose: None });
+        app.update();
+        assert!(
+            app.world()
+                .resource::<SocketReview>()
+                .pose
+                .unwrap()
+                .translation
+                .distance(Vec3::new(0.3, 0.6, 0.0))
+                < 1e-5
+        );
+        app.world_mut()
+            .get_mut::<Transform>(chest)
+            .unwrap()
+            .rotation = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        app.update();
+        assert!(
+            app.world()
+                .resource::<SocketReview>()
+                .pose
+                .unwrap()
+                .translation
+                .distance(Vec3::new(0.3, 0.4, 0.2))
+                < 1e-5
+        );
+        assert_eq!(app.world().get::<Transform>(actor), Some(&actor_at));
     }
 }

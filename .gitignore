@@ -149,3 +149,7 @@ assets/3dassets/validate_rogue_ai_props.py
 assets/3dassets/previews/rogue_ai/core_states.png
 assets/3dassets/previews/rogue_ai/equipment.png
 tools/build-rogue-ai-assets.ps1
+tools/antag_art/hardware.py
+.gitignore
+tools/build_antagonist_art.py
+tools/antag_art/organic.py

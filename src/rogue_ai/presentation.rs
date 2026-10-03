@@ -69,8 +69,8 @@ pub(super) fn prepare_visuals(
             assets.load(GltfAssetLabel::Scene(0).from_asset(format!("3dassets/glb/{name}.glb")))
         }),
         lamp: meshes.add(Cuboid::new(0.17, 0.018, 0.012)),
-        warning_floor: meshes.add(Cylinder::new(1.0, 0.025)),
-        warning_vent: meshes.add(Cuboid::new(1.6, 1.3, 3.5)),
+        warning_floor: meshes.add(Annulus::new(0.91, 1.0)),
+        warning_vent: meshes.add(Cuboid::new(1.0, 0.012, 1.0)),
         idle: materials.add(Color::srgb(0.33, 0.43, 0.45)),
         live: materials.add(StandardMaterial {
             base_color: Color::srgb(0.85, 0.35, 0.10),
@@ -89,7 +89,8 @@ pub(super) fn prepare_visuals(
         }),
         dead: materials.add(Color::srgb(0.055, 0.075, 0.08)),
         warning: materials.add(StandardMaterial {
-            base_color: Color::srgba(0.85, 0.35, 0.10, 0.27),
+            base_color: Color::srgba(1.0, 0.46, 0.10, 0.78),
+            emissive: LinearRgba::rgb(1.5, 0.35, 0.04),
             alpha_mode: AlphaMode::Blend,
             unlit: true,
             ..default()
@@ -105,10 +106,18 @@ pub(super) enum DeviceVisualPart {
     Shell,
     Handle(i8),
     Cover(i8),
-    Link { index: u8, face: i8 },
-    Louver { row: u8, face: i8 },
+    Link {
+        index: u8,
+        face: i8,
+    },
+    Louver {
+        row: u8,
+        face: i8,
+    },
     CameraHead,
     Status,
+    /// Larger state strips on multiple approaches, separate from subtle glitches.
+    Display,
     LinkLight(u8),
 }
 
@@ -200,6 +209,25 @@ fn status_at(role: DeviceRole, face: i8) -> Vec3 {
         DeviceRole::Vent => Vec3::new(-0.22, 0.22, 0.118),
         DeviceRole::Camera => Vec3::new(0.0, -0.07, 0.026),
         DeviceRole::AirHub | DeviceRole::CameraHub => Vec3::new(0.30, 0.50, 0.497),
+    }
+}
+
+fn displays(role: DeviceRole, face: i8) -> Vec<Transform> {
+    let z = f32::from(face);
+    match role {
+        DeviceRole::Core => vec![
+            Transform::from_xyz(0.0, 0.666, z * 0.343).with_scale(Vec3::new(3.5, 3.0, 1.0)),
+            Transform::from_xyz(z * 0.411, 0.30, 0.0)
+                .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2))
+                .with_scale(Vec3::new(2.8, 2.0, 1.0)),
+        ],
+        DeviceRole::Terminal => {
+            vec![Transform::from_xyz(-0.08, 0.17, 0.150).with_scale(Vec3::new(1.6, 3.0, 1.0))]
+        }
+        DeviceRole::AirHub | DeviceRole::CameraHub => {
+            vec![Transform::from_xyz(-0.10, 0.46, 0.510).with_scale(Vec3::new(2.8, 2.2, 1.0))]
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -302,6 +330,14 @@ pub(super) fn dress_devices(
                     ));
                 }
                 for &face in faces(device.role) {
+                    for at in displays(device.role, face) {
+                        parent.spawn((
+                            Mesh3d(visuals.lamp.clone()),
+                            MeshMaterial3d(indicator_material(device, None, seconds, &visuals)),
+                            DeviceVisualPart::Display,
+                            at,
+                        ));
+                    }
                     if device.role != DeviceRole::Camera {
                         let part = DeviceVisualPart::Handle(face);
                         parent.spawn((
@@ -407,28 +443,103 @@ pub(super) fn refresh_devices(
 pub(super) fn dress_warnings(
     mut commands: Commands,
     visuals: Option<Res<AiVisuals>>,
-    warnings: Query<(Entity, &AiWarning), Without<Dressed>>,
+    warnings: Query<(Entity, &AiWarning, &Transform), Without<Dressed>>,
 ) {
     let Some(visuals) = visuals else { return };
-    for (entity, warning) in &warnings {
-        let (mesh, scale) = match warning.kind {
-            1 => (visuals.warning_vent.clone(), Vec3::ONE),
-            HEAT_WARNING => {
-                let r = super::attacks::HEAT_RADIUS;
-                (visuals.warning_floor.clone(), Vec3::new(r, 1.0, r))
-            }
-            _ => (visuals.warning_floor.clone(), Vec3::ONE),
-        };
+    for (entity, warning, root) in &warnings {
+        let floor_y = 0.045 - root.translation.y;
         commands
             .entity(entity)
             .insert(Dressed)
             .with_children(|parent| {
-                parent.spawn((
-                    Mesh3d(mesh),
-                    MeshMaterial3d(visuals.warning.clone()),
-                    Transform::from_scale(scale),
-                ));
+                if warning.kind == 1 {
+                    // Exact vent lane edges, with travelling direction chevrons.
+                    // The old solid volume hid the equipment behind it.
+                    for x in [-0.8, 0.8] {
+                        parent.spawn((
+                            Mesh3d(visuals.warning_vent.clone()),
+                            MeshMaterial3d(visuals.warning.clone()),
+                            Transform::from_xyz(x, floor_y, 0.1)
+                                .with_scale(Vec3::new(0.035, 1.0, 3.3)),
+                        ));
+                    }
+                    for index in 0..5 {
+                        for side in [-1.0, 1.0] {
+                            let base = Vec3::new(
+                                side * 0.19,
+                                floor_y + 0.005,
+                                -1.35 + index as f32 * 0.63,
+                            );
+                            parent.spawn((
+                                Mesh3d(visuals.warning_vent.clone()),
+                                MeshMaterial3d(visuals.warning.clone()),
+                                WarningMotion {
+                                    base,
+                                    phase: index as f32 * 0.18,
+                                    flow: true,
+                                },
+                                Transform::from_translation(base)
+                                    .with_rotation(Quat::from_rotation_y(-side * 0.65))
+                                    .with_scale(Vec3::new(0.045, 1.0, 0.45)),
+                            ));
+                        }
+                    }
+                } else {
+                    let radius = if warning.kind == HEAT_WARNING {
+                        super::attacks::HEAT_RADIUS
+                    } else {
+                        1.0
+                    };
+                    parent.spawn((
+                        Mesh3d(visuals.warning_floor.clone()),
+                        MeshMaterial3d(visuals.warning.clone()),
+                        Transform::from_xyz(0.0, floor_y, 0.0)
+                            .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2))
+                            .with_scale(Vec3::splat(radius)),
+                    ));
+                    for index in 0..8 {
+                        let angle = index as f32 * std::f32::consts::TAU / 8.0;
+                        let base = Vec3::new(
+                            angle.sin() * radius * 0.82,
+                            floor_y + 0.006,
+                            angle.cos() * radius * 0.82,
+                        );
+                        parent.spawn((
+                            Mesh3d(visuals.warning_vent.clone()),
+                            MeshMaterial3d(visuals.warning.clone()),
+                            WarningMotion {
+                                base,
+                                phase: index as f32 * 0.09,
+                                flow: false,
+                            },
+                            Transform::from_translation(base)
+                                .with_rotation(Quat::from_rotation_y(angle))
+                                .with_scale(Vec3::new(0.028, 1.0, 0.15 * radius)),
+                        ));
+                    }
+                }
             });
+    }
+}
+
+#[derive(Component)]
+pub(super) struct WarningMotion {
+    base: Vec3,
+    phase: f32,
+    flow: bool,
+}
+
+pub(super) fn animate_warnings(
+    time: Res<Time>,
+    mut marks: Query<(&WarningMotion, &mut Transform)>,
+) {
+    for (motion, mut at) in &mut marks {
+        if motion.flow {
+            at.translation.z =
+                -1.55 + (motion.base.z + 1.55 + time.elapsed_secs() * 1.2).rem_euclid(3.3);
+        }
+        at.translation.y =
+            motion.base.y + (time.elapsed_secs() * 5.0 - motion.phase).sin().max(0.0) * 0.015;
     }
 }
 
@@ -537,7 +648,8 @@ mod tests {
                                 0.0,
                             )
                             .unwrap();
-                            let (louver_low, louver_high) = model_bounds("ai_vent_louver", None, at);
+                            let (louver_low, louver_high) =
+                                model_bounds("ai_vent_louver", None, at);
                             let overlaps_x = louver_low.x < high.x && louver_high.x > low.x;
                             assert!(
                                 !overlaps_x || low.y > louver_high.y + 0.02,
@@ -560,7 +672,11 @@ mod tests {
             "ai_hub_cameras",
         ] {
             let (low, _) = model_bounds(name, None, Transform::IDENTITY);
-            assert!(low.z >= -0.001, "{name} pokes {:.3} m into its wall", -low.z);
+            assert!(
+                low.z >= -0.001,
+                "{name} pokes {:.3} m into its wall",
+                -low.z
+            );
         }
     }
 
@@ -669,25 +785,21 @@ mod tests {
         assert_eq!(*app.world().get::<Transform>(first).unwrap(), first_at);
         assert_eq!(*app.world().get::<Transform>(second).unwrap(), before);
         let world = app.world_mut();
-        assert!(
-            world
-                .query::<(&DeviceVisualPart, &ChildOf, &Transform)>()
-                .iter(world)
-                .any(
-                    |(part, parent, at)| matches!(part, DeviceVisualPart::Cover(1))
-                        && parent.parent() == second
-                        && at.translation.y < -0.27
-                )
-        );
+        assert!(world
+            .query::<(&DeviceVisualPart, &ChildOf, &Transform)>()
+            .iter(world)
+            .any(
+                |(part, parent, at)| matches!(part, DeviceVisualPart::Cover(1))
+                    && parent.parent() == second
+                    && at.translation.y < -0.27
+            ));
         app.world_mut().despawn(first);
         assert!(app.world().get_entity(second).is_ok());
         let world = app.world_mut();
-        assert!(
-            world
-                .query::<&ChildOf>()
-                .iter(world)
-                .all(|parent| parent.parent() != first)
-        );
+        assert!(world
+            .query::<&ChildOf>()
+            .iter(world)
+            .all(|parent| parent.parent() != first));
     }
 
     #[test]
@@ -696,8 +808,16 @@ mod tests {
             glitch: true,
             ..device(DeviceRole::Terminal)
         };
-        let lit = (0..430).filter(|tick| blinking(&device, *tick as f32 * 0.01)).count();
+        let lit = (0..430)
+            .filter(|tick| blinking(&device, *tick as f32 * 0.01))
+            .count();
         assert!(lit > 0 && lit < 30, "blinked {lit} of 430 ticks");
-        assert!(!blinking(&AiDevice { glitch: false, ..device }, 0.0));
+        assert!(!blinking(
+            &AiDevice {
+                glitch: false,
+                ..device
+            },
+            0.0
+        ));
     }
 }

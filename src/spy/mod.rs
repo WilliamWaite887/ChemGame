@@ -65,8 +65,19 @@ impl Plugin for SpyPlugin {
         ))
         .init_resource::<SpyState>()
         .add_systems(OnEnter(AppState::Playing), load_spy_visuals);
+        app.add_systems(
+            PostUpdate,
+            animate_carried_cartridges
+                .after(bevy::app::AnimationSystems)
+                .after(crate::character_animation::CharacterPoseApplied)
+                .before(bevy::transform::TransformSystems::Propagate)
+                .run_if(in_state(AppState::Playing))
+                .run_if(crate::session::career_or_trailer_session),
+        );
         support::register(app);
         case::register(app);
+        #[cfg(debug_assertions)]
+        visual_review::register(app);
         app.add_systems(
             Update,
             (
@@ -579,7 +590,10 @@ impl SpyDevice {
 
     fn color(self) -> Color {
         match self {
-            SpyDevice::Locker { .. } => Color::srgb(0.30, 0.34, 0.40),
+            SpyDevice::Locker {
+                holds_cartridge: true,
+            } => Color::srgb(0.16, 0.54, 0.50),
+            SpyDevice::Locker { .. } => Color::srgb(0.09, 0.13, 0.14),
             SpyDevice::Tamper(TamperState::Installing) => Color::srgb(0.85, 0.62, 0.18),
             SpyDevice::Tamper(TamperState::Armed) => Color::srgb(0.95, 0.45, 0.10),
             SpyDevice::Crate(_) => Color::srgb(0.55, 0.42, 0.26),
@@ -974,8 +988,17 @@ fn drive_operation(
         Some(_) => {}
     }
 
-    let Ok((operative, transform, body, blood, strike, action, mut owner, mut locomotion, fighting)) =
-        operatives.single_mut()
+    let Ok((
+        operative,
+        transform,
+        body,
+        blood,
+        strike,
+        action,
+        mut owner,
+        mut locomotion,
+        fighting,
+    )) = operatives.single_mut()
     else {
         // `sync_world` spawns them; the operation waits one frame.
         return;
@@ -1228,7 +1251,12 @@ fn handle_spy_interactions(
     solids: Query<(&Transform, &Solid)>,
     devices: Query<(&SpyDevice, &Transform)>,
     operatives: Query<
-        (&Transform, &Body, Option<&Bloodstream>, Option<&ControlOwner>),
+        (
+            &Transform,
+            &Body,
+            Option<&Bloodstream>,
+            Option<&ControlOwner>,
+        ),
         With<SpyOperative>,
     >,
     residents: Query<
@@ -1447,8 +1475,7 @@ fn sync_world(
         }
         return;
     }
-    let Some((entity, body, blood, grounds, has_strike, carries, prompt, owner)) = operative
-    else {
+    let Some((entity, body, blood, grounds, has_strike, carries, prompt, owner)) = operative else {
         spawn_operative(&mut commands, script, op);
         return;
     };
@@ -1469,10 +1496,8 @@ fn sync_world(
         }
     }
     // No swing from a hospital bed, nor in the moment after getting out of one.
-    let wants_strike = op.exposed
-        && op.custody == OperativeCustody::Free
-        && !in_medical
-        && op.recovering <= 0.0;
+    let wants_strike =
+        op.exposed && op.custody == OperativeCustody::Free && !in_medical && op.recovering <= 0.0;
     if wants_strike && !has_strike {
         entity_commands.insert(script.strike.component());
     } else if !wants_strike && has_strike {
@@ -1633,12 +1658,17 @@ fn spawn_operative(commands: &mut Commands, script: &SpyScript, op: &SpyOperatio
 struct SpyDeviceVisual(Handle<StandardMaterial>);
 
 #[derive(Component)]
+struct SpyDeviceModel;
+
+#[derive(Component)]
 struct SpyDeviceDressed;
 
 #[derive(Resource)]
 struct SpyVisualAssets {
     locker: Handle<WorldAsset>,
     tamper: Handle<WorldAsset>,
+    tamper_cut: Handle<WorldAsset>,
+    crate_open: Handle<WorldAsset>,
     freight_crate: Handle<WorldAsset>,
     cartridge: Handle<WorldAsset>,
 }
@@ -1647,7 +1677,9 @@ impl SpyVisualAssets {
     fn device(&self, device: SpyDevice) -> Handle<WorldAsset> {
         match device {
             SpyDevice::Locker { .. } => self.locker.clone(),
+            SpyDevice::Tamper(TamperState::Cut) => self.tamper_cut.clone(),
             SpyDevice::Tamper(_) => self.tamper.clone(),
+            SpyDevice::Crate(CrateState::Searched) => self.crate_open.clone(),
             SpyDevice::Crate(_) => self.freight_crate.clone(),
         }
     }
@@ -1660,6 +1692,8 @@ fn load_spy_visuals(mut commands: Commands, assets: Res<AssetServer>) {
     commands.insert_resource(SpyVisualAssets {
         locker: scene("spy_assay_locker"),
         tamper: scene("spy_tamper"),
+        tamper_cut: scene("spy_tamper_cut"),
+        crate_open: scene("spy_crate_open"),
         // The station kit's own parcel, so it sits among the real freight.
         freight_crate: assets.load(
             GltfAssetLabel::Scene(0)
@@ -1667,6 +1701,30 @@ fn load_spy_visuals(mut commands: Commands, assets: Res<AssetServer>) {
         ),
         cartridge: scene("spy_assay_cartridge"),
     });
+}
+
+fn spy_emission(device: SpyDevice) -> LinearRgba {
+    match device {
+        SpyDevice::Tamper(TamperState::Installing | TamperState::Armed) => {
+            LinearRgba::rgb(0.8, 0.24, 0.02)
+        }
+        _ => LinearRgba::BLACK,
+    }
+}
+
+fn spy_indicator(device: SpyDevice) -> Transform {
+    // GLBs face +Z. Mount lights in the lens/slot instead of behind the shell.
+    match device {
+        SpyDevice::Tamper(_) => {
+            Transform::from_xyz(0.0, 0.028, 0.065).with_scale(Vec3::new(0.42, 0.65, 0.4))
+        }
+        SpyDevice::Locker { .. } => {
+            Transform::from_xyz(0.0, 0.28, 0.278).with_scale(Vec3::new(1.8, 0.5, 0.3))
+        }
+        SpyDevice::Crate(_) => {
+            Transform::from_xyz(0.0, 0.015, 0.235).with_scale(Vec3::new(0.8, 0.45, 0.3))
+        }
+    }
 }
 
 fn dress_spy_devices(
@@ -1677,12 +1735,14 @@ fn dress_spy_devices(
     added: Query<(Entity, &SpyDevice), Without<SpyDeviceDressed>>,
     changed: Query<(&SpyDevice, &Children), Changed<SpyDevice>>,
     visuals: Query<&SpyDeviceVisual>,
+    mut models: Query<&mut WorldAssetRoot, With<SpyDeviceModel>>,
 ) {
     let Some(assets) = assets else { return };
     for (entity, device) in &added {
         commands.entity(entity).insert(SpyDeviceDressed);
         commands.spawn((
             Name::new("Spy device model"),
+            SpyDeviceModel,
             WorldAssetRoot(assets.device(*device)),
             Transform::from_xyz(
                 0.0,
@@ -1698,6 +1758,7 @@ fn dress_spy_devices(
         ));
         let material = materials.add(StandardMaterial {
             base_color: device.color(),
+            emissive: spy_emission(*device),
             perceptual_roughness: 0.6,
             ..default()
         });
@@ -1705,16 +1766,23 @@ fn dress_spy_devices(
             SpyDeviceVisual(material.clone()),
             Mesh3d(meshes.add(Cuboid::from_size(Vec3::new(0.07, 0.04, 0.03)))),
             MeshMaterial3d(material),
-            Transform::from_xyz(0.0, 0.06, -device.size().z * 0.56),
+            spy_indicator(*device),
             Visibility::Inherited,
             ChildOf(entity),
         ));
     }
     for (device, children) in &changed {
         for child in children.iter() {
+            if let Ok(mut model) = models.get_mut(child) {
+                let wanted = assets.device(*device);
+                if model.0 != wanted {
+                    model.0 = wanted;
+                }
+            }
             if let Ok(visual) = visuals.get(child) {
                 if let Some(mut material) = materials.get_mut(&visual.0) {
                     material.base_color = device.color();
+                    material.emissive = spy_emission(*device);
                 }
             }
         }
@@ -1787,7 +1855,25 @@ mod acts;
 mod case;
 mod support;
 
+#[cfg(debug_assertions)]
+pub(crate) mod visual_review;
+
 pub use case::SpyLead;
 
 #[cfg(test)]
 mod tests;
+
+fn animate_carried_cartridges(
+    children: Query<&Children>,
+    nodes: Query<(&Transform, Option<&Name>, Option<&ChildOf>), Without<CarriedCartridgeVisual>>,
+    mut visuals: Query<(&ChildOf, &mut Transform), With<CarriedCartridgeVisual>>,
+) {
+    for (parent, mut at) in &mut visuals {
+        if let Some(hand) =
+            crate::character_animation::actor_socket(parent.parent(), "hand.R", &children, &nodes)
+        {
+            at.translation = hand.translation + hand.rotation * Vec3::new(0.0, 0.03, 0.04);
+            at.rotation = hand.rotation;
+        }
+    }
+}

@@ -72,6 +72,8 @@ fn stop_tour(mut commands: Commands) {
     commands.remove_resource::<super::effect_tour::EffectReview>();
     commands.remove_resource::<crate::blob::visual_review::BlobReview>();
     commands.remove_resource::<crate::rogue_ai::visual_review::AiReview>();
+    commands.remove_resource::<crate::changeling::presentation::review::ChangelingReview>();
+    commands.remove_resource::<crate::spy::visual_review::SpyReview>();
 }
 
 // Eye-height room views. Stable poses
@@ -121,14 +123,22 @@ fn tour(
     effects: Option<Res<super::effect_tour::EffectReview>>,
     blob: Option<Res<crate::blob::visual_review::BlobReview>>,
     ai: Option<Res<crate::rogue_ai::visual_review::AiReview>>,
+    changeling: Option<Res<crate::changeling::presentation::review::ChangelingReview>>,
+    spy: Option<Res<crate::spy::visual_review::SpyReview>>,
 ) {
     if cult.as_ref().is_some_and(|review| !review.ready)
         || blob.as_ref().is_some_and(|review| !review.ready)
         || ai.as_ref().is_some_and(|review| !review.ready)
+        || changeling.as_ref().is_some_and(|review| !review.ready)
+        || spy.as_ref().is_some_and(|review| !review.ready)
     {
         return;
     }
-    let views = if ai.is_some() {
+    let views = if spy.is_some() {
+        crate::spy::visual_review::VIEWS
+    } else if changeling.is_some() {
+        crate::changeling::presentation::review::VIEWS
+    } else if ai.is_some() {
         crate::rogue_ai::visual_review::VIEWS
     } else if blob.is_some() {
         crate::blob::visual_review::VIEWS

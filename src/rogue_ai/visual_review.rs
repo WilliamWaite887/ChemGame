@@ -17,7 +17,7 @@ pub(super) fn register(app: &mut App) {
     }
     app.init_resource::<AiReview>().add_systems(
         Update,
-        (seed, dress_devices, refresh_devices, dress_warnings)
+        (seed, dress_devices, refresh_devices, dress_warnings, animate_warnings)
             .chain()
             .run_if(in_state(AppState::Playing))
             .run_if(resource_exists::<MapReady>)

@@ -44,8 +44,16 @@
     required_files: [
         "3dassets/glb/spy_assay_locker.glb",
         "3dassets/glb/spy_tamper.glb",
-        "3dassets/glb/spy_relay.glb",
+        "3dassets/glb/spy_tamper_cut.glb",
+        "3dassets/glb/spy_crate_open.glb",
         "3dassets/glb/spy_assay_cartridge.glb",
+        "3dassets/glb/changeling_limb.glb",
+        "3dassets/glb/changeling_tissue_live.glb",
+        "3dassets/glb/changeling_tissue_stiff.glb",
+        "3dassets/glb/changeling_tissue_split.glb",
+        "3dassets/glb/changeling_tissue_ruptured.glb",
+        "3dassets/glb/changeling_scrap.glb",
+        "3dassets/glb/changeling_case.glb",
         "3dassets/glb/blob_core.glb",
         "3dassets/glb/blob_joint.glb",
         "3dassets/glb/blob_surface.glb",
@@ -60,6 +68,13 @@
         "3dassets/glb/ai_coupling_guard.glb",
         "3dassets/glb/ai_coupling_link.glb",
         "3dassets/glb/ai_vent_louver.glb",
+        "3dassets/station_starter_kit/glb/cult_airless_candle.glb",
+        "3dassets/station_starter_kit/glb/cult_bleeding_offering_bowl.glb",
+        "3dassets/station_starter_kit/glb/cult_finale_focus.glb",
+        "3dassets/station_starter_kit/glb/cult_offering_cache.glb",
+        "3dassets/station_starter_kit/glb/cult_outer_altar_ward.glb",
+        "3dassets/station_starter_kit/glb/cult_rift_seal_scar.glb",
+        "3dassets/station_starter_kit/glb/cult_wax_shrine.glb",
         "textures/blob_feeding_trace.png",
         "textures/blob_feeding_trace_1.png",
         "textures/blob_feeding_trace_2.png",
@@ -76,6 +91,8 @@
         (root: "3dassets/station_starter_kit/textures", extensions: ["png"]),
     ],
     ignored_files: [
+        // Retained authoring prototype; the current Spy operation uses no relay.
+        "3dassets/glb/spy_relay.glb",
         // Antagonist contact sheets and Blob decal previews are authoring
         // references; the GLBs and six runtime textures are packed above.
         "3dassets/antagonist_props_preview.png",

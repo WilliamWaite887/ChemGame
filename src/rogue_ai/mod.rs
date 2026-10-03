@@ -30,9 +30,11 @@ pub use console::{AiConsoleAction, AiConsoleChoice, AiConsoleOpened};
 pub use station::{AiEnding, AiStation};
 pub use witness::AiLead;
 
+use presentation::{
+    animate_warnings, dress_devices, dress_warnings, prepare_visuals, refresh_devices,
+};
 #[cfg(test)]
 use presentation::{cover_transform, handle_transform};
-use presentation::{dress_devices, dress_warnings, prepare_visuals, refresh_devices};
 
 use bevy::prelude::*;
 use bevy_replicon::prelude::*;
@@ -93,7 +95,13 @@ impl Plugin for RogueAiPlugin {
                     .run_if(resource_exists::<MapReady>)
                     .run_if(resource_exists::<Script>)
                     .after(crate::threat::PromoteScripts),
-                (dress_devices, refresh_devices, dress_warnings).chain(),
+                (
+                    dress_devices,
+                    refresh_devices,
+                    dress_warnings,
+                    animate_warnings,
+                )
+                    .chain(),
             )
                 .run_if(in_state(crate::AppState::Playing))
                 .run_if(crate::session::career_session),
@@ -462,7 +470,11 @@ impl Default for AiProgress {
 impl AiProgress {
     /// Whether it has turned and is acting on the station.
     pub fn hostile(&self) -> bool {
-        !self.isolated && matches!(self.phase, AiPhase::Rogue | AiPhase::Purge | AiPhase::Lockdown)
+        !self.isolated
+            && matches!(
+                self.phase,
+                AiPhase::Rogue | AiPhase::Purge | AiPhase::Lockdown
+            )
     }
 
     /// Everything goes quiet: purged, or reset after a lockdown.
@@ -883,7 +895,11 @@ fn advance(
                 progress.sync_paused = (progress.sync_paused - dt).max(0.0);
             } else {
                 // A purge in progress fights the transfer: it runs at half speed.
-                let rate = if progress.phase == AiPhase::Purge { 0.5 } else { 1.0 };
+                let rate = if progress.phase == AiPhase::Purge {
+                    0.5
+                } else {
+                    1.0
+                };
                 progress.sync_left = (progress.sync_left - dt * rate).max(0.0);
             }
             if progress.sync_left <= 0.0 {
@@ -892,7 +908,11 @@ fn advance(
                 progress.purge = Purge::default();
                 progress.bargain = None;
                 progress.ceasefires.clear();
-                radio.push(ops_line(&script, script.lines.lockdown.clone()).station_wide().urgent());
+                radio.push(
+                    ops_line(&script, script.lines.lockdown.clone())
+                        .station_wide()
+                        .urgent(),
+                );
                 if let Some(shift) = shift.as_deref_mut() {
                     for department in network::seized_departments(&progress) {
                         shift.adjust(department, -1);
@@ -937,7 +957,8 @@ fn sync_world(
         .is_some_and(|arc| progress.campaign == Some(arc.id));
     let drifting = live && !progress.isolated && progress.phase == AiPhase::Drift;
     let hostile = live && progress.hostile();
-    let mut fixtures: Vec<(&str, Transform)> = spots.get(CORE).map(|at| (CORE, at)).into_iter().collect();
+    let mut fixtures: Vec<(&str, Transform)> =
+        spots.get(CORE).map(|at| (CORE, at)).into_iter().collect();
     fixtures.extend(
         script
             .fixtures

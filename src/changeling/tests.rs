@@ -636,11 +636,13 @@ fn without_evidence_the_courier_is_just_a_courier() {
         .get::<ChangelingForm>(courier)
         .is_none_or(|f| !f.changing));
 
-    // Knocked down unexposed: an ordinary casualty, nothing more.
+    // Knocked down unexposed: an ordinary casualty, nothing more, and still
+    // something anyone can aim a syringe at.
     knock_down(&mut app, courier);
     step(&mut app, 5.0);
     assert_eq!(count::<ChangelingTissue>(&mut app), 0);
     assert!(!op(&app).revealed);
+    assert!(app.world().get::<Interactable>(courier).is_some());
 }
 
 #[test]
@@ -672,6 +674,14 @@ fn confronted_with_evidence_it_changes_first_and_then_fights() {
     assert_eq!(op(&app).phase, Phase::Escaping, "found out, it runs");
     assert!(app.world().get::<CommittedStrike>(courier).is_some());
     assert!(app.world().get::<InterventionGrounds>(courier).is_some());
+    // Still something to aim at: the crosshair only targets a prompt, so
+    // without one it could not be punched or splashed at all.
+    assert_eq!(
+        app.world()
+            .get::<Interactable>(courier)
+            .map(|prompt| prompt.label.as_str()),
+        Some(script().lines.revealed_label.as_str())
+    );
 }
 
 #[test]
@@ -853,6 +863,10 @@ fn the_full_finish_chills_tears_and_seals_it() {
     knock_down(&mut app, courier);
     step(&mut app, 0.5);
     let knot = one::<ChangelingTissue>(&mut app).expect("the tissue is exposed");
+    assert!(
+        app.world().get::<Interactable>(courier).is_none(),
+        "down, the knot is the target, not the body"
+    );
     let player = one::<Chemist>(&mut app).unwrap();
     let chest = app.world().get::<Transform>(knot).unwrap().translation;
     teleport(&mut app, player, chest + Vec3::X);

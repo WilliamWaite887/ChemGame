@@ -1,5 +1,5 @@
 //! The Changeling: a borrowed face, a real victim, a warned reveal and a
-//! finite biological finish. Greybox slice of
+//! finite biological finish. Presentation and simulation slice of
 //! `docs/antagonist-expansion-plan.md` section 8 (packets P7-P8), patched
 //! after the second playtest (2026-10-02).
 //!
@@ -77,6 +77,7 @@ impl Plugin for ChangelingPlugin {
         ))
         .init_resource::<ChangelingState>()
         .add_message::<TissueHit>()
+        .add_systems(OnEnter(AppState::Playing), presentation::load)
         .add_systems(
             Update,
             (
@@ -100,11 +101,27 @@ impl Plugin for ChangelingPlugin {
                 clear_resolved
                     .run_if(is_authority)
                     .run_if(resource_exists::<MapReady>),
-                (dress_forms, tint_forms, dress_tissue, dress_items),
             )
                 .run_if(in_state(AppState::Playing))
                 .run_if(crate::session::career_session),
         );
+        app.add_systems(
+            Update,
+            presentation::dress
+                .run_if(in_state(AppState::Playing))
+                .run_if(crate::session::career_or_trailer_session),
+        );
+        app.add_systems(
+            PostUpdate,
+            presentation::animate
+                .after(bevy::app::AnimationSystems)
+                .after(crate::character_animation::CharacterPoseApplied)
+                .before(bevy::transform::TransformSystems::Propagate)
+                .run_if(in_state(AppState::Playing))
+                .run_if(crate::session::career_or_trailer_session),
+        );
+        #[cfg(debug_assertions)]
+        presentation::review::register(app);
         support::register(app);
     }
 }
@@ -176,6 +193,8 @@ pub struct Lines {
     /// Whoever finds the victim, on the radio.
     pub victim_found: String,
     pub cover_chat: String,
+    /// Its prompt once changed: what the crosshair names when you aim at it.
+    pub revealed_label: String,
     /// Narration from here down: the Lab annunciator, never the courier.
     pub confronted: String,
     /// Down after the reveal, its tissue exposed.
@@ -1488,7 +1507,7 @@ fn sync_world(
             Option<&ChangelingForm>,
             Option<&InterventionGrounds>,
             Option<&CommittedStrike>,
-            Has<Interactable>,
+            Option<&Interactable>,
             Has<ReturnedOnDischarge>,
         ),
         With<Impostor>,
@@ -1590,12 +1609,24 @@ fn sync_world(
     } else if !wants_strike && strike.is_some() {
         entity_commands.remove::<CommittedStrike>();
     }
-    // The same prompt on a courier and on the thing wearing one.
-    let wants_prompt = !op.revealed && can_act;
-    if wants_prompt && !prompt {
-        entity_commands.insert(Interactable::new(script.impostor.name.clone()));
-    } else if !wants_prompt && prompt {
-        entity_commands.remove::<Interactable>();
+    // The prompt is also what the crosshair aims with: no prompt, nothing to
+    // punch or splash. Unchanged, it is a courier like any other: its name
+    // while standing, and the crew's own casualty prompt if it goes down.
+    // Changed and standing, it is named for what it is. Changed and down, the
+    // exposed knot is the target, not the body.
+    match (op.revealed, can_act, prompt) {
+        (false, true, None) => {
+            entity_commands.insert(Interactable::new(script.impostor.name.clone()));
+        }
+        (false, _, _) => {}
+        (true, true, Some(prompt)) if prompt.label == script.lines.revealed_label => {}
+        (true, true, _) => {
+            entity_commands.insert(Interactable::new(script.lines.revealed_label.clone()));
+        }
+        (true, false, Some(_)) => {
+            entity_commands.remove::<Interactable>();
+        }
+        (true, false, None) => {}
     }
 
     // The exposed tissue, at the chest of a downed, revealed organism.
@@ -1744,181 +1775,10 @@ fn admit_to_medical(
 }
 
 // ---------------------------------------------------------------------------
-// Presentation (every peer). Greybox: primitive shapes until the P8 assets.
+// Presentation is derived from public replicated form/tissue state.
 // ---------------------------------------------------------------------------
 
-#[derive(Component)]
-struct FormVisual;
-
-/// The arm's own material, so its colour can follow the body's wear.
-#[derive(Component)]
-struct FormMaterial(Handle<StandardMaterial>);
-
-/// Pale and whole, then darker and wetter as it takes damage.
-fn arm_color(body: Option<&Body>) -> Color {
-    let worn = body.map_or(0.0, |body| {
-        (body.0.damage.total().as_f32() / chem_sim::COLLAPSE.as_f32()).clamp(0.0, 1.0)
-    });
-    let mix = |fresh: f32, spent: f32| fresh + (spent - fresh) * worn;
-    Color::srgb(mix(0.86, 0.48), mix(0.82, 0.20), mix(0.72, 0.18))
-}
-
-/// The unfolded forearm: a pale segmented limb off the shoulder. It hangs
-/// half out while changing, fully out once changed, and rears up and back
-/// for the whole of a strike's warning.
-fn dress_forms(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    forms: Query<(Entity, &ChangelingForm, Option<&Body>), Changed<ChangelingForm>>,
-    visuals: Query<(Entity, &ChildOf), With<FormVisual>>,
-) {
-    for (entity, form, body) in &forms {
-        for (visual, parent) in &visuals {
-            if parent.parent() == entity {
-                commands.entity(visual).despawn();
-            }
-        }
-        if !(form.changing || form.revealed) {
-            commands.entity(entity).remove::<FormMaterial>();
-            continue;
-        }
-        // Bodies face +Z. Pitch about X swings the arm from hanging forward
-        // to raised behind the shoulder.
-        let (length, pitch) = if form.winding {
-            (0.95, 2.2)
-        } else if form.revealed {
-            (0.95, -0.5)
-        } else {
-            (0.45, -0.3)
-        };
-        let material = materials.add(StandardMaterial {
-            base_color: arm_color(body),
-            perceptual_roughness: 0.7,
-            ..default()
-        });
-        commands
-            .entity(entity)
-            .insert(FormMaterial(material.clone()));
-        let shoulder = commands
-            .spawn((
-                FormVisual,
-                Transform::from_xyz(0.32, 0.45, 0.0).with_rotation(Quat::from_rotation_x(pitch)),
-                Visibility::Inherited,
-                ChildOf(entity),
-            ))
-            .id();
-        let segment = length / 3.0;
-        for joint in 0..3 {
-            commands.spawn((
-                Mesh3d(meshes.add(Cuboid::new(0.09, segment, 0.09))),
-                MeshMaterial3d(material.clone()),
-                Transform::from_xyz(0.0, -segment * (joint as f32 + 0.5), 0.0)
-                    .with_rotation(Quat::from_rotation_x(0.12 * joint as f32)),
-                Visibility::Inherited,
-                ChildOf(shoulder),
-            ));
-        }
-    }
-}
-
-/// Every blow that lands shows on the arm.
-fn tint_forms(
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    forms: Query<(&Body, &FormMaterial), Changed<Body>>,
-) {
-    for (body, material) in &forms {
-        if let Some(mut material) = materials.get_mut(&material.0) {
-            material.base_color = arm_color(Some(body));
-        }
-    }
-}
-
-#[derive(Component)]
-struct TissueVisual(Handle<StandardMaterial>);
-
-fn tissue_color(knot: &ChangelingTissue) -> Color {
-    match knot.state {
-        TissueState::Live => Color::srgb(0.78, 0.52, 0.52),
-        TissueState::Stiff => Color::srgb(0.66, 0.72, 0.78),
-        TissueState::Ruptured => Color::srgb(0.30, 0.18, 0.18),
-    }
-}
-
-fn dress_tissue(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    added: Query<(Entity, &ChangelingTissue), Added<ChangelingTissue>>,
-    changed: Query<(&ChangelingTissue, &Children), Changed<ChangelingTissue>>,
-    visuals: Query<&TissueVisual>,
-) {
-    for (entity, knot) in &added {
-        let material = materials.add(StandardMaterial {
-            base_color: tissue_color(knot),
-            perceptual_roughness: 0.5,
-            ..default()
-        });
-        commands.entity(entity).insert(Visibility::default());
-        commands.spawn((
-            TissueVisual(material.clone()),
-            Mesh3d(meshes.add(Sphere::new(0.16))),
-            MeshMaterial3d(material),
-            Transform::from_scale(Vec3::new(1.2, 0.7, 1.0)),
-            Visibility::Inherited,
-            ChildOf(entity),
-        ));
-    }
-    for (knot, children) in &changed {
-        for child in children.iter() {
-            if let Ok(visual) = visuals.get(child) {
-                if let Some(mut material) = materials.get_mut(&visual.0) {
-                    material.base_color = tissue_color(knot);
-                }
-            }
-        }
-    }
-}
-
-#[derive(Component)]
-struct ItemDressed;
-
-fn dress_items(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    cases: Query<Entity, (With<ContainmentCase>, Without<ItemDressed>)>,
-    scraps: Query<Entity, (With<TissueScrap>, Without<ItemDressed>)>,
-) {
-    for entity in &cases {
-        commands.entity(entity).insert(ItemDressed);
-        crate::containers::dress_item_visual(
-            &mut commands,
-            entity,
-            meshes.add(Cuboid::new(0.42, 0.22, 0.30)),
-            materials.add(StandardMaterial {
-                base_color: Color::srgb(0.62, 0.66, 0.68),
-                perceptual_roughness: 0.4,
-                ..default()
-            }),
-            "Containment case",
-        );
-    }
-    for entity in &scraps {
-        commands.entity(entity).insert(ItemDressed);
-        commands.spawn((
-            Mesh3d(meshes.add(Cuboid::new(0.22, 0.02, 0.14))),
-            MeshMaterial3d(materials.add(StandardMaterial {
-                base_color: Color::srgb(0.86, 0.80, 0.72),
-                perceptual_roughness: 0.8,
-                ..default()
-            })),
-            Transform::default(),
-            Visibility::Inherited,
-            ChildOf(entity),
-        ));
-    }
-}
+pub(crate) mod presentation;
 
 #[cfg(test)]
 mod tests;
