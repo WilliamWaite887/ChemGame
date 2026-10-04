@@ -562,6 +562,7 @@ fn phase_app(progress: AiProgress) -> App {
         .insert_resource(crate::threat::Authored(script()))
         .insert_resource(progress)
         .init_resource::<AiStation>()
+        .init_resource::<console::Sessions>()
         .init_resource::<Time>()
         .init_resource::<RadioLog>();
     app
@@ -645,6 +646,13 @@ fn the_purge_pauses_when_the_holder_walks_off_and_each_stage_brings_a_countermea
         ))
         .id();
     app.world_mut().resource_mut::<AiProgress>().purge.holder = Some(chemist);
+    let target = app
+        .world_mut()
+        .spawn(AiDevice::idle(CORE, DeviceRole::Core))
+        .id();
+    app.world_mut()
+        .resource_mut::<console::Sessions>()
+        .begin(ClientId::Server, chemist, target);
     let step = |app: &mut App, frames: usize| {
         for _ in 0..frames {
             app.world_mut()
@@ -889,6 +897,7 @@ fn saves_from_earlier_ai_prototypes_still_load() {
     assert_eq!(loaded.fixtures.len(), 1);
     assert!(!loaded.fixtures[0].orphaned);
     assert_eq!(loaded.phase, AiPhase::Drift);
+    assert_eq!(loaded.drift_total, 0.0);
 }
 
 #[test]
@@ -920,6 +929,8 @@ fn every_scheduled_system_has_disjoint_access() {
         initialize,
         console::open,
         console::act,
+        console::close,
+        console::refresh,
         purge::intake,
         purge::pulses,
         receive_strikes,
@@ -1048,10 +1059,22 @@ fn each_terminal_offers_its_own_readout_and_only_the_lab_gives_advisories() {
         })
         .unwrap();
     use AiConsoleChoice::*;
-    assert_eq!(menus[0], vec![Status, Advisory], "lab");
-    assert_eq!(menus[1], vec![Status, Department], "medical");
-    assert_eq!(menus[2], vec![Status, Department], "bridge");
-    assert_eq!(menus[3], vec![Status], "core");
+    assert_eq!(
+        menus[0],
+        vec![Status, Advisory, Role, Request, History],
+        "lab"
+    );
+    assert_eq!(
+        menus[1],
+        vec![Status, Department, Role, Request, History],
+        "medical"
+    );
+    assert_eq!(
+        menus[2],
+        vec![Status, Department, Role, Request, History],
+        "bridge"
+    );
+    assert_eq!(menus[3], vec![Status, Role, Request, History], "core");
 }
 
 #[test]
@@ -1062,6 +1085,7 @@ fn training_terminal_uses_real_interaction_and_only_normal_services() {
         .add_message::<FromClient<crate::interaction::InteractRequested>>()
         .add_message::<FromClient<AiConsoleAction>>()
         .add_message::<ToClients<AiConsoleOpened>>()
+        .add_message::<ToClients<AiConsoleUpdated>>()
         .add_systems(
             Update,
             (training_terminal, console::open, console::act).chain(),
@@ -1128,16 +1152,21 @@ fn training_terminal_uses_real_interaction_and_only_normal_services() {
     for choice in [AiConsoleChoice::Status, AiConsoleChoice::Advisory] {
         app.world_mut().write_message(FromClient {
             client_id: client,
-            message: AiConsoleAction { target, choice },
+            message: AiConsoleAction {
+                target,
+                choice,
+                session: opened.session,
+            },
         });
         app.update();
         let reply = app
             .world_mut()
-            .resource_mut::<Messages<ToClients<AiConsoleOpened>>>()
+            .resource_mut::<Messages<ToClients<AiConsoleUpdated>>>()
             .drain()
             .last()
             .unwrap()
-            .message;
+            .message
+            .0;
         assert!(reply.text.contains(if choice == AiConsoleChoice::Advisory {
             "Practice advisory:"
         } else {
@@ -1154,6 +1183,824 @@ fn training_terminal_uses_real_interaction_and_only_normal_services() {
         app.world_mut()
             .query::<&AiDevice>()
             .iter(app.world())
+            .count(),
+        1
+    );
+}
+
+// Character, authority sessions and production action paths.
+fn console_app(progress: AiProgress) -> (App, Entity, Entity) {
+    let mut app = phase_app(progress);
+    let db = chem();
+    app.insert_resource(crate::knowledge::Knowledge::new(&db))
+        .insert_resource(db)
+        .add_message::<FromClient<crate::interaction::InteractRequested>>()
+        .add_message::<FromClient<AiConsoleAction>>()
+        .add_message::<FromClient<AiConsoleClosed>>()
+        .add_message::<ToClients<AiConsoleOpened>>()
+        .add_message::<ToClients<AiConsoleUpdated>>()
+        .add_message::<ToClients<HazardFelt>>()
+        .add_systems(
+            Update,
+            (
+                console::close,
+                console::open,
+                console::act,
+                purge::tick,
+                console::refresh,
+            )
+                .chain(),
+        );
+    let at = map_spots().get(CORE).unwrap();
+    let target = app
+        .world_mut()
+        .spawn((AiDevice::idle(CORE, DeviceRole::Core), at))
+        .id();
+    let player = app
+        .world_mut()
+        .spawn((
+            Chemist {
+                client: ClientId::Server,
+            },
+            Body::default(),
+            Transform::from_translation(at.translation + Vec3::Z * 1.6),
+        ))
+        .id();
+    (app, target, player)
+}
+
+fn open_session(app: &mut App, target: Entity, client: ClientId) -> u64 {
+    app.world_mut().write_message(FromClient {
+        client_id: client,
+        message: crate::interaction::InteractRequested { target },
+    });
+    app.update();
+    app.world_mut()
+        .resource_mut::<Messages<ToClients<AiConsoleOpened>>>()
+        .drain()
+        .last()
+        .unwrap()
+        .message
+        .session
+}
+
+fn console_action(
+    app: &mut App,
+    target: Entity,
+    client: ClientId,
+    session: u64,
+    choice: AiConsoleChoice,
+) -> Option<AiConsoleOpened> {
+    app.world_mut()
+        .resource_mut::<Messages<ToClients<AiConsoleUpdated>>>()
+        .clear();
+    app.world_mut().write_message(FromClient {
+        client_id: client,
+        message: AiConsoleAction {
+            target,
+            choice,
+            session,
+        },
+    });
+    app.update();
+    app.world_mut()
+        .resource_mut::<Messages<ToClients<AiConsoleUpdated>>>()
+        .drain()
+        .last()
+        .map(|reply| reply.message.0)
+}
+
+#[test]
+fn questions_are_authoritative_safe_and_shared_across_chemists() {
+    let (mut app, target, player) = console_app(AiProgress::default());
+    let session = open_session(&mut app, target, ClientId::Server);
+    let trust = app.world().resource::<AiStation>().trust;
+    let before = app.world().resource::<AiProgress>().clone();
+    let first = console_action(
+        &mut app,
+        target,
+        ClientId::Server,
+        session,
+        AiConsoleChoice::Role,
+    )
+    .unwrap();
+    let second = console_action(
+        &mut app,
+        target,
+        ClientId::Server,
+        session,
+        AiConsoleChoice::Role,
+    )
+    .unwrap();
+    assert_ne!(first.text, second.text);
+    for text in [&first.text, &second.text] {
+        for spoiler in ["transfer", "purge", "expansion", "core enclosure"] {
+            assert!(!text.contains(spoiler), "{text}");
+        }
+    }
+    assert_eq!(app.world().resource::<AiStation>().trust, trust);
+    assert_eq!(app.world().resource::<AiProgress>(), &before);
+    assert!(console_action(
+        &mut app,
+        target,
+        ClientId::Server,
+        session + 1,
+        AiConsoleChoice::Role
+    )
+    .is_none());
+    app.world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation += Vec3::X * 10.0;
+    assert!(console_action(
+        &mut app,
+        target,
+        ClientId::Server,
+        session,
+        AiConsoleChoice::Role
+    )
+    .is_none());
+
+    let guest = ClientId::Client(app.world_mut().spawn_empty().id());
+    let at = map_spots().get(CORE).unwrap().translation;
+    app.world_mut().spawn((
+        Chemist { client: guest },
+        Body::default(),
+        Transform::from_translation(at + Vec3::Z * 1.6),
+    ));
+    app.world_mut()
+        .resource_mut::<AiStation>()
+        .memory
+        .upkeep_filled = 2;
+    let guest_session = open_session(&mut app, target, guest);
+    let history = console_action(
+        &mut app,
+        target,
+        guest,
+        guest_session,
+        AiConsoleChoice::History,
+    )
+    .unwrap();
+    assert!(
+        history.text.contains("maintenance") || history.text.contains("hardware"),
+        "{}",
+        history.text
+    );
+    assert_eq!(app.world().resource::<AiStation>().memory.upkeep_filled, 2);
+    let radio = app.world().resource::<RadioLog>();
+    assert_eq!(
+        radio
+            .entries
+            .iter()
+            .filter(|entry| entry.priority == crate::radio::RadioPriority::Ambient)
+            .count(),
+        1,
+        "terminal visits share the ambient cooldown"
+    );
+}
+
+#[test]
+fn purge_sessions_release_on_close_collapse_disconnect_and_target_removal() {
+    for reason in ["close", "collapse", "disconnect", "target"] {
+        let mut progress = rogue_progress(&ai_campaign());
+        progress.access = Access::Authorized;
+        let (mut app, target, player) = console_app(progress);
+        let session = open_session(&mut app, target, ClientId::Server);
+        console_action(
+            &mut app,
+            target,
+            ClientId::Server,
+            session,
+            AiConsoleChoice::BeginPurge,
+        )
+        .unwrap();
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(250));
+        app.update();
+        let held = app.world().resource::<AiProgress>().purge.hold;
+        assert!(held > 0.0);
+        match reason {
+            "close" => {
+                app.world_mut().write_message(FromClient {
+                    client_id: ClientId::Server,
+                    message: AiConsoleClosed { target, session },
+                });
+            }
+            "collapse" => app.world_mut().get_mut::<Body>(player).unwrap().0.collapsed = true,
+            "disconnect" => {
+                app.world_mut().entity_mut(player).remove::<Chemist>();
+            }
+            _ => {
+                app.world_mut().despawn(target);
+            }
+        }
+        app.update();
+        let progress = app.world().resource::<AiProgress>();
+        assert_eq!(progress.purge.holder, None, "{reason}");
+        assert_eq!(progress.purge.hold, held, "{reason}");
+        assert!(
+            app.world()
+                .resource::<console::Sessions>()
+                .active
+                .is_empty(),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn co_op_purge_requires_release_before_another_chemist_takes_over() {
+    let mut progress = rogue_progress(&ai_campaign());
+    progress.access = Access::Authorized;
+    let (mut app, target, host) = console_app(progress);
+    let host_session = open_session(&mut app, target, ClientId::Server);
+    let client = ClientId::Client(app.world_mut().spawn_empty().id());
+    let at = map_spots().get(CORE).unwrap().translation;
+    let guest = app
+        .world_mut()
+        .spawn((
+            Chemist { client },
+            Body::default(),
+            Transform::from_translation(at + Vec3::Z * 1.6),
+        ))
+        .id();
+    let guest_session = open_session(&mut app, target, client);
+    console_action(
+        &mut app,
+        target,
+        ClientId::Server,
+        host_session,
+        AiConsoleChoice::BeginPurge,
+    )
+    .unwrap();
+    let refused = console_action(
+        &mut app,
+        target,
+        client,
+        guest_session,
+        AiConsoleChoice::HoldPurge,
+    )
+    .unwrap();
+    assert!(refused.text.contains("Another chemist"));
+    assert!(refused.text.contains("RUNNING"));
+    assert_eq!(
+        app.world().resource::<AiProgress>().purge.holder,
+        Some(host)
+    );
+    // Another client cannot close the host's session, even with its token.
+    app.world_mut().write_message(FromClient {
+        client_id: client,
+        message: AiConsoleClosed {
+            target,
+            session: host_session,
+        },
+    });
+    app.update();
+    assert_eq!(
+        app.world().resource::<AiProgress>().purge.holder,
+        Some(host)
+    );
+    app.world_mut().write_message(FromClient {
+        client_id: ClientId::Server,
+        message: AiConsoleClosed {
+            target,
+            session: host_session,
+        },
+    });
+    app.update();
+    let paused = app
+        .world_mut()
+        .resource_mut::<Messages<ToClients<AiConsoleUpdated>>>()
+        .drain()
+        .filter(
+            |reply| matches!(reply.targets, SendTargets::Single(recipient) if recipient == client),
+        )
+        .last()
+        .unwrap()
+        .message
+        .0;
+    assert!(paused.text.contains("PAUSED") && paused.text.contains("Progress retained"));
+    console_action(
+        &mut app,
+        target,
+        client,
+        guest_session,
+        AiConsoleChoice::HoldPurge,
+    )
+    .unwrap();
+    assert_eq!(
+        app.world().resource::<AiProgress>().purge.holder,
+        Some(guest)
+    );
+    assert!(console_action(
+        &mut app,
+        target,
+        ClientId::Server,
+        host_session,
+        AiConsoleChoice::HoldPurge
+    )
+    .is_none());
+}
+
+#[test]
+fn purge_refreshes_current_stage_and_outcomes_without_replaying_character_lines() {
+    let mut progress = rogue_progress(&ai_campaign());
+    progress.access = Access::Authorized;
+    let (mut app, target, _) = console_app(progress);
+    let session = open_session(&mut app, target, ClientId::Server);
+    console_action(
+        &mut app,
+        target,
+        ClientId::Server,
+        session,
+        AiConsoleChoice::BeginPurge,
+    )
+    .unwrap();
+    for _ in 0..40 {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(250));
+        app.update();
+    }
+    let replies: Vec<_> = app
+        .world_mut()
+        .resource_mut::<Messages<ToClients<AiConsoleUpdated>>>()
+        .drain()
+        .collect();
+    assert!(replies
+        .iter()
+        .any(|r| r.message.0.text.contains("THERMAL LIMIT")));
+    let radio = app.world().resource::<RadioLog>();
+    assert_eq!(
+        radio
+            .entries
+            .iter()
+            .filter(|e| e.text.contains("THERMAL LIMIT"))
+            .count(),
+        1
+    );
+    app.world_mut().resource_mut::<AiProgress>().purge.counter = Countermeasure::Choice;
+    app.update();
+    let choice = app
+        .world_mut()
+        .resource_mut::<Messages<ToClients<AiConsoleUpdated>>>()
+        .drain()
+        .last()
+        .unwrap()
+        .message
+        .0;
+    assert!(choice.text.contains("15 minutes") && choice.text.contains("may recur sooner"));
+    app.world_mut()
+        .resource_mut::<AiStation>()
+        .memory
+        .upkeep_filled = 3;
+    let restored = console_action(
+        &mut app,
+        target,
+        ClientId::Server,
+        session,
+        AiConsoleChoice::Restore,
+    )
+    .unwrap();
+    assert!(restored.text.contains("instance") || restored.text.contains("kept my records"));
+    assert_eq!(app.world().resource::<AiStation>().memory.upkeep_filled, 3);
+    assert_eq!(app.world().resource::<AiStation>().memory.restorations, 1);
+    assert!(!restored
+        .actions
+        .iter()
+        .any(|(action, _)| *action == AiConsoleChoice::Transfer));
+}
+
+#[test]
+fn routine_requests_wait_for_producible_reagents_without_trust_penalties() {
+    let mut authored = script();
+    authored
+        .requests
+        .online
+        .retain(|request| request.reagent == "cryostylane");
+    let db = chem();
+    let mut app = phase_app(AiProgress::default());
+    app.insert_resource(crate::threat::Authored(authored))
+        .insert_resource(crate::knowledge::Knowledge::new(&db))
+        .insert_resource(db)
+        .add_systems(Update, station::tick);
+    app.world_mut().resource_mut::<AiStation>().request_in = Some(0.0);
+    let trust = app.world().resource::<AiStation>().trust;
+    app.update();
+    assert!(app.world().resource::<AiStation>().request.is_none());
+    assert_eq!(app.world().resource::<AiStation>().trust, trust);
+    assert_eq!(app.world().resource::<AiStation>().request_in, Some(30.0));
+    let db = chem();
+    app.world_mut()
+        .resource_mut::<crate::knowledge::Knowledge>()
+        .unlock_all(&db);
+    app.world_mut().resource_mut::<AiStation>().request_in = Some(0.0);
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<AiStation>()
+            .request
+            .as_ref()
+            .unwrap()
+            .reagent,
+        "cryostylane"
+    );
+    app.world_mut()
+        .resource_mut::<AiStation>()
+        .request
+        .as_mut()
+        .unwrap()
+        .left = 0.0;
+    app.update();
+    assert!(app
+        .world()
+        .resource::<RadioLog>()
+        .entries
+        .iter()
+        .any(|line| line.text.contains("request lapsed") && line.text.contains("crew assistance")));
+}
+
+#[test]
+fn memory_and_line_rotation_survive_restore_reload_and_reset_cleanly() {
+    let script = script();
+    let mut station = AiStation::default();
+    station.memory.upkeep_filled = 3;
+    station.memory.odd_filled = 1;
+    station.memory.last_bargain_kept = Some(false);
+    let first = station
+        .say(&script, dialogue::Phase::Online, dialogue::Event::History)
+        .unwrap();
+    let saved = ron::to_string(&station).unwrap();
+    let mut reloaded: AiStation = ron::from_str(&saved).unwrap();
+    assert_ne!(
+        reloaded
+            .say(&script, dialogue::Phase::Online, dialogue::Event::History)
+            .unwrap(),
+        first
+    );
+    reloaded.after_purge(&script, AiEnding::Restored);
+    assert_eq!(reloaded.memory.upkeep_filled, 3);
+    assert_eq!(reloaded.memory.restorations, 1);
+    reloaded.after_purge(&script, AiEnding::Wiped);
+    assert_eq!(reloaded.memory, dialogue::Memory::default());
+    let fresh = reloaded
+        .say(&script, dialogue::Phase::Online, dialogue::Event::History)
+        .unwrap();
+    assert!(fresh.to_lowercase().contains("no completed"));
+    reloaded.memory.upkeep_filled = 4;
+    reloaded.after_loss(&script);
+    assert_eq!(reloaded.memory, dialogue::Memory::default());
+    let old: AiStation = ron::from_str("(trust:0.5)").unwrap();
+    assert_eq!(old.memory, dialogue::Memory::default());
+}
+
+#[test]
+fn authored_dialogue_has_alternatives_and_safe_ordinary_role_answers() {
+    let script = script();
+    for line in &script.dialogue {
+        assert!(!line.text.trim().is_empty());
+        let alternatives = script
+            .dialogue
+            .iter()
+            .filter(|other| {
+                other.event == line.event
+                    && other.phase == line.phase
+                    && other.trust == line.trust
+                    && other.recall == line.recall
+            })
+            .count();
+        assert!(alternatives >= 2, "{:?} needs alternatives", line.event);
+    }
+    assert!(!script.lines.greeting.contains("nominal"));
+}
+
+#[test]
+fn voice_progression_survives_reload_and_does_not_reverse_with_trust() {
+    let script = script();
+    let mut station = AiStation::default();
+    let mut progress = AiProgress {
+        campaign: Some(crate::arc::CampaignId(99)),
+        drift_total: 300.0,
+        drift_left: 300.0,
+        ..default()
+    };
+    for (left, expected) in [
+        (300.0, dialogue::Phase::DriftEarly),
+        (200.0, dialogue::Phase::Drift),
+        (100.0, dialogue::Phase::DriftLate),
+    ] {
+        progress.drift_left = left;
+        for trust in [0.0, 1.0] {
+            station.trust = trust;
+            assert_eq!(dialogue::Phase::of(&progress, &script, &station), expected);
+        }
+        let saved = ron::to_string(&progress).unwrap();
+        let loaded: AiProgress = ron::from_str(&saved).unwrap();
+        assert_eq!(dialogue::Phase::of(&loaded, &script, &station), expected);
+    }
+    progress.phase = AiPhase::Rogue;
+    assert_eq!(
+        dialogue::Phase::of(&progress, &script, &station),
+        dialogue::Phase::Hostile
+    );
+    progress.isolated = true;
+    assert_eq!(
+        dialogue::Phase::of(&progress, &script, &station),
+        dialogue::Phase::Online
+    );
+    // Older saves infer the duration from existing trust/relapse tuning.
+    progress.isolated = false;
+    progress.phase = AiPhase::Drift;
+    progress.drift_total = 0.0;
+    progress.drift_left = script.drift_at(&station);
+    assert_eq!(
+        dialogue::Phase::of(&progress, &script, &station),
+        dialogue::Phase::DriftEarly
+    );
+}
+
+#[test]
+fn normal_voice_is_mechanical_even_with_trust_and_retained_relationships() {
+    use dialogue::{Event, Phase};
+    let script = script();
+    let mut station = AiStation::default();
+    station.trust = 1.0;
+    station.memory.upkeep_filled = 3;
+    station.memory.odd_filled = 1;
+    station.memory.last_bargain_kept = Some(false);
+    station.memory.restorations = 1;
+    for event in [
+        Event::Role,
+        Event::Request,
+        Event::NoRequest,
+        Event::History,
+        Event::Ambient,
+        Event::UpkeepFilled,
+        Event::OddFilled,
+        Event::Missed,
+        Event::Restored,
+        Event::Wiped,
+        Event::Reset,
+    ] {
+        for _ in 0..2 {
+            let text = station.say(&script, Phase::Online, event).unwrap();
+            for personal in ["I ", "I'm", "I've", "my ", "Thank you", "prefer"] {
+                assert!(!text.contains(personal), "{event:?}: {text}");
+            }
+        }
+    }
+    for phase in [
+        Phase::Online,
+        Phase::DriftEarly,
+        Phase::Drift,
+        Phase::DriftLate,
+    ] {
+        let answer = station.say(&script, phase, Event::Role).unwrap();
+        for spoiler in ["command transfer", "purge", "wipe", "thermite", "EMP"] {
+            assert!(!answer.contains(spoiler), "{answer}");
+        }
+    }
+    let middle = station.say(&script, Phase::Drift, Event::Role).unwrap();
+    assert!(middle.starts_with("I "));
+    let late = station.say(&script, Phase::DriftLate, Event::Role).unwrap();
+    assert!(late.contains("I'm") || late.contains("you'd"));
+    // Phase overrides take precedence over the clinical high-trust variant.
+    let delivery = station
+        .say(&script, Phase::DriftLate, Event::UpkeepFilled)
+        .unwrap();
+    assert!(delivery.contains("Thank you") || delivery.contains("appreciate"));
+    // The same authored wording can appear in adjacent voice stages. Changing
+    // stage must still avoid echoing the last response verbatim.
+    let late = station
+        .say(&script, Phase::DriftLate, Event::OddFilled)
+        .unwrap();
+    let hostile = station
+        .say(&script, Phase::Hostile, Event::OddFilled)
+        .unwrap();
+    assert_ne!(late, hostile);
+}
+
+#[test]
+fn real_intake_records_completed_upkeep_odd_requests_and_bargain_outcomes_once() {
+    use crate::body::ApplyHeldRequested;
+    use crate::containers::{CarrySlot, Container, ContainerKind, Hand, InventorySlot};
+    let (mut app, target, player) = console_app(AiProgress::default());
+    app.add_message::<FromClient<ApplyHeldRequested>>()
+        .add_message::<crate::machines::ReactionsFired>()
+        .add_systems(
+            Update,
+            purge::intake.after(console::act).before(purge::tick),
+        );
+    let dose = ContainerKind::Beaker.application_dose();
+    let mut beaker = Container::new(ContainerKind::Beaker);
+    let db = chem();
+    assert_eq!(
+        beaker
+            .solution
+            .add(db.reagents.id_of("silicon").unwrap(), dose * 2),
+        chem_sim::Units::ZERO
+    );
+    let item = app
+        .world_mut()
+        .spawn((
+            beaker,
+            InventorySlot {
+                owner: player,
+                slot: CarrySlot::Hand(Hand::Right),
+            },
+        ))
+        .id();
+    app.world_mut().resource_mut::<AiStation>().request = Some(station::StationRequest {
+        reagent: "silicon".into(),
+        units: (dose * 2).as_f32(),
+        delivered: 0.0,
+        reason: "Logic boards".into(),
+        left: 60.0,
+        odd: false,
+    });
+    let pour = |app: &mut App| {
+        app.world_mut().write_message(FromClient {
+            client_id: ClientId::Server,
+            message: ApplyHeldRequested {
+                target: Some(target),
+                hand: Hand::Right,
+                point: None,
+            },
+        });
+        app.update();
+    };
+    pour(&mut app);
+    assert_eq!(
+        app.world().resource::<AiStation>().memory.upkeep_filled,
+        0,
+        "partial delivery"
+    );
+    pour(&mut app);
+    assert_eq!(app.world().resource::<AiStation>().memory.upkeep_filled, 1);
+    let trust = app.world().resource::<AiStation>().trust;
+    pour(&mut app);
+    assert_eq!(app.world().resource::<AiStation>().trust, trust);
+    assert_eq!(app.world().resource::<AiStation>().memory.upkeep_filled, 1);
+    assert_eq!(
+        app.world()
+            .resource::<RadioLog>()
+            .entries
+            .iter()
+            .filter(|line| line.text.contains("Maintenance request filled"))
+            .count(),
+        1
+    );
+
+    let mut progress = rogue_progress(&ai_campaign());
+    progress.phase = AiPhase::Drift;
+    app.insert_resource(progress);
+    assert_eq!(
+        app.world_mut()
+            .get_mut::<Container>(item)
+            .unwrap()
+            .solution
+            .add(db.reagents.id_of("chlorine").unwrap(), dose),
+        chem_sim::Units::ZERO
+    );
+    app.world_mut().resource_mut::<AiStation>().request = Some(station::StationRequest {
+        reagent: "chlorine".into(),
+        units: dose.as_f32(),
+        delivered: 0.0,
+        reason: "Conditioning".into(),
+        left: 60.0,
+        odd: true,
+    });
+    pour(&mut app);
+    assert_eq!(app.world().resource::<AiStation>().memory.odd_filled, 1);
+    assert_eq!(app.world().resource::<AiProgress>().fed, 1);
+    assert_eq!(app.world().resource::<AiStation>().trust, trust);
+
+    for honest in [true, false] {
+        let mut progress = rogue_progress(&ai_campaign());
+        progress.bargain = Some(Bargain {
+            reagent: "silicon".into(),
+            units: dose.as_f32(),
+            department: crate::orders::Department::Medical,
+            honest,
+            left: 60.0,
+        });
+        app.insert_resource(progress);
+        assert_eq!(
+            app.world_mut()
+                .get_mut::<Container>(item)
+                .unwrap()
+                .solution
+                .add(db.reagents.id_of("silicon").unwrap(), dose),
+            chem_sim::Units::ZERO
+        );
+        pour(&mut app);
+        assert_eq!(
+            app.world().resource::<AiStation>().memory.last_bargain_kept,
+            Some(honest)
+        );
+        assert_eq!(
+            !app.world().resource::<AiProgress>().ceasefires.is_empty(),
+            honest
+        );
+        assert_eq!(
+            app.world().resource::<AiProgress>().sync_left,
+            600.0 - script().bargain_sync_cost
+        );
+        pour(&mut app);
+        assert_eq!(
+            app.world().resource::<AiProgress>().sync_left,
+            600.0 - script().bargain_sync_cost,
+            "empty repeat does not complete a second bargain"
+        );
+    }
+}
+
+#[test]
+fn forced_access_and_isolation_react_only_to_successful_actions() {
+    use crate::body::ApplyHeldRequested;
+    use crate::containers::{CarrySlot, Container, ContainerKind, Hand, InventorySlot};
+    let (mut app, target, player) = console_app(rogue_progress(&ai_campaign()));
+    app.add_message::<FromClient<ApplyHeldRequested>>()
+        .add_message::<crate::machines::ReactionsFired>()
+        .add_systems(
+            Update,
+            purge::intake.after(console::act).before(purge::tick),
+        );
+    let db = chem();
+    let mut beaker = Container::new(ContainerKind::Beaker);
+    assert_eq!(
+        beaker.solution.add(
+            db.reagents.id_of("thermite").unwrap(),
+            ContainerKind::Beaker.application_dose() * 2
+        ),
+        chem_sim::Units::ZERO
+    );
+    app.world_mut().spawn((
+        beaker,
+        InventorySlot {
+            owner: player,
+            slot: CarrySlot::Hand(Hand::Right),
+        },
+    ));
+    for _ in 0..2 {
+        app.world_mut().write_message(FromClient {
+            client_id: ClientId::Server,
+            message: ApplyHeldRequested {
+                target: Some(target),
+                hand: Hand::Right,
+                point: None,
+            },
+        });
+        app.update();
+    }
+    assert_eq!(app.world().resource::<AiProgress>().access, Access::Forced);
+    assert_eq!(
+        app.world()
+            .resource::<RadioLog>()
+            .entries
+            .iter()
+            .filter(|line| line.text.contains("thermite burns"))
+            .count(),
+        1
+    );
+    let spot = "ai.terminal.medical";
+    let at = map_spots().get(spot).unwrap();
+    let terminal = app
+        .world_mut()
+        .spawn((AiDevice::idle(spot, DeviceRole::Terminal), at))
+        .id();
+    app.world_mut()
+        .resource_mut::<AiProgress>()
+        .fixtures
+        .push(RogueFixture::seized(spot, 0));
+    app.world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation = at.translation + at.rotation * Vec3::Z;
+    let session = open_session(&mut app, terminal, ClientId::Server);
+    console_action(
+        &mut app,
+        terminal,
+        ClientId::Server,
+        session,
+        AiConsoleChoice::Isolate,
+    )
+    .unwrap();
+    console_action(
+        &mut app,
+        terminal,
+        ClientId::Server,
+        session,
+        AiConsoleChoice::Isolate,
+    )
+    .unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<RadioLog>()
+            .entries
+            .iter()
+            .filter(|line| line.text.contains("isolation detected"))
             .count(),
         1
     );

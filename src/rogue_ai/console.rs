@@ -37,8 +37,10 @@ pub enum AiConsoleChoice {
     HoldPurge,
     Wipe,
     Restore,
-    /// The chemist left the console; stop refreshing it at them.
-    LogOff,
+    Role,
+    Request,
+    History,
+    Transfer,
 }
 
 /// A chemist pressed a console button.
@@ -47,6 +49,7 @@ pub struct AiConsoleAction {
     #[entities]
     pub target: Entity,
     pub choice: AiConsoleChoice,
+    pub session: u64,
 }
 
 /// The console as one chemist sees it now. Sent only to them.
@@ -57,6 +60,173 @@ pub struct AiConsoleOpened {
     pub title: String,
     pub text: String,
     pub actions: Vec<(AiConsoleChoice, String)>,
+    pub session: u64,
+}
+
+/// Refreshes an existing session; never requests that a client open a panel.
+#[derive(Message, Clone, Debug, Serialize, Deserialize)]
+pub struct AiConsoleUpdated(pub AiConsoleOpened);
+
+impl MapEntities for AiConsoleUpdated {
+    fn map_entities<M: bevy::ecs::entity::EntityMapper>(&mut self, mapper: &mut M) {
+        self.0.map_entities(mapper);
+    }
+}
+
+#[derive(Message, Clone, Serialize, Deserialize, MapEntities)]
+pub struct AiConsoleClosed {
+    #[entities]
+    pub target: Entity,
+    pub session: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct Session {
+    pub client: ClientId,
+    pub player: Entity,
+    pub target: Entity,
+    pub id: u64,
+    refresh_in: f32,
+    last_text: String,
+    answer: Option<String>,
+    state: Option<ScreenState>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ScreenState {
+    phase: AiPhase,
+    isolated: bool,
+    access: Access,
+    stage: u8,
+    counter: Countermeasure,
+    holder: Option<Entity>,
+}
+
+/// Ephemeral: loading a career never restores an operator or open panel.
+#[derive(Resource, Default)]
+pub(super) struct Sessions {
+    next: u64,
+    pub active: Vec<Session>,
+}
+
+impl Sessions {
+    pub(super) fn begin(&mut self, client: ClientId, player: Entity, target: Entity) -> u64 {
+        self.active.retain(|s| s.client != client);
+        self.next = self.next.saturating_add(1);
+        self.active.push(Session {
+            client,
+            player,
+            target,
+            id: self.next,
+            refresh_in: 0.0,
+            last_text: String::new(),
+            answer: None,
+            state: None,
+        });
+        self.next
+    }
+}
+
+fn screen_state(progress: &AiProgress) -> ScreenState {
+    ScreenState {
+        phase: progress.phase,
+        isolated: progress.isolated,
+        access: progress.access,
+        stage: progress.purge.stage,
+        counter: progress.purge.counter,
+        holder: progress.purge.holder,
+    }
+}
+
+pub(super) fn close(
+    mut requests: MessageReader<FromClient<AiConsoleClosed>>,
+    mut sessions: ResMut<Sessions>,
+    mut progress: ResMut<AiProgress>,
+) {
+    for request in requests.read() {
+        sessions.active.retain(|s| {
+            let closing = s.client == request.client_id
+                && s.target == request.target
+                && s.id == request.session;
+            if closing && progress.purge.holder == Some(s.player) {
+                progress.purge.holder = None;
+            }
+            !closing
+        });
+    }
+}
+
+pub(super) fn reset_sessions(mut sessions: ResMut<Sessions>) {
+    // Keep the monotonic counter so late packets cannot match a later session.
+    sessions.active.clear();
+}
+
+/// Validates every session, then refreshes purge displays after authority state
+/// has advanced. Character selection is never run by display refreshes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn refresh(
+    time: Res<Time>,
+    world: ConsoleWorld,
+    actors: Actors,
+    mut sessions: ResMut<Sessions>,
+    mut progress: ResMut<AiProgress>,
+    station: Res<AiStation>,
+    devices: Query<(&AiDevice, &Transform)>,
+    mut replies: MessageWriter<ToClients<AiConsoleUpdated>>,
+) {
+    let dt = time.delta_secs().clamp(0.0, 0.25);
+    sessions.active.retain_mut(|session| {
+        let valid = devices.get(session.target).ok().filter(|(_, at)| {
+            actors.reach(session.client, session.target, at.translation) == Some(session.player)
+        });
+        let Some((device, _)) = valid else {
+            if progress.purge.holder == Some(session.player) {
+                progress.purge.holder = None;
+            }
+            return false;
+        };
+        let state = screen_state(&progress);
+        let changed = session.state != Some(state);
+        if changed {
+            // A previous answer belongs to its previous operating state. In
+            // particular a wiped instance must not display its old ambitions.
+            session.answer = None;
+        }
+        if !changed
+            && !matches!(
+                mode(&world, &progress),
+                Mode::Rogue | Mode::Purge | Mode::Lockdown
+            )
+        {
+            return true;
+        }
+        session.refresh_in -= dt;
+        if !changed && session.refresh_in > 0.0 {
+            return true;
+        }
+        let mut screen = view(
+            &world,
+            &progress,
+            &station,
+            session.target,
+            device,
+            session.answer.clone(),
+        );
+        screen.session = session.id;
+        // Stage/counter changes bypass the periodic cadence.
+        if changed || session.refresh_in <= 0.0 {
+            session.refresh_in = 1.0;
+            session.state = Some(state);
+            if session.last_text != screen.text {
+                session.last_text = screen.text.clone();
+                replies.write(ToClients {
+                    targets: SendTargets::Single(session.client),
+                    message: AiConsoleUpdated(screen),
+                });
+            }
+        }
+        true
+    });
 }
 
 /// Whether `request_client` can work the fixture `device` at `target`: in
@@ -502,14 +672,19 @@ pub(super) fn view(
                 Countermeasure::None => {
                     let stage = (purge.stage + 1).to_string();
                     let held = (purge.hold / script.purge.hold_seconds.max(0.1) * 100.0).min(100.0);
-                    text.push(fill(&lines.purge_hold, &[("stage", &stage)]));
+                    let state = if purge.holder.is_some() {
+                        &lines.purge_hold
+                    } else {
+                        &lines.purge_paused
+                    };
+                    text.push(fill(state, &[("stage", &stage)]));
                     text.push(format!("Stage progress: {held:.0}%"));
                     actions.push((AiConsoleChoice::HoldPurge, "Run purge stage".into()));
                 }
                 Countermeasure::Thermal { .. } => text.push(lines.purge_thermal.clone()),
                 Countermeasure::Shield => text.push(lines.purge_shield.clone()),
                 Countermeasure::Choice => {
-                    text.push(lines.purge_choice.clone());
+                    text.push(script.choice_line());
                     actions.push((AiConsoleChoice::Wipe, "WIPE".into()));
                     actions.push((AiConsoleChoice::Restore, "RESTORE".into()));
                 }
@@ -522,11 +697,22 @@ pub(super) fn view(
         text.push(String::new());
         text.push(result);
     }
+    if !training(world) && !matches!(mode(world, progress), Mode::Lockdown) {
+        actions.extend([
+            (AiConsoleChoice::Role, "What is your role?".into()),
+            (AiConsoleChoice::Request, "Why this request?".into()),
+            (AiConsoleChoice::History, "What do you remember?".into()),
+        ]);
+        if matches!(mode(world, progress), Mode::Rogue | Mode::Purge) {
+            actions.push((AiConsoleChoice::Transfer, "Why transfer command?".into()));
+        }
+    }
     AiConsoleOpened {
         target,
         title,
         text: text.join("\n"),
         actions,
+        session: 0,
     }
 }
 
@@ -559,7 +745,8 @@ pub(super) fn open(
     world: ConsoleWorld,
     actors: Actors,
     mut progress: ResMut<AiProgress>,
-    station: Res<AiStation>,
+    mut station: ResMut<AiStation>,
+    mut sessions: ResMut<Sessions>,
     devices: Query<(&AiDevice, &Transform)>,
     mut replies: MessageWriter<ToClients<AiConsoleOpened>>,
     mut radio: ResMut<RadioLog>,
@@ -569,13 +756,18 @@ pub(super) fn open(
         let Ok((device, at)) = devices.get(request.target) else {
             continue;
         };
-        if actors
-            .reach(request.client_id, request.target, at.translation)
-            .is_none()
-        {
+        let Some(player) = actors.reach(request.client_id, request.target, at.translation) else {
             continue;
-        }
+        };
         if device.role.has_console() {
+            if sessions
+                .active
+                .iter()
+                .any(|s| s.client == request.client_id && progress.purge.holder == Some(s.player))
+            {
+                progress.purge.holder = None;
+            }
+            let session = sessions.begin(request.client_id, player, request.target);
             if !training(&world) {
                 progress.consoles_opened = progress.consoles_opened.saturating_add(1);
             }
@@ -593,9 +785,39 @@ pub(super) fn open(
                     }
                 }
             }
+            if !training(&world) && station.ambient_in <= 0.0 {
+                let phase = if mode(&world, &progress) == Mode::Online {
+                    dialogue::Phase::Online
+                } else {
+                    dialogue::Phase::of(&progress, &world.script, &station)
+                };
+                if let Some(line) = station.say(&world.script, phase, dialogue::Event::Ambient) {
+                    station.ambient_in = 90.0;
+                    radio.push(ops_line(&world.script, line).ambient());
+                }
+            }
+            let mut screen = view(
+                &world,
+                &progress,
+                &station,
+                request.target,
+                device,
+                result.clone(),
+            );
+            screen.session = session;
+            if let Some(session) = sessions
+                .active
+                .iter_mut()
+                .find(|s| s.client == request.client_id)
+            {
+                session.answer = result;
+                session.last_text = screen.text.clone();
+                session.state = Some(screen_state(&progress));
+                session.refresh_in = 1.0;
+            }
             replies.write(ToClients {
                 targets: SendTargets::Single(request.client_id),
-                message: view(&world, &progress, &station, request.target, device, result),
+                message: screen,
             });
         } else if hostile && network::isolate(&mut progress, &world.script, &device.spot) {
             notice_isolation(
@@ -604,6 +826,7 @@ pub(super) fn open(
                 at.translation,
                 &device.spot,
                 &mut radio,
+                &mut station,
             );
         }
     }
@@ -616,18 +839,20 @@ fn notice_isolation(
     at: Vec3,
     spot: &str,
     radio: &mut RadioLog,
+    station: &mut AiStation,
 ) {
     progress.pull = Some(at.to_array());
-    radio.push(
-        ops_line(
-            script,
-            fill(
-                &script.lines.isolation_notice,
-                &[("where", &fixture_room(spot))],
-            ),
-        )
-        .urgent(),
+    let operational = fill(
+        &script.lines.isolation_notice,
+        &[("where", &fixture_room(spot))],
     );
+    let response = station.response(
+        script,
+        dialogue::Phase::Hostile,
+        dialogue::Event::Isolation,
+        &operational,
+    );
+    radio.push(ops_line(script, response).urgent());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -637,12 +862,18 @@ pub(super) fn act(
     actors: Actors,
     mut progress: ResMut<AiProgress>,
     mut station: ResMut<AiStation>,
+    mut sessions: ResMut<Sessions>,
     devices: Query<(&AiDevice, &Transform)>,
-    mut replies: MessageWriter<ToClients<AiConsoleOpened>>,
+    mut replies: MessageWriter<ToClients<AiConsoleUpdated>>,
     mut radio: ResMut<RadioLog>,
 ) {
     let mut rng = rand::rng();
     for request in requests.read() {
+        if !sessions.active.iter().any(|s| {
+            s.client == request.client_id && s.target == request.target && s.id == request.session
+        }) {
+            continue;
+        }
         let Ok((device, at)) = devices.get(request.target) else {
             continue;
         };
@@ -661,12 +892,6 @@ pub(super) fn act(
         {
             continue;
         }
-        if request.choice == AiConsoleChoice::LogOff {
-            if progress.purge.holder == Some(player) {
-                progress.purge.holder = None;
-            }
-            continue;
-        }
         let current = mode(&world, &progress);
         let corrupt = match current {
             Mode::Drift(chance) => chance,
@@ -674,6 +899,51 @@ pub(super) fn act(
         };
         let core = device.role == DeviceRole::Core;
         let result: Option<String> = match (request.choice, current) {
+            (
+                AiConsoleChoice::Role | AiConsoleChoice::Request | AiConsoleChoice::History,
+                Mode::Online | Mode::Drift(_) | Mode::Rogue | Mode::Purge,
+            )
+            | (AiConsoleChoice::Transfer, Mode::Rogue | Mode::Purge) => {
+                let phase = if current == Mode::Online {
+                    dialogue::Phase::Online
+                } else {
+                    dialogue::Phase::of(&progress, &world.script, &station)
+                };
+                let event = match request.choice {
+                    AiConsoleChoice::Role => dialogue::Event::Role,
+                    AiConsoleChoice::History => dialogue::Event::History,
+                    AiConsoleChoice::Transfer => dialogue::Event::Transfer,
+                    _ if station.request.is_none() && progress.bargain.is_none() => {
+                        dialogue::Event::NoRequest
+                    }
+                    _ => dialogue::Event::Request,
+                };
+                let answer = station.say(&world.script, phase, event);
+                if request.choice == AiConsoleChoice::Request {
+                    let details = station
+                        .request
+                        .as_ref()
+                        .map(|r| station::open_line(&world.script, r, world.db.as_deref()))
+                        .or_else(|| {
+                            progress.bargain.as_ref().map(|b| {
+                                bargain_line(
+                                    b,
+                                    world.db.as_deref(),
+                                    &world.script.lines.bargain_offer,
+                                )
+                            })
+                        });
+                    Some(
+                        [details, answer]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
+                } else {
+                    answer
+                }
+            }
             (AiConsoleChoice::Status, Mode::Online | Mode::Drift(_)) => {
                 Some(status(&world, corrupt, &mut rng))
             }
@@ -702,6 +972,7 @@ pub(super) fn act(
                         at.translation,
                         &device.spot,
                         &mut radio,
+                        &mut station,
                     );
                     Some("The isolation handle locks down. The terminal goes dark.".into())
                 } else {
@@ -722,8 +993,12 @@ pub(super) fn act(
             (AiConsoleChoice::HoldPurge, Mode::Purge)
                 if core && progress.purge.counter == Countermeasure::None =>
             {
-                progress.purge.holder = Some(player);
-                None
+                if progress.purge.holder.is_none_or(|holder| holder == player) {
+                    progress.purge.holder = Some(player);
+                    None
+                } else {
+                    Some("Another chemist is operating this purge stage. Wait for them to release the console.".into())
+                }
             }
             (AiConsoleChoice::Wipe | AiConsoleChoice::Restore, Mode::Purge)
                 if core && progress.purge.counter == Countermeasure::Choice =>
@@ -738,6 +1013,12 @@ pub(super) fn act(
                 };
                 progress.shut_down();
                 station.after_purge(&world.script, ending);
+                let event = if ending == AiEnding::Restored {
+                    dialogue::Event::Restored
+                } else {
+                    dialogue::Event::Wiped
+                };
+                let line = station.response(&world.script, dialogue::Phase::Online, event, &line);
                 radio.push(
                     ops_line(&world.script, line.clone())
                         .station_wide()
@@ -747,9 +1028,28 @@ pub(super) fn act(
             }
             _ => None,
         };
+        let mut screen = view(
+            &world,
+            &progress,
+            &station,
+            request.target,
+            device,
+            result.clone(),
+        );
+        screen.session = request.session;
+        if let Some(session) = sessions
+            .active
+            .iter_mut()
+            .find(|s| s.client == request.client_id)
+        {
+            session.answer = result;
+            session.last_text = screen.text.clone();
+            session.refresh_in = 1.0;
+            session.state = Some(screen_state(&progress));
+        }
         replies.write(ToClients {
             targets: SendTargets::Single(request.client_id),
-            message: view(&world, &progress, &station, request.target, device, result),
+            message: AiConsoleUpdated(screen),
         });
     }
 }

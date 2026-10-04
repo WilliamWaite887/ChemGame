@@ -51,6 +51,10 @@ pub struct AiStation {
     /// Which frontier recipe the next advisory names; cycles.
     #[serde(default)]
     pub advisory_cursor: usize,
+    #[serde(default)]
+    pub memory: super::dialogue::Memory,
+    #[serde(default)]
+    pub ambient_in: f32,
 }
 
 impl Default for AiStation {
@@ -63,6 +67,8 @@ impl Default for AiStation {
             hint_in: 0.0,
             relearn_left: 0.0,
             advisory_cursor: 0,
+            memory: default(),
+            ambient_in: 0.0,
         }
     }
 }
@@ -76,6 +82,8 @@ impl AiStation {
         self.ending = Some(AiEnding::Lost);
         self.trust = script.trust.lost_to;
         self.request = None;
+        self.memory = default();
+        self.ambient_in = 0.0;
     }
 
     pub(super) fn after_purge(&mut self, script: &AiScript, ending: AiEnding) {
@@ -83,10 +91,15 @@ impl AiStation {
         self.request = None;
         match ending {
             AiEnding::Wiped => {
+                self.memory = default();
+                self.ambient_in = 0.0;
                 self.trust = script.trust.wiped_to;
                 self.relearn_left = script.relearn_seconds;
             }
-            AiEnding::Restored => self.nudge(script.trust.restored_bonus),
+            AiEnding::Restored => {
+                self.memory.restorations = self.memory.restorations.saturating_add(1);
+                self.nudge(script.trust.restored_bonus);
+            }
             AiEnding::Lost => {}
         }
     }
@@ -98,11 +111,13 @@ const DRIFT_REQUEST_SECONDS: f32 = 90.0;
 /// Posts upkeep requests, lapses unfilled ones and counts the cooldowns down.
 /// While the arc drifts the requests turn odd; once it has turned, upkeep
 /// stops (its rogue asks are bargains, made at a console).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn tick(
     time: Res<Time>,
     campaign: Option<Res<Campaign>>,
     script: Res<Script>,
     db: Option<Res<crate::chem_data::ChemDb>>,
+    knowledge: Option<Res<crate::knowledge::Knowledge>>,
     progress: Res<AiProgress>,
     mut station: ResMut<AiStation>,
     mut radio: ResMut<RadioLog>,
@@ -110,6 +125,7 @@ pub(super) fn tick(
     let dt = time.delta_secs().clamp(0.0, 0.25);
     station.hint_in = (station.hint_in - dt).max(0.0);
     station.relearn_left = (station.relearn_left - dt).max(0.0);
+    station.ambient_in = (station.ambient_in - dt).max(0.0);
     let arc_live = campaign.as_deref().is_some_and(|c| running(c, &progress));
     let drifting = arc_live && progress.phase == AiPhase::Drift;
     if arc_live && progress.hostile() {
@@ -124,7 +140,18 @@ pub(super) fn tick(
             if !odd {
                 station.nudge(script.trust.request_missed);
             }
-            radio.push(ops_line(&script, script.lines.request_missed.clone()).silent());
+            let phase = if arc_live {
+                dialogue::Phase::of(&progress, &script, &station)
+            } else {
+                dialogue::Phase::Online
+            };
+            let text = station.response(
+                &script,
+                phase,
+                dialogue::Event::Missed,
+                &script.lines.request_missed,
+            );
+            radio.push(ops_line(&script, text).silent());
         }
         return;
     }
@@ -146,7 +173,27 @@ pub(super) fn tick(
     } else {
         &script.requests.online
     };
+    let available = db
+        .as_deref()
+        .zip(knowledge.as_deref())
+        .map(|(db, knowledge)| knowledge.available_reagents(db));
+    let pool: Vec<_> = pool
+        .iter()
+        .filter(|def| {
+            drifting
+                || db
+                    .as_deref()
+                    .zip(available.as_ref())
+                    .is_some_and(|(db, available)| {
+                        db.reagents
+                            .id_of(&def.reagent)
+                            .is_some_and(|id| available.contains(&id))
+                    })
+        })
+        .collect();
     let Some(def) = pool.choose(&mut rng) else {
+        // Retry soon: no penalty for a request the crew cannot yet produce.
+        station.request_in = Some(30.0);
         return;
     };
     let request = StationRequest {

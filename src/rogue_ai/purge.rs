@@ -113,7 +113,7 @@ pub(super) fn intake(
                 arc_live,
             ));
         } else {
-            if let Some(line) = deliver_bargain(script, db, &dose, &mut progress) {
+            if let Some(line) = deliver_bargain(script, db, &dose, &mut progress, &mut station) {
                 lines.push(line);
             }
             if progress.access == Access::None
@@ -127,7 +127,12 @@ pub(super) fn intake(
                         fixture.attack = AttackPhase::Cooldown { left: 0.0 };
                     }
                 }
-                lines.push("The thermite burns through the core's access panel.".into());
+                lines.push(station.response(
+                    script,
+                    dialogue::Phase::Hostile,
+                    dialogue::Event::ForcedAccess,
+                    "The thermite burns through the core's access panel.",
+                ));
             }
             if let Countermeasure::Thermal { cooled } = &mut progress.purge.counter {
                 *cooled += units_of(db, &dose, &script.purge.coolant_reagent);
@@ -186,16 +191,29 @@ fn deliver_request(
             ],
         );
     }
-    if request.odd {
+    let odd = request.odd;
+    if odd {
+        station.memory.odd_filled = station.memory.odd_filled.saturating_add(1);
         // Filling an odd request feeds the turn: one more fixture when it comes.
         if arc_live && progress.phase == AiPhase::Drift {
             progress.fed = progress.fed.saturating_add(1);
         }
     } else {
+        station.memory.upkeep_filled = station.memory.upkeep_filled.saturating_add(1);
         station.nudge(script.trust.request_filled);
     }
+    let event = if odd {
+        dialogue::Event::OddFilled
+    } else {
+        dialogue::Event::UpkeepFilled
+    };
     station.request = None;
-    lines.request_filled.clone()
+    let phase = if arc_live {
+        dialogue::Phase::of(progress, script, station)
+    } else {
+        dialogue::Phase::Online
+    };
+    station.response(script, phase, event, &lines.request_filled)
 }
 
 /// A rogue bargain, delivered at the intake. `None` if nothing it asked for
@@ -205,6 +223,7 @@ fn deliver_bargain(
     db: &ChemDb,
     dose: &chem_sim::Solution,
     progress: &mut AiProgress,
+    station: &mut AiStation,
 ) -> Option<String> {
     let bargain = progress.bargain.as_mut()?;
     let got = units_of(db, dose, &bargain.reagent);
@@ -216,6 +235,7 @@ fn deliver_bargain(
         return Some(script.lines.bargain_pending.clone());
     }
     let bargain = progress.bargain.take()?;
+    station.memory.last_bargain_kept = Some(bargain.honest);
     // It spends what it was given either way.
     progress.sync_left = (progress.sync_left - script.bargain_sync_cost).max(0.0);
     let department = format!("{:?}", bargain.department);
@@ -227,12 +247,20 @@ fn deliver_bargain(
             department: bargain.department,
             left: script.ceasefire_seconds,
         });
-        Some(fill(
-            &script.lines.bargain_kept,
-            &[("department", &department)],
+        let operational = fill(&script.lines.bargain_kept, &[("department", &department)]);
+        Some(station.response(
+            script,
+            dialogue::Phase::Hostile,
+            dialogue::Event::BargainKept,
+            &operational,
         ))
     } else {
-        Some(script.lines.bargain_broken.clone())
+        Some(station.response(
+            script,
+            dialogue::Phase::Hostile,
+            dialogue::Event::BargainBroken,
+            &script.lines.bargain_broken,
+        ))
     }
 }
 
@@ -294,14 +322,14 @@ pub(super) fn tick(
     time: Res<Time>,
     world: ConsoleWorld,
     mut progress: ResMut<AiProgress>,
-    station: Res<AiStation>,
+    mut station: ResMut<AiStation>,
+    sessions: Res<super::console::Sessions>,
     devices: Query<(Entity, &AiDevice)>,
+    solids: Query<(Entity, &Transform, &Solid)>,
     // Disjoint from the console's crew query, which reads crew bodies.
     mut bodies: Query<(&Transform, &mut Body, &Chemist), Without<CrewMember>>,
-    mut replies: MessageWriter<ToClients<AiConsoleOpened>>,
     mut felt: MessageWriter<ToClients<HazardFelt>>,
     mut radio: ResMut<RadioLog>,
-    mut refresh: Local<f32>,
 ) {
     if progress.phase != AiPhase::Purge || !hostile(world.campaign.as_deref(), &progress) {
         return;
@@ -311,20 +339,37 @@ pub(super) fn tick(
     };
     let dt = time.delta_secs().clamp(0.0, 0.25);
     let script = &world.script;
-    let holder = progress.purge.holder.and_then(|holder| {
-        let (at, body, chemist) = bodies.get(holder).ok()?;
-        (!body.0.collapsed
-            && crate::interaction::authority_target_in_reach(
-                at.translation,
-                core,
-                crate::interaction::REACH,
-            ))
-        .then_some(chemist.client)
-    });
-    if holder.is_none() {
-        progress.purge.holder = None;
-    }
-    let mut changed = false;
+    let core_entity = devices
+        .iter()
+        .find(|(_, device)| device.role == DeviceRole::Core)
+        .map(|(entity, _)| entity);
+    let holder =
+        progress.purge.holder.filter(|holder| {
+            let Some(core_entity) = core_entity else {
+                return false;
+            };
+            let Ok((at, body, chemist)) = bodies.get(*holder) else {
+                return false;
+            };
+            sessions.active.iter().any(|s| {
+                s.client == chemist.client && s.player == *holder && s.target == core_entity
+            }) && !body.0.collapsed
+                && crate::interaction::authority_target_in_reach(
+                    at.translation,
+                    core,
+                    crate::interaction::REACH,
+                )
+                && !solids.iter().any(|(entity, solid_at, solid)| {
+                    entity != core_entity
+                        && crate::interaction::authority_segment_blocked(
+                            at.translation,
+                            core,
+                            solid_at.translation,
+                            solid.half_extents,
+                        )
+                })
+        });
+    progress.purge.holder = holder;
     if progress.purge.counter == Countermeasure::None
         && holder.is_some()
         && progress.purge.stage < 3
@@ -341,12 +386,17 @@ pub(super) fn tick(
             };
             progress.purge.heat_in = script.purge.heat_burst_seconds;
             let line = match progress.purge.counter {
-                Countermeasure::Thermal { .. } => &script.lines.purge_thermal,
-                Countermeasure::Shield => &script.lines.purge_shield,
-                _ => &script.lines.purge_choice,
+                Countermeasure::Thermal { .. } => script.lines.purge_thermal.clone(),
+                Countermeasure::Shield => script.lines.purge_shield.clone(),
+                _ => script.choice_line(),
             };
-            radio.push(ops_line(script, line.clone()).urgent());
-            changed = true;
+            let event = match progress.purge.counter {
+                Countermeasure::Thermal { .. } => dialogue::Event::Thermal,
+                Countermeasure::Shield => dialogue::Event::Shield,
+                _ => dialogue::Event::Choice,
+            };
+            let response = station.response(script, dialogue::Phase::Hostile, event, &line);
+            radio.push(ops_line(script, response).urgent());
         }
     }
     if let Countermeasure::Thermal { .. } = progress.purge.counter {
@@ -370,22 +420,6 @@ pub(super) fn tick(
                         strength: 0.6,
                         from: Some(core),
                     },
-                });
-            }
-        }
-    }
-    // Keep the holder's console current.
-    *refresh -= dt;
-    if let Some(client) = holder {
-        if changed || *refresh <= 0.0 {
-            *refresh = 1.0;
-            if let Some((entity, device)) = devices.iter().find(|(_, d)| d.role == DeviceRole::Core)
-            {
-                replies.write(ToClients {
-                    targets: SendTargets::Single(client),
-                    message: super::console::view(
-                        &world, &progress, &station, entity, device, None,
-                    ),
                 });
             }
         }

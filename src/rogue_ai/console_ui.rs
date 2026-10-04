@@ -4,7 +4,9 @@
 
 use bevy::prelude::*;
 
-use super::{AiConsoleAction, AiConsoleChoice, AiConsoleOpened, AiDevice};
+use super::{
+    AiConsoleAction, AiConsoleChoice, AiConsoleClosed, AiConsoleOpened, AiConsoleUpdated, AiDevice,
+};
 use crate::interaction::InteractionMode;
 use crate::player::LocalPlayer;
 use crate::AppState;
@@ -23,7 +25,10 @@ pub(crate) fn visible_terminal(world: &World) -> Option<Entity> {
 #[derive(Component)]
 struct Panel;
 #[derive(Component)]
+struct ScreenText;
+#[derive(Component)]
 struct ButtonAction(Option<AiConsoleChoice>);
+type PanelSignature = (Entity, String, Vec<(AiConsoleChoice, String)>);
 
 type Pressed<'w, 's> = Query<
     'w,
@@ -42,7 +47,7 @@ pub(super) fn register(app: &mut App) {
         .add_systems(OnExit(AppState::Playing), reset)
         .add_systems(
             Update,
-            (opened, buttons, closed, draw)
+            (closed, opened, updated, buttons, draw, closed_after_draw)
                 .chain()
                 .run_if(in_state(AppState::Playing)),
         );
@@ -88,6 +93,7 @@ fn buttons(
                     requests.write(AiConsoleAction {
                         target: view.target,
                         choice,
+                        session: view.session,
                     });
                 }
                 _ => *mode = InteractionMode::Roaming,
@@ -96,24 +102,57 @@ fn buttons(
     }
 }
 
-/// Tells the authority when the console closes, however it closed (Esc, the
-/// log-off button), so it stops pushing refreshes that would reopen it.
-fn closed(
+fn updated(
+    mut messages: MessageReader<AiConsoleUpdated>,
+    mut view: ResMut<View>,
     modes: Query<&InteractionMode, With<LocalPlayer>>,
-    view: Res<View>,
-    mut was_open: Local<bool>,
-    mut requests: MessageWriter<AiConsoleAction>,
 ) {
-    let open = modes.iter().any(|mode| *mode == InteractionMode::AiConsole);
-    if *was_open && !open {
-        if let Some(view) = view.0.as_ref() {
-            requests.write(AiConsoleAction {
+    for message in messages.read() {
+        if modes.iter().any(|mode| *mode == InteractionMode::AiConsole) {
+            if let Some(current) = view.0.as_mut() {
+                if current.target == message.0.target && current.session == message.0.session {
+                    *current = message.0.clone();
+                }
+            }
+        }
+    }
+}
+
+fn release_closed_view(view: &mut View, open: bool, requests: &mut MessageWriter<AiConsoleClosed>) {
+    if !open {
+        if let Some(view) = view.0.take() {
+            requests.write(AiConsoleClosed {
                 target: view.target,
-                choice: AiConsoleChoice::LogOff,
+                session: view.session,
             });
         }
     }
-    *was_open = open;
+}
+
+fn closed(
+    mut view: ResMut<View>,
+    modes: Query<&InteractionMode, With<LocalPlayer>>,
+    mut requests: MessageWriter<AiConsoleClosed>,
+) {
+    release_closed_view(
+        &mut view,
+        modes.iter().any(|mode| *mode == InteractionMode::AiConsole),
+        &mut requests,
+    );
+}
+
+// Run again after button logout or target removal in draw. Clearing View makes
+// both paths idempotent, and also suppresses delayed refreshes immediately.
+fn closed_after_draw(
+    mut view: ResMut<View>,
+    modes: Query<&InteractionMode, With<LocalPlayer>>,
+    mut requests: MessageWriter<AiConsoleClosed>,
+) {
+    release_closed_view(
+        &mut view,
+        modes.iter().any(|mode| *mode == InteractionMode::AiConsole),
+        &mut requests,
+    );
 }
 
 fn draw(
@@ -122,7 +161,8 @@ fn draw(
     view: Res<View>,
     panels: Query<Entity, With<Panel>>,
     targets: Query<(), With<AiDevice>>,
-    mut signature: Local<Option<(Entity, String, usize)>>,
+    mut screen_text: Query<&mut Text, With<ScreenText>>,
+    mut signature: Local<Option<PanelSignature>>,
 ) {
     let Some(mut mode) = modes.iter_mut().next() else {
         return;
@@ -140,9 +180,18 @@ fn draw(
     } else {
         None
     };
-    let next = shown.map(|v| (v.target, v.text.clone(), v.actions.len()));
+    let next = shown.map(|v| (v.target, v.text.clone(), v.actions.clone()));
     if *signature == next && (next.is_none() || !panels.is_empty()) {
         return;
+    }
+    if let (Some(previous), Some(next), Some(view)) = (&*signature, &next, shown) {
+        if previous.0 == next.0 && previous.2 == next.2 && !panels.is_empty() {
+            if let Ok(mut text) = screen_text.single_mut() {
+                text.0 = crate::ui::font_safe_text(&view.text);
+                *signature = Some(next.clone());
+                return;
+            }
+        }
     }
     *signature = next;
     for panel in &panels {
@@ -200,6 +249,7 @@ fn draw(
                     ))
                     .with_children(|body| {
                         body.spawn((
+                            ScreenText,
                             Text::new(crate::ui::font_safe_text(&view.text)),
                             TextFont::from_font_size(18.0),
                             TextColor(PHOSPHOR.with_alpha(0.9)),
@@ -249,7 +299,134 @@ mod tests {
     fn the_panel_systems_have_disjoint_access() {
         let mut world = World::new();
         let mut schedule = bevy::ecs::schedule::Schedule::default();
-        schedule.add_systems((opened, buttons, closed, draw).chain());
+        schedule.add_systems((closed, opened, updated, buttons, draw, closed_after_draw).chain());
         schedule.initialize(&mut world).expect("schedule builds");
+    }
+
+    #[test]
+    fn periodic_text_updates_preserve_buttons_and_keyboard_focus() {
+        use bevy::input_focus::{FocusCause, InputFocus};
+        let mut app = App::new();
+        app.init_resource::<View>()
+            .init_resource::<InputFocus>()
+            .add_systems(Update, draw);
+        app.world_mut()
+            .spawn((LocalPlayer, InteractionMode::AiConsole));
+        let target = app
+            .world_mut()
+            .spawn(AiDevice::idle(
+                super::super::CORE,
+                super::super::DeviceRole::Core,
+            ))
+            .id();
+        app.world_mut().resource_mut::<View>().0 = Some(AiConsoleOpened {
+            target,
+            session: 1,
+            title: "JOYEUSE".into(),
+            text: "Stage progress: 10%".into(),
+            actions: vec![(AiConsoleChoice::HoldPurge, "Run purge stage".into())],
+        });
+        app.update();
+        let buttons: Vec<_> = app
+            .world_mut()
+            .query_filtered::<Entity, With<Button>>()
+            .iter(app.world())
+            .collect();
+        app.world_mut()
+            .resource_mut::<InputFocus>()
+            .set(buttons[0], FocusCause::Navigated);
+        app.world_mut()
+            .resource_mut::<View>()
+            .0
+            .as_mut()
+            .unwrap()
+            .text = "Stage progress: 20%".into();
+        app.update();
+        let after: Vec<_> = app
+            .world_mut()
+            .query_filtered::<Entity, With<Button>>()
+            .iter(app.world())
+            .collect();
+        assert_eq!(after, buttons);
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(buttons[0]));
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<&Text, With<ScreenText>>()
+                .single(app.world())
+                .unwrap()
+                .0,
+            "Stage progress: 20%"
+        );
+        app.world_mut()
+            .resource_mut::<View>()
+            .0
+            .as_mut()
+            .unwrap()
+            .actions = vec![(AiConsoleChoice::Wipe, "WIPE".into())];
+        app.update();
+        assert!(buttons
+            .into_iter()
+            .all(|entity| app.world().get_entity(entity).is_err()));
+    }
+
+    #[test]
+    fn late_refreshes_cannot_reopen_a_closed_panel_or_overwrite_a_new_session() {
+        let mut app = App::new();
+        app.init_resource::<View>()
+            .add_message::<AiConsoleOpened>()
+            .add_message::<AiConsoleUpdated>()
+            .add_message::<AiConsoleClosed>()
+            .add_systems(Update, (closed, opened, updated, closed_after_draw).chain());
+        let player = app
+            .world_mut()
+            .spawn((LocalPlayer, InteractionMode::Roaming))
+            .id();
+        let target = app.world_mut().spawn_empty().id();
+        let screen = |session, text: &str| AiConsoleOpened {
+            target,
+            session,
+            title: "JOYEUSE".into(),
+            text: text.into(),
+            actions: vec![],
+        };
+        app.world_mut().write_message(screen(1, "Opened"));
+        app.update();
+        assert_eq!(
+            app.world().get::<InteractionMode>(player),
+            Some(&InteractionMode::AiConsole)
+        );
+        app.world_mut()
+            .entity_mut(player)
+            .insert(InteractionMode::Roaming);
+        app.world_mut()
+            .write_message(AiConsoleUpdated(screen(1, "Late stage update")));
+        app.update();
+        assert!(app.world().resource::<View>().0.is_none());
+        assert_eq!(
+            app.world().get::<InteractionMode>(player),
+            Some(&InteractionMode::Roaming)
+        );
+        let closed = app
+            .world_mut()
+            .resource_mut::<Messages<AiConsoleClosed>>()
+            .drain()
+            .last()
+            .unwrap();
+        assert_eq!(closed.session, 1);
+        app.world_mut().write_message(screen(2, "New session"));
+        app.world_mut()
+            .write_message(AiConsoleUpdated(screen(1, "Old update")));
+        app.update();
+        assert_eq!(
+            app.world().resource::<View>().0.as_ref().unwrap().text,
+            "New session"
+        );
+        app.world_mut()
+            .write_message(AiConsoleUpdated(screen(2, "Current stage")));
+        app.update();
+        assert_eq!(
+            app.world().resource::<View>().0.as_ref().unwrap().text,
+            "Current stage"
+        );
     }
 }

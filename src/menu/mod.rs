@@ -120,7 +120,10 @@ impl Plugin for MenuPlugin {
             // moment later is a no-op.
             .add_systems(OnEnter(AppState::Agreement), backdrop::ensure_environment)
             .add_systems(OnEnter(AppState::PreRelease), backdrop::ensure_environment)
-            .add_systems(OnEnter(AppState::Playing), backdrop::clear_environment)
+            .add_systems(
+                OnEnter(AppState::Playing),
+                (hide_menu, clear_screen, backdrop::clear_environment).chain(),
+            )
             .add_systems(OnEnter(MenuScreen::Mode), show_mode_screen)
             .add_systems(OnEnter(MenuScreen::Multiplayer), show_multiplayer_screen)
             .add_systems(OnEnter(MenuScreen::Save), show_save_screen)
@@ -1036,6 +1039,12 @@ fn open_menu(
 fn open_connecting(mut screen: ResMut<NextState<MenuScreen>>, mut error: ResMut<ConnectError>) {
     error.0 = None;
     screen.set(MenuScreen::Connecting);
+}
+
+// Connections enter play through the network handshake, rather than the menu's
+// career buttons. Both routes must retire the previous menu and its controls.
+fn hide_menu(mut screen: ResMut<NextState<MenuScreen>>) {
+    screen.set(MenuScreen::Hidden);
 }
 
 /// Opens the pre-game lobby on the way into `AppState::Lobby`.
@@ -2704,6 +2713,72 @@ mod tests {
     use bevy_steamworks::LobbyType;
 
     use super::*;
+
+    #[test]
+    fn entering_play_retires_the_connection_menu_and_its_controls() {
+        let mut app = App::new();
+        app.add_plugins(StatesPlugin)
+            .init_state::<AppState>()
+            .init_state::<MenuScreen>()
+            .init_resource::<ConnectError>()
+            .insert_resource(LaunchMode::Join("127.0.0.1:5000".parse().unwrap()))
+            .add_systems(OnEnter(AppState::Connecting), open_connecting)
+            .add_systems(OnEnter(MenuScreen::Connecting), show_connecting_screen)
+            .add_systems(OnExit(MenuScreen::Connecting), clear_screen)
+            .add_systems(
+                OnEnter(AppState::Playing),
+                (hide_menu, clear_screen).chain(),
+            );
+        app.update();
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::Connecting);
+        app.update();
+        app.update();
+        assert_eq!(
+            *app.world().resource::<State<MenuScreen>>().get(),
+            MenuScreen::Connecting
+        );
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<MenuRoot>>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<Button>>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+        // Same state transition as an accepted network handshake, without a
+        // menu button explicitly setting MenuScreen::Hidden.
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::Playing);
+        app.update();
+        app.update();
+        assert_eq!(
+            *app.world().resource::<State<MenuScreen>>().get(),
+            MenuScreen::Hidden
+        );
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<MenuRoot>>()
+                .iter(app.world())
+                .count(),
+            0
+        );
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<Button>>()
+                .iter(app.world())
+                .count(),
+            0
+        );
+    }
 
     /// Moving the mouse hides the focus ring; navigating brings it back.
     ///

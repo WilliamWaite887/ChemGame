@@ -17,7 +17,10 @@
 mod attacks;
 mod console;
 pub(crate) mod console_ui;
+mod dialogue;
 mod network;
+#[cfg(debug_assertions)]
+mod playtest;
 mod presentation;
 mod purge;
 mod readouts;
@@ -26,7 +29,9 @@ mod station;
 pub(crate) mod visual_review;
 mod witness;
 
-pub use console::{AiConsoleAction, AiConsoleChoice, AiConsoleOpened};
+pub use console::{
+    AiConsoleAction, AiConsoleChoice, AiConsoleClosed, AiConsoleOpened, AiConsoleUpdated,
+};
 pub(crate) use console_ui::visible_terminal;
 pub use station::{AiEnding, AiStation};
 pub use witness::AiLead;
@@ -57,11 +62,15 @@ impl Plugin for RogueAiPlugin {
         ))
         .init_resource::<AiProgress>()
         .init_resource::<AiStation>()
+        .init_resource::<console::Sessions>()
+        .add_systems(OnExit(crate::AppState::Playing), console::reset_sessions)
         .init_resource::<AiReady>()
         .add_message::<AiHit>()
         .replicate::<witness::AiLead>()
         .add_mapped_client_message::<AiConsoleAction>(Channel::Ordered)
         .add_mapped_server_message::<AiConsoleOpened>(Channel::Ordered)
+        .add_mapped_server_message::<AiConsoleUpdated>(Channel::Ordered)
+        .add_mapped_client_message::<AiConsoleClosed>(Channel::Ordered)
         .add_systems(OnEnter(crate::AppState::Playing), prepare_visuals)
         .add_systems(
             Update,
@@ -98,7 +107,12 @@ impl Plugin for RogueAiPlugin {
         )
         .add_systems(
             Update,
-            (training_terminal, console::open, console::act)
+            (
+                training_terminal,
+                console::close,
+                console::open,
+                console::act,
+            )
                 .chain()
                 .run_if(crate::net::is_authority)
                 .run_if(resource_exists::<MapReady>)
@@ -107,6 +121,16 @@ impl Plugin for RogueAiPlugin {
                 .after(crate::threat::PromoteScripts)
                 .after(initialize)
                 .before(purge::intake),
+        )
+        .add_systems(
+            Update,
+            console::refresh
+                .run_if(crate::net::is_authority)
+                .run_if(resource_exists::<MapReady>)
+                .run_if(resource_exists::<Script>)
+                .run_if(in_state(crate::AppState::Playing))
+                .after(purge::tick)
+                .after(console::act),
         )
         .add_systems(
             Update,
@@ -122,6 +146,10 @@ impl Plugin for RogueAiPlugin {
         console_ui::register(app);
         #[cfg(debug_assertions)]
         visual_review::register(app);
+        #[cfg(debug_assertions)]
+        if std::env::args().any(|arg| arg == "--joyeuse-playtest") {
+            playtest::install(app);
+        }
     }
 }
 
@@ -396,6 +424,9 @@ pub struct AiProgress {
     pub phase: AiPhase,
     #[serde(default)]
     pub drift_left: f32,
+    /// Admission duration; keeps dialogue progression stable as trust changes.
+    #[serde(default)]
+    pub drift_total: f32,
     #[serde(default)]
     pub fixtures: Vec<RogueFixture>,
     pub sync_left: f32,
@@ -455,6 +486,7 @@ impl Default for AiProgress {
             campaign: None,
             phase: AiPhase::Drift,
             drift_left: 0.0,
+            drift_total: 0.0,
             fixtures: Vec::new(),
             sync_left: 0.0,
             sync_paused: 0.0,
@@ -526,6 +558,8 @@ impl AiProgress {
 
 #[derive(Asset, TypePath, Deserialize, Clone, Debug)]
 pub struct AiScript {
+    #[serde(default)]
+    dialogue: Vec<dialogue::Line>,
     pub fixtures: Vec<FixtureDef>,
     pub drift_seconds: (f32, f32),
     pub relapse_drift_scale: f32,
@@ -639,6 +673,7 @@ pub struct Lines {
     pub retaliation: String,
     pub purge_ready: String,
     pub purge_hold: String,
+    pub purge_paused: String,
     pub purge_thermal: String,
     pub purge_shield: String,
     pub purge_choice: String,
@@ -662,6 +697,16 @@ pub struct WitnessLines {
 }
 
 impl AiScript {
+    fn choice_line(&self) -> String {
+        fill(
+            &self.lines.purge_choice,
+            &[(
+                "minutes",
+                &(self.relearn_seconds / 60.0).ceil().max(0.0).to_string(),
+            )],
+        )
+    }
+
     #[cfg(test)]
     fn parent(&self, spot: &str) -> Option<&str> {
         self.fixtures
@@ -845,6 +890,7 @@ fn initialize(
         campaign: Some(arc.id),
         phase: AiPhase::Drift,
         drift_left: script.drift_at(&station),
+        drift_total: script.drift_at(&station),
         sync_left: script.sync_seconds,
         ..default()
     };
@@ -905,6 +951,10 @@ fn advance(
     }
     match progress.phase {
         AiPhase::Drift => {
+            if progress.drift_total <= 0.0 {
+                // Pin the inferred duration once when loading an older save.
+                progress.drift_total = script.drift_at(&station);
+            }
             progress.drift_left -= dt;
             if progress.drift_left <= 0.0 {
                 // The turn. Silent: someone has to notice.
@@ -961,6 +1011,7 @@ fn advance(
             if progress.lockdown_left <= 0.0 {
                 progress.shut_down();
                 station.after_loss(&script);
+                let reset = station.say(&script, dialogue::Phase::Online, dialogue::Event::Reset);
                 if let (Some(arc), Some(ai)) = (arc, campaign.module_arc_mut(AntagId::Ai)) {
                     crate::arc::finish_with_line(
                         &arc.0,
@@ -969,6 +1020,9 @@ fn advance(
                         &mut radio,
                         Some(&script.lines.reset),
                     );
+                }
+                if let Some(reset) = reset {
+                    radio.push(ops_line(&script, reset).silent());
                 }
             }
         }

@@ -362,6 +362,7 @@ fn joyeuse_introduction_requires_the_real_chemistry_terminal_panel() {
         title: "JOYEUSE".into(),
         text: String::new(),
         actions: vec![],
+        session: 1,
     });
     app.update();
     assert!(!app
