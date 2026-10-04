@@ -37,6 +37,8 @@ pub enum AiConsoleChoice {
     HoldPurge,
     Wipe,
     Restore,
+    /// The chemist left the console; stop refreshing it at them.
+    LogOff,
 }
 
 /// A chemist pressed a console button.
@@ -657,6 +659,12 @@ pub(super) fn act(
                     AiConsoleChoice::Status | AiConsoleChoice::Advisory
                 ))
         {
+            continue;
+        }
+        if request.choice == AiConsoleChoice::LogOff {
+            if progress.purge.holder == Some(player) {
+                progress.purge.holder = None;
+            }
             continue;
         }
         let current = mode(&world, &progress);

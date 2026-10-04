@@ -125,6 +125,98 @@ const SECURITY_JOBS: [SecurityJobKind; 3] = [
     SecurityJobKind::AuditEvidence,
 ];
 
+const PATROL_KIND: &str = "security.station_patrol";
+
+#[derive(Resource, Default)]
+struct SecurityPatrol {
+    cursor: usize,
+    ready_at: f32,
+}
+
+fn patrol_ticket_id() -> JobTicketId {
+    JobTicketId(stable_text_key(PATROL_KIND))
+}
+
+fn publish_patrol(
+    time: Res<Time>,
+    posts: Option<Res<crate::crew::CrewPosts>>,
+    nav: Option<Res<crate::nav::NavGraph>>,
+    patrol: Res<SecurityPatrol>,
+    workers: Query<(&Transform, &super::NpcJobProfile), With<super::UtilityAgent>>,
+    mut board: ResMut<JobBoard>,
+) {
+    let (Some(posts), Some(nav)) = (posts, nav) else {
+        return;
+    };
+    if time.elapsed_secs() < patrol.ready_at || board.ticket(patrol_ticket_id()).is_some() {
+        return;
+    }
+    let mut points: Vec<_> = posts
+        .visit_points()
+        .filter(|point| {
+            workers.iter().any(|(at, profile)| {
+                profile.primary == JobDomain::Security && nav.path(at.translation, *point).is_some()
+            })
+        })
+        .collect();
+    points.sort_by(|a, b| {
+        a.x.total_cmp(&b.x)
+            .then(a.z.total_cmp(&b.z))
+            .then(a.y.total_cmp(&b.y))
+    });
+    points.dedup();
+    if points.is_empty() {
+        return;
+    }
+    let _ = board.publish(JobTicket {
+        id: patrol_ticket_id(),
+        domain: JobDomain::Security,
+        kind: PATROL_KIND.into(),
+        target: ActionTarget::Point(points[patrol.cursor % points.len()]),
+        subject: None,
+        reservation: ReservationKey(PATROL_KIND.into()),
+        reservation_capacity: 1,
+        bucket: UtilityBucket::Routine,
+        urgency: Normalized::new(0.4).unwrap(),
+        required_capability: JobCapability::new(PATROL_CAPABILITY),
+        created_at: time.elapsed_secs(),
+        deadline: None,
+        risk: Normalized::ZERO,
+        perform_seconds: 2.0,
+        state: JobTicketState::Available,
+    });
+}
+
+fn apply_patrol_results(
+    time: Res<Time>,
+    mut results: MessageReader<UtilityActionResolved>,
+    mut patrol: ResMut<SecurityPatrol>,
+    mut board: ResMut<JobBoard>,
+) {
+    for result in results.read().filter(|result| {
+        result.key.action == UtilityActionId::PerformJob
+            && result.key.target_key == patrol_ticket_id().0
+    }) {
+        if result.result == ActionResult::Completed {
+            if board
+                .take_completed(patrol_ticket_id(), result.claim)
+                .is_err()
+            {
+                continue;
+            }
+        } else if matches!(
+            result.result,
+            ActionResult::Unreachable | ActionResult::TimedOut | ActionResult::InvalidTarget
+        ) {
+            board.cancel(patrol_ticket_id());
+        } else {
+            continue;
+        }
+        patrol.cursor = patrol.cursor.wrapping_add(1);
+        patrol.ready_at = time.elapsed_secs() + 10.0;
+    }
+}
+
 fn security_ticket_id(kind: SecurityJobKind) -> JobTicketId {
     JobTicketId(stable_text_key(&format!("security.ticket.{}", kind.id())))
 }
@@ -232,6 +324,9 @@ fn apply_security_post_results(
         .filter(|result| {
             result.key.action == UtilityActionId::PerformJob
                 && result.result == ActionResult::Completed
+                && SECURITY_JOBS
+                    .iter()
+                    .any(|kind| security_ticket_id(*kind).0 == result.key.target_key)
         })
         .map(|result| (JobTicketId(result.key.target_key), result.claim))
         .collect();
@@ -248,7 +343,10 @@ fn reset_security_work(
     mut board: ResMut<JobBoard>,
     mut cooldowns: ResMut<StandingPostCooldowns>,
     mut reservations: ResMut<super::ReservationBook>,
+    mut patrol: ResMut<SecurityPatrol>,
 ) {
+    *patrol = SecurityPatrol::default();
+    reservations.release_key(&ReservationKey(PATROL_KIND.into()));
     cooldowns.clear();
     SECURITY_ROSTER
         .validate()
@@ -260,41 +358,124 @@ fn reset_security_work(
 }
 
 pub(super) fn register(app: &mut App) {
-    app.add_systems(
-        OnEnter(crate::AppState::Playing),
-        reset_security_work
-            .in_set(super::UtilityResetSet)
-            .run_if(crate::net::is_authority),
-    )
-    .add_systems(
-        PreUpdate,
-        activate_security_workers
-            .run_if(crate::net::is_authority)
-            .run_if(in_state(crate::AppState::Playing))
-            .run_if(crate::session::career_session),
-    )
-    .add_systems(
-        Update,
-        publish_security_tickets
-            .in_set(super::UtilityAiSet::BuildContext)
-            .run_if(crate::net::is_authority)
-            .run_if(in_state(crate::AppState::Playing))
-            .run_if(crate::session::career_session),
-    )
-    .add_systems(
-        Update,
-        apply_security_post_results
-            .after(super::resolve_reference_actions)
-            .in_set(super::UtilityAiSet::Resolve)
-            .run_if(crate::net::is_authority)
-            .run_if(in_state(crate::AppState::Playing))
-            .run_if(crate::session::career_session),
-    );
+    app.init_resource::<SecurityPatrol>()
+        .add_systems(
+            OnEnter(crate::AppState::Playing),
+            reset_security_work
+                .in_set(super::UtilityResetSet)
+                .run_if(crate::net::is_authority),
+        )
+        .add_systems(
+            PreUpdate,
+            activate_security_workers
+                .run_if(crate::net::is_authority)
+                .run_if(in_state(crate::AppState::Playing))
+                .run_if(crate::session::career_session),
+        )
+        .add_systems(
+            Update,
+            (publish_security_tickets, publish_patrol)
+                .in_set(super::UtilityAiSet::BuildContext)
+                .run_if(crate::net::is_authority)
+                .run_if(in_state(crate::AppState::Playing))
+                .run_if(crate::session::career_session),
+        )
+        .add_systems(
+            Update,
+            (apply_security_post_results, apply_patrol_results)
+                .after(super::resolve_reference_actions)
+                .in_set(super::UtilityAiSet::Resolve)
+                .run_if(crate::net::is_authority)
+                .run_if(in_state(crate::AppState::Playing))
+                .run_if(crate::session::career_session),
+        );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_patrol_cycles_reachable_landmarks_with_one_claim_and_a_cooldown() {
+        let mut app = App::new();
+        let mut areas = crate::lab::WalkableAreas::default();
+        areas.push(
+            crate::lab::Bounds {
+                min_x: -10.0,
+                max_x: 10.0,
+                min_z: -5.0,
+                max_z: 5.0,
+            },
+            Some("Hall".into()),
+        );
+        let nav = crate::nav::NavGraph::build(&areas, crate::nav::NAV_RADIUS);
+        let mut posts = crate::crew::CrewPosts::default();
+        for x in [-4.0, 4.0] {
+            posts.add_visit(Vec3::new(x, crate::crew::BODY_OFFSET, 0.0), Quat::IDENTITY);
+        }
+        app.insert_resource(posts)
+            .insert_resource(nav)
+            .init_resource::<Time>()
+            .init_resource::<JobBoard>()
+            .init_resource::<SecurityPatrol>()
+            .add_message::<UtilityActionResolved>()
+            .add_systems(Update, (apply_patrol_results, publish_patrol).chain());
+        let worker = app
+            .world_mut()
+            .spawn((
+                super::super::UtilityAgent::new(1, 0),
+                super::super::NpcJobProfile::new(
+                    JobDomain::Security,
+                    super::super::NarrativeTier::Support,
+                    [JobCapability::new(PATROL_CAPABILITY)],
+                ),
+                Transform::from_xyz(0.0, crate::crew::BODY_OFFSET, 0.0),
+            ))
+            .id();
+        app.update();
+        let id = patrol_ticket_id();
+        let first = app.world().resource::<JobBoard>().ticket(id).unwrap();
+        assert_eq!(first.reservation_capacity, 1);
+        assert_eq!(first.perform_seconds, 2.0);
+        assert_eq!(
+            first.target,
+            ActionTarget::Point(Vec3::new(-4.0, crate::crew::BODY_OFFSET, 0.0))
+        );
+        let claim = super::super::ReservationOwner {
+            agent: worker,
+            action_instance: 1,
+        };
+        {
+            let mut board = app.world_mut().resource_mut::<JobBoard>();
+            board.claim(id, claim).unwrap();
+            board.resolve(id, claim, ActionResult::Completed).unwrap();
+        }
+        app.world_mut().write_message(UtilityActionResolved {
+            agent: worker,
+            key: super::super::ActionKey {
+                action: UtilityActionId::PerformJob,
+                target_key: id.0,
+            },
+            claim,
+            result: ActionResult::Completed,
+        });
+        app.update();
+        assert!(app.world().resource::<JobBoard>().ticket(id).is_none());
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs(9));
+        app.update();
+        assert!(app.world().resource::<JobBoard>().ticket(id).is_none());
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs(1));
+        app.update();
+        let next = app.world().resource::<JobBoard>().ticket(id).unwrap();
+        assert_eq!(
+            next.target,
+            ActionTarget::Point(Vec3::new(4.0, crate::crew::BODY_OFFSET, 0.0))
+        );
+    }
     use crate::utility_ai::{jobs::NarrativeTier, ControlOwner};
 
     #[test]

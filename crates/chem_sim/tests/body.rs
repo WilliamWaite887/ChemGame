@@ -83,6 +83,42 @@ fn injected(data: &ChemData, key: &str, amount: i32) -> (Vitals, Bloodstream) {
     (vitals, blood)
 }
 
+#[test]
+fn status_provenance_distinguishes_active_effects_comedowns_and_delayed_effects() {
+    let data = fixture();
+    let id = data.reagent("crasher");
+    let (mut vitals, mut blood) = injected(&data, "crasher", 2);
+    let report = metabolise(&mut vitals, &mut blood, &data);
+    assert!(report.applied_statuses.contains(&(
+        id,
+        StatusKind::Hastened,
+        4.0 - chem_sim::body::TICK_SECONDS * StatusKind::Hastened.decay()
+    )));
+    assert!(report
+        .applied_statuses
+        .contains(&(id, StatusKind::Sluggish, 8.0)));
+    assert!(blood.blood.is_empty());
+    assert!(metabolise(&mut vitals, &mut blood, &data)
+        .applied_statuses
+        .is_empty());
+
+    let data = real();
+    let id = data.reagent("sulfonal");
+    let (mut vitals, mut blood) = injected(&data, "sulfonal", 2);
+    for _ in 0..21 {
+        assert!(!metabolise(&mut vitals, &mut blood, &data)
+            .applied_statuses
+            .iter()
+            .any(|(source, kind, _)| *source == id && *kind == StatusKind::Sedated));
+    }
+    assert!(metabolise(&mut vitals, &mut blood, &data)
+        .applied_statuses
+        .iter()
+        .any(|(source, kind, remaining)| *source == id
+            && *kind == StatusKind::Sedated
+            && *remaining > 0.0));
+}
+
 // ---------------------------------------------------------------------------
 // Metabolism rate
 // ---------------------------------------------------------------------------

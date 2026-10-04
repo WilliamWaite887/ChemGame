@@ -20,12 +20,8 @@
 //!    wiring at all. What is new is that it pays **research points** — the
 //!    currency M11 deliberately made scarce, which is what makes a habit
 //!    genuinely tempting against a 213-point tech tree.
-//! 3. **The risk** ([`notice_the_high`]) is the good part. An addict who is
-//!    visibly high in the lab *while a Security-role NPC is also there* raises
-//!    suspicion, per second of overlap. That turns `SecuritySuspicion` from an
-//!    invisible accumulator into something the player can watch happening —
-//!    the addict swaying is already drawn by `fx`, the officer is already
-//!    walking in — and, crucially, play around. Hold the delivery. Stall.
+//! 3. Security now discovers drugged people station-wide through
+//!    `security::discovery`, independently of whether they have a habit.
 //!
 //! And [`handle_withdrawal`]: an addict left dry turns up in a bad way and
 //! costs their department standing. You cannot cleanly stop once you have
@@ -49,10 +45,11 @@ use chem_sim::Units;
 use rand::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::antagonist::SecuritySuspicion;
 use crate::body::Bloodstream;
 use crate::chem_data::ChemDb;
-use crate::crew::{CrewMember, CrewPhase, CrewRoute};
+use crate::crew::CrewMember;
+#[cfg(test)]
+use crate::crew::CrewRoute;
 use crate::knowledge::Knowledge;
 use crate::net::is_authority;
 use crate::orders::{
@@ -74,14 +71,12 @@ impl Plugin for AddictionPlugin {
             "addiction.ron",
         ))
         .init_resource::<Addictions>()
-        .init_resource::<CarriedSuspicion>()
         .add_systems(OnEnter(AppState::Playing), arm_spawner)
         .add_systems(
             Update,
             (
                 note_doses,
                 treat_opioid_habits,
-                notice_the_high,
                 generate_addict_visits,
                 handle_addict_resolutions,
                 handle_withdrawal,
@@ -167,8 +162,7 @@ pub struct AddictionScript {
     /// `knowledge::RESEARCH_PER_SUCCESS`). That gap *is* the temptation: it is
     /// what makes a habit visibly accelerate a 213-point tech tree.
     pub research_per_sale: u32,
-    /// Suspicion per second that an addict is visibly high in the lab while a
-    /// Security-role NPC is present.
+    /// Legacy authoring field; Security now counts witnessed episodes once.
     pub suspicion_per_second: f32,
     /// Seconds without a dose before an addict turns up in withdrawal.
     pub withdrawal_after: f32,
@@ -339,98 +333,6 @@ fn treat_opioid_habits(
         .0
         .retain(|_, habit| habit.weight > 0.0 || habit.hooked(&script));
 }
-
-// ---------------------------------------------------------------------------
-// The risk
-// ---------------------------------------------------------------------------
-
-/// Raises suspicion while an addict is visibly high in front of Security.
-///
-/// The payoff of the whole system: this is the one thing in the game that
-/// makes `SecuritySuspicion` *visible*. The addict's stagger and tint are
-/// already drawn by `crate::fx` off the same statuses this reads, and the
-/// officer walking in is already drawn by `dress_crew` — so a player who is
-/// paying attention can see the raid coming and stall until one of them
-/// leaves, and a player who is not, cannot.
-fn notice_the_high(
-    time: Res<Time>,
-    script: Option<Res<Script>>,
-    addictions: Res<Addictions>,
-    mut suspicion: ResMut<SecuritySuspicion>,
-    mut carried: ResMut<CarriedSuspicion>,
-    // Residents excluded on purpose: this mechanic is about the chem lab, and
-    // the design turns on the player being able to *see* the addict who is
-    // raising suspicion and stall until they leave. A resident getting high in
-    // a corridor two departments away would raise it invisibly.
-    crew: Query<(&CrewMember, &CrewRoute, Option<&Bloodstream>), crate::crew::NotResident>,
-) {
-    let Some(script) = script else {
-        return;
-    };
-
-    // Only crew actually in the room count. Someone still walking in through
-    // the door has not been seen by anyone yet.
-    let present = || {
-        crew.iter()
-            .filter(|(_, route, _)| route.phase != CrewPhase::Leaving)
-    };
-
-    // An officer with a habit of their own is not a witness. They have the
-    // same reason as the person they would be reporting to let it go, and
-    // without this an officer who is *themselves* hooked and visibly high
-    // satisfies both halves of this check at once and quietly raises
-    // suspicion against the lab off nobody but himself.
-    //
-    // Reachable well before `crate::bent_guard` — `station.antagonist.ron`
-    // has always voiced illicit requests through Security roles, and
-    // `note_doses` hooks whoever drinks it — but a thread built entirely
-    // around selling to an officer is what made it worth stating outright.
-    // It is also the quietest strategy in the game: get the guards on it and
-    // there is nobody left to notice.
-    let security_watching = present().any(|(member, _, _)| {
-        Department::from_role(&member.role) == Some(Department::Security)
-            && !addictions
-                .0
-                .get(&member.name)
-                .is_some_and(|habit| habit.hooked(&script))
-    });
-    if !security_watching {
-        return;
-    }
-
-    let visibly_high = present()
-        .filter(|(member, _, _)| {
-            addictions
-                .0
-                .get(&member.name)
-                .is_some_and(|habit| habit.hooked(&script))
-        })
-        // "Visibly" high is exactly the set of statuses `crate::fx` already
-        // draws as a stagger and a tint, so what Security can notice is the
-        // same thing the player can see across the room.
-        .any(|(_, _, blood)| blood.is_some_and(|blood| blood.0.active_statuses().next().is_some()));
-    if !visibly_high {
-        return;
-    }
-
-    // Accumulated in a float and spent in whole points, because
-    // `SecuritySuspicion` is an integer and a fractional rise per frame would
-    // otherwise truncate to nothing at all.
-    carried.0 += script.suspicion_per_second * time.delta_secs();
-    while carried.0 >= 1.0 {
-        carried.0 -= 1.0;
-        crate::antagonist::nudge_suspicion(&mut suspicion, 1);
-    }
-}
-
-/// Sub-point suspicion, banked until it is worth a whole one.
-///
-/// A resource rather than the `Local<f32>` it was so `crate::session` can zero
-/// it between careers — `SecuritySuspicion` itself is deliberately never
-/// persisted, and leaving its fractional remainder behind would have quietly
-/// undone that.
-#[derive(Resource, Default)]
-pub struct CarriedSuspicion(pub f32);
 
 // ---------------------------------------------------------------------------
 // The income
@@ -699,21 +601,13 @@ mod tests {
                 TimerMode::Repeating,
             )))
             .init_resource::<Addictions>()
-            .init_resource::<SecuritySuspicion>()
-            .init_resource::<CarriedSuspicion>()
             .init_resource::<Shift>()
             .init_resource::<RadioLog>()
             .init_resource::<Time>()
             .add_message::<OrderResolved>()
             .add_systems(
                 Update,
-                (
-                    note_doses,
-                    treat_opioid_habits,
-                    notice_the_high,
-                    handle_withdrawal,
-                )
-                    .chain(),
+                (note_doses, treat_opioid_habits, handle_withdrawal).chain(),
             );
         app
     }
@@ -729,7 +623,7 @@ mod tests {
     ///
     /// Metabolises a few ticks after receiving, because `receive` alone only
     /// moves the dose into the bloodstream — it is `metabolise` that turns a
-    /// dose into the *statuses* `notice_the_high` reads and `fx` draws. The
+    /// dose into the *statuses* station observation reads and `fx` draws. The
     /// real game gets there on the 2-second metabolism tick; this just skips
     /// the wait.
     fn dosed_crew(app: &mut App, name: &str, role: &str, reagent: &str, units: i32) -> Entity {
@@ -897,118 +791,6 @@ mod tests {
         let addictions = app.world().resource::<Addictions>();
         assert_eq!(addictions.0["Dr. Vance"].weight, 5.0);
         assert!(addictions.0["Dr. Vance"].dry_for > 20.0);
-    }
-
-    // -- the risk ----------------------------------------------------------
-
-    /// An addict who is present and visibly high.
-    fn plant_addict(app: &mut App, name: &str, role: &str) -> Entity {
-        let entity = dosed_crew(app, name, role, "space_drugs", 20);
-        let hooked_at = app.world().resource::<Script>().hooked_at;
-        app.world_mut().resource_mut::<Addictions>().0.insert(
-            name.to_string(),
-            Habit {
-                reagent: "space_drugs".to_string(),
-                weight: hooked_at * 2.0,
-                dry_for: 0.0,
-                withdrawn: false,
-            },
-        );
-        entity
-    }
-
-    #[test]
-    fn an_addict_alone_in_the_lab_raises_no_suspicion() {
-        let mut app = addiction_app();
-        plant_addict(&mut app, "Chef Dubois", "Service");
-
-        advance(&mut app, 30.0);
-
-        assert_eq!(
-            app.world().resource::<SecuritySuspicion>().level(),
-            0,
-            "nobody saw anything"
-        );
-    }
-
-    #[test]
-    fn security_watching_an_addict_get_high_is_what_costs_you() {
-        let mut app = addiction_app();
-        plant_addict(&mut app, "Chef Dubois", "Service");
-        dosed_crew(&mut app, "Officer Reyes", "Security", "kelotane", 5);
-
-        advance(&mut app, 30.0);
-
-        assert!(
-            app.world().resource::<SecuritySuspicion>().level() > 0,
-            "an addict swaying in front of an officer is the whole risk of dealing"
-        );
-    }
-
-    #[test]
-    fn an_officer_with_a_habit_of_their_own_is_not_watching_anybody() {
-        // The quietest strategy in the game: the witness is a customer.
-        let mut app = addiction_app();
-        plant_addict(&mut app, "Chef Dubois", "Service");
-        plant_addict(&mut app, "Officer Reyes", "Security");
-
-        advance(&mut app, 30.0);
-
-        assert_eq!(
-            app.world().resource::<SecuritySuspicion>().level(),
-            0,
-            "an officer who is on it himself has the same reason as everyone else \
-             in the room to have seen nothing"
-        );
-    }
-
-    #[test]
-    fn a_high_officer_does_not_raise_suspicion_against_himself() {
-        // Both halves of the check used to be satisfiable by one person: the
-        // only Security in the room is also the only addict in the room, and
-        // suspicion climbed against a lab nobody had witnessed anything in.
-        let mut app = addiction_app();
-        plant_addict(&mut app, "Officer Reyes", "Security");
-
-        advance(&mut app, 30.0);
-
-        assert_eq!(
-            app.world().resource::<SecuritySuspicion>().level(),
-            0,
-            "he is the only person here and he is not going to report himself"
-        );
-    }
-
-    #[test]
-    fn security_alone_is_harmless() {
-        let mut app = addiction_app();
-        dosed_crew(&mut app, "Officer Reyes", "Security", "kelotane", 5);
-
-        advance(&mut app, 30.0);
-
-        assert_eq!(app.world().resource::<SecuritySuspicion>().level(), 0);
-    }
-
-    #[test]
-    fn suspicion_stops_the_moment_either_of_them_leaves() {
-        let mut app = addiction_app();
-        let addict = plant_addict(&mut app, "Chef Dubois", "Service");
-        dosed_crew(&mut app, "Officer Reyes", "Security", "kelotane", 5);
-        advance(&mut app, 20.0);
-        let while_watched = app.world().resource::<SecuritySuspicion>().level();
-        assert!(while_watched > 0);
-
-        app.world_mut()
-            .get_mut::<CrewRoute>(addict)
-            .unwrap()
-            .leave();
-        advance(&mut app, 60.0);
-
-        assert_eq!(
-            app.world().resource::<SecuritySuspicion>().level(),
-            while_watched,
-            "walking out is the play, and it has to actually work"
-        );
     }
 
     // -- withdrawal --------------------------------------------------------

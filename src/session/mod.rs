@@ -93,6 +93,7 @@ pub(crate) fn clear_session_state(world: &mut World) {
     reset::<crate::antagonist::UnderworldStanding>(world);
     reset::<crate::antagonist::SecuritySuspicion>(world);
     reset::<crate::security::RaidSchedule>(world);
+    reset::<crate::security::DrugObservations>(world);
     reset::<crate::rogue_security::RogueRedeemed>(world);
     reset::<crate::arc::ThwartedAntags>(world);
     reset::<crate::arc::DriftClock>(world);
@@ -128,7 +129,6 @@ pub(crate) fn clear_session_state(world: &mut World) {
     reset::<crate::shift::PersistedProgress>(world);
     reset::<crate::shift::ForecastClock>(world);
     reset::<crate::hazards::IncidentGrace>(world);
-    reset::<crate::addiction::CarriedSuspicion>(world);
     reset::<crate::ui::LastPanel>(world);
     reset::<crate::ui::mixing::PackagingDraft>(world);
     reset::<crate::ui::LastSignState>(world);

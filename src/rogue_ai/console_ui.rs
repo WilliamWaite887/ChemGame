@@ -42,7 +42,7 @@ pub(super) fn register(app: &mut App) {
         .add_systems(OnExit(AppState::Playing), reset)
         .add_systems(
             Update,
-            (opened, buttons, draw)
+            (opened, buttons, closed, draw)
                 .chain()
                 .run_if(in_state(AppState::Playing)),
         );
@@ -94,6 +94,26 @@ fn buttons(
             }
         }
     }
+}
+
+/// Tells the authority when the console closes, however it closed (Esc, the
+/// log-off button), so it stops pushing refreshes that would reopen it.
+fn closed(
+    modes: Query<&InteractionMode, With<LocalPlayer>>,
+    view: Res<View>,
+    mut was_open: Local<bool>,
+    mut requests: MessageWriter<AiConsoleAction>,
+) {
+    let open = modes.iter().any(|mode| *mode == InteractionMode::AiConsole);
+    if *was_open && !open {
+        if let Some(view) = view.0.as_ref() {
+            requests.write(AiConsoleAction {
+                target: view.target,
+                choice: AiConsoleChoice::LogOff,
+            });
+        }
+    }
+    *was_open = open;
 }
 
 fn draw(
@@ -229,7 +249,7 @@ mod tests {
     fn the_panel_systems_have_disjoint_access() {
         let mut world = World::new();
         let mut schedule = bevy::ecs::schedule::Schedule::default();
-        schedule.add_systems((opened, buttons, draw).chain());
+        schedule.add_systems((opened, buttons, closed, draw).chain());
         schedule.initialize(&mut world).expect("schedule builds");
     }
 }

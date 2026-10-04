@@ -1836,9 +1836,7 @@ fn spawn_machine_at(commands: &mut Commands, id: &str, placement: &MachinePlacem
                 crate::containers::ContainerKind::LargeBeaker.capacity(),
             )));
         }
-        MachineKind::DeliveryWindow
-        | MachineKind::StandingBoard
-        | MachineKind::Locker => {}
+        MachineKind::DeliveryWindow | MachineKind::StandingBoard | MachineKind::Locker => {}
     }
     machine
 }

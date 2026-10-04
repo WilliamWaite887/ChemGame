@@ -839,6 +839,7 @@ fn merge_puddles(
     db: Res<ChemDb>,
     solids: Query<(Entity, &Transform, &crate::lab::Solid)>,
     mut puddles: Query<(Entity, &Transform, &mut ChemicalPuddle)>,
+    mut observations: Option<ResMut<crate::security::DrugObservations>>,
 ) {
     let mut snapshot: Vec<(Entity, Vec3, f32, bool)> = puddles
         .iter()
@@ -913,6 +914,9 @@ fn merge_puddles(
             });
         }
         commands.entity(right).despawn();
+        if let Some(observations) = observations.as_deref_mut() {
+            observations.merge_spills(left, right);
+        }
     }
 }
 

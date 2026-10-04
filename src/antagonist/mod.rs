@@ -64,15 +64,6 @@ const RESIDENT_OFFER_RETRY_SECONDS: f32 = 1.0;
 /// arriving from elsewhere, not an instant reaction.
 const CHAOS_DELAY_SECONDS: (f32, f32) = (60.0, 180.0);
 
-/// How much a successful illicit delivery raises Security's hidden suspicion.
-///
-/// Applied as one lump at resolution rather than split across "now" and
-/// "when the chaos line airs" — the meter is never shown to the player, so
-/// there is nothing for a second, separately-timed bump to buy beyond
-/// complexity. Both the immediate exposure and the fallout that is already in
-/// motion are real the moment the delivery happens.
-const SUSPICION_PER_DELIVERY: i32 = 5;
-
 /// How much a successful illicit delivery raises underworld standing. A flat
 /// constant rather than the ordinary reward curve — that curve exists to
 /// punish making someone wait, and an antagonist's patience is already drawn
@@ -633,7 +624,6 @@ fn handle_illicit_resolutions(
     db: Res<ChemDb>,
     mut resolved: MessageReader<OrderResolved>,
     mut underworld: ResMut<UnderworldStanding>,
-    mut suspicion: ResMut<SecuritySuspicion>,
     mut broadcasts: ResMut<PendingBroadcasts>,
     mut radio: ResMut<RadioLog>,
     mut raid_schedule: Option<ResMut<crate::security::RaidSchedule>>,
@@ -657,16 +647,10 @@ fn handle_illicit_resolutions(
         };
         let reagent_key = &db.reagents.get(reagent).key;
 
-        // The meters move for *any* successful illicit delivery, whether or
-        // not this file happens to author a request for that reagent.
-        //
-        // They used to be inside the lookup below, which was fine while this
-        // module was the only thing that ever created an `IllicitOrder`. Since
-        // `crate::addiction`, it is not: a returning addict asks for whatever
-        // they are hooked on, which may have no `station.antagonist.ron` entry
-        // at all — and every sale to them would silently have cost nothing.
+        // Every successful illicit delivery earns underworld credit, including
+        // returning addicts asking for unauthored drugs. Security pressure
+        // comes from discoveries and explicit incidents rather than the sale.
         nudge_underworld(&mut underworld, UNDERWORLD_PER_DELIVERY);
-        nudge_suspicion(&mut suspicion, SUSPICION_PER_DELIVERY);
         if let Some(observed) = observed.as_deref_mut() {
             observed.write(crate::social::ObservedAction {
                 actor: Entity::PLACEHOLDER,
@@ -696,18 +680,20 @@ fn handle_illicit_resolutions(
         // arms immediately below *is* the consequence — rather than queuing
         // a redundant second one.
         if request.sting_chance > 0.0 && rng.random_bool(request.sting_chance) {
-            if let Some(schedule) = raid_schedule.as_mut() {
-                schedule.arm_sting(STING_WARNING_SECONDS);
+            if raid_schedule
+                .as_mut()
+                .is_some_and(|schedule| schedule.arm_sting(STING_WARNING_SECONDS))
+            {
+                radio.push(
+                    RadioEntry::new(
+                        crate::radio::RadioChannel::Security,
+                        crate::security::STING_WARNING_LINE,
+                    )
+                    .speaker("Warden Bex")
+                    .negative()
+                    .urgent(),
+                );
             }
-            radio.push(
-                RadioEntry::new(
-                    crate::radio::RadioChannel::Security,
-                    "Something about that last delivery didn't sit right. Security's already moving.",
-                )
-                .speaker("Warden Bex")
-                .negative()
-                .urgent(),
-            );
             continue;
         }
 
@@ -853,7 +839,7 @@ mod tests {
 
         let mut suspicion = SecuritySuspicion::default();
         for _ in 0..500 {
-            nudge_suspicion(&mut suspicion, SUSPICION_PER_DELIVERY);
+            nudge_suspicion(&mut suspicion, 5);
         }
         assert_eq!(suspicion.level(), SUSPICION_MAX);
     }
@@ -1179,7 +1165,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sale_of_something_this_file_never_authored_still_costs_you() {
+    fn an_unauthored_sale_rewards_underworld_without_unwitnessed_suspicion() {
         // The regression guard for `crate::addiction`. A returning addict asks
         // for whatever they are hooked on, which may have no request authored
         // here at all — and the meters used to sit *inside* the script lookup,
@@ -1206,8 +1192,8 @@ mod tests {
         );
         assert_eq!(
             app.world().resource::<SecuritySuspicion>().level(),
-            SUSPICION_PER_DELIVERY,
-            "and so does Security"
+            0,
+            "Security needs a discovery rather than an unwitnessed sale"
         );
         assert_eq!(
             app.world().resource::<PendingBroadcasts>().len(),

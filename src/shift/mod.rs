@@ -22,7 +22,6 @@ use bevy_replicon::prelude::*;
 use rand::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::addiction::CarriedSuspicion;
 use crate::antagonist::SecuritySuspicion;
 use crate::chem_data::ChemDb;
 use crate::containers::{spawn_container, Container, ContainerKind};
@@ -655,7 +654,6 @@ pub fn apply_requisition(
     rng: &mut impl Rng,
     db: &ChemDb,
     suspicion: Option<&mut SecuritySuspicion>,
-    carried: Option<&mut CarriedSuspicion>,
     delivery_station: DeliveryStation,
     kind: RequisitionKind,
 ) -> bool {
@@ -707,9 +705,6 @@ pub fn apply_requisition(
         RequisitionKind::QuietWord => {
             if let Some(suspicion) = suspicion {
                 crate::antagonist::clear_suspicion(suspicion);
-            }
-            if let Some(carried) = carried {
-                carried.0 = 0.0;
             }
         }
     }
@@ -978,7 +973,6 @@ fn handle_requisition(
     present_produce: Query<&Produce>,
     db: Res<ChemDb>,
     mut suspicion: Option<ResMut<SecuritySuspicion>>,
-    mut carried: Option<ResMut<CarriedSuspicion>>,
     mut radio: ResMut<RadioLog>,
     delivery_stations: Option<Res<DeliveryStations>>,
 ) {
@@ -1018,7 +1012,6 @@ fn handle_requisition(
             &mut rng,
             &db,
             suspicion.as_deref_mut(),
-            carried.as_deref_mut(),
             delivery_station,
             request.kind,
         ) {
@@ -3291,19 +3284,17 @@ mod tests {
     }
 
     #[test]
-    fn quiet_word_zeroes_both_suspicion_meters() {
+    fn quiet_word_zeroes_security_suspicion() {
         let (mut app, board) = with_standing(Department::Security, 10);
         app.insert_resource({
             let mut m = SecuritySuspicion::default();
             m.restore(7);
             m
         });
-        app.insert_resource(CarriedSuspicion(0.5));
 
         requisition(&mut app, board, RequisitionKind::QuietWord);
 
         assert_eq!(app.world().resource::<SecuritySuspicion>().level(), 0);
-        assert_eq!(app.world().resource::<CarriedSuspicion>().0, 0.0);
     }
 
     /// Reads one field off a banked [`crate::orders::Requisition`].

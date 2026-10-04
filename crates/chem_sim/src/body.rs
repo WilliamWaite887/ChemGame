@@ -491,6 +491,11 @@ pub struct TickReport {
     pub purged: Vec<(ReagentId, Units)>,
     /// Reagents whose one-shot `after_effects` fired this tick.
     pub after_effects: Vec<ReagentId>,
+    /// Status applications, with reagent provenance and remaining contribution
+    /// duration after purity scaling and this tick's decay. Consumers can
+    /// attribute lingering symptoms without confusing another reagent's
+    /// refresh of the same aggregate status.
+    pub applied_statuses: Vec<(ReagentId, StatusKind, f32)>,
     pub reactions: ResolveReport,
 }
 
@@ -509,6 +514,7 @@ impl std::ops::AddAssign for PurgeRequest {
 
 #[derive(Clone, Copy, Debug)]
 struct EffectContext {
+    reagent: ReagentId,
     purity: f32,
     current_volume: Units,
     critically_injured: bool,
@@ -524,6 +530,7 @@ fn apply_effect(
     report: &mut TickReport,
 ) -> PurgeRequest {
     let EffectContext {
+        reagent,
         purity,
         current_volume,
         critically_injured,
@@ -575,7 +582,14 @@ fn apply_effect(
             kind,
             seconds,
             intensity,
-        } => blood.add_status(kind, seconds * purity, intensity),
+        } => {
+            blood.add_status(kind, seconds * purity, intensity);
+            if seconds * purity > 0.0 && intensity > 0.0 {
+                report
+                    .applied_statuses
+                    .push((reagent, kind, seconds * purity));
+            }
+        }
         ReagentEffect::DelayedStatus {
             after_ticks,
             kind,
@@ -584,6 +598,11 @@ fn apply_effect(
         } => {
             if ticks_present >= after_ticks {
                 blood.add_status(kind, seconds * purity, intensity);
+                if seconds * purity > 0.0 && intensity > 0.0 {
+                    report
+                        .applied_statuses
+                        .push((reagent, kind, seconds * purity));
+                }
             }
         }
         ReagentEffect::AccumulatedHarm(kind, amount) => {
@@ -771,6 +790,7 @@ pub fn metabolise(vitals: &mut Vitals, blood: &mut Bloodstream, data: &ChemData)
             purge += apply_effect(
                 *effect,
                 EffectContext {
+                    reagent: *id,
                     purity,
                     current_volume: *volume,
                     critically_injured,
@@ -794,6 +814,9 @@ pub fn metabolise(vitals: &mut Vitals, blood: &mut Bloodstream, data: &ChemData)
     for entry in &mut blood.statuses {
         entry.1.remaining -= TICK_SECONDS * entry.0.decay();
     }
+    for (_, kind, remaining) in &mut report.applied_statuses {
+        *remaining = (*remaining - TICK_SECONDS * kind.decay()).max(0.0);
+    }
     blood.statuses.retain(|(_, state)| state.remaining > 0.0);
 
     // 5. Work off the doses, then fire a reagent's comedown exactly once when
@@ -815,6 +838,7 @@ pub fn metabolise(vitals: &mut Vitals, blood: &mut Bloodstream, data: &ChemData)
                     purge += apply_effect(
                         *effect,
                         EffectContext {
+                            reagent: id,
                             purity,
                             current_volume: metabolised,
                             critically_injured,

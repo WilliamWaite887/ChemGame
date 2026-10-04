@@ -990,11 +990,12 @@ fn handle_consume(
 }
 
 /// Runs the metabolism tick for every body in the lab.
-fn run_metabolism(
+pub(crate) fn run_metabolism(
     time: Res<Time>,
     db: Option<Res<ChemDb>>,
     mut clock: ResMut<MetabolismClock>,
-    mut bodies: Query<(&mut Body, &mut Bloodstream)>,
+    mut bodies: Query<(Entity, &mut Body, &mut Bloodstream)>,
+    mut observations: Option<ResMut<crate::security::DrugObservations>>,
 ) {
     let Some(db) = db else {
         return;
@@ -1008,7 +1009,7 @@ fn run_metabolism(
         return;
     }
 
-    for (mut body, mut blood) in &mut bodies {
+    for (entity, mut body, mut blood) in &mut bodies {
         // An untouched chemist with no damage has nothing a tick could change,
         // and mutating through the `Mut` guard would flag the component as
         // changed and wake the HUD and replication for nothing.
@@ -1016,7 +1017,16 @@ fn run_metabolism(
             continue;
         }
         for _ in 0..ticks {
-            metabolise(&mut body.0, &mut blood.0, &db);
+            let report = metabolise(&mut body.0, &mut blood.0, &db);
+            if let Some(observations) = observations.as_deref_mut() {
+                observations.record_symptoms(
+                    entity,
+                    &blood.0,
+                    report.applied_statuses,
+                    &db,
+                    time.elapsed_secs(),
+                );
+            }
         }
     }
 }

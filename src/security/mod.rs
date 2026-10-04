@@ -1,12 +1,12 @@
 //! Security's response to a lab that has been dealing.
 //!
-//! [`crate::antagonist::SecuritySuspicion`] builds invisibly — a successful
-//! illicit delivery raises it, nothing else touches it. Cross the threshold
+//! [`crate::antagonist::SecuritySuspicion`] builds from witnessed discoveries
+//! and existing station incidents. Cross the standing-adjusted threshold
 //! and Security responds in three beats: a warning over the radio, a real
 //! window to act on it, then an officer who inspects whatever is physically
 //! sitting out right now.
 //!
-//! Inspections are physical: officers walk to an accessible Chemistry batch
+//! Inspections are physical: officers walk between accessible Chemistry batches
 //! and inspect only nearby, unobstructed loose containers. Held, loaded and
 //! stored containers require an explicit search and are outside this sweep.
 //! Seized contents are preserved in the Security evidence locker.
@@ -15,6 +15,11 @@
 //! A [`crate::labels::Label`] is a claim about which chemical a container
 //! holds, and an officer who is not looking very hard takes it at its word —
 //! see [`reads_as`] and [`officer_reads_the_labels`].
+
+mod discovery;
+#[cfg(debug_assertions)]
+mod playtest;
+pub(crate) use discovery::DrugObservations;
 
 use bevy::prelude::*;
 use chem_sim::{Category, ReagentId, Solution};
@@ -46,10 +51,17 @@ impl Plugin for SecurityPlugin {
             (schedule_raid, run_sweep)
                 .chain()
                 .after(threat::PromoteScripts)
+                .after(discovery::apply_inspections)
+                .after(discovery::notice_high)
                 .run_if(is_authority)
                 .run_if(in_state(AppState::Playing))
                 .run_if(crate::session::career_session),
         );
+        discovery::register(app);
+        #[cfg(debug_assertions)]
+        if std::env::args().any(|arg| arg == "--security-raid-playtest") {
+            playtest::install(app);
+        }
     }
 }
 
@@ -89,6 +101,31 @@ pub struct SecurityScript {
     /// label that disagreed with its own contents.
     pub forged_line: String,
     pub clean_line: String,
+    #[serde(default = "default_discovery_points")]
+    pub discovery_points: i32,
+    #[serde(default = "default_rearm_seconds")]
+    pub rearm_seconds: f32,
+    #[serde(default = "default_cooldown_seconds")]
+    pub cooldown_seconds: f32,
+    #[serde(default = "default_search_seconds")]
+    pub search_seconds: f32,
+}
+
+fn default_discovery_points() -> i32 {
+    5
+}
+fn default_rearm_seconds() -> f32 {
+    10.0
+}
+fn default_cooldown_seconds() -> f32 {
+    60.0
+}
+fn default_search_seconds() -> f32 {
+    180.0
+}
+
+fn raid_threshold(base: i32, standing: i32) -> i32 {
+    base.saturating_add(standing).clamp(5, 25)
 }
 
 /// This thread's authored script, once loaded.
@@ -110,6 +147,12 @@ struct RaidOfficer {
     /// they arrive — a beat of "something is happening" before it does.
     dwell: f32,
     target: Option<Entity>,
+    checked: std::collections::HashSet<Entity>,
+    elapsed: f32,
+    thorough: Option<bool>,
+    seized: bool,
+    forged: bool,
+    incomplete: bool,
 }
 
 /// When the next warning or sweep is due. `None` means suspicion has not
@@ -124,6 +167,9 @@ struct RaidOfficer {
 #[derive(Resource, Default)]
 pub(crate) struct RaidSchedule {
     pub(crate) clock: threat::Countdown,
+    cooldown: f32,
+    searching: bool,
+    pending_sting: Option<f32>,
 }
 
 impl RaidSchedule {
@@ -133,18 +179,26 @@ impl RaidSchedule {
     /// sting. The "only if nothing is already armed" guard lives here rather
     /// than at that call site, because it is this schedule's invariant, not
     /// the stinger's.
-    pub(crate) fn arm_sting(&mut self, seconds: f32) {
-        if !self.clock.is_armed() {
-            self.clock.arm(seconds, 0);
+    pub(crate) fn arm_sting(&mut self, seconds: f32) -> bool {
+        if self.clock.is_armed() {
+            return false;
         }
+        if self.searching || self.cooldown > 0.0 {
+            self.pending_sting.get_or_insert(seconds);
+            return false;
+        }
+        self.clock.arm(seconds, 0);
+        true
     }
 }
 
+pub(crate) const STING_WARNING_LINE: &str =
+    "Something about that last delivery didn't sit right. Security's already moving.";
+
 /// Watches suspicion, warns, then sends the officer in.
 ///
-/// Gated on `Shift::accepting_orders` exactly like a legitimate visit or an
-/// antagonist's — a raid is new traffic in the sense the sign controls, not
-/// an order already in progress, so a declared break holds it off too.
+/// The order sign does not control Security access. A warned raid retains
+/// its full notice, and only an active raid or its cooldown delays dispatch.
 #[allow(clippy::too_many_arguments)]
 fn schedule_raid(
     mut commands: Commands,
@@ -160,13 +214,25 @@ fn schedule_raid(
     let Some(script) = script else {
         return;
     };
-    if !shift.accepting_orders || !officers.is_empty() {
+    schedule.cooldown = (schedule.cooldown - time.delta_secs()).max(0.0);
+    if schedule.cooldown > 0.0 || !officers.is_empty() {
+        return;
+    }
+    if let Some(seconds) = schedule.pending_sting.take() {
+        schedule.clock.arm(seconds, 0);
+        radio.push(
+            RadioEntry::new(crate::radio::RadioChannel::Security, STING_WARNING_LINE)
+                .speaker("Warden Bex")
+                .negative()
+                .urgent(),
+        );
         return;
     }
 
     match schedule.clock.tick(time.delta_secs()) {
         threat::Ticked::Waiting => return,
         threat::Ticked::Fires(_) => {
+            schedule.searching = true;
             let officer_def = CrewDef {
                 name: "Security".to_string(),
                 role: "Security".to_string(),
@@ -176,13 +242,19 @@ fn schedule_raid(
             commands.entity(officer).insert(RaidOfficer {
                 dwell: script.dwell_seconds,
                 target: None,
+                checked: Default::default(),
+                elapsed: 0.0,
+                thorough: None,
+                seized: false,
+                forged: false,
+                incomplete: false,
             });
             return;
         }
         threat::Ticked::Idle => {}
     }
 
-    if suspicion.level() >= script.threshold {
+    if suspicion.level() >= raid_threshold(script.threshold, shift.standing(Department::Security)) {
         // A `LookTheOtherWay` requisition absorbs the raid before it's ever
         // called in: suspicion still clears (matching the ordinary case
         // below), but no warning is armed and no officer ever spawns.
@@ -320,15 +392,22 @@ fn officer_reads_the_labels(standing: i32, roll: f64) -> bool {
 // The sweep
 // ---------------------------------------------------------------------------
 
-/// After the announced window, walk to one accessible batch and inspect its
-/// immediate surroundings. There is no remote disposal or inventory search.
+/// After the announced window, walk between accessible batches and inspect
+/// their immediate surroundings. There is no remote disposal or inventory search.
 #[allow(clippy::too_many_arguments)]
 fn run_sweep(
     mut commands: Commands,
     db: Res<ChemDb>,
     script: Option<Res<Script>>,
     time: Res<Time>,
-    mut officers: Query<(Entity, &mut RaidOfficer, &mut CrewRoute, &Transform)>,
+    mut officers: Query<(
+        Entity,
+        &mut RaidOfficer,
+        &mut CrewRoute,
+        &Transform,
+        Option<&crate::body::Body>,
+        Option<&crate::body::Bloodstream>,
+    )>,
     containers: Query<
         (Entity, &Container, Option<&Label>, &Transform),
         (
@@ -347,141 +426,184 @@ fn run_sweep(
     lockers: Query<(Entity, &Transform), With<crate::security_case::CaseLocker>>,
     mut shift: ResMut<Shift>,
     mut radio: ResMut<RadioLog>,
+    mut schedule: Option<ResMut<RaidSchedule>>,
 ) {
     let Some(script) = script else {
         return;
     };
-    for (entity, mut officer, mut route, position) in &mut officers {
-        if route.phase != CrewPhase::Waiting {
-            continue;
-        }
-        officer.dwell -= time.delta_secs();
-        if officer.dwell > 0.0 {
-            continue;
-        }
-
-        if officer.target.is_none() {
-            let next = containers
-                .iter()
-                .filter(|(_, container, _, at)| {
-                    !container.solution.is_empty()
-                        && areas.as_ref().is_none_or(|areas| {
-                            areas.room_at(at.translation).is_some_and(|room| {
-                                matches!(room, "Chemistry" | "Mixing Hall" | "Reaction Bay")
-                            })
-                        })
-                })
-                .filter(|(_, _, _, at)| {
-                    nav.as_ref().is_none_or(|nav| {
-                        nav.path(position.translation, nav.standable_goal(at.translation))
-                            .is_some()
+    let lab_room = |point| {
+        areas.as_ref().is_none_or(|areas| {
+            areas
+                .room_at(point)
+                .is_some_and(|room| matches!(room, "Chemistry" | "Mixing Hall" | "Reaction Bay"))
+        })
+    };
+    for (entity, mut officer, mut route, position, body, blood) in &mut officers {
+        officer.elapsed += time.delta_secs();
+        let failed = officer.elapsed >= script.search_seconds
+            || route.routing_failed()
+            || body.is_some_and(|body| body.0.collapsed)
+            || blood.is_some_and(|blood| blood.0.incapacitated());
+        if failed {
+            officer.incomplete = true;
+        } else {
+            if route.phase != CrewPhase::Waiting {
+                continue;
+            }
+            officer.dwell -= time.delta_secs();
+            if officer.dwell > 0.0 {
+                continue;
+            }
+            let standing = shift.standing(Department::Security);
+            officer
+                .thorough
+                .get_or_insert_with(|| officer_reads_the_labels(standing, rand::rng().random()));
+            loop {
+                // Revalidate targets after movement: rinsing, picking up and storing
+                // a batch work until an officer is actually standing over it.
+                if let Some(target) = officer.target.take() {
+                    if containers.get(target).is_err() {
+                        officer.incomplete = true;
+                        officer.checked.insert(target);
+                    }
+                }
+                let mut candidates: Vec<_> = containers
+                    .iter()
+                    .filter(|(id, container, _, at)| {
+                        !officer.checked.contains(id)
+                            && !container.solution.is_empty()
+                            && lab_room(at.translation)
                     })
-                })
-                .min_by(|a, b| {
+                    .collect();
+                candidates.sort_by(|a, b| {
                     a.3.translation
                         .distance_squared(position.translation)
                         .total_cmp(&b.3.translation.distance_squared(position.translation))
+                        .then(a.0.to_bits().cmp(&b.0.to_bits()))
                 });
-            if let Some((target, _, _, at)) = next {
-                officer.target = Some(target);
+                let next = candidates.into_iter().find(|(id, _, _, at)| {
+                    let reachable = nav.as_ref().is_none_or(|nav| {
+                        let approach = nav.standable_goal(at.translation);
+                        approach.xz().distance(at.translation.xz()) <= 1.85
+                            && (approach.y + crate::crew::BODY_OFFSET - at.translation.y).abs()
+                                < 1.1
+                            && nav.path(position.translation, approach).is_some()
+                    });
+                    if !reachable {
+                        officer.incomplete = true;
+                        officer.checked.insert(*id);
+                    }
+                    reachable
+                });
+                let Some((target, _, _, at)) = next else {
+                    break;
+                };
                 if position.translation.xz().distance(at.translation.xz()) > 1.85 {
                     if let Some(nav) = nav.as_ref() {
+                        officer.target = Some(target);
+                        officer.dwell = script.dwell_seconds;
                         *route = CrewRoute::to(nav.standable_goal(at.translation));
+                        crate::speech::say(
+                            &mut commands,
+                            entity,
+                            "Checking the next bench.",
+                            crate::speech::SpeechTone::Wary,
+                        );
+                        break;
+                    }
+                    officer.incomplete = true;
+                    officer.checked.insert(target);
+                    continue;
+                }
+                let batch: Vec<_> = containers
+                    .iter()
+                    .filter(|(id, _, _, at)| {
+                        !officer.checked.contains(id)
+                            && lab_room(at.translation)
+                            && position.translation.xz().distance(at.translation.xz()) <= 1.85
+                            && (position.translation.y - at.translation.y).abs() < 1.1
+                            && !solids.iter().any(|(solid_at, solid)| {
+                                crate::interaction::authority_segment_blocked(
+                                    position.translation + Vec3::Y * 0.65,
+                                    at.translation,
+                                    solid_at.translation,
+                                    solid.half_extents,
+                                )
+                            })
+                    })
+                    .map(|(id, container, label, _)| {
+                        (id, reads_as(&db, &container.solution, label))
+                    })
+                    .collect();
+                if batch.is_empty() || !batch.iter().any(|(id, _)| *id == target) {
+                    officer.incomplete = true;
+                    officer.checked.insert(target);
+                }
+                let bare = batch.iter().any(|(_, reads)| *reads == Reads::Bare);
+                let inspect = bare || officer.thorough.unwrap_or(false);
+                for (id, reads) in batch {
+                    officer.checked.insert(id);
+                    if reads == Reads::Clean || !inspect {
                         continue;
+                    }
+                    if let Some((locker, locker_at)) = lockers.iter().next() {
+                        commands.entity(id).insert((
+                            crate::containers::Stored(locker),
+                            crate::security_case::CaseCustody(0),
+                            Transform::from_translation(locker_at.translation),
+                            Visibility::Hidden,
+                        ));
+                        officer.seized = true;
+                        officer.forged |= reads == Reads::Covered;
+                    } else {
+                        officer.incomplete = true;
                     }
                 }
             }
-        }
-
-        // Two passes, because whether a labelled bottle survives depends on
-        // what the *rest* of the bench looks like, which is not known until
-        // everything has been classified.
-        let suspect: Vec<(Entity, Reads)> = containers
-            .iter()
-            .filter(|(_, _, _, at)| {
-                position.translation.xz().distance(at.translation.xz()) <= 1.85
-                    && (position.translation.y - at.translation.y).abs() < 1.1
-                    && !solids.iter().any(|(solid_at, solid)| {
-                        crate::interaction::authority_segment_blocked(
-                            position.translation + Vec3::Y * 0.65,
-                            at.translation,
-                            solid_at.translation,
-                            solid.half_extents,
-                        )
-                    })
-            })
-            .map(|(id, container, label, _)| (id, reads_as(&db, &container.solution, label)))
-            .filter(|(_, reads)| *reads != Reads::Clean)
-            .collect();
-
-        let bare = suspect.iter().any(|(_, reads)| *reads == Reads::Bare);
-        // One roll for the whole sweep rather than one per container: this is
-        // a single judgement about how thorough this officer is being. Rolling
-        // per bottle would mean a lab holding ten labelled beakers is caught
-        // near-certainly and one holding a single beaker almost never — which
-        // would punish keeping stock rather than telling a lie.
-        //
-        // And a bare bottle skips the roll entirely. Once the officer has
-        // physically turned up contraband nobody even tried to hide, they are
-        // going to read everything else properly: one careless beaker blows
-        // the cover on every careful one beside it.
-        let seized = !lockers.is_empty()
-            && (bare
-                || (!suspect.is_empty()
-                    && officer_reads_the_labels(
-                        shift.standing(Department::Security),
-                        rand::rng().random::<f64>(),
-                    )));
-
-        if seized {
-            for (id, _) in &suspect {
-                if let Some((locker, at)) = lockers.iter().next() {
-                    commands.entity(*id).insert((
-                        crate::containers::Stored(locker),
-                        crate::security_case::CaseCustody(0),
-                        Transform::from_translation(at.translation),
-                        Visibility::Hidden,
-                    ));
-                }
+            if officer.target.is_some() {
+                continue;
             }
         }
-
-        // Forgery is the more serious finding whenever it is among what was
-        // seized, however the officer came to look that closely.
-        let forged = seized && suspect.iter().any(|(_, reads)| *reads == Reads::Covered);
-
-        if seized {
-            let penalty = if forged {
+        if officer.seized {
+            let penalty = if officer.forged {
                 FORGERY_PENALTY
             } else {
                 RAID_PENALTY
             };
-            let line = if forged {
+            shift.adjust(Department::Security, penalty);
+        }
+        let line = if officer.seized {
+            if officer.forged {
                 &script.forged_line
             } else {
                 &script.confiscation_line
-            };
-            shift.adjust(Department::Security, penalty);
-            radio.push(
-                RadioEntry::new(crate::radio::RadioChannel::Security, line.clone())
-                    .speaker("Officer Reyes")
-                    .negative(),
-            );
-            info!("security raid: contraband confiscated, {penalty} standing (forged: {forged})");
+            }
+        } else if officer.incomplete {
+            "Security could not complete the Chemistry search. The inspection is closed without a clean finding."
         } else {
-            // Identical whether the bench was clean or the labels held. The
-            // player is not told which, and never should be.
-            radio.push(
-                RadioEntry::new(
-                    crate::radio::RadioChannel::Security,
-                    script.clean_line.clone(),
-                )
-                .speaker("Officer Reyes")
-                .positive(),
-            );
-            info!("security raid: clean ({} covered)", suspect.len());
+            &script.clean_line
+        };
+        let text = if officer.seized && officer.incomplete {
+            format!("{line} Some areas could not be checked.")
+        } else {
+            line.to_string()
+        };
+        let entry = RadioEntry::new(crate::radio::RadioChannel::Security, text.clone())
+            .speaker("Officer Reyes");
+        radio.push(if officer.seized || officer.incomplete {
+            entry.negative()
+        } else {
+            entry.positive()
+        });
+        crate::speech::say(&mut commands, entity, text, crate::speech::SpeechTone::Wary);
+        info!(
+            "security raid completed: seized={}, forged={}, incomplete={}",
+            officer.seized, officer.forged, officer.incomplete
+        );
+        if let Some(schedule) = schedule.as_deref_mut() {
+            schedule.cooldown = script.cooldown_seconds;
+            schedule.searching = false;
         }
-
         commands.entity(entity).remove::<RaidOfficer>();
         route.leave();
     }
@@ -543,6 +665,12 @@ mod tests {
                 RaidOfficer {
                     dwell,
                     target: None,
+                    checked: Default::default(),
+                    elapsed: 0.0,
+                    thorough: None,
+                    seized: false,
+                    forged: false,
+                    incomplete: false,
                 },
                 route,
                 Transform::from_xyz(0.0, 0.93, 0.0),
@@ -990,5 +1118,246 @@ mod tests {
             READS_EVERYTHING,
             "a sweep judges contents; a label only ever explains them"
         );
+    }
+
+    #[test]
+    fn standing_changes_evidence_threshold_and_closing_orders_does_not_pause_notice() {
+        for standing in [-10, 0, 10] {
+            let mut app = schedule_app();
+            app.world_mut()
+                .resource_mut::<Shift>()
+                .adjust(Department::Security, standing);
+            app.world_mut().resource_mut::<Shift>().accepting_orders = false;
+            let threshold = raid_threshold(15, standing);
+            app.world_mut()
+                .resource_mut::<SecuritySuspicion>()
+                .restore(threshold - 1);
+            advance(&mut app, 0.1);
+            assert!(!app.world().resource::<RaidSchedule>().clock.is_armed());
+            app.world_mut()
+                .resource_mut::<SecuritySuspicion>()
+                .restore(threshold);
+            advance(&mut app, 0.1);
+            assert_eq!(
+                app.world().resource::<RaidSchedule>().clock.remaining(),
+                Some(25.0)
+            );
+            advance(&mut app, 24.0);
+            assert_eq!(
+                app.world_mut()
+                    .query::<&RaidOfficer>()
+                    .iter(app.world())
+                    .count(),
+                0
+            );
+            advance(&mut app, 1.1);
+            assert_eq!(
+                app.world_mut()
+                    .query::<&RaidOfficer>()
+                    .iter(app.world())
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn cooldown_preserves_fresh_evidence_and_prevents_a_second_raid() {
+        let mut app = schedule_app();
+        app.world_mut().resource_mut::<RaidSchedule>().cooldown = 60.0;
+        app.world_mut()
+            .resource_mut::<SecuritySuspicion>()
+            .restore(15);
+        advance(&mut app, 59.0);
+        assert!(!app.world().resource::<RaidSchedule>().clock.is_armed());
+        assert_eq!(app.world().resource::<SecuritySuspicion>().level(), 15);
+        advance(&mut app, 1.0);
+        assert_eq!(
+            app.world().resource::<RaidSchedule>().clock.remaining(),
+            Some(25.0)
+        );
+        app.world_mut()
+            .resource_mut::<SecuritySuspicion>()
+            .restore(5);
+        advance(&mut app, 1.0);
+        assert_eq!(app.world().resource::<SecuritySuspicion>().level(), 5);
+    }
+
+    #[test]
+    fn a_sting_during_search_waits_for_the_cooldown_then_keeps_its_full_warning() {
+        let mut app = schedule_app();
+        {
+            let mut schedule = app.world_mut().resource_mut::<RaidSchedule>();
+            schedule.searching = true;
+            assert!(!schedule.arm_sting(8.0));
+            assert!(!schedule.clock.is_armed());
+            schedule.searching = false;
+            schedule.cooldown = 60.0;
+        }
+        advance(&mut app, 59.0);
+        assert!(app.world().resource::<RadioLog>().entries.is_empty());
+        advance(&mut app, 1.0);
+        assert_eq!(
+            app.world().resource::<RaidSchedule>().clock.remaining(),
+            Some(8.0)
+        );
+        assert_eq!(app.world().resource::<RadioLog>().entries.len(), 1);
+        advance(&mut app, 7.0);
+        assert!(app
+            .world_mut()
+            .query::<&RaidOfficer>()
+            .iter(app.world())
+            .next()
+            .is_none());
+        advance(&mut app, 1.0);
+        assert!(app
+            .world_mut()
+            .query::<&RaidOfficer>()
+            .iter(app.world())
+            .next()
+            .is_some());
+    }
+
+    #[test]
+    fn a_raid_visits_all_three_lab_rooms_and_charges_only_the_worst_finding_once() {
+        let mut app = sweep_app();
+        app.init_resource::<RaidSchedule>();
+        let mut areas = crate::lab::WalkableAreas::default();
+        for (min, max, room) in [
+            (-4.0, 5.0, "Chemistry"),
+            (4.0, 13.0, "Mixing Hall"),
+            (12.0, 21.0, "Reaction Bay"),
+        ] {
+            areas.push(
+                crate::lab::Bounds {
+                    min_x: min,
+                    max_x: max,
+                    min_z: -4.0,
+                    max_z: 4.0,
+                },
+                Some(room.into()),
+            );
+        }
+        let nav = crate::nav::NavGraph::build(&areas, crate::nav::NAV_RADIUS);
+        app.insert_resource(areas).insert_resource(nav);
+        security_thinks(&mut app, READS_EVERYTHING);
+        let officer = officer_waiting(&mut app, 0.0);
+        let batches = [
+            beaker_of(&mut app, "space_drugs", 10),
+            beaker_marked(&mut app, "space_drugs", 10, "bicaridine"),
+            beaker_of(&mut app, "methamphetamine", 10),
+        ];
+        for (i, batch) in batches.iter().enumerate() {
+            app.world_mut()
+                .get_mut::<Transform>(*batch)
+                .unwrap()
+                .translation
+                .x = 1.0 + i as f32 * 8.0;
+        }
+        advance(&mut app, 0.1);
+        assert!(in_custody(&app, batches[0]));
+        assert_eq!(
+            app.world()
+                .resource::<Shift>()
+                .standing(Department::Security),
+            READS_EVERYTHING
+        );
+        for x in [9.0, 17.0] {
+            let mut route = CrewRoute::standing();
+            route.phase = CrewPhase::Waiting;
+            app.world_mut()
+                .entity_mut(officer)
+                .insert((route, Transform::from_xyz(x, 0.93, 0.0)));
+            advance(&mut app, 4.1);
+        }
+        assert!(batches.iter().all(|batch| in_custody(&app, *batch)));
+        assert_eq!(
+            app.world()
+                .resource::<Shift>()
+                .standing(Department::Security),
+            READS_EVERYTHING + FORGERY_PENALTY
+        );
+        assert_eq!(app.world().resource::<RadioLog>().entries.len(), 1);
+        assert_eq!(app.world().resource::<RaidSchedule>().cooldown, 60.0);
+        assert!(app.world().get::<RaidOfficer>(officer).is_none());
+    }
+
+    #[test]
+    fn carried_stored_loaded_and_existing_custody_batches_are_outside_the_search() {
+        let mut app = sweep_app();
+        let holder = app.world_mut().spawn_empty().id();
+        let batches: Vec<_> = (0..6)
+            .map(|_| beaker_of(&mut app, "space_drugs", 10))
+            .collect();
+        app.world_mut()
+            .entity_mut(batches[0])
+            .insert(crate::containers::HeldBy(holder));
+        app.world_mut()
+            .entity_mut(batches[1])
+            .insert(crate::containers::Stored(holder));
+        app.world_mut()
+            .entity_mut(batches[2])
+            .insert(crate::containers::InSlot(holder));
+        app.world_mut()
+            .entity_mut(batches[3])
+            .insert(crate::containers::InSlotB(holder));
+        app.world_mut()
+            .entity_mut(batches[4])
+            .insert(crate::containers::InSlotC(holder));
+        app.world_mut()
+            .entity_mut(batches[5])
+            .insert(crate::security_case::CaseCustody(99));
+        officer_waiting(&mut app, 0.0);
+        advance(&mut app, 0.1);
+        assert_eq!(
+            app.world()
+                .resource::<Shift>()
+                .standing(Department::Security),
+            0
+        );
+        assert!(batches.iter().all(|batch| app
+            .world()
+            .get::<Container>(*batch)
+            .unwrap()
+            .solution
+            .total_volume()
+            == Units::whole(10)));
+    }
+
+    #[test]
+    fn missing_storage_timeout_and_incapacitation_cannot_claim_a_clean_search() {
+        for mode in 0..3 {
+            let mut app = sweep_app();
+            let officer = officer_waiting(&mut app, 0.0);
+            let batch = beaker_of(&mut app, "space_drugs", 10);
+            match mode {
+                0 => {
+                    let locker = app
+                        .world_mut()
+                        .query_filtered::<Entity, With<crate::security_case::CaseLocker>>()
+                        .single(app.world())
+                        .unwrap();
+                    app.world_mut().despawn(locker);
+                }
+                1 => {
+                    app.world_mut()
+                        .get_mut::<RaidOfficer>(officer)
+                        .unwrap()
+                        .elapsed = 181.0;
+                }
+                2 => {
+                    let mut body = crate::body::Body::default();
+                    body.0.collapsed = true;
+                    app.world_mut().entity_mut(officer).insert(body);
+                }
+                _ => unreachable!(),
+            }
+            advance(&mut app, 0.1);
+            assert!(!in_custody(&app, batch));
+            assert!(app.world().resource::<RadioLog>().entries[0]
+                .text
+                .contains("could not complete"));
+            assert!(app.world().get::<RaidOfficer>(officer).is_none());
+        }
     }
 }
