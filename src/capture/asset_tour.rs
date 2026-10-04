@@ -112,6 +112,46 @@ const VIEWS: &[(&str, [f32; 3], [f32; 3])] = &[
     ("ceiling", [-45.0, 1.65, 12.5], [-52.0, 3.0, 12.5]),
 ];
 
+// --engineering-tour reviews only the changed rooms at player height.
+const ENGINEERING_VIEWS: &[(&str, [f32; 3], [f32; 3])] = &[
+    ("engineering-entry", [-80.0, 1.65, 16.0], [-93.0, 1.1, 27.0]),
+    (
+        "engineering-machinery",
+        [-104.8, 1.65, 24.0],
+        [-106.0, 1.2, 27.4],
+    ),
+    (
+        "engineering-repair",
+        [-91.8, 1.65, 27.5],
+        [-91.8, 1.1, 30.4],
+    ),
+    (
+        "engineering-controls",
+        [-75.0, 1.65, 18.5],
+        [-74.0, 1.2, 15.2],
+    ),
+    (
+        "engineering-atmos-process",
+        [-61.5, 1.65, 24.5],
+        [-58.5, 1.2, 27.8],
+    ),
+    (
+        "engineering-atmos-storage",
+        [-57.0, 1.65, 20.8],
+        [-53.2, 0.9, 18.2],
+    ),
+];
+
+// --botany-tour checks grow-light coverage and both sides of the east stair enclosure.
+const BOTANY_VIEWS: &[(&str, [f32; 3], [f32; 3])] = &[
+    ("botany-entry", [0.0, 1.65, 17.0], [0.0, 1.1, 26.0]),
+    ("botany-grow", [0.0, 1.65, 22.0], [8.0, 0.8, 23.0]),
+    ("botany-research", [-3.0, 1.65, 35.5], [-11.0, 1.0, 39.0]),
+    ("botany-stair-wall", [2.0, 1.65, 30.0], [8.0, 0.7, 30.0]),
+    ("botany-nursery", [0.0, 1.65, 44.0], [8.0, 1.0, 47.0]),
+    ("botany-maintenance-stair", [15.0, 1.65, 30.0], [8.0, -0.5, 30.0]),
+];
+
 fn tour(
     mut commands: Commands,
     time: Res<Time<Real>>,
@@ -146,6 +186,10 @@ fn tour(
         super::effect_tour::VIEWS
     } else if cult.is_some() {
         super::cult_tour::VIEWS
+    } else if std::env::args().any(|arg| arg == "--engineering-tour") {
+        ENGINEERING_VIEWS
+    } else if std::env::args().any(|arg| arg == "--botany-tour") {
+        BOTANY_VIEWS
     } else {
         VIEWS
     };

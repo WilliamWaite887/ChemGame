@@ -228,7 +228,11 @@ impl Plugin for UtilityAiPlugin {
             )
             .add_systems(
                 Update,
-                (perform_reference_actions, play_action_gestures)
+                (
+                    face_authored_work,
+                    perform_reference_actions,
+                    play_action_gestures,
+                )
                     .chain()
                     .in_set(UtilityAiSet::Perform)
                     .run_if(crate::net::is_authority),
@@ -3160,6 +3164,48 @@ fn consume_utility_arrivals(
     }
 }
 
+/// Turn at the authored controls only after shared locomotion has arrived.
+/// Transform is authority-replicated; moving and externally owned actors keep
+/// their own heading. Spots without an authored facing retain existing behavior.
+fn face_authored_work(
+    time: Res<Time>,
+    board: Option<Res<JobBoard>>,
+    spots: Option<Res<UtilitySpots>>,
+    posts: Option<Res<crate::crew::CrewPosts>>,
+    mut agents: Query<(
+        &CurrentAction,
+        &ControlOwner,
+        &LocomotionOwner,
+        Option<&CrewMember>,
+        &mut Transform,
+    )>,
+) {
+    for (action, owner, locomotion, member, mut transform) in &mut agents {
+        if action.phase != ActionPhase::Performing
+            || *owner != ControlOwner::UtilityAction
+            || *locomotion != LocomotionOwner::None
+        {
+            continue;
+        }
+        let facing = match action.key.action {
+            UtilityActionId::PerformJob => board
+                .as_deref()
+                .and_then(|board| board.ticket(JobTicketId(action.key.target_key)))
+                .and_then(|ticket| ticket.reservation.0.strip_prefix("utility.spot."))
+                .and_then(|id| spots.as_deref().and_then(|spots| spots.work_facing(id))),
+            UtilityActionId::MaintainPost => member
+                .zip(posts.as_deref())
+                .and_then(|(member, posts)| posts.work_facing(&member.name, transform.translation)),
+            _ => None,
+        };
+        if let Some(facing) = facing {
+            transform.rotation = transform
+                .rotation
+                .rotate_towards(facing, 4.0 * time.delta_secs());
+        }
+    }
+}
+
 fn perform_reference_actions(mut agents: Query<(&mut CurrentAction, &mut NpcActivity)>) {
     for (mut action, mut activity) in &mut agents {
         if action.phase != ActionPhase::Performing {
@@ -3936,6 +3982,105 @@ mod tests {
                 .resource_mut::<Time>()
                 .advance_by(std::time::Duration::from_secs_f32(0.1));
             app.update();
+        }
+    }
+
+    #[test]
+    fn authored_work_facing_turns_arrived_workers_without_overriding_locomotion() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<JobBoard>()
+            .init_resource::<UtilitySpots>()
+            .init_resource::<crate::crew::CrewPosts>()
+            .add_systems(Update, face_authored_work);
+        let mut ticket = scale_ticket(
+            1,
+            JobDomain::Engineering,
+            &JobCapability::new("engineering.inspect"),
+        );
+        ticket.reservation = ReservationKey("utility.spot.engineering.generator.inspect".into());
+        app.world_mut()
+            .resource_mut::<JobBoard>()
+            .publish(ticket)
+            .unwrap();
+        let marker = Quat::from_rotation_y(0.7);
+        let desired = marker;
+        {
+            let mut spots = app.world_mut().resource_mut::<UtilitySpots>();
+            spots.insert("engineering.generator.inspect", Vec3::ZERO, 1);
+            spots.set_work_facing("engineering.generator.inspect", marker);
+        }
+        let arrived = app
+            .world_mut()
+            .spawn((
+                performing_on(UtilityActionId::PerformJob, JobTicketId(1)),
+                ControlOwner::UtilityAction,
+                LocomotionOwner::None,
+                Transform::default(),
+            ))
+            .id();
+        let traveling = app
+            .world_mut()
+            .spawn((
+                performing_on(UtilityActionId::PerformJob, JobTicketId(1)),
+                ControlOwner::UtilityAction,
+                LocomotionOwner::Errand,
+                Transform::default(),
+            ))
+            .id();
+        let recalled = app
+            .world_mut()
+            .spawn((
+                performing_on(UtilityActionId::PerformJob, JobTicketId(1)),
+                ControlOwner::OrderVisit,
+                LocomotionOwner::None,
+                Transform::default(),
+            ))
+            .id();
+        let unstyled = app
+            .world_mut()
+            .spawn((
+                performing_on(UtilityActionId::PerformJob, JobTicketId(2)),
+                ControlOwner::UtilityAction,
+                LocomotionOwner::None,
+                Transform::default(),
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<crate::crew::CrewPosts>()
+            .set_work_facing("Tech Lindqvist".into(), Vec3::ZERO, marker);
+        let posted = app
+            .world_mut()
+            .spawn((
+                performing_on(UtilityActionId::MaintainPost, JobTicketId(0)),
+                ControlOwner::UtilityAction,
+                LocomotionOwner::None,
+                Transform::default(),
+                CrewMember {
+                    name: "Tech Lindqvist".into(),
+                    role: "Engineering".into(),
+                },
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs(1));
+        app.update();
+        for worker in [arrived, posted] {
+            assert!(
+                app.world()
+                    .get::<Transform>(worker)
+                    .unwrap()
+                    .rotation
+                    .angle_between(desired)
+                    < 0.001
+            );
+        }
+        for worker in [traveling, recalled, unstyled] {
+            assert_eq!(
+                app.world().get::<Transform>(worker).unwrap().rotation,
+                Quat::IDENTITY
+            );
         }
     }
 

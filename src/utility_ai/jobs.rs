@@ -358,6 +358,7 @@ pub struct UtilitySpotDef {
 #[derive(Resource, Default)]
 pub struct UtilitySpots {
     spots: HashMap<String, UtilitySpotDef>,
+    work_facings: HashMap<String, Quat>,
 }
 
 impl UtilitySpots {
@@ -372,6 +373,17 @@ impl UtilitySpots {
 
     pub fn get(&self, id: &str) -> Option<UtilitySpotDef> {
         self.spots.get(id).copied()
+    }
+
+    /// Opt-in work headings use +Z, matching crew movement and exported kit fronts.
+    pub fn set_work_facing(&mut self, id: &str, marker: Quat) {
+        if self.spots.contains_key(id) {
+            self.work_facings.insert(id.to_owned(), marker);
+        }
+    }
+
+    pub fn work_facing(&self, id: &str) -> Option<Quat> {
+        self.work_facings.get(id).copied()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, UtilitySpotDef)> {

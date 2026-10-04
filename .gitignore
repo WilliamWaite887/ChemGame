@@ -153,3 +153,5 @@ tools/antag_art/hardware.py
 .gitignore
 tools/build_antagonist_art.py
 tools/antag_art/organic.py
+assets/3dassets/station_starter_kit/prop_labels.py
+assets/3dassets/station_starter_kit/remove_prop_labels.py

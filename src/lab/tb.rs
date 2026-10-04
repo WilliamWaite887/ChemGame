@@ -364,6 +364,13 @@ fn collect_loaded_map(
                         warn!("crew_post kind=work has no occupant");
                     } else {
                         crew_posts.set_work(occupant.to_string(), transform.translation);
+                        if spot.face_work {
+                            crew_posts.set_work_facing(
+                                occupant.to_string(),
+                                transform.translation,
+                                transform.rotation,
+                            );
+                        }
                     }
                 }
                 "relax" => crew_posts.add_relax(transform.translation),
@@ -384,6 +391,8 @@ fn collect_loaded_map(
                 warn!("ignoring utility_spot with an empty id");
             } else if !utility_spots.insert(id, transform.translation, capacity) {
                 warn!("duplicate or invalid utility_spot id '{id}'; keeping the first");
+            } else if spot.face_work {
+                utility_spots.set_work_facing(id, transform.rotation);
             }
         }
 
@@ -482,7 +491,8 @@ pub struct CrisisSpot {
 /// `angles` on a `"visit"` or `"duty"` post is a **facing**, not a direction of
 /// travel — the way [`DecorationSpot`] means it, and deliberately *not* the way
 /// [`ConveyorSpot`] does. It is the heading a resident is turned to once they
-/// have arrived and stopped. The other three kinds ignore rotation entirely.
+/// have arrived and stopped. A `"work"` post can opt into its authored heading
+/// with `face_work`; otherwise work, home, and relax posts ignore rotation.
 #[point_class(
     classname("crew_post"),
     base(Transform),
@@ -493,6 +503,8 @@ pub struct CrisisSpot {
 pub struct CrewPost {
     pub occupant: String,
     pub kind: String,
+    /// Named work posts opt in; visit and duty always retain their heading.
+    pub face_work: bool,
 }
 
 /// A stable, reservable affordance used by utility actions. `id` is gameplay
@@ -508,6 +520,8 @@ pub struct CrewPost {
 pub struct UtilitySpot {
     pub id: String,
     pub capacity: i32,
+    /// Opt in to facing this marker's heading while performing its job.
+    pub face_work: bool,
 }
 
 /// A fixed world-space station plaque.
@@ -1591,9 +1605,8 @@ const DECORATION_KINDS: &[(&str, &str)] = &[
         "sec.evidence_wall",
         "3dassets/station_starter_kit/glb/decor_sec_evidence_wall.glb",
     ),
-    // Security's module library. Six floor fixtures and both wall cues are
-    // used in the current perimeter layout; booking and processing remain
-    // available for a future intake room without crowding this checkpoint.
+    // Security's module library. Booking and processing stand straight ahead
+    // of the back-room door, where an arrested prisoner is walked in.
     (
         "sec.booking_desk",
         "3dassets/station_starter_kit/glb/decor_sec_booking_desk.glb",
@@ -2000,7 +2013,9 @@ const FLOOR_COLLIDER_ENVELOPES: &[(&str, Vec3)] = &[
     // Security's walk-up fixtures. Desks and the interrogation table keep
     // their real top height so they remain valid set-down surfaces. The brig
     // bunk is deliberately raised to the standard non-surface collider height
-    // so its restraint rails do not become a convenient beaker shelf.
+    // so its restraint rails do not become a convenient beaker shelf. The
+    // processing scanner has none: it is an arch the cell block is entered
+    // through, and the gap in the floor it stands in is what bounds a body.
     ("sec.booking_desk", Vec3::new(1.70, 2.15, 0.80)),
     ("sec.dispatch_console", Vec3::new(1.190, 1.667, 0.580)),
     ("sec.officer_desk_bank", Vec3::new(1.70, 1.43, 0.85)),
@@ -2008,7 +2023,6 @@ const FLOOR_COLLIDER_ENVELOPES: &[(&str, Vec3)] = &[
     ("sec.equipment_locker_bank", Vec3::new(1.080, 2.090, 0.443)),
     ("sec.brig_bunk", Vec3::new(0.525, 1.45, 1.10)),
     ("sec.interrogation_table", Vec3::new(0.765, 1.242, 0.934)),
-    ("sec.processing_scanner", Vec3::new(0.70, 2.10, 0.55)),
     // Medical's treatment and reception fixtures now use measured footprints;
     // the reused cryo modules keep their established envelopes.
     ("med.patient_bay", Vec3::new(1.340, 2.085, 1.170)),
@@ -2058,7 +2072,7 @@ const FLOOR_COLLIDER_ENVELOPES: &[(&str, Vec3)] = &[
     ("med.waiting_row", Vec3::new(1.570, 1.900, 0.295)),
 ];
 
-fn floor_collider_envelope(kind: &str) -> Option<Vec3> {
+pub(super) fn floor_collider_envelope(kind: &str) -> Option<Vec3> {
     FLOOR_COLLIDER_ENVELOPES
         .iter()
         .find(|(candidate, _)| *candidate == kind)

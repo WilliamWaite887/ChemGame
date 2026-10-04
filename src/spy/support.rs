@@ -290,7 +290,7 @@ type Officers<'w, 's> = Query<
     ),
 >;
 
-fn on_duty(member: &CrewMember, body: &Body, blood: Option<&Bloodstream>) -> bool {
+pub(super) fn on_duty(member: &CrewMember, body: &Body, blood: Option<&Bloodstream>) -> bool {
     member.role == "Security"
         && !body.0.collapsed
         && !blood.is_some_and(|blood| {
@@ -356,7 +356,12 @@ pub(super) fn respond(
             super::give_up_the_crate(&mut commands, spy, op, &spots);
             op.custody = OperativeCustody::Secured;
             op.phase = SpyPhase::Resolved;
-            commands.entity(operative).despawn();
+            super::custody::take_into_custody(
+                &mut commands,
+                operative,
+                down,
+                &op.cover(spy).name,
+            );
             if let (Some(arc), Some(arc_state)) = (&arc, campaign.active_by_id_mut(op.campaign)) {
                 let line = op
                     .cover(spy)

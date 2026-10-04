@@ -248,6 +248,7 @@ pub struct CrewPosts {
     /// happens to be standing in it. Merging them would have a visitor looking
     /// like they were doing a colleague's job.
     duty: Vec<Post>,
+    work_facings: std::collections::HashMap<String, Post>,
 }
 
 /// A communal spot with an authored facing.
@@ -267,6 +268,21 @@ impl CrewPosts {
     #[cfg_attr(not(feature = "trenchbroom"), allow(dead_code))]
     pub fn set_work(&mut self, occupant: String, at: Vec3) {
         self.work.insert(occupant, at);
+    }
+
+    pub fn set_work_facing(&mut self, occupant: String, at: Vec3, marker: Quat) {
+        self.work_facings.insert(
+            occupant,
+            Post {
+                at,
+                facing: marker,
+            },
+        );
+    }
+
+    pub fn work_facing(&self, occupant: &str, at: Vec3) -> Option<Quat> {
+        let post = self.work_facings.get(occupant)?;
+        (crate::nav::flat_distance(post.at, at) < POST_PROXIMITY).then_some(post.facing)
     }
 
     #[cfg_attr(not(feature = "trenchbroom"), allow(dead_code))]

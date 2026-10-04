@@ -50,6 +50,9 @@ fn services(kind: &str) -> Vec<Connection> {
         }
         "eng.smes_bank" => vec![connection(0.72, 2.07, -0.29, 0.08, 0.07, true)],
         "eng.pump_assembly" => vec![connection(-0.73, 1.17, -0.075, 0.065, 0.105, false)],
+        // The scrubber's exported vent stack ends at 2.04 m. Continue it into
+        // the actual room ceiling so it reads as installed ventilation.
+        "eng.filtration_scrubber" => vec![connection(0.0, 2.04, 0.0, 0.16, 0.16, true)],
         "sec.dispatch_console" => vec![connection(0.0, 0.58, -0.37, 0.16, 0.12, false)],
         "med.patient_bay" => vec![connection(0.20, 1.35, -1.04, 0.09, 0.055, true)],
         "eng.cable_junction" => [-0.47, 0.47]
@@ -161,6 +164,7 @@ mod tests {
             ("eng.generator_turbine", 1.30, 1.00),
             ("eng.smes_bank", 1.10, 0.50),
             ("eng.pump_assembly", 0.775, 0.45),
+            ("eng.filtration_scrubber", 0.60, 0.60),
             ("sec.dispatch_console", 1.20, 0.60),
             ("med.patient_bay", 1.30, 1.08),
             ("eng.cable_junction", 0.60, 0.24),

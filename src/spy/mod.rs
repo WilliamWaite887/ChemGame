@@ -76,6 +76,7 @@ impl Plugin for SpyPlugin {
         );
         support::register(app);
         case::register(app);
+        custody::register(app);
         #[cfg(debug_assertions)]
         visual_review::register(app);
         app.add_systems(
@@ -1378,7 +1379,7 @@ fn handle_spy_interactions(
             op.custody = OperativeCustody::Secured;
             op.phase = SpyPhase::Resolved;
             op.work_left = None;
-            commands.entity(request.target).despawn();
+            custody::take_into_custody(&mut commands, request.target, down, &op.cover(script).name);
             if let (Some(arc), Some(spy)) = (&arc, campaign.active_by_id_mut(op.campaign)) {
                 crate::arc::finish_with_line(
                     arc,
@@ -1853,6 +1854,7 @@ fn dress_carried_cartridges(
 
 mod acts;
 mod case;
+mod custody;
 mod support;
 
 #[cfg(debug_assertions)]

@@ -2471,6 +2471,83 @@
 ( -1720 4385 0 ) ( -1640 4385 0 ) ( -1720 4385 120 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
 ( -1640 4375 0 ) ( -1640 4375 120 ) ( -1640 4385 0 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
 }
+// Security holding cells: two cells off the back room's north end, each
+// opening onto the corridor through a 1.5 m gap. The corridor itself is
+// walled off from booking except for the gap the scanner arch stands in.
+{
+( 85 4055 0 ) ( 85 4065 0 ) ( 85 4055 120 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 85 4055 0 ) ( 85 4055 120 ) ( 95 4055 0 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 85 4055 0 ) ( 95 4055 0 ) ( 85 4065 0 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 85 4055 120 ) ( 85 4065 120 ) ( 95 4055 120 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 85 4065 0 ) ( 95 4065 0 ) ( 85 4065 120 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 95 4055 0 ) ( 95 4055 120 ) ( 95 4065 0 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+{
+( 155 4055 0 ) ( 155 4065 0 ) ( 155 4055 120 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 155 4055 0 ) ( 155 4055 120 ) ( 195 4055 0 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 155 4055 0 ) ( 195 4055 0 ) ( 155 4065 0 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 155 4055 120 ) ( 155 4065 120 ) ( 195 4055 120 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 155 4065 0 ) ( 195 4065 0 ) ( 155 4065 120 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 195 4055 0 ) ( 195 4055 120 ) ( 195 4065 0 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+{
+( 195 4055 0 ) ( 195 4065 0 ) ( 195 4055 120 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 195 4055 0 ) ( 195 4055 120 ) ( 355 4055 0 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 195 4055 0 ) ( 355 4055 0 ) ( 195 4065 0 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 195 4055 120 ) ( 195 4065 120 ) ( 355 4055 120 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 195 4065 0 ) ( 355 4065 0 ) ( 195 4065 120 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 355 4055 0 ) ( 355 4055 120 ) ( 355 4065 0 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+{
+( 195 4215 0 ) ( 195 4225 0 ) ( 195 4215 120 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 195 4215 0 ) ( 195 4215 120 ) ( 355 4215 0 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 195 4215 0 ) ( 355 4215 0 ) ( 195 4225 0 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 195 4215 120 ) ( 195 4225 120 ) ( 355 4215 120 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 195 4225 0 ) ( 355 4225 0 ) ( 195 4225 120 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 355 4215 0 ) ( 355 4215 120 ) ( 355 4225 0 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+{
+( 195 4065 0 ) ( 195 4090 0 ) ( 195 4065 120 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 195 4065 0 ) ( 195 4065 120 ) ( 205 4065 0 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 195 4065 0 ) ( 205 4065 0 ) ( 195 4090 0 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 195 4065 120 ) ( 195 4090 120 ) ( 205 4065 120 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 195 4090 0 ) ( 205 4090 0 ) ( 195 4090 120 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 205 4065 0 ) ( 205 4065 120 ) ( 205 4090 0 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+{
+( 195 4150 0 ) ( 195 4215 0 ) ( 195 4150 120 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 195 4150 0 ) ( 195 4150 120 ) ( 205 4150 0 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 195 4150 0 ) ( 205 4150 0 ) ( 195 4215 0 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 195 4150 120 ) ( 195 4215 120 ) ( 205 4150 120 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 195 4215 0 ) ( 205 4215 0 ) ( 195 4215 120 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 205 4150 0 ) ( 205 4150 120 ) ( 205 4215 0 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+{
+( 195 4225 0 ) ( 195 4250 0 ) ( 195 4225 120 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 195 4225 0 ) ( 195 4225 120 ) ( 205 4225 0 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 195 4225 0 ) ( 205 4225 0 ) ( 195 4250 0 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 195 4225 120 ) ( 195 4250 120 ) ( 205 4225 120 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 195 4250 0 ) ( 205 4250 0 ) ( 195 4250 120 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 205 4225 0 ) ( 205 4225 120 ) ( 205 4250 0 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+{
+( 195 4310 0 ) ( 195 4375 0 ) ( 195 4310 120 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 195 4310 0 ) ( 195 4310 120 ) ( 205 4310 0 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 195 4310 0 ) ( 205 4310 0 ) ( 195 4375 0 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 195 4310 120 ) ( 195 4375 120 ) ( 205 4310 120 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 195 4375 0 ) ( 205 4375 0 ) ( 195 4375 120 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 205 4310 0 ) ( 205 4310 120 ) ( 205 4375 0 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+
+// Botany-facing east stair enclosure. Access remains from the outer hall and lower deck.
+{
+( -1261 -250 -16 ) ( -1261 -240 -16 ) ( -1261 -250 120 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1261 -250 -16 ) ( -1261 -250 120 ) ( -1139 -250 -16 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1261 -250 -16 ) ( -1139 -250 -16 ) ( -1261 -240 -16 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -1261 -250 120 ) ( -1261 -240 120 ) ( -1139 -250 120 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -1261 -240 -16 ) ( -1139 -240 -16 ) ( -1261 -240 120 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1139 -250 -16 ) ( -1139 -250 120 ) ( -1139 -240 -16 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
 }
 // entity 1
 {
@@ -3005,9 +3082,9 @@
 // entity 39
 {
 "classname" "department_dressing"
-"origin" "-160 3840 0"
+"origin" "3 4080 0"
 "department" "Security"
-"angles" "0 180 0"
+"angles" "0 0 0"
 }
 // entity 40
 {
@@ -3191,13 +3268,14 @@
 {
 "classname" "func_walkable"
 "room" "Engineering"
+// Machinery service apron, central floor, and repair-row aisle with overlapping end returns.
 // brush 0
 {
-( -920 4040 0 ) ( -920 4380 0 ) ( -920 4040 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -920 4040 0 ) ( -920 4040 20 ) ( -600 4040 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -920 4040 0 ) ( -600 4040 0 ) ( -920 4380 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( -920 4040 20 ) ( -920 4380 20 ) ( -600 4040 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( -920 4380 0 ) ( -600 4380 0 ) ( -920 4380 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1052 4040 0 ) ( -1052 4380 0 ) ( -1052 4040 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1052 4040 0 ) ( -1052 4040 20 ) ( -600 4040 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1052 4040 0 ) ( -600 4040 0 ) ( -1052 4380 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -1052 4040 20 ) ( -1052 4380 20 ) ( -600 4040 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -1052 4380 0 ) ( -600 4380 0 ) ( -1052 4380 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
 ( -600 4040 0 ) ( -600 4040 20 ) ( -600 4380 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
 }
 // brush 1
@@ -3211,12 +3289,30 @@
 }
 // brush 2
 {
-( -1256 2640 0 ) ( -1256 4080 0 ) ( -1256 2640 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -1256 2640 0 ) ( -1256 2640 20 ) ( -1104 2640 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -1256 2640 0 ) ( -1104 2640 0 ) ( -1256 4080 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( -1256 2640 20 ) ( -1256 4080 20 ) ( -1104 2640 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( -1256 4080 0 ) ( -1104 4080 0 ) ( -1256 4080 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1188 2640 0 ) ( -1188 4080 0 ) ( -1188 2640 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1188 2640 0 ) ( -1188 2640 20 ) ( -1104 2640 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1188 2640 0 ) ( -1104 2640 0 ) ( -1188 4080 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -1188 2640 20 ) ( -1188 4080 20 ) ( -1104 2640 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -1188 4080 0 ) ( -1104 4080 0 ) ( -1188 4080 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
 ( -1104 2640 0 ) ( -1104 2640 20 ) ( -1104 4080 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+// brush 3
+{
+( -1256 3804 0 ) ( -1256 4080 0 ) ( -1256 3804 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1256 3804 0 ) ( -1256 3804 20 ) ( -1104 3804 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1256 3804 0 ) ( -1104 3804 0 ) ( -1256 4080 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -1256 3804 20 ) ( -1256 4080 20 ) ( -1104 3804 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -1256 4080 0 ) ( -1104 4080 0 ) ( -1256 4080 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1104 3804 0 ) ( -1104 3804 20 ) ( -1104 4080 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+// brush 4
+{
+( -1256 2640 0 ) ( -1256 3440 0 ) ( -1256 2640 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1256 2640 0 ) ( -1256 2640 20 ) ( -1104 2640 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1256 2640 0 ) ( -1104 2640 0 ) ( -1256 3440 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -1256 2640 20 ) ( -1256 3440 20 ) ( -1104 2640 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -1256 3440 0 ) ( -1104 3440 0 ) ( -1256 3440 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1104 2640 0 ) ( -1104 2640 20 ) ( -1104 3440 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
 }
 }
 // entity 55
@@ -3735,7 +3831,7 @@
 // entity 69
 {
 "classname" "department_spot"
-"origin" "-200 3800 0"
+"origin" "-220 3700 0"
 "department" "Security"
 }
 // entity 70
@@ -3763,24 +3859,33 @@
 // (X -400..80, Y 3340..4380).
 {
 "classname" "crew_post"
-"origin" "-260 3840 0"
+"origin" "-100 3500 0"
 "occupant" "Officer Reyes"
 "kind" "work"
 }
 {
 "classname" "crew_post"
-"origin" "-300 3960 0"
+"origin" "-100 4080 0"
 "occupant" "Warden Bex"
 "kind" "work"
 }
-// crew_post: Engineering's one work post. Verified against "Engineering"
-// brush 1 (X -1144..-600, Y 2640..4080), the sub-room the department_spot
-// itself falls inside.
+// Engineering's default work post stands at the first repair bench, clear of its vice and drawers.
 {
 "classname" "crew_post"
-"origin" "-1040 3120 0"
+"origin" "-1160 3760 0"
 "occupant" "Tech Lindqvist"
 "kind" "work"
+"face_work" "true"
+"angles" "0 0 0"
+}
+// Engineering's chief keeps a separate fallback post at the power monitor.
+{
+"classname" "crew_post"
+"origin" "-656 3000 0"
+"occupant" "Chief Engineer Morrow"
+"kind" "work"
+"face_work" "true"
+"angles" "0 180 0"
 }
 // crew_post: Cargo's one work post. Verified against "Cargo" brush 0
 // (X -1904..-1380, Y 2100..3760) — the department_spot itself sits only 60
@@ -3878,32 +3983,39 @@
 "id" "botany.output.shelf"
 "capacity" "1"
 }
-// Engineering routine-work affordances. These are worker positions beside the
-// generator, breaker panel, pipe manifold, and power monitor decorations. The
-// points stay on Engineering's carved floor rather than inside floor fixtures.
+// Engineering work approaches face the actual controls. The coolant manifold
+// belongs in Atmos; the generator, breakers, and power monitor stay in Engineering.
 {
 "classname" "utility_spot"
-"origin" "-1096 4040 0"
+"origin" "-1032 4292 0"
 "id" "engineering.generator.inspect"
 "capacity" "1"
+"face_work" "true"
+"angles" "0 0 0"
 }
 {
 "classname" "utility_spot"
-"origin" "-1200 3800 0"
+"origin" "-904 4320 0"
 "id" "engineering.breaker.maintenance"
 "capacity" "1"
+"face_work" "true"
+"angles" "0 -90 0"
 }
 {
 "classname" "utility_spot"
-"origin" "-680 2800 0"
+"origin" "-1088 2500 0"
 "id" "engineering.coolant.manifold"
 "capacity" "1"
+"face_work" "true"
+"angles" "0 0 0"
 }
 {
 "classname" "utility_spot"
-"origin" "-1200 3360 0"
+"origin" "-656 3000 0"
 "id" "engineering.power.monitor"
 "capacity" "1"
+"face_work" "true"
+"angles" "0 180 0"
 }
 // Service work affordances. Ingredient intake targets the exact physical
 // Botany output wherever it rests, so only preparation, the meal pass, table
@@ -4538,21 +4650,46 @@
 }
 {
 "classname" "utility_spot"
-"origin" "-250 4260 0"
+"origin" "-210 4100 0"
 "id" "security.desk"
 "capacity" "2"
 }
 {
 "classname" "utility_spot"
-"origin" "230 4320 0"
+"origin" "250 3450 0"
 "id" "security.evidence"
 "capacity" "1"
 }
 {
 "classname" "utility_spot"
-"origin" "230 3630 0"
+"origin" "150 3580 0"
 "id" "security.interview.room"
 "capacity" "2"
+}
+// Custody: where a prisoner is booked, then the two holding cells.
+{
+"classname" "utility_spot"
+"origin" "215 3830 0"
+"id" "security.booking"
+"capacity" "1"
+}
+{
+"classname" "utility_spot"
+"origin" "331 3830 0"
+"id" "security.booking.officer"
+"capacity" "1"
+}
+{
+"classname" "utility_spot"
+"origin" "245 4120 0"
+"id" "security.cell.1"
+"capacity" "1"
+}
+{
+"classname" "utility_spot"
+"origin" "245 4280 0"
+"id" "security.cell.2"
+"capacity" "1"
 }
 // Bridge work affordances. The Bridge floor is four carved rectangles, not one
 // open room, so these reuse the exact coordinates of already-authored `duty`
@@ -4790,14 +4927,14 @@
 // Security Back Room (X 80..360, Y 3340..4380).
 {
 "classname" "crew_post"
-"origin" "220 3600 0"
+"origin" "140 3720 0"
 "occupant" ""
 "kind" "visit"
 "angles" "0 180 0"
 }
 {
 "classname" "crew_post"
-"origin" "220 4100 0"
+"origin" "200 3960 0"
 "occupant" ""
 "kind" "visit"
 "angles" "0 0 0"
@@ -4872,15 +5009,65 @@
 {
 "classname" "func_walkable"
 "room" "Security Back Room"
-// Continuous secure-room floor. Storage and detention fixtures stay against
-// the perimeter, leaving the three doors and the centre lane unobstructed.
+// The booking/interview band spans the room. North of it the cell-block
+// corridor is reached only through the scanner gate, and each holding cell
+// only through its own opening brush.
+// Cells stay clear of the corridor and band so no two parts merely touch.
 {
-( 80 3340 0 ) ( 80 4380 0 ) ( 80 3340 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 80 3340 0 ) ( 80 4055 0 ) ( 80 3340 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
 ( 80 3340 0 ) ( 80 3340 20 ) ( 360 3340 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( 80 3340 0 ) ( 360 3340 0 ) ( 80 4380 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( 80 3340 20 ) ( 80 4380 20 ) ( 360 3340 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( 80 4380 0 ) ( 360 4380 0 ) ( 80 4380 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( 360 3340 0 ) ( 360 3340 20 ) ( 360 4380 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 80 3340 0 ) ( 360 3340 0 ) ( 80 4055 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 80 3340 20 ) ( 80 4055 20 ) ( 360 3340 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 80 4055 0 ) ( 360 4055 0 ) ( 80 4055 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 360 3340 0 ) ( 360 3340 20 ) ( 360 4055 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+{
+( 80 4065 0 ) ( 80 4380 0 ) ( 80 4065 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 80 4065 0 ) ( 80 4065 20 ) ( 195 4065 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 80 4065 0 ) ( 195 4065 0 ) ( 80 4380 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 80 4065 20 ) ( 80 4380 20 ) ( 195 4065 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 80 4380 0 ) ( 195 4380 0 ) ( 80 4380 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 195 4065 0 ) ( 195 4065 20 ) ( 195 4380 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+{
+( 95 4000 0 ) ( 95 4120 0 ) ( 95 4000 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 95 4000 0 ) ( 95 4000 20 ) ( 155 4000 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 95 4000 0 ) ( 155 4000 0 ) ( 95 4120 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 95 4000 20 ) ( 95 4120 20 ) ( 155 4000 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 95 4120 0 ) ( 155 4120 0 ) ( 95 4120 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 155 4000 0 ) ( 155 4000 20 ) ( 155 4120 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+{
+( 205 4065 0 ) ( 205 4215 0 ) ( 205 4065 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 205 4065 0 ) ( 205 4065 20 ) ( 360 4065 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 205 4065 0 ) ( 360 4065 0 ) ( 205 4215 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 205 4065 20 ) ( 205 4215 20 ) ( 360 4065 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 205 4215 0 ) ( 360 4215 0 ) ( 205 4215 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 360 4065 0 ) ( 360 4065 20 ) ( 360 4215 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+{
+( 205 4225 0 ) ( 205 4380 0 ) ( 205 4225 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 205 4225 0 ) ( 205 4225 20 ) ( 360 4225 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 205 4225 0 ) ( 360 4225 0 ) ( 205 4380 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 205 4225 20 ) ( 205 4380 20 ) ( 360 4225 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 205 4380 0 ) ( 360 4380 0 ) ( 205 4380 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 360 4225 0 ) ( 360 4225 20 ) ( 360 4380 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+{
+( 158 4090 0 ) ( 158 4150 0 ) ( 158 4090 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 158 4090 0 ) ( 158 4090 20 ) ( 250 4090 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 158 4090 0 ) ( 250 4090 0 ) ( 158 4150 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 158 4090 20 ) ( 158 4150 20 ) ( 250 4090 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 158 4150 0 ) ( 250 4150 0 ) ( 158 4150 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 250 4090 0 ) ( 250 4090 20 ) ( 250 4150 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+{
+( 158 4250 0 ) ( 158 4310 0 ) ( 158 4250 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 158 4250 0 ) ( 158 4250 20 ) ( 250 4250 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 158 4250 0 ) ( 250 4250 0 ) ( 158 4310 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 158 4250 20 ) ( 158 4310 20 ) ( 250 4250 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 158 4310 0 ) ( 250 4310 0 ) ( 158 4310 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 250 4250 0 ) ( 250 4250 20 ) ( 250 4310 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
 }
 }
 // entity 73
@@ -4938,14 +5125,33 @@
 {
 "classname" "func_walkable"
 "room" "Atmos/Utility"
+// Gas storage stays east; the north pump/scrubber bay has a shared front aisle and end returns.
 // brush 0
 {
-( -1144 2180 0 ) ( -1144 2640 0 ) ( -1144 2180 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -1144 2180 0 ) ( -1144 2180 20 ) ( -600 2180 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -1144 2180 0 ) ( -600 2180 0 ) ( -1144 2640 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( -1144 2180 20 ) ( -1144 2640 20 ) ( -600 2180 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( -1144 2640 0 ) ( -600 2640 0 ) ( -1144 2640 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1072 2180 0 ) ( -1072 2640 0 ) ( -1072 2180 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1072 2180 0 ) ( -1072 2180 20 ) ( -600 2180 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1072 2180 0 ) ( -600 2180 0 ) ( -1072 2640 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -1072 2180 20 ) ( -1072 2640 20 ) ( -600 2180 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -1072 2640 0 ) ( -600 2640 0 ) ( -1072 2640 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
 ( -600 2180 0 ) ( -600 2180 20 ) ( -600 2640 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+// brush 1
+{
+( -1144 2450 0 ) ( -1144 2640 0 ) ( -1144 2450 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1144 2450 0 ) ( -1144 2450 20 ) ( -1032 2450 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1144 2450 0 ) ( -1032 2450 0 ) ( -1144 2640 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -1144 2450 20 ) ( -1144 2640 20 ) ( -1032 2450 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -1144 2640 0 ) ( -1032 2640 0 ) ( -1144 2640 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1032 2450 0 ) ( -1032 2450 20 ) ( -1032 2640 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+// brush 2
+{
+( -1144 2180 0 ) ( -1144 2230 0 ) ( -1144 2180 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1144 2180 0 ) ( -1144 2180 20 ) ( -1032 2180 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1144 2180 0 ) ( -1032 2180 0 ) ( -1144 2230 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -1144 2180 20 ) ( -1144 2230 20 ) ( -1032 2180 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -1144 2230 0 ) ( -1032 2230 0 ) ( -1144 2230 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -1032 2180 0 ) ( -1032 2180 20 ) ( -1032 2230 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
 }
 }
 // entity 76
@@ -5864,23 +6070,9 @@
 "shadows_enabled" "false"
 }
 // entity 161
-{
-"classname" "light_point"
-"origin" "-1000 360 114"
-"color" "0.68 1 0.72"
-"intensity" "360000"
-"range" "14"
-"shadows_enabled" "false"
-}
+
 // entity 162
-{
-"classname" "light_point"
-"origin" "-1720 -240 114"
-"color" "0.68 1 0.72"
-"intensity" "360000"
-"range" "14"
-"shadows_enabled" "false"
-}
+
 // entity 163
 {
 "classname" "light_point"
@@ -6134,14 +6326,7 @@
 "shadows_enabled" "false"
 }
 // entity 191
-{
-"classname" "light_point"
-"origin" "-1200 400 114"
-"color" "0.48 0.58 0.76"
-"intensity" "180000"
-"range" "12"
-"shadows_enabled" "false"
-}
+
 // entity 192
 {
 "classname" "func_walkable"
@@ -6211,6 +6396,14 @@
 }
 }
 // entity 193
+{
+"classname" "light_point"
+"origin" "280 4220 114"
+"color" "0.7 0.82 1"
+"intensity" "160000"
+"range" "8"
+"shadows_enabled" "false"
+}
 {
 "classname" "light_point"
 "origin" "200 3840 114"
@@ -6862,35 +7055,35 @@
 // entity 259
 {
 "classname" "decoration_spot"
-"origin" "-1251 3800 0"
+"origin" "-904 4375 0"
 "kind" "eng.breaker_panel"
-"angles" "0 180 0"
+"angles" "0 90 0"
 }
 // entity 260
 {
 "classname" "decoration_spot"
-"origin" "-1251 3520 0"
+"origin" "-1251 3760 0"
 "kind" "eng.tool_board"
 "angles" "0 180 0"
 }
 // entity 261
 {
 "classname" "decoration_spot"
-"origin" "-605 2800 0"
+"origin" "-1139 2500 0"
 "kind" "eng.pipe_manifold"
-"angles" "0 0 0"
+"angles" "0 180 0"
 }
 // entity 262
 {
 "classname" "decoration_spot"
-"origin" "-1000 4375 0"
+"origin" "-712 4375 0"
 "kind" "eng.safety_station"
 "angles" "0 90 0"
 }
 // entity 263
 {
 "classname" "decoration_spot"
-"origin" "-1116 4160 0"
+"origin" "-1080 4160 0"
 "kind" "eng.smes_bank"
 "angles" "0 180 0"
 }
@@ -6904,65 +7097,65 @@
 // entity 265
 {
 "classname" "decoration_spot"
-"origin" "-948 4324 0"
+"origin" "-1224 3480 0"
 "kind" "eng.hardsuit_locker"
 "angles" "0 180 0"
 }
 // entity 266
 {
 "classname" "decoration_spot"
-"origin" "-948 4220 0"
+"origin" "-1216 3760 0"
 "kind" "eng.parts_workbench"
 "angles" "0 180 0"
 }
 // entity 267
 {
 "classname" "decoration_spot"
-"origin" "-948 4120 0"
+"origin" "-1216 3556 0"
 "kind" "eng.cable_spool_rack"
 "angles" "0 180 0"
 }
 // entity 268
 {
 "classname" "decoration_spot"
-"origin" "-1251 3360 0"
+"origin" "-605 3000 0"
 "kind" "eng.power_monitor_console"
-"angles" "0 180 0"
+"angles" "0 0 0"
 }
 // entity 269
 {
 "classname" "decoration_spot"
-"origin" "-605 4000 0"
+"origin" "-605 2900 0"
 "kind" "eng.solar_readout"
 "angles" "0 0 0"
 }
 // entity 270
 {
 "classname" "decoration_spot"
-"origin" "-1251 3600 0"
+"origin" "-972 4375 0"
 "kind" "eng.hv_warning_sign"
-"angles" "0 180 0"
+"angles" "0 90 0"
 }
 // entity 271
 {
 "classname" "decoration_spot"
-"origin" "-760 2140 0"
+"origin" "-688 2128 0"
 "kind" "eng.gas_canister_rack"
-"angles" "0 90 0"
+"angles" "0 -90 0"
 }
 // entity 272
 {
 "classname" "decoration_spot"
-"origin" "-880 2140 0"
+"origin" "-1112 2288 0"
 "kind" "eng.filtration_scrubber"
-"angles" "0 90 0"
+"angles" "0 180 0"
 }
 // entity 273
 {
 "classname" "decoration_spot"
-"origin" "-1000 2140 0"
+"origin" "-768 2128 0"
 "kind" "eng.gas_canister_rack"
-"angles" "0 90 0"
+"angles" "0 -90 0"
 }
 // entity 274
 {
@@ -7385,7 +7578,7 @@
 // entity 284
 {
 "classname" "decoration_spot"
-"origin" "-395 4120 0"
+"origin" "-395 3700 0"
 "kind" "sec.notice_board"
 "angles" "0 180 0"
 }
@@ -7399,20 +7592,21 @@
 // entity 286
 {
 "classname" "decoration_spot"
-"origin" "-200 3345 0"
+"origin" "-210 4375 0"
 "kind" "sec.armory_rack"
-"angles" "0 -90 0"
+"angles" "0 90 0"
 }
 // entity 287
 {
 "classname" "decoration_spot"
-"origin" "-80 4375 0"
+"origin" "85 3480 0"
 "kind" "sec.evidence_wall"
-"angles" "0 90 0"
+"angles" "0 180 0"
 }
-// Security layout by function: the existing department dressing remains the
-// public checkpoint; operations sit on the front-room perimeter; storage,
-// interview, and detention run south-to-north inside the secure back room.
+// Security layout by function, along the route an arrest takes. Front room:
+// operations to the south, squad room and gear wall to the north, and the
+// lane between the two doors kept clear. Back room: booking straight ahead of
+// its door, interview and evidence to the south, holding cells to the north.
 {
 "classname" "decoration_spot"
 "origin" "0 3400 0"
@@ -7421,45 +7615,65 @@
 }
 {
 "classname" "decoration_spot"
-"origin" "-250 4320 0"
+"origin" "-210 4170 0"
 "kind" "sec.officer_desk_bank"
 "angles" "0 90 0"
 }
 {
 "classname" "decoration_spot"
-"origin" "290 4320 0"
+"origin" "250 3385 0"
 "kind" "sec.evidence_locker_bank"
-"angles" "0 90 0"
-}
-{
-"classname" "decoration_spot"
-"origin" "290 3400 0"
-"kind" "sec.equipment_locker_bank"
 "angles" "0 -90 0"
 }
 {
 "classname" "decoration_spot"
-"origin" "300 4080 0"
+"origin" "-320 4355 0"
+"kind" "sec.equipment_locker_bank"
+"angles" "0 90 0"
+}
+{
+"classname" "decoration_spot"
+"origin" "310 4190 0"
+"kind" "sec.brig_bunk"
+"angles" "0 0 0"
+}
+// Booking across from the back-room door, the scanner arch that is the only
+// way into the cells, and the second cell's bunk.
+{
+"classname" "decoration_spot"
+"origin" "278 3830 0"
+"kind" "sec.booking_desk"
+"angles" "0 0 0"
+}
+{
+"classname" "decoration_spot"
+"origin" "125 4060 0"
+"kind" "sec.processing_scanner"
+"angles" "0 90 0"
+}
+{
+"classname" "decoration_spot"
+"origin" "310 4350 0"
 "kind" "sec.brig_bunk"
 "angles" "0 0 0"
 }
 {
 "classname" "decoration_spot"
-"origin" "300 3630 0"
+"origin" "240 3580 0"
 "kind" "sec.interrogation_table"
 "angles" "0 0 0"
 }
 {
 "classname" "decoration_spot"
-"origin" "85 4120 0"
+"origin" "85 3960 0"
 "kind" "sec.mugshot_board"
 "angles" "0 180 0"
 }
 {
 "classname" "decoration_spot"
-"origin" "355 3560 0"
+"origin" "-110 3345 0"
 "kind" "sec.alert_panel"
-"angles" "0 0 0"
+"angles" "0 -90 0"
 }
 // entity 288
 {
@@ -8166,46 +8380,11 @@
 
 // Local, shadow-free horticultural lights supplement the two broad Botany
 // room lights. The emissive magenta bars remain the visible light source.
-{
-"classname" "light_point"
-"origin" "-840 -320 108"
-"color" "0.82 1 0.76"
-"intensity" "210000"
-"range" "7"
-"shadows_enabled" "false"
-}
-{
-"classname" "light_point"
-"origin" "-1380 360 108"
-"color" "0.82 1 0.76"
-"intensity" "210000"
-"range" "7"
-"shadows_enabled" "false"
-}
-{
-"classname" "light_point"
-"origin" "-1560 400 108"
-"color" "1 0.62 0.90"
-"intensity" "150000"
-"range" "6"
-"shadows_enabled" "false"
-}
-{
-"classname" "light_point"
-"origin" "-1440 -420 108"
-"color" "0.72 1 0.82"
-"intensity" "190000"
-"range" "7"
-"shadows_enabled" "false"
-}
-{
-"classname" "light_point"
-"origin" "-1880 -320 108"
-"color" "0.78 1 0.78"
-"intensity" "210000"
-"range" "7"
-"shadows_enabled" "false"
-}
+
+
+
+
+
 
 // utility_spot: one voluntary-aid intake per department, for
 // `utility_ai::aid`. This is where a player physically hands a container over:
@@ -8231,7 +8410,7 @@
 }
 {
 "classname" "utility_spot"
-"origin" "-1200 3600 0"
+"origin" "-1160 3560 0"
 "id" "engineering.aid_intake"
 "capacity" "1"
 }
@@ -8269,25 +8448,25 @@
 }
 {
 "classname" "decoration_spot"
-"origin" "75 3500 0"
+"origin" "-20 4375 0"
 "kind" "sec.radio_charger"
-"angles" "0 0 0"
+"angles" "0 90 0"
 }
 {
 "classname" "decoration_spot"
-"origin" "85 4000 0"
+"origin" "-110 4375 0"
 "kind" "sec.restraint_display"
-"angles" "0 180 0"
+"angles" "0 90 0"
 }
 {
 "classname" "decoration_spot"
-"origin" "-395 3680 0"
+"origin" "-395 4120 0"
 "kind" "sec.report_shelf"
 "angles" "0 180 0"
 }
 {
 "classname" "decoration_spot"
-"origin" "355 3740 0"
+"origin" "355 3960 0"
 "kind" "sec.personal_effects"
 "angles" "0 0 0"
 }
@@ -8359,33 +8538,39 @@
 }
 {
 "classname" "decoration_spot"
-"origin" "-1080 2160 0"
+"origin" "-1112 2380 0"
 "kind" "eng.pump_assembly"
-"angles" "0 -90 0"
+"angles" "0 180 0"
 }
 {
 "classname" "decoration_spot"
-"origin" "-1012 4220 0"
+"origin" "-1216 3676 0"
+"kind" "eng.parts_workbench"
+"angles" "0 180 0"
+}
+{
+"classname" "decoration_spot"
+"origin" "-1216 3613 0"
 "kind" "eng.tool_trolley"
 "angles" "0 180 0"
 }
 {
 "classname" "decoration_spot"
-"origin" "-605 3760 0"
+"origin" "-828 4375 0"
 "kind" "eng.cable_junction"
-"angles" "0 0 0"
-}
-{
-"classname" "decoration_spot"
-"origin" "-680 2105 0"
-"kind" "eng.hose_reel"
-"angles" "0 -90 0"
-}
-{
-"classname" "decoration_spot"
-"origin" "-700 4375 0"
-"kind" "eng.parts_shelf"
 "angles" "0 90 0"
+}
+{
+"classname" "decoration_spot"
+"origin" "-1139 2196 0"
+"kind" "eng.hose_reel"
+"angles" "0 180 0"
+}
+{
+"classname" "decoration_spot"
+"origin" "-1251 3676 0"
+"kind" "eng.parts_shelf"
+"angles" "0 180 0"
 }
 {
 "classname" "decoration_spot"
@@ -9266,4 +9451,222 @@
 "origin" "-605 2635 100"
 "angles" "0 45 0"
 "id" "ai.camera.atmos"
+}
+
+// Botany white grow/task lights: overlapping coverage over both cultivation lanes, research, and nursery.
+{
+"classname" "light_point"
+"origin" "-740 560 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-740 240 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-740 -80 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-740 -400 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1000 560 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1000 240 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1000 -80 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1000 -400 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1300 560 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1300 240 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1300 -80 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1300 -400 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1560 560 114"
+"color" "0.96 0.98 1"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1560 240 114"
+"color" "0.96 0.98 1"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1560 -80 114"
+"color" "0.96 0.98 1"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1560 -400 114"
+"color" "0.96 0.98 1"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1180 560 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1180 240 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1180 -80 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1800 560 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1800 240 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1800 -80 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1800 -400 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1960 560 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1960 240 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1960 -80 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
+}
+{
+"classname" "light_point"
+"origin" "-1960 -400 114"
+"color" "0.92 1 0.94"
+"intensity" "500000"
+"range" "10"
+"shadows_enabled" "false"
 }

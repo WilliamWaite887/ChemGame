@@ -2225,3 +2225,52 @@ fn a_beaten_fighter_surrenders_and_stands_still() {
     assert!(app.world().get::<CrewRoute>(spy).is_some());
     assert!(app.world().get::<Errand>(spy).is_none());
 }
+
+#[test]
+fn a_cuffed_operative_is_walked_through_booking_into_a_cell() {
+    let mut app = support_app(1.0);
+    let booking = Vec3::new(-96.0, 0.0, -6.5);
+    let cell = Vec3::new(-103.0, 0.0, -6.125);
+    let mut spots = crate::utility_ai::UtilitySpots::default();
+    let desk = booking + Vec3::new(0.0, 0.0, -2.9);
+    spots.insert("security.booking", booking, 1);
+    spots.insert("security.booking.officer", desk, 1);
+    spots.insert("security.cell.1", cell, 1);
+    spots.insert("security.cell.2", cell + Vec3::new(-4.0, 0.0, 0.0), 1);
+    app.insert_resource(spots)
+        .add_systems(Update, custody::escort_prisoners.after(case::return_walkers));
+    to_carrying(&mut app);
+    let reyes = officer(&mut app, "Officer Reyes", LOCKER + Vec3::new(5.0, 0.0, 0.0));
+    expose(&mut app);
+    step(&mut app, 0.25);
+
+    // Beaten into surrendering, on his feet, with Reyes standing over him.
+    let spy = operative(&mut app).unwrap();
+    let at = app.world().get::<Transform>(spy).unwrap().translation;
+    app.world_mut().get_mut::<Transform>(reyes).unwrap().translation = at + Vec3::X;
+    app.world_mut().get_mut::<Body>(spy).unwrap().0.apply(Damage::of(
+        chem_sim::DamageKind::Brute,
+        chem_sim::Units::whole(script().surrender_damage as i32 + 5),
+    ));
+    step(&mut app, 0.5);
+    assert_eq!(op(&app).custody, OperativeCustody::Secured);
+    assert!(operative(&mut app).is_none(), "no longer the operative");
+    assert!(app.world().get_entity(spy).is_ok(), "but still on the station");
+
+    let goal = |app: &App, who: Entity| app.world().get::<Errand>(who).map(|errand| errand.goal());
+    let to = |at: Vec3| Some(crate::crew::ErrandGoal::Point(Vec3::new(at.x, crate::crew::BODY_OFFSET, at.z)));
+    step(&mut app, 0.25);
+    assert_eq!(goal(&app, spy), to(booking), "led to booking");
+    assert_eq!(goal(&app, reyes), to(desk), "the officer who cuffed him goes behind the counter");
+
+    arrive(&mut app, spy, booking);
+    arrive(&mut app, reyes, desk);
+    step(&mut app, 5.0);
+    assert_eq!(goal(&app, spy), to(cell), "then on into the first cell");
+    assert!(walking(&app, reyes));
+
+    arrive(&mut app, spy, cell);
+    step(&mut app, 0.25);
+    assert!(app.world().get::<Errand>(spy).is_none());
+    assert!(app.world().get::<CrewRoute>(spy).is_some(), "and stays there");
+}

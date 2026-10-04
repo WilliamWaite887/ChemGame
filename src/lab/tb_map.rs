@@ -774,16 +774,31 @@ fn selective_subrooms_are_inside_their_parent_departments() {
             .collect()
     };
 
-    for (room, expected) in [
-        (
-            "Security Back Room",
+    // The back room is a booking band, the cell-block corridor and the scanner
+    // gate between them, and two holding cells with their openings, each cell
+    // its own volume. Together they still fill exactly the room.
+    let back_room = named_bounds("Security Back Room");
+    assert_eq!(back_room.len(), 7, "Security Back Room: {back_room:?}");
+    let union = back_room.iter().fold(back_room[0], |all, part| Bounds {
+        min_x: all.min_x.min(part.min_x),
+        max_x: all.max_x.max(part.max_x),
+        min_z: all.min_z.min(part.min_z),
+        max_z: all.max_z.max(part.max_z),
+    });
+    assert!(
+        bounds_are_close(
+            union,
             Bounds {
                 min_x: -109.5,
                 max_x: -83.5,
                 min_z: -9.0,
                 max_z: -2.0,
-            },
+            }
         ),
+        "Security Back Room: {union:?}",
+    );
+
+    for (room, expected) in [
         (
             // Carved back 1.2 m for the specimen cabinet, as Medical is for
             // the ward bay.
@@ -803,18 +818,6 @@ fn selective_subrooms_are_inside_their_parent_departments() {
                 max_x: -7.5,
                 min_z: -1.5,
                 max_z: 5.0,
-            },
-        ),
-        (
-            // Shrunk to x -66..-54.5: the strip against the east wall, x
-            // -54.5..-52.5, is now the gas canister racks and filtration
-            // scrubber's floor rather than walkable.
-            "Atmos/Utility",
-            Bounds {
-                min_x: -66.0,
-                max_x: -54.5,
-                min_z: 15.0,
-                max_z: 28.6,
             },
         ),
         (
@@ -856,6 +859,38 @@ fn selective_subrooms_are_inside_their_parent_departments() {
         let found = named_bounds(room);
         assert_eq!(found.len(), 1, "{room} should be one walkable rectangle");
         assert!(bounds_are_close(found[0], expected), "{room}: {found:?}");
+    }
+
+    // Atmos keeps the east gas-storage strip and carves the north processing
+    // bay, with overlapping returns to both sides of the pump and scrubber.
+    let atmos = named_bounds("Atmos/Utility");
+    assert_eq!(atmos.len(), 3);
+    for expected in [
+        Bounds {
+            min_x: -66.0,
+            max_x: -54.5,
+            min_z: 15.0,
+            max_z: 26.8,
+        },
+        Bounds {
+            min_x: -66.0,
+            max_x: -61.25,
+            min_z: 25.8,
+            max_z: 28.6,
+        },
+        Bounds {
+            min_x: -55.75,
+            max_x: -54.5,
+            min_z: 25.8,
+            max_z: 28.6,
+        },
+    ] {
+        assert!(
+            atmos
+                .iter()
+                .any(|actual| bounds_are_close(*actual, expected)),
+            "Atmos is missing {expected:?}"
+        );
     }
 
     // The nursery's propagation racks are two carved rows, so its walkable
@@ -1079,27 +1114,21 @@ fn station_v2_keeps_its_department_and_route_footprints() {
         );
     }
 
-    // Engineering is three brushes: the west sliver's walkable floor (0a,
-    // shrunk to z 15..23 -- the decoration pass's two floor-fixture rows,
-    // z 23..28.6, take the rest of that column, the only one with a real wall
-    // behind it), the rest of the room east of it (0b, full depth, untouched
-    // -- that's a through-route to the arm, not a wall recess, so nothing was
-    // carved from it), and the strip over the roofed maintenance arm that is
-    // the room's southern floor. The arm stops at Atmos/Utility's west wall --
-    // the band behind Atmos is filled solid, so there is nothing to stand on
-    // between there and the Public Loop leg.
+    // Machinery has a reachable west service apron. The compact rear repair
+    // row is carved out of the arm, whose front aisle overlaps the central
+    // floor and both end returns by at least a body width.
     let engineering = named_bounds("Engineering");
     assert_eq!(
         engineering.len(),
-        3,
-        "Engineering should be the west sliver, the rest of the room, and the band strip west of Atmos"
+        5,
+        "Engineering needs the machinery apron, central floor, repair aisle and its two end returns"
     );
     for expected in [
         Bounds {
             min_x: -109.5,
             max_x: -101.0,
             min_z: 15.0,
-            max_z: 23.0,
+            max_z: 26.3,
         },
         Bounds {
             min_x: -102.0,
@@ -1109,6 +1138,18 @@ fn station_v2_keeps_its_department_and_route_footprints() {
         },
         Bounds {
             min_x: -102.0,
+            max_x: -66.0,
+            min_z: 27.6,
+            max_z: 29.7,
+        },
+        Bounds {
+            min_x: -102.0,
+            max_x: -95.1,
+            min_z: 27.6,
+            max_z: 31.4,
+        },
+        Bounds {
+            min_x: -86.0,
             max_x: -66.0,
             min_z: 27.6,
             max_z: 31.4,
@@ -1772,6 +1813,85 @@ fn station_v2_lighting_stays_inside_the_shell_and_reaches_every_room() {
     }
 }
 
+#[test]
+fn botany_has_even_white_task_lighting_across_plants_and_work_areas() {
+    let map = parse();
+    let task_lights: Vec<_> = map
+        .iter()
+        .filter(|e| classname(e).as_deref() == Some("light_point"))
+        .filter(|e| {
+            property(e, "intensity")
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(0.0)
+                >= 400_000.0
+                && property(e, "range")
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(0.0)
+                    >= 10.0
+                && property(e, "color").is_some_and(|s| {
+                    let rgb: Vec<_> = s
+                        .split_whitespace()
+                        .filter_map(|v| v.parse::<f32>().ok())
+                        .collect();
+                    rgb.len() == 3 && rgb.iter().all(|v| *v >= 0.9)
+                })
+        })
+        .filter_map(origin_xz)
+        .filter(|(x, z)| (-18.5..=13.5).contains(x) && (15.0..=51.0).contains(z))
+        .collect();
+    let covered = |x: f32, z: f32| {
+        task_lights
+            .iter()
+            .any(|(lx, lz)| (x - lx).hypot(z - lz) <= 6.0)
+    };
+    // Check the actual fixtures as well as a floor grid: a single light in an
+    // aisle does not establish usable illumination across a greenhouse.
+    for fixture in map.iter().filter(|e| {
+        classname(e).as_deref() == Some("decoration_spot")
+            && property(e, "kind").is_some_and(|k| k.starts_with("bot."))
+    }) {
+        let (x, z) = origin_xz(fixture).unwrap();
+        assert!(
+            covered(x, z),
+            "Botany fixture at ({x}, {z}) has no nearby white task light"
+        );
+    }
+    for ix in 0..16 {
+        for iz in 0..18 {
+            let x = -17.5 + 2.0 * ix as f32;
+            let z = 16.0 + 2.0 * iz as f32;
+            if x >= 6.0 && (28.6..=31.4).contains(&z) {
+                continue; // The enclosed maintenance stair is outside Botany.
+            }
+            assert!(covered(x, z), "Botany has a lighting gap at ({x}, {z})");
+        }
+    }
+}
+
+#[test]
+fn botany_cannot_see_into_the_east_stair_but_maintenance_access_stays_open() {
+    let solids = authored_solid_colliders();
+    let blocked = |from, to| {
+        solids.iter().any(|(center, half)| {
+            crate::interaction::authority_segment_blocked(from, to, *center, *half)
+        })
+    };
+    for z in [29.0, 30.0, 31.0] {
+        assert!(
+            blocked(Vec3::new(2.0, 1.65, z), Vec3::new(9.0, 0.7, z)),
+            "Botany still exposes the maintenance flight at z={z}"
+        );
+    }
+    assert!(
+        !blocked(Vec3::new(15.0, 1.65, 30.0), Vec3::new(13.0, 1.2, 30.0)),
+        "the outer hallway entrance to the stair was closed"
+    );
+    assert!(
+        !blocked(Vec3::new(4.0, -1.9, 30.0), Vec3::new(7.0, -1.6, 30.0)),
+        "the enclosure blocks the lower-deck passage beneath Botany"
+    );
+}
+
 /// A department's gathering point must not sit in its own doorway.
 ///
 /// `crew::Departments::home` is the *single* point everyone of a role walks
@@ -1930,10 +2050,11 @@ fn department_dressing_markers_fit_their_authored_rooms() {
         ),
         ("Cargo", "Cargo", Vec3::new(-70.0, 0.0, 45.0), "0 180 0"),
         (
+            // Backed onto the custody wall, off the lane between the doors.
             "Security",
             "Security",
-            Vec3::new(-96.0, 0.0, 4.0),
-            "0 180 0",
+            Vec3::new(-102.0, 0.0, -0.075),
+            "0 0 0",
         ),
         ("Service", "Service", Vec3::new(-35.0, 0.0, 18.0), "0 180 0"),
     ];
@@ -2161,12 +2282,8 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         max_z: -3.0,
     };
 
-    // Security and Service retain continuous floors with runtime furniture
-    // collision. Engineering's original floor
-    // fixtures sit in the west sliver, a corner its walkable volume no
-    // longer covers (world x -109.5..-102, z 23..28.6), so this is the
-    // room's full floor — matching how `MEDICAL_FLOOR` differs from
-    // `MEDICAL_WALKABLE` above.
+    // Engineering's machinery and repair storage occupy carved perimeter
+    // bands. This is the full architectural floor, not its service aisles.
     const ENGINEERING: Bounds = Bounds {
         min_x: -109.5,
         max_x: -66.0,
@@ -2540,16 +2657,16 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "eng.breaker_panel",
-            origin: "-1251 3800 0",
-            angles: "0 180 0",
+            origin: "-904 4375 0",
+            angles: "0 90 0",
             mount: Mount::Wall,
-            room: ENGINEERING_ARM,
+            room: ENGINEERING,
             width: 1.55,
             depth: 0.24,
         },
         Placement {
             kind: "eng.tool_board",
-            origin: "-1251 3520 0",
+            origin: "-1251 3760 0",
             angles: "0 180 0",
             mount: Mount::Wall,
             room: ENGINEERING_ARM,
@@ -2558,28 +2675,27 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "eng.pipe_manifold",
-            origin: "-605 2800 0",
-            angles: "0 0 0",
+            origin: "-1139 2500 0",
+            angles: "0 180 0",
             mount: Mount::Wall,
-            room: ENGINEERING,
+            room: ATMOS_UTILITY,
             width: 1.45,
             depth: 0.35,
         },
         Placement {
             kind: "eng.safety_station",
-            origin: "-1000 4375 0",
+            origin: "-712 4375 0",
             angles: "0 90 0",
             mount: Mount::Wall,
             room: ENGINEERING,
             width: 1.25,
             depth: 0.42,
         },
-        // Floor fixtures in the north band brush 0's carve opened up. Big
-        // machinery (SMES bank, generator) sits west of the cross lane, where
-        // the arm's own floor does not reach; tools and suits sit east of it.
+        // Machinery shares a west service apron. Repair benches, trolley,
+        // cable storage and suits form a compact row against the arm's wall.
         Placement {
             kind: "eng.smes_bank",
-            origin: "-1116 4160 0",
+            origin: "-1080 4160 0",
             angles: "0 180 0",
             mount: Mount::Floor,
             room: ENGINEERING,
@@ -2597,66 +2713,65 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "eng.hardsuit_locker",
-            origin: "-948 4324 0",
+            origin: "-1224 3480 0",
             angles: "0 180 0",
             mount: Mount::Floor,
-            room: ENGINEERING,
+            room: ENGINEERING_ARM,
             width: 1.80,
             depth: 0.85,
         },
         Placement {
             kind: "eng.parts_workbench",
-            origin: "-948 4220 0",
+            origin: "-1216 3760 0",
             angles: "0 180 0",
             mount: Mount::Floor,
-            room: ENGINEERING,
+            room: ENGINEERING_ARM,
             width: 1.90,
             depth: 0.95,
         },
         Placement {
             kind: "eng.cable_spool_rack",
-            origin: "-948 4120 0",
+            origin: "-1216 3556 0",
             angles: "0 180 0",
             mount: Mount::Floor,
-            room: ENGINEERING,
+            room: ENGINEERING_ARM,
             width: 1.50,
             depth: 0.90,
         },
         Placement {
             kind: "eng.power_monitor_console",
-            origin: "-1251 3360 0",
-            angles: "0 180 0",
+            origin: "-605 3000 0",
+            angles: "0 0 0",
             mount: Mount::Wall,
-            room: ENGINEERING_ARM,
+            room: ENGINEERING,
             width: 1.60,
             depth: 0.32,
         },
         Placement {
             kind: "eng.solar_readout",
-            origin: "-605 4000 0",
+            origin: "-605 2900 0",
             angles: "0 0 0",
             mount: Mount::Wall,
             room: ENGINEERING,
             width: 1.10,
             depth: 0.20,
         },
-        // On the arm's north wall, shared with Cargo's cross lane, a few
-        // metres from the technical airlock both sides now dress around.
+        // Warning beside the machinery bay's breaker panel.
         Placement {
             kind: "eng.hv_warning_sign",
-            origin: "-1251 3600 0",
-            angles: "0 180 0",
+            origin: "-972 4375 0",
+            angles: "0 90 0",
             mount: Mount::Wall,
-            room: ENGINEERING_ARM,
+            room: ENGINEERING,
             width: 0.70,
             depth: 0.16,
         },
-        // Atmos/Utility's floor fixtures, in the strip its own walkable
-        // brush shrink opened up against the room's east wall.
+        // Gas storage faces west from the east wall. Processing faces south
+        // from the north wall, keeping a separate shared service aisle.
         Placement {
             kind: "eng.gas_canister_rack",
-            origin: "-760 2140 0",
-            angles: "0 90 0",
+            origin: "-688 2128 0",
+            angles: "0 -90 0",
             mount: Mount::Floor,
             room: ATMOS_UTILITY,
             width: 1.60,
@@ -2664,8 +2779,8 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "eng.filtration_scrubber",
-            origin: "-880 2140 0",
-            angles: "0 90 0",
+            origin: "-1112 2288 0",
+            angles: "0 180 0",
             mount: Mount::Floor,
             room: ATMOS_UTILITY,
             width: 1.20,
@@ -2673,8 +2788,8 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "eng.gas_canister_rack",
-            origin: "-1000 2140 0",
-            angles: "0 90 0",
+            origin: "-768 2128 0",
+            angles: "0 -90 0",
             mount: Mount::Floor,
             room: ATMOS_UTILITY,
             width: 1.60,
@@ -3381,7 +3496,7 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "sec.notice_board",
-            origin: "-395 4120 0",
+            origin: "-395 3700 0",
             angles: "0 180 0",
             mount: Mount::Wall,
             room: SECURITY,
@@ -3399,8 +3514,8 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "sec.armory_rack",
-            origin: "-200 3345 0",
-            angles: "0 -90 0",
+            origin: "-210 4375 0",
+            angles: "0 90 0",
             mount: Mount::Wall,
             room: SECURITY,
             width: 1.55,
@@ -3408,10 +3523,10 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "sec.evidence_wall",
-            origin: "-80 4375 0",
-            angles: "0 90 0",
+            origin: "85 3480 0",
+            angles: "0 180 0",
             mount: Mount::Wall,
-            room: SECURITY,
+            room: SECURITY_BACK,
             width: 1.45,
             depth: 0.34,
         },
@@ -3426,7 +3541,7 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "sec.officer_desk_bank",
-            origin: "-250 4320 0",
+            origin: "-210 4170 0",
             angles: "0 90 0",
             mount: Mount::Floor,
             room: SECURITY,
@@ -3435,16 +3550,7 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "sec.evidence_locker_bank",
-            origin: "290 4320 0",
-            angles: "0 90 0",
-            mount: Mount::Floor,
-            room: SECURITY_BACK,
-            width: 2.20,
-            depth: 0.90,
-        },
-        Placement {
-            kind: "sec.equipment_locker_bank",
-            origin: "290 3400 0",
+            origin: "250 3385 0",
             angles: "0 -90 0",
             mount: Mount::Floor,
             room: SECURITY_BACK,
@@ -3452,8 +3558,17 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
             depth: 0.90,
         },
         Placement {
+            kind: "sec.equipment_locker_bank",
+            origin: "-320 4355 0",
+            angles: "0 90 0",
+            mount: Mount::Floor,
+            room: SECURITY,
+            width: 2.20,
+            depth: 0.90,
+        },
+        Placement {
             kind: "sec.brig_bunk",
-            origin: "300 4080 0",
+            origin: "310 4190 0",
             angles: "0 0 0",
             mount: Mount::Floor,
             room: SECURITY_BACK,
@@ -3461,8 +3576,35 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
             depth: 2.20,
         },
         Placement {
+            kind: "sec.brig_bunk",
+            origin: "310 4350 0",
+            angles: "0 0 0",
+            mount: Mount::Floor,
+            room: SECURITY_BACK,
+            width: 1.05,
+            depth: 2.20,
+        },
+        Placement {
+            kind: "sec.booking_desk",
+            origin: "278 3830 0",
+            angles: "0 0 0",
+            mount: Mount::Floor,
+            room: SECURITY_BACK,
+            width: 3.40,
+            depth: 1.50,
+        },
+        Placement {
+            kind: "sec.processing_scanner",
+            origin: "125 4060 0",
+            angles: "0 90 0",
+            mount: Mount::Floor,
+            room: SECURITY_BACK,
+            width: 1.35,
+            depth: 1.05,
+        },
+        Placement {
             kind: "sec.interrogation_table",
-            origin: "300 3630 0",
+            origin: "240 3580 0",
             angles: "0 0 0",
             mount: Mount::Floor,
             room: SECURITY_BACK,
@@ -3471,7 +3613,7 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "sec.mugshot_board",
-            origin: "85 4120 0",
+            origin: "85 3960 0",
             angles: "0 180 0",
             mount: Mount::Wall,
             room: SECURITY_BACK,
@@ -3480,10 +3622,10 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "sec.alert_panel",
-            origin: "355 3560 0",
-            angles: "0 0 0",
+            origin: "-110 3345 0",
+            angles: "0 -90 0",
             mount: Mount::Wall,
-            room: SECURITY_BACK,
+            room: SECURITY,
             width: 1.20,
             depth: 0.26,
         },
@@ -4647,8 +4789,8 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "sec.radio_charger",
-            origin: "75 3500 0",
-            angles: "0 0 0",
+            origin: "-20 4375 0",
+            angles: "0 90 0",
             mount: Mount::Wall,
             room: SECURITY,
             width: 1.45,
@@ -4656,16 +4798,16 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "sec.restraint_display",
-            origin: "85 4000 0",
-            angles: "0 180 0",
+            origin: "-110 4375 0",
+            angles: "0 90 0",
             mount: Mount::Wall,
-            room: SECURITY_BACK,
+            room: SECURITY,
             width: 1.50,
             depth: 0.32,
         },
         Placement {
             kind: "sec.report_shelf",
-            origin: "-395 3680 0",
+            origin: "-395 4120 0",
             angles: "0 180 0",
             mount: Mount::Wall,
             room: SECURITY,
@@ -4674,7 +4816,7 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "sec.personal_effects",
-            origin: "355 3740 0",
+            origin: "355 3960 0",
             angles: "0 0 0",
             mount: Mount::Wall,
             room: SECURITY_BACK,
@@ -4782,26 +4924,35 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "eng.pump_assembly",
-            origin: "-1080 2160 0",
-            angles: "0 -90 0",
+            origin: "-1112 2380 0",
+            angles: "0 180 0",
             mount: Mount::Floor,
             room: ATMOS_UTILITY,
             width: 1.55,
             depth: 0.90,
         },
         Placement {
-            kind: "eng.tool_trolley",
-            origin: "-1012 4220 0",
+            kind: "eng.parts_workbench",
+            origin: "-1216 3676 0",
             angles: "0 180 0",
             mount: Mount::Floor,
-            room: ENGINEERING,
+            room: ENGINEERING_ARM,
+            width: 1.90,
+            depth: 0.95,
+        },
+        Placement {
+            kind: "eng.tool_trolley",
+            origin: "-1216 3613 0",
+            angles: "0 180 0",
+            mount: Mount::Floor,
+            room: ENGINEERING_ARM,
             width: 0.95,
             depth: 0.65,
         },
         Placement {
             kind: "eng.cable_junction",
-            origin: "-605 3760 0",
-            angles: "0 0 0",
+            origin: "-828 4375 0",
+            angles: "0 90 0",
             mount: Mount::Wall,
             room: ENGINEERING,
             width: 1.20,
@@ -4809,8 +4960,8 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "eng.hose_reel",
-            origin: "-680 2105 0",
-            angles: "0 -90 0",
+            origin: "-1139 2196 0",
+            angles: "0 180 0",
             mount: Mount::Wall,
             room: ATMOS_UTILITY,
             width: 0.95,
@@ -4818,10 +4969,10 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "eng.parts_shelf",
-            origin: "-700 4375 0",
-            angles: "0 90 0",
+            origin: "-1251 3676 0",
+            angles: "0 180 0",
             mount: Mount::Wall,
-            room: ENGINEERING,
+            room: ENGINEERING_ARM,
             width: 1.55,
             depth: 0.38,
         },
@@ -5218,6 +5369,7 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
                 | "sec.equipment_locker_bank"
                 | "sec.brig_bunk"
                 | "sec.interrogation_table"
+                | "sec.booking_desk"
                 | "svc.bench"
                 // The galley furniture, for the same reason as `svc.bench` and
                 // Security's fixtures: each has a matching runtime `Solid`
@@ -5233,12 +5385,23 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
                 | "chapel.plinth"
                 | "chapel.runner"
         ) || ASSET_SESSION_FLOOR_KINDS
-            .contains(&placement.kind);
+            .contains(&placement.kind)
+            // A walk-through arch: the only way into Security's cell block.
+            // Its posts straddle a 1.5 m wall gap whose floor brush is the
+            // narrower lane between them.
+            || placement.kind == "sec.processing_scanner";
         if placement.mount == Mount::Floor && !collider_backed_walkable_fixture {
             let walkable: Vec<Bounds> = map
                 .iter()
                 .filter(|entity| classname(entity).as_deref() == Some("func_walkable"))
-                .flat_map(|entity| entity.brushes.iter().map(|brush| footprint(brush)))
+                .flat_map(|entity| entity.brushes.iter())
+                // Perimeter storage can sit above Maintenance Lower. A floor
+                // volume on that lower deck is not an upstairs furniture aisle.
+                .filter(|brush| {
+                    let (bottom, top) = vertical_span(brush);
+                    bottom <= 0.05 && top >= -0.05
+                })
+                .map(|brush| footprint(brush))
                 .collect();
             if let Some(overlap) = walkable
                 .iter()
@@ -5377,10 +5540,10 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
             max_z: 42.8,
         },
         Bounds {
-            min_x: -98.3,
-            max_x: -93.7,
-            min_z: 2.2,
-            max_z: 5.8,
+            min_x: -104.3,
+            max_x: -99.7,
+            min_z: -1.875,
+            max_z: 1.725,
         },
         Bounds {
             min_x: -96.8,
@@ -6404,6 +6567,10 @@ fn utility_spots_are_unique_walkable_and_routable() {
         "security.desk",
         "security.evidence",
         "security.interview.room",
+        "security.booking",
+        "security.booking.officer",
+        "security.cell.1",
+        "security.cell.2",
         "bridge.helm",
         "bridge.comms",
         "bridge.station.monitor",
@@ -6451,6 +6618,113 @@ fn utility_spots_are_unique_walkable_and_routable() {
             graph.path(at, COUNTER_SPOT).is_some(),
             "utility spot '{id}' at {at} cannot route to the counter",
         );
+    }
+}
+
+#[test]
+fn engineering_work_approaches_face_reachable_equipment_and_clear_the_service_aisles() {
+    let map = parse();
+    let areas = authored_walkable_areas();
+    let graph = NavGraph::build(&areas, NAV_RADIUS);
+    let home = authored_department_home("Engineering");
+    let heading = |entity: &Entity| {
+        let angles = property(entity, "angles").unwrap();
+        let yaw: f32 = angles.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let (sin, cos) = yaw.to_radians().sin_cos();
+        Vec3::new(sin, 0.0, cos)
+    };
+    let position = |entity: &Entity| {
+        let (x, z) = origin_xz(entity).unwrap();
+        Vec3::new(x, 0.0, z)
+    };
+    for (id, kind) in [
+        ("engineering.generator.inspect", "eng.generator_turbine"),
+        ("engineering.breaker.maintenance", "eng.breaker_panel"),
+        ("engineering.coolant.manifold", "eng.pipe_manifold"),
+        ("engineering.power.monitor", "eng.power_monitor_console"),
+    ] {
+        let spot = map
+            .iter()
+            .find(|e| property(e, "id").as_deref() == Some(id))
+            .unwrap();
+        let fixture = map
+            .iter()
+            .find(|e| property(e, "kind").as_deref() == Some(kind))
+            .unwrap();
+        let at = position(spot);
+        let offset = at - position(fixture);
+        assert!(
+            (0.7..=2.0).contains(&offset.length()),
+            "{id} is too far from its controls"
+        );
+        assert!(
+            offset.normalize().dot(heading(fixture)) > 0.99,
+            "{id} is behind or beside the equipment"
+        );
+        assert!(
+            heading(spot).dot(-offset.normalize()) > 0.99,
+            "{id} faces away from its equipment"
+        );
+        assert_eq!(property(spot, "face_work").as_deref(), Some("true"));
+        assert!(
+            areas
+                .regions()
+                .iter()
+                .any(|r| r.bounds.inset(NAV_RADIUS).holds(at)),
+            "{id} cannot fit a worker"
+        );
+        assert!(
+            graph.path(home, at).is_some(),
+            "{id} cannot be reached from Engineering"
+        );
+    }
+    let post = map
+        .iter()
+        .find(|e| property(e, "occupant").as_deref() == Some("Tech Lindqvist"))
+        .unwrap();
+    let bench = map
+        .iter()
+        .find(|e| {
+            property(e, "kind").as_deref() == Some("eng.parts_workbench")
+                && property(e, "origin").as_deref() == Some("-1216 3760 0")
+        })
+        .unwrap();
+    let at = position(post);
+    let to_bench = position(bench) - at;
+    assert!((0.7..=1.5).contains(&to_bench.length()));
+    assert!(heading(post).dot(to_bench.normalize()) > 0.99);
+    assert_eq!(property(post, "face_work").as_deref(), Some("true"));
+    assert!(graph.path(home, at).is_some());
+
+    // Use the exact collider envelopes the renderer installs, not a second
+    // nominal footprint table. Every moved floor prop must be outside nav.
+    for fixture in map
+        .iter()
+        .filter(|e| classname(e).as_deref() == Some("decoration_spot"))
+    {
+        let Some(kind) = property(fixture, "kind").filter(|kind| kind.starts_with("eng.")) else {
+            continue;
+        };
+        let Some(local) = super::tb::floor_collider_envelope(&kind) else {
+            continue;
+        };
+        let forward = heading(fixture);
+        let hx = local.x * forward.z.abs() + local.z * forward.x.abs();
+        let hz = local.x * forward.x.abs() + local.z * forward.z.abs();
+        let at = position(fixture);
+        for region in areas.regions() {
+            if region.floor_at(at).abs() > 0.05 {
+                continue;
+            }
+            let b = region.bounds;
+            assert!(
+                !(b.min_x < at.x + hx - 0.001
+                    && b.max_x > at.x - hx + 0.001
+                    && b.min_z < at.z + hz - 0.001
+                    && b.max_z > at.z - hz + 0.001),
+                "{kind} at {at:?} occupies a crew service aisle"
+            );
+        }
     }
 }
 
@@ -7050,10 +7324,15 @@ fn shared_storage_is_a_destination_not_a_shortcut() {
     // Just inside Medical's door to Shared Storage, out to the lab's entrance.
     let medical = Vec3::new(-17.5, 0.0, 0.0);
     let lab_entrance = Vec3::new(4.0, 0.0, 7.5);
-    let route = nav.path(medical, lab_entrance).expect("Medical reaches the lab door");
+    let route = nav
+        .path(medical, lab_entrance)
+        .expect("Medical reaches the lab door");
     for step in &route {
         assert!(
-            !matches!(areas.room_at(*step), Some("Shared Storage" | "Prep & Storage")),
+            !matches!(
+                areas.room_at(*step),
+                Some("Shared Storage" | "Prep & Storage")
+            ),
             "Medical cuts through the lab at {step}",
         );
     }
@@ -7064,7 +7343,9 @@ fn shared_storage_is_a_destination_not_a_shortcut() {
         .path(Vec3::new(-20.0, 0.0, 0.0), locker_front)
         .expect("Medical reaches the shared locker");
     assert!(
-        route.iter().all(|step| areas.room_at(*step) != Some("Prep & Storage")),
+        route
+            .iter()
+            .all(|step| areas.room_at(*step) != Some("Prep & Storage")),
         "a medic should not walk round through the lab to reach Shared Storage",
     );
 }
@@ -7874,7 +8155,10 @@ fn every_utility_spot_can_be_walked_to_from_medical() {
 
     let mut unreached = Vec::new();
     for (id, at) in &spots {
-        app.world_mut().get_mut::<Transform>(walker).unwrap().translation = start;
+        app.world_mut()
+            .get_mut::<Transform>(walker)
+            .unwrap()
+            .translation = start;
         crate::crew::send_on_errand_with_reach(
             &mut app.world_mut().commands(),
             walker,
