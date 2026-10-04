@@ -168,6 +168,7 @@ fn draw(
                 },
                 BackgroundColor(Color::srgb(0.055, 0.08, 0.10)),
                 BorderColor::all(Color::srgb(0.24, 0.40, 0.50)),
+                crate::tutorial::GuidePanelHost,
             ))
             .with_children(|panel| {
                 panel.spawn(text(

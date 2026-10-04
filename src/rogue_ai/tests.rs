@@ -56,8 +56,16 @@ fn the_data_file_and_the_map_agree_and_every_fixture_reaches_the_core() {
     let spots = map_spots();
     assert!(spots.get(CORE).is_some(), "missing {CORE}");
     for fixture in &script.fixtures {
-        assert!(spots.get(&fixture.id).is_some(), "{} has no map spot", fixture.id);
-        assert!(DeviceRole::of_spot(&fixture.id).is_some(), "{} has no role", fixture.id);
+        assert!(
+            spots.get(&fixture.id).is_some(),
+            "{} has no map spot",
+            fixture.id
+        );
+        assert!(
+            DeviceRole::of_spot(&fixture.id).is_some(),
+            "{} has no role",
+            fixture.id
+        );
         // Walk up: every chain ends at the core, without a cycle.
         let mut at = fixture.id.as_str();
         for _ in 0..=script.fixtures.len() {
@@ -77,7 +85,14 @@ fn the_data_file_and_the_map_agree_and_every_fixture_reaches_the_core() {
         );
     }
     // One terminal, one vent and one camera per department, as authored.
-    for department in ["medical", "security", "engineering", "cargo", "service", "botany"] {
+    for department in [
+        "medical",
+        "security",
+        "engineering",
+        "cargo",
+        "service",
+        "botany",
+    ] {
         for prefix in [TERMINALS, VENTS, CAMERAS] {
             assert!(
                 spots.get(&format!("{prefix}{department}")).is_some(),
@@ -119,11 +134,10 @@ fn vent_lanes_keep_clear_of_doorways() {
         .map(|(_, at)| at.translation)
         .collect();
     assert!(!doors.is_empty(), "the map's doors are spots too");
-    for fixture in script
-        .fixtures
-        .iter()
-        .filter(|fixture| DeviceRole::of_spot(&fixture.id).and_then(|r| r.attack_kind(&fixture.id)) == Some(AttackKind::Lane))
-    {
+    for fixture in script.fixtures.iter().filter(|fixture| {
+        DeviceRole::of_spot(&fixture.id).and_then(|r| r.attack_kind(&fixture.id))
+            == Some(AttackKind::Lane)
+    }) {
         let at = spots.get(&fixture.id).unwrap();
         let source = attacks::emitter(at);
         let front = facing(at);
@@ -133,7 +147,11 @@ fn vent_lanes_keep_clear_of_doorways() {
                 let point = source + front * along + side * across;
                 for door in &doors {
                     let flat = Vec2::new(point.x - door.x, point.z - door.z).length();
-                    assert!(flat >= 1.5, "{}'s lane covers a doorway at {door}", fixture.id);
+                    assert!(
+                        flat >= 1.5,
+                        "{}'s lane covers a doorway at {door}",
+                        fixture.id
+                    );
                 }
             }
         }
@@ -144,10 +162,16 @@ fn vent_lanes_keep_clear_of_doorways() {
 fn the_core_heads_the_bridge_between_two_concourses() {
     let core = map_spots().get(CORE).unwrap().translation;
     // Map (-94, 3270): the head of the Bridge, behind the command dais.
-    assert!((core.x - -81.75).abs() < 0.01 && (core.z - 2.35).abs() < 0.01, "{core}");
+    assert!(
+        (core.x - -81.75).abs() < 0.01 && (core.z - 2.35).abs() < 0.01,
+        "{core}"
+    );
     // Its two faces point along the concourses either side of its strip.
     let at = map_spots().get(CORE).unwrap();
-    assert!(facing(at).z.abs() > 0.99, "core should face across the strip");
+    assert!(
+        facing(at).z.abs() > 0.99,
+        "core should face across the strip"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -177,20 +201,33 @@ fn spread_follows_the_tree_and_never_skips_a_parent() {
 fn isolating_a_hub_takes_its_whole_branch_offline() {
     let script = script();
     let mut progress = rogue_progress(&ai_campaign());
-    for spot in [AIR_HUB, "ai.vent.medical", "ai.vent.cargo", "ai.terminal.bridge"] {
+    for spot in [
+        AIR_HUB,
+        "ai.vent.medical",
+        "ai.vent.cargo",
+        "ai.terminal.bridge",
+    ] {
         progress.fixtures.push(RogueFixture::seized(spot, 0));
     }
     assert!(network::isolate(&mut progress, &script, AIR_HUB));
     assert!(!progress.live(AIR_HUB));
     assert!(!progress.live("ai.vent.medical") && !progress.live("ai.vent.cargo"));
     assert!(progress.fixture("ai.vent.medical").unwrap().orphaned);
-    assert!(progress.live("ai.terminal.bridge"), "other branches are untouched");
+    assert!(
+        progress.live("ai.terminal.bridge"),
+        "other branches are untouched"
+    );
     let eligible = network::eligible(&progress, &script);
     assert!(
-        !eligible.iter().any(|id| id.starts_with("ai.vent.") && *id != "ai.vent.bridge_mid" && *id != "ai.vent.bridge_east"),
+        !eligible.iter().any(|id| id.starts_with("ai.vent.")
+            && *id != "ai.vent.bridge_mid"
+            && *id != "ai.vent.bridge_east"),
         "nothing below a cut hub can be seized: {eligible:?}"
     );
-    assert!(!network::isolate(&mut progress, &script, AIR_HUB), "a pulled handle stays pulled");
+    assert!(
+        !network::isolate(&mut progress, &script, AIR_HUB),
+        "a pulled handle stays pulled"
+    );
 }
 
 #[test]
@@ -227,17 +264,31 @@ fn spread_counts_on_from_the_turn_and_faster_with_two_chemists() {
     let all = (3 + (script.sync_seconds / script.spread_seconds) as usize).min(script.max_seized);
     assert_eq!(network::wanted(&progress, &script, 1), all);
     progress.turned_with = script.max_seized as u32;
-    assert_eq!(network::wanted(&progress, &script, 1), script.max_seized, "capped");
+    assert_eq!(
+        network::wanted(&progress, &script, 1),
+        script.max_seized,
+        "capped"
+    );
 }
 
 #[test]
 fn trust_sets_how_long_it_drifts_and_how_hard_it_turns() {
     let script = script();
-    let low = AiStation { trust: 0.0, ..default() };
-    let high = AiStation { trust: 1.0, ..default() };
+    let low = AiStation {
+        trust: 0.0,
+        ..default()
+    };
+    let high = AiStation {
+        trust: 1.0,
+        ..default()
+    };
     assert!(script.drift_at(&high) > script.drift_at(&low));
     assert!(script.initial_at(0.0, 0) > script.initial_at(1.0, 0));
-    assert_eq!(script.initial_at(1.0, 2), script.initial_at(1.0, 0) + 2, "fed requests add fixtures");
+    assert_eq!(
+        script.initial_at(1.0, 2),
+        script.initial_at(1.0, 0) + 2,
+        "fed requests add fixtures"
+    );
     let relapse = AiStation {
         ending: Some(AiEnding::Restored),
         ..high.clone()
@@ -263,7 +314,9 @@ fn attack_app(spot: &str, camera: bool, at: Vec3) -> App {
     });
     if camera {
         spots.insert("ai.camera.test", Transform::from_xyz(1.0, 2.5, 0.0));
-        progress.fixtures.push(RogueFixture::seized("ai.camera.test", 0));
+        progress
+            .fixtures
+            .push(RogueFixture::seized("ai.camera.test", 0));
     }
     let mut app = App::new();
     app.insert_resource(campaign)
@@ -295,18 +348,40 @@ fn warned(app: &App) -> bool {
 fn a_vent_only_fires_on_a_chemist_its_network_can_see() {
     // In the lane, but beyond the vent's own sensor.
     let lane = Vec3::new(0.0, 0.5, 3.6);
-    assert!(!warned(&attack_app("ai.vent.test", false, lane)), "blind without a camera");
-    assert!(warned(&attack_app("ai.vent.test", true, lane)), "a live camera sees them");
+    assert!(
+        !warned(&attack_app("ai.vent.test", false, lane)),
+        "blind without a camera"
+    );
+    assert!(
+        warned(&attack_app("ai.vent.test", true, lane)),
+        "a live camera sees them"
+    );
     // Right beside it, its own sensor is enough.
-    assert!(warned(&attack_app("ai.vent.test", false, Vec3::new(0.0, 0.5, 1.5))));
+    assert!(warned(&attack_app(
+        "ai.vent.test",
+        false,
+        Vec3::new(0.0, 0.5, 1.5)
+    )));
     // Out of the lane, nothing, seen or not.
-    assert!(!warned(&attack_app("ai.vent.test", true, Vec3::new(2.5, 0.5, 2.0))));
+    assert!(!warned(&attack_app(
+        "ai.vent.test",
+        true,
+        Vec3::new(2.5, 0.5, 2.0)
+    )));
 }
 
 #[test]
 fn the_lab_terminal_never_attacks() {
-    assert!(warned(&attack_app("ai.terminal.medical", false, Vec3::new(0.0, 0.5, 1.5))));
-    assert!(!warned(&attack_app(LAB_TERMINAL, true, Vec3::new(0.0, 0.5, 1.5))));
+    assert!(warned(&attack_app(
+        "ai.terminal.medical",
+        false,
+        Vec3::new(0.0, 0.5, 1.5)
+    )));
+    assert!(!warned(&attack_app(
+        LAB_TERMINAL,
+        true,
+        Vec3::new(0.0, 0.5, 1.5)
+    )));
 }
 
 #[test]
@@ -340,15 +415,57 @@ fn a_ceasefire_or_an_emp_keeps_a_fixture_quiet() {
 fn attacks_only_hit_the_committed_footprint_or_lane() {
     let emitter = Vec3::ZERO;
     let locked = Vec3::new(0.0, 0.0, 2.0);
-    assert!(attacks::attack_hits(AttackKind::Floor, emitter, locked, Vec3::new(0.5, 0.0, 2.2)));
-    assert!(!attacks::attack_hits(AttackKind::Floor, emitter, locked, Vec3::new(1.2, 0.0, 2.0)));
-    assert!(attacks::attack_hits(AttackKind::Lane, emitter, locked, Vec3::new(0.5, 0.0, 2.2)));
-    assert!(!attacks::attack_hits(AttackKind::Lane, emitter, locked, Vec3::new(1.0, 0.0, 2.2)));
-    assert!(!attacks::attack_hits(AttackKind::Lane, emitter, locked, Vec3::new(0.0, 0.0, -1.0)));
-    assert!(!attacks::attack_hits(AttackKind::Lane, emitter, locked, Vec3::new(0.0, 2.0, 2.0)));
+    assert!(attacks::attack_hits(
+        AttackKind::Floor,
+        emitter,
+        locked,
+        Vec3::new(0.5, 0.0, 2.2)
+    ));
+    assert!(!attacks::attack_hits(
+        AttackKind::Floor,
+        emitter,
+        locked,
+        Vec3::new(1.2, 0.0, 2.0)
+    ));
+    assert!(attacks::attack_hits(
+        AttackKind::Lane,
+        emitter,
+        locked,
+        Vec3::new(0.5, 0.0, 2.2)
+    ));
+    assert!(!attacks::attack_hits(
+        AttackKind::Lane,
+        emitter,
+        locked,
+        Vec3::new(1.0, 0.0, 2.2)
+    ));
+    assert!(!attacks::attack_hits(
+        AttackKind::Lane,
+        emitter,
+        locked,
+        Vec3::new(0.0, 0.0, -1.0)
+    ));
+    assert!(!attacks::attack_hits(
+        AttackKind::Lane,
+        emitter,
+        locked,
+        Vec3::new(0.0, 2.0, 2.0)
+    ));
     let wall = (Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.5, 1.0, 0.1));
-    assert!(!attacks::attack_exposes(AttackKind::Lane, emitter, locked, locked, [wall].into_iter()));
-    assert!(attacks::attack_exposes(AttackKind::Lane, emitter, locked, locked, std::iter::empty()));
+    assert!(!attacks::attack_exposes(
+        AttackKind::Lane,
+        emitter,
+        locked,
+        locked,
+        [wall].into_iter()
+    ));
+    assert!(attacks::attack_exposes(
+        AttackKind::Lane,
+        emitter,
+        locked,
+        locked,
+        std::iter::empty()
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -369,13 +486,19 @@ fn an_emp_mix_only_fires_once_it_meets_the_coolant_loop() {
             .any(|effect| matches!(effect, chem_sim::ReactionEffect::Emp(_)))
     };
     let mut in_the_beaker = dose.clone();
-    assert!(!emp(&chem_sim::resolve(&mut in_the_beaker, &db.reactions)), "safe to carry");
+    assert!(
+        !emp(&chem_sim::resolve(&mut in_the_beaker, &db.reactions)),
+        "safe to carry"
+    );
     let mut inside = dose.clone();
     let _ = inside.add(
         db.reagent(&script.intake.loop_reagent),
         chem_sim::Units::whole(script.intake.loop_units as i32),
     );
-    assert!(emp(&chem_sim::resolve(&mut inside, &db.reactions)), "fires inside the core");
+    assert!(
+        emp(&chem_sim::resolve(&mut inside, &db.reactions)),
+        "fires inside the core"
+    );
 }
 
 #[test]
@@ -401,7 +524,10 @@ fn a_wrong_advisory_contradicts_the_right_one() {
 fn the_ai_waits_until_its_purge_is_winnable() {
     let db = chem();
     let mut knowledge = crate::knowledge::Knowledge::new(&db);
-    assert!(!counters_makeable(&knowledge, &db), "a fresh career cannot make an EMP");
+    assert!(
+        !counters_makeable(&knowledge, &db),
+        "a fresh career cannot make an EMP"
+    );
     knowledge.unlock_all(&db);
     assert!(counters_makeable(&knowledge, &db));
     let mut roster = vec![AntagId::Spy, AntagId::Ai];
@@ -487,7 +613,13 @@ fn nobody_reports_the_ai_until_crew_can_see_it() {
     app.update();
     let progress = app.world().resource::<AiProgress>();
     assert!(progress.discovered);
-    let line = &app.world().resource::<RadioLog>().entries.back().unwrap().text;
+    let line = &app
+        .world()
+        .resource::<RadioLog>()
+        .entries
+        .back()
+        .unwrap()
+        .text;
     assert!(line.contains("Bridge"), "{line}");
 }
 
@@ -525,22 +657,35 @@ fn the_purge_pauses_when_the_holder_walks_off_and_each_stage_brings_a_countermea
     let held = app.world().resource::<AiProgress>().purge.hold;
     assert!(held > 3.0, "holding at the console: {held}");
     // Walk away: the hold pauses, it does not reset.
-    app.world_mut().get_mut::<Transform>(chemist).unwrap().translation = core + Vec3::new(0.0, 0.0, 8.0);
+    app.world_mut()
+        .get_mut::<Transform>(chemist)
+        .unwrap()
+        .translation = core + Vec3::new(0.0, 0.0, 8.0);
     step(&mut app, 8);
     let progress = app.world().resource::<AiProgress>();
     assert!(progress.purge.holder.is_none());
     assert!((progress.purge.hold - held).abs() < 0.3, "paused at {held}");
     // Back, and holding to the end of the stage: the core overheats.
-    app.world_mut().get_mut::<Transform>(chemist).unwrap().translation = core + Vec3::new(0.0, 0.0, 1.6);
+    app.world_mut()
+        .get_mut::<Transform>(chemist)
+        .unwrap()
+        .translation = core + Vec3::new(0.0, 0.0, 1.6);
     app.world_mut().resource_mut::<AiProgress>().purge.holder = Some(chemist);
     step(&mut app, 40);
     let progress = app.world().resource::<AiProgress>();
     assert_eq!(progress.purge.stage, 1);
     assert_eq!(progress.damage, 1);
-    assert!(matches!(progress.purge.counter, Countermeasure::Thermal { .. }));
+    assert!(matches!(
+        progress.purge.counter,
+        Countermeasure::Thermal { .. }
+    ));
     let stalled = progress.purge.hold;
     step(&mut app, 8);
-    assert_eq!(app.world().resource::<AiProgress>().purge.hold, stalled, "stalled until cooled");
+    assert_eq!(
+        app.world().resource::<AiProgress>().purge.hold,
+        stalled,
+        "stalled until cooled"
+    );
 }
 
 #[test]
@@ -554,7 +699,10 @@ fn wipe_resets_trust_and_restore_keeps_it() {
     assert!(station.trust >= 0.9);
     station.after_purge(&script, AiEnding::Wiped);
     assert_eq!(station.trust, script.trust.wiped_to);
-    assert!(station.relearn_left > 0.0, "advisories rebuild after a wipe");
+    assert!(
+        station.relearn_left > 0.0,
+        "advisories rebuild after a wipe"
+    );
     station.after_loss(&script);
     assert_eq!(station.trust, script.trust.lost_to);
     assert_eq!(station.ending, Some(AiEnding::Lost));
@@ -564,7 +712,9 @@ fn wipe_resets_trust_and_restore_keeps_it() {
 fn a_seized_department_terminal_slows_its_department_until_spared() {
     let campaign = ai_campaign();
     let mut progress = rogue_progress(&campaign);
-    progress.fixtures.push(RogueFixture::seized("ai.terminal.cargo", 0));
+    progress
+        .fixtures
+        .push(RogueFixture::seized("ai.terminal.cargo", 0));
     let mut app = App::new();
     app.insert_resource(campaign)
         .insert_resource(progress)
@@ -572,7 +722,9 @@ fn a_seized_department_terminal_slows_its_department_until_spared() {
         .add_systems(Update, network::interference);
     app.update();
     let cargo = crate::orders::Department::Cargo;
-    let supplies = app.world().resource::<crate::utility_ai::DepartmentSupplies>();
+    let supplies = app
+        .world()
+        .resource::<crate::utility_ai::DepartmentSupplies>();
     assert_eq!(supplies.interference(cargo), 1.0);
     assert!(supplies.pace_scale(cargo) > 1.0);
     app.world_mut()
@@ -608,7 +760,9 @@ fn the_station_has_its_fixtures_whether_or_not_the_ai_is_running() {
     let world = app.world_mut();
     let devices: Vec<AiDevice> = world.query::<&AiDevice>().iter(world).cloned().collect();
     assert_eq!(devices.len(), 1 + script.fixtures.len());
-    assert!(devices.iter().all(|device| !device.rogue && !device.isolated && !device.glitch));
+    assert!(devices
+        .iter()
+        .all(|device| !device.rogue && !device.isolated && !device.glitch));
 }
 
 #[test]
@@ -644,11 +798,17 @@ fn fixtures_mirror_seizure_charging_isolation_and_drift() {
     assert!(device(CORE).rogue);
     // Drifting, the consoles blink and nothing is seized.
     app.world_mut().resource_mut::<AiProgress>().phase = AiPhase::Drift;
-    app.world_mut().resource_mut::<AiProgress>().fixtures.clear();
+    app.world_mut()
+        .resource_mut::<AiProgress>()
+        .fixtures
+        .clear();
     app.update();
     let world = app.world_mut();
     let devices: Vec<AiDevice> = world.query::<&AiDevice>().iter(world).cloned().collect();
-    assert!(devices.iter().filter(|d| d.role == DeviceRole::Terminal).all(|d| d.glitch && !d.rogue));
+    assert!(devices
+        .iter()
+        .filter(|d| d.role == DeviceRole::Terminal)
+        .all(|d| d.glitch && !d.rogue));
 }
 
 #[test]
@@ -796,7 +956,10 @@ fn a_chemist_can_walk_right_up_to_the_core_on_either_side() {
         let floor = Vec3::new(standing.x, 0.0, standing.z) + Vec3::Y * crate::player::EYE_HEIGHT;
         let held = areas.contain_on_surface(floor, 0.35, crate::player::EYE_HEIGHT);
         let moved = Vec2::new(held.x - floor.x, held.z - floor.z).length();
-        assert!(moved < 0.05, "the floor beside the core pushes a chemist {moved:.2} m away");
+        assert!(
+            moved < 0.05,
+            "the floor beside the core pushes a chemist {moved:.2} m away"
+        );
     }
 }
 
@@ -823,7 +986,15 @@ fn the_cores_own_box_does_not_stop_anyone_reaching_it() {
                   actors: Query<(&Transform, &Body)>,
                   solids: Query<(Entity, &Transform, &crate::lab::Solid)>| {
                 let target = at.translation;
-                let own = console::valid_action(ClientId::Server, core, target, &chemists, &actors, &solids, 2.6);
+                let own = console::valid_action(
+                    ClientId::Server,
+                    core,
+                    target,
+                    &chemists,
+                    &actors,
+                    &solids,
+                    2.6,
+                );
                 let other = console::valid_action(
                     ClientId::Server,
                     Entity::PLACEHOLDER,
@@ -837,7 +1008,11 @@ fn the_cores_own_box_does_not_stop_anyone_reaching_it() {
             },
         )
         .unwrap();
-    assert_eq!(reached, (true, false), "its own box is skipped, anyone else's is not");
+    assert_eq!(
+        reached,
+        (true, false),
+        "its own box is skipped, anyone else's is not"
+    );
 }
 
 #[test]
@@ -847,17 +1022,29 @@ fn each_terminal_offers_its_own_readout_and_only_the_lab_gives_advisories() {
         .world_mut()
         .run_system_once(|world: console::ConsoleWorld, station: Res<AiStation>| {
             let progress = AiProgress::default();
-            [LAB_TERMINAL, "ai.terminal.medical", "ai.terminal.bridge", CORE]
+            [
+                LAB_TERMINAL,
+                "ai.terminal.medical",
+                "ai.terminal.bridge",
+                CORE,
+            ]
+            .into_iter()
+            .map(|spot| {
+                let device = AiDevice::idle(spot, DeviceRole::of_spot(spot).unwrap());
+                console::view(
+                    &world,
+                    &progress,
+                    &station,
+                    Entity::PLACEHOLDER,
+                    &device,
+                    None,
+                )
+                .actions
                 .into_iter()
-                .map(|spot| {
-                    let device = AiDevice::idle(spot, DeviceRole::of_spot(spot).unwrap());
-                    console::view(&world, &progress, &station, Entity::PLACEHOLDER, &device, None)
-                        .actions
-                        .into_iter()
-                        .map(|(choice, _)| choice)
-                        .collect::<Vec<_>>()
-                })
+                .map(|(choice, _)| choice)
                 .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
         })
         .unwrap();
     use AiConsoleChoice::*;
@@ -865,4 +1052,109 @@ fn each_terminal_offers_its_own_readout_and_only_the_lab_gives_advisories() {
     assert_eq!(menus[1], vec![Status, Department], "medical");
     assert_eq!(menus[2], vec![Status, Department], "bridge");
     assert_eq!(menus[3], vec![Status], "core");
+}
+
+#[test]
+fn training_terminal_uses_real_interaction_and_only_normal_services() {
+    let mut app = phase_app(rogue_progress(&ai_campaign()));
+    app.insert_resource(crate::session::SessionKind::Training)
+        .insert_resource(chem())
+        .add_message::<FromClient<crate::interaction::InteractRequested>>()
+        .add_message::<FromClient<AiConsoleAction>>()
+        .add_message::<ToClients<AiConsoleOpened>>()
+        .add_systems(
+            Update,
+            (training_terminal, console::open, console::act).chain(),
+        );
+    let at = map_spots().get(LAB_TERMINAL).unwrap();
+    let client = ClientId::Client(app.world_mut().spawn_empty().id());
+    let player = app
+        .world_mut()
+        .spawn((
+            Chemist { client },
+            Body::default(),
+            Transform::from_translation(at.translation + at.rotation * Vec3::Z),
+        ))
+        .id();
+    app.update();
+    let target = app
+        .world_mut()
+        .query::<(Entity, &AiDevice)>()
+        .single(app.world())
+        .unwrap()
+        .0;
+    // Standing out of reach cannot open it.
+    app.world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation += Vec3::X * 20.0;
+    app.world_mut().write_message(FromClient {
+        client_id: client,
+        message: crate::interaction::InteractRequested { target },
+    });
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<Messages<ToClients<AiConsoleOpened>>>()
+            .len(),
+        0
+    );
+    app.world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation = at.translation + at.rotation * Vec3::Z;
+    app.world_mut().write_message(FromClient {
+        client_id: client,
+        message: crate::interaction::InteractRequested { target },
+    });
+    app.update();
+    let opened = app
+        .world_mut()
+        .resource_mut::<Messages<ToClients<AiConsoleOpened>>>()
+        .drain()
+        .last()
+        .unwrap()
+        .message;
+    assert_eq!(opened.target, target);
+    assert_eq!(
+        opened
+            .actions
+            .iter()
+            .map(|(choice, _)| *choice)
+            .collect::<Vec<_>>(),
+        vec![AiConsoleChoice::Status, AiConsoleChoice::Advisory]
+    );
+    assert!(opened.text.contains("Training connection"));
+    for choice in [AiConsoleChoice::Status, AiConsoleChoice::Advisory] {
+        app.world_mut().write_message(FromClient {
+            client_id: client,
+            message: AiConsoleAction { target, choice },
+        });
+        app.update();
+        let reply = app
+            .world_mut()
+            .resource_mut::<Messages<ToClients<AiConsoleOpened>>>()
+            .drain()
+            .last()
+            .unwrap()
+            .message;
+        assert!(reply.text.contains(if choice == AiConsoleChoice::Advisory {
+            "Practice advisory:"
+        } else {
+            "Medical"
+        }));
+        for spoiler in ["WIPE", "RESTORE", "purge", "seized", "retaliation"] {
+            assert!(!reply.text.contains(spoiler));
+        }
+    }
+    assert_eq!(app.world().resource::<AiStation>().hint_in, 0.0);
+    assert_eq!(app.world().resource::<AiProgress>().consoles_opened, 0);
+    app.update();
+    assert_eq!(
+        app.world_mut()
+            .query::<&AiDevice>()
+            .iter(app.world())
+            .count(),
+        1
+    );
 }

@@ -30,6 +30,7 @@ fn training_content_links_and_goals_are_valid() {
     for l in &lessons.0 {
         assert!(ids.insert(&l.id));
         assert!(!l.stages.is_empty());
+        assert!(!l.recap.is_empty());
         for stage in &l.stages {
             assert!(book.0.iter().any(|a| a.id == stage.article));
             assert!(
@@ -39,8 +40,15 @@ fn training_content_links_and_goals_are_valid() {
             );
             assert!(stage.hints.iter().all(|h| !h.is_empty()));
             assert!(!stage.objective.is_empty());
+            assert!(!stage.next_action.is_empty());
             assert!(!stage.marker.is_empty());
-            let authored = [&stage.marker, &stage.objective, &stage.explanation];
+            let authored = [
+                &stage.marker,
+                &stage.objective,
+                &stage.next_action,
+                &stage.explanation,
+                &l.recap,
+            ];
             for text in stage.hints.iter().chain(authored) {
                 assert!(
                     !crate::textbook::expand(text, &crate::settings::Settings::default())
@@ -98,10 +106,12 @@ fn app() -> (App, Entity, Entity, Entity) {
     use crate::machines::*;
     let mut app = crate::machines::tests::test_app();
     app.insert_resource(SessionKind::Training)
+        .init_resource::<Lessons>()
         .init_resource::<crate::settings::Paused>()
         .init_resource::<crate::textbook::TextbookView>()
         .init_resource::<crate::orders::Shift>()
         .add_message::<DeliveryEvidence>()
+        .add_message::<crate::interaction::observations::ActionCommitted>()
         .add_message::<FromClient<AnalyzeRequested>>()
         .add_message::<crate::orders::OrderResolved>()
         .add_message::<crate::chem_world::ChemicalExposure>()
@@ -320,6 +330,53 @@ fn switching_hands_needs_both_hands_full_and_the_left_one_active() {
         .insert(ActiveHand(Hand::Left));
     app.update();
     assert!(app.world().resource::<Runner>().evidence.has(Goal::Select));
+}
+#[test]
+fn joyeuse_introduction_requires_the_real_chemistry_terminal_panel() {
+    let (mut app, worker, _, _) = app();
+    app.world_mut().resource_mut::<Runner>().lesson = "bearings".into();
+    app.init_resource::<crate::rogue_ai::console_ui::View>();
+    app.world_mut()
+        .resource_mut::<crate::textbook::TextbookView>()
+        .visited
+        .insert("joyeuse".into());
+    app.update();
+    assert!(!app
+        .world()
+        .resource::<Runner>()
+        .evidence
+        .has(Goal::Terminal));
+    // A console mode without a real target, or another department's terminal, is insufficient.
+    app.world_mut()
+        .entity_mut(worker)
+        .insert(InteractionMode::AiConsole);
+    let mut device = crate::rogue_ai::AiDevice::idle(
+        "ai.terminal.medical",
+        crate::rogue_ai::DeviceRole::Terminal,
+    );
+    let target = app.world_mut().spawn(device.clone()).id();
+    app.world_mut()
+        .resource_mut::<crate::rogue_ai::console_ui::View>()
+        .0 = Some(crate::rogue_ai::AiConsoleOpened {
+        target,
+        title: "JOYEUSE".into(),
+        text: String::new(),
+        actions: vec![],
+    });
+    app.update();
+    assert!(!app
+        .world()
+        .resource::<Runner>()
+        .evidence
+        .has(Goal::Terminal));
+    device.spot = crate::rogue_ai::LAB_TERMINAL.into();
+    app.world_mut().entity_mut(target).insert(device);
+    app.update();
+    assert!(app
+        .world()
+        .resource::<Runner>()
+        .evidence
+        .has(Goal::Terminal));
 }
 #[test]
 fn hplc_is_available_in_training_and_career_without_unlocking_recipes() {
@@ -596,9 +653,10 @@ fn separating_the_measured_leftover_is_a_valid_recovery() {
 }
 
 #[test]
-fn independent_course_scales_twenty_but_requires_two_safe_verified_handoffs() {
+fn independent_course_requires_one_verified_twenty_unit_supply_handoff() {
     use crate::machines::*;
-    let (mut app, _worker, bench, beaker) = app();
+    let (mut app, worker, bench, beaker) = app();
+    app.add_message::<crate::orders::DeliveryReceipt>();
     app.world_mut().resource_mut::<Runner>().lesson = "independent".into();
     app.insert_resource(TrainingSpots(HashMap::from([(
         "customer".into(),
@@ -619,88 +677,567 @@ fn independent_course_scales_twenty_but_requires_two_safe_verified_handoffs() {
     app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::Analyzer;
     send(&mut app, AnalyzeRequested { machine: bench });
     assert!(app.world().resource::<Runner>().evidence.has(Goal::Batch20));
+    assert!(app.world().resource::<Runner>().evidence.has(Goal::Analyze));
+    send(
+        &mut app,
+        EjectRequested {
+            machine: bench,
+            slot: MachineSlot::A,
+        },
+    );
+    assert_eq!(app.world().get::<HeldBy>(beaker).unwrap().0, worker);
+    let runner = app.world_mut().remove_resource::<Runner>().unwrap();
+    spawn_customer(app.world_mut(), &runner, 20, true);
+    app.world_mut().insert_resource(runner);
+    let customer = app
+        .world_mut()
+        .query_filtered::<Entity, With<crate::orders::Order>>()
+        .single(app.world())
+        .unwrap();
+    app.world_mut()
+        .entity_mut(customer)
+        .insert(crate::crew::CrewRoute::standing());
+    assert!(app
+        .world()
+        .get::<crate::orders::RetainsDelivery>(customer)
+        .is_some());
     assert_eq!(
         crate::orders::grade(
             crate::orders::Wanted::Exact(kel),
             Units::whole(20),
             &app.world().get::<Container>(beaker).unwrap().solution,
-            ContainerKind::Bottle,
-            &crate::chem_data::ChemDb(db.clone())
+            ContainerKind::Beaker,
+            &crate::chem_data::ChemDb(db)
         )
         .0,
-        crate::orders::Outcome::Overdose
+        crate::orders::Outcome::Success
     );
+    send(
+        &mut app,
+        crate::interaction::InteractRequested { target: customer },
+    );
+    assert_eq!(app.world().resource::<Runner>().evidence.deliveries, 1);
+    assert!(app.world().resource::<Runner>().evidence.has(Goal::Deliver));
+    assert!(app
+        .world()
+        .get::<crate::body::Bloodstream>(customer)
+        .unwrap()
+        .0
+        .is_empty());
+    assert_eq!(
+        app.world()
+            .resource::<Messages<crate::orders::DeliveryReceipt>>()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn one_growing_batch_cannot_substitute_for_two_measured_batches() {
+    use crate::machines::*;
+    let (mut app, _, bench, beaker) = app();
+    app.world_mut().resource_mut::<Runner>().lesson = "measurement".into();
+    let db = app.world().resource::<crate::chem_data::ChemDb>().0.clone();
+    for _ in 0..2 {
+        for key in ["silicon", "carbon"] {
+            send(
+                &mut app,
+                DispenseRequested {
+                    machine: bench,
+                    reagent: db.reagent(key),
+                },
+            );
+        }
+    }
+    assert!(app.world().resource::<Runner>().evidence.has(Goal::Batch10));
+    assert!(app.world().resource::<Runner>().evidence.has(Goal::Batch20));
+    assert!(!app
+        .world()
+        .resource::<Runner>()
+        .evidence
+        .has(Goal::Measured));
+    let mut second = Container::new(ContainerKind::Beaker);
+    let _ = second
+        .solution
+        .add(db.reagent("kelotane"), Units::whole(10));
+    let second = app.world_mut().spawn(second).id();
+    app.update();
+    let evidence = &app.world().resource::<Runner>().evidence;
+    assert!(evidence.has(Goal::Measured));
+    assert_eq!(evidence.measured, HashSet::from([beaker, second]));
+}
+
+#[test]
+fn unrelated_machine_load_does_not_teach_loading_the_dispenser() {
+    let (mut app, _, bench, _) = app();
+    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::Analyzer;
+    app.update();
+    assert!(!app.world().resource::<Runner>().evidence.has(Goal::Load));
+    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::ChemMaster5000;
+    app.update();
+    assert!(app.world().resource::<Runner>().evidence.has(Goal::Load));
+}
+
+#[test]
+fn scan_requires_the_clean_requested_batch_and_can_be_corrected_in_place() {
+    use crate::machines::*;
+    let (mut app, _, bench, beaker) = app();
+    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::Analyzer;
+    let db = app.world().resource::<crate::chem_data::ChemDb>().0.clone();
+    for (key, n) in [("kelotane", 9), ("water", 1)] {
+        let _ = app
+            .world_mut()
+            .get_mut::<Container>(beaker)
+            .unwrap()
+            .solution
+            .add(db.reagent(key), Units::whole(n));
+    }
+    send(&mut app, AnalyzeRequested { machine: bench });
+    assert!(!app.world().resource::<Runner>().evidence.has(Goal::Analyze));
+    assert!(app
+        .world()
+        .resource::<Runner>()
+        .feedback
+        .contains("clean 10u"));
+    let mut clean = Solution::unbounded();
+    let _ = clean.add(db.reagent("kelotane"), Units::whole(10));
+    app.world_mut()
+        .get_mut::<Container>(beaker)
+        .unwrap()
+        .solution = clean;
+    send(&mut app, AnalyzeRequested { machine: bench });
+    assert!(app.world().resource::<Runner>().evidence.has(Goal::Analyze));
+}
+
+#[test]
+fn ph_paper_and_neutral_correction_must_follow_the_same_adjusted_sample() {
+    use crate::interaction::observations::ActionCommitted;
+    let (mut app, worker, _, sample) = app();
+    app.world_mut().resource_mut::<Runner>().lesson = "ph".into();
+    app.world_mut()
+        .entity_mut(sample)
+        .insert(PracticeSample::Ph);
+    let water = app
+        .world()
+        .resource::<crate::chem_data::ChemDb>()
+        .reagent("water");
+    let mut solution = Solution::unbounded();
+    let _ = solution.add(water, Units::whole(20));
+    solution.buffer_ph(-1.0, 0.0);
+    app.world_mut()
+        .get_mut::<Container>(sample)
+        .unwrap()
+        .solution = solution;
+    app.update();
+    assert!(
+        !app.world().resource::<Runner>().evidence.has(Goal::PhShift),
+        "acidification misses the authored target"
+    );
+    app.world_mut()
+        .get_mut::<Container>(sample)
+        .unwrap()
+        .solution
+        .buffer_ph(2.0, 0.0);
+    app.update();
+    assert!(app.world().resource::<Runner>().evidence.has(Goal::PhShift));
+    let strip = app
+        .world_mut()
+        .spawn(Container::new(ContainerKind::PhPaperNeutral))
+        .id();
+    app.update();
+    assert!(
+        !app.world().resource::<Runner>().evidence.has(Goal::PhStrip),
+        "a used strip alone is insufficient"
+    );
+    for (tested, ph) in [(Entity::PLACEHOLDER, 8.0), (sample, 6.0)] {
+        app.world_mut().write_message(ActionCommitted::PaperTest {
+            actor: worker,
+            strip,
+            sample: tested,
+            ph,
+        });
+        app.update();
+        assert!(!app.world().resource::<Runner>().evidence.has(Goal::PhStrip));
+    }
+    app.world_mut().write_message(ActionCommitted::PaperTest {
+        actor: worker,
+        strip,
+        sample,
+        ph: 8.0,
+    });
+    app.update();
+    assert!(app.world().resource::<Runner>().evidence.has(Goal::PhStrip));
+    app.world_mut()
+        .get_mut::<Container>(sample)
+        .unwrap()
+        .solution
+        .buffer_ph(-1.0, 0.0);
+    app.update();
+    assert!(app
+        .world()
+        .resource::<Runner>()
+        .evidence
+        .has(Goal::PhReturn));
+}
+
+#[test]
+fn packaging_requires_two_five_unit_forms_including_a_syringe() {
+    use crate::machines::*;
+    let (mut app, _, bench, _) = app();
+    app.world_mut().resource_mut::<Runner>().lesson = "application".into();
     app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::MixingChamber;
-    for round in 0..2 {
-        send(
-            &mut app,
-            BufferTransferRequested {
-                machine: bench,
-                reagent: kel,
-                amount: Units::whole(10),
-                direction: BufferDirection::ToBuffer,
-                slot: MachineSlot::A,
-            },
-        );
+    let kel = app
+        .world()
+        .resource::<crate::chem_data::ChemDb>()
+        .reagent("kelotane");
+    for (nonce, kind, amount) in [
+        (1, ContainerKind::Patch, 10),
+        (2, ContainerKind::Patch, 5),
+        (3, ContainerKind::Bottle, 5),
+        (4, ContainerKind::Syringe, 5),
+    ] {
+        let mut contents = Solution::unbounded();
+        let _ = contents.add(kel, Units::whole(amount));
+        app.world_mut().get_mut::<Buffer>(bench).unwrap().0 = contents;
         send(
             &mut app,
             PackageRequested {
                 machine: bench,
-                kind: ContainerKind::Bottle,
+                kind,
                 label: None,
-                nonce: round + 1,
+                nonce,
             },
         );
-        let bottle = *app
-            .world()
-            .resource::<Runner>()
-            .evidence
-            .packages
-            .iter()
-            .find(|e| app.world().get::<Container>(**e).is_some())
-            .unwrap();
-        assert!(!app.world().resource::<Runner>().evidence.has(Goal::Inspect));
-        assert!(app.world().get::<Container>(bottle).is_some());
-        let epoch = app.world().resource::<Runner>().epoch;
-        let customer = app
-            .world_mut()
-            .spawn((
-                crate::crew::CrewMember {
-                    name: "Practice Customer".into(),
-                    role: "Training".into(),
-                },
-                crate::orders::Order {
-                    reagent: kel,
-                    specific: true,
-                    minimum_purity: 0.0,
-                    amount: Units::whole(10),
-                    plea: "practice".into(),
-                    patience: 600.0,
-                    waited: 0.0,
-                },
-                crate::crew::CrewRoute::standing(),
-                crate::body::Body::default(),
-                crate::body::Bloodstream::default(),
-                crate::order_intake::RequestContext {
-                    id: epoch,
-                    source: crate::order_intake::RequestSource::Specific,
-                    campaign: None,
-                    greeting: crate::order_intake::GreetingKind::Ordinary,
-                    step: None,
-                },
-            ))
-            .id();
-        send(
-            &mut app,
-            crate::interaction::InteractRequested { target: customer },
-        );
         assert_eq!(
-            app.world().resource::<Runner>().evidence.deliveries,
-            (round + 1) as usize
-        );
-        assert_eq!(
-            app.world().resource::<Runner>().evidence.has(Goal::Deliver),
-            round == 1
+            app.world()
+                .resource::<Runner>()
+                .evidence
+                .has(Goal::TwoForms),
+            nonce == 4
         );
     }
+    assert_eq!(app.world().resource::<Runner>().evidence.packages.len(), 3);
+}
+
+#[test]
+fn spontaneous_patient_improvement_does_not_count_as_administering_the_practice_dose() {
+    let (mut app, _, _, _) = app();
+    app.world_mut().resource_mut::<Runner>().lesson = "application".into();
+    app.world_mut().spawn((
+        Actor::Patient,
+        crate::body::Body::default(),
+        crate::body::Bloodstream::default(),
+    ));
+    app.update();
+    let evidence = &app.world().resource::<Runner>().evidence;
+    assert!(!evidence.has(Goal::Treated));
+    assert!(!evidence.has(Goal::Recovered));
+}
+
+#[test]
+fn warm_unrelated_nitrogen_and_old_hplc_report_do_not_complete_practice() {
+    use crate::machines::*;
+    let (mut app, _, bench, beaker) = app();
+    app.world_mut().resource_mut::<Runner>().lesson = "thermal".into();
+    let n = app
+        .world()
+        .resource::<crate::chem_data::ChemDb>()
+        .reagent("nitrogen");
+    let mut c = app.world_mut().get_mut::<Container>(beaker).unwrap();
+    let _ = c.solution.add(n, Units::whole(20));
+    c.solution.temperature.0 = 330.0;
+    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::ReactionChamber;
+    app.update();
+    assert!(!app.world().resource::<Runner>().evidence.has(Goal::Warm));
+    app.world_mut()
+        .entity_mut(beaker)
+        .insert(PracticeSample::Thermal);
+    app.update();
+    assert!(app.world().resource::<Runner>().evidence.has(Goal::Warm));
+    assert!(!app
+        .world()
+        .resource::<Runner>()
+        .evidence
+        .has(Goal::Purified));
+}
+
+#[test]
+fn spills_outside_the_authored_bay_are_not_exercise_evidence() {
+    let (mut app, worker, _, _) = app();
+    app.world_mut().resource_mut::<Runner>().lesson = "spills".into();
+    app.insert_resource(TrainingSpots(HashMap::from([(
+        "experiment".into(),
+        Transform::default(),
+    )])));
+    let water = app
+        .world()
+        .resource::<crate::chem_data::ChemDb>()
+        .reagent("water");
+    let mut solution = Solution::unbounded();
+    let _ = solution.add(water, Units::whole(10));
+    let puddle = app
+        .world_mut()
+        .spawn((
+            crate::chem_world::ChemicalPuddle::from_solution(solution, Some(worker)),
+            Transform::from_xyz(50.0, 0.0, 0.0),
+        ))
+        .id();
+    app.update();
+    assert!(!app.world().resource::<Runner>().evidence.has(Goal::Puddle));
+    app.world_mut()
+        .get_mut::<Transform>(puddle)
+        .unwrap()
+        .translation = Vec3::ZERO;
+    app.update();
+    assert!(app.world().resource::<Runner>().evidence.has(Goal::Puddle));
+}
+
+#[test]
+fn failed_independent_delivery_keeps_supplies_and_explains_missing_measurement() {
+    let (mut app, _, _, _) = app();
+    app.world_mut().resource_mut::<Runner>().lesson = "independent".into();
+    app.insert_resource(TrainingSpots(HashMap::from([(
+        "customer".into(),
+        Transform::default(),
+    )])));
+    let kel = app
+        .world()
+        .resource::<crate::chem_data::ChemDb>()
+        .reagent("kelotane");
+    let mut actual = Solution::unbounded();
+    let _ = actual.add(kel, Units::whole(20));
+    let bottle = app
+        .world_mut()
+        .spawn(Container {
+            kind: ContainerKind::Beaker,
+            solution: actual.clone(),
+        })
+        .id();
+    app.world_mut()
+        .resource_mut::<Runner>()
+        .evidence
+        .packages
+        .insert(bottle);
+    let epoch = app.world().resource::<Runner>().epoch;
+    app.world_mut().write_message(DeliveryEvidence {
+        request: epoch,
+        container: bottle,
+        kind: ContainerKind::Beaker,
+        actual,
+        outcome: crate::orders::Outcome::Success,
+    });
+    app.update();
+    let runner = app.world().resource::<Runner>();
+    assert_eq!(runner.epoch, epoch);
+    assert_eq!(runner.evidence.deliveries, 0);
+    assert!(!runner.evidence.has(Goal::Deliver));
+    assert!(runner.feedback.contains("matching measurement"));
+    assert!(
+        app.world().get::<Container>(bottle).is_some(),
+        "feedback does not force-reset supplies"
+    );
+}
+
+#[test]
+fn analyzing_one_sample_does_not_certify_a_bottle_from_another() {
+    use crate::machines::*;
+    let (mut app, _, bench, analyzed) = app();
+    let kel = app
+        .world()
+        .resource::<crate::chem_data::ChemDb>()
+        .reagent("kelotane");
+    let mut solution = Solution::unbounded();
+    let _ = solution.add(kel, Units::whole(10));
+    app.world_mut()
+        .get_mut::<Container>(analyzed)
+        .unwrap()
+        .solution = solution.clone();
+    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::Analyzer;
+    send(&mut app, AnalyzeRequested { machine: bench });
+    assert!(app.world().resource::<Runner>().evidence.has(Goal::Analyze));
+    app.world_mut().entity_mut(analyzed).remove::<InSlot>();
+    app.world_mut().spawn((
+        Container {
+            kind: ContainerKind::Beaker,
+            solution,
+        },
+        InSlot(bench),
+    ));
+    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::MixingChamber;
+    send(
+        &mut app,
+        BufferTransferRequested {
+            machine: bench,
+            reagent: kel,
+            amount: Units::whole(10),
+            direction: BufferDirection::ToBuffer,
+            slot: MachineSlot::A,
+        },
+    );
+    send(
+        &mut app,
+        PackageRequested {
+            machine: bench,
+            kind: ContainerKind::Bottle,
+            label: None,
+            nonce: 900,
+        },
+    );
+    let evidence = &app.world().resource::<Runner>().evidence;
+    let bottle = *evidence.packages.iter().next().unwrap();
+    assert!(
+        evidence.package_reports[&bottle].is_empty(),
+        "measurement must follow its sample through the mixer"
+    );
+}
+
+#[test]
+fn recaps_keep_their_reading_time_while_paused_or_in_a_panel() {
+    let mut world = World::new();
+    let mut runner = Runner::new("bearings".into());
+    runner.recap = "You learned the controls.".into();
+    runner.recap_left = 3.0;
+    world.insert_resource(runner);
+    world.insert_resource(crate::settings::Paused(true));
+    let mut time = Time::<()>::default();
+    time.advance_by(std::time::Duration::from_secs(1));
+    world.insert_resource(time);
+    let player = world
+        .spawn((LocalPlayer, InteractionMode::ReadingBook(None)))
+        .id();
+    advance(&mut world);
+    assert_eq!(world.resource::<Runner>().recap_left, 3.0);
+    world.resource_mut::<crate::settings::Paused>().0 = false;
+    advance(&mut world);
+    assert_eq!(world.resource::<Runner>().recap_left, 3.0);
+    world.entity_mut(player).insert(InteractionMode::Roaming);
+    advance(&mut world);
+    assert_eq!(world.resource::<Runner>().recap_left, 2.0);
+}
+
+#[test]
+fn extraction_accepts_a_fresh_second_aloe_batch_in_a_reused_beaker() {
+    use crate::machines::*;
+    let (mut app, _, bench, beaker) = app();
+    app.world_mut().resource_mut::<Runner>().lesson = "extraction".into();
+    let aloe = app
+        .world()
+        .resource::<crate::produce::ProduceCatalog>()
+        .iter()
+        .find(|p| p.name == "Aloe")
+        .unwrap()
+        .id;
+    let kel = app
+        .world()
+        .resource::<crate::chem_data::ChemDb>()
+        .reagent("kelotane");
+    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::Grinder;
+    app.world_mut().entity_mut(bench).insert(Hopper(vec![aloe]));
+    send(
+        &mut app,
+        GrindRequested {
+            machine: bench,
+            all: true,
+        },
+    );
+    assert!(app.world().resource::<Runner>().evidence.has(Goal::Ground));
+    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::MixingChamber;
+    send(
+        &mut app,
+        BufferTransferRequested {
+            machine: bench,
+            reagent: kel,
+            amount: Units::whole(30),
+            direction: BufferDirection::ToBuffer,
+            slot: MachineSlot::A,
+        },
+    );
+    assert!(app
+        .world()
+        .resource::<Runner>()
+        .evidence
+        .has(Goal::Extracted));
+    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::Analyzer;
+    send(
+        &mut app,
+        PurifyRequested {
+            machine: bench,
+            reagent: kel,
+        },
+    );
+    assert!(
+        !app.world()
+            .resource::<Runner>()
+            .evidence
+            .has(Goal::Purified),
+        "the first extraction's spent material is insufficient"
+    );
+    // Ordinary reuse leaves fibre in the receiver; a second real grind still creates a new batch.
+    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::Grinder;
+    app.world_mut()
+        .get_mut::<Hopper>(bench)
+        .unwrap()
+        .0
+        .push(aloe);
+    send(
+        &mut app,
+        GrindRequested {
+            machine: bench,
+            all: true,
+        },
+    );
+    assert!(app
+        .world()
+        .get::<Container>(beaker)
+        .unwrap()
+        .solution
+        .volume_of(kel)
+        .is_positive());
+    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::Analyzer;
+    send(
+        &mut app,
+        PurifyRequested {
+            machine: bench,
+            reagent: kel,
+        },
+    );
+    assert!(app
+        .world()
+        .resource::<Runner>()
+        .evidence
+        .has(Goal::Purified));
+}
+
+#[test]
+fn independent_supply_verification_requires_bulk_glassware() {
+    let (mut app, _, bench, sample) = app();
+    app.world_mut().resource_mut::<Runner>().lesson = "independent".into();
+    let kel = app
+        .world()
+        .resource::<crate::chem_data::ChemDb>()
+        .reagent("kelotane");
+    {
+        let mut container = app.world_mut().get_mut::<Container>(sample).unwrap();
+        container.kind = ContainerKind::Bottle;
+        let _ = container.solution.add(kel, Units::whole(20));
+    }
+    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::Analyzer;
+    send(
+        &mut app,
+        crate::machines::AnalyzeRequested { machine: bench },
+    );
+    assert!(!app.world().resource::<Runner>().evidence.has(Goal::Batch20));
+    assert!(!app.world().resource::<Runner>().evidence.has(Goal::Analyze));
+    assert!(app
+        .world()
+        .resource::<Runner>()
+        .feedback
+        .contains("supply beaker"));
+    app.world_mut().get_mut::<Container>(sample).unwrap().kind = ContainerKind::Beaker;
+    send(
+        &mut app,
+        crate::machines::AnalyzeRequested { machine: bench },
+    );
+    assert!(app.world().resource::<Runner>().evidence.has(Goal::Batch20));
+    assert!(app.world().resource::<Runner>().evidence.has(Goal::Analyze));
 }

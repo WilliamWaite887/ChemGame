@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::chem_data::ChemDb;
 use crate::containers::{
-    all_carry_slots, ActiveHand, CarrySlot, Container, ContainerKind, Hand, HeldBy, InSlot, InSlotB,
-    InSlotC, InventorySlot, Stored, BACKPACK_SLOTS,
+    all_carry_slots, ActiveHand, CarrySlot, Container, ContainerKind, Hand, HeldBy, InSlot,
+    InSlotB, InSlotC, InventorySlot, Stored, BACKPACK_SLOTS,
 };
 use crate::labels::Label;
 use crate::machines::{Machine, MachineKind, Overclock};
@@ -514,7 +514,9 @@ fn restore_lobby_players(
         transform.translation = Vec3::from_array(saved.position);
         transform.rotation = Quat::from_rotation_y(saved.yaw);
         look.yaw = saved.yaw;
-        commands.entity(entity).insert(ActiveHand(saved.active_hand));
+        commands
+            .entity(entity)
+            .insert(ActiveHand(saved.active_hand));
         let player_position = transform.translation;
         let mut claimed: Vec<CarrySlot> = Vec::new();
         for inventory in saved.items {

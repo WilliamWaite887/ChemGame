@@ -16,7 +16,7 @@
 
 mod attacks;
 mod console;
-mod console_ui;
+pub(crate) mod console_ui;
 mod network;
 mod presentation;
 mod purge;
@@ -27,6 +27,7 @@ pub(crate) mod visual_review;
 mod witness;
 
 pub use console::{AiConsoleAction, AiConsoleChoice, AiConsoleOpened};
+pub(crate) use console_ui::visible_terminal;
 pub use station::{AiEnding, AiStation};
 pub use witness::AiLead;
 
@@ -70,41 +71,53 @@ impl Plugin for RogueAiPlugin {
         )
         .add_systems(
             Update,
-            (
-                (
-                    initialize,
-                    console::open,
-                    console::act,
-                    purge::intake,
-                    purge::pulses,
-                    receive_strikes,
-                    station::tick,
-                    advance,
-                    purge::request_authorization,
-                    purge::bank_authorization,
-                    purge::tick,
-                    attacks::attacks,
-                    witness::report,
-                    network::interference,
-                    sync_world,
-                    attacks::sync_warnings,
-                    witness::lead,
-                )
-                    .chain()
-                    .run_if(crate::net::is_authority)
-                    .run_if(resource_exists::<MapReady>)
-                    .run_if(resource_exists::<Script>)
-                    .after(crate::threat::PromoteScripts),
-                (
-                    dress_devices,
-                    refresh_devices,
-                    dress_warnings,
-                    animate_warnings,
-                )
-                    .chain(),
+            ((
+                initialize,
+                purge::intake,
+                purge::pulses,
+                receive_strikes,
+                station::tick,
+                advance,
+                purge::request_authorization,
+                purge::bank_authorization,
+                purge::tick,
+                attacks::attacks,
+                witness::report,
+                network::interference,
+                sync_world,
+                attacks::sync_warnings,
+                witness::lead,
             )
+                .chain()
+                .run_if(crate::net::is_authority)
+                .run_if(resource_exists::<MapReady>)
+                .run_if(resource_exists::<Script>)
+                .after(crate::threat::PromoteScripts),)
                 .run_if(in_state(crate::AppState::Playing))
                 .run_if(crate::session::career_session),
+        )
+        .add_systems(
+            Update,
+            (training_terminal, console::open, console::act)
+                .chain()
+                .run_if(crate::net::is_authority)
+                .run_if(resource_exists::<MapReady>)
+                .run_if(resource_exists::<Script>)
+                .run_if(in_state(crate::AppState::Playing))
+                .after(crate::threat::PromoteScripts)
+                .after(initialize)
+                .before(purge::intake),
+        )
+        .add_systems(
+            Update,
+            (
+                dress_devices,
+                refresh_devices,
+                dress_warnings,
+                animate_warnings,
+            )
+                .chain()
+                .run_if(in_state(crate::AppState::Playing)),
         );
         console_ui::register(app);
         #[cfg(debug_assertions)]
@@ -717,7 +730,7 @@ pub struct AiDevice {
 }
 
 impl AiDevice {
-    fn idle(spot: &str, role: DeviceRole) -> Self {
+    pub(crate) fn idle(spot: &str, role: DeviceRole) -> Self {
         Self {
             spot: spot.to_string(),
             role,
@@ -782,6 +795,29 @@ fn running(campaign: &Campaign, progress: &AiProgress) -> bool {
 /// Whether the arc is running and has turned.
 fn hostile(campaign: Option<&Campaign>, progress: &AiProgress) -> bool {
     campaign.is_some_and(|c| running(c, progress)) && progress.hostile()
+}
+
+/// Training exposes the real Chemistry console, without spawning station threats.
+fn training_terminal(
+    mut commands: Commands,
+    kind: Option<Res<crate::session::SessionKind>>,
+    spots: Res<CrisisSpots>,
+    devices: Query<&AiDevice>,
+) {
+    if kind.as_deref() != Some(&crate::session::SessionKind::Training)
+        || devices.iter().any(|device| device.spot == LAB_TERMINAL)
+    {
+        return;
+    }
+    if let Some(at) = spots.get(LAB_TERMINAL) {
+        commands.spawn((
+            AiDevice::idle(LAB_TERMINAL, DeviceRole::Terminal),
+            Interactable::new("JOYEUSE Chemistry terminal"),
+            at,
+            Visibility::default(),
+            crate::until_we_leave_the_lab(),
+        ));
+    }
 }
 
 fn initialize(

@@ -1,6 +1,6 @@
 //! Text fields share Unicode editing, Steam OSK lifetime and a fallback keyboard.
 use super::*;
-use bevy::input::{ButtonState, keyboard::KeyboardInput};
+use bevy::input::{keyboard::KeyboardInput, ButtonState};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

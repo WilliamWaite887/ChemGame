@@ -512,7 +512,10 @@ fn a_cult_with_converts_leaves_its_new_marks_for_them_to_put_up() {
 fn without_converts_a_wave_marks_the_station_at_once() {
     let mut app = placement_app(false);
     land_wave(&mut app, 1);
-    assert_eq!(app.world().resource::<Campaign>().cult_aftermath.pending(), 4);
+    assert_eq!(
+        app.world().resource::<Campaign>().cult_aftermath.pending(),
+        4
+    );
 }
 
 #[test]
@@ -522,10 +525,15 @@ fn marks_nobody_reached_appear_after_the_grace_period() {
     for _ in 0..5 {
         app.world_mut()
             .resource_mut::<Time>()
-            .advance_by(std::time::Duration::from_secs_f32(DEFACE_GRACE_SECONDS / 4.0));
+            .advance_by(std::time::Duration::from_secs_f32(
+                DEFACE_GRACE_SECONDS / 4.0,
+            ));
         app.update();
     }
-    assert_eq!(app.world().resource::<Campaign>().cult_aftermath.pending(), 4);
+    assert_eq!(
+        app.world().resource::<Campaign>().cult_aftermath.pending(),
+        4
+    );
 }
 
 #[test]

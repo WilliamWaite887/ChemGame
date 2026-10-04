@@ -50,13 +50,13 @@ use serde::{Deserialize, Serialize};
 use bevy_replicon::prelude::FromClient;
 
 use crate::audio::{PlaySfx, Sfx};
+use crate::combat::Pursuit;
 use crate::crew::{Ambient, CrewMember, Errand};
 use crate::interaction::{authority_segment_blocked, InteractRequested};
 use crate::lab::{Solid, WalkableAreas};
 use crate::net::is_authority;
 use crate::orders::{Order, OrderResolved, Outcome};
 use crate::player::{Chemist, PlayerCamera};
-use crate::combat::Pursuit;
 use crate::threat;
 use crate::utility_ai::{
     ActionPhase, ActionResult, CurrentAction, DepartmentSupplies, NeedsTuning, NpcActivity,
@@ -193,20 +193,22 @@ impl Plugin for SpeechPlugin {
                     .chain()
                     .after(threat::PromoteScripts)
                     .run_if(is_authority),
-                // Presentation, on both ends, built from `Added<Speech>` —
+                // Presentation, on both ends, built from `Changed<Speech>` —
                 // the co-op rule. A bubble drawn only on the host is the
                 // exact silent failure every co-op bug in this project has
                 // had. Nothing in this group touches authority-only state,
                 // which is what makes that true by construction rather than
                 // by inspection.
-                (
-                    announce_speech,
-                    spawn_bubbles,
-                    place_bubbles,
-                    despawn_bubbles,
-                )
-                    .chain(),
+                (announce_speech, spawn_bubbles, despawn_bubbles).chain(),
             )
+                .run_if(in_state(AppState::Playing)),
+        )
+        .add_systems(
+            PostUpdate,
+            place_bubbles
+                .in_set(BubblePlacement)
+                .after(bevy::ui::UiSystems::Layout)
+                .after(bevy::transform::TransformSystems::Propagate)
                 .run_if(in_state(AppState::Playing)),
         );
     }
@@ -828,7 +830,10 @@ impl Situation {
     /// and someone resting is already doing something about being tired.
     /// Supplies first because they are the one the player can fix.
     fn refine(self, short_of_supplies: bool, needs: Option<&NpcNeeds>) -> Self {
-        if !matches!(self, Situation::Working | Situation::Helping | Situation::Passing) {
+        if !matches!(
+            self,
+            Situation::Working | Situation::Helping | Situation::Passing
+        ) {
             return self;
         }
         if short_of_supplies && self == Situation::Working {
@@ -1075,12 +1080,16 @@ fn notice_arrivals(
             Situation::Passing
         } else if let Some(situation) = activity.copied().and_then(Situation::from_activity) {
             let department = crate::orders::Department::from_role(&member.role);
-            let short = supplies.as_ref().zip(department).is_some_and(|(supplies, department)| {
-                supplies.reading(department) != StockLevel::Stocked
-            });
-            let overgrown = supplies.as_ref().zip(department).is_some_and(
-                |(supplies, department)| supplies.infestation(department) > 0.0,
-            );
+            let short = supplies
+                .as_ref()
+                .zip(department)
+                .is_some_and(|(supplies, department)| {
+                    supplies.reading(department) != StockLevel::Stocked
+                });
+            let overgrown = supplies
+                .as_ref()
+                .zip(department)
+                .is_some_and(|(supplies, department)| supplies.infestation(department) > 0.0);
             if overgrown
                 && matches!(
                     situation,
@@ -1325,7 +1334,10 @@ fn notice_action_starts(
     let mut rng = rand::rng();
 
     for (entity, member, at, action, cooldown) in &crew {
-        if !matches!(action.phase, ActionPhase::Traveling | ActionPhase::Performing) {
+        if !matches!(
+            action.phase,
+            ActionPhase::Traveling | ActionPhase::Performing
+        ) {
             continue;
         }
         if announced.get(&entity) == Some(&action.instance) {
@@ -1418,7 +1430,7 @@ pub(crate) fn collapse_line(
 fn announce_speech(
     mut spoken: MessageWriter<PlaySfx>,
     camera: Query<&GlobalTransform, With<PlayerCamera>>,
-    started: Query<&Transform, Added<Speech>>,
+    started: Query<&Transform, Changed<Speech>>,
 ) {
     // Only for a line the player could actually be hearing. Without this the
     // cue was global: somebody talking in Botany ticked in your ear while you
@@ -1461,9 +1473,27 @@ struct SpeechBubble {
 #[derive(Component)]
 struct BubbleText;
 
-fn spawn_bubbles(mut commands: Commands, started: Query<(Entity, &Speech), Added<Speech>>) {
+fn spawn_bubbles(
+    mut commands: Commands,
+    started: Query<(Entity, &Speech), Changed<Speech>>,
+    mut bubbles: Query<(&mut SpeechBubble, &Children)>,
+    mut texts: Query<(&mut Text, &mut TextColor), With<BubbleText>>,
+) {
     for (speaker, speech) in &started {
+        if let Some((mut bubble, children)) = bubbles.iter_mut().find(|(b, _)| b.speaker == speaker)
+        {
+            bubble.elapsed = 0.0;
+            bubble.lifetime = speech_seconds(&speech.text);
+            for child in children.iter() {
+                if let Ok((mut text, mut color)) = texts.get_mut(child) {
+                    text.0 = speech.text.clone();
+                    color.0 = speech.tone.color();
+                }
+            }
+            continue;
+        }
         commands.spawn((
+            crate::ui::projected::AvoidProjected,
             Node {
                 position_type: PositionType::Absolute,
                 // Placed properly by `place_bubbles` on the same frame;
@@ -1505,13 +1535,32 @@ fn spawn_bubbles(mut commands: Commands, started: Query<(Entity, &Speech), Added
 /// 3. **In front of the camera.** `world_to_viewport` errs behind it.
 ///
 /// Then at most [`MAX_BUBBLES`] survive, nearest first.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct BubblePlacement;
+
 #[allow(clippy::too_many_arguments)]
 fn place_bubbles(
     time: Res<Time>,
     camera: Query<(&Camera, &GlobalTransform), With<PlayerCamera>>,
     speakers: Query<&Transform, With<Speech>>,
     solids: Query<(&Transform, &Solid)>,
-    mut bubbles: Query<(&mut SpeechBubble, &mut Node, &mut Visibility, &Children)>,
+    mut bubbles: Query<(
+        &mut SpeechBubble,
+        &mut Node,
+        &mut Visibility,
+        &Children,
+        &ComputedNode,
+    )>,
+    scale: Option<Res<UiScale>>,
+    paused: Option<Res<crate::settings::Paused>>,
+    players: Query<&crate::interaction::InteractionMode, With<crate::player::LocalPlayer>>,
+    obstacles: Query<
+        (&ComputedNode, &UiGlobalTransform, &Visibility),
+        (
+            With<crate::ui::projected::AvoidProjected>,
+            Without<SpeechBubble>,
+        ),
+    >,
     mut texts: Query<&mut TextColor, With<BubbleText>>,
 ) {
     let Ok((camera, camera_transform)) = camera.single() else {
@@ -1524,7 +1573,7 @@ fn place_bubbles(
     // Everything that could be drawn, with the distance that decides which
     // ones win when more than `MAX_BUBBLES` want the screen.
     let mut candidates: Vec<(Entity, f32)> = Vec::new();
-    for (bubble, _, _, _) in &bubbles {
+    for (bubble, _, _, _, _) in &bubbles {
         let Ok(speaker) = speakers.get(bubble.speaker) else {
             continue;
         };
@@ -1546,11 +1595,25 @@ fn place_bubbles(
     candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
     candidates.truncate(MAX_BUBBLES);
 
-    for (mut bubble, mut node, mut visibility, children) in &mut bubbles {
+    let mut ui_obstacles: Vec<_> = obstacles
+        .iter()
+        .filter(|(n, _, v)| **v != Visibility::Hidden && n.size().min_element() > 0.0)
+        .map(|(n, t, _)| {
+            Rect::from_center_size(
+                t.translation * n.inverse_scale_factor(),
+                n.size() * n.inverse_scale_factor(),
+            )
+            .inflate(8.0)
+        })
+        .collect();
+    let suppressed =
+        paused.as_ref().is_some_and(|p| p.0) || players.iter().any(|m| !m.is_roaming());
+    for (mut bubble, mut node, mut visibility, children, measured) in &mut bubbles {
         bubble.elapsed += time.delta_secs();
-        let shown = candidates
-            .iter()
-            .any(|(entity, _)| *entity == bubble.speaker);
+        let shown = !suppressed
+            && candidates
+                .iter()
+                .any(|(entity, _)| *entity == bubble.speaker);
         let projected = shown
             .then(|| speakers.get(bubble.speaker).ok())
             .flatten()
@@ -1569,15 +1632,24 @@ fn place_bubbles(
             }
             continue;
         };
-        if *visibility != Visibility::Visible {
-            *visibility = Visibility::Visible;
-        }
-        // `left`/`top` place the node's own corner, so the bubble is nudged
-        // left of the anchor and up above the head rather than hanging off
-        // the speaker's right shoulder. Not centred exactly — that would need
-        // the node's measured width, a frame late.
-        node.left = px(at.x - 90.0);
-        node.top = px(at.y - 46.0);
+        let Some(viewport) = camera.logical_viewport_rect() else {
+            continue;
+        };
+        let anchor = crate::ui::projected::to_ui(at, viewport, scale.as_ref().map_or(1.0, |s| s.0));
+        let extent = measured.size() * measured.inverse_scale_factor();
+        let Some(position) = crate::ui::projected::place(
+            anchor,
+            extent,
+            viewport.size() / scale.as_ref().map_or(1.0, |s| s.0),
+            &ui_obstacles,
+        ) else {
+            *visibility = Visibility::Hidden;
+            continue;
+        };
+        *visibility = Visibility::Visible;
+        node.left = px(position.x);
+        node.top = px(position.y);
+        ui_obstacles.push(Rect::from_corners(position, position + extent).inflate(8.0));
 
         let alpha = (bubble.elapsed / FADE_IN).clamp(0.0, 1.0)
             * ((bubble.lifetime - bubble.elapsed) / FADE_OUT).clamp(0.0, 1.0);
@@ -1884,9 +1956,11 @@ impl StationMood<'_, '_> {
                 }),
             Knows::SuppliesOutElsewhere => self.supplies.as_ref().is_some_and(|supplies| {
                 let own = crate::orders::Department::from_role(&member.role);
-                crate::orders::Department::ALL.into_iter().any(|department| {
-                    Some(department) != own && supplies.reading(department) == StockLevel::Out
-                })
+                crate::orders::Department::ALL
+                    .into_iter()
+                    .any(|department| {
+                        Some(department) != own && supplies.reading(department) == StockLevel::Out
+                    })
             }),
             Knows::IncidentOpen => self
                 .incidents
@@ -2130,8 +2204,7 @@ fn handle_talk(
         };
         // A full hand is somebody else's press. See the doc above.
         if inventory.iter().any(|slot| {
-            slot.owner == player
-                && slot.slot == crate::containers::CarrySlot::Hand(active)
+            slot.owner == player && slot.slot == crate::containers::CarrySlot::Hand(active)
         }) {
             continue;
         }
@@ -2930,6 +3003,53 @@ mod tests {
             .single(app.world())
             .expect("a line was said");
         assert_eq!(timer.0.duration().as_secs_f32(), speech_seconds(text));
+    }
+
+    #[test]
+    fn replacing_live_speech_refreshes_the_existing_bubble_and_reading_timer() {
+        let mut app = App::new();
+        app.add_systems(Update, spawn_bubbles);
+        let speaker = app
+            .world_mut()
+            .spawn(Speech {
+                text: "First line.".into(),
+                tone: SpeechTone::Neutral,
+            })
+            .id();
+        app.update();
+        let bubble = app
+            .world_mut()
+            .query_filtered::<Entity, With<SpeechBubble>>()
+            .single(app.world())
+            .unwrap();
+        app.world_mut()
+            .get_mut::<SpeechBubble>(bubble)
+            .unwrap()
+            .elapsed = 2.0;
+        let next = "A longer explanation replaces the old line while its bubble is still alive.";
+        app.world_mut().entity_mut(speaker).insert(Speech {
+            text: next.into(),
+            tone: SpeechTone::Neutral,
+        });
+        app.update();
+        let refreshed = app.world().get::<SpeechBubble>(bubble).unwrap();
+        assert_eq!(refreshed.elapsed, 0.0);
+        assert_eq!(refreshed.lifetime, speech_seconds(next));
+        assert_eq!(
+            app.world_mut()
+                .query::<&SpeechBubble>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<&Text, With<BubbleText>>()
+                .single(app.world())
+                .unwrap()
+                .0,
+            next
+        );
     }
 
     #[test]
@@ -3768,9 +3888,11 @@ mod tests {
 
         // `Shaken` is the same glimpse of a different thing, under the same
         // rule: seeing someone fall is not seeing who made them fall.
-        for line in script.arrivals.iter().filter(|line| {
-            matches!(line.situation, Situation::Witnessed | Situation::Shaken)
-        }) {
+        for line in script
+            .arrivals
+            .iter()
+            .filter(|line| matches!(line.situation, Situation::Witnessed | Situation::Shaken))
+        {
             for name in &cast {
                 // Surnames as well as full names: "Boyle was seen…" is exactly
                 // the claim `station.saboteur.ron` had to have removed.
@@ -4303,7 +4425,10 @@ mod tests {
             Id::TamperContainer,
             Id::Deface,
         ] {
-            assert!(SpokenAction::of(action).is_none(), "{action:?} would be labelled");
+            assert!(
+                SpokenAction::of(action).is_none(),
+                "{action:?} would be labelled"
+            );
         }
     }
 
@@ -4410,7 +4535,10 @@ mod tests {
     fn a_department_out_of_supplies_says_so_at_work() {
         let mut app = App::new();
         let mut supplies = DepartmentSupplies::default();
-        supplies.restore(&HashMap::from([(crate::orders::Department::Engineering, 0.0)]));
+        supplies.restore(&HashMap::from([(
+            crate::orders::Department::Engineering,
+            0.0,
+        )]));
         app.init_resource::<Time>()
             .init_resource::<RoomMemory>()
             .insert_resource(supplies)
@@ -4439,7 +4567,12 @@ mod tests {
             .insert(worker, "Engine Room".to_string());
         app.update();
 
-        let said = app.world().get::<Speech>(worker).expect("they spoke").text.clone();
+        let said = app
+            .world()
+            .get::<Speech>(worker)
+            .expect("they spoke")
+            .text
+            .clone();
         assert!(
             script()
                 .arrivals

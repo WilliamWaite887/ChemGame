@@ -409,15 +409,14 @@ mod tests {
             .world_mut()
             .spawn((LocalPlayer, InteractionMode::Roaming, ActiveHand::default()))
             .id();
-        app.world_mut()
-            .spawn((
-                Container::new(ContainerKind::Bottle),
-                HeldBy(player),
-                InventorySlot {
-                    owner: player,
-                    slot: CarrySlot::Hand(Hand::Right),
-                },
-            ));
+        app.world_mut().spawn((
+            Container::new(ContainerKind::Bottle),
+            HeldBy(player),
+            InventorySlot {
+                owner: player,
+                slot: CarrySlot::Hand(Hand::Right),
+            },
+        ));
         (app, player)
     }
 

@@ -2350,7 +2350,8 @@ mod tests {
     #[test]
     fn an_existing_save_hands_tab_to_the_backpack_wheel() {
         // Every save written before the wheels stores `social: Tab` explicitly.
-        let old = Settings::decode("(version: 1, bindings: (social: Tab, radio_log: KeyM))").unwrap();
+        let old =
+            Settings::decode("(version: 1, bindings: (social: Tab, radio_log: KeyM))").unwrap();
         assert_eq!(old.bindings.pack_wheel, KeyCode::Tab);
         assert_eq!(old.bindings.social, KeyCode::KeyN);
         assert_eq!(old.bindings.menu_wheel, KeyCode::ControlLeft);
@@ -2365,7 +2366,11 @@ mod tests {
         // A version-1 file predates the key, so the repair must run past the
         // version gate - decode a real one rather than calling the helper.
         let old = Settings::decode("(version: 1, bindings: (book: KeyM))").unwrap();
-        assert_eq!(old.bindings.book, KeyCode::KeyM, "the rebound key must survive");
+        assert_eq!(
+            old.bindings.book,
+            KeyCode::KeyM,
+            "the rebound key must survive"
+        );
         assert_eq!(old.bindings.radio_log, KeyCode::KeyH);
         let explicit = Settings::decode("(version: 1, bindings: (radio_log: KeyM))").unwrap();
         assert_eq!(explicit.bindings.radio_log, KeyCode::KeyM);

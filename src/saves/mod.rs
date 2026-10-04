@@ -660,11 +660,10 @@ mod tests {
             );
             assert!(renamed.exists());
         }
-        assert!(
-            root.canonicalize()
-                .unwrap()
-                .starts_with(std::env::temp_dir().canonicalize().unwrap())
-        );
+        assert!(root
+            .canonicalize()
+            .unwrap()
+            .starts_with(std::env::temp_dir().canonicalize().unwrap()));
         std::fs::remove_dir_all(root).unwrap();
     }
 

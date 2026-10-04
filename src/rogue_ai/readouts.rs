@@ -92,7 +92,12 @@ impl DepartmentData<'_, '_> {
     }
 
     /// The readout for `department`. With `wrong`, one line of it is not true.
-    pub(super) fn readout(&self, department: Department, wrong: bool, rng: &mut impl Rng) -> String {
+    pub(super) fn readout(
+        &self,
+        department: Department,
+        wrong: bool,
+        rng: &mut impl Rng,
+    ) -> String {
         let mut lines: Vec<String> = vec![label(department).to_uppercase()];
         lines.extend(self.condition(department));
         let mut body = match department {
@@ -248,7 +253,10 @@ impl DepartmentData<'_, '_> {
             ),
             format!(
                 "This shift: {} prepared, {} served, {} hosted, {} cleared away.",
-                state.batches_prepared, state.batches_served, state.batches_hosted, state.batches_cleaned
+                state.batches_prepared,
+                state.batches_served,
+                state.batches_hosted,
+                state.batches_cleaned
             ),
         ]
     }
@@ -261,10 +269,10 @@ impl DepartmentData<'_, '_> {
             .plots
             .iter()
             .map(|plot| {
-                let crop = self
-                    .produce
-                    .as_deref()
-                    .map_or_else(|| "Crop".to_string(), |catalog| catalog.get(plot.produce).name.clone());
+                let crop = self.produce.as_deref().map_or_else(
+                    || "Crop".to_string(),
+                    |catalog| catalog.get(plot.produce).name.clone(),
+                );
                 let reading = match plot.state {
                     BotanyPlotState::Dry => "dry, needs water",
                     BotanyPlotState::Growing => "growing",
@@ -273,11 +281,18 @@ impl DepartmentData<'_, '_> {
                     BotanyPlotState::Harvested => "harvested, resting",
                     BotanyPlotState::Quarantined => "QUARANTINED",
                 };
-                let hazard = if plot.hazardous { " (handle with care)" } else { "" };
+                let hazard = if plot.hazardous {
+                    " (handle with care)"
+                } else {
+                    ""
+                };
                 format!("{crop}: {reading}{hazard}.")
             })
             .collect();
-        out.push(format!("Batches completed this shift: {}.", state.completed_batches));
+        out.push(format!(
+            "Batches completed this shift: {}.",
+            state.completed_batches
+        ));
         out
     }
 
@@ -295,8 +310,12 @@ impl DepartmentData<'_, '_> {
                 .statuses
                 .iter()
                 .find(|status| status.department == department)
-                .map_or("no report".to_string(), |status| format!("{:?}", status.condition));
-            out.push(format!("{department:?}: {condition}, standing {standing:+}."));
+                .map_or("no report".to_string(), |status| {
+                    format!("{:?}", status.condition)
+                });
+            out.push(format!(
+                "{department:?}: {condition}, standing {standing:+}."
+            ));
         }
         out
     }
@@ -324,7 +343,10 @@ mod tests {
 
     #[test]
     fn a_wrong_line_reads_as_nominal() {
-        assert_eq!(nominal("Generator: FAULT, severity 60%."), "Generator: nominal.");
+        assert_eq!(
+            nominal("Generator: FAULT, severity 60%."),
+            "Generator: nominal."
+        );
         assert_eq!(nominal("No open cases."), "No open cases.");
         assert_eq!(bed("medical.bed.2"), "bed 2");
     }
@@ -344,8 +366,14 @@ mod tests {
         )
         .unwrap();
         for (department, text) in Department::ALL.iter().zip(&text) {
-            assert!(text.starts_with(&label(*department).to_uppercase()), "{text}");
-            assert!(text.lines().count() >= 2, "{department:?} says nothing: {text}");
+            assert!(
+                text.starts_with(&label(*department).to_uppercase()),
+                "{text}"
+            );
+            assert!(
+                text.lines().count() >= 2,
+                "{department:?} says nothing: {text}"
+            );
         }
     }
 }

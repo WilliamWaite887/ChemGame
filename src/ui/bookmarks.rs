@@ -900,7 +900,10 @@ mod tests {
             machine: None,
             return_to_book: true,
         };
-        assert!(is_active(Bookmark::Menus, InteractionMode::ReadingBook(None)));
+        assert!(is_active(
+            Bookmark::Menus,
+            InteractionMode::ReadingBook(None)
+        ));
         assert!(is_active(Bookmark::Menus, social));
         assert_eq!(stepped(1.0, true, 0.016), 1.0);
     }

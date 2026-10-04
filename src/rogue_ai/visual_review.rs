@@ -17,7 +17,13 @@ pub(super) fn register(app: &mut App) {
     }
     app.init_resource::<AiReview>().add_systems(
         Update,
-        (seed, dress_devices, refresh_devices, dress_warnings, animate_warnings)
+        (
+            seed,
+            dress_devices,
+            refresh_devices,
+            dress_warnings,
+            animate_warnings,
+        )
             .chain()
             .run_if(in_state(AppState::Playing))
             .run_if(resource_exists::<MapReady>)
@@ -98,9 +104,13 @@ fn seed(
                 Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
             )
         }),
-        11 => spots
-            .get(CORE)
-            .map(|at| (HEAT_WARNING, at.translation - Vec3::Y * 0.91, Quat::IDENTITY)),
+        11 => spots.get(CORE).map(|at| {
+            (
+                HEAT_WARNING,
+                at.translation - Vec3::Y * 0.91,
+                Quat::IDENTITY,
+            )
+        }),
         _ => None,
     };
     if let Some((kind, at, rotation)) = warning {
@@ -122,13 +132,29 @@ pub(crate) const VIEWS: &[(&str, [f32; 3], [f32; 3])] = &[
     ("ai-core-idle", [-78.75, 1.65, 5.0], [-81.75, 1.2, 2.35]),
     ("ai-core-rogue", [-78.75, 1.65, 5.0], [-81.75, 1.2, 2.35]),
     ("ai-core-purge-1", [-78.75, 1.65, 5.0], [-81.75, 1.2, 2.35]),
-    ("ai-core-shield-down", [-78.75, 1.65, 5.0], [-81.75, 1.2, 2.35]),
+    (
+        "ai-core-shield-down",
+        [-78.75, 1.65, 5.0],
+        [-81.75, 1.2, 2.35],
+    ),
     ("ai-core-purged", [-78.75, 1.65, 5.0], [-81.75, 1.2, 2.35]),
     ("ai-core-isolated", [-78.75, 1.65, 5.0], [-81.75, 1.2, 2.35]),
     ("ai-lab-terminal", [-2.5, 1.65, -0.5], [-7.375, 1.2, -0.5]),
-    ("ai-bridge-terminal-charging", [-54.25, 1.65, 6.5], [-54.25, 1.1, 9.875]),
-    ("ai-bridge-vent-charging", [-77.5, 1.65, 3.6], [-83.4, 0.6, 5.0]),
+    (
+        "ai-bridge-terminal-charging",
+        [-54.25, 1.65, 6.5],
+        [-54.25, 1.1, 9.875],
+    ),
+    (
+        "ai-bridge-vent-charging",
+        [-77.5, 1.65, 3.6],
+        [-83.4, 0.6, 5.0],
+    ),
     ("ai-lab-camera", [-1.0, 1.65, -1.5], [-7.375, 2.5, -5.375]),
-    ("ai-air-handler", [-60.25, 1.65, 19.5], [-60.25, 1.0, 15.125]),
+    (
+        "ai-air-handler",
+        [-60.25, 1.65, 19.5],
+        [-60.25, 1.0, 15.125],
+    ),
     ("ai-core-heat", [-77.5, 2.4, 5.5], [-81.75, 0.4, 2.35]),
 ];

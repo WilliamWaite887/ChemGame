@@ -17,9 +17,8 @@
 use bevy::prelude::*;
 
 use super::{
-    able, at_site, pressure_scale, spawn_cartridge, CartridgeCustody, OperativeCustody, Script,
-    SiteRole, SpyDevice, SpyOperation, SpyOperative, SpyPhase, SpyState, TamperState,
-    CrateState,
+    able, at_site, pressure_scale, spawn_cartridge, CartridgeCustody, CrateState, OperativeCustody,
+    Script, SiteRole, SpyDevice, SpyOperation, SpyOperative, SpyPhase, SpyState, TamperState,
 };
 use crate::arc::{ArcOutcome, Campaign, CampaignId};
 use crate::body::{Bloodstream, Body};
@@ -29,8 +28,8 @@ use crate::player::Chemist;
 use crate::radio::RadioLog;
 use crate::utility_ai::{
     stable_text_key, ActionResult, ActionTarget, ConsequenceFailure as Failure,
-    ConsequenceResult as Outcome, ControlOwner, CovertSight, Normalized, ReservationKey,
-    Stimulus, StimulusKind, UtilityActionId, UtilityActionResolved, UtilityAgent, UtilityBucket,
+    ConsequenceResult as Outcome, ControlOwner, CovertSight, Normalized, ReservationKey, Stimulus,
+    StimulusKind, UtilityActionId, UtilityActionResolved, UtilityAgent, UtilityBucket,
     UtilityConsequenceLedger, UtilityConsequenceResolved, UtilityOpportunity,
     UtilityOpportunityBuffer,
 };
@@ -93,9 +92,7 @@ impl Step {
     }
 
     fn of_key(key: u64, campaign: CampaignId) -> Option<Step> {
-        Step::ALL
-            .into_iter()
-            .find(|step| step.key(campaign) == key)
+        Step::ALL.into_iter().find(|step| step.key(campaign) == key)
     }
 
     /// The fixed site, for the steps done at one. Talking and lifting are
@@ -187,7 +184,11 @@ fn lift_victim(op: &SpyOperation, residents: &Residents, here: Vec3) -> Option<(
         .iter()
         .filter(|(_, member, ..)| member.role == "Bridge")
         .map(|(entity, member, at, ..)| {
-            (entity, at.translation, op.mark.as_ref() == Some(&member.name))
+            (
+                entity,
+                at.translation,
+                op.mark.as_ref() == Some(&member.name),
+            )
         })
         .collect();
     let nearest = |mark: bool| {
@@ -277,7 +278,12 @@ pub(super) fn offer_spy_acts(
             let Some((person, at)) = person else {
                 return;
             };
-            (ActionTarget::Entity(person), at, Some(person), "mark".to_string())
+            (
+                ActionTarget::Entity(person),
+                at,
+                Some(person),
+                "mark".to_string(),
+            )
         }
         _ => {
             let Some(role) = step.site() else {
@@ -421,8 +427,7 @@ pub(super) fn apply_spy_acts(
                     (there, Some(person))
                 }
                 _ => {
-                    let Some(site) = step.site().and_then(|role| script.site(&spots, role))
-                    else {
+                    let Some(site) = step.site().and_then(|role| script.site(&spots, role)) else {
                         return Outcome::Prevented(Failure::InvalidTarget);
                     };
                     if !at_site(at, site) {
@@ -543,8 +548,7 @@ pub(super) fn apply_spy_acts(
                     op.custody = OperativeCustody::Withdrawn;
                     op.phase = SpyPhase::Resolved;
                     commands.entity(result.agent).despawn();
-                    if let (Some(arc), Some(spy)) = (&arc, campaign.active_by_id_mut(op.campaign))
-                    {
+                    if let (Some(arc), Some(spy)) = (&arc, campaign.active_by_id_mut(op.campaign)) {
                         crate::arc::finish_with_line(
                             arc,
                             spy,

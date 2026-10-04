@@ -20,9 +20,9 @@ use rand::prelude::*;
 use serde::Deserialize;
 
 use crate::chem_data::ChemDb;
-use crate::containers::{active_hand_item, ActiveHand, Container, InventorySlot};
 #[cfg(test)]
 use crate::containers::HeldBy;
+use crate::containers::{active_hand_item, ActiveHand, Container, InventorySlot};
 use crate::crew::{CrewMember, CrewPhase, CrewRoute};
 use crate::interaction::{InteractRequested, Interactable};
 use crate::machines::{chemist_entity, ReactionsFired};
@@ -1485,15 +1485,14 @@ mod tests {
                 crate::containers::ActiveHand::default(),
             ))
             .id();
-        app.world_mut()
-            .spawn((
-                Container::new(kind),
-                HeldBy(player),
-                crate::containers::InventorySlot {
-                    owner: player,
-                    slot: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
-                },
-            ));
+        app.world_mut().spawn((
+            Container::new(kind),
+            HeldBy(player),
+            crate::containers::InventorySlot {
+                owner: player,
+                slot: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
+            },
+        ));
         player
     }
 

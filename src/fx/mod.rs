@@ -410,7 +410,10 @@ fn apply_camera_fx(
     local: Query<&Bloodstream, With<LocalPlayer>>,
     mut cameras: Query<(&mut Transform, &mut Projection), With<PlayerCamera>>,
     mut overlay: Query<&mut BackgroundColor, (With<ScreenOverlay>, Without<HitIndicator>)>,
-    mut indicator: Query<(&mut Node, &mut BackgroundColor), (With<HitIndicator>, Without<ScreenOverlay>)>,
+    mut indicator: Query<
+        (&mut Node, &mut BackgroundColor),
+        (With<HitIndicator>, Without<ScreenOverlay>),
+    >,
 ) {
     let dt = time.delta_secs();
     let t = time.elapsed_secs();
@@ -1115,10 +1118,22 @@ mod tests {
     fn a_blow_lights_the_edge_it_came_from() {
         // Default camera: looking down -Z, right is +X.
         let camera = Transform::from_xyz(0.0, 1.6, 0.0);
-        assert_eq!(edge_toward(&camera, Vec3::new(3.0, 1.0, 0.5)), ScreenEdge::Right);
-        assert_eq!(edge_toward(&camera, Vec3::new(-3.0, 1.0, 0.5)), ScreenEdge::Left);
-        assert_eq!(edge_toward(&camera, Vec3::new(0.5, 1.0, -3.0)), ScreenEdge::Top);
-        assert_eq!(edge_toward(&camera, Vec3::new(0.5, 1.0, 3.0)), ScreenEdge::Bottom);
+        assert_eq!(
+            edge_toward(&camera, Vec3::new(3.0, 1.0, 0.5)),
+            ScreenEdge::Right
+        );
+        assert_eq!(
+            edge_toward(&camera, Vec3::new(-3.0, 1.0, 0.5)),
+            ScreenEdge::Left
+        );
+        assert_eq!(
+            edge_toward(&camera, Vec3::new(0.5, 1.0, -3.0)),
+            ScreenEdge::Top
+        );
+        assert_eq!(
+            edge_toward(&camera, Vec3::new(0.5, 1.0, 3.0)),
+            ScreenEdge::Bottom
+        );
 
         let turned = camera.looking_to(Vec3::X, Vec3::Y);
         assert_eq!(

@@ -918,8 +918,7 @@ mod tests {
         advance(&mut app, 0.3);
         assert!(app.world().get::<Transform>(hunter).unwrap().translation.x > 0.0);
         app.world_mut().entity_mut(chemist).despawn();
-        *app.world_mut().get_mut::<Pursuit>(hunter).unwrap() =
-            Pursuit::new(3.0, 10.0, 8).at(crew);
+        *app.world_mut().get_mut::<Pursuit>(hunter).unwrap() = Pursuit::new(3.0, 10.0, 8).at(crew);
         advance(&mut app, 0.3);
         assert!(
             app.world().get::<Transform>(hunter).unwrap().translation.x < 0.5,

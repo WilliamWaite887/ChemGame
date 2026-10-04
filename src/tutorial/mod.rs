@@ -1,7 +1,10 @@
 //! Isolated solo exercises driven by observed gameplay, never by requested actions.
 #[cfg(debug_assertions)]
 mod book_playtest;
+pub(crate) mod first_run;
 mod guidance;
+mod task;
+pub(crate) use task::{GuidePanelHost, TrainingTaskView};
 #[cfg(debug_assertions)]
 mod lifecycle_playtest;
 #[cfg(debug_assertions)]
@@ -51,11 +54,17 @@ enum Actor {
 }
 #[derive(Component)]
 struct MistakeSample;
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum PracticeSample {
+    Ph,
+    Thermal,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 struct Stage {
     goal: Goal,
     objective: String,
+    next_action: String,
     explanation: String,
     hints: [String; 3],
     marker: String,
@@ -66,6 +75,7 @@ struct Stage {
 struct Lesson {
     id: String,
     title: String,
+    recap: String,
     core: bool,
     stages: Vec<Stage>,
 }
@@ -86,7 +96,7 @@ enum Goal {
     Select,
     Load,
     Retrieve,
-    Textbook,
+    Terminal,
     Converse,
     Accept,
     Directory,
@@ -166,14 +176,23 @@ struct Evidence {
     loaded: HashSet<Entity>,
     scans: HashMap<u64, crate::analysis_reports::AnalyzerSnapshot>,
     verified: Vec<crate::analysis_reports::AnalysisReport>,
+    buffer_reports: HashMap<Entity, Vec<crate::analysis_reports::AnalysisReport>>,
+    package_reports: HashMap<Entity, Vec<crate::analysis_reports::AnalysisReport>>,
     packages: HashSet<Entity>,
     forms: HashSet<ContainerKind>,
     warm: HashSet<Entity>,
-    changed_ph: HashSet<Entity>,
     printed: HashSet<u64>,
     initial: HashSet<Entity>,
     deliveries: usize,
     handovers: HashSet<Entity>,
+    measured: HashSet<Entity>,
+    transferred: HashSet<Entity>,
+    ph_sample: Option<Entity>,
+    report_sample: Option<Entity>,
+    treated: Option<Entity>,
+    ground: HashSet<Entity>,
+    extracted: HashSet<Entity>,
+    clean_requested: bool,
 }
 // A compact ordered key without making authored Goal part of save or wire formats.
 #[derive(Hash, PartialEq, Eq)]
@@ -201,6 +220,9 @@ pub struct Runner {
     revision: u64,
     last_goal_count: usize,
     last_explanation: String,
+    feedback: String,
+    recap: String,
+    recap_left: f32,
 }
 impl Runner {
     fn new(lesson: String) -> Self {
@@ -218,6 +240,9 @@ impl Runner {
             revision: 0,
             last_goal_count: 0,
             last_explanation: String::new(),
+            feedback: String::new(),
+            recap: String::new(),
+            recap_left: 0.0,
         }
     }
 }
@@ -236,8 +261,14 @@ impl Plugin for TutorialPlugin {
         app.init_resource::<Lessons>()
             .init_resource::<Profile>()
             .init_resource::<TrainingSpots>()
+            .init_resource::<first_run::FirstRun>()
+            .init_resource::<TrainingTaskView>()
+            .init_resource::<guidance::GuidanceState>()
+            .add_message::<crate::interaction::observations::ActionCommitted>()
             .add_message::<DeliveryEvidence>()
             .add_systems(Startup, load_profile)
+            .add_systems(OnEnter(AppState::FirstRunTraining), first_run::start)
+            .add_systems(OnEnter(AppState::Playing), first_run::entered_career)
             .add_systems(Update, relaunch.run_if(in_state(AppState::MainMenu)))
             .add_systems(
                 PostUpdate,
@@ -266,11 +297,14 @@ impl Plugin for TutorialPlugin {
         }
     }
 }
-fn load_profile(mut profile: ResMut<Profile>) {
-    *profile = Profile::load();
+fn load_profile(world: &mut World) {
+    world.insert_resource(Profile::load());
+    first_run::load(world);
 }
 pub(crate) fn clear_session(world: &mut World) {
     world.remove_resource::<Runner>();
+    world.insert_resource(TrainingTaskView::default());
+    world.insert_resource(guidance::GuidanceState::default());
     world.insert_resource(TrainingSpots::default());
     // Messages can outlive a state transition. Never let the next exercise (or
     // a new career) consume a previous lab's processing or interaction results.
@@ -305,6 +339,7 @@ pub(crate) fn clear_session(world: &mut World) {
         crate::knowledge::BuyHintRequested
     );
     clear::<DeliveryEvidence>(world);
+    clear::<crate::interaction::observations::ActionCommitted>(world);
     clear::<crate::machines::ReactionsFired>(world);
     clear::<crate::knowledge::RecipeDiscovered>(world);
     clear::<crate::orders::OrderResolved>(world);
@@ -422,7 +457,7 @@ fn spawn_customer(world: &mut World, runner: &Runner, amount: i32, accepted: boo
         minimum_purity: 0.0,
         amount: Units::whole(amount),
         plea: if runner.lesson == "independent" {
-            format!("Prepare 20u Kelotane for two customers, in two 10u bottles. Mine is bottle {} of 2. This practice request is untimed.", runner.evidence.deliveries + 1)
+            "Please prepare 20u of clean Kelotane in one beaker for Medical supplies. I will keep it for later use. This practice request is untimed.".into()
         } else {
             format!("Please prepare {amount}u of Kelotane in a bottle. This practice request is untimed.")
         },
@@ -436,6 +471,11 @@ fn spawn_customer(world: &mut World, runner: &Runner, amount: i32, accepted: boo
         greeting: crate::order_intake::GreetingKind::Ordinary,
         step: None,
     };
+    if runner.lesson == "independent" {
+        world.entity_mut(id).insert(crate::orders::RetainsDelivery {
+            request: "training.medical_supplies".into(),
+        });
+    }
     if accepted {
         world.entity_mut(id).insert((
             order,
@@ -456,7 +496,7 @@ fn mistake(world: &mut World) -> Entity {
         ContainerKind::Bottle,
         spot(world, "sample"),
         &[("kelotane", 10), ("silicon", 5)],
-        Some("Kelotane"),
+        Some("Kelotane - practice sample"),
     );
     world.entity_mut(id).insert(MistakeSample);
     id
@@ -581,27 +621,29 @@ fn prepare(world: &mut World) {
         "mistake" => {
             mistake(world);
         }
-        "independent" => spawn_customer(world, &runner, 10, false),
+        "independent" => spawn_customer(world, &runner, 20, false),
         "reports" => {
             mistake(world);
         }
         "thermal" => {
-            fixture(
+            let sample = fixture(
                 world,
                 ContainerKind::Beaker,
                 spot(world, "sample"),
                 &[("nitrogen", 20)],
                 Some("Nitrogen practice sample"),
             );
+            world.entity_mut(sample).insert(PracticeSample::Thermal);
         }
         "ph" => {
-            fixture(
+            let sample = fixture(
                 world,
                 ContainerKind::Beaker,
                 spot(world, "sample"),
                 &[("water", 20)],
                 Some("Water practice sample"),
             );
+            world.entity_mut(sample).insert(PracticeSample::Ph);
         }
         "extraction" | "free" => {
             let aloe = world
@@ -618,7 +660,7 @@ fn prepare(world: &mut World) {
                     crate::produce::spawn_produce(
                         &mut commands,
                         aloe,
-                        at + Vec3::X * (i as f32 * 0.4),
+                        at - Vec3::X * (i as f32 * 0.4),
                     );
                 }
             }
@@ -676,7 +718,15 @@ fn talk(
     players: Query<(&Transform, &crate::player::Chemist)>,
     mut runner: ResMut<Runner>,
     lessons: Res<Lessons>,
-    puddles: Query<Entity, With<crate::chem_world::ChemicalPuddle>>,
+    puddles: Query<
+        Entity,
+        Or<(
+            With<crate::chem_world::ChemicalPuddle>,
+            With<crate::utility_ai::janitor::FloorResidue>,
+        )>,
+    >,
+    settings: Res<crate::settings::Settings>,
+    bindings: Option<Res<crate::local_input::presentation::InstructionBindings>>,
 ) {
     for request in requests.read() {
         let Ok((id, actor, at)) = actors.get(request.target) else {
@@ -696,6 +746,7 @@ fn talk(
             Actor::Instructor => {
                 runner.evidence.set(Goal::Meet);
                 let text=lessons.0.iter().find(|l|l.id==runner.lesson).and_then(|l|l.stages.get(runner.stage)).map(|s|s.explanation.clone()).unwrap_or_else(||"Choose a small question, predict, then measure. Pause offers more lessons and fresh supplies.".into());
+                let text = crate::textbook::expand_for_input(&text, &settings, bindings.as_deref());
                 crate::speech::say(&mut commands, id, text, crate::speech::SpeechTone::Neutral);
             }
             Actor::Cleanup => {
@@ -703,7 +754,7 @@ fn talk(
                     commands.entity(entity).try_despawn();
                 }
                 if runner.evidence.has(Goal::Residue) {
-                    runner.evidence.set(Goal::Clean);
+                    runner.evidence.clean_requested = true;
                 }
             }
             _ => {}
@@ -714,6 +765,21 @@ fn talk(
 fn clean_amount(solution: &Solution, db: &crate::chem_data::ChemDb, amount: i32) -> bool {
     solution.len() == 1 && solution.volume_of(db.reagent("kelotane")) == Units::whole(amount)
 }
+fn in_experiment(world: &World, at: Vec3) -> bool {
+    let Some(origin) = world
+        .get_resource::<TrainingSpots>()
+        .and_then(|s| s.0.get("experiment"))
+    else {
+        return false;
+    };
+    if let Some(areas) = world.get_resource::<crate::lab::WalkableAreas>() {
+        if let Some(room) = areas.room_at(origin.translation) {
+            return areas.room_at(at) == Some(room);
+        }
+    }
+    crate::nav::flat_distance(origin.translation, at) < 6.0
+}
+
 fn observe(world: &mut World) {
     let Some(mut runner) = world.remove_resource::<Runner>() else {
         return;
@@ -750,25 +816,40 @@ fn observe(world: &mut World) {
         evidence.set(Goal::Select);
     }
     match mode {
-        InteractionMode::ReadingBook(_) => evidence.set(Goal::Book),
-        InteractionMode::OrderConversation(..) => evidence.set(Goal::Converse),
-        // Accepted orders sit on the crew directory's department pages, so
-        // opening it only counts once there is an accepted order to read.
-        InteractionMode::Social { .. } if evidence.has(Goal::Accept) => {
-            evidence.set(Goal::Directory);
+        InteractionMode::ReadingBook(_)
+            if crate::ui::visible_recipe(world)
+                .is_some_and(|id| db.reactions.get(id).key == "kelotane") =>
+        {
+            evidence.set(Goal::Book)
+        }
+        InteractionMode::OrderConversation(customer, _)
+            if world.get::<Actor>(customer) == Some(&Actor::Customer) =>
+        {
+            evidence.set(Goal::Converse)
+        }
+        InteractionMode::Social { .. }
+            if evidence.has(Goal::Accept)
+                && crate::ui::visible_order_department(world)
+                    == Some(crate::orders::Department::Medical) =>
+        {
+            evidence.set(Goal::Directory)
         }
         InteractionMode::Inspecting { item, .. } if evidence.packages.contains(&item) => {
-            evidence.set(Goal::Inspect);
+            evidence.set(Goal::Inspect)
         }
         _ => {}
     }
-    if world
-        .get_resource::<crate::textbook::TextbookView>()
-        .is_some_and(|v| !v.visited.is_empty())
+    if mode == InteractionMode::AiConsole
+        && crate::rogue_ai::visible_terminal(world).is_some_and(|entity| {
+            world
+                .get::<crate::rogue_ai::AiDevice>(entity)
+                .is_some_and(|device| device.spot == crate::rogue_ai::LAB_TERMINAL)
+        })
     {
-        evidence.set(Goal::Textbook);
+        evidence.set(Goal::Terminal);
     }
-    if world.query_filtered::<&crate::order_intake::RequestContext,With<crate::order_intake::AcceptedOrder>>().iter(world).any(|c|c.id==runner.epoch){evidence.set(Goal::Accept);}
+    if world.query_filtered::<&crate::order_intake::RequestContext, With<crate::order_intake::AcceptedOrder>>()
+        .iter(world).any(|c| c.id == runner.epoch) { evidence.set(Goal::Accept); }
     let containers: Vec<_> = world
         .query::<(Entity, &Container, Option<&HeldBy>, Option<&InSlot>)>()
         .iter(world)
@@ -784,132 +865,289 @@ fn observe(world: &mut World) {
             )
         })
         .collect();
+    let machines: HashMap<_, _> = world
+        .query::<(Entity, &Machine)>()
+        .iter(world)
+        .map(|(e, m)| (e, m.kind))
+        .collect();
+    let machine_kind = |entity| machines.get(&entity).copied();
+    let mut feedback = None;
     for (id, c, held, slot) in &containers {
         let sol = &c.solution;
-        if held.is_some_and(|h| h == player) {
+        if *held == Some(player)
+            && matches!(c.kind, ContainerKind::Beaker | ContainerKind::LargeBeaker)
+        {
             evidence.held.insert(*id);
             evidence.set(Goal::Pickup);
             if evidence.loaded.contains(id) {
                 evidence.set(Goal::Retrieve);
             }
         }
-        if slot.is_some() {
+        if slot.is_some_and(|s| machine_kind(s) == Some(MachineKind::ChemMaster5000))
+            && matches!(c.kind, ContainerKind::Beaker | ContainerKind::LargeBeaker)
+        {
             evidence.loaded.insert(*id);
             evidence.set(Goal::Load);
         }
         if clean_amount(sol, &db, 10) {
             evidence.set(Goal::Batch10);
-            if evidence.has(Goal::AnalyzeMistake) {
-                evidence.set(Goal::Repair);
-            }
         }
-        if clean_amount(sol, &db, 20) {
+        if clean_amount(sol, &db, 20)
+            && matches!(c.kind, ContainerKind::Beaker | ContainerKind::LargeBeaker)
+        {
             evidence.set(Goal::Batch20);
-            if evidence.has(Goal::AnalyzeMistake) {
-                evidence.set(Goal::Repair);
-            }
         }
-        if !evidence.initial.contains(id)
-            && !sol.is_empty()
-            && matches!(
-                c.kind,
-                ContainerKind::Bottle
-                    | ContainerKind::Pill
-                    | ContainerKind::Syringe
-                    | ContainerKind::Patch
-                    | ContainerKind::SprayBottle
-            )
+        if evidence.has(Goal::AnalyzeMistake)
+            && (clean_amount(sol, &db, 10) || clean_amount(sol, &db, 20))
         {
-            evidence.packages.insert(*id);
-            evidence.forms.insert(c.kind);
-            evidence.set(Goal::Package);
+            evidence.set(Goal::Repair);
         }
-        if sol.volume_of(db.reagent("nitrogen")).is_positive() && sol.temperature.0 >= 325.0 {
-            evidence.warm.insert(*id);
-            evidence.set(Goal::Warm);
-        }
-        if evidence.warm.contains(id) {
-            if slot.is_none() {
-                evidence.set(Goal::RemovedWarm);
+        if world.get::<PracticeSample>(*id) == Some(&PracticeSample::Thermal) {
+            if slot.is_some_and(|s| machine_kind(s) == Some(MachineKind::ReactionChamber))
+                && sol.temperature.0 >= 325.0
+            {
+                evidence.warm.insert(*id);
+                evidence.set(Goal::Warm);
             }
-            if sol.temperature.0 < 300.0 {
-                evidence.set(Goal::Cool);
+            if evidence.warm.contains(id) {
+                if slot.is_none() {
+                    evidence.set(Goal::RemovedWarm);
+                }
+                if evidence.has(Goal::RemovedWarm)
+                    && slot.is_some_and(|s| machine_kind(s) == Some(MachineKind::ReactionChamber))
+                    && sol.temperature.0 < 300.0
+                {
+                    evidence.set(Goal::Cool);
+                }
             }
         }
-        if sol.volume_of(db.reagent("water")).is_positive() && (sol.ph() - 7.0).abs() >= 1.0 {
-            evidence.changed_ph.insert(*id);
-            evidence.set(Goal::PhShift);
-        }
-        if evidence.changed_ph.contains(id) && (sol.ph() - 7.0).abs() < 0.3 {
-            evidence.set(Goal::PhReturn);
-        }
-        if matches!(
-            c.kind,
-            ContainerKind::PhPaperStrongAcid
-                | ContainerKind::PhPaperAcid
-                | ContainerKind::PhPaperNeutral
-                | ContainerKind::PhPaperBase
-                | ContainerKind::PhPaperStrongBase
-        ) {
-            evidence.set(Goal::PhStrip);
-        }
-        if sol.volume_of(db.reagent("kelotane")).is_positive()
-            && sol.volume_of(db.reagent("plant_fibre")).is_positive()
-        {
-            evidence.set(Goal::Ground);
-        }
-        if sol.volume_of(db.reagent("ash")).is_positive() {
-            evidence.set(Goal::Residue);
+        if world.get::<PracticeSample>(*id) == Some(&PracticeSample::Ph) {
+            if (sol.ph() - 8.0).abs() <= 0.2 {
+                evidence.ph_sample = Some(*id);
+                evidence.set(Goal::PhShift);
+            } else if !evidence.has(Goal::PhShift) && (sol.ph() - 7.0).abs() > 0.3 {
+                feedback = Some("Aim for pH 8 (7.8–8.2). Check the same Water sample after each 1u addition; use Acidic Buffer to correct an overshoot.");
+            }
+            if evidence.ph_sample == Some(*id)
+                && evidence.has(Goal::PhStrip)
+                && (sol.ph() - 7.0).abs() < 0.3
+            {
+                evidence.set(Goal::PhReturn);
+            }
         }
     }
-    if evidence.forms.len() >= 2 {
-        evidence.set(Goal::TwoForms);
-    }
-    if evidence.has(Goal::Batch10) && evidence.has(Goal::Batch20) {
-        evidence.set(Goal::Measured);
+    // Both sizes must exist together. Growing one 10u sample to 20u does not demonstrate two batches.
+    if runner.lesson == "measurement" {
+        let small = containers
+            .iter()
+            .find(|(_, c, ..)| clean_amount(&c.solution, &db, 10));
+        let large = containers
+            .iter()
+            .find(|(_, c, ..)| clean_amount(&c.solution, &db, 20));
+        if let (Some((a, ..)), Some((b, ..))) = (small, large) {
+            if a != b {
+                evidence.measured.extend([*a, *b]);
+                evidence.set(Goal::Measured);
+            }
+        }
     }
     let buffers: Vec<_> = world
-        .query::<&crate::machines::Buffer>()
+        .query::<(Entity, &crate::machines::Buffer)>()
         .iter(world)
-        .map(|b| b.0.clone())
+        .map(|(e, b)| (e, b.0.clone()))
         .collect();
     if evidence.has(Goal::AnalyzeMistake)
         && buffers
             .iter()
-            .any(|solution| clean_amount(solution, &db, 10) || clean_amount(solution, &db, 20))
+            .any(|(_, s)| clean_amount(s, &db, 10) || clean_amount(s, &db, 20))
     {
         evidence.set(Goal::Repair);
     }
-    let portions = containers
-        .iter()
-        .filter(|(_, c, ..)| c.solution.volume_of(db.reagent("kelotane")).is_positive())
-        .count()
-        + buffers
-            .iter()
-            .filter(|b| b.volume_of(db.reagent("kelotane")).is_positive())
-            .count();
-    if evidence.has(Goal::Measured)
-        && portions >= 2
-        && buffers
-            .iter()
-            .any(|b| b.volume_of(db.reagent("kelotane")).is_positive())
-    {
-        evidence.set(Goal::Divided);
+    use crate::interaction::observations::ActionCommitted;
+    let actions: Vec<_> = world
+        .get_resource_mut::<Messages<ActionCommitted>>()
+        .map(|mut m| m.drain().collect())
+        .unwrap_or_default();
+    for action in actions {
+        match action {
+            ActionCommitted::PaperTest {
+                actor,
+                strip,
+                sample,
+                ph,
+            } if actor == player
+                && evidence.ph_sample == Some(sample)
+                && world.get::<Container>(strip).is_some()
+                && (ph - 8.0).abs() <= 0.2 =>
+            {
+                evidence.set(Goal::PhStrip)
+            }
+            ActionCommitted::Packaged {
+                actor,
+                machine,
+                package,
+                kind,
+                solution,
+            } if actor == player && machine_kind(machine) == Some(MachineKind::MixingChamber) => {
+                let amount = if runner.lesson == "application" {
+                    5
+                } else {
+                    10
+                };
+                if clean_amount(&solution, &db, amount)
+                    && (runner.lesson == "application" || kind == ContainerKind::Bottle)
+                {
+                    evidence.packages.insert(package);
+                    evidence.forms.insert(kind);
+                    evidence.set(Goal::Package);
+                    evidence.package_reports.insert(
+                        package,
+                        evidence
+                            .buffer_reports
+                            .get(&machine)
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                } else {
+                    feedback = Some(if runner.lesson == "application" {
+                        "Package exactly 5u of clean Kelotane per form. Make two different forms, including a syringe."
+                    } else {
+                        "Package exactly 10u of clean Kelotane in a bottle. Correct or separate the batch before packaging again."
+                    });
+                }
+            }
+            ActionCommitted::Transfer {
+                actor,
+                machine,
+                sample,
+                reagent,
+                amount,
+                to_buffer,
+                source,
+                buffer_was_empty,
+            } if actor == player
+                && reagent == db.reagent("kelotane")
+                && amount.is_positive()
+                && machine_kind(machine) == Some(MachineKind::MixingChamber) =>
+            {
+                if to_buffer {
+                    let expected = 10;
+                    let measured = evidence
+                        .scans
+                        .values()
+                        .find(|s| {
+                            s.item == sample
+                                && evidence.verified.iter().any(|r| r.id == s.report.id)
+                                && s.report.chemicals.len() == 1
+                                && s.report.chemicals[0].key == "kelotane"
+                                && s.report.chemicals[0].amount_raw == Units::whole(expected).raw()
+                                && source.len() == 1
+                                && source.total_volume() <= Units::whole(expected)
+                                && (s.report.chemicals[0].purity - source.purity_of(reagent)).abs()
+                                    < 0.001
+                        })
+                        .map(|s| s.report.clone());
+                    if buffer_was_empty {
+                        evidence.buffer_reports.remove(&machine);
+                    }
+                    if let Some(report) = measured {
+                        if buffer_was_empty || evidence.buffer_reports.contains_key(&machine) {
+                            evidence
+                                .buffer_reports
+                                .entry(machine)
+                                .or_default()
+                                .push(report);
+                        }
+                    } else {
+                        evidence.buffer_reports.remove(&machine);
+                    }
+                }
+                if evidence.measured.contains(&sample) {
+                    evidence.transferred.insert(sample);
+                    if to_buffer
+                        && world
+                            .get::<Container>(sample)
+                            .is_some_and(|c| c.solution.volume_of(reagent).is_positive())
+                    {
+                        evidence.set(Goal::Divided);
+                    }
+                }
+                if to_buffer
+                    && evidence.ground.contains(&sample)
+                    && buffers.iter().any(|(e, s)| {
+                        *e == machine && s.len() == 1 && s.volume_of(reagent).is_positive()
+                    })
+                {
+                    evidence.extracted.insert(sample);
+                    evidence.set(Goal::Extracted);
+                }
+            }
+            ActionCommitted::Ground {
+                actor,
+                machine,
+                sample,
+                produce,
+            } if actor == player
+                && machine_kind(machine) == Some(MachineKind::Grinder)
+                && world
+                    .get_resource::<crate::produce::ProduceCatalog>()
+                    .is_some_and(|c| c.get(produce).name == "Aloe") =>
+            {
+                evidence.ground.insert(sample);
+                // A new grind is a new batch even when the player reuses the beaker.
+                evidence.extracted.remove(&sample);
+                evidence.set(Goal::Ground);
+            }
+            ActionCommitted::Purified {
+                sample,
+                machine,
+                reagent,
+            } if evidence.ground.contains(&sample)
+                && !evidence.extracted.contains(&sample)
+                && evidence.has(Goal::Extracted)
+                && machine_kind(machine) == Some(MachineKind::Analyzer)
+                && reagent == db.reagent("kelotane")
+                && world
+                    .get::<crate::machines::HplcReport>(machine)
+                    .is_some_and(|r| {
+                        r.product == reagent
+                            && r.product_amount.is_positive()
+                            && r.product_amount < r.input_amount
+                    }) =>
+            {
+                evidence.set(Goal::Purified)
+            }
+            ActionCommitted::Applied {
+                actor,
+                item,
+                target,
+                solution,
+            } if actor == player
+                && evidence.packages.contains(&item)
+                && world
+                    .get::<Container>(item)
+                    .is_some_and(|c| c.kind == ContainerKind::Syringe)
+                && world.get::<Actor>(target) == Some(&Actor::Patient)
+                && clean_amount(&solution, &db, 5) =>
+            {
+                evidence.treated = Some(target);
+                evidence.set(Goal::Treated);
+            }
+            _ => {}
+        }
+    }
+    if evidence.forms.len() >= 2 && evidence.forms.contains(&ContainerKind::Syringe) {
+        evidence.set(Goal::TwoForms);
     }
     if evidence.has(Goal::Divided)
-        && (buffers.iter().any(|s| clean_amount(s, &db, 30))
+        && evidence.measured.len() == 2
+        && evidence.measured.is_subset(&evidence.transferred)
+        && (buffers.iter().any(|(_, s)| clean_amount(s, &db, 30))
             || containers
                 .iter()
                 .any(|(_, c, ..)| clean_amount(&c.solution, &db, 30)))
     {
         evidence.set(Goal::Recombined);
-    }
-    if evidence.has(Goal::Ground)
-        && buffers
-            .iter()
-            .any(|s| s.len() == 1 && s.volume_of(db.reagent("kelotane")).is_positive())
-    {
-        evidence.set(Goal::Extracted);
     }
     for snapshot in world
         .query::<&crate::analysis_reports::AnalyzerSnapshot>()
@@ -918,21 +1156,39 @@ fn observe(world: &mut World) {
         if evidence.scans.contains_key(&snapshot.report.id) {
             continue;
         }
-        if world.get::<MistakeSample>(snapshot.item).is_some()
+        let current = world
+            .get::<Container>(snapshot.item)
+            .filter(|c| snapshot.report.matches(&c.solution, &db));
+        if current.is_some()
+            && world.get::<MistakeSample>(snapshot.item).is_some()
             && snapshot.report.chemicals.iter().any(|c| c.key == "silicon")
         {
+            evidence.report_sample = Some(snapshot.item);
             evidence.set(Goal::AnalyzeMistake);
         }
-        if snapshot
-            .report
-            .chemicals
-            .iter()
-            .any(|c| c.key == "kelotane")
-        {
+        let wanted = if runner.lesson == "independent" {
+            20
+        } else {
+            10
+        };
+        if current.is_some_and(|c| {
+            clean_amount(&c.solution, &db, wanted)
+                && (runner.lesson != "independent"
+                    || matches!(c.kind, ContainerKind::Beaker | ContainerKind::LargeBeaker))
+        }) {
             evidence.verified.push(snapshot.report.clone());
             evidence.set(Goal::Analyze);
+        } else if matches!(runner.lesson.as_str(), "delivery" | "independent") {
+            feedback = Some(if wanted == 20 {
+                "Analyze a clean 20u Kelotane supply beaker. Remove extra reagents or correct the mixture, then scan again."
+            } else {
+                "Analyze a clean 10u Kelotane batch. Remove extra reagents or correct the mixture, then scan again."
+            });
         }
-        if evidence.has(Goal::StaleReport) {
+        if evidence.has(Goal::StaleReport)
+            && evidence.report_sample == Some(snapshot.item)
+            && current.is_some()
+        {
             evidence.set(Goal::Reanalyzed);
         }
         evidence.scans.insert(snapshot.report.id, snapshot.clone());
@@ -940,60 +1196,73 @@ fn observe(world: &mut World) {
     for (report, inventory) in world
         .query::<(
             &crate::analysis_reports::AnalysisReport,
-            Option<&crate::containers::InventorySlot>,
+            Option<&InventorySlot>,
         )>()
         .iter(world)
     {
-        if inventory.is_some_and(|slot| slot.owner == player)
-            && evidence.scans.contains_key(&report.id)
+        if inventory.is_some_and(|s| s.owner == player)
+            && evidence
+                .scans
+                .get(&report.id)
+                .is_some_and(|s| Some(s.item) == evidence.report_sample)
         {
             evidence.printed.insert(report.id);
             evidence.set(Goal::Printed);
         }
     }
-    let stale = evidence.printed.iter().any(|id| {
+    if evidence.printed.iter().any(|id| {
         evidence.scans.get(id).is_some_and(|s| {
-            world
-                .get::<Container>(s.item)
-                .is_some_and(|c| !s.report.matches(&c.solution, &db))
+            Some(s.item) == evidence.report_sample
+                && world
+                    .get::<Container>(s.item)
+                    .is_some_and(|c| !s.report.matches(&c.solution, &db))
         })
-    });
-    if stale {
+    }) {
         evidence.set(Goal::StaleReport);
     }
-    if world
-        .query::<&crate::machines::HplcReport>()
-        .iter(world)
-        .any(|r| r.product_amount < r.input_amount)
-    {
-        evidence.set(Goal::Purified);
+    if evidence.treated.is_some_and(|patient| {
+        world
+            .get::<crate::body::Body>(patient)
+            .is_some_and(|body| body.0.damage.burn < Units::whole(12))
+    }) {
+        evidence.set(Goal::Recovered);
     }
-    for (actor, body, blood) in world
-        .query::<(&Actor, &crate::body::Body, &crate::body::Bloodstream)>()
-        .iter(world)
-    {
-        if *actor == Actor::Patient {
-            if blood
-                .0
-                .blood
-                .volume_of(db.reagent("kelotane"))
-                .is_positive()
-            {
-                evidence.set(Goal::Treated);
+    if runner.lesson == "spills" {
+        let mut spills = 0;
+        for (at, puddle) in world
+            .query::<(&Transform, &crate::chem_world::ChemicalPuddle)>()
+            .iter(world)
+        {
+            if !in_experiment(world, at.translation) {
+                continue;
             }
-            if body.0.damage.burn < Units::whole(12) {
-                evidence.set(Goal::Treated);
-                evidence.set(Goal::Recovered);
+            spills += 1;
+            if puddle.owner == Some(player) {
+                if puddle.solution.len() == 1
+                    && puddle.solution.volume_of(db.reagent("water")).is_positive()
+                {
+                    evidence.set(Goal::Puddle);
+                }
+                if evidence.has(Goal::Puddle)
+                    && puddle.solution.volume_of(db.reagent("ash")).is_positive()
+                {
+                    evidence.set(Goal::Residue);
+                }
             }
         }
+        spills += world
+            .query_filtered::<&Transform, With<crate::utility_ai::janitor::FloorResidue>>()
+            .iter(world)
+            .filter(|t| in_experiment(world, t.translation))
+            .count();
+        if evidence.clean_requested && evidence.has(Goal::Residue) && spills == 0 {
+            evidence.set(Goal::Clean);
+        }
     }
-    for puddle in world
-        .query::<&crate::chem_world::ChemicalPuddle>()
-        .iter(world)
-    {
-        evidence.set(Goal::Puddle);
-        if puddle.solution.volume_of(db.reagent("ash")).is_positive() {
-            evidence.set(Goal::Residue);
+    if let Some(feedback) = feedback {
+        if runner.feedback != feedback {
+            runner.feedback = feedback.into();
+            runner.revision += 1;
         }
     }
     // Consume only committed delivery records for this exercise generation.
@@ -1002,44 +1271,76 @@ fn observe(world: &mut World) {
         .drain()
         .collect();
     let mut retry_delivery = false;
-    let mut next_customer = false;
     for event in deliveries {
         if event.request != runner.epoch || !evidence.handovers.insert(event.container) {
             continue;
         }
-        let wanted = 10;
-        let measured_batch = if runner.lesson == "independent" {
+        let wanted = if runner.lesson == "independent" {
             20
         } else {
             10
         };
-        if event.outcome.is_good()
-            && event.kind == ContainerKind::Bottle
-            && clean_amount(&event.actual, &db, wanted)
-            && evidence.packages.contains(&event.container)
-            // Inspection is taught once. Later bottles, including replacements
-            // after that first inspection, can be handed over directly.
-            && (runner.lesson != "delivery" || evidence.has(Goal::Inspect))
-            && evidence.verified.iter().any(|report| {
-                report.chemicals.len() == 1
-                    && report.chemicals[0].key == "kelotane"
-                    && report.chemicals[0].amount_raw >= Units::whole(measured_batch).raw()
-                    && (report.chemicals[0].purity - event.actual.purity_of(db.reagent("kelotane")))
+        let measured_batch = 10;
+        let reason = if runner.lesson == "independent" {
+            if !matches!(
+                event.kind,
+                ContainerKind::Beaker | ContainerKind::LargeBeaker
+            ) {
+                Some("This is a bulk supply order. Deliver one beaker with 20u Kelotane; keep bottles for single doses.")
+            } else if !clean_amount(&event.actual, &db, 20) || !event.outcome.is_good() {
+                Some("The supply order needs exactly 20u of clean Kelotane. Correct the batch, scan it, and try again.")
+            } else if !evidence.verified.iter().any(|report| {
+                report.matches(&event.actual, &db)
+                    && evidence
+                        .scans
+                        .get(&report.id)
+                        .is_some_and(|scan| scan.item == event.container)
+            }) {
+                Some("The beaker needs a matching measurement. Analyze the actual 20u beaker you will deliver; scan again after changing the batch.")
+            } else {
+                None
+            }
+        } else if event.kind != ContainerKind::Bottle {
+            Some("The request needs a bottle. Package a fresh 10u Kelotane bottle and try again.")
+        } else if !clean_amount(&event.actual, &db, wanted) || !event.outcome.is_good() {
+            Some("That bottle did not meet the request. Use exactly 10u of clean Kelotane; correct, separate, or remake the mixture and try again.")
+        } else if !evidence.packages.contains(&event.container) {
+            Some("Package this exercise's 10u bottle at the mixer, then try again.")
+        } else if runner.lesson == "delivery" && !evidence.has(Goal::Inspect) {
+            Some(
+                "Inspect your next bottle before delivering it. Check its contents and 10u amount.",
+            )
+        } else if !evidence
+            .package_reports
+            .get(&event.container)
+            .is_some_and(|reports| {
+                reports.iter().any(|report| {
+                    report.chemicals.len() == 1
+                        && report.chemicals[0].key == "kelotane"
+                        && report.chemicals[0].amount_raw == Units::whole(measured_batch).raw()
+                        && (report.chemicals[0].purity
+                            - event.actual.purity_of(db.reagent("kelotane")))
                         .abs()
-                        < 0.001
+                            < 0.001
+                })
             })
         {
+            Some("The bottle needs a matching measurement. Analyze a clean 10u Kelotane batch before packaging; scan again after changing its purity.")
+        } else {
+            None
+        };
+        if reason.is_none() {
             evidence.deliveries += 1;
-            if runner.lesson != "independent" || evidence.deliveries >= 2 {
-                evidence.set(Goal::Deliver);
-            } else {
-                next_customer = true;
-            }
+            runner.feedback.clear();
+            runner.revision += 1;
+            evidence.set(Goal::Deliver);
         } else {
             #[cfg(debug_assertions)]
             if std::env::args().any(|a| a == "--tutorial-playtest") {
                 let _ = std::fs::write("target/tutorial-playtest/delivery-retry.txt", format!("outcome={:?}, kind={:?}, amount={}, clean={}, packaged={}, inspection_taught={}, actual={:?}, reports={:?}", event.outcome, event.kind, event.actual.total_volume(), clean_amount(&event.actual, &db, wanted), evidence.packages.contains(&event.container), evidence.has(Goal::Inspect), event.actual, evidence.verified));
             }
+            runner.feedback = reason.unwrap().into();
+            runner.revision += 1;
             retry_delivery = true;
         }
     }
@@ -1077,8 +1378,17 @@ fn observe(world: &mut World) {
         runner.offered = true;
         runner.revision += 1;
     }
-    if retry_delivery || next_customer {
-        spawn_customer(world, &runner, 10, retry_delivery);
+    if retry_delivery {
+        spawn_customer(
+            world,
+            &runner,
+            if runner.lesson == "independent" {
+                20
+            } else {
+                10
+            },
+            retry_delivery,
+        );
     }
     world.insert_resource(runner);
 }
@@ -1087,9 +1397,21 @@ fn advance(world: &mut World) {
     let Some(mut runner) = world.remove_resource::<Runner>() else {
         return;
     };
+    let active = !world.resource::<crate::settings::Paused>().0
+        && world
+            .query_filtered::<&InteractionMode, With<LocalPlayer>>()
+            .iter(world)
+            .all(|m| m.is_roaming());
     if !runner.ready || runner.finished || runner.lesson == "free" {
+        if runner.recap_left > 0.0 && active {
+            runner.recap_left =
+                (runner.recap_left - world.resource::<Time>().delta_secs()).max(0.0);
+        }
         world.insert_resource(runner);
         return;
+    }
+    if runner.recap_left > 0.0 && active {
+        runner.recap_left = (runner.recap_left - world.resource::<Time>().delta_secs()).max(0.0);
     }
     let lesson = world
         .resource::<Lessons>()
@@ -1107,9 +1429,12 @@ fn advance(world: &mut World) {
         runner.hint = 0;
         runner.idle = 0.0;
         runner.offered = false;
+        runner.feedback.clear();
         runner.revision += 1;
     }
     if runner.stage == lesson.stages.len() {
+        runner.recap = lesson.recap.clone();
+        runner.recap_left = 3.0;
         let next = if lesson.core {
             world
                 .resource::<Lessons>()
@@ -1153,7 +1478,7 @@ fn advance(world: &mut World) {
                 "mistake" => {
                     mistake(world);
                 }
-                "independent" => spawn_customer(world, &runner, 10, false),
+                "independent" => spawn_customer(world, &runner, 20, false),
                 _ => {}
             }
             runner.evidence.initial = world
@@ -1179,8 +1504,22 @@ fn advance(world: &mut World) {
         .and_then(|l| l.stages.get(runner.stage))
         .cloned()
     {
-        if runner.last_explanation != stage.explanation && runner.lesson != "independent" {
-            runner.last_explanation = stage.explanation.clone();
+        let explanation = world
+            .get_resource::<crate::settings::Settings>()
+            .map_or_else(
+                || stage.explanation.clone(),
+                |settings| {
+                    crate::textbook::expand_for_input(
+                        &stage.explanation,
+                        settings,
+                        world
+                            .get_resource::<crate::local_input::presentation::InstructionBindings>(
+                            ),
+                    )
+                },
+            );
+        if runner.last_explanation != explanation && runner.lesson != "independent" {
+            runner.last_explanation = explanation.clone();
             let instructor = world
                 .query::<(Entity, &Actor)>()
                 .iter(world)
@@ -1191,7 +1530,7 @@ fn advance(world: &mut World) {
                 crate::speech::say(
                     &mut state.get_mut(world).expect("Commands are available"),
                     id,
-                    stage.explanation,
+                    explanation,
                     crate::speech::SpeechTone::Neutral,
                 );
                 state.apply(world);

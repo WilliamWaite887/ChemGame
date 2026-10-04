@@ -362,12 +362,10 @@ mod tests {
         // button in the UI.
         let members = [(id(HOST), false), (id(2), true), (id(3), true)];
         let seats = slots(&members, id(HOST), 3);
-        assert!(
-            seats
-                .iter()
-                .take(3)
-                .all(|s| matches!(s, Slot::Filled { .. }))
-        );
+        assert!(seats
+            .iter()
+            .take(3)
+            .all(|s| matches!(s, Slot::Filled { .. })));
         assert_eq!(seats[3], Slot::Closed);
     }
 

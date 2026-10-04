@@ -523,7 +523,13 @@ mod tests {
     use super::*;
 
     /// Walks `entity` toward `goal` for `frames` 0.1m steps.
-    fn walk(motion: &mut NpcMotion, entity: Entity, mut at: Vec3, goal: Vec3, frames: usize) -> Vec<Vec3> {
+    fn walk(
+        motion: &mut NpcMotion,
+        entity: Entity,
+        mut at: Vec3,
+        goal: Vec3,
+        frames: usize,
+    ) -> Vec<Vec3> {
         let mut trail = vec![at];
         for _ in 0..frames {
             let toward = (goal - at).normalize_or_zero() * 0.1;

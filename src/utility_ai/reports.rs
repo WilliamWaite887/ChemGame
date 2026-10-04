@@ -757,7 +757,10 @@ mod tests {
                 .is_none(),
             "a listener already told everything this witness knows is not told again"
         );
-        assert!(would_learn(None, 0.36), "someone who knows nothing still is");
+        assert!(
+            would_learn(None, 0.36),
+            "someone who knows nothing still is"
+        );
     }
 
     /// A half-glimpsed thing is not worth abandoning a post for. Without this

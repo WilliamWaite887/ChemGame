@@ -253,12 +253,14 @@ fn receive_voice_heard(
                 crate::until_we_leave_the_lab(),
             ));
             if spatial {
-                entity.insert(Transform::from_translation(Vec3::from_array(message.emitter)));
+                entity.insert(Transform::from_translation(Vec3::from_array(
+                    message.emitter,
+                )));
             }
             let playback_entity = entity.id();
 
-            let filter =
-                matches!(message.mode, VoiceMode::Handset(_)).then(|| RadioFilter::new(SAMPLE_RATE));
+            let filter = matches!(message.mode, VoiceMode::Handset(_))
+                .then(|| RadioFilter::new(SAMPLE_RATE));
 
             players.entries.insert(
                 message.speaker,

@@ -47,7 +47,11 @@ pub(super) fn attack_hits(kind: AttackKind, emitter: Vec3, locked: Vec3, player:
     if kind == AttackKind::Floor {
         return Vec2::new(player.x - locked.x, player.z - locked.z).length() <= 1.0;
     }
-    in_lane(emitter, Vec2::new(locked.x - emitter.x, locked.z - emitter.z), player)
+    in_lane(
+        emitter,
+        Vec2::new(locked.x - emitter.x, locked.z - emitter.z),
+        player,
+    )
 }
 
 /// Whether `player` stands in the lane running from `emitter` along `direction`.
@@ -115,7 +119,10 @@ pub(super) fn attacks(
         return;
     };
     if !running(&campaign, &progress)
-        || !matches!(progress.phase, AiPhase::Rogue | AiPhase::Purge | AiPhase::Lockdown)
+        || !matches!(
+            progress.phase,
+            AiPhase::Rogue | AiPhase::Purge | AiPhase::Lockdown
+        )
         || progress.isolated
     {
         if let Some(leases) = leases.as_deref_mut() {
@@ -166,15 +173,21 @@ pub(super) fn attacks(
             });
         let fixture = &progress.fixtures[index];
         let next = match fixture.attack {
-            AttackPhase::Cooldown { left } if left > dt => AttackPhase::Cooldown { left: left - dt },
+            AttackPhase::Cooldown { left } if left > dt => {
+                AttackPhase::Cooldown { left: left - dt }
+            }
             AttackPhase::Cooldown { .. } => {
                 // One attack at a time, station-wide: never two committed
                 // warnings a chemist cannot both escape.
-                let busy = progress.fixtures.iter().enumerate().any(|(other, fixture)| {
-                    other != index
-                        && fixture.live()
-                        && matches!(fixture.attack, AttackPhase::Warning { .. })
-                });
+                let busy = progress
+                    .fixtures
+                    .iter()
+                    .enumerate()
+                    .any(|(other, fixture)| {
+                        other != index
+                            && fixture.live()
+                            && matches!(fixture.attack, AttackPhase::Warning { .. })
+                    });
                 let allowed = leases
                     .as_deref()
                     .is_none_or(|leases| leases.room_for(id, headcount.max(1)));
@@ -235,7 +248,13 @@ pub(super) fn attacks(
                 let locked = Vec3::from_array(target);
                 for (at, mut body, chemist) in &mut chemists {
                     if body.0.collapsed
-                        || !attack_exposes(kind, source, locked, at.translation, blockers.iter().copied())
+                        || !attack_exposes(
+                            kind,
+                            source,
+                            locked,
+                            at.translation,
+                            blockers.iter().copied(),
+                        )
                     {
                         continue;
                     }
@@ -262,7 +281,9 @@ pub(super) fn attacks(
                     left: ATTACK_RECOVERY,
                 }
             }
-            AttackPhase::Recovery { left } if left > dt => AttackPhase::Recovery { left: left - dt },
+            AttackPhase::Recovery { left } if left > dt => {
+                AttackPhase::Recovery { left: left - dt }
+            }
             AttackPhase::Recovery { .. } => AttackPhase::Cooldown { left: 5.0 },
         };
         progress.fixtures[index].attack = next;

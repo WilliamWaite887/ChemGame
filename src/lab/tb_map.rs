@@ -8186,3 +8186,56 @@ fn every_utility_spot_can_be_walked_to_from_medical() {
         "unreachable on foot from Medical: {unreached:#?}"
     );
 }
+
+#[test]
+fn tutorial_sample_is_clear_of_the_rack_and_joyeuse_is_reachable_inside_training() {
+    let map = parse();
+    let sample = map
+        .iter()
+        .find(|e| {
+            classname(e).as_deref() == Some("training_spot")
+                && property(e, "id").as_deref() == Some("sample")
+        })
+        .unwrap();
+    let bench = map
+        .iter()
+        .find(|e| property(e, "kind").as_deref() == Some("chem.sample_bench"))
+        .unwrap();
+    let (sx, sz) = origin_xz(sample).unwrap();
+    let (bx, bz) = origin_xz(bench).unwrap();
+    let offset = bevy::prelude::Vec2::new(sx - bx, sz - bz);
+    // Authored bench worktop: 2.18 x .78 m. Its rack occupies centre +/- .51 x .14 m.
+    assert!(
+        offset.x > 0.60 && offset.x < 0.95,
+        "bottle beside, rather than inside, the vial rack: {offset:?}"
+    );
+    assert!(
+        offset.y > 0.20 && offset.y < 0.34,
+        "bottle at front of the worktop: {offset:?}"
+    );
+    let terminal = crate::lab::CrisisSpots::authored()
+        .get(crate::rogue_ai::LAB_TERMINAL)
+        .unwrap();
+    let areas = authored_walkable_areas();
+    let nav = NavGraph::build(&areas, NAV_RADIUS);
+    let route = nav
+        .path(
+            crate::lab::SPAWN_SPOT,
+            nav.standable_goal(terminal.translation),
+        )
+        .expect("training terminal route");
+    for point in route {
+        assert!(
+            areas.room_at(point).is_none_or(|room| [
+                "Lobby",
+                "Mixing Hall",
+                "Prep & Storage",
+                "Analysis",
+                "Reaction Bay",
+                "Shared Storage"
+            ]
+            .contains(&room)),
+            "terminal route leaves Training"
+        );
+    }
+}

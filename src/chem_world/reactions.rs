@@ -87,7 +87,12 @@ pub(super) fn react_puddles(
         .iter()
         .filter(|(_, _, puddle)| puddle.ignited)
         .map(|(entity, transform, puddle)| {
-            (entity, transform.translation, puddle.radius, puddle.ignition_intensity.max(0.75))
+            (
+                entity,
+                transform.translation,
+                puddle.radius,
+                puddle.ignition_intensity.max(0.75),
+            )
         })
         .collect();
     // Cold crosses the same boundary: a cryogenic spill draws the heat out of
@@ -96,7 +101,12 @@ pub(super) fn react_puddles(
         .iter()
         .filter(|(_, _, puddle)| puddle.chill_intensity > 0.0)
         .map(|(entity, transform, puddle)| {
-            (entity, transform.translation, puddle.radius, puddle.solution.temperature.0)
+            (
+                entity,
+                transform.translation,
+                puddle.radius,
+                puddle.solution.temperature.0,
+            )
         })
         .collect();
     let elapsed = time.delta_secs();

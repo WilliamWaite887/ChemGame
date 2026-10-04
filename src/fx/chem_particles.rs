@@ -456,7 +456,11 @@ fn ensure_cloud_emitters(
 
 fn cloud_profile(cloud: &SmokeCloud, payload: &SmokePayload, db: &ChemDb) -> ParticleProfile {
     let [red, green, blue] = payload.0.color(&db.reagents);
-    let color = blend(Color::srgb(red, green, blue), Color::srgb(0.62, 0.62, 0.64), 0.35);
+    let color = blend(
+        Color::srgb(red, green, blue),
+        Color::srgb(0.62, 0.62, 0.64),
+        0.35,
+    );
     ParticleProfile {
         motion: ParticleMotion::Wisp,
         color,
@@ -652,60 +656,68 @@ fn puddle_layers(puddle: &ChemicalPuddle, db: &ChemDb) -> Vec<ParticleProfile> {
     if puddle.ignited {
         let heat = puddle.ignition_intensity.clamp(0.75, 4.0);
         // White-hot core, orange body, then the debris of the fire.
-        layers.push(layer(
-            puddle,
-            ParticleMotion::Flame,
-            Color::srgb(1.0, 0.92, 0.66),
-            16.0 * heat,
-            0.42,
-            0.08 + heat * 0.025,
-            0.9 + heat * 0.25,
-            5.0,
-            0.0,
-            0.7,
-        )
-        .fading_to(Color::srgb(1.0, 0.42, 0.06)));
-        layers.push(layer(
-            puddle,
-            ParticleMotion::Flame,
-            Color::srgb(1.0, 0.36, 0.05),
-            18.0 * heat,
-            0.75,
-            0.13 + heat * 0.04,
-            0.75 + heat * 0.2,
-            3.0,
-            0.05,
-            1.0,
-        )
-        .fading_to(Color::srgb(0.55, 0.05, 0.01)));
-        if heat >= 1.8 {
-            layers.push(layer(
+        layers.push(
+            layer(
                 puddle,
-                ParticleMotion::Spark,
-                Color::srgb(1.0, 0.78, 0.35),
-                9.0 * heat,
-                0.9,
-                0.016,
-                1.6 + heat * 0.3,
-                4.0,
+                ParticleMotion::Flame,
+                Color::srgb(1.0, 0.92, 0.66),
+                16.0 * heat,
+                0.42,
+                0.08 + heat * 0.025,
+                0.9 + heat * 0.25,
+                5.0,
+                0.0,
+                0.7,
+            )
+            .fading_to(Color::srgb(1.0, 0.42, 0.06)),
+        );
+        layers.push(
+            layer(
+                puddle,
+                ParticleMotion::Flame,
+                Color::srgb(1.0, 0.36, 0.05),
+                18.0 * heat,
+                0.75,
+                0.13 + heat * 0.04,
+                0.75 + heat * 0.2,
+                3.0,
                 0.05,
+                1.0,
+            )
+            .fading_to(Color::srgb(0.55, 0.05, 0.01)),
+        );
+        if heat >= 1.8 {
+            layers.push(
+                layer(
+                    puddle,
+                    ParticleMotion::Spark,
+                    Color::srgb(1.0, 0.78, 0.35),
+                    9.0 * heat,
+                    0.9,
+                    0.016,
+                    1.6 + heat * 0.3,
+                    4.0,
+                    0.05,
+                    0.8,
+                )
+                .fading_to(Color::srgb(1.0, 0.25, 0.04)),
+            );
+        }
+        layers.push(
+            layer(
+                puddle,
+                ParticleMotion::Wisp,
+                Color::srgb(0.20, 0.19, 0.18),
+                4.0 + heat * 2.0,
+                2.4,
+                0.12 + heat * 0.03,
+                0.55,
+                0.0,
+                0.6,
                 0.8,
             )
-            .fading_to(Color::srgb(1.0, 0.25, 0.04)));
-        }
-        layers.push(layer(
-            puddle,
-            ParticleMotion::Wisp,
-            Color::srgb(0.20, 0.19, 0.18),
-            4.0 + heat * 2.0,
-            2.4,
-            0.12 + heat * 0.03,
-            0.55,
-            0.0,
-            0.6,
-            0.8,
-        )
-        .fading_to(Color::srgb(0.42, 0.41, 0.40)));
+            .fading_to(Color::srgb(0.42, 0.41, 0.40)),
+        );
         layers.truncate(PUDDLE_LAYERS);
         return layers;
     }
@@ -720,7 +732,11 @@ fn puddle_layers(puddle: &ChemicalPuddle, db: &ChemDb) -> Vec<ParticleProfile> {
         layers.push(layer(
             puddle,
             ParticleMotion::Spark,
-            blend(Color::srgb(0.8, 0.12, 0.02), Color::srgb(1.0, 0.75, 0.3), glow),
+            blend(
+                Color::srgb(0.8, 0.12, 0.02),
+                Color::srgb(1.0, 0.75, 0.3),
+                glow,
+            ),
             3.0 + glow * 10.0,
             0.8,
             0.018,
@@ -770,7 +786,11 @@ fn puddle_layers(puddle: &ChemicalPuddle, db: &ChemDb) -> Vec<ParticleProfile> {
                     2.2,
                     0.035,
                     0.22,
-                    if motion == ParticleMotion::Orbit { 1.4 } else { 0.25 },
+                    if motion == ParticleMotion::Orbit {
+                        1.4
+                    } else {
+                        0.25
+                    },
                     0.6,
                     spread,
                 ));
@@ -1351,15 +1371,7 @@ fn burst(
         let velocity = direction * outward * rng.random_range(0.5..1.0)
             + Vec3::Y * upward * rng.random_range(0.6..1.2);
         spawn_particle(
-            commands,
-            assets,
-            &handles,
-            &profile,
-            position,
-            velocity,
-            gravity,
-            None,
-            &mut rng,
+            commands, assets, &handles, &profile, position, velocity, gravity, None, &mut rng,
         );
     }
 }
@@ -1610,22 +1622,31 @@ fn present_blasts(
         let at = cue.position;
         let k = cue.power.sqrt().clamp(0.4, 3.0);
         let reach = chem_sim::body::blast_radius(cue.power).clamp(0.5, 8.0);
-        let mut show = |profile: ParticleProfile, count: f32, outward: f32, upward: f32, gravity: f32| {
-            burst(
-                &mut commands,
-                &assets,
-                &mut materials,
-                at,
-                profile,
-                count.round().max(1.0) as usize,
-                outward,
-                upward,
-                gravity,
-            );
-        };
+        let mut show =
+            |profile: ParticleProfile, count: f32, outward: f32, upward: f32, gravity: f32| {
+                burst(
+                    &mut commands,
+                    &assets,
+                    &mut materials,
+                    at,
+                    profile,
+                    count.round().max(1.0) as usize,
+                    outward,
+                    upward,
+                    gravity,
+                );
+            };
         // Flash.
         show(
-            burst_profile(ParticleMotion::Spark, Color::WHITE, Color::srgb(1.0, 0.85, 0.5), 0.35 * k, 0.18, 6.0, 0.0),
+            burst_profile(
+                ParticleMotion::Spark,
+                Color::WHITE,
+                Color::srgb(1.0, 0.85, 0.5),
+                0.35 * k,
+                0.18,
+                6.0,
+                0.0,
+            ),
             2.0,
             0.0,
             0.0,
@@ -2035,7 +2056,10 @@ mod tests {
     fn every_sprite_is_a_soft_shape_not_a_square() {
         for sprite in Sprite::ALL {
             for (u, v) in [(-0.99, -0.99), (0.99, -0.99), (-0.99, 0.99), (0.99, 0.99)] {
-                assert!(sprite_alpha(sprite, u, v) < 0.05, "{sprite:?} fills its corner");
+                assert!(
+                    sprite_alpha(sprite, u, v) < 0.05,
+                    "{sprite:?} fills its corner"
+                );
             }
             let peak = (0..41)
                 .flat_map(|x| (0..41).map(move |y| (x as f32 / 20.0 - 1.0, y as f32 / 20.0 - 1.0)))

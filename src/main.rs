@@ -9,8 +9,8 @@ mod arc;
 mod asset_pack_format;
 mod audio;
 mod bent_guard;
-mod body;
 mod blob;
+mod body;
 mod botanist;
 /// Screenshot-capture dev tool: HUD hide + free camera. See its own doc
 /// comment for why this is safe to toggle mid-session.
@@ -19,8 +19,8 @@ mod changeling;
 mod character_animation;
 mod character_lab;
 mod chem_data;
-mod combat;
 mod chem_world;
+mod combat;
 mod containers;
 mod crew;
 mod crisis;
@@ -59,8 +59,8 @@ mod quack;
 mod radio;
 #[cfg(feature = "packed-assets")]
 mod release_assets;
-mod rogue_security;
 mod rogue_ai;
+mod rogue_security;
 mod saboteur;
 mod saves;
 mod security;
@@ -398,6 +398,9 @@ pub enum AppState {
     /// The pre-release notice, shown on every launch while
     /// `legal::PRE_RELEASE` is set.
     PreRelease,
+    /// Routes a newcomer's first launch into the solo core tutorial, after
+    /// the legal screens. Tutorial completion is optional. See `tutorial`.
+    FirstRunTraining,
     /// Picking how to play and which save. Skipped when the command line
     /// already said.
     MainMenu,

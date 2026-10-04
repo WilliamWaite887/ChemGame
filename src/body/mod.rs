@@ -252,11 +252,8 @@ fn request_apply_held(
     // controller action wheel exposes. `UseHand` is the mouse gesture. They
     // intentionally meet here, after the input layer has arbitrated ownership,
     // so either route produces exactly one gameplay request.
-    let apply = crate::local_input::take_action(
-        &mut input,
-        crate::local_input::Action::Apply,
-        false,
-    );
+    let apply =
+        crate::local_input::take_action(&mut input, crate::local_input::Action::Apply, false);
     if !use_hand && !apply {
         return;
     }
@@ -429,6 +426,15 @@ fn handle_apply_held(
                 continue;
             }
             let reading = ContainerKind::used_ph_paper(sample.solution.ph());
+            crate::interaction::observations::record(
+                &mut commands,
+                crate::interaction::observations::ActionCommitted::PaperTest {
+                    actor: player,
+                    strip: held_entity,
+                    sample: target,
+                    ph: sample.solution.ph(),
+                },
+            );
             if let Ok(mut strip) = containers.get_mut(held_entity) {
                 strip.kind = reading;
             }
@@ -816,6 +822,15 @@ fn handle_apply_held(
             && assessment.helpful
             && !assessment.illicit
             && !assessment.overdose;
+        crate::interaction::observations::record(
+            &mut commands,
+            crate::interaction::observations::ActionCommitted::Applied {
+                actor: player,
+                item: held_entity,
+                target: patient,
+                solution: snapshot.clone(),
+            },
+        );
         blood
             .0
             .receive(&mut dose, Route::Injected, &mut body.0, &db);
@@ -1640,6 +1655,68 @@ mod tests {
                 .total_volume(),
             Units::whole(10),
             "testing does not consume the sample"
+        );
+    }
+
+    #[test]
+    fn committed_paper_evidence_follows_authorized_use_and_rejects_distant_targets() {
+        use crate::interaction::observations::ActionCommitted;
+        let mut app = test_app();
+        app.add_message::<ActionCommitted>();
+        let (player, strip) = chemist_holding(&mut app, ContainerKind::PhPaper, "water", 0);
+        let sample = bench_beaker(&mut app, &[("water", 20)]);
+        app.world_mut()
+            .get_mut::<Transform>(sample)
+            .unwrap()
+            .translation = Vec3::new(10.0, 1.0, 0.0);
+        apply(&mut app, Some(sample));
+        assert!(app
+            .world()
+            .resource::<Messages<ActionCommitted>>()
+            .is_empty());
+        assert_eq!(
+            app.world().get::<Container>(strip).unwrap().kind,
+            ContainerKind::PhPaper
+        );
+        app.world_mut()
+            .get_mut::<Transform>(sample)
+            .unwrap()
+            .translation = Vec3::new(1.0, 1.0, 0.0);
+        apply(&mut app, Some(sample));
+        let event = app
+            .world_mut()
+            .resource_mut::<Messages<ActionCommitted>>()
+            .drain()
+            .next()
+            .unwrap();
+        assert!(
+            matches!(event,ActionCommitted::PaperTest {actor,strip:s,sample:c,ph} if actor == player && s == strip && c == sample && (ph-7.0).abs() < 0.01)
+        );
+    }
+
+    #[test]
+    fn committed_injection_contains_the_actual_syringe_patient_and_dose() {
+        use crate::interaction::observations::ActionCommitted;
+        let mut app = test_app();
+        app.add_message::<ActionCommitted>();
+        let (player, syringe) = chemist_holding(&mut app, ContainerKind::Syringe, "kelotane", 5);
+        let patient = app
+            .world_mut()
+            .spawn((
+                Body::default(),
+                Bloodstream::default(),
+                Transform::from_xyz(1.0, 1.0, 0.0),
+            ))
+            .id();
+        apply(&mut app, Some(patient));
+        let event = app
+            .world_mut()
+            .resource_mut::<Messages<ActionCommitted>>()
+            .drain()
+            .next()
+            .unwrap();
+        assert!(
+            matches!(event,ActionCommitted::Applied {actor,item,target,solution} if actor == player && item == syringe && target == patient && solution.total_volume() == Units::whole(5))
         );
     }
 

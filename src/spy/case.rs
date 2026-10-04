@@ -26,8 +26,8 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    spy_active, CartridgeCustody, OperativeCustody, Script, SpyDevice,
-    SpyOperative, SpyPhase, SpyState, TamperState, CrateState,
+    spy_active, CartridgeCustody, CrateState, OperativeCustody, Script, SpyDevice, SpyOperative,
+    SpyPhase, SpyState, TamperState,
 };
 use crate::arc::discovery::{crew_sighting, report, where_seen, SIGHT_METRES};
 use crate::arc::Campaign;
@@ -245,10 +245,7 @@ pub(super) fn update_case(
     // The clamp's pairing tag: read the moment it is cut.
     if op.tamper == TamperState::Cut && !op.case.clamp_read {
         op.case.clamp_read = true;
-        if matches!(
-            op.freight,
-            CrateState::Tagged | CrateState::Loaded
-        ) {
+        if matches!(op.freight, CrateState::Tagged | CrateState::Loaded) {
             radio.push(RadioEntry::new(RadioChannel::Lab, script.lines.clamp_tag.clone()).urgent());
         }
     }
@@ -379,11 +376,7 @@ pub(super) fn run_panel_check(
     crate::crew::send_on_errand(
         &mut commands,
         entity,
-        crate::crew::ErrandGoal::Point(Vec3::new(
-            panel.x,
-            crate::crew::BODY_OFFSET,
-            panel.z,
-        )),
+        crate::crew::ErrandGoal::Point(Vec3::new(panel.x, crate::crew::BODY_OFFSET, panel.z)),
     );
     commands.entity(entity).insert(PanelCheck);
     // If this look misses it, the next one comes round in the same time.
@@ -465,7 +458,10 @@ pub(super) fn open_cases(
         };
     }
     if op.phase == SpyPhase::Resolved {
-        for id in [cases.clamp.take(), cases.locker.take()].into_iter().flatten() {
+        for id in [cases.clamp.take(), cases.locker.take()]
+            .into_iter()
+            .flatten()
+        {
             let _ = incidents.resolve(id);
         }
         return;
@@ -489,7 +485,15 @@ pub(super) fn open_cases(
         let floor = Vec3::new(at.x, crate::crew::BODY_OFFSET, at.z);
         let severity = Normalized::new(0.5).expect("a literal in range");
         let id = incidents
-            .create(kind, JobDomain::Security, subject, None, floor, severity, time.elapsed_secs())
+            .create(
+                kind,
+                JobDomain::Security,
+                subject,
+                None,
+                floor,
+                severity,
+                time.elapsed_secs(),
+            )
             .ok()?;
         if let Some(created) = created.as_deref_mut() {
             created.write(crate::utility_ai::IncidentCreated {
@@ -528,10 +532,11 @@ pub(super) fn open_cases(
     let Ok(operative) = operatives.single() else {
         return;
     };
-    let named = [cases.clamp, cases.locker]
-        .into_iter()
-        .flatten()
-        .any(|id| incidents.get(id).is_some_and(|case| case.source == Some(operative)));
+    let named = [cases.clamp, cases.locker].into_iter().flatten().any(|id| {
+        incidents
+            .get(id)
+            .is_some_and(|case| case.source == Some(operative))
+    });
     if named && !op.exposed && op.custody == OperativeCustody::Free {
         op.exposed = true;
         radio.push(

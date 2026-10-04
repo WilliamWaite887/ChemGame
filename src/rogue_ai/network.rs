@@ -26,7 +26,12 @@ pub(super) fn eligible<'a>(progress: &AiProgress, script: &'a AiScript) -> Vec<&
         .fixtures
         .iter()
         .filter(|fixture| progress.fixture(&fixture.id).is_none())
-        .filter(|fixture| fixture.parent == CORE || progress.fixture(&fixture.parent).is_some_and(RogueFixture::live))
+        .filter(|fixture| {
+            fixture.parent == CORE
+                || progress
+                    .fixture(&fixture.parent)
+                    .is_some_and(RogueFixture::live)
+        })
         .map(|fixture| fixture.id.as_str())
         .collect()
 }
@@ -54,7 +59,11 @@ pub(super) fn seize(
             .unwrap_or(core);
         let mut options: Vec<(&str, f32)> = eligible(progress, script)
             .into_iter()
-            .filter_map(|id| spots.get(id).map(|at| (id, at.translation.distance(toward))))
+            .filter_map(|id| {
+                spots
+                    .get(id)
+                    .map(|at| (id, at.translation.distance(toward)))
+            })
             .collect();
         options.sort_by(|a, b| a.1.total_cmp(&b.1));
         let nearest = &options[..options.len().min(2)];
@@ -74,7 +83,11 @@ pub(super) fn descendants<'a>(script: &'a AiScript, spot: &str) -> Vec<&'a str> 
     let mut found: Vec<&str> = Vec::new();
     let mut frontier = vec![spot.to_string()];
     while let Some(parent) = frontier.pop() {
-        for child in script.fixtures.iter().filter(|fixture| fixture.parent == parent) {
+        for child in script
+            .fixtures
+            .iter()
+            .filter(|fixture| fixture.parent == parent)
+        {
             if !found.contains(&child.id.as_str()) {
                 found.push(&child.id);
                 frontier.push(child.id.clone());
@@ -87,7 +100,11 @@ pub(super) fn descendants<'a>(script: &'a AiScript, spot: &str) -> Vec<&'a str> 
 /// Pulls the handle on a seized fixture: it goes dark for good, and every
 /// seized fixture below it loses its link. Returns false if it was not live.
 pub(super) fn isolate(progress: &mut AiProgress, script: &AiScript, spot: &str) -> bool {
-    let Some(fixture) = progress.fixtures.iter_mut().find(|fixture| fixture.spot == spot) else {
+    let Some(fixture) = progress
+        .fixtures
+        .iter_mut()
+        .find(|fixture| fixture.spot == spot)
+    else {
         return false;
     };
     if !fixture.live() {

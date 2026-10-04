@@ -1,16 +1,14 @@
 //! Local, non-destructive inspection. Descriptions deliberately distinguish claims
 //! from measurements; this module never changes a solution or teaches a recipe.
+#[cfg(test)]
+use crate::containers::HeldBy;
 use crate::{
-    containers::{
-        active_hand_item, ActiveHand, Container, ContainerKind, InventorySlot,
-    },
+    containers::{active_hand_item, ActiveHand, Container, ContainerKind, InventorySlot},
     interaction::{Interactable, InteractionMode},
     labels::Label,
     player::LocalPlayer,
     AppState,
 };
-#[cfg(test)]
-use crate::containers::HeldBy;
 use bevy::{
     camera::{
         primitives::{Aabb, MeshAabb},
@@ -75,9 +73,9 @@ pub(crate) fn input(
     for (player, mut mode) in &mut players {
         if let InteractionMode::Inspecting { item, machine } = *mode {
             if inspect
-                || !inventory.get(item).is_ok_and(|(_, slot)| {
-                    slot.owner == player && slot.slot.is_hand()
-                })
+                || !inventory
+                    .get(item)
+                    .is_ok_and(|(_, slot)| slot.owner == player && slot.slot.is_hand())
             {
                 *mode = machine
                     .filter(|m| machines.get(*m).is_ok_and(|m| m.available_to(player)))
@@ -425,11 +423,14 @@ fn draw(
                         Node {
                             width: percent(50),
                             height: percent(100),
+                            flex_direction: FlexDirection::Column,
+                            min_height: px(0),
                             overflow: Overflow::scroll_y(),
                             ..default()
                         },
                         ScrollPosition::default(),
                         crate::ui::ScrollPane,
+                        crate::tutorial::GuidePanelHost,
                     ))
                     .with_children(|right| {
                         right.spawn((

@@ -22,9 +22,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::body::Body;
 use crate::chem_data::ChemDb;
-use crate::containers::{active_hand_item, ActiveHand, Container, ContainerKind, InventorySlot};
 #[cfg(test)]
 use crate::containers::HeldBy;
+use crate::containers::{active_hand_item, ActiveHand, Container, ContainerKind, InventorySlot};
 use crate::crew::{spawn_crew_member, Ambient, CrewDef, CrewMember, CrewRoute};
 use crate::interaction::{InteractRequested, Interactable};
 use crate::lab::{CrisisSpots, MapReady};
@@ -1674,7 +1674,9 @@ fn expose_identified_converts(
             cult,
             &mut radio,
             &name,
-            format!("Security's canvass points at {name}. Several witnesses saw them at the marks."),
+            format!(
+                "Security's canvass points at {name}. Several witnesses saw them at the marks."
+            ),
         );
     }
 }
@@ -1733,7 +1735,9 @@ fn post_bound_converts(
         }
         let Some(name) = ledger
             .active(crate::arc::AntagId::Cult, cult_id)
-            .filter(|(_, entry, rung)| *rung == crate::allegiance::Rung::Bound && entry.post.is_none())
+            .filter(|(_, entry, rung)| {
+                *rung == crate::allegiance::Rung::Bound && entry.post.is_none()
+            })
             .map(|(name, _, _)| name.clone())
             .find(|name| crew.iter().any(|member| member.name == *name))
         else {
@@ -1976,17 +1980,16 @@ fn bank_sacrament(db: &ChemDb, script: &CultScript, stage: usize, progress: &mut
     let Some(stage) = script.stages.get(stage) else {
         return;
     };
-    let illicit = db
-        .reagents
-        .id_of(&stage.reagent)
-        .is_some_and(|id| {
-            db.reagents
-                .get(id)
-                .categories
-                .contains(&chem_sim::Category::Illicit)
-        });
+    let illicit = db.reagents.id_of(&stage.reagent).is_some_and(|id| {
+        db.reagents
+            .get(id)
+            .categories
+            .contains(&chem_sim::Category::Illicit)
+    });
     if illicit {
-        progress.sacrament.push((stage.reagent.clone(), stage.amount));
+        progress
+            .sacrament
+            .push((stage.reagent.clone(), stage.amount));
     }
 }
 
@@ -2650,7 +2653,10 @@ mod tests {
         let mut invalid = chem_sim::Solution::unbounded();
         let _ = valid.add(tricordrazine, Units::whole(10));
         let _ = invalid.add(water, Units::whole(10));
-        assert_eq!(crate::orders::category_units(&db, &valid, cure), Units::whole(10));
+        assert_eq!(
+            crate::orders::category_units(&db, &valid, cure),
+            Units::whole(10)
+        );
         assert!(!crate::orders::category_units(&db, &invalid, cure).is_positive());
     }
 
@@ -3120,7 +3126,10 @@ mod tests {
         // Roll, then run the clock out.
         tick(app, 0.1);
         let remaining = app.world().resource::<CultProgress>().rite_remaining;
-        assert!(remaining > 0.0, "a congregation of two starts the rite clock");
+        assert!(
+            remaining > 0.0,
+            "a congregation of two starts the rite clock"
+        );
         tick(app, remaining + 0.1);
         assert!(app.world().get_resource::<RiteOpen>().is_some());
     }
@@ -3140,10 +3149,9 @@ mod tests {
         let mut app = rite_app();
         for name in ["Ada", "Bo", "Cy"] {
             let entity = resident(&mut app, name);
-            app.world_mut().entity_mut(entity).insert((
-                crate::body::Bloodstream::default(),
-                Body::default(),
-            ));
+            app.world_mut()
+                .entity_mut(entity)
+                .insert((crate::body::Bloodstream::default(), Body::default()));
             turn(&mut app, name, 0.3);
         }
         open_rite(&mut app);
@@ -3159,7 +3167,10 @@ mod tests {
         let gain = script().conversion.rite_gain;
         assert!((devotion(&app, "Ada") - (0.3 + gain)).abs() < 1e-4);
         assert!((devotion(&app, "Bo") - (0.3 + gain)).abs() < 1e-4);
-        assert!((devotion(&app, "Cy") - 0.3).abs() < 1e-4, "absent is absent");
+        assert!(
+            (devotion(&app, "Cy") - 0.3).abs() < 1e-4,
+            "absent is absent"
+        );
         assert_eq!(
             app.world().resource::<crate::arc::Campaign>().sole().plot,
             plot + script().conversion.rite_plot
@@ -3200,7 +3211,10 @@ mod tests {
                 .all(|(key, _)| key != "flash_powder"),
             "the finale component is not a sacrament"
         );
-        assert_eq!(progress.sacrament.first().map(|(key, _)| key.as_str()), Some("space_drugs"));
+        assert_eq!(
+            progress.sacrament.first().map(|(key, _)| key.as_str()),
+            Some("space_drugs")
+        );
 
         let mut app = rite_app();
         app.world_mut().resource_mut::<CultProgress>().sacrament =
@@ -3208,10 +3222,9 @@ mod tests {
         let mut bodies = Vec::new();
         for name in ["Ada", "Bo"] {
             let entity = resident(&mut app, name);
-            app.world_mut().entity_mut(entity).insert((
-                crate::body::Bloodstream::default(),
-                Body::default(),
-            ));
+            app.world_mut()
+                .entity_mut(entity)
+                .insert((crate::body::Bloodstream::default(), Body::default()));
             bodies.push(entity);
             turn(&mut app, name, 0.3);
         }
@@ -3270,7 +3283,9 @@ mod tests {
         turn(&mut app, "Miner Sato", 0.95);
         app.update();
         assert!(app.world().get_entity(guard).is_err(), "relieved");
-        let ledger = app.world().resource::<crate::allegiance::AllegianceLedger>();
+        let ledger = app
+            .world()
+            .resource::<crate::allegiance::AllegianceLedger>();
         assert_eq!(ledger.get("Miner Sato").unwrap().post, Some(post));
         assert_eq!(
             app.world()
@@ -3350,7 +3365,10 @@ mod tests {
             .unwrap()
             .post = Some(post);
         app.update();
-        assert!(app.world().get::<crate::combat::Pursuit>(sato).is_none(), "nobody near");
+        assert!(
+            app.world().get::<crate::combat::Pursuit>(sato).is_none(),
+            "nobody near"
+        );
 
         app.world_mut().spawn((
             Chemist {
@@ -3447,7 +3465,13 @@ mod tests {
                 members: 10,
                 bound: 10,
             };
-            ledger.nudge("Steward Amari", crate::arc::AntagId::Cult, campaign, 0.3, caps);
+            ledger.nudge(
+                "Steward Amari",
+                crate::arc::AntagId::Cult,
+                campaign,
+                0.3,
+                caps,
+            );
             ledger.nudge("Miner Sato", crate::arc::AntagId::Cult, campaign, 0.7, caps);
         }
         app.world_mut()
@@ -3465,7 +3489,9 @@ mod tests {
             });
         app.update();
 
-        let ledger = app.world().resource::<crate::allegiance::AllegianceLedger>();
+        let ledger = app
+            .world()
+            .resource::<crate::allegiance::AllegianceLedger>();
         assert!(ledger.get("Miner Sato").unwrap().exposed);
         assert!(!ledger.get("Steward Amari").unwrap().exposed);
         assert_eq!(

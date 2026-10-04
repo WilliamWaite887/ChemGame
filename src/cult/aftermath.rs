@@ -71,7 +71,9 @@ pub struct CultAftermath {
 impl CultAftermath {
     /// Sites physically on the station and not yet cleaned.
     pub fn visible(&self) -> impl Iterator<Item = &ResidueRecord> {
-        self.sites.iter().filter(|site| site.placed && !site.cleared)
+        self.sites
+            .iter()
+            .filter(|site| site.placed && !site.cleared)
     }
 
     pub fn pending(&self) -> usize {
@@ -156,9 +158,7 @@ impl CultAftermath {
             .stages
             .iter()
             .enumerate()
-            .take_while(|(index, _)| {
-                script.guard_ward_index(*index) < campaign.objectives.len()
-            })
+            .take_while(|(index, _)| script.guard_ward_index(*index) < campaign.objectives.len())
             .count();
         for site in &script.defacements {
             if site.wave > self.introduced_wave && site.wave <= wave {
@@ -279,9 +279,11 @@ fn update_state(
     });
     if hands {
         for record in &mut next.sites {
-            let fresh = !campaign.cult_aftermath.sites.iter().any(|old| {
-                old.site.spot == record.site.spot && old.owner == record.owner
-            });
+            let fresh = !campaign
+                .cult_aftermath
+                .sites
+                .iter()
+                .any(|old| old.site.spot == record.site.spot && old.owner == record.owner);
             if fresh && !record.spent {
                 record.placed = false;
             }
@@ -377,9 +379,11 @@ pub(crate) fn reconcile_entities(
 ) {
     let Some(campaign) = campaign else { return };
     for (entity, residue) in &existing {
-        if !campaign.cult_aftermath.visible().any(|record| {
-            record.site.spot == residue.spot && record.owner == residue.owner
-        }) {
+        if !campaign
+            .cult_aftermath
+            .visible()
+            .any(|record| record.site.spot == residue.spot && record.owner == residue.owner)
+        {
             commands.entity(entity).despawn();
         }
     }
@@ -464,9 +468,9 @@ pub(crate) fn clean_residue(
             continue;
         };
         let record = &campaign.cult_aftermath.sites[index];
-        let held = containers.iter_mut().find(|(_, slot)| {
-            slot.owner == player && slot.slot == CarrySlot::Hand(active.0)
-        });
+        let held = containers
+            .iter_mut()
+            .find(|(_, slot)| slot.owner == player && slot.slot == CarrySlot::Hand(active.0));
         if record.spent && record.site.cleanup == Cleanup::Dismantle {
             if held.is_some() {
                 radio.push(RadioEntry::new(

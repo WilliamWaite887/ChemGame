@@ -46,12 +46,16 @@ impl WheelKind {
     }
     fn hint(self) -> &'static str {
         match self {
-            Self::Actions => "Choose an action
+            Self::Actions => {
+                "Choose an action
 Confirm to use
-Back to close",
+Back to close"
+            }
             Self::Menus => "Release to choose",
-            Self::Pack => "Release to swap
-with your hand",
+            Self::Pack => {
+                "Release to swap
+with your hand"
+            }
         }
     }
 }
@@ -139,8 +143,8 @@ fn wheel_input(
         }
         if let Some(hold) = wheel.hold {
             if frame.mouse_displacement != Vec2::ZERO {
-                wheel.pointer = (wheel.pointer + frame.mouse_displacement)
-                    .clamp_length_max(POINTER_RADIUS);
+                wheel.pointer =
+                    (wheel.pointer + frame.mouse_displacement).clamp_length_max(POINTER_RADIUS);
                 wheel.aimed = wheel.pointer.length() > DEAD_ZONE;
                 if wheel.aimed {
                     wheel.selected = sector(wheel.pointer, entries.len());
@@ -251,14 +255,21 @@ fn draw_wheel(
                             Some(slot.owner) == owner
                                 && slot.slot == crate::containers::CarrySlot::Pack(cell)
                         })
-                        .map_or("empty".to_string(), |(_, container, interactable, label)| {
-                            crate::ui::carried_item_name(container, interactable, label)
-                        });
+                        .map_or(
+                            "empty".to_string(),
+                            |(_, container, interactable, label)| {
+                                crate::ui::carried_item_name(container, interactable, label)
+                            },
+                        );
                     format!("{}  {name}", cell + 1)
                 })
                 .collect()
         }
-        _ => kind.entries().iter().map(|(_, name)| name.to_string()).collect(),
+        _ => kind
+            .entries()
+            .iter()
+            .map(|(_, name)| name.to_string())
+            .collect(),
     };
     commands
         .spawn((
@@ -274,7 +285,12 @@ fn draw_wheel(
                 ..default()
             },
             // A hold wheel is a glance mid-walk: keep the room visible.
-            BackgroundColor(Color::srgba(0.01, 0.02, 0.03, if hold { 0.35 } else { 0.85 })),
+            BackgroundColor(Color::srgba(
+                0.01,
+                0.02,
+                0.03,
+                if hold { 0.35 } else { 0.85 },
+            )),
         ))
         .with_children(|root| {
             root.spawn(Node {
@@ -428,7 +444,11 @@ mod tests {
         app.update();
         let frame = app.world().resource::<LocalInputFrame>();
         assert_eq!(frame.movement, Vec2::Y, "the chemist keeps walking");
-        assert_eq!(frame.mouse_displacement, Vec2::ZERO, "the camera does not turn");
+        assert_eq!(
+            frame.mouse_displacement,
+            Vec2::ZERO,
+            "the camera does not turn"
+        );
         let wheel = app.world().resource::<ActionWheelState>();
         assert!(wheel.aimed && wheel.selected == 1);
         aim_and_release(&mut app, Action::PackWheel, Vec2::ZERO);

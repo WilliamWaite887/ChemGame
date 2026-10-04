@@ -1766,7 +1766,11 @@ fn flagship_compounds_expose_their_new_systemic_profiles() {
     let thermite = data.reagents.get(data.reagent("thermite"));
     assert!(thermite.world_effects.is_empty());
     assert_eq!(
-        thermite.material.fuel.as_ref().map(|fuel| fuel.product.as_str()),
+        thermite
+            .material
+            .fuel
+            .as_ref()
+            .map(|fuel| fuel.product.as_str()),
         Some("slag")
     );
     assert!(data
@@ -1911,11 +1915,12 @@ fn every_new_field_round_trips_through_ron() {
 fn every_pyrotechnic_and_utility_reagent_does_something_to_the_world() {
     let data = real();
     for reagent in data.reagents.iter() {
-        if !reagent
-            .categories
-            .iter()
-            .any(|c| matches!(c, chem_sim::Category::Pyrotechnics | chem_sim::Category::Utility))
-        {
+        if !reagent.categories.iter().any(|c| {
+            matches!(
+                c,
+                chem_sim::Category::Pyrotechnics | chem_sim::Category::Utility
+            )
+        }) {
             continue;
         }
         assert!(

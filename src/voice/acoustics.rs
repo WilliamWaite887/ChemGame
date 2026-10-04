@@ -91,9 +91,9 @@ pub fn compute_audibility(
         return None;
     }
 
-    let blocked = occluders
-        .iter()
-        .any(|&(center, half_extents)| authority_segment_blocked(speaker, listener, center, half_extents));
+    let blocked = occluders.iter().any(|&(center, half_extents)| {
+        authority_segment_blocked(speaker, listener, center, half_extents)
+    });
     if !blocked {
         return Some(Audibility {
             emitter: speaker,
@@ -191,7 +191,10 @@ mod tests {
     fn beyond_proximity_range_nothing_is_sent_at_all() {
         let far = Vec3::new(PROXIMITY_RANGE + 1.0, 0.0, 0.0);
         let result = compute_audibility(Vec3::ZERO, far, &[], None, ALWAYS_OPEN);
-        assert!(result.is_none(), "out of range must not be sent, not just quiet");
+        assert!(
+            result.is_none(),
+            "out of range must not be sent, not just quiet"
+        );
     }
 
     #[test]
@@ -216,8 +219,9 @@ mod tests {
         let speaker = Vec3::new(-2.0, 1.0, 0.0);
         let listener = Vec3::new(2.0, 1.0, 0.0);
         let bench_out_of_the_way = vec![(Vec3::new(10.0, 1.0, 10.0), Vec3::new(1.0, 1.0, 1.0))];
-        let audibility = compute_audibility(speaker, listener, &bench_out_of_the_way, None, ALWAYS_OPEN)
-            .expect("the bench is nowhere near the line between them");
+        let audibility =
+            compute_audibility(speaker, listener, &bench_out_of_the_way, None, ALWAYS_OPEN)
+                .expect("the bench is nowhere near the line between them");
         assert_eq!(audibility.muffle, 0.0);
     }
 
@@ -238,9 +242,14 @@ mod tests {
         let listener = Vec3::new(2.0, 0.0, 0.0);
         let occluders = wall_across_the_doorway();
 
-        let audibility = compute_audibility(speaker, listener, &occluders, Some(&nav), ALWAYS_CLOSED)
-            .expect("a closed door is muffled, never absent — the Bounds::EMPTY trap this guards");
-        assert!(audibility.muffle > 0.0, "a closed door must muffle something");
+        let audibility =
+            compute_audibility(speaker, listener, &occluders, Some(&nav), ALWAYS_CLOSED).expect(
+                "a closed door is muffled, never absent — the Bounds::EMPTY trap this guards",
+            );
+        assert!(
+            audibility.muffle > 0.0,
+            "a closed door must muffle something"
+        );
         assert!(
             audibility.muffle < MAX_MUFFLE + f32::EPSILON,
             "muffle must stay short of total silence"
@@ -305,25 +314,50 @@ mod tests {
         // position, the doorway nearest the listener, not `bridge_1`'s.
         let mut areas = WalkableAreas::default();
         areas.push(
-            Bounds { min_x: -6.0, max_x: 0.0, min_z: -3.0, max_z: 3.0 },
+            Bounds {
+                min_x: -6.0,
+                max_x: 0.0,
+                min_z: -3.0,
+                max_z: 3.0,
+            },
             Some("a".to_string()),
         );
         areas.push_with_bridge(
-            Bounds { min_x: -1.0, max_x: 1.0, min_z: -1.0, max_z: 1.0 },
+            Bounds {
+                min_x: -1.0,
+                max_x: 1.0,
+                min_z: -1.0,
+                max_z: 1.0,
+            },
             None,
             Some("door_1".to_string()),
         );
         areas.push(
-            Bounds { min_x: 0.0, max_x: 8.0, min_z: -3.0, max_z: 3.0 },
+            Bounds {
+                min_x: 0.0,
+                max_x: 8.0,
+                min_z: -3.0,
+                max_z: 3.0,
+            },
             Some("b".to_string()),
         );
         areas.push_with_bridge(
-            Bounds { min_x: 6.0, max_x: 8.0, min_z: -1.0, max_z: 1.0 },
+            Bounds {
+                min_x: 6.0,
+                max_x: 8.0,
+                min_z: -1.0,
+                max_z: 1.0,
+            },
             None,
             Some("door_2".to_string()),
         );
         areas.push(
-            Bounds { min_x: 7.0, max_x: 13.0, min_z: -3.0, max_z: 3.0 },
+            Bounds {
+                min_x: 7.0,
+                max_x: 13.0,
+                min_z: -3.0,
+                max_z: 3.0,
+            },
             Some("c".to_string()),
         );
         let nav = NavGraph::build(&areas, NAV_RADIUS);
@@ -337,7 +371,10 @@ mod tests {
         let audibility = compute_audibility(speaker, listener, &occluders, Some(&nav), ALWAYS_OPEN)
             .expect("a -> b -> c is a real route");
         assert!(
-            audibility.emitter.distance(Vec3::new(7.0, audibility.emitter.y, 0.0)) < 1.5,
+            audibility
+                .emitter
+                .distance(Vec3::new(7.0, audibility.emitter.y, 0.0))
+                < 1.5,
             "expected the second doorway (~x=7), got {:?}",
             audibility.emitter
         );

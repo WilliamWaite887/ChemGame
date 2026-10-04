@@ -104,13 +104,21 @@ pub(super) fn intake(
         let mut lines: Vec<String> = Vec::new();
         let hostile = arc_live && progress.hostile();
         if !hostile {
-            lines.push(deliver_request(script, db, &dose, &mut station, &mut progress, arc_live));
+            lines.push(deliver_request(
+                script,
+                db,
+                &dose,
+                &mut station,
+                &mut progress,
+                arc_live,
+            ));
         } else {
             if let Some(line) = deliver_bargain(script, db, &dose, &mut progress) {
                 lines.push(line);
             }
             if progress.access == Access::None
-                && units_of(db, &dose, &script.purge.force_reagent) >= script.purge.force_units as f32
+                && units_of(db, &dose, &script.purge.force_reagent)
+                    >= script.purge.force_units as f32
             {
                 progress.access = Access::Forced;
                 // It knows. Everything it still holds charges at once.
@@ -212,12 +220,17 @@ fn deliver_bargain(
     progress.sync_left = (progress.sync_left - script.bargain_sync_cost).max(0.0);
     let department = format!("{:?}", bargain.department);
     if bargain.honest {
-        progress.ceasefires.retain(|c| c.department != bargain.department);
+        progress
+            .ceasefires
+            .retain(|c| c.department != bargain.department);
         progress.ceasefires.push(Ceasefire {
             department: bargain.department,
             left: script.ceasefire_seconds,
         });
-        Some(fill(&script.lines.bargain_kept, &[("department", &department)]))
+        Some(fill(
+            &script.lines.bargain_kept,
+            &[("department", &department)],
+        ))
     } else {
         Some(script.lines.bargain_broken.clone())
     }
@@ -264,8 +277,11 @@ pub(super) fn pulses(
         if progress.purge.counter == Countermeasure::Shield {
             progress.purge.counter = Countermeasure::None;
             radio.push(
-                ops_line(&script, "The coupling's charge collapses. The purge channel reopens.")
-                    .silent(),
+                ops_line(
+                    &script,
+                    "The coupling's charge collapses. The purge channel reopens.",
+                )
+                .silent(),
             );
         }
     }
@@ -298,14 +314,21 @@ pub(super) fn tick(
     let holder = progress.purge.holder.and_then(|holder| {
         let (at, body, chemist) = bodies.get(holder).ok()?;
         (!body.0.collapsed
-            && crate::interaction::authority_target_in_reach(at.translation, core, crate::interaction::REACH))
+            && crate::interaction::authority_target_in_reach(
+                at.translation,
+                core,
+                crate::interaction::REACH,
+            ))
         .then_some(chemist.client)
     });
     if holder.is_none() {
         progress.purge.holder = None;
     }
     let mut changed = false;
-    if progress.purge.counter == Countermeasure::None && holder.is_some() && progress.purge.stage < 3 {
+    if progress.purge.counter == Countermeasure::None
+        && holder.is_some()
+        && progress.purge.stage < 3
+    {
         progress.purge.hold += dt;
         if progress.purge.hold >= script.purge.hold_seconds {
             progress.purge.hold = 0.0;
@@ -336,7 +359,10 @@ pub(super) fn tick(
                 if body.0.collapsed || flat.length() > attacks::HEAT_RADIUS {
                     continue;
                 }
-                body.0.apply(chem_sim::Damage::of(chem_sim::DamageKind::Burn, Units::whole(10)));
+                body.0.apply(chem_sim::Damage::of(
+                    chem_sim::DamageKind::Burn,
+                    Units::whole(10),
+                ));
                 felt.write(ToClients {
                     targets: SendTargets::Single(chemist.client),
                     message: HazardFelt {
@@ -353,10 +379,13 @@ pub(super) fn tick(
     if let Some(client) = holder {
         if changed || *refresh <= 0.0 {
             *refresh = 1.0;
-            if let Some((entity, device)) = devices.iter().find(|(_, d)| d.role == DeviceRole::Core) {
+            if let Some((entity, device)) = devices.iter().find(|(_, d)| d.role == DeviceRole::Core)
+            {
                 replies.write(ToClients {
                     targets: SendTargets::Single(client),
-                    message: super::console::view(&world, &progress, &station, entity, device, None),
+                    message: super::console::view(
+                        &world, &progress, &station, entity, device, None,
+                    ),
                 });
             }
         }
@@ -407,7 +436,10 @@ pub(super) fn request_authorization(
         return;
     }
     let Some(reagent) = db.reagents.id_of(&step.reagent) else {
-        warn!("rogue AI authorization names unknown reagent '{}'", step.reagent);
+        warn!(
+            "rogue AI authorization names unknown reagent '{}'",
+            step.reagent
+        );
         progress.authorization_in = Some(script.authorization_retry_seconds);
         return;
     };
@@ -451,7 +483,10 @@ pub(super) fn request_authorization(
         ),
         // Step 0 of the AI's arc entry is a bookkeeping slot: the arc spine
         // accepts it once and emits `CounterSupportApplied`.
-        CounterOrder { campaign: id, step: 0 },
+        CounterOrder {
+            campaign: id,
+            step: 0,
+        },
         crate::interaction::Interactable::new("Waiting to speak"),
     ));
     // If this one walks away unfilled, ask again later.

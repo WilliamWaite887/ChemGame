@@ -34,11 +34,11 @@ use bevy::prelude::*;
 use serde::Deserialize;
 
 use crate::antagonist::UnderworldStanding;
-use crate::crew::CrewMember;
 use crate::chem_data::ChemDb;
+use crate::crew::CrewMember;
 use crate::orders::{OrderResolved, Outcome, RetainsDelivery, Shift};
-use crate::threat;
 use crate::radio::{channel_for, RadioEntry, RadioLog};
+use crate::threat;
 use crate::utility_ai::{
     CovertGoal, CustodyState, DealResponse, IllicitCustody, IllicitRequest, IllicitStock,
     PlayerBenefit, PrivateGoal,
@@ -262,7 +262,10 @@ impl Plugin for BotanistPlugin {
             .expect("the botanist's final ask must promise a concrete player benefit");
         app.insert_resource(Script(script))
             .init_resource::<BotanistProgress>()
-            .add_systems(OnEnter(AppState::Playing), (reset_botanist_thread, arm_spawner))
+            .add_systems(
+                OnEnter(AppState::Playing),
+                (reset_botanist_thread, arm_spawner),
+            )
             .add_systems(
                 Update,
                 (

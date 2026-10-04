@@ -271,13 +271,8 @@ impl CrewPosts {
     }
 
     pub fn set_work_facing(&mut self, occupant: String, at: Vec3, marker: Quat) {
-        self.work_facings.insert(
-            occupant,
-            Post {
-                at,
-                facing: marker,
-            },
-        );
+        self.work_facings
+            .insert(occupant, Post { at, facing: marker });
     }
 
     pub fn work_facing(&self, occupant: &str, at: Vec3) -> Option<Quat> {
@@ -1407,7 +1402,8 @@ pub(crate) fn handle_crew_collapse(
         // point — an assault that stops short of unconsciousness used to reach
         // nobody.
         let down = body.0.collapsed
-            || (utility_agent && (chemically_incapacitated || wants_medical_attention(body, blood)));
+            || (utility_agent
+                && (chemically_incapacitated || wants_medical_attention(body, blood)));
         if !down {
             // Only forget the report once they are genuinely better, not the
             // instant they fall under the trigger. The two thresholds form a
@@ -1542,7 +1538,9 @@ pub(crate) fn handle_crew_collapse(
                 }
             }
         }
-        commands.entity(entity).insert(CrewCollapseReported { fell });
+        commands
+            .entity(entity)
+            .insert(CrewCollapseReported { fell });
         if hostile {
             continue;
         }
@@ -1582,9 +1580,15 @@ fn announce_casualty(
 /// down while still throwing punches.
 fn casualty_call(name: &str, room: Option<&str>, fell: bool) -> RadioEntry {
     let text = if fell {
-        format!("{name} just went down {}. Get them out of there.", in_room(room))
+        format!(
+            "{name} just went down {}. Get them out of there.",
+            in_room(room)
+        )
     } else {
-        format!("{name} is hurt {}. Someone needs to look at them.", in_room(room))
+        format!(
+            "{name} is hurt {}. Someone needs to look at them.",
+            in_room(room)
+        )
     };
     RadioEntry::new(crate::radio::RadioChannel::Medical, text)
         .speaker("Nurse Okonkwo")
@@ -1618,7 +1622,9 @@ fn announce_found_casualties(
         let Ok((member, body, blood)) = unannounced.get(report.subject) else {
             continue;
         };
-        commands.entity(report.subject).remove::<UnannouncedCasualty>();
+        commands
+            .entity(report.subject)
+            .remove::<UnannouncedCasualty>();
         let room = areas.as_deref().and_then(|areas| areas.room_at(report.at));
         let fell = body.0.collapsed || blood.is_some_and(|blood| blood.0.incapacitated());
         announce_casualty(&mut shift, &mut radio, &member.name, room, fell);
@@ -5822,7 +5828,11 @@ mod tests {
 
         hit(&mut app, 70);
         assert_eq!(calls(&app).len(), 2, "the fall itself is still called in");
-        assert!(calls(&app)[1].contains("just went down"), "{:?}", calls(&app));
+        assert!(
+            calls(&app)[1].contains("just went down"),
+            "{:?}",
+            calls(&app)
+        );
         assert_eq!(
             app.world()
                 .resource::<Shift>()
@@ -5948,12 +5958,7 @@ mod tests {
         // Dip just under the trigger and back over it, the way a body healing
         // and taking another splash actually behaves.
         for damage in [28, 33, 27, 34] {
-            app.world_mut()
-                .get_mut::<Body>(crew)
-                .unwrap()
-                .0
-                .damage
-                .burn = Units::whole(damage);
+            app.world_mut().get_mut::<Body>(crew).unwrap().0.damage.burn = Units::whole(damage);
             app.update();
         }
 

@@ -1779,10 +1779,24 @@ mod tests {
         app.update();
 
         let at = |entity| app.world().get::<Transform>(entity).unwrap().translation;
-        assert!(at(near).x > 1.5, "thrown away from the blast, to {}", at(near));
-        assert!(app.world().get::<Bloodstream>(near).unwrap().0.knocked_down());
+        assert!(
+            at(near).x > 1.5,
+            "thrown away from the blast, to {}",
+            at(near)
+        );
+        assert!(app
+            .world()
+            .get::<Bloodstream>(near)
+            .unwrap()
+            .0
+            .knocked_down());
         assert_eq!(at(clear), Vec3::new(20.0, 0.0, 0.0));
-        assert!(!app.world().get::<Bloodstream>(clear).unwrap().0.knocked_down());
+        assert!(!app
+            .world()
+            .get::<Bloodstream>(clear)
+            .unwrap()
+            .0
+            .knocked_down());
 
         let oil = app.world().resource::<ChemDb>().reagent("oil");
         let splats: Vec<_> = app

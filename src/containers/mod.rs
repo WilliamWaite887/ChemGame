@@ -1757,7 +1757,9 @@ mod tests {
         for &slot in items {
             app.world_mut().spawn(InventorySlot { owner: me, slot });
         }
-        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(key);
         app.update();
         app.world_mut()
             .resource_mut::<Messages<MoveItemRequested>>()

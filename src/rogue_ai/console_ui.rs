@@ -10,7 +10,16 @@ use crate::player::LocalPlayer;
 use crate::AppState;
 
 #[derive(Resource, Default)]
-struct View(Option<AiConsoleOpened>);
+pub(crate) struct View(pub(crate) Option<AiConsoleOpened>);
+
+/// The panel the local player actually opened, rather than a menu visit.
+pub(crate) fn visible_terminal(world: &World) -> Option<Entity> {
+    world
+        .get_resource::<View>()?
+        .0
+        .as_ref()
+        .map(|view| view.target)
+}
 #[derive(Component)]
 struct Panel;
 #[derive(Component)]
@@ -99,7 +108,10 @@ fn draw(
         return;
     };
     if *mode == InteractionMode::AiConsole
-        && view.0.as_ref().is_none_or(|v| targets.get(v.target).is_err())
+        && view
+            .0
+            .as_ref()
+            .is_none_or(|v| targets.get(v.target).is_err())
     {
         *mode = InteractionMode::Roaming;
     }
@@ -136,6 +148,7 @@ fn draw(
         ))
         .with_children(|root| {
             root.spawn((
+                crate::tutorial::GuidePanelHost,
                 Node {
                     width: percent(88),
                     max_width: px(820),

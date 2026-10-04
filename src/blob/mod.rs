@@ -12,7 +12,7 @@ use crate::arc::{AntagId, ArcOutcome, Campaign, CampaignId};
 use crate::audio::{EmitWorldSfx, Sfx};
 use crate::body::{ApplyHeldRequested, Body};
 use crate::chem_data::ChemDb;
-use crate::containers::{Container, ContainerKind, InventorySlot, item_in_hand};
+use crate::containers::{item_in_hand, Container, ContainerKind, InventorySlot};
 use crate::door::Door;
 use crate::hazards::{HazardFelt, HazardKind};
 use crate::interaction::{InteractRequested, Interactable};
@@ -1168,7 +1168,7 @@ fn report_sightings(
     solids: Query<(&Transform, &Solid)>,
     mut clock: Local<f32>,
 ) {
-    use crate::arc::discovery::{SIGHT_METRES, crew_sighting, report, where_seen};
+    use crate::arc::discovery::{crew_sighting, report, where_seen, SIGHT_METRES};
     *clock += time.delta_secs();
     if *clock < SIGHTING_SECONDS || blob_arc(&campaign).is_none_or(|arc| arc.outcome.is_some()) {
         return;
@@ -2938,11 +2938,10 @@ mod tests {
             SiteStage::Withering { .. } | SiteStage::Spent | SiteStage::Dormant
         )));
         run.tick(&script, script.wither_seconds);
-        assert!(
-            run.sites
-                .iter()
-                .all(|site| matches!(site.stage, SiteStage::Spent | SiteStage::Dormant))
-        );
+        assert!(run
+            .sites
+            .iter()
+            .all(|site| matches!(site.stage, SiteStage::Spent | SiteStage::Dormant)));
     }
 
     #[test]
@@ -3210,15 +3209,14 @@ mod tests {
                 .is_positive(),
             "full coverage hurts whoever works beside it"
         );
-        assert!(
-            !app.world()
-                .get::<Body>(far)
-                .unwrap()
-                .0
-                .damage
-                .toxin
-                .is_positive()
-        );
+        assert!(!app
+            .world()
+            .get::<Body>(far)
+            .unwrap()
+            .0
+            .damage
+            .toxin
+            .is_positive());
     }
 
     /// Wall and ceiling markers sit metres above the floor. A worker on the

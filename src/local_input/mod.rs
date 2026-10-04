@@ -484,7 +484,8 @@ fn sample(
     // A held wheel is a glance, not a stop: the chemist keeps walking while
     // choosing. The mouse goes to the wheel's pointer instead of the camera -
     // `wheel::wheel_input` takes it before anything turns the view.
-    let walking = context == Context::Roaming || (context == Context::Wheel && wheel.follows_mouse());
+    let walking =
+        context == Context::Roaming || (context == Context::Wheel && wheel.follows_mouse());
     frame.movement = if walking {
         keyboard_movement(&keys, bind).clamp_length_max(1.0)
             + if context == Context::Roaming {

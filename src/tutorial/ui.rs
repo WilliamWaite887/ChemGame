@@ -36,15 +36,36 @@ pub(super) fn install(app: &mut App) {
             clicks.run_if(in_state(AppState::Playing).or_else(in_state(AppState::MainMenu))),
         )
         .add_systems(
-            Update,
-            hud.run_if(in_state(AppState::Playing))
+            PostUpdate,
+            hud.after(super::task::refresh)
+                .before(bevy::ui::UiSystems::Layout)
+                .run_if(in_state(AppState::Playing))
                 .run_if(crate::session::training_session),
+        )
+        .add_systems(
+            PostUpdate,
+            super::task::sync_panels
+                .after(super::task::refresh)
+                .before(bevy::ui::UiSystems::Layout)
+                .run_if(crate::session::training_session)
+                .run_if(in_state(AppState::Playing)),
+        )
+        .add_systems(
+            PostUpdate,
+            super::task::refresh
+                .after(super::advance)
+                .before(bevy::ui::UiSystems::Layout)
+                .run_if(crate::session::training_session)
+                .run_if(in_state(AppState::Playing)),
         )
         .add_systems(
             PostUpdate,
             super::guidance::draw
                 .after(bevy::transform::TransformSystems::Propagate)
                 .after(super::advance)
+                .after(super::task::refresh)
+                .after(bevy::ui::UiSystems::Layout)
+                .after(crate::speech::BubblePlacement)
                 .run_if(in_state(AppState::Playing))
                 .run_if(crate::session::training_session),
         );
@@ -279,11 +300,11 @@ fn clicks(world: &mut World) {
                 }
             }
             Action::Leave => {
-                world
-                    .resource_mut::<NextState<AppState>>()
-                    .set(AppState::MainMenu);
+                super::first_run::leave(world);
             }
             Action::Career => {
+                world.remove_resource::<super::first_run::FirstRunSession>();
+                world.remove_resource::<super::first_run::DeferredJoin>();
                 world.insert_resource(StartCareer);
                 world
                     .resource_mut::<NextState<AppState>>()
@@ -291,7 +312,10 @@ fn clicks(world: &mut World) {
             }
             Action::Clean => {
                 let ids: Vec<_> = world
-                    .query_filtered::<Entity, With<crate::chem_world::ChemicalPuddle>>()
+                    .query_filtered::<Entity, Or<(
+                        With<crate::chem_world::ChemicalPuddle>,
+                        With<crate::utility_ai::janitor::FloorResidue>,
+                    )>>()
                     .iter(world)
                     .collect();
                 for id in ids {
@@ -299,7 +323,7 @@ fn clicks(world: &mut World) {
                 }
                 if let Some(mut r) = world.get_resource_mut::<Runner>() {
                     if r.evidence.has(Goal::Residue) {
-                        r.evidence.set(Goal::Clean);
+                        r.evidence.clean_requested = true;
                     }
                     r.revision += 1;
                 }
@@ -307,6 +331,8 @@ fn clicks(world: &mut World) {
         }
     }
 }
+#[derive(Component)]
+struct HudStage(String, usize);
 #[derive(Resource)]
 pub(crate) struct ShowLessons;
 
@@ -320,14 +346,35 @@ fn hud(
     paused: Res<Paused>,
     screen: Res<PauseScreen>,
     book: Res<crate::textbook::Textbook>,
-    players: Query<(&crate::body::Body, &crate::body::Bloodstream), With<LocalPlayer>>,
-    roots: Query<Entity, With<HudRoot>>,
-    mut previous: Local<Option<(u64, bool, bool, PauseScreen)>>,
+    first_run: Option<Res<super::first_run::FirstRunSession>>,
+    deferred_join: Option<Res<super::first_run::DeferredJoin>>,
+    view: Res<TrainingTaskView>,
+    players: Query<
+        (
+            &crate::body::Body,
+            &crate::body::Bloodstream,
+            &InteractionMode,
+        ),
+        With<LocalPlayer>,
+    >,
+    roots: Query<(Entity, &ScrollPosition, &HudStage), With<HudRoot>>,
+    mut previous: Local<Option<(u64, u64, bool, bool, PauseScreen, bool, bool, bool)>>,
+    mut scroll: Local<Option<(String, usize, Vec2)>>,
 ) {
     let collapsed = players
         .iter()
-        .any(|(b, blood)| b.0.collapsed || blood.0.incapacitated());
-    let sig = (runner.revision, paused.0, collapsed, *screen);
+        .any(|(b, blood, _)| b.0.collapsed || blood.0.incapacitated());
+    let roaming = players.iter().all(|(_, _, mode)| mode.is_roaming());
+    let sig = (
+        view.revision,
+        runner.revision,
+        paused.0,
+        collapsed,
+        *screen,
+        first_run.is_some(),
+        deferred_join.is_some(),
+        roaming,
+    );
     if *previous == Some(sig)
         && !roots.is_empty()
         && !settings.is_changed()
@@ -338,30 +385,40 @@ fn hud(
         return;
     }
     *previous = Some(sig);
-    for root in &roots {
+    for (root, position, stage) in &roots {
+        *scroll = Some((stage.0.clone(), stage.1, position.0));
         commands.entity(root).try_despawn();
     }
     let full = paused.0 && *screen == PauseScreen::Training;
-    if paused.0 && !full {
+    if (paused.0 && !full) || (!paused.0 && !roaming) {
         return;
     }
+    let position = scroll
+        .as_ref()
+        .filter(|(lesson, stage, _)| *lesson == runner.lesson && *stage == runner.stage)
+        .map_or(Vec2::ZERO, |(_, _, p)| *p);
     let lesson = lessons.0.iter().find(|l| l.id == runner.lesson);
     let stage = lesson.and_then(|l| l.stages.get(runner.stage));
-    commands.spawn((HudRoot,crate::until_we_leave_the_lab(),GlobalZIndex(if full{120}else{10}),
-        Node{position_type:PositionType::Absolute,left:if full{percent(15)}else{px(18)},top:if full{percent(6)}else{px(100)},width:if full{percent(70)}else{px(340)},max_width:percent(94),max_height:percent(85),padding:UiRect::all(px(16)),flex_direction:FlexDirection::Column,row_gap:px(8),overflow:Overflow::scroll_y(),..default()},BackgroundColor(if full{PANEL_BG}else{Color::srgba(0.035,0.055,0.065,0.9)}),crate::ui::ScrollPane,ScrollPosition::default()))
+    commands.spawn((HudRoot,HudStage(runner.lesson.clone(), runner.stage),crate::ui::projected::AvoidProjected,crate::until_we_leave_the_lab(),GlobalZIndex(if full{120}else{10}),
+        Node{position_type:PositionType::Absolute,left:if full{percent(15)}else{px(18)},top:if full{percent(6)}else{px(100)},width:if full{percent(70)}else{px(340)},max_width:percent(94),max_height:if full{percent(85)}else{percent(60)},padding:UiRect::all(px(16)),flex_direction:FlexDirection::Column,row_gap:px(8),overflow:Overflow::scroll_y(),..default()},BackgroundColor(if full{PANEL_BG}else{Color::srgba(0.035,0.055,0.065,0.9)}),crate::ui::ScrollPane,ScrollPosition(position)))
         .with_children(|p|{
-            p.spawn(label(if runner.finished{"Exercise complete"}else{lesson.map_or("Free practice",|l|l.title.as_str())},20.0,TEXT));
+            if first_run.is_some(){p.spawn(label("Welcome to the lab. Pause > Training help lets you leave anytime; Training in the main menu lets you continue later.",14.0,TEXT_DIM));}
+            p.spawn(label(if view.title.is_empty(){"Free practice"}else{&view.title},20.0,TEXT));
+            if !view.progress.is_empty(){p.spawn(label(&view.progress,13.0,TEXT_DIM));}
+            if !view.feedback.is_empty(){p.spawn(label(&view.feedback,15.0,crate::ui::ERROR_TEXT));}
+            if !view.recap.is_empty(){p.spawn(label(&view.recap,14.0,crate::ui::GOOD_TEXT));}
             if collapsed{p.spawn(label("You are incapacitated. Pause and restart this exercise to recover.",16.0,TEXT));}
             if runner.finished {
                 p.spawn(label("Use Pause > Training help to choose what comes next.",15.0,TEXT_DIM));
                 if full{p.spawn(button("Start a Career",Action::Career));p.spawn(button("Choose a Practice Lesson",Action::Lessons));p.spawn(button("Keep Experimenting",Action::Free));}
             }else if let Some(stage)=stage {
-                p.spawn(label(crate::textbook::expand_for_input(&stage.objective,&settings,instructions.as_deref()),17.0,TEXT));
-                if full||runner.expanded{p.spawn(label(crate::textbook::expand_for_input(&stage.explanation,&settings,instructions.as_deref()),16.0,TEXT_DIM));}
+                p.spawn(label(&view.objective,17.0,TEXT));
+                if !view.next_action.is_empty(){p.spawn(label(&view.next_action,15.0,TEXT));}
+                if runner.expanded{p.spawn(label(crate::textbook::expand_for_input(&stage.explanation,&settings,instructions.as_deref()),16.0,TEXT_DIM));}
                 if runner.offered&&runner.hint==0{p.spawn(label("Need a hint? Pause > Training help.",14.0,TEXT_DIM));}
-                for hint in stage.hints.iter().take(runner.hint){p.spawn(label(crate::textbook::expand_for_input(hint,&settings,instructions.as_deref()),15.0,TEXT));}
+                if full{for hint in stage.hints.iter().take(runner.hint){p.spawn(label(crate::textbook::expand_for_input(hint,&settings,instructions.as_deref()),15.0,TEXT));}}
                 if full {
-                    p.spawn(row()).with_children(|r|{if runner.hint<stage.hints.len(){r.spawn(button(if runner.hint==0{"Show instructions"}else{"More help"},Action::Hint));}r.spawn(button("Show / hide explanation",Action::Details));});
+                    p.spawn(row()).with_children(|r|{if runner.hint<stage.hints.len(){r.spawn(button("More help",Action::Hint));}r.spawn(button(if runner.expanded{"Hide explanation"}else{"Why this works"},Action::Details));});
                     p.spawn(button("Lab Textbook",crate::settings::PauseAction::OpenTextbook));
                     if let Some(article)=book.0.iter().find(|a|a.id==stage.article){p.spawn(button(format!("Read: {}",article.title),Action::Topic(article.id.clone())));}
                 }else{p.spawn(label("Pause: help, textbook, reset or leave.",13.0,TEXT_DIM));}
@@ -369,13 +426,84 @@ fn hud(
             if full {
                 p.spawn(row()).with_children(|r|{r.spawn(button("Restart exercise / supplies",Action::Restart));if stage.is_some(){r.spawn(button("Skip exercise",Action::Skip));}});
                 p.spawn(row()).with_children(|r|{r.spawn(button("Practice lessons",Action::Lessons));r.spawn(button("Free practice",Action::Free));r.spawn(button("Clear spills",Action::Clean));});
-                p.spawn(button("Resume",crate::settings::PauseAction::Resume));p.spawn(button("Leave training",Action::Leave));
+                p.spawn(button("Resume",crate::settings::PauseAction::Resume));p.spawn(button(if deferred_join.is_some(){"Leave training and join invited game"}else{"Leave training"},Action::Leave));
             }
         });
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn help_toggle_rebuilds_and_preserves_scroll_only_within_the_same_step() {
+        let mut app = App::new();
+        app.init_resource::<Lessons>()
+            .init_resource::<TrainingTaskView>()
+            .init_resource::<crate::settings::Settings>()
+            .init_resource::<crate::textbook::Textbook>()
+            .insert_resource(Runner::new("bearings".into()))
+            .insert_resource(Paused(true))
+            .insert_resource(PauseScreen::Training)
+            .add_systems(Update, (super::super::task::refresh, hud).chain());
+        app.world_mut().spawn((
+            LocalPlayer,
+            crate::body::Body::default(),
+            crate::body::Bloodstream::default(),
+            InteractionMode::Roaming,
+        ));
+        app.update();
+        let root = app
+            .world_mut()
+            .query_filtered::<Entity, With<HudRoot>>()
+            .single(app.world())
+            .unwrap();
+        app.world_mut().get_mut::<ScrollPosition>(root).unwrap().0.y = 120.0;
+        {
+            let mut r = app.world_mut().resource_mut::<Runner>();
+            r.expanded = true;
+            r.revision += 1;
+        }
+        app.update();
+        let (root, position, _) = app
+            .world_mut()
+            .query_filtered::<(Entity, &ScrollPosition, &HudStage), With<HudRoot>>()
+            .single(app.world())
+            .unwrap();
+        assert_eq!(position.0.y, 120.0);
+        let explanation = app.world().resource::<Lessons>().0[0].stages[0]
+            .explanation
+            .clone();
+        assert!(app
+            .world_mut()
+            .query::<&Text>()
+            .iter(app.world())
+            .any(|t| t.0 == explanation));
+        app.world_mut().get_mut::<ScrollPosition>(root).unwrap().0.y = 150.0;
+        {
+            let mut r = app.world_mut().resource_mut::<Runner>();
+            r.expanded = false;
+            r.revision += 1;
+        }
+        app.update();
+        assert!(!app
+            .world_mut()
+            .query::<&Text>()
+            .iter(app.world())
+            .any(|t| t.0 == explanation));
+        {
+            let mut r = app.world_mut().resource_mut::<Runner>();
+            r.stage = 1;
+            r.revision += 1;
+        }
+        app.update();
+        let (_, position, stage) = app
+            .world_mut()
+            .query_filtered::<(Entity, &ScrollPosition, &HudStage), With<HudRoot>>()
+            .single(app.world())
+            .unwrap();
+        assert_eq!(position.0, Vec2::ZERO);
+        assert_eq!(stage.1, 1);
+    }
+
     #[test]
     fn keep_experimenting_retains_the_lab_and_resume_bookmark() {
         let mut world = World::new();

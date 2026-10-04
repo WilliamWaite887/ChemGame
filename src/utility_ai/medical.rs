@@ -1476,7 +1476,11 @@ impl MedicalTreatments {
     /// needs the chemistry data, and is pinned by a test instead.
     fn validate(&self) -> Result<(), String> {
         for injury in TreatedInjury::ALL {
-            let count = self.injuries.iter().filter(|entry| entry.injury == injury).count();
+            let count = self
+                .injuries
+                .iter()
+                .filter(|entry| entry.injury == injury)
+                .count();
             if count != 1 {
                 return Err(format!("{injury:?} is listed {count} times, not once"));
             }
@@ -1607,11 +1611,7 @@ fn treatment_damage(kind: IncidentKind, body: &crate::body::Body) -> Units {
 /// chemistry decides what happens next. Any reagent in the same category as
 /// the reference treatment qualifies, the same leniency a counter order grades
 /// with.
-pub(super) fn label_treats(
-    db: &crate::chem_data::ChemDb,
-    label: &str,
-    kind: IncidentKind,
-) -> bool {
+pub(super) fn label_treats(db: &crate::chem_data::ChemDb, label: &str, kind: IncidentKind) -> bool {
     let Some(reference) = db.reagents.id_of(treatment_reagent(kind).0) else {
         return false;
     };
@@ -2698,13 +2698,12 @@ mod tests {
         app.world_mut()
             .entity_mut(responder)
             .insert(medical_profile("Dr. Vance").unwrap());
-        assert!(
-            app.world()
-                .get::<super::super::NpcMemory>(responder)
-                .unwrap()
-                .best_about(patient, super::super::StimulusKind::Casualty, 0.5)
-                .is_none()
-        );
+        assert!(app
+            .world()
+            .get::<super::super::NpcMemory>(responder)
+            .unwrap()
+            .best_about(patient, super::super::StimulusKind::Casualty, 0.5)
+            .is_none());
 
         // No perception pass or injected report: the chemist's actual discovery
         // must tell the doctor, file the case, and permit the response ticket.
@@ -3115,7 +3114,10 @@ mod tests {
         // from `station.medical.ron`, not a hardcoded kelotane.
         let db = app.world().resource::<crate::chem_data::ChemDb>();
         assert_eq!(pending.order.reagent, db.reagent("dermaline"));
-        assert!(!pending.order.specific, "an ungated tier is not an exact order");
+        assert!(
+            !pending.order.specific,
+            "an ungated tier is not an exact order"
+        );
         let use_context = app.world().get::<OrderUse>(requester).unwrap();
         assert_eq!(use_context.beneficiary, patient);
         assert_eq!(use_context.source, Some(source));
@@ -3771,7 +3773,10 @@ mod tests {
         assert!(world.get::<ReturnedOnDischarge>(patient).is_none());
         assert!(world.get::<super::super::UtilityAgent>(patient).is_none());
         assert!(world.get::<ControlOwner>(patient).is_none());
-        assert!(world.get::<CrewRoute>(patient).is_none(), "no resident's route");
+        assert!(
+            world.get::<CrewRoute>(patient).is_none(),
+            "no resident's route"
+        );
         assert!(world.get::<Interactable>(patient).is_none());
     }
 
@@ -4587,27 +4592,30 @@ mod tests {
             .world_mut()
             .spawn(MedicalCaseSource(MedicalCaseId(case)))
             .id();
-        app.world_mut().resource_mut::<MedicalCaseLedger>().cases.insert(
-            MedicalCaseId(case),
-            MedicalCase {
-                id: MedicalCaseId(case),
-                incident: super::super::IncidentId(case),
-                related_incidents: Vec::new(),
-                patient,
-                kind: IncidentKind::Burn,
-                severity: Normalized::new(severity).unwrap(),
-                opened_at: 0.0,
-                response_ticket: JobTicketId(case * 10),
-                request_ticket: JobTicketId(case * 10 + 1),
-                status: MedicalCaseStatus::NeedsTreatment,
-                source_entity: source,
-                bed_claim: None,
-                next_request_at: 0.0,
-                treatment_attempts: 0,
-                treatment_observation_elapsed: 0.0,
-                treatment_baseline_damage: None,
-            },
-        );
+        app.world_mut()
+            .resource_mut::<MedicalCaseLedger>()
+            .cases
+            .insert(
+                MedicalCaseId(case),
+                MedicalCase {
+                    id: MedicalCaseId(case),
+                    incident: super::super::IncidentId(case),
+                    related_incidents: Vec::new(),
+                    patient,
+                    kind: IncidentKind::Burn,
+                    severity: Normalized::new(severity).unwrap(),
+                    opened_at: 0.0,
+                    response_ticket: JobTicketId(case * 10),
+                    request_ticket: JobTicketId(case * 10 + 1),
+                    status: MedicalCaseStatus::NeedsTreatment,
+                    source_entity: source,
+                    bed_claim: None,
+                    next_request_at: 0.0,
+                    treatment_attempts: 0,
+                    treatment_observation_elapsed: 0.0,
+                    treatment_baseline_damage: None,
+                },
+            );
         patient
     }
 
@@ -4650,7 +4658,9 @@ mod tests {
             action_instance: ticket.0,
         };
         let mut board = app.world_mut().resource_mut::<JobBoard>();
-        board.claim(ticket, claim).expect("the ticket was available");
+        board
+            .claim(ticket, claim)
+            .expect("the ticket was available");
         board
             .resolve(ticket, claim, ActionResult::Completed)
             .unwrap();
@@ -4811,7 +4821,10 @@ mod tests {
                 TREATMENT_REQUEST_RETRY_SECONDS + 0.1,
             ));
         app.update();
-        assert!(has_ticket(&app, JobTicketId(41)), "now the counter is asked");
+        assert!(
+            has_ticket(&app, JobTicketId(41)),
+            "now the counter is asked"
+        );
         assert!(!has_ticket(&app, stock_ticket_id(MedicalCaseId(4))));
     }
 
@@ -4873,9 +4886,15 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(late.status, MedicalCaseStatus::NeedsTreatment);
-        assert_eq!(late.treatment_attempts, 0, "an empty shelf is not a failed treatment");
+        assert_eq!(
+            late.treatment_attempts, 0,
+            "an empty shelf is not a failed treatment"
+        );
         app.update();
-        assert!(has_ticket(&app, JobTicketId(61)), "the second patient goes to the counter");
+        assert!(
+            has_ticket(&app, JobTicketId(61)),
+            "the second patient goes to the counter"
+        );
     }
 
     /// The tests above hand the ticket to a bare entity, which bypasses the
@@ -4898,7 +4917,10 @@ mod tests {
             .clone();
         for name in MEDICAL_CORE.iter().chain(MEDICAL_SUPPORT.iter()) {
             let profile = medical_profile(name).expect("rostered");
-            assert!(ticket.available_to(&profile), "{name} cannot treat from stock");
+            assert!(
+                ticket.available_to(&profile),
+                "{name} cannot treat from stock"
+            );
         }
     }
 
@@ -4943,7 +4965,11 @@ mod tests {
         use super::super::aid::StockLevel;
         let mut app = stock_app();
         shelve(&mut app, Some("Bicaridine"), "bicaridine", 6);
-        assert_eq!(readiness(&app)[1].1, StockLevel::Stocked, "6u is two draws: 5 and 1");
+        assert_eq!(
+            readiness(&app)[1].1,
+            StockLevel::Stocked,
+            "6u is two draws: 5 and 1"
+        );
 
         let bottle = app
             .world()

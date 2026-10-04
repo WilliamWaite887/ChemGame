@@ -2088,8 +2088,16 @@ fn persist_progress(
             .as_ref()
             .map(|p| p.reported.clone())
             .unwrap_or_default(),
-        blob_progress: covert.blob.as_ref().map(|blob| (**blob).clone()).unwrap_or_default(),
-        ai_progress: covert.ai.as_ref().map(|ai| (**ai).clone()).unwrap_or_default(),
+        blob_progress: covert
+            .blob
+            .as_ref()
+            .map(|blob| (**blob).clone())
+            .unwrap_or_default(),
+        ai_progress: covert
+            .ai
+            .as_ref()
+            .map(|ai| (**ai).clone())
+            .unwrap_or_default(),
         ai_station: covert
             .ai_station
             .as_ref()
@@ -2099,14 +2107,22 @@ fn persist_progress(
             .changeling
             .as_ref()
             .and_then(|changeling| changeling.0.clone()),
-        arc_admission: covert.admission.as_ref().map(|a| (**a).clone()).unwrap_or_default(),
+        arc_admission: covert
+            .admission
+            .as_ref()
+            .map(|a| (**a).clone())
+            .unwrap_or_default(),
         addictions: addictions.clone(),
         estranged: estranged.map(|e| e.0.clone()).unwrap_or_default(),
         defeated_count: shift.defeated_count,
         instability: LegacyInstability::default(),
         station_stability: instability.map(|i| i.clone()).unwrap_or_default(),
         evacuated: shift.evacuated,
-        allegiance: covert.allegiance.as_ref().map(|l| (**l).clone()).unwrap_or_default(),
+        allegiance: covert
+            .allegiance
+            .as_ref()
+            .map(|l| (**l).clone())
+            .unwrap_or_default(),
         social: social.map(|state| state.clone()).unwrap_or_default(),
         botanist_refusals: covert.progress.as_ref().map(|p| p.refusals).unwrap_or(0),
         botanist_supplied: covert
@@ -3155,7 +3171,12 @@ mod tests {
         // Milestone-gated: a fresh book cannot buy it, however good standing is.
         requisition(&mut app, board, RequisitionKind::ResearchGrant);
         assert_eq!(app.world().resource::<Knowledge>().research_points, before);
-        assert_eq!(app.world().resource::<Shift>().standing(Department::Engineering), 10);
+        assert_eq!(
+            app.world()
+                .resource::<Shift>()
+                .standing(Department::Engineering),
+            10
+        );
 
         unlock_book(&mut app);
         requisition(&mut app, board, RequisitionKind::ResearchGrant);

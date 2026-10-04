@@ -1829,8 +1829,14 @@ fn spawn_machine_at(commands: &mut Commands, id: &str, placement: &MachinePlacem
         MachineKind::ReactionChamber => {
             commands.entity(machine).insert(Thermostat::default());
         }
-        MachineKind::Analyzer
-        | MachineKind::DeliveryWindow
+        // The HPLC's reject chamber: one large beaker's worth, so a full one
+        // blocks purifying until the player pours it out.
+        MachineKind::Analyzer => {
+            commands.entity(machine).insert(Buffer(Solution::new(
+                crate::containers::ContainerKind::LargeBeaker.capacity(),
+            )));
+        }
+        MachineKind::DeliveryWindow
         | MachineKind::StandingBoard
         | MachineKind::Locker => {}
     }
@@ -2520,7 +2526,9 @@ mod tests {
             if id == "delivery.public" {
                 let sides: Vec<_> = corners.iter().map(|corner| room_name(*corner)).collect();
                 assert!(
-                    sides.iter().all(|side| matches!(side, Some("Mixing Hall" | "Lobby"))),
+                    sides
+                        .iter()
+                        .all(|side| matches!(side, Some("Mixing Hall" | "Lobby"))),
                     "the public hatch must sit in the hall/lobby wall, found {sides:?}"
                 );
                 continue;

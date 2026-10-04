@@ -28,8 +28,8 @@ use crate::knowledge::{
     UnlockAllRequested, UpgradeDispenserRequested, DISPENSE_PURITY, HINT_COST,
 };
 use crate::machines::{
-    slotted_container, slotted_container_b, slotted_container_c, stored_in, AgitateDirection,
-    AgitateRequested, AgitationRun, AnalyzeRequested, Buffer, BufferDirection,
+    slotted_container, slotted_container_b, slotted_container_c, stored_in, AdjustPhRequested,
+    AgitateDirection, AgitateRequested, AgitationRun, AnalyzeRequested, Buffer, BufferDirection,
     BufferTransferRequested, DispenseAmount, DispenseRequested, EjectRequested, EmptyRequested,
     GrindRequested, Hopper, HplcReport, Machine, MachineKind, MachineSlot, PackageRequested,
     PurifyRequested, SetHeaterPower, SetTargetTemperature, TakeRequested, Thermostat,
@@ -55,6 +55,7 @@ mod book;
 mod bookmarks;
 pub(crate) mod icons;
 pub(crate) mod mixing;
+pub(crate) mod projected;
 mod tooltip;
 
 use accesskit::Role;
@@ -269,7 +270,7 @@ impl Plugin for UiPlugin {
                     bookmarks::update_bookmark_keys,
                     bookmarks::animate_bookmarks,
                 ),
-                (sync_panel, restore_panel_scroll).chain(),
+                (sync_panel, restore_panel_scroll, tick_hold_buttons).chain(),
                 // After the spawn, so a panel drawn this frame takes its first
                 // entrance step now rather than flashing at full size for one
                 // frame - the same reason `sync_thermostat_slider` sits here.
@@ -333,6 +334,7 @@ impl Plugin for UiPlugin {
         .init_resource::<CarriedScroll>()
         .init_resource::<LastSignState>()
         .init_resource::<ThermostatDrag>()
+        .init_resource::<EmptyHold>()
         .init_resource::<RadioDispatchQueue>()
         .init_resource::<RadioLogOpen>()
         .add_message::<ShowToast>();
@@ -380,6 +382,8 @@ pub(crate) enum ButtonTone {
 enum PanelAction {
     SetAmount(Units),
     Dispense(ReagentId),
+    /// Acidic (`true`) or basic buffer on the beaker in this slot.
+    AdjustPh(MachineSlot, bool),
     UnlockAll,
     /// Which physical vessel to act on: mixers expose A/B and delivery
     /// windows expose all three tray positions.
@@ -471,6 +475,13 @@ impl Default for SocialView {
             resident: None,
         }
     }
+}
+
+pub(crate) fn visible_order_department(world: &World) -> Option<Department> {
+    world
+        .get_resource::<SocialView>()
+        .filter(|view| view.resident.is_none())
+        .map(|view| view.department)
 }
 
 fn reset_social_view(mut view: ResMut<SocialView>) {
@@ -664,6 +675,23 @@ struct BookView {
     rail_category: Option<Category>,
 }
 
+pub(crate) fn visible_recipe(world: &World) -> Option<ReactionId> {
+    world
+        .get_resource::<BookView>()
+        .filter(|view| view.tab == BookTab::Recipes)
+        .and_then(|view| view.open_recipe)
+}
+
+/// The scripted acceptance driver presses the same recipe control as a player.
+#[cfg(debug_assertions)]
+pub(crate) fn tutorial_open_recipe(world: &mut World, reaction: ReactionId) {
+    world.spawn((
+        PanelAction::OpenRecipe(reaction),
+        Interaction::Pressed,
+        crate::until_we_leave_the_lab(),
+    ));
+}
+
 /// The analyzer band this player has highlighted.
 ///
 /// Selection is presentation state, like the open page of the research book:
@@ -685,7 +713,7 @@ struct PanelViews<'w, 's> {
     packaging: Res<'w, mixing::PackagingDraft>,
     mixing_scroll: Query<'w, 's, (&'static mixing::ScrollArea, &'static ScrollPosition)>,
     reports: Query<'w, 's, &'static crate::analysis_reports::AnalyzerSnapshot>,
-    panes: Query<'w, 's, &'static ScrollPosition, With<ScrollPane>>,
+    panes: Query<'w, 's, &'static ScrollPosition, (With<ScrollPane>, Without<SkipScrollRestore>)>,
     children: Query<'w, 's, &'static Children>,
     carried: ResMut<'w, CarriedScroll>,
     /// For the rail's full-book button, which names the book key now that
@@ -708,7 +736,7 @@ fn restore_panel_scroll(
     mut carried: ResMut<CarriedScroll>,
     roots: Query<Entity, Added<PanelRoot>>,
     children: Query<&Children>,
-    mut panes: Query<&mut ScrollPosition, With<ScrollPane>>,
+    mut panes: Query<&mut ScrollPosition, (With<ScrollPane>, Without<SkipScrollRestore>)>,
 ) {
     if carried.0.is_empty() {
         return;
@@ -1994,6 +2022,7 @@ fn sync_panel(
                             },
                             BackgroundColor(PANEL_BG),
                             shell_chrome(machine_accent(machine.kind)),
+                            crate::tutorial::GuidePanelHost,
                         ))
                         .with_children(|panel| {
                             let accent = machine_accent(machine.kind);
@@ -2121,6 +2150,7 @@ fn sync_panel(
                                                 &knowledge,
                                                 loaded,
                                                 hplc_report,
+                                                buffer,
                                                 views.hplc.selected,
                                             );
                                         }
@@ -2426,6 +2456,7 @@ fn spawn_social_directory(
                     },
                     BackgroundColor(PANEL_BG),
                     shell_chrome(BOOK_ACCENT),
+                    crate::tutorial::GuidePanelHost,
                 ))
                 .with_children(|social| {
                     social
@@ -4088,11 +4119,7 @@ fn chemmaster_sample_card(
                     PanelAction::Eject(MachineSlot::A),
                     ButtonTone::Utility,
                 ));
-                actions.spawn(styled_button(
-                    "Empty vessel",
-                    PanelAction::Empty(MachineSlot::A),
-                    ButtonTone::Caution,
-                ));
+                hold_to_empty(actions, "Empty vessel", MachineSlot::A);
             });
         },
     );
@@ -4386,6 +4413,22 @@ fn ph_marker_percent(ph: f32) -> f32 {
     1.0 + ph_fraction(ph) * 98.0
 }
 
+/// The acidic/basic buffer pair shared by every machine that offers one.
+fn ph_buffer_buttons(parent: &mut ChildSpawnerCommands, slot: MachineSlot) {
+    parent.spawn(row()).with_children(|buttons| {
+        buttons.spawn(styled_button(
+            "Acidic buffer -1 pH",
+            PanelAction::AdjustPh(slot, true),
+            ButtonTone::Utility,
+        ));
+        buttons.spawn(styled_button(
+            "Basic buffer +1 pH",
+            PanelAction::AdjustPh(slot, false),
+            ButtonTone::Utility,
+        ));
+    });
+}
+
 fn buffer_guidance(forecast: Option<&ChamberForecast>, ph: f32) -> String {
     if let Some(line) = forecast.and_then(|forecast| {
         forecast
@@ -4503,7 +4546,11 @@ fn heater_body(
             ..default()
         })
         .with_children(|header| {
-            header.spawn(label("PROCESS CONTROLS", 12.0, section_title_color(MachineKind::ReactionChamber)));
+            header.spawn(label(
+                "PROCESS CONTROLS",
+                12.0,
+                section_title_color(MachineKind::ReactionChamber),
+            ));
             header.spawn(styled_button(
                 if thermostat.powered {
                     "● Chamber on"
@@ -4633,11 +4680,7 @@ fn heater_body(
                         ph_gauge(quality, ph, forecast.as_ref().and_then(|f| f.ph_target));
                         let guidance = buffer_guidance(forecast.as_ref(), ph);
                         quality.spawn(label(guidance, 13.0, TEXT_DIM));
-                        quality.spawn(label(
-                            "Acidic/basic buffer is added to the beaker as reagent.",
-                            12.0,
-                            TEXT_DIM,
-                        ));
+                        ph_buffer_buttons(quality, MachineSlot::A);
                     } else {
                         quality.spawn(label("pH  -       purity  -", 15.0, TEXT_DIM));
                         ph_gauge(quality, 7.0, None);
@@ -4646,7 +4689,11 @@ fn heater_body(
                 });
         });
 
-    panel.spawn(label("REACTION MONITOR", 12.0, section_title_color(MachineKind::ReactionChamber)));
+    panel.spawn(label(
+        "REACTION MONITOR",
+        12.0,
+        section_title_color(MachineKind::ReactionChamber),
+    ));
     panel
         .spawn((section(), BackgroundColor(SECTION_BG)))
         .with_children(|monitor| {
@@ -5160,10 +5207,26 @@ fn analyzer_body(
     knowledge: &Knowledge,
     loaded: Option<&Container>,
     report: Option<&HplcReport>,
+    chamber: Option<&Buffer>,
     requested_selection: Option<ReagentId>,
 ) {
     let selected = loaded
         .and_then(|container| selected_hplc_reagent(&container.solution, requested_selection));
+    // A hint, not the gate: the server re-derives this exactly. Rejects are
+    // everything but the selected band plus the share of it that is lost.
+    let blocked = chamber
+        .zip(loaded)
+        .zip(selected)
+        .is_some_and(|((chamber, loaded), selected)| {
+            let band = loaded.solution.volume_of(selected).as_f32();
+            let lost = if db.reagents.get(selected).recovers_to.is_some() {
+                0.4
+            } else {
+                0.1
+            };
+            let rejects = loaded.solution.total_volume().as_f32() - band + band * lost;
+            rejects > chamber.0.available_volume().as_f32()
+        });
 
     panel
         .spawn(Node {
@@ -5377,6 +5440,64 @@ fn analyzer_body(
             GOOD_TEXT,
         ));
     }
+
+    let Some(chamber) = chamber else {
+        return;
+    };
+    panel
+        .spawn((section(), BackgroundColor(SECTION_BG)))
+        .with_children(|section| {
+            section.spawn(label(
+                format!(
+                    "REJECT CHAMBER   {} / {}   •   pH {:.2}",
+                    chamber.0.total_volume(),
+                    chamber.0.max_volume(),
+                    chamber.0.ph(),
+                ),
+                13.0,
+                TEXT,
+            ));
+            if blocked {
+                section.spawn(label(
+                    "Chamber too full for this run. Pour some into a beaker first.",
+                    12.0,
+                    HPLC_IMPURITY,
+                ));
+            }
+            if chamber.0.is_empty() {
+                section.spawn(label("Empty", 12.0, TEXT_DIM));
+            } else {
+                hold_to_empty(section, "Empty chamber", MachineSlot::C);
+            }
+            for (reagent, amount) in chamber.0.iter() {
+                section.spawn(row()).with_children(|line| {
+                    line.spawn(label(
+                        format!(
+                            "{}  {}  {:.0}%",
+                            db.reagents.get(reagent).name,
+                            amount,
+                            chamber.0.purity_of(reagent) * 100.0
+                        ),
+                        13.0,
+                        TEXT,
+                    ));
+                    if loaded.is_some() {
+                        line.spawn(styled_button(
+                            "To beaker",
+                            PanelAction::ToContainer(reagent, amount, MachineSlot::A),
+                            ButtonTone::Primary,
+                        ));
+                    }
+                });
+            }
+            if loaded.is_none() && !chamber.0.is_empty() {
+                section.spawn(label(
+                    "Load a beaker to pour from the chamber.",
+                    12.0,
+                    TEXT_DIM,
+                ));
+            }
+        });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5736,11 +5857,7 @@ fn container_readout(
                             ButtonTone::Utility,
                         ));
                         if show_empty_button {
-                            row.spawn(styled_button(
-                                "Empty",
-                                PanelAction::Empty(MachineSlot::A),
-                                ButtonTone::Caution,
-                            ));
+                            hold_to_empty(row, "Empty", MachineSlot::A);
                         }
                     });
                 });
@@ -5944,6 +6061,7 @@ fn spawn_reference_book(
                     },
                     BackgroundColor(PANEL_BG),
                     shell_chrome(category_color(view.category)),
+                    crate::tutorial::GuidePanelHost,
                 ))
                 .with_children(|book| {
                     book.spawn(Node {
@@ -7740,19 +7858,23 @@ fn world_effect_icon(effect: &chem_sim::WorldEffect) -> (BookIcon, &'static str,
         chem_sim::WorldEffect::Aura {
             status: chem_sim::StatusKind::Irradiated,
             ..
-        } => (BookIcon::Radiation, "Radiates", Color::srgb(0.45, 0.90, 0.40)),
+        } => (
+            BookIcon::Radiation,
+            "Radiates",
+            Color::srgb(0.45, 0.90, 0.40),
+        ),
         chem_sim::WorldEffect::Aura { .. } => (BookIcon::Smoke, "Fumes", TEXT_DIM),
         chem_sim::WorldEffect::Glow { .. } => {
             (BookIcon::Flash, "Glows", Color::srgb(0.95, 0.90, 0.58))
         }
-        chem_sim::WorldEffect::Electrify { .. } => {
-            (BookIcon::Flash, "Electrified", Color::srgb(0.40, 0.80, 1.00))
-        }
-        chem_sim::WorldEffect::Sticky { .. } => (
-            BookIcon::Slippery,
-            "Sticky",
-            Color::srgb(0.78, 0.60, 0.30),
+        chem_sim::WorldEffect::Electrify { .. } => (
+            BookIcon::Flash,
+            "Electrified",
+            Color::srgb(0.40, 0.80, 1.00),
         ),
+        chem_sim::WorldEffect::Sticky { .. } => {
+            (BookIcon::Slippery, "Sticky", Color::srgb(0.78, 0.60, 0.30))
+        }
     }
 }
 
@@ -7896,8 +8018,14 @@ fn tree_branch(
                         ..default()
                     })
                     .with_children(|inputs| {
-                        let reactants = reaction.reactants.iter().map(|&(id, amount)| (id, amount, false));
-                        let catalysts = reaction.catalysts.iter().map(|&(id, amount)| (id, amount, true));
+                        let reactants = reaction
+                            .reactants
+                            .iter()
+                            .map(|&(id, amount)| (id, amount, false));
+                        let catalysts = reaction
+                            .catalysts
+                            .iter()
+                            .map(|&(id, amount)| (id, amount, true));
                         let all: Vec<_> = reactants.chain(catalysts).collect();
                         for (index, &(reagent, amount, catalyst)) in all.iter().enumerate() {
                             // Where this input sits, not which reagent it is:
@@ -7924,7 +8052,11 @@ fn tree_branch(
                                         knowledge,
                                         progress,
                                         open,
-                                        TreeStep::Input { reagent, amount, catalyst },
+                                        TreeStep::Input {
+                                            reagent,
+                                            amount,
+                                            catalyst,
+                                        },
                                         depth + 1,
                                         child,
                                         visited,
@@ -7937,7 +8069,18 @@ fn tree_branch(
                 branch.spawn(tree_connector());
                 visited.remove(&reaction.id);
             }
-            tree_card(branch, db, knowledge, progress, step, producer, expanded.is_some(), depth, path, icons);
+            tree_card(
+                branch,
+                db,
+                knowledge,
+                progress,
+                step,
+                producer,
+                expanded.is_some(),
+                depth,
+                path,
+                icons,
+            );
         });
 }
 
@@ -8005,12 +8148,12 @@ fn tree_card(
     icons: &BookIconAssets,
 ) {
     let (reagent, amount, catalyst) = match step {
-        TreeStep::Root(reaction) => (
-            reaction.products.first().map(|(id, _)| *id),
-            None,
-            false,
-        ),
-        TreeStep::Input { reagent, amount, catalyst } => (Some(reagent), Some(amount), catalyst),
+        TreeStep::Root(reaction) => (reaction.products.first().map(|(id, _)| *id), None, false),
+        TreeStep::Input {
+            reagent,
+            amount,
+            catalyst,
+        } => (Some(reagent), Some(amount), catalyst),
     };
     let definition = reagent.map(|id| db.reagents.get(id));
     let mut node = section();
@@ -8266,6 +8409,10 @@ fn category_counts(
 /// on a screen that is the only thing alive at the time.
 #[derive(Component)]
 pub(crate) struct ScrollPane;
+
+/// Temporary instruction panes are recreated after the main panel restores its scroll.
+#[derive(Component)]
+pub(crate) struct SkipScrollRestore;
 
 /// Mouse wheel scrolls whichever panel is open.
 ///
@@ -8594,9 +8741,7 @@ fn world_effect_text(effect: &chem_sim::WorldEffect) -> String {
         chem_sim::WorldEffect::Slippery { seconds, strength } if *strength < 1.0 => {
             format!("slippery underfoot at a run, for {seconds:.0}s")
         }
-        chem_sim::WorldEffect::Aura {
-            status, radius, ..
-        } => format!(
+        chem_sim::WorldEffect::Aura { status, radius, .. } => format!(
             "anyone within {radius:.1}m feels it: {}",
             status.label().to_lowercase()
         ),
@@ -8604,7 +8749,9 @@ fn world_effect_text(effect: &chem_sim::WorldEffect) -> String {
         chem_sim::WorldEffect::Electrify { .. } => {
             "shocks anyone standing in it; touching water carries the current".to_string()
         }
-        chem_sim::WorldEffect::Sticky { .. } => "drags at the feet of anyone wading through".to_string(),
+        chem_sim::WorldEffect::Sticky { .. } => {
+            "drags at the feet of anyone wading through".to_string()
+        }
         chem_sim::WorldEffect::Slippery { seconds, .. } => {
             format!("slippery enough to floor anyone who walks through it, for {seconds:.0}s")
         }
@@ -8735,6 +8882,7 @@ fn spawn_order_queue(mut commands: Commands, icons: Res<BookIconAssets>) {
             },
             BackgroundColor(Color::srgba(0.035, 0.055, 0.07, 0.94)),
             crate::until_we_leave_the_lab(),
+            projected::AvoidProjected,
         ))
         .with_children(|queue| {
             queue.spawn((
@@ -9229,6 +9377,7 @@ fn spawn_hotbar(mut commands: Commands) {
             },
             GlobalZIndex(20),
             crate::until_we_leave_the_lab(),
+            projected::AvoidProjected,
         ))
         .with_children(|root| {
             root.spawn((
@@ -9461,6 +9610,7 @@ fn spawn_vitals_panel(mut commands: Commands) {
             },
             BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.82)),
             crate::until_we_leave_the_lab(),
+            projected::AvoidProjected,
         ))
         .with_children(|panel| {
             panel.spawn((
@@ -9654,6 +9804,7 @@ fn spawn_room_label(mut commands: Commands) {
             },
             BackgroundColor(Color::srgba(0.05, 0.06, 0.08, 0.70)),
             crate::until_we_leave_the_lab(),
+            projected::AvoidProjected,
         ))
         .with_children(|panel| {
             panel.spawn((
@@ -9894,10 +10045,7 @@ struct RadioCardBackground(u64, Color);
 #[derive(Component)]
 struct RadioCardText(u64, Color);
 
-fn reset_radio_dispatch(
-    mut queue: ResMut<RadioDispatchQueue>,
-    mut log_open: ResMut<RadioLogOpen>,
-) {
+fn reset_radio_dispatch(mut queue: ResMut<RadioDispatchQueue>, mut log_open: ResMut<RadioLogOpen>) {
     *queue = RadioDispatchQueue::default();
     *log_open = RadioLogOpen::default();
 }
@@ -10869,6 +11017,189 @@ pub(crate) fn button<A: Component>(text: impl Into<String>, action: A) -> impl B
     styled_button(text, action, ButtonTone::Choice)
 }
 
+/// How long an Empty button has to be held before it fires.
+const HOLD_TO_EMPTY_SECS: f32 = 1.5;
+
+/// Marks a button that only acts once held for [`HOLD_TO_EMPTY_SECS`], with a
+/// fill that grows across it meanwhile. Releasing early drains the fill and
+/// does nothing.
+#[derive(Component)]
+pub(crate) struct HoldToConfirm;
+
+#[derive(Component)]
+struct HoldFill;
+
+/// What is keeping a hold going.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoldInput {
+    Mouse,
+    /// Controller South, Enter or Space: only a one-frame Pressed edge reaches
+    /// the button, so the held Confirm action plus focus stands in for it.
+    Confirm,
+}
+
+/// The one Empty button being held, if any.
+///
+/// Lives here rather than on the button for the same reason
+/// [`ThermostatDrag`] does: `sync_panel` despawns and respawns the whole
+/// panel whenever any readout changes (a reacting beaker, a cooling buffer),
+/// so anything stored on the button entity is thrown away mid-hold. Keyed by
+/// machine and slot, a rebuilt button is recognised as the same control.
+#[derive(Resource, Default)]
+struct EmptyHold {
+    target: Option<(Entity, MachineSlot)>,
+    input: Option<HoldInput>,
+    held: f32,
+    /// Set on completion so one long press fires once, not repeatedly.
+    fired: bool,
+}
+
+fn hold_to_empty(parent: &mut ChildSpawnerCommands, text: &str, slot: MachineSlot) {
+    parent
+        .spawn((
+            styled_button(text, PanelAction::Empty(slot), ButtonTone::Caution),
+            HoldToConfirm,
+        ))
+        .with_children(|button| {
+            button.spawn((
+                HoldFill,
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(0),
+                    height: percent(100),
+                    width: px(0),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.28)),
+            ));
+        });
+}
+
+fn empty_slot(action: &PanelAction) -> Option<MachineSlot> {
+    match action {
+        PanelAction::Empty(slot) => Some(*slot),
+        _ => None,
+    }
+}
+
+/// Runs after `sync_panel` so a button rebuilt this frame gets its fill
+/// patched now instead of flashing empty for a frame.
+#[allow(clippy::too_many_arguments)]
+fn tick_hold_buttons(
+    time: Res<Time>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    actions: Option<Res<crate::local_input::LocalInputFrame>>,
+    focus: Res<bevy::input_focus::InputFocus>,
+    modes: Query<&InteractionMode, With<LocalPlayer>>,
+    buttons: Query<(Entity, Ref<Interaction>, &PanelAction, &Children), With<HoldToConfirm>>,
+    any_button: Query<(), With<Button>>,
+    mut fills: Query<&mut Node, With<HoldFill>>,
+    mut hold: ResMut<EmptyHold>,
+    mut empty: MessageWriter<EmptyRequested>,
+    mut play: MessageWriter<PlaySfx>,
+) {
+    let machine = modes.iter().find_map(|mode| mode.claimed_machine());
+
+    // A fresh press starts a hold: mouse-down for a mouse, the one-frame
+    // synthetic press for a controller.
+    if hold.input.is_none() {
+        let pressed = buttons
+            .iter()
+            .filter(|(_, interaction, ..)| **interaction == Interaction::Pressed)
+            .find_map(|(_, _, action, _)| empty_slot(action));
+        if let (Some(machine), Some(slot)) = (machine, pressed) {
+            *hold = EmptyHold {
+                target: Some((machine, slot)),
+                input: Some(if mouse.pressed(MouseButton::Left) {
+                    HoldInput::Mouse
+                } else {
+                    HoldInput::Confirm
+                }),
+                held: 0.0,
+                fired: false,
+            };
+        }
+    }
+
+    let target = hold.target.filter(|(m, _)| Some(*m) == machine);
+    let matching: Vec<_> = buttons
+        .iter()
+        .filter(|(_, _, action, _)| {
+            target.is_some_and(|(_, slot)| empty_slot(action) == Some(slot))
+        })
+        .map(|(entity, interaction, ..)| (entity, interaction))
+        .collect();
+    let input_held = match hold.input {
+        Some(HoldInput::Mouse) => mouse.pressed(MouseButton::Left),
+        Some(HoldInput::Confirm) => actions
+            .as_ref()
+            .is_some_and(|frame| frame.held(crate::local_input::Action::Confirm)),
+        None => false,
+    };
+    // Is the pointer (or focus) still on the control? `None` is "can't tell
+    // this frame", which pauses rather than cancels: a button rebuilt this
+    // frame has no Interaction computed yet, and focus moves to the rebuilt
+    // button a frame after the old one is despawned.
+    let on_target = match hold.input {
+        Some(HoldInput::Mouse) => {
+            if matching
+                .iter()
+                .any(|(_, i)| matches!(**i, Interaction::Pressed | Interaction::Hovered))
+            {
+                Some(true)
+            } else if matching.iter().any(|(_, i)| !i.is_added()) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        Some(HoldInput::Confirm) => match focus.get() {
+            Some(f) if matching.iter().any(|(e, _)| *e == f) => Some(true),
+            Some(f) if any_button.contains(f) => Some(false),
+            _ => None,
+        },
+        None => Some(false),
+    };
+
+    if target.is_none() || !input_held || on_target == Some(false) {
+        hold.input = None;
+        hold.fired = false;
+        hold.held = (hold.held - time.delta_secs() * 4.0).max(0.0);
+        if hold.held == 0.0 || target.is_none() {
+            *hold = EmptyHold::default();
+        }
+    } else if on_target == Some(true) && !hold.fired {
+        hold.held += time.delta_secs();
+        if hold.held >= HOLD_TO_EMPTY_SECS {
+            hold.held = HOLD_TO_EMPTY_SECS;
+            hold.fired = true;
+            play.write(PlaySfx(Sfx::UiClick));
+            if let Some((machine, slot)) = target {
+                empty.write(EmptyRequested { machine, slot });
+            }
+        }
+    }
+
+    for (_, _, action, children) in &buttons {
+        let mine = hold
+            .target
+            .is_some_and(|(m, slot)| Some(m) == machine && empty_slot(action) == Some(slot));
+        let width = percent(if mine {
+            hold.held / HOLD_TO_EMPTY_SECS * 100.0
+        } else {
+            0.0
+        });
+        for child in children {
+            if let Ok(mut node) = fills.get_mut(*child) {
+                if node.width != width {
+                    node.width = width;
+                }
+            }
+        }
+    }
+}
+
 /// Shared button shape with semantic colour. A brighter edge and slightly
 /// heavier lower border keep controls legible against both `PANEL_BG` and
 /// `SECTION_BG` without introducing an art-heavy second UI system.
@@ -11114,10 +11445,10 @@ pub(crate) fn button_feedback(mut buttons: ChangedButtons) {
 #[derive(SystemParam)]
 struct PanelMessages<'w> {
     dispense: MessageWriter<'w, DispenseRequested>,
+    adjust_ph: MessageWriter<'w, AdjustPhRequested>,
     agitate: MessageWriter<'w, AgitateRequested>,
     eject: MessageWriter<'w, EjectRequested>,
     take: MessageWriter<'w, TakeRequested>,
-    empty: MessageWriter<'w, EmptyRequested>,
     transfer: MessageWriter<'w, BufferTransferRequested>,
     package: MessageWriter<'w, PackageRequested>,
     print: MessageWriter<'w, crate::analysis_reports::PrintReportRequested>,
@@ -11350,6 +11681,13 @@ fn handle_panel_clicks(
                     reagent: *reagent,
                 });
             }
+            PanelAction::AdjustPh(slot, acidic) => {
+                out.adjust_ph.write(AdjustPhRequested {
+                    machine,
+                    slot: *slot,
+                    acidic: *acidic,
+                });
+            }
             PanelAction::Eject(slot) => {
                 let occupied = match slot {
                     MachineSlot::A => slotted_container(machine, &slotted).is_some(),
@@ -11369,12 +11707,8 @@ fn handle_panel_clicks(
                     item: *item,
                 });
             }
-            PanelAction::Empty(slot) => {
-                out.empty.write(EmptyRequested {
-                    machine,
-                    slot: *slot,
-                });
-            }
+            // Sent by `tick_hold_buttons` once the hold completes, not on press.
+            PanelAction::Empty(_) => {}
             PanelAction::ToBuffer(reagent, amount, slot) => {
                 out.transfer.write(BufferTransferRequested {
                     machine,
@@ -11899,6 +12233,30 @@ mod tests {
         assert!(app.world().resource::<CarriedScroll>().0.is_empty());
     }
 
+    #[test]
+    fn rebuilt_content_scroll_ignores_the_temporary_training_instruction_pane() {
+        let mut app = App::new();
+        app.insert_resource(CarriedScroll(vec![120.0]))
+            .add_systems(Update, restore_panel_scroll);
+        let guidance = app
+            .world_mut()
+            .spawn((ScrollPane, SkipScrollRestore, ScrollPosition::default()))
+            .id();
+        let contents = app
+            .world_mut()
+            .spawn((ScrollPane, ScrollPosition::default()))
+            .id();
+        app.world_mut()
+            .spawn(PanelRoot)
+            .add_children(&[guidance, contents]);
+        app.update();
+        assert_eq!(app.world().get::<ScrollPosition>(guidance).unwrap().y, 0.0);
+        assert_eq!(
+            app.world().get::<ScrollPosition>(contents).unwrap().y,
+            120.0
+        );
+    }
+
     /// An app that can run `handle_panel_clicks`.
     ///
     /// Every writer in [`PanelMessages`] has to be registered or the system
@@ -11911,6 +12269,7 @@ mod tests {
             .init_resource::<HplcView>()
             .init_resource::<SocialView>()
             .add_message::<DispenseRequested>()
+            .add_message::<AdjustPhRequested>()
             .add_message::<AgitateRequested>()
             .add_message::<EjectRequested>()
             .add_message::<TakeRequested>()
@@ -11936,6 +12295,37 @@ mod tests {
             .add_message::<PlaySfx>()
             .add_systems(Update, handle_panel_clicks);
         app
+    }
+
+    #[test]
+    fn tutorial_reading_evidence_tracks_the_actual_recipe_tab_and_department_page() {
+        let mut app = panel_click_app();
+        app.world_mut()
+            .spawn((LocalPlayer, InteractionMode::ReadingBook(None)));
+        assert_eq!(visible_recipe(app.world()), None);
+        let recipe = ReactionId(0);
+        app.world_mut()
+            .spawn((PanelAction::OpenRecipe(recipe), Interaction::Pressed));
+        app.update();
+        assert_eq!(visible_recipe(app.world()), Some(recipe));
+        app.world_mut().spawn((
+            PanelAction::ShowBookTab(BookTab::Backpack),
+            Interaction::Pressed,
+        ));
+        app.update();
+        assert_eq!(visible_recipe(app.world()), None);
+        app.world_mut().spawn((
+            PanelAction::ShowSocialDepartment(Department::Cargo),
+            Interaction::Pressed,
+        ));
+        app.update();
+        assert_eq!(
+            visible_order_department(app.world()),
+            Some(Department::Cargo)
+        );
+        app.world_mut().resource_mut::<SocialView>().resident =
+            Some(crate::social::RESIDENT_NAMES[0].into());
+        assert_eq!(visible_order_department(app.world()), None);
     }
 
     #[test]
@@ -12041,7 +12431,10 @@ mod tests {
     fn a_burst_fills_the_feed_at_once_and_leaves_the_banner_free() {
         let mut queue = RadioDispatchQueue::default();
         for index in 0..RADIO_FEED_SLOTS + 1 {
-            queue.enqueue(RadioEntry::new(RadioChannel::Cargo, format!("routine {index}")));
+            queue.enqueue(RadioEntry::new(
+                RadioChannel::Cargo,
+                format!("routine {index}"),
+            ));
         }
         queue.enqueue(RadioEntry::new(RadioChannel::Security, "urgent").urgent());
         queue.start_next();
@@ -12055,7 +12448,10 @@ mod tests {
     fn silent_lines_skip_the_radio_and_show_at_once() {
         let mut queue = RadioDispatchQueue::default();
         for index in 0..RADIO_FEED_SLOTS + RADIO_PENDING_CAPACITY {
-            queue.enqueue(RadioEntry::new(RadioChannel::Cargo, format!("routine {index}")));
+            queue.enqueue(RadioEntry::new(
+                RadioChannel::Cargo,
+                format!("routine {index}"),
+            ));
         }
         queue.enqueue(RadioEntry::new(RadioChannel::Lab, "it barely notices").silent());
         assert_eq!(queue.note.as_ref().unwrap().entry.text, "it barely notices");
@@ -12095,7 +12491,10 @@ mod tests {
             .iter()
             .all(|item| item.entry.text != "ambient"));
         assert!(queue.pending.iter().any(|item| item.entry.text == "urgent"));
-        assert_eq!(queue.missed, 1, "a trimmed line is counted, never lost silently");
+        assert_eq!(
+            queue.missed, 1,
+            "a trimmed line is counted, never lost silently"
+        );
     }
 
     #[test]
@@ -12164,6 +12563,61 @@ mod tests {
             Some(water),
             "a stale local selection must not leave Start pointed at absent material"
         );
+    }
+
+    /// The bug this guards: hold progress lived on the button, and
+    /// `sync_panel` rebuilds the whole panel whenever a readout moves, so a
+    /// reacting or cooling sample reset the hold over and over.
+    #[test]
+    fn an_empty_hold_survives_the_panel_being_rebuilt() {
+        let mut app = App::new();
+        app.add_plugins(bevy::time::TimePlugin)
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(100),
+            ))
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<bevy::input_focus::InputFocus>()
+            .init_resource::<EmptyHold>()
+            .add_message::<EmptyRequested>()
+            .add_message::<PlaySfx>()
+            .add_systems(Update, tick_hold_buttons);
+        let machine = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .spawn((LocalPlayer, InteractionMode::UsingMachine(machine)));
+        let spawn_button = |world: &mut World, interaction: Interaction| {
+            world
+                .spawn((
+                    Button,
+                    interaction,
+                    HoldToConfirm,
+                    PanelAction::Empty(MachineSlot::A),
+                ))
+                .with_child((HoldFill, Node::default()))
+                .id()
+        };
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        let first = spawn_button(app.world_mut(), Interaction::Pressed);
+        for _ in 0..8 {
+            app.update();
+        }
+        let before = app.world().resource::<EmptyHold>().held;
+        assert!(before > 0.0 && !app.world().resource::<EmptyHold>().fired);
+
+        // The panel rebuilds: a new button with no Interaction computed yet.
+        app.world_mut().entity_mut(first).despawn();
+        let second = spawn_button(app.world_mut(), Interaction::None);
+        app.update();
+        assert!(
+            app.world().resource::<EmptyHold>().held >= before,
+            "a rebuild must not reset the hold"
+        );
+        *app.world_mut().get_mut::<Interaction>(second).unwrap() = Interaction::Hovered;
+        for _ in 0..10 {
+            app.update();
+        }
+        assert!(app.world().resource::<EmptyHold>().fired);
     }
 
     #[test]
@@ -12564,7 +13018,10 @@ mod tests {
         let cards = recipes_in(&db, &knowledge, None);
         assert!(cards.iter().all(|r| !r.residue));
         assert_eq!(db.reactions.len() - cards.len(), 17);
-        assert_eq!(knowledge.known_count(), crate::knowledge::STARTING_RECIPES.len());
+        assert_eq!(
+            knowledge.known_count(),
+            crate::knowledge::STARTING_RECIPES.len()
+        );
         let ash = db.reagent("ash");
         assert!(knowledge.available_reagents(&db).contains(&ash));
         assert!(db
@@ -12738,19 +13195,17 @@ mod tests {
         let mut queue = bevy::ecs::world::CommandQueue::default();
         {
             let mut commands = Commands::new(&mut queue, app.world());
-            commands
-                .spawn(Node::default())
-                .with_children(|grid| {
-                    for slot in crate::containers::all_carry_slots() {
-                        for contents in [None, Some(&item), Some(&bare)] {
-                            // Unselected, selected, and with a *different*
-                            // slot selected: the three ways a cell is drawn.
-                            for held in [None, Some(slot), Some(CarrySlot::Pack(3))] {
-                                carry_slot_cell(grid, slot, contents, held);
-                            }
+            commands.spawn(Node::default()).with_children(|grid| {
+                for slot in crate::containers::all_carry_slots() {
+                    for contents in [None, Some(&item), Some(&bare)] {
+                        // Unselected, selected, and with a *different*
+                        // slot selected: the three ways a cell is drawn.
+                        for held in [None, Some(slot), Some(CarrySlot::Pack(3))] {
+                            carry_slot_cell(grid, slot, contents, held);
                         }
                     }
-                });
+                }
+            });
         }
         // The spawn is deferred, so the duplicate-component panic fires here.
         queue.apply(app.world_mut());

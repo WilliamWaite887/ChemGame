@@ -16,6 +16,7 @@ struct Scenario {
     finishing: bool,
     nonce: u64,
     input: Option<KeyCode>,
+    mouse_press: bool,
 }
 pub(super) fn install(app: &mut App) {
     // Render controller hints without claiming hardware/Steam acceptance. The
@@ -37,7 +38,14 @@ pub(super) fn install(app: &mut App) {
         )
         .add_systems(PostUpdate, drive.after(super::advance));
 }
-fn inject_input(mut scenario: ResMut<Scenario>, mut keys: ResMut<ButtonInput<KeyCode>>) {
+fn inject_input(
+    mut scenario: ResMut<Scenario>,
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut mouse: ResMut<ButtonInput<MouseButton>>,
+) {
+    if std::mem::take(&mut scenario.mouse_press) {
+        mouse.press(MouseButton::Left);
+    }
     if let Some(key) = scenario.input.take() {
         keys.press(key);
     }
@@ -257,22 +265,6 @@ fn drive(world: &mut World) {
     {
         return;
     }
-    if world.resource::<Paused>().0
-        && world
-            .resource::<Scenario>()
-            .last
-            .as_ref()
-            .is_some_and(|(id, _)| id == "bearings")
-    {
-        world.resource_mut::<Scenario>().since += world.resource::<Time<Real>>().delta_secs();
-        if world.resource::<Scenario>().since < 3.0 {
-            return;
-        }
-        if !world.resource::<Scenario>().shots.contains("textbook") {
-            screenshot(world, "textbook");
-            return;
-        }
-    }
     // Training must stay physically real without any career contamination.
     if world.contains_resource::<crate::saves::SaveSlot>()
         || world.contains_resource::<crate::arc::Campaign>()
@@ -361,15 +353,29 @@ fn drive(world: &mut World) {
             request(world, crate::interaction::InteractRequested { target });
         }
         Goal::Select => {
-            // The lesson is now "use your other hand", so the scripted press
-            // moves whatever is in the right hand across to the left.
-            request(
-                world,
-                crate::containers::MoveItemRequested {
-                    from: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
-                    to: crate::containers::CarrySlot::Hand(crate::containers::Hand::Left),
-                },
-            );
+            let hands = world
+                .query::<&InventorySlot>()
+                .iter(world)
+                .filter(|s| s.owner == player && s.slot.is_hand())
+                .count();
+            if hands < 2 {
+                let target = world
+                    .query::<(Entity, &Container, Option<&InventorySlot>, Option<&InSlot>)>()
+                    .iter(world)
+                    .find(|(_, c, carried, loaded)| {
+                        c.kind == ContainerKind::Beaker
+                            && c.solution.is_empty()
+                            && carried.is_none()
+                            && loaded.is_none()
+                    })
+                    .unwrap()
+                    .0;
+                near(world, player, target);
+                request(world, crate::interaction::InteractRequested { target });
+                sent = false;
+            } else {
+                request(world, crate::containers::SwitchHandRequested);
+            }
         }
         Goal::Load => {
             let target = machine(world, MachineKind::ChemMaster5000);
@@ -394,14 +400,18 @@ fn drive(world: &mut World) {
                 },
             );
         }
-        Goal::Textbook => {
-            world.resource_mut::<Paused>().0 = true;
-            *world.resource_mut::<crate::settings::PauseScreen>() =
-                crate::settings::PauseScreen::TextbookArticle;
-            world
-                .resource_mut::<crate::textbook::TextbookView>()
-                .article = Some(0);
-            // Captured after the article has had time to render.
+        Goal::Terminal => {
+            let terminal = world
+                .query::<(Entity, &crate::rogue_ai::AiDevice)>()
+                .iter(world)
+                .find(|(_, device)| device.spot == crate::rogue_ai::LAB_TERMINAL)
+                .map(|(e, _)| e);
+            if let Some(target) = terminal {
+                near(world, player, target);
+                request(world, crate::interaction::InteractRequested { target });
+            } else {
+                sent = false;
+            }
         }
         Goal::Converse | Goal::Accept => {
             let target = world
@@ -438,25 +448,32 @@ fn drive(world: &mut World) {
             }
         }
         Goal::Directory => {
-            world
-                .entity_mut(player)
-                .insert(InteractionMode::Social {
-                    machine: None,
-                    return_to_book: false,
-                });
+            world.entity_mut(player).insert(InteractionMode::Social {
+                machine: None,
+                return_to_book: false,
+            });
         }
         Goal::Book => {
             world
                 .entity_mut(player)
                 .insert(InteractionMode::ReadingBook(None));
+            let recipe = world
+                .resource::<crate::chem_data::ChemDb>()
+                .reactions
+                .iter()
+                .find(|r| r.key == "kelotane")
+                .unwrap()
+                .id;
+            crate::ui::tutorial_open_recipe(world, recipe);
+            world.resource_mut::<Scenario>().mouse_press = true;
         }
-        Goal::Batch10 => {
+        Goal::Batch10 | Goal::Batch20 => {
             let target = machine(world, MachineKind::ChemMaster5000);
             let item = empty(world);
             load(world, player, target, item);
-            world
-                .entity_mut(target)
-                .insert(DispenseAmount(Units::whole(5)));
+            world.entity_mut(target).insert(DispenseAmount(Units::whole(
+                if stage.goal == Goal::Batch20 { 10 } else { 5 },
+            )));
             for key in ["silicon", "carbon"] {
                 let reagent = world.resource::<crate::chem_data::ChemDb>().reagent(key);
                 request(
@@ -499,7 +516,7 @@ fn drive(world: &mut World) {
                         BufferTransferRequested {
                             machine: target,
                             reagent,
-                            amount: Units::whole(if id == "independent" { 10 } else { 30 }),
+                            amount: Units::whole(10),
                             direction: BufferDirection::ToBuffer,
                             slot: MachineSlot::A,
                         },
@@ -543,66 +560,6 @@ fn drive(world: &mut World) {
             }
         }
         Goal::Deliver => {
-            if id == "independent" && world.resource::<Runner>().evidence.deliveries == 1 {
-                // The larger batch is two normal, safe single-dose handovers.
-                let pending = world
-                    .query::<(
-                        Entity,
-                        &crate::order_intake::PendingOrder,
-                        &crate::order_intake::AwaitingConversation,
-                    )>()
-                    .iter(world)
-                    .next()
-                    .map(|(e, p, a)| (e, p.context.id, a.arrived));
-                if let Some((target, request_id, arrived)) = pending {
-                    if arrived {
-                        near(world, player, target);
-                        request(
-                            world,
-                            crate::order_intake::OpenOrderConversation {
-                                target,
-                                id: request_id,
-                            },
-                        );
-                        request(
-                            world,
-                            crate::order_intake::AcceptOrder {
-                                target,
-                                id: request_id,
-                            },
-                        );
-                    }
-                    return;
-                }
-                let bottle = world
-                    .resource::<Runner>()
-                    .evidence
-                    .packages
-                    .iter()
-                    .copied()
-                    .find(|e| world.get::<Container>(*e).is_some());
-                if bottle.is_none() {
-                    let target = machine(world, MachineKind::MixingChamber);
-                    if world.get::<Buffer>(target).unwrap().0.is_empty() {
-                        if let Some(item) = sample(world) {
-                            extract(world, player, item, 10);
-                        }
-                    } else {
-                        world.resource_mut::<Scenario>().nonce += 1;
-                        let nonce = world.resource::<Scenario>().nonce;
-                        request(
-                            world,
-                            PackageRequested {
-                                machine: target,
-                                kind: ContainerKind::Bottle,
-                                label: None,
-                                nonce,
-                            },
-                        );
-                    }
-                    return;
-                }
-            }
             let target = world
                 .query::<(Entity, &crate::orders::Order)>()
                 .iter(world)
@@ -613,13 +570,27 @@ fn drive(world: &mut World) {
                     .get::<crate::crew::CrewRoute>(target)
                     .is_some_and(|r| r.phase == crate::crew::CrewPhase::Waiting)
                 {
-                    let item = world
-                        .resource::<Runner>()
-                        .evidence
-                        .packages
-                        .iter()
-                        .copied()
-                        .find(|e| world.get::<Container>(*e).is_some());
+                    let item = if id == "independent" {
+                        world
+                            .resource::<Runner>()
+                            .evidence
+                            .scans
+                            .values()
+                            .find(|scan| {
+                                world
+                                    .get::<Container>(scan.item)
+                                    .is_some_and(|c| c.solution.total_volume() == Units::whole(20))
+                            })
+                            .map(|scan| scan.item)
+                    } else {
+                        world
+                            .resource::<Runner>()
+                            .evidence
+                            .packages
+                            .iter()
+                            .copied()
+                            .find(|e| world.get::<Container>(*e).is_some())
+                    };
                     if let Some(item) = item {
                         near(world, player, target);
                         hold(world, player, item);
@@ -660,8 +631,7 @@ fn drive(world: &mut World) {
             sent = practice(world, player, stage.goal);
         }
     }
-    world.resource_mut::<Scenario>().sent =
-        sent && !(id == "independent" && stage.goal == Goal::Deliver);
+    world.resource_mut::<Scenario>().sent = sent;
 }
 
 fn reagent(world: &World, key: &str) -> chem_sim::ReagentId {
@@ -823,19 +793,26 @@ fn practice(world: &mut World, player: Entity, goal: Goal) -> bool {
             true
         }
         Goal::PhShift | Goal::PhReturn => {
-            let item = with_reagent(world, "water").unwrap();
+            let item = world
+                .query::<(Entity, &PracticeSample)>()
+                .iter(world)
+                .find(|(_, s)| **s == PracticeSample::Ph)
+                .unwrap()
+                .0;
+            let ph = world.get::<Container>(item).unwrap().solution.ph();
+            let desired = if goal == Goal::PhShift { 8.0 } else { 7.0 };
             dispense(
                 world,
                 player,
                 item,
-                5,
-                &[if goal == Goal::PhShift {
-                    "acidic_buffer"
-                } else {
+                1,
+                &[if ph < desired {
                     "basic_buffer"
+                } else {
+                    "acidic_buffer"
                 }],
             );
-            true
+            false
         }
         Goal::PhStrip => {
             let target = with_reagent(world, "water").unwrap();
@@ -868,7 +845,14 @@ fn practice(world: &mut World, player: Entity, goal: Goal) -> bool {
             true
         }
         Goal::Purified => {
-            if let Some(item) = sample(world) {
+            let item = world
+                .resource::<Runner>()
+                .evidence
+                .ground
+                .iter()
+                .copied()
+                .find(|e| !world.resource::<Runner>().evidence.extracted.contains(e));
+            if let Some(item) = item {
                 let target = machine(world, MachineKind::Analyzer);
                 load(world, player, target, item);
                 let reagent = reagent(world, "kelotane");

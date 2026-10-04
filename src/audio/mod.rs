@@ -1204,7 +1204,15 @@ fn play_door_sfx(
 /// handful of actions that have one; both landing on the same click reads as
 /// "press" then "what happened", not as a double-up.
 fn play_ui_click_sfx(
-    buttons: Query<&Interaction, (Changed<Interaction>, With<Button>)>,
+    // Hold-to-confirm buttons click when they complete, not when pressed.
+    buttons: Query<
+        &Interaction,
+        (
+            Changed<Interaction>,
+            With<Button>,
+            Without<crate::ui::HoldToConfirm>,
+        ),
+    >,
     mut play: MessageWriter<PlaySfx>,
 ) {
     for interaction in &buttons {

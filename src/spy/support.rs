@@ -59,7 +59,11 @@ pub(super) fn clear_resolved(
     state: Res<SpyState>,
     mut hunters: Query<(Entity, &mut ControlOwner, &mut LocomotionOwner), With<SpyPursuer>>,
 ) {
-    if state.0.as_ref().is_none_or(|op| op.phase == SpyPhase::Resolved) {
+    if state
+        .0
+        .as_ref()
+        .is_none_or(|op| op.phase == SpyPhase::Resolved)
+    {
         for (officer, mut owner, mut locomotion) in &mut hunters {
             crate::combat::stand_down(
                 &mut commands,
@@ -356,12 +360,7 @@ pub(super) fn respond(
             super::give_up_the_crate(&mut commands, spy, op, &spots);
             op.custody = OperativeCustody::Secured;
             op.phase = SpyPhase::Resolved;
-            super::custody::take_into_custody(
-                &mut commands,
-                operative,
-                down,
-                &op.cover(spy).name,
-            );
+            super::custody::take_into_custody(&mut commands, operative, down, &op.cover(spy).name);
             if let (Some(arc), Some(arc_state)) = (&arc, campaign.active_by_id_mut(op.campaign)) {
                 let line = op
                     .cover(spy)
@@ -381,9 +380,9 @@ pub(super) fn respond(
 
     // The crate Cargo flagged, searched by whichever officer reaches it.
     let freight_site = spy.site(&spots, super::SiteRole::Freight);
-    if let Some(site) = freight_site.filter(|_| {
-        op.crate_noticed && op.freight == super::CrateState::Loaded
-    }) {
+    if let Some(site) =
+        freight_site.filter(|_| op.crate_noticed && op.freight == super::CrateState::Loaded)
+    {
         let searcher = officers
             .iter()
             .find(|(_, member, transform, body, blood, ..)| {
@@ -405,8 +404,20 @@ pub(super) fn respond(
     // Hunters stand down once there is nothing left to hunt; on a lost trail
     // `combat` has already stood them down.
     let mut hunters = 0;
-    for (officer, member, transform, body, officer_blood, _, mut owner, mut locomotion, pursuer, _, pursuing, _) in
-        &mut officers
+    for (
+        officer,
+        member,
+        transform,
+        body,
+        officer_blood,
+        _,
+        mut owner,
+        mut locomotion,
+        pursuer,
+        _,
+        pursuing,
+        _,
+    ) in &mut officers
     {
         let Some(mut pursuer) = pursuer else {
             continue;
@@ -486,11 +497,13 @@ pub(super) fn respond(
         // Close enough to take up the chase: they set off at a run.
         let mut recruits: Vec<(Entity, f32)> = officers
             .iter()
-            .filter(|(_, member, transform, body, blood, _, owner, _, _, _, pursuing, cooling)| {
-                on_duty(member, body, *blood)
-                    && free(owner, *pursuing, *cooling)
-                    && transform.translation.distance(at) <= CHASE_METRES
-            })
+            .filter(
+                |(_, member, transform, body, blood, _, owner, _, _, _, pursuing, cooling)| {
+                    on_duty(member, body, *blood)
+                        && free(owner, *pursuing, *cooling)
+                        && transform.translation.distance(at) <= CHASE_METRES
+                },
+            )
             .map(|(entity, _, transform, ..)| (entity, transform.translation.distance(at)))
             .collect();
         recruits.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -546,11 +559,14 @@ pub(super) fn respond(
     // errand of its own (any walk he is making) as its goal, and gives up the
     // same frame.
     let goal = if (hunt && hunters == 0) || cuff {
-        Some(ErrandGoal::Point(Vec3::new(at.x, crate::crew::BODY_OFFSET, at.z)))
+        Some(ErrandGoal::Point(Vec3::new(
+            at.x,
+            crate::crew::BODY_OFFSET,
+            at.z,
+        )))
     } else if op.crate_noticed && op.freight == super::CrateState::Loaded {
-        freight_site.map(|site| {
-            ErrandGoal::Point(Vec3::new(site.x, crate::crew::BODY_OFFSET, site.z))
-        })
+        freight_site
+            .map(|site| ErrandGoal::Point(Vec3::new(site.x, crate::crew::BODY_OFFSET, site.z)))
     } else {
         None
     };
@@ -566,9 +582,11 @@ pub(super) fn respond(
     };
     let nearest = officers
         .iter()
-        .filter(|(_, member, _, body, blood, _, owner, _, _, _, pursuing, cooling)| {
-            on_duty(member, body, *blood) && free(owner, *pursuing, *cooling)
-        })
+        .filter(
+            |(_, member, _, body, blood, _, owner, _, _, _, pursuing, cooling)| {
+                on_duty(member, body, *blood) && free(owner, *pursuing, *cooling)
+            },
+        )
         .min_by(|a, b| {
             a.2.translation
                 .distance(toward)
@@ -578,7 +596,8 @@ pub(super) fn respond(
     let Some(entity) = nearest else {
         return;
     };
-    let Ok((_, _, _, _, _, action, mut owner, mut locomotion, ..)) = officers.get_mut(entity) else {
+    let Ok((_, _, _, _, _, action, mut owner, mut locomotion, ..)) = officers.get_mut(entity)
+    else {
         return;
     };
     if crate::utility_ai::interrupt_utility_action(

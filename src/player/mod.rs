@@ -27,8 +27,8 @@ use crate::lab::{self, Solid};
 use crate::net::{is_authority, AccountId, ConnectedAccount, LocalAccount};
 use crate::AppState;
 
-pub(crate) mod viewmodel;
 mod collapse;
+pub(crate) mod viewmodel;
 
 pub const EYE_HEIGHT: f32 = 1.7;
 
@@ -845,7 +845,12 @@ fn mouse_look(
     cursor: Single<&CursorOptions>,
     settings: Res<crate::settings::Settings>,
     mut players: Query<
-        (&mut Look, &InteractionMode, Option<&Body>, Option<&Bloodstream>),
+        (
+            &mut Look,
+            &InteractionMode,
+            Option<&Body>,
+            Option<&Bloodstream>,
+        ),
         With<LocalPlayer>,
     >,
 ) {

@@ -326,6 +326,15 @@ impl Solution {
         }
     }
 
+    /// A buffer press: shifts pH by `delta` and multiplies every reagent's
+    /// purity by `1 - purity_cost`, so leaning on buffers has a price.
+    pub fn buffer_ph(&mut self, delta: f32, purity_cost: f32) {
+        self.shift_ph(delta);
+        for (_, purity, _) in self.qualities.iter_mut() {
+            *purity = (*purity * (1.0 - purity_cost)).clamp(0.0, 1.0);
+        }
+    }
+
     /// Volume-weighted blend of the contents' colours. Drives the rendered
     /// liquid colour.
     pub fn color(&self, reagents: &ReagentRegistry) -> [f32; 3] {

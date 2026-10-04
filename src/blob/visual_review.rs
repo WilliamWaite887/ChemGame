@@ -1,7 +1,7 @@
 //! Disposable real-map rendering of the production Blob presentation.
 //! --solo --asset-tour target/blob-review --blob-tour
 use super::*;
-use crate::{AppState, session::SessionKind};
+use crate::{session::SessionKind, AppState};
 
 #[derive(Resource, Default)]
 pub(crate) struct BlobReview {

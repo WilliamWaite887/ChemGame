@@ -18,16 +18,16 @@ use bevy::math::CompassOctant;
 use bevy::prelude::*;
 use bevy::ui::auto_directional_navigation::{AutoDirectionalNavigation, AutoDirectionalNavigator};
 
-use crate::AppState;
 use crate::arc::{AntagId, CampaignChoice};
 use crate::net::lobby::LobbyCommand;
 use crate::net::{self, ConnectFailed, LaunchMode};
 use crate::saves::{self, SaveSlot};
 use crate::settings::{self, Rebinding, Settings};
 use crate::ui::{
-    BUTTON_IDLE, ERROR_TEXT, PANEL_BG, SECTION_BG, TEXT, TEXT_DIM, button, button_feedback,
-    heading, label, row,
+    button, button_feedback, heading, label, row, BUTTON_IDLE, ERROR_TEXT, PANEL_BG, SECTION_BG,
+    TEXT, TEXT_DIM,
 };
+use crate::AppState;
 
 mod backdrop;
 
@@ -961,6 +961,7 @@ pub(crate) enum MenuAction {
     Back,
     Quit,
     OpenTraining,
+    JoinDeferredInvite,
     OpenSettings,
     OpenControls,
     OpenCredits,
@@ -997,7 +998,19 @@ fn open_menu(
     lessons: Option<Res<crate::tutorial::ui::ShowLessons>>,
     mut pending: ResMut<PendingMode>,
     mut return_to: ResMut<MenuReturn>,
+    join: Option<Res<crate::tutorial::first_run::JoinAfterTraining>>,
+    mut launch_mode: ResMut<LaunchMode>,
+    mut next: ResMut<NextState<AppState>>,
 ) {
+    if let Some(join) = join {
+        // OnExit(Playing) has already closed the solo training transport.
+        // Only now may the launch mode change to the accepted invite.
+        *launch_mode = join.0;
+        commands.remove_resource::<crate::tutorial::first_run::JoinAfterTraining>();
+        screen.set(MenuScreen::Hidden);
+        next.set(AppState::Connecting);
+        return;
+    }
     // Done here rather than at startup so it happens exactly once, on the path
     // that is about to list the saves.
     saves::migrate_legacy_saves();
@@ -1055,15 +1068,26 @@ fn clear_screen(mut commands: Commands, roots: Query<Entity, With<MenuRoot>>) {
 // Screens
 // ---------------------------------------------------------------------------
 
-fn show_mode_screen(mut commands: Commands, prompt: Res<FeedbackPrompt>) {
-    render_mode_screen(&mut commands, prompt.0);
+fn show_mode_screen(
+    mut commands: Commands,
+    prompt: Res<FeedbackPrompt>,
+    join: Option<Res<crate::tutorial::first_run::DeferredJoin>>,
+) {
+    render_mode_screen(&mut commands, prompt.0, join.is_some());
 }
 
 /// Split from the `OnEnter` system for the reason [`render_save_screen`] is:
 /// arming the feedback warning is not a `MenuScreen` transition, so
 /// [`refresh_mode_screen`] rebuilds the landing page in place instead.
-fn render_mode_screen(commands: &mut Commands, prompt: bool) {
+fn render_mode_screen(commands: &mut Commands, prompt: bool, invited: bool) {
     landing_shell(commands, |panel| {
+        if invited {
+            panel.spawn(landing_choice(
+                "Join invited game",
+                "Continue to the invitation you accepted before leaving Training.",
+                MenuAction::JoinDeferredInvite,
+            ));
+        }
         if prompt {
             feedback_confirmation_card(panel);
         }
@@ -1139,6 +1163,7 @@ fn feedback_confirmation_card(panel: &mut ChildSpawnerCommands) {
 fn refresh_mode_screen(
     mut commands: Commands,
     prompt: Res<FeedbackPrompt>,
+    join: Option<Res<crate::tutorial::first_run::DeferredJoin>>,
     roots: Query<Entity, With<MenuRoot>>,
 ) {
     if !prompt.is_changed() {
@@ -1147,7 +1172,7 @@ fn refresh_mode_screen(
     for root in &roots {
         commands.entity(root).try_despawn();
     }
-    render_mode_screen(&mut commands, prompt.0);
+    render_mode_screen(&mut commands, prompt.0, join.is_some());
 }
 
 /// Hands the form URL to whatever the player browses with.
@@ -2096,6 +2121,9 @@ fn handle_menu_clicks(
                 screen.set(MenuScreen::Multiplayer);
             }
             MenuAction::OpenTraining => screen.set(MenuScreen::Training),
+            MenuAction::JoinDeferredInvite => {
+                commands.queue(crate::tutorial::first_run::leave);
+            }
             // No forced antagonist: `arc::assign_campaign` rolls a hidden one,
             // preferring whoever this machine has not beaten.
             MenuAction::NewSave => {
@@ -2779,12 +2807,11 @@ mod tests {
             .id();
         app.update();
         assert_eq!(app.world().resource::<InputFocus>().get(), Some(confirm));
-        assert!(
-            !app.world()
-                .resource::<NavigationState>()
-                .eligible
-                .contains(&first)
-        );
+        assert!(!app
+            .world()
+            .resource::<NavigationState>()
+            .eligible
+            .contains(&first));
         app.world_mut().entity_mut(modal).despawn();
         app.update();
         assert_eq!(app.world().resource::<InputFocus>().get(), Some(second));
@@ -2838,6 +2865,46 @@ mod tests {
 
     fn state(app: &App) -> AppState {
         *app.world().resource::<State<AppState>>().get()
+    }
+
+    #[test]
+    fn leaving_first_training_restores_the_invite_only_after_entering_the_menu() {
+        let mut app = menu_app();
+        let join = LaunchMode::Join("127.0.0.1:5327".parse().unwrap());
+        app.add_systems(OnEnter(AppState::MainMenu), open_menu);
+        app.insert_resource(crate::tutorial::first_run::JoinAfterTraining(join));
+        assert_eq!(
+            *app.world().resource::<LaunchMode>(),
+            LaunchMode::Singleplayer
+        );
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::MainMenu);
+        app.update();
+        assert_eq!(*app.world().resource::<LaunchMode>(), join);
+        assert!(!app
+            .world()
+            .contains_resource::<crate::tutorial::first_run::JoinAfterTraining>());
+        app.update();
+        assert_eq!(state(&app), AppState::Connecting);
+        assert!(!app.world().contains_resource::<SaveSlot>());
+    }
+
+    #[test]
+    fn the_menu_can_resume_an_invite_after_quitting_training_normally() {
+        let mut app = menu_app();
+        let join = LaunchMode::Join("127.0.0.1:5327".parse().unwrap());
+        app.insert_resource(crate::tutorial::first_run::DeferredJoin(join));
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::MainMenu);
+        app.update();
+        click(&mut app, MenuAction::JoinDeferredInvite);
+        assert_eq!(*app.world().resource::<LaunchMode>(), join);
+        assert_eq!(state(&app), AppState::Connecting);
+        assert!(!app
+            .world()
+            .contains_resource::<crate::tutorial::first_run::DeferredJoin>());
     }
 
     /// Types a line, one keypress per character.
@@ -3085,7 +3152,6 @@ mod tests {
             "a loaded save's own arc must survive being loaded"
         );
     }
-
 
     /// Starts a LAN dial the way `--join` does, since the menu no longer can.
     ///

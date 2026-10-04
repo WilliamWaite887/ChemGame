@@ -67,7 +67,10 @@ impl GameLog {
         self.tried = true;
         let dir = crate::saves::data_root();
         if let Err(error) = std::fs::create_dir_all(&dir) {
-            warn!("could not create game log directory {}: {error}", dir.display());
+            warn!(
+                "could not create game log directory {}: {error}",
+                dir.display()
+            );
             return;
         }
         let path = dir.join("gamelog.txt");
@@ -155,9 +158,9 @@ fn log_events(
     for (member, speech, at) in &said {
         // Only what a chemist could hear. Crew talk station-wide (every
         // errand gets a line), and the player never sees most of it.
-        let heard = chemists.iter().any(|(_, _, chemist)| {
-            chemist.translation.distance(at.translation) <= HEARD_METRES
-        });
+        let heard = chemists
+            .iter()
+            .any(|(_, _, chemist)| chemist.translation.distance(at.translation) <= HEARD_METRES);
         if !heard {
             continue;
         }
@@ -216,7 +219,11 @@ fn log_events(
         let summary = format!(
             "shift {} sign={} called={}",
             shift.shift_number,
-            if shift.accepting_orders { "OPEN" } else { "CLOSED" },
+            if shift.accepting_orders {
+                "OPEN"
+            } else {
+                "CLOSED"
+            },
             shift.called
         );
         if log.shop.as_ref() != Some(&summary) {
@@ -259,9 +266,9 @@ fn log_snapshot(
     }
     log.snapshot_due = t + SNAPSHOT_SECONDS;
 
-    let clock = shift
-        .as_deref()
-        .map_or("shift ?".into(), |shift| format!("shift {}", shift.shift_number));
+    let clock = shift.as_deref().map_or("shift ?".into(), |shift| {
+        format!("shift {}", shift.shift_number)
+    });
     let score = shift.as_deref().map_or("?".into(), |shift| {
         format!("delivered {} botched {}", shift.succeeded, shift.botched)
     });
@@ -270,7 +277,9 @@ fn log_snapshot(
         .map_or("?".into(), |s| format!("{:.0} {:?}", s.value, s.band));
     let crew_total = crew.iter().count();
     let crew_down = crew.iter().filter(|body| body.0.collapsed).count();
-    let open_incidents = incidents.as_deref().map_or(0, |ledger| ledger.active().count());
+    let open_incidents = incidents
+        .as_deref()
+        .map_or(0, |ledger| ledger.active().count());
     let open_cases = cases.as_deref().map_or(0, |ledger| ledger.active().count());
     log.write(&format!(
         "SNAP t={t:.0} | {clock} | {score} | stability {stability} | crew {crew_total} ({crew_down} down) | incidents {open_incidents} | medical cases {open_cases}"
@@ -323,7 +332,8 @@ mod tests {
     #[test]
     fn every_radio_line_is_written_exactly_once() {
         // Never the real gamelog.txt: a test must not touch the game's files.
-        let path = std::env::temp_dir().join(format!("chemgame-gamelog-{}.txt", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("chemgame-gamelog-{}.txt", std::process::id()));
         let mut app = App::new();
         app.init_resource::<Time>()
             .init_resource::<RadioLog>()

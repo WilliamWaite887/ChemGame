@@ -691,7 +691,7 @@ mod tests {
     #[test]
     fn textbook_content_is_short_linked_and_complete() {
         let book = Textbook::default();
-        assert_eq!(book.0.len(), 23);
+        assert_eq!(book.0.len(), 24);
         let ids: std::collections::HashSet<_> = book.0.iter().map(|a| &a.id).collect();
         assert_eq!(ids.len(), book.0.len());
         for a in &book.0 {
@@ -754,6 +754,47 @@ mod tests {
             view.revision += 1;
             *app.world_mut().resource_mut::<PauseScreen>() = PauseScreen::TextbookArticle;
             app.update();
+        }
+    }
+    #[test]
+    fn joyeuse_guide_is_searchable_and_explains_only_station_services() {
+        let book = Textbook::default();
+        let guide = book
+            .0
+            .iter()
+            .find(|article| article.id == "joyeuse")
+            .unwrap();
+        for query in ["JOYEUSE", "AI", "advisory", "maintenance"] {
+            assert!(matches(guide, query), "guide missing search term {query}");
+        }
+        let text = format!(
+            "{} {} {} {} {}",
+            guide.summary,
+            guide.steps.join(" "),
+            guide.watch,
+            guide.experiment,
+            guide.diagram
+        );
+        for service in [
+            "Station status",
+            "Recipe advisory",
+            "Operations radio",
+            "intake",
+        ] {
+            assert!(text.contains(service), "guide missing service {service}");
+        }
+        let lower = text.to_lowercase();
+        for spoiler in [
+            "antagonist",
+            "rogue",
+            "drift",
+            "purge",
+            "betray",
+            "isolation",
+            "emp",
+            "cryostylane",
+        ] {
+            assert!(!lower.contains(spoiler), "guide reveals {spoiler}");
         }
     }
     #[test]

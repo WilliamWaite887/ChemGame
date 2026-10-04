@@ -2319,9 +2319,10 @@ pub(crate) fn handle_delivery(
         ) {
             continue;
         }
-        let Some((container_entity, container, _)) = containers.iter().find(|(_, _, slot)| {
-            slot.owner == player && slot.slot == CarrySlot::Hand(active_hand)
-        }) else {
+        let Some((container_entity, container, _)) = containers
+            .iter()
+            .find(|(_, _, slot)| slot.owner == player && slot.slot == CarrySlot::Hand(active_hand))
+        else {
             continue;
         };
 
@@ -2668,10 +2669,10 @@ fn complete_delivery(
         // contents; leaving a full container behind as well would mean the same
         // batch existed twice.
         let mut accepted = chem_sim::Solution::unbounded();
-        let _ = container.solution.clone().transfer_to(
-            &mut accepted,
-            container.solution.total_volume(),
-        );
+        let _ = container
+            .solution
+            .clone()
+            .transfer_to(&mut accepted, container.solution.total_volume());
         let receipt = DeliveryReceipt {
             id: receipt_id(&member.name, &retains.request, order.waited),
             recipient: member.name.clone(),
@@ -5208,7 +5209,11 @@ mod tests {
 
         assert_eq!(shift.npc_standing(dubois), 6);
         assert_eq!(shift.npc_standing(amari), 0, "Amari must be untouched");
-        assert_eq!(shift.npc_standing(janitor), 0, "the janitor must be untouched");
+        assert_eq!(
+            shift.npc_standing(janitor),
+            0,
+            "the janitor must be untouched"
+        );
         assert_eq!(
             shift.standing(Department::Service),
             2,

@@ -358,7 +358,9 @@ fn project_department_status(
             workers_total: state.workers_total,
             supply: supplies
                 .as_deref()
-                .map_or(super::StockLevel::Stocked, |supplies| supplies.reading(row.0)),
+                .map_or(super::StockLevel::Stocked, |supplies| {
+                    supplies.reading(row.0)
+                }),
         };
         // Change detection drives replication, so only write on a real change.
         if *status != next {

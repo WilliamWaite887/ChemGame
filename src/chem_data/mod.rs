@@ -61,6 +61,7 @@ fn finish_loading(
     from_args: Option<Res<crate::net::LaunchedFromArgs>>,
     mode: Res<crate::net::LaunchMode>,
     acceptance: Option<Res<crate::legal::Acceptance>>,
+    first_run: Option<Res<crate::tutorial::first_run::FirstRun>>,
 ) {
     // Asset reads finish independently. Removing the first result before the
     // other exists permanently loses it and leaves startup on Loading.
@@ -92,6 +93,11 @@ fn finish_loading(
                 acceptance.is_some_and(|accepted| accepted.0),
                 crate::legal::pre_release_enabled(),
             );
+            let (first, destination) = first_training_route(
+                first,
+                destination,
+                first_run.as_ref().is_some_and(|first| first.pending()),
+            );
             // Remembered before the gates intercept, because it cannot be
             // re-derived afterwards — see `legal::LaunchDestination`.
             commands.insert_resource(crate::legal::LaunchDestination(destination));
@@ -102,6 +108,27 @@ fn finish_loading(
             // every recipe downstream would misbehave in confusing ways.
             panic!("chemistry data is invalid: {error}");
         }
+    }
+}
+
+/// The agreement and notice retain priority; a fresh launch then enters the
+/// tutorial regardless of whether it originated at Play or a Steam invite.
+fn first_training_route(
+    first: AppState,
+    destination: AppState,
+    onboarding: bool,
+) -> (AppState, AppState) {
+    if onboarding {
+        (
+            if first == destination {
+                AppState::FirstRunTraining
+            } else {
+                first
+            },
+            AppState::FirstRunTraining,
+        )
+    } else {
+        (first, destination)
     }
 }
 
@@ -198,6 +225,33 @@ mod tests {
             }
         }
         all
+    }
+
+    #[test]
+    fn first_launch_training_follows_legal_gates_for_every_launch_shape() {
+        for (from_args, mode) in every_launch() {
+            for accepted in [false, true] {
+                for pre_release in [false, true] {
+                    let (first, destination) =
+                        next_state_after_loading(from_args, mode, accepted, pre_release);
+                    let expected = if !accepted {
+                        AppState::Agreement
+                    } else if pre_release {
+                        AppState::PreRelease
+                    } else {
+                        AppState::FirstRunTraining
+                    };
+                    assert_eq!(
+                        first_training_route(first, destination, true),
+                        (expected, AppState::FirstRunTraining)
+                    );
+                    assert_eq!(
+                        first_training_route(first, destination, false),
+                        (first, destination)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

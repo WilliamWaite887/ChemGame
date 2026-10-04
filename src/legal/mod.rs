@@ -19,7 +19,7 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::menu::{choice, menu_panel_shell};
-use crate::ui::{TEXT_DIM, WARNING_BG, WARNING_BORDER, plain_markdown};
+use crate::ui::{plain_markdown, TEXT_DIM, WARNING_BG, WARNING_BORDER};
 use crate::AppState;
 
 /// Whether the early-access notice shows on launch.
@@ -189,9 +189,8 @@ impl Plugin for LegalPlugin {
             .add_systems(OnExit(AppState::PreRelease), clear_screen)
             .add_systems(
                 Update,
-                handle_legal_clicks.run_if(
-                    in_state(AppState::Agreement).or_else(in_state(AppState::PreRelease)),
-                ),
+                handle_legal_clicks
+                    .run_if(in_state(AppState::Agreement).or_else(in_state(AppState::PreRelease))),
             );
     }
 }
@@ -201,11 +200,10 @@ impl Plugin for LegalPlugin {
 /// The debug playtest harnesses and the capture tools drive the game by waiting
 /// on states; a gate nobody clicks would hang them forever. Shipping builds
 /// never take this path.
-fn bypassed() -> bool {
+pub(crate) fn bypassed() -> bool {
     cfg!(debug_assertions)
-        && std::env::args().any(|arg| {
-            arg.ends_with("-playtest") || arg == "--asset-tour" || arg == "--trailer"
-        })
+        && std::env::args()
+            .any(|arg| arg.ends_with("-playtest") || arg == "--asset-tour" || arg == "--trailer")
 }
 
 /// Whether the pre-release notice should show at all.
@@ -476,9 +474,8 @@ mod tests {
             .add_message::<AppExit>()
             .add_systems(
                 Update,
-                handle_legal_clicks.run_if(
-                    in_state(AppState::Agreement).or_else(in_state(AppState::PreRelease)),
-                ),
+                handle_legal_clicks
+                    .run_if(in_state(AppState::Agreement).or_else(in_state(AppState::PreRelease))),
             );
         app.world_mut()
             .resource_mut::<NextState<AppState>>()

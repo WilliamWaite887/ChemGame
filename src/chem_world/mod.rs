@@ -975,7 +975,7 @@ fn expose_bodies_to_puddles(
                 body_transform.translation.y,
                 chemists.contains(target),
             ) || horizontal_distance(puddle_transform.translation, body_transform.translation)
-                    > puddle.radius
+                > puddle.radius
             {
                 continue;
             }
@@ -1053,9 +1053,9 @@ fn hazard_extent(puddle: &ChemicalPuddle, db: &ChemDb) -> Option<f32> {
         }
         for effect in &reagent.world_effects {
             match *effect {
-                WorldEffect::Aura {
-                    status, radius, ..
-                } if status.is_harmful() => mark(radius * purity.sqrt()),
+                WorldEffect::Aura { status, radius, .. } if status.is_harmful() => {
+                    mark(radius * purity.sqrt())
+                }
                 WorldEffect::Slippery { .. } => {}
                 effect if effect.is_harmful() => mark(puddle.radius),
                 _ => {}
@@ -1338,7 +1338,12 @@ fn apply_lingering_effects(
                     .solution
                     .iter()
                     .any(|(id, _)| db.reagents.get(id).material.water)
-                || !touching(from.translation, from_puddle.radius, to.translation, puddle.radius)
+                || !touching(
+                    from.translation,
+                    from_puddle.radius,
+                    to.translation,
+                    puddle.radius,
+                )
                 || !connected(from.translation, to.translation, &solids, source, entity)
             {
                 continue;
@@ -1351,7 +1356,11 @@ fn apply_lingering_effects(
     for (entity, transform, mut body, mut blood) in &mut bodies {
         let chemist = chemists.contains(entity);
         for (puddle_entity, puddle_transform, puddle) in &puddles {
-            let at_feet = underfoot(puddle_transform.translation.y, transform.translation.y, chemist);
+            let at_feet = underfoot(
+                puddle_transform.translation.y,
+                transform.translation.y,
+                chemist,
+            );
             // Fumes and radiation reach a little further up and down.
             let height = (puddle_transform.translation.y - transform.translation.y).abs();
             let distance = horizontal_distance(puddle_transform.translation, transform.translation);
@@ -1409,8 +1418,7 @@ fn age_puddles(
         // Fuel only burns down while lit; a laid trap keeps until somebody
         // lights it or it evaporates.
         if puddle.ignited {
-            puddle.flammable_remaining =
-                (puddle.flammable_remaining - time.delta_secs()).max(0.0);
+            puddle.flammable_remaining = (puddle.flammable_remaining - time.delta_secs()).max(0.0);
         }
         // Ignited spills burn off faster; the damaging world-effect pass can
         // set this flag without inventing a separate fire entity.
@@ -1560,12 +1568,11 @@ fn respond_to_unwanted_exposure(
                 .map(|(entity, transform, _)| (entity, transform.translation)),
         );
         // Knocked out by the very blow: nobody is calling this in themselves.
-        let muted = blood.0.communication_suppression() >= 0.5
-            || body.is_some_and(|body| body.0.collapsed);
+        let muted =
+            blood.0.communication_suppression() >= 0.5 || body.is_some_and(|body| body.0.collapsed);
         // An officer who is hit stays and fights; `combat::security` takes
         // them. Everyone else gets out.
-        let stays =
-            harm.blow && Department::from_role(&victim.role) == Some(Department::Security);
+        let stays = harm.blow && Department::from_role(&victim.role) == Some(Department::Security);
         if muted && !witnessed {
             // The victim still recognizes the attack and leaves, but cannot
             // identify it over the radio while the status is active. Mark the
@@ -1745,12 +1752,7 @@ fn update_puddle_visuals(
                     } else if icy {
                         // Frozen: pale and nearly opaque, the floor barely
                         // showing through.
-                        Color::srgba(
-                            r * 0.3 + 0.62,
-                            g * 0.3 + 0.67,
-                            b * 0.3 + 0.70,
-                            0.86,
-                        )
+                        Color::srgba(r * 0.3 + 0.62, g * 0.3 + 0.67, b * 0.3 + 0.70, 0.86)
                     } else {
                         Color::srgba(r, g, b, 0.58)
                     };
@@ -1805,9 +1807,8 @@ fn update_puddle_lights(
             children.and_then(|children| children.iter().find(|child| lights.contains(*child)));
         let wanted = if puddle.ignited {
             let seed = (entity.to_bits() % 17) as f32;
-            let flicker = 1.0
-                + 0.18 * (now * 13.0 + seed).sin()
-                + 0.10 * (now * 29.0 + seed * 2.3).sin();
+            let flicker =
+                1.0 + 0.18 * (now * 13.0 + seed).sin() + 0.10 * (now * 29.0 + seed * 2.3).sin();
             Some((
                 Color::srgb(1.0, 0.55, 0.20),
                 45_000.0 * puddle.ignition_intensity.max(0.75) * flicker,
@@ -2125,7 +2126,8 @@ mod tests {
     fn overlapping_puddles_merge_without_losing_chemistry() {
         let db = chemistry();
         let mut app = App::new();
-        app.insert_resource(chemistry()).add_systems(Update, merge_puddles);
+        app.insert_resource(chemistry())
+            .add_systems(Update, merge_puddles);
         app.world_mut().spawn((
             ChemicalPuddle::from_solution(solution(&db, "water", 10), None),
             Transform::default(),
@@ -2151,7 +2153,8 @@ mod tests {
         for (left_key, right_key, merges) in [("potassium", "water", true), ("oil", "oil", false)] {
             let db = chemistry();
             let mut app = App::new();
-            app.insert_resource(chemistry()).add_systems(Update, merge_puddles);
+            app.insert_resource(chemistry())
+                .add_systems(Update, merge_puddles);
             let left = ChemicalPuddle::from_solution(solution(&db, left_key, 10), None);
             let right = ChemicalPuddle::from_solution(solution(&db, right_key, 10), None);
             let distance = left.radius + right.radius - 0.02;
@@ -2170,7 +2173,11 @@ mod tests {
                 .query::<&ChemicalPuddle>()
                 .iter(app.world())
                 .count();
-            assert_eq!(count, if merges { 1 } else { 2 }, "{left_key} + {right_key}");
+            assert_eq!(
+                count,
+                if merges { 1 } else { 2 },
+                "{left_key} + {right_key}"
+            );
         }
     }
 
@@ -2190,7 +2197,12 @@ mod tests {
             .collect();
         app.insert_resource(db).init_resource::<Time>().add_systems(
             Update,
-            (initialize_puddle_profile, merge_puddles, spread_puddle_ignition, age_puddles)
+            (
+                initialize_puddle_profile,
+                merge_puddles,
+                spread_puddle_ignition,
+                age_puddles,
+            )
                 .chain(),
         );
         app.update();
@@ -2218,7 +2230,8 @@ mod tests {
     fn mixed_attribution_becomes_unknown_when_puddles_merge() {
         let db = chemistry();
         let mut app = App::new();
-        app.insert_resource(chemistry()).add_systems(Update, merge_puddles);
+        app.insert_resource(chemistry())
+            .add_systems(Update, merge_puddles);
         let owner = app.world_mut().spawn_empty().id();
         app.world_mut().spawn((
             ChemicalPuddle::from_solution(solution(&db, "water", 10), Some(owner)),
@@ -2470,7 +2483,12 @@ mod tests {
             .add_message::<crate::machines::ReactionsFired>()
             .add_systems(
                 Update,
-                (initialize_puddle_profile, affect_world_with_new_puddles, react_puddles).chain(),
+                (
+                    initialize_puddle_profile,
+                    affect_world_with_new_puddles,
+                    react_puddles,
+                )
+                    .chain(),
             );
 
         for _ in 0..30 {
@@ -2575,10 +2593,7 @@ mod tests {
                 Bloodstream::default(),
             ))
             .id();
-        let beaker = app
-            .world_mut()
-            .spawn(crate::containers::HeldBy(body))
-            .id();
+        let beaker = app.world_mut().spawn(crate::containers::HeldBy(body)).id();
         app.insert_resource(db).init_resource::<Time>().add_systems(
             Update,
             (
@@ -2595,17 +2610,33 @@ mod tests {
         app.world_mut()
             .resource_mut::<Time>()
             .advance_by(Duration::from_millis(100));
-        app.world_mut().get_mut::<Transform>(body).unwrap().translation.x += speed * 0.1;
+        app.world_mut()
+            .get_mut::<Transform>(body)
+            .unwrap()
+            .translation
+            .x += speed * 0.1;
         app.update();
-        let down = app.world().get::<Bloodstream>(body).unwrap().0.knocked_down();
-        let dropped = app.world().get::<crate::containers::HeldBy>(beaker).is_none();
+        let down = app
+            .world()
+            .get::<Bloodstream>(body)
+            .unwrap()
+            .0
+            .knocked_down();
+        let dropped = app
+            .world()
+            .get::<crate::containers::HeldBy>(beaker)
+            .is_none();
         (down, dropped)
     }
 
     #[test]
     fn lube_floors_a_walker_and_takes_what_they_carry() {
         assert_eq!(cross_spill("space_lube", 3.0), (true, true));
-        assert_eq!(cross_spill("space_lube", 0.0), (false, false), "standing still is safe");
+        assert_eq!(
+            cross_spill("space_lube", 0.0),
+            (false, false),
+            "standing still is safe"
+        );
     }
 
     #[test]
@@ -2619,7 +2650,10 @@ mod tests {
         let mut blood = Bloodstream::default();
         blood.0.add_status(StatusKind::KnockedDown, 2.0, 1.0);
         assert!(blood.0.knocked_down());
-        assert!(!crate::crew::wants_medical_attention(&Body::default(), Some(&blood)));
+        assert!(!crate::crew::wants_medical_attention(
+            &Body::default(),
+            Some(&blood)
+        ));
         assert_eq!(blood.0.movement_multiplier(), 0.0);
     }
 
@@ -2649,7 +2683,10 @@ mod tests {
             .insert_resource(clock)
             .add_systems(Update, apply_lingering_effects);
         app.update();
-        app.world_mut().entity_mut(body).take::<Bloodstream>().unwrap()
+        app.world_mut()
+            .entity_mut(body)
+            .take::<Bloodstream>()
+            .unwrap()
     }
 
     #[test]
@@ -2706,7 +2743,10 @@ mod tests {
         }
         let floor = app.world().get::<ChemicalPuddle>(wet).unwrap();
         assert!(floor.solution.volume_of(ice).is_positive());
-        assert!(floor.slip_strength >= 1.0, "ice floors walkers, not just runners");
+        assert!(
+            floor.slip_strength >= 1.0,
+            "ice floors walkers, not just runners"
+        );
     }
 
     /// The real plugin, in the Playing state, so a query conflict in any
@@ -2759,7 +2799,12 @@ mod tests {
             .init_resource::<RadioLog>()
             .init_resource::<Time>()
             .add_systems(Update, complain_about_mess);
-        let chemist = app.world_mut().spawn(Chemist { client: ClientId::Server }).id();
+        let chemist = app
+            .world_mut()
+            .spawn(Chemist {
+                client: ClientId::Server,
+            })
+            .id();
         app.world_mut().spawn((
             ChemicalPuddle::from_solution(solution(&db, "oil", 10), Some(chemist)),
             Transform::default(),
@@ -2776,11 +2821,16 @@ mod tests {
             },
             Transform::from_xyz(1.0, crate::crew::BODY_OFFSET, 0.0),
         ));
-        let before = app.world().resource::<Shift>().standing(Department::Engineering);
+        let before = app
+            .world()
+            .resource::<Shift>()
+            .standing(Department::Engineering);
 
         app.update();
         assert_eq!(
-            app.world().resource::<Shift>().standing(Department::Engineering),
+            app.world()
+                .resource::<Shift>()
+                .standing(Department::Engineering),
             before,
             "a fresh spill is not yet a mess"
         );
@@ -2792,7 +2842,9 @@ mod tests {
         }
 
         assert_eq!(
-            app.world().resource::<Shift>().standing(Department::Engineering),
+            app.world()
+                .resource::<Shift>()
+                .standing(Department::Engineering),
             before - 1,
             "one complaint, for the chemist's spill only"
         );

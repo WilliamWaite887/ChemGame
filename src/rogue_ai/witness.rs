@@ -103,7 +103,8 @@ pub(super) fn report(
                 let (Some(role), Some(at)) = (DeviceRole::of_spot(&spot), spots.get(&spot)) else {
                     continue;
                 };
-                let Some(witness) = crew_sighting(attacks::emitter(at), SIGHT_METRES, standing(), &solids)
+                let Some(witness) =
+                    crew_sighting(attacks::emitter(at), SIGHT_METRES, standing(), &solids)
                 else {
                     continue;
                 };
@@ -136,7 +137,15 @@ pub(super) fn lead(
     let wanted = (hostile(campaign.as_deref(), &progress) && progress.discovered).then(|| {
         fill(
             &script.lead,
-            &[("count", &progress.reported.iter().filter(|s| *s != CORE).count().to_string())],
+            &[(
+                "count",
+                &progress
+                    .reported
+                    .iter()
+                    .filter(|s| *s != CORE)
+                    .count()
+                    .to_string(),
+            )],
         )
     });
     for (entity, device, lead) in &mut cores {

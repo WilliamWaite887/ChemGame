@@ -155,7 +155,11 @@ pub fn assistant_profile(name: &str) -> Option<NpcJobProfile> {
         .map(|capability| JobCapability::new(*capability));
     Some(
         NpcJobProfile::new(resident.home, NarrativeTier::Support, capabilities)
-            .with_cross_training([JobDomain::Botany, JobDomain::Service, JobDomain::Engineering]),
+            .with_cross_training([
+                JobDomain::Botany,
+                JobDomain::Service,
+                JobDomain::Engineering,
+            ]),
     )
 }
 
@@ -256,7 +260,11 @@ mod tests {
         assert_eq!(aleksy.primary, JobDomain::Botany);
 
         for profile in [&boyle, &aleksy] {
-            for domain in [JobDomain::Botany, JobDomain::Service, JobDomain::Engineering] {
+            for domain in [
+                JobDomain::Botany,
+                JobDomain::Service,
+                JobDomain::Engineering,
+            ] {
                 assert!(
                     profile.works_in(domain),
                     "an assistant should work in {domain:?}",

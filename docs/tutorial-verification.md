@@ -165,3 +165,127 @@ regression, both deliveries without repeated inspection, and item-marker tests.
 Follow-up clippy completed with the existing warning baseline and no diagnostics
 in tutorial or textbook code. Its one new match-style suggestion was applied;
 clippy was rerun successfully. This last rewrite preserves the tested condition.
+
+## JOYEUSE station-assistance introduction — 2026-10-04
+
+The existing textbook step now introduces JOYEUSE's ordinary career services:
+station status, department boards, recipe advisories, and maintenance delivery.
+The linked page is required for that step; unrelated textbook visits do not count.
+The page is searchable, uses the normal instruction bindings, and contains no
+encounter instructions. Training terminals remain disabled.
+
+Executed on the current checkout: tutorial filter 17 passed; textbook filter 8
+passed (including one tutorial test already counted); training-marker filter 1
+passed. This is 25 unique focused tests. `cargo build --offline` and
+`git diff --check` passed. The build retained 21 existing warnings.
+
+No rendered or unfamiliar-player testing was performed. Source inspection also
+found that the scripted core driver's Select step still moves one item between
+hands, while current lesson evidence requires two full hands and left active.
+That driver needs updating before its historical rendered results can be renewed.
+
+## First-start introduction — 2026-10-04
+
+The core course starts automatically once for a new player, after the agreement
+and pre-release notice. Leaving is allowed immediately. The local onboarding
+marker records starting rather than completing Training; returning players with
+existing legal acceptance, Training progress, or careers keep normal startup.
+Accepted invitations are deferred while the solo lab is open and restored after
+its transport closes. The ordinary Quit to menu path retains an invite button.
+
+Headless regressions cover marker persistence across interrupted legal startup,
+returning-player migration, all launch shapes and legal-gate combinations, Steam
+invites during the gates/introduction, and the leave/menu handoff. They use
+temporary marker paths and do not write the player's real onboarding record.
+
+Executed after this change: `cargo test --bin chemgame --offline --quiet` passed
+all 2,277 tests, including nine new onboarding/launch/invite regressions.
+`cargo build --offline --quiet` and `git diff --check` passed. Existing build
+warnings remain. The updated development executable was built without launching
+the game.
+
+Manual acceptance remains pending:
+
+1. With a genuinely fresh profile, accept the agreement and notice; confirm the
+   bearings exercise opens directly with a readable welcome and leave guidance.
+2. Leave through Training help or Quit to menu, then restart the game; confirm
+   Training does not open again and can be resumed through main menu Training.
+3. Quit before accepting the agreement, relaunch, and then accept; confirm the
+   introduction still opens. Repeat while the pre-release notice is showing.
+4. Launch with a friend's invite, leave Training, and confirm the invited lobby
+   connects. Also accept an invite during Training and try the normal menu exit.
+5. Open an existing profile; confirm the notice leads to its ordinary destination.
+
+These flow checks do not replace the separate callout placement and unfamiliar-
+player comprehension checks above.
+
+
+## Approved tutorial audit repairs — 2026-10-04
+
+The shared task view now keeps objectives, next actions, retry feedback and
+progress inside relevant panels. World guidance uses scaled, measured placement,
+active-hand/backpack instructions and navigation waypoints. Speech replacements
+refresh their existing bubbles. The independent lesson offers actions only on
+request. The scripted driver now collects a second beaker and requests a hand
+switch, opens the Kelotane recipe, targets pH 8, and uses a second Aloe extract.
+
+Regression coverage includes unrelated machine loads, growing one batch versus
+two simultaneous batches, contaminated scans and correction, exact packaging
+forms/doses, same-sample pH tests, spontaneous patient recovery, unrelated heated
+samples, spill location, authorized paper/injection observations, live speech
+replacement, panel task propagation, independent hint/progress presentation, and
+a second real Aloe grind and HPLC run in a reused receiving beaker.
+
+Manual acceptance remains pending: run every core step and all seven practice
+lessons, inspect long wrapped text at 100–150% UI scale and a nonzero camera
+viewport, check wall/doorway route cues, change bindings during instructor speech,
+read help while preserving its scroll, exercise inactive-hand/backpack recovery,
+and try an unsuccessful second delivery after the first succeeds. Confirm JOYEUSE
+teaches ordinary station services without revealing antagonist behavior. No game
+process is launched by this implementation pass.
+
+
+Executed for the approved repairs: `cargo test --workspace --offline` passed all
+2,509 tests (2,303 game tests, 198 chemistry/support tests and eight doctests).
+The focused tutorial run also passed 32 tests before the additional provenance
+and scroll regressions. `cargo check --bin chemgame --tests --offline` passed.
+The existing compiler warnings remain unrelated to the tutorial changes.
+
+`cargo build --offline` passed for the final source, and `git diff --check` passed.
+The development executable includes these repairs; rendered validation remains
+pending and no interactive game session was launched. Changes remain uncommitted.
+
+
+## Training follow-up — 2026-10-04
+
+The supplied sample now sits on a clear front-right worktop position beside the
+static vial rack, with a distinctive practice label. Guidance points to the
+physical bottle using a geometric tether and target ring, replacing font arrows.
+The authored-map regression checks the position against the bench/rack envelopes
+and the terminal's route inside Training.
+
+JOYEUSE is introduced by opening its actual wall-mounted Chemistry terminal.
+The standard console renders its ordinary controls and accepts normal authorized
+interaction and button requests. Training supplies an already-known Kelotane
+advisory without granting new research; encounter systems remain career-only.
+Regression coverage checks range rejection, normal menus/status/advisory, no
+antagonist content, and that the correct local panel, rather than a textbook visit
+or another terminal, is required for tutorial evidence.
+
+The independent finale is one 20u Kelotane bulk supply request, delivered in a
+beaker and retained by the customer. It uses normal bulk grading and requires a
+matching analysis of the actual delivered beaker. There is no second customer or
+bottle split. Its positive control uses real dispensing, analysis, ejection and
+handoff and checks that the supply is retained rather than ingested.
+
+Manual acceptance remains pending: confirm the pointer identifies the bottle
+clearly from the approach shown in the screenshot, open and try both terminal
+controls, and complete the single 20u supply order. No game process was launched.
+
+Executed on the final follow-up source: `cargo test --workspace --offline` passed
+all 2,513 tests (2,307 game tests, 198 support tests, eight doctests).
+`git diff --check` also passed. Terminal interaction, bulk handoff and guide/map
+checks are automated evidence; rendered acceptance still needs a manual playtest.
+
+`cargo build --offline` passed for the final follow-up source; the development
+executable is updated. Existing compiler warnings remain. Changes are uncommitted.

@@ -387,7 +387,8 @@ impl Knowledge {
             Entry::Locked { hints_revealed } => hints_revealed + 1,
             Entry::Known => return false,
         };
-        self.entries.insert(reaction, Entry::Locked { hints_revealed });
+        self.entries
+            .insert(reaction, Entry::Locked { hints_revealed });
         true
     }
 
@@ -989,10 +990,17 @@ mod tests {
         let config = station_orders();
         let mut previous = STARTING_RECIPES.len();
         for milestone in &config.milestones {
-            assert!(milestone.recipes_known > previous, "rungs must strictly climb");
+            assert!(
+                milestone.recipes_known > previous,
+                "rungs must strictly climb"
+            );
             previous = milestone.recipes_known;
         }
-        let mut unlocked: Vec<_> = config.milestones.iter().flat_map(|m| m.unlocks.clone()).collect();
+        let mut unlocked: Vec<_> = config
+            .milestones
+            .iter()
+            .flat_map(|m| m.unlocks.clone())
+            .collect();
         let total = unlocked.len();
         unlocked.dedup();
         assert_eq!(unlocked.len(), total, "a requisition unlocks at one rung");

@@ -16,13 +16,12 @@ use serde::{Deserialize, Serialize};
 use crate::audio::{EmitWorldSfx, Sfx};
 use crate::body::ApplyHeldRequested;
 use crate::chem_data::ChemDb;
-use crate::containers::{
-    active_hand_item, free_carry_slot, item_in_hand, set_down_lift, spawn_container, ActiveHand,
-    CarrySlot, Container, ContainerKind, HeldBy, InSlot, InSlotB, InSlotC, InventorySlot,
-    Stored,
-};
 #[cfg(test)]
 use crate::containers::Hand;
+use crate::containers::{
+    active_hand_item, free_carry_slot, item_in_hand, set_down_lift, spawn_container, ActiveHand,
+    CarrySlot, Container, ContainerKind, HeldBy, InSlot, InSlotB, InSlotC, InventorySlot, Stored,
+};
 use crate::interaction::{
     InteractRequested, InteractionMode, LeaveMachineRequested, MachineOpened,
 };
@@ -55,6 +54,7 @@ impl Plugin for MachinePlugin {
         // the server decides. `ReactionsFired` stays local because it is a
         // server-side consequence, not a request.
         app.add_mapped_client_message::<DispenseRequested>(Channel::Ordered)
+            .add_mapped_client_message::<AdjustPhRequested>(Channel::Ordered)
             .add_mapped_client_message::<EjectRequested>(Channel::Ordered)
             .add_mapped_client_message::<EmptyRequested>(Channel::Ordered)
             .add_mapped_client_message::<TakeRequested>(Channel::Ordered)
@@ -106,6 +106,8 @@ impl Plugin for MachinePlugin {
                     // needs the same spawn(authority)/dress(everywhere) split
                     // every other pickable thing in the lab already uses.
                     dress_overclock,
+                    // Outside the chain above, which is at bevy's tuple limit.
+                    handle_adjust_ph.before(tick_reactions).run_if(is_authority),
                 )
                     .run_if(in_state(AppState::Playing)),
             );
@@ -471,7 +473,7 @@ impl Default for DispenseAmount {
 /// The analyzer's most recent separation result.
 ///
 /// Replicated with the machine so both chemists see the same yield accounting,
-/// including the reject beaker that the authority placed beside it.  Keeping
+/// including how much went to the reject chamber.  Keeping
 /// the report after the click also lets the result remain readable after the
 /// source solution has already changed.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -496,6 +498,23 @@ pub struct DispenseRequested {
     pub machine: Entity,
     pub reagent: ReagentId,
 }
+
+/// Nudges the pH of the beaker in one slot by [`BUFFER_PH_STEP`]. Every
+/// chemistry machine except the HPLC offers it, so a pH-sensitive reaction
+/// never needs a round trip to the ChemMaster.
+#[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
+pub struct AdjustPhRequested {
+    #[entities]
+    pub machine: Entity,
+    pub slot: MachineSlot,
+    pub acidic: bool,
+}
+
+/// pH moved by one press of an acidic or basic buffer control.
+pub const BUFFER_PH_STEP: f32 = 1.0;
+
+/// Fraction of purity every reagent loses per buffer press.
+pub const BUFFER_PURITY_COST: f32 = 0.03;
 
 /// Reactions that just took place in a container.
 ///
@@ -1617,13 +1636,14 @@ fn handle_dispense(
         let reagent = db.reagents.get(request.reagent);
         let (overflow, report) = container.mutate(&db, |solution| match reagent.key.as_str() {
             "acidic_buffer" | "basic_buffer" if !solution.is_empty() => {
-                let resulting = solution.total_volume() + amount.0;
-                let movement = amount.0.as_f32() / resulting.as_f32() * 30.0;
-                solution.shift_ph(if reagent.key == "acidic_buffer" {
-                    -movement
-                } else {
-                    movement
-                });
+                solution.buffer_ph(
+                    if reagent.key == "acidic_buffer" {
+                        -BUFFER_PH_STEP
+                    } else {
+                        BUFFER_PH_STEP
+                    },
+                    BUFFER_PURITY_COST,
+                );
                 Units::ZERO
             }
             "acidic_buffer" | "basic_buffer" => amount.0,
@@ -1645,6 +1665,64 @@ fn handle_dispense(
             if let Ok(transform) = transforms.get(request.machine) {
                 emit_world_sfx(&mut sounds, Sfx::DispensePour, transform.translation);
             }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_adjust_ph(
+    db: Res<ChemDb>,
+    mut requests: MessageReader<FromClient<AdjustPhRequested>>,
+    mut fired: MessageWriter<ReactionsFired>,
+    machine_states: Query<&Machine>,
+    chemists: Query<(Entity, &Chemist)>,
+    bodies: Query<&crate::body::Body>,
+    bloodstreams: Query<&crate::body::Bloodstream>,
+    slotted: Query<(Entity, &InSlot)>,
+    slotted_b: Query<(Entity, &InSlotB)>,
+    mut containers: Query<&mut Container>,
+) {
+    for request in requests.read() {
+        if authorized_machine_actor(
+            request.client_id,
+            machine_states.get(request.machine).ok(),
+            &[
+                MachineKind::ChemMaster5000,
+                MachineKind::MixingChamber,
+                MachineKind::ReactionChamber,
+            ],
+            &chemists,
+            &bodies,
+            &bloodstreams,
+        )
+        .is_none()
+        {
+            continue;
+        }
+        let target = match request.slot {
+            MachineSlot::A => slotted_container(request.machine, &slotted),
+            MachineSlot::B => slotted_container_b(request.machine, &slotted_b),
+            MachineSlot::C => None,
+        };
+        let Some(mut container) = target.and_then(|t| containers.get_mut(t).ok()) else {
+            continue;
+        };
+        if container.solution.is_empty() {
+            continue;
+        }
+        let target = target.unwrap();
+        let (_, report) = container.mutate(&db, |solution| {
+            solution.buffer_ph(
+                if request.acidic {
+                    -BUFFER_PH_STEP
+                } else {
+                    BUFFER_PH_STEP
+                },
+                BUFFER_PURITY_COST,
+            );
+        });
+        if let Some(message) = ReactionsFired::from_report(target, &report) {
+            fired.write(message);
         }
     }
 }
@@ -1960,10 +2038,7 @@ fn handle_combine_hands(
             continue;
         }
         let Ok(
-            [
-                (_, mut source_container, source_reacting),
-                (_, mut destination_container, destination_reacting),
-            ],
+            [(_, mut source_container, source_reacting), (_, mut destination_container, destination_reacting)],
         ) = containers.get_many_mut([tool, other])
         else {
             continue;
@@ -2068,21 +2143,27 @@ fn handle_buffer_transfer(
     slotted_b: Query<(Entity, &InSlotB)>,
     mut containers: Query<&mut Container>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
+    mut observations: Option<ResMut<Messages<crate::interaction::observations::ActionCommitted>>>,
 ) {
     for request in requests.read() {
-        if authorized_machine_actor(
+        let Some(actor) = authorized_machine_actor(
             request.client_id,
             machine_states.get(request.machine).ok(),
-            &[MachineKind::MixingChamber],
+            &[MachineKind::MixingChamber, MachineKind::Analyzer],
             &chemists,
             &bodies,
             &bloodstreams,
-        )
-        .is_none()
-        {
+        ) else {
             continue;
-        }
-        if active.contains(request.machine) {
+        };
+        // The analyzer's reject chamber only ever pours out; it is filled by
+        // purifying, never by hand.
+        if active.contains(request.machine)
+            || (request.direction == BufferDirection::ToBuffer
+                && machine_states
+                    .get(request.machine)
+                    .is_ok_and(|m| m.kind == MachineKind::Analyzer))
+        {
             continue;
         }
         let Ok(mut buffer) = buffers.get_mut(request.machine) else {
@@ -2108,6 +2189,8 @@ fn handle_buffer_transfer(
         let container_prepared = prepared
             .as_ref()
             .and_then(|p| p.get(target, &container.solution));
+        let volume_before = container.solution.volume_of(request.reagent);
+        let source = container.solution.clone();
         let moved_any = match request.direction {
             BufferDirection::ToBuffer => {
                 // Pulling a single named reagent out of a mixture is the whole
@@ -2160,6 +2243,25 @@ fn handle_buffer_transfer(
             }
         };
         if moved_any {
+            if let Some(observations) = observations.as_mut() {
+                let amount = Units::from_raw(
+                    (volume_before - container.solution.volume_of(request.reagent))
+                        .raw()
+                        .abs(),
+                );
+                observations.write(
+                    crate::interaction::observations::ActionCommitted::Transfer {
+                        actor,
+                        machine: request.machine,
+                        sample: target,
+                        reagent: request.reagent,
+                        amount,
+                        to_buffer: matches!(request.direction, BufferDirection::ToBuffer),
+                        source,
+                        buffer_was_empty: buffer_empty,
+                    },
+                );
+            }
             if let Some(prepared) = prepared.as_mut() {
                 match request.direction {
                     BufferDirection::ToBuffer => prepared.transfer(
@@ -2288,7 +2390,7 @@ fn handle_package(
         let mut output = commands.entity(package);
         output.insert(Container {
             kind: request.kind,
-            solution: portion,
+            solution: portion.clone(),
         });
         if let Some(label) = label {
             output.insert(crate::labels::Label(label));
@@ -2297,6 +2399,16 @@ fn handle_package(
             reserved.push((player, slot));
         }
         place_output(&mut commands, package, player, slot, drop_at);
+        crate::interaction::observations::record(
+            &mut commands,
+            crate::interaction::observations::ActionCommitted::Packaged {
+                actor: player,
+                machine: request.machine,
+                package,
+                kind: request.kind,
+                solution: portion,
+            },
+        );
         emit_world_sfx(&mut sounds, Sfx::PackagePop, drop_at);
     }
 }
@@ -2559,6 +2671,7 @@ fn handle_empty(
     slotted: Query<(Entity, &InSlot)>,
     slotted_b: Query<(Entity, &InSlotB)>,
     mut containers: Query<&mut Container>,
+    mut chambers: Query<&mut Buffer>,
 ) {
     for request in requests.read() {
         if authorized_machine_actor(
@@ -2582,10 +2695,21 @@ fn handle_empty(
         if active.contains(request.machine) {
             continue;
         }
+        // Slot C is the analyzer's reject chamber rather than a vessel.
+        if request.slot == MachineSlot::C {
+            if machines
+                .get(request.machine)
+                .is_ok_and(|m| m.kind == MachineKind::Analyzer)
+            {
+                if let Ok(mut chamber) = chambers.get_mut(request.machine) {
+                    chamber.0.clear();
+                }
+            }
+            continue;
+        }
         let target = match request.slot {
             MachineSlot::A => slotted_container(request.machine, &slotted),
-            MachineSlot::B => slotted_container_b(request.machine, &slotted_b),
-            MachineSlot::C => None,
+            _ => slotted_container_b(request.machine, &slotted_b),
         };
         let Some(target) = target else {
             continue;
@@ -2670,10 +2794,13 @@ pub(crate) fn handle_analyze(
 /// HPLC-style separation and recovery.
 ///
 /// Ordinary material is concentrated at a ten-percent yield cost and every
-/// contaminant is collected in a reject beaker. Selecting an authored inverse
-/// instead recovers sixty percent of it as the linked useful compound. This is
-/// deliberately deterministic: expert chemistry should reward planning, not
-/// a hidden dice roll.
+/// contaminant is collected in the machine's reject chamber (a [`Buffer`],
+/// so it keeps reacting and can be poured into a beaker). Selecting an
+/// authored inverse instead recovers sixty percent of it as the linked useful
+/// compound. A run whose rejects would not fit the chamber does nothing.
+/// This is deliberately deterministic: expert chemistry should reward
+/// planning, not a hidden dice roll.
+#[allow(clippy::too_many_arguments)]
 fn handle_purify(
     mut commands: Commands,
     db: Res<ChemDb>,
@@ -2683,10 +2810,9 @@ fn handle_purify(
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
     transforms: Query<&Transform>,
-    solids: Query<&Solid>,
-    facings: Query<&Facing>,
     slotted: Query<(Entity, &InSlot)>,
     mut containers: Query<&mut Container>,
+    mut chambers: Query<&mut Buffer>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     for request in requests.read() {
@@ -2713,23 +2839,30 @@ fn handle_purify(
             continue;
         }
 
-        let original_temperature = container.solution.temperature;
-        let original_purity = container.solution.purity_of(request.reagent);
-        let original_ph = container.solution.reagent_ph(request.reagent);
+        // A machine with no reject chamber cannot purify at all, same as a full
+        // one: the run is worked out on a copy and only committed once the
+        // chamber is known to have room for everything it rejects.
+        let Ok(mut chamber) = chambers.get_mut(request.machine) else {
+            continue;
+        };
+        let mut sample = container.solution.clone();
+        let original_temperature = sample.temperature;
+        let original_purity = sample.purity_of(request.reagent);
+        let original_ph = sample.reagent_ph(request.reagent);
         let mut rejects = Solution::unbounded();
         rejects.temperature = original_temperature;
 
-        for (reagent, quantity) in container.solution.clone().iter() {
+        for (reagent, quantity) in sample.clone().iter() {
             if reagent == request.reagent {
                 continue;
             }
-            let purity = container.solution.purity_of(reagent);
-            let ph = container.solution.reagent_ph(reagent);
-            let removed = container.solution.remove(reagent, quantity);
+            let purity = sample.purity_of(reagent);
+            let ph = sample.reagent_ph(reagent);
+            let removed = sample.remove(reagent, quantity);
             let _ = rejects.add_profiled(reagent, removed, purity, ph);
         }
 
-        let removed = container.solution.remove(request.reagent, amount);
+        let removed = sample.remove(request.reagent, amount);
         let inverse = db.reagents.get(request.reagent).recovers_to.as_deref();
         let (product, product_amount, recovered_inverse) = if let Some(recovered) =
             inverse.and_then(|key| db.reagents.id_of(key))
@@ -2737,7 +2870,7 @@ fn handle_purify(
             let recovered_amount = Units::from_raw(removed.raw() * 3 / 5);
             let rejected_amount = removed - recovered_amount;
             let recovered_def = db.reagents.get(recovered);
-            let _ = container.solution.add_profiled(
+            let _ = sample.add_profiled(
                 recovered,
                 recovered_amount,
                 original_purity.max(0.70),
@@ -2754,53 +2887,40 @@ fn handle_purify(
             let retained = Units::from_raw(removed.raw() * 9 / 10);
             let rejected = removed - retained;
             let refined_purity = (original_purity + (1.0 - original_purity) * 0.75).min(1.0);
-            let _ = container.solution.add_profiled(
-                request.reagent,
-                retained,
-                refined_purity,
-                original_ph,
-            );
+            let _ = sample.add_profiled(request.reagent, retained, refined_purity, original_ph);
             let _ = rejects.add_profiled(request.reagent, rejected, original_purity, original_ph);
             (request.reagent, retained, false)
         };
-        container.solution.temperature = original_temperature;
+        sample.temperature = original_temperature;
+
+        // Blocked, not trashed: nothing has been touched yet, so a full
+        // chamber leaves the sample exactly as it was.
+        let reject_amount = rejects.total_volume();
+        if reject_amount > chamber.0.available_volume() {
+            continue;
+        }
 
         let report = HplcReport {
             source: request.reagent,
             product,
             input_amount: removed,
             product_amount,
-            reject_amount: rejects.total_volume(),
+            reject_amount,
             input_purity: original_purity,
-            product_purity: container.solution.purity_of(product),
+            product_purity: sample.purity_of(product),
             recovered_inverse,
         };
+        container.solution = sample;
+        let _ = rejects.transfer_to(&mut chamber.0, reject_amount);
         commands.entity(request.machine).insert(report);
-
-        if !rejects.is_empty() {
-            // The same set-down spot ejection uses. The old hardcoded offset
-            // put the reject beaker at the machine's own origin height, which
-            // left it hanging in the air beside the casing rather than resting
-            // on the floor where the player could see it was a second vessel.
-            let drop_at = match (transforms.get(request.machine), solids.get(request.machine)) {
-                (Ok(transform), Ok(solid)) => front_of(
-                    transform,
-                    solid,
-                    facings.get(request.machine).ok(),
-                    ContainerKind::LargeBeaker.dimensions().1 * 0.5,
-                ),
-                _ => Vec3::ZERO,
-            };
-            let reject = spawn_container(&mut commands, ContainerKind::LargeBeaker, drop_at);
-            commands.queue(move |world: &mut World| {
-                if let Some(mut container) = world.get_mut::<Container>(reject) {
-                    let mut rejects = rejects;
-                    let amount = rejects.total_volume();
-                    container.solution.temperature = rejects.temperature;
-                    let _ = rejects.transfer_to(&mut container.solution, amount);
-                }
-            });
-        }
+        crate::interaction::observations::record(
+            &mut commands,
+            crate::interaction::observations::ActionCommitted::Purified {
+                sample: target,
+                machine: request.machine,
+                reagent: request.reagent,
+            },
+        );
         if let Ok(transform) = transforms.get(request.machine) {
             emit_world_sfx(&mut sounds, Sfx::AnalyzerFinish, transform.translation);
         }
@@ -2828,24 +2948,23 @@ fn handle_grind(
     slotted: Query<(Entity, &InSlot)>,
     mut containers: Query<&mut Container>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
+    mut observations: Option<ResMut<Messages<crate::interaction::observations::ActionCommitted>>>,
 ) {
     let Some(catalog) = catalog else {
         return;
     };
 
     for request in requests.read() {
-        if authorized_machine_actor(
+        let Some(actor) = authorized_machine_actor(
             request.client_id,
             machines.get(request.machine).ok(),
             &[MachineKind::Grinder],
             &chemists,
             &bodies,
             &bloodstreams,
-        )
-        .is_none()
-        {
+        ) else {
             continue;
-        }
+        };
         let Ok(mut hopper) = hoppers.get_mut(request.machine) else {
             continue;
         };
@@ -2885,6 +3004,14 @@ fn handle_grind(
 
             hopper.0.remove(0);
             ground += 1;
+            if let Some(observations) = observations.as_mut() {
+                observations.write(crate::interaction::observations::ActionCommitted::Ground {
+                    actor,
+                    machine: request.machine,
+                    sample: target,
+                    produce: next,
+                });
+            }
             let (_, report) = container.mutate(&db, |solution| {
                 for (reagent, amount) in &kind.yields {
                     let definition = db.reagents.get(*reagent);
@@ -3140,6 +3267,17 @@ pub(crate) mod tests {
         app.update();
     }
 
+    /// An analyzer with the same reject chamber `lab::spawn_machine` gives it.
+    fn spawn_hplc(app: &mut App) -> Entity {
+        app.world_mut()
+            .spawn((
+                Machine::new(MachineKind::Analyzer),
+                Transform::default(),
+                Buffer(Solution::new(ContainerKind::LargeBeaker.capacity())),
+            ))
+            .id()
+    }
+
     fn request_purification(app: &mut App, machine: Entity, reagent: ReagentId) {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
@@ -3245,7 +3383,7 @@ pub(crate) mod tests {
         app.world_mut()
             .resource_mut::<Knowledge>()
             .unlock_all(&chemistry);
-        let machine = app.world_mut().spawn(Transform::default()).id();
+        let machine = spawn_hplc(&mut app);
         let mut sample = Container::new(ContainerKind::LargeBeaker);
         let _ = sample
             .solution
@@ -3262,14 +3400,9 @@ pub(crate) mod tests {
         assert_eq!(refined.solution.volume_of(water), Units::ZERO);
         assert!((refined.solution.purity_of(medicine) - 0.70).abs() < 0.001);
 
-        let mut containers = app.world_mut().query::<(Entity, &Container)>();
-        let reject = containers
-            .iter(app.world())
-            .find(|(entity, _)| *entity != source)
-            .map(|(_, container)| container)
-            .expect("the rejected fraction should be collected");
-        assert_eq!(reject.solution.volume_of(inverse), Units::whole(4));
-        assert_eq!(reject.solution.volume_of(water), Units::whole(10));
+        let reject = &app.world().get::<Buffer>(machine).unwrap().0;
+        assert_eq!(reject.volume_of(inverse), Units::whole(4));
+        assert_eq!(reject.volume_of(water), Units::whole(10));
 
         let report = app
             .world()
@@ -3294,7 +3427,7 @@ pub(crate) mod tests {
         app.world_mut()
             .resource_mut::<Knowledge>()
             .unlock_all(&chemistry);
-        let machine = app.world_mut().spawn(Transform::default()).id();
+        let machine = spawn_hplc(&mut app);
         let mut sample = Container::new(ContainerKind::LargeBeaker);
         let _ = sample
             .solution
@@ -3312,7 +3445,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn purifying_keeps_the_loaded_beaker_and_rests_the_rejects_on_the_floor() {
+    fn purifying_keeps_the_loaded_beaker_and_sends_the_rejects_to_the_chamber() {
         // The loaded beaker is the one that stays in the machine holding the
         // product; the rejects are what leaves. Getting that backwards reads
         // in-game as the analyzer duplicating a beaker and ejecting the wrong
@@ -3332,10 +3465,7 @@ pub(crate) mod tests {
             .spawn((
                 state,
                 Transform::from_translation(Vec3::new(2.0, 0.6, -1.0)),
-                Solid {
-                    half_extents: Vec3::new(0.4, 0.6, 0.35),
-                },
-                Facing(Vec3::NEG_Z),
+                Buffer(Solution::new(Units::whole(100))),
             ))
             .id();
 
@@ -3372,27 +3502,15 @@ pub(crate) mod tests {
         );
         assert!(!kept.solution.volume_of(filler).is_positive());
 
-        // Exactly one new beaker exists, it carries the contaminant, it is
-        // not in the machine, and it is resting on the floor rather than
-        // floating at the machine's own origin height.
-        let spares: Vec<_> = app
+        // No new beaker appears; the contaminant waits in the reject chamber.
+        let spares = app
             .world_mut()
-            .query::<(Entity, &Container, &Transform)>()
+            .query::<&Container>()
             .iter(app.world())
-            .filter(|(entity, ..)| *entity != loaded)
-            .map(|(entity, container, transform)| {
-                (entity, container.solution.clone(), transform.translation)
-            })
-            .collect();
-        assert_eq!(spares.len(), 1, "purifying must not duplicate the sample");
-        let (reject, solution, position) = &spares[0];
-        assert!(app.world().get::<InSlot>(*reject).is_none());
-        assert!(solution.volume_of(filler).is_positive());
-        let floor = 0.6 - 0.6;
-        assert!(
-            (position.y - (floor + ContainerKind::LargeBeaker.dimensions().1 * 0.5)).abs() < 0.001,
-            "the reject beaker must rest on the floor, not float: {position}"
-        );
+            .count();
+        assert_eq!(spares, 1, "purifying must not duplicate the sample");
+        let chamber = &app.world().get::<Buffer>(machine).unwrap().0;
+        assert!(chamber.volume_of(filler).is_positive());
     }
 
     #[test]
@@ -3408,7 +3526,14 @@ pub(crate) mod tests {
         let (intruder_client, _) = chemist(&mut app);
         let mut state = Machine::new(MachineKind::Analyzer);
         state.in_use_by = Some(owner);
-        let machine = app.world_mut().spawn((state, Transform::default())).id();
+        let machine = app
+            .world_mut()
+            .spawn((
+                state,
+                Transform::default(),
+                Buffer(Solution::new(Units::whole(100))),
+            ))
+            .id();
         let mut sample = Container::new(ContainerKind::LargeBeaker);
         let _ = sample
             .solution
@@ -3475,7 +3600,7 @@ pub(crate) mod tests {
     fn hplc_purifies_with_a_fresh_notebook() {
         let mut app = test_app();
         let water = reagent(&app, "water");
-        let machine = app.world_mut().spawn(Transform::default()).id();
+        let machine = spawn_hplc(&mut app);
         let mut sample = Container::new(ContainerKind::Beaker);
         let _ = sample
             .solution
@@ -3492,12 +3617,117 @@ pub(crate) mod tests {
                 .query::<&Container>()
                 .iter(app.world())
                 .count(),
-            2,
-            "purification should create one reject beaker"
+            1,
+            "rejects go to the chamber, not onto the floor"
+        );
+        assert_eq!(
+            app.world()
+                .get::<Buffer>(machine)
+                .unwrap()
+                .0
+                .volume_of(water),
+            Units::whole(1)
         );
         assert!(
             app.world().get::<HplcReport>(machine).is_some(),
             "the analyzer must report a fresh-notebook purification"
+        );
+    }
+
+    #[test]
+    fn hplc_with_a_full_reject_chamber_does_nothing() {
+        let mut app = test_app();
+        let water = reagent(&app, "water");
+        let machine = spawn_hplc(&mut app);
+        let _ = app
+            .world_mut()
+            .get_mut::<Buffer>(machine)
+            .unwrap()
+            .0
+            .add_profiled(water, Units::whole(100), 1.0, 7.0);
+        let mut sample = Container::new(ContainerKind::Beaker);
+        let _ = sample
+            .solution
+            .add_profiled(water, Units::whole(10), 0.40, 7.0);
+        let source = app.world_mut().spawn((sample, InSlot(machine))).id();
+
+        request_purification(&mut app, machine, water);
+
+        let untouched = app.world().get::<Container>(source).unwrap();
+        assert_eq!(untouched.solution.volume_of(water), Units::whole(10));
+        assert!(app.world().get::<HplcReport>(machine).is_none());
+        assert_eq!(
+            app.world().get::<Buffer>(machine).unwrap().0.total_volume(),
+            Units::whole(100)
+        );
+    }
+
+    #[test]
+    fn emptying_the_analyzer_slot_c_clears_the_reject_chamber() {
+        let mut app = test_app();
+        let water = reagent(&app, "water");
+        let machine = spawn_hplc(&mut app);
+        let _ = app
+            .world_mut()
+            .get_mut::<Buffer>(machine)
+            .unwrap()
+            .0
+            .add_profiled(water, Units::whole(8), 1.0, 7.0);
+        app.world_mut().write_message(FromClient {
+            client_id: ClientId::Server,
+            message: EmptyRequested {
+                machine,
+                slot: MachineSlot::C,
+            },
+        });
+        app.update();
+        assert!(app.world().get::<Buffer>(machine).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn the_reject_chamber_pours_out_but_cannot_be_filled_by_hand() {
+        let mut app = test_app();
+        let water = reagent(&app, "water");
+        let machine = spawn_hplc(&mut app);
+        let _ = app
+            .world_mut()
+            .get_mut::<Buffer>(machine)
+            .unwrap()
+            .0
+            .add_profiled(water, Units::whole(8), 1.0, 7.0);
+        let beaker = app
+            .world_mut()
+            .spawn((Container::new(ContainerKind::Beaker), InSlot(machine)))
+            .id();
+        for direction in [BufferDirection::ToBuffer, BufferDirection::ToContainer] {
+            app.world_mut().write_message(FromClient {
+                client_id: ClientId::Server,
+                message: BufferTransferRequested {
+                    machine,
+                    reagent: water,
+                    amount: Units::whole(5),
+                    direction,
+                    slot: MachineSlot::A,
+                },
+            });
+            app.update();
+        }
+        // Only the pour-out took effect: 5 left the chamber, none went back.
+        assert_eq!(
+            app.world()
+                .get::<Container>(beaker)
+                .unwrap()
+                .solution
+                .volume_of(water),
+            Units::whole(5)
+        );
+        assert_eq!(
+            app.world()
+                .get::<Buffer>(machine)
+                .unwrap()
+                .0
+                .volume_of(water),
+            Units::whole(3)
         );
     }
 
@@ -4990,7 +5220,10 @@ pub(crate) mod tests {
 
         press_e(&mut app, client, locker);
 
-        assert_eq!(app.world().get::<Stored>(left).map(|stored| stored.0), Some(locker));
+        assert_eq!(
+            app.world().get::<Stored>(left).map(|stored| stored.0),
+            Some(locker)
+        );
         assert!(app.world().get::<InventorySlot>(left).is_none());
         assert_eq!(
             app.world().get::<InventorySlot>(right),

@@ -34,10 +34,10 @@ use chem_sim::{Solution, Units};
 use serde::{Deserialize, Serialize};
 
 use crate::arc::{ArcOutcome, Campaign, Script, ShowdownForm};
-use crate::combat::Pursuit;
 use crate::audio::EmitWorldSfx;
 use crate::body::Body;
 use crate::chem_data::ChemDb;
+use crate::combat::Pursuit;
 use crate::containers::{active_hand_item, ActiveHand, Container, InventorySlot};
 use crate::crew::{spawn_crew_member, CrewDef, CrewPhase, CrewRoute};
 use crate::hazards::{SmokeCloud, SmokePayload};
@@ -68,7 +68,8 @@ impl Plugin for ShowdownPlugin {
                         run_siege.run_if(crate::session::career_session),
                         handle_breach_delivery.run_if(crate::session::career_session),
                         turn_hostile_on_arrival.run_if(crate::session::career_session),
-                        crate::combat::run_pursuers.run_if(crate::session::career_or_trailer_session),
+                        crate::combat::run_pursuers
+                            .run_if(crate::session::career_or_trailer_session),
                         resolve_showdown.run_if(crate::session::career_session),
                     )
                         .chain()
@@ -362,9 +363,11 @@ fn arm_showdown(
                 color: *color,
             };
             let entity = spawn_crew_member(&mut commands, &def, 0.0);
-            commands
-                .entity(entity)
-                .insert((Assailant, Interactable::new(name.clone()), Replicated));
+            commands.entity(entity).insert((
+                Assailant,
+                Interactable::new(name.clone()),
+                Replicated,
+            ));
         }
     }
 
@@ -609,18 +612,15 @@ fn turn_hostile_on_arrival(
         if route.phase != CrewPhase::Waiting {
             continue;
         }
-        commands
-            .entity(entity)
-            .remove::<CrewRoute>()
-            .insert(
-                Pursuit::new(
-                    script.showdown.speed,
-                    script.showdown.hit_every_seconds,
-                    script.showdown.hit_brute,
-                )
-                // The finale cannot be walked away from.
-                .relentless(),
-            );
+        commands.entity(entity).remove::<CrewRoute>().insert(
+            Pursuit::new(
+                script.showdown.speed,
+                script.showdown.hit_every_seconds,
+                script.showdown.hit_brute,
+            )
+            // The finale cannot be walked away from.
+            .relentless(),
+        );
     }
 }
 
@@ -660,7 +660,11 @@ fn resolve_showdown(
             &mut crate::utility_ai::ControlOwner,
             &mut crate::utility_ai::LocomotionOwner,
         ),
-        (With<Pursuit>, Without<crate::cult::Cultist>, Without<Assailant>),
+        (
+            With<Pursuit>,
+            Without<crate::cult::Cultist>,
+            Without<Assailant>,
+        ),
     >,
 ) {
     let (Some(script), Some(mut roster), Some(mut showdown)) = (script, campaign, showdown) else {
@@ -1318,7 +1322,6 @@ mod tests {
         assert!(showdown.speed > 0.0);
     }
 
-
     /// A resident Bound to the Cult, standing about under utility control.
     fn bound_resident(app: &mut App, name: &str) -> Entity {
         let campaign = app.world().resource::<Campaign>().sole().id;
@@ -1341,8 +1344,9 @@ mod tests {
                     bound: 5,
                 },
             );
-        let mut bundle =
-            crate::utility_ai::UtilityControlBundle::new(crate::utility_ai::UtilityAgent::new(3, 0));
+        let mut bundle = crate::utility_ai::UtilityControlBundle::new(
+            crate::utility_ai::UtilityAgent::new(3, 0),
+        );
         bundle.control = crate::utility_ai::ControlOwner::UtilityAction;
         app.world_mut()
             .spawn((
@@ -1397,7 +1401,10 @@ mod tests {
         advance(&mut app, 0.1);
 
         assert!(app.world().get_resource::<Showdown>().is_none());
-        assert!(app.world().get_entity(sato).is_ok(), "a crew member, not a prop");
+        assert!(
+            app.world().get_entity(sato).is_ok(),
+            "a crew member, not a prop"
+        );
         assert!(app.world().get::<Pursuit>(sato).is_none());
         assert_eq!(
             app.world().get::<crate::utility_ai::ControlOwner>(sato),

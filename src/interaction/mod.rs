@@ -6,6 +6,7 @@
 //! actions later instead of rewriting every panel.
 
 use bevy::ecs::entity::MapEntities;
+pub(crate) mod observations;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
 use bevy_replicon::prelude::*;
@@ -937,66 +938,63 @@ fn update_prompt(
             // What is in your hand is worth saying too. Taking a chemical is a
             // keypress with no button and no panel behind it, so without this
             // the whole mechanic is invisible.
-            let carrying = carrying.and_then(|container| {
-                        let empty = container.solution.total_volume().is_zero();
-                        match (container.kind, empty) {
-                            (ContainerKind::PhPaper, _) => focus
-                                .target
-                                .filter(|target| containers.contains(*target))
-                                .map(|_| format!("[{apply}]  test approximate pH")),
-                            (ContainerKind::Syringe | ContainerKind::SyringeGun, true) => focus
-                                .target
-                                .filter(|target| containers.contains(*target))
-                                .map(|_| format!("[{apply}]  draw")),
-                            (ContainerKind::Syringe | ContainerKind::SyringeGun, false) => {
-                                Some(format!("[{apply}]  inject"))
-                            }
-                            (ContainerKind::Mop, _) => (focus.target.is_none()
-                                && focus.point.is_some())
-                            .then(|| format!("[{apply}]  mop up spill")),
-                            (_, true) => None,
-                            (ContainerKind::Pill, false) => Some(format!("[{drink}]  swallow")),
-                            (ContainerKind::Patch, false) => {
-                                Some(format!("[{drink}]  apply patch"))
-                            }
-                            (
-                                ContainerKind::SprayBottle
-                                | ContainerKind::PressureSprayer
-                                | ContainerKind::WaterGun,
-                                false,
-                            ) => Some(format!("[{apply}]  spray chemical")),
-                            (ContainerKind::SmokeProjector, false) => {
-                                Some(format!("[{drink}]  project smoke payload"))
-                            }
-                            (kind, false) if kind.charge_fuse().is_some() => {
-                                Some(format!("[{drink}]  arm and place charge"))
-                            }
-                            (kind, false) => {
-                                let application = match focus.target {
-                                    Some(target) if containers.contains(target) => {
-                                        format!("[{apply}]  pour 10u")
-                                    }
-                                    Some(target) if bodies.contains(target) => {
-                                        format!("[{apply}]  splash 10u")
-                                    }
-                                    Some(_) => String::new(),
-                                    None if focus.point.is_some() => {
-                                        format!("[{apply}]  pour 10u on floor")
-                                    }
-                                    None => String::new(),
-                                };
-                                let drink = format!(
-                                    "[{drink}]  drink from {}",
-                                    kind.label().to_lowercase()
-                                );
-                                Some(if application.is_empty() {
-                                    drink
-                                } else {
-                                    format!("{application}    {drink}")
-                                })
-                            }
+            let carrying = carrying
+                .and_then(|container| {
+                    let empty = container.solution.total_volume().is_zero();
+                    match (container.kind, empty) {
+                        (ContainerKind::PhPaper, _) => focus
+                            .target
+                            .filter(|target| containers.contains(*target))
+                            .map(|_| format!("[{apply}]  test approximate pH")),
+                        (ContainerKind::Syringe | ContainerKind::SyringeGun, true) => focus
+                            .target
+                            .filter(|target| containers.contains(*target))
+                            .map(|_| format!("[{apply}]  draw")),
+                        (ContainerKind::Syringe | ContainerKind::SyringeGun, false) => {
+                            Some(format!("[{apply}]  inject"))
                         }
-                    })
+                        (ContainerKind::Mop, _) => (focus.target.is_none()
+                            && focus.point.is_some())
+                        .then(|| format!("[{apply}]  mop up spill")),
+                        (_, true) => None,
+                        (ContainerKind::Pill, false) => Some(format!("[{drink}]  swallow")),
+                        (ContainerKind::Patch, false) => Some(format!("[{drink}]  apply patch")),
+                        (
+                            ContainerKind::SprayBottle
+                            | ContainerKind::PressureSprayer
+                            | ContainerKind::WaterGun,
+                            false,
+                        ) => Some(format!("[{apply}]  spray chemical")),
+                        (ContainerKind::SmokeProjector, false) => {
+                            Some(format!("[{drink}]  project smoke payload"))
+                        }
+                        (kind, false) if kind.charge_fuse().is_some() => {
+                            Some(format!("[{drink}]  arm and place charge"))
+                        }
+                        (kind, false) => {
+                            let application = match focus.target {
+                                Some(target) if containers.contains(target) => {
+                                    format!("[{apply}]  pour 10u")
+                                }
+                                Some(target) if bodies.contains(target) => {
+                                    format!("[{apply}]  splash 10u")
+                                }
+                                Some(_) => String::new(),
+                                None if focus.point.is_some() => {
+                                    format!("[{apply}]  pour 10u on floor")
+                                }
+                                None => String::new(),
+                            };
+                            let drink =
+                                format!("[{drink}]  drink from {}", kind.label().to_lowercase());
+                            Some(if application.is_empty() {
+                                drink
+                            } else {
+                                format!("{application}    {drink}")
+                            })
+                        }
+                    }
+                })
                 .or(blow);
 
             match (looking_at, carrying) {

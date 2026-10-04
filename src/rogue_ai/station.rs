@@ -157,7 +157,10 @@ pub(super) fn tick(
         left: script.requests.patience_seconds,
         odd: drifting,
     };
-    radio.push(ops_line(&script, posted_line(&script, &request, db.as_deref())));
+    radio.push(ops_line(
+        &script,
+        posted_line(&script, &request, db.as_deref()),
+    ));
     station.request = Some(request);
 }
 
@@ -192,12 +195,19 @@ pub(super) fn open_line(
             ("units", &format!("{}", left.round() as u32)),
             ("reagent", &name),
             ("reason", &request.reason),
-            ("minutes", &format!("{}", (request.left / 60.0).ceil() as u32)),
+            (
+                "minutes",
+                &format!("{}", (request.left / 60.0).ceil() as u32),
+            ),
         ],
     )
 }
 
 pub(super) fn reagent_name(db: Option<&crate::chem_data::ChemDb>, key: &str) -> String {
-    db.and_then(|db| db.reagents.id_of(key).map(|id| db.reagents.get(id).name.clone()))
-        .unwrap_or_else(|| key.replace('_', " "))
+    db.and_then(|db| {
+        db.reagents
+            .id_of(key)
+            .map(|id| db.reagents.get(id).name.clone())
+    })
+    .unwrap_or_else(|| key.replace('_', " "))
 }

@@ -149,7 +149,11 @@ const BOTANY_VIEWS: &[(&str, [f32; 3], [f32; 3])] = &[
     ("botany-research", [-3.0, 1.65, 35.5], [-11.0, 1.0, 39.0]),
     ("botany-stair-wall", [2.0, 1.65, 30.0], [8.0, 0.7, 30.0]),
     ("botany-nursery", [0.0, 1.65, 44.0], [8.0, 1.0, 47.0]),
-    ("botany-maintenance-stair", [15.0, 1.65, 30.0], [8.0, -0.5, 30.0]),
+    (
+        "botany-maintenance-stair",
+        [15.0, 1.65, 30.0],
+        [8.0, -0.5, 30.0],
+    ),
 ];
 
 fn tour(

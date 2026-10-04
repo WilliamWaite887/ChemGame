@@ -343,9 +343,7 @@ impl AidIntakes {
         let mut shelved: Vec<&AidBatch> = self
             .batches
             .values()
-            .filter(|batch| {
-                batch.provenance.domain == domain && batch.state == AidState::Stored
-            })
+            .filter(|batch| batch.provenance.domain == domain && batch.state == AidState::Stored)
             .collect();
         shelved.sort_by(|a, b| {
             a.provenance
@@ -725,8 +723,7 @@ fn handle_aid_offers(
         if !crate::interaction::authority_target_in_reach(at, spot.at, crate::interaction::REACH) {
             continue;
         }
-        let Some(container) =
-            crate::containers::active_hand_item(player, &active, &inventory)
+        let Some(container) = crate::containers::active_hand_item(player, &active, &inventory)
         else {
             continue;
         };
@@ -1105,9 +1102,7 @@ fn publish_aid_status(
         // The intake empties the moment an accepted batch is shelved, so fall
         // back to the newest batch. Otherwise a donation's "Stored" outcome
         // would vanish from the menu the frame it happened.
-        let batch = intakes
-            .in_intake(domain)
-            .or_else(|| intakes.latest(domain));
+        let batch = intakes.in_intake(domain).or_else(|| intakes.latest(domain));
         let next = PublicAidStatus {
             department: row.0,
             state: batch.map(|batch| batch.state),
@@ -1772,15 +1767,14 @@ mod tests {
         let _ = container
             .solution
             .add(chem_sim::ReagentId(1), chem_sim::Units::whole(5));
-        app.world_mut()
-            .spawn((
-                container,
-                crate::containers::HeldBy(player),
-                crate::containers::InventorySlot {
-                    owner: player,
-                    slot: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
-                },
-            ));
+        app.world_mut().spawn((
+            container,
+            crate::containers::HeldBy(player),
+            crate::containers::InventorySlot {
+                owner: player,
+                slot: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
+            },
+        ));
         request_offer(&mut app);
 
         let intakes = app.world().resource::<AidIntakes>();
@@ -2039,7 +2033,10 @@ mod tests {
             .expect("the bottle reached Medical's intake");
         assert_eq!(batch.state, AidState::AwaitingAssessment);
         assert_eq!(batch.provenance.claimed_label.as_deref(), Some("Kelotane"));
-        assert!(app.world().get_entity(bottle).is_err(), "it left the locker");
+        assert!(
+            app.world().get_entity(bottle).is_err(),
+            "it left the locker"
+        );
     }
 
     /// The test above is the positive control for all three: same wait, only

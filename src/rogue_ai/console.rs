@@ -14,7 +14,7 @@ use rand::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::*;
-use crate::body::{Body, Bloodstream};
+use crate::body::{Bloodstream, Body};
 use crate::chem_data::ChemDb;
 use crate::crew::CrewMember;
 use crate::interaction::InteractRequested;
@@ -76,11 +76,11 @@ pub(super) fn valid_action(
         || solids.iter().any(|(entity, at, solid)| {
             entity != device
                 && crate::interaction::authority_segment_blocked(
-                actor.translation,
-                target,
-                at.translation,
-                solid.half_extents,
-            )
+                    actor.translation,
+                    target,
+                    at.translation,
+                    solid.half_extents,
+                )
         })
     {
         return None;
@@ -93,12 +93,22 @@ pub(super) fn valid_action(
 pub(super) struct ConsoleWorld<'w, 's> {
     pub script: Res<'w, Script>,
     pub campaign: Option<Res<'w, Campaign>>,
+    pub session: Option<Res<'w, crate::session::SessionKind>>,
     pub db: Option<Res<'w, ChemDb>>,
     pub knowledge: Option<ResMut<'w, crate::knowledge::Knowledge>>,
     pub supplies: Option<Res<'w, crate::utility_ai::DepartmentSupplies>>,
     pub areas: Option<Res<'w, crate::lab::WalkableAreas>>,
     pub spots: Res<'w, CrisisSpots>,
-    pub crew: Query<'w, 's, (&'static Transform, &'static Body, Option<&'static Bloodstream>), With<CrewMember>>,
+    pub crew: Query<
+        'w,
+        's,
+        (
+            &'static Transform,
+            &'static Body,
+            Option<&'static Bloodstream>,
+        ),
+        With<CrewMember>,
+    >,
     pub departments: super::readouts::DepartmentData<'w, 's>,
 }
 
@@ -113,7 +123,14 @@ enum Mode {
     Lockdown,
 }
 
+fn training(world: &ConsoleWorld) -> bool {
+    world.session.as_deref() == Some(&crate::session::SessionKind::Training)
+}
+
 fn mode(world: &ConsoleWorld, progress: &AiProgress) -> Mode {
+    if training(world) {
+        return Mode::Online;
+    }
     if !world
         .campaign
         .as_deref()
@@ -200,7 +217,12 @@ pub(super) fn status(world: &ConsoleWorld, corrupt: f32, rng: &mut impl Rng) -> 
         if !crate::crew::wants_medical_attention(body, blood) {
             continue;
         }
-        let room = crate::crew::in_room(world.areas.as_deref().and_then(|a| a.room_at(at.translation)));
+        let room = crate::crew::in_room(
+            world
+                .areas
+                .as_deref()
+                .and_then(|a| a.room_at(at.translation)),
+        );
         match rooms.iter_mut().find(|(name, _)| *name == room) {
             Some((_, count)) => *count += 1,
             None => rooms.push((room, 1)),
@@ -212,7 +234,11 @@ pub(super) fn status(world: &ConsoleWorld, corrupt: f32, rng: &mut impl Rng) -> 
         let misplace = rng.random::<f32>() < corrupt;
         for (room, count) in rooms {
             // The casualty is real; the room it names is not.
-            let room = if misplace { "in Botany".to_string() } else { room };
+            let room = if misplace {
+                "in Botany".to_string()
+            } else {
+                room
+            };
             out.push(fill(
                 &lines.status_injured,
                 &[("count", &count.to_string()), ("where", &room)],
@@ -232,13 +258,23 @@ fn advisory(
     rng: &mut impl Rng,
 ) -> String {
     let lines = world.script.lines.clone();
+    if training(world) {
+        return world.db.as_deref().and_then(|db| {
+            db.reactions.find("kelotane").map(|reaction| {
+                format!("Practice advisory: {}\n\nIn a career, Recipe advisory offers a research hint for an undiscovered method. Review it in your recipe book; another advisory becomes available after its cooldown.", advisory_text(db, &lines, reaction.id, false, rng))
+            })
+        }).unwrap_or(lines.advisory_none);
+    }
     if station.relearn_left > 0.0 {
         return lines.advisory_relearning;
     }
     if station.hint_in > 0.0 {
         return fill(
             &lines.advisory_cooling,
-            &[("minutes", &format!("{}", (station.hint_in / 60.0).ceil() as u32))],
+            &[(
+                "minutes",
+                &format!("{}", (station.hint_in / 60.0).ceil() as u32),
+            )],
         );
     }
     let (Some(db), Some(knowledge)) = (world.db.as_deref(), world.knowledge.as_deref_mut()) else {
@@ -305,7 +341,9 @@ pub(super) fn advisory_text(
         .collect();
     let mut conditions = String::new();
     match (min_temp, max_temp) {
-        (Some(low), Some(high)) => conditions.push_str(&format!(" between {low:.0}K and {high:.0}K")),
+        (Some(low), Some(high)) => {
+            conditions.push_str(&format!(" between {low:.0}K and {high:.0}K"))
+        }
         (Some(low), None) => conditions.push_str(&format!(" above {low:.0}K")),
         (None, Some(high)) => conditions.push_str(&format!(" below {high:.0}K")),
         (None, None) => {}
@@ -400,7 +438,10 @@ pub(super) fn view(
     match mode(world, progress) {
         Mode::Online | Mode::Drift(_) => {
             text.push(lines.greeting.clone());
-            if let Some(request) = station.request.as_ref() {
+            if training(world) {
+                text.push("Training connection. Station status reports supplies and injuries. Recipe advisory offers chemistry guidance; try the familiar Kelotane example here. In careers, department terminals also show their own work and JOYEUSE posts maintenance requests.".into());
+            }
+            if let Some(request) = station.request.as_ref().filter(|_| !training(world)) {
                 text.push(station::open_line(script, request, db));
             }
             actions.push((AiConsoleChoice::Status, "Station status".into()));
@@ -521,7 +562,7 @@ pub(super) fn open(
     mut replies: MessageWriter<ToClients<AiConsoleOpened>>,
     mut radio: ResMut<RadioLog>,
 ) {
-    let hostile = hostile(world.campaign.as_deref(), &progress);
+    let hostile = !training(&world) && hostile(world.campaign.as_deref(), &progress);
     for request in requests.read() {
         let Ok((device, at)) = devices.get(request.target) else {
             continue;
@@ -533,7 +574,9 @@ pub(super) fn open(
             continue;
         }
         if device.role.has_console() {
-            progress.consoles_opened = progress.consoles_opened.saturating_add(1);
+            if !training(&world) {
+                progress.consoles_opened = progress.consoles_opened.saturating_add(1);
+            }
             let mut result = None;
             // A seized terminal turns on whoever opens it.
             if hostile && world.script.console_retaliation {
@@ -553,7 +596,13 @@ pub(super) fn open(
                 message: view(&world, &progress, &station, request.target, device, result),
             });
         } else if hostile && network::isolate(&mut progress, &world.script, &device.spot) {
-            notice_isolation(&world.script, &mut progress, at.translation, &device.spot, &mut radio);
+            notice_isolation(
+                &world.script,
+                &mut progress,
+                at.translation,
+                &device.spot,
+                &mut radio,
+            );
         }
     }
 }
@@ -570,7 +619,10 @@ fn notice_isolation(
     radio.push(
         ops_line(
             script,
-            fill(&script.lines.isolation_notice, &[("where", &fixture_room(spot))]),
+            fill(
+                &script.lines.isolation_notice,
+                &[("where", &fixture_room(spot))],
+            ),
         )
         .urgent(),
     );
@@ -598,6 +650,15 @@ pub(super) fn act(
         let Some(player) = actors.reach(request.client_id, request.target, at.translation) else {
             continue;
         };
+        if training(&world)
+            && (device.spot != LAB_TERMINAL
+                || !matches!(
+                    request.choice,
+                    AiConsoleChoice::Status | AiConsoleChoice::Advisory
+                ))
+        {
+            continue;
+        }
         let current = mode(&world, &progress);
         let corrupt = match current {
             Mode::Drift(chance) => chance,
@@ -608,7 +669,9 @@ pub(super) fn act(
             (AiConsoleChoice::Status, Mode::Online | Mode::Drift(_)) => {
                 Some(status(&world, corrupt, &mut rng))
             }
-            (AiConsoleChoice::Advisory, Mode::Online | Mode::Drift(_)) if device.spot == LAB_TERMINAL => {
+            (AiConsoleChoice::Advisory, Mode::Online | Mode::Drift(_))
+                if device.spot == LAB_TERMINAL =>
+            {
                 Some(advisory(&mut world, &mut station, corrupt, &mut rng))
             }
             (AiConsoleChoice::Department, Mode::Online | Mode::Drift(_)) => {
@@ -625,13 +688,21 @@ pub(super) fn act(
             }
             (AiConsoleChoice::Isolate, Mode::Rogue | Mode::Purge) if !core => {
                 if network::isolate(&mut progress, &world.script, &device.spot) {
-                    notice_isolation(&world.script, &mut progress, at.translation, &device.spot, &mut radio);
+                    notice_isolation(
+                        &world.script,
+                        &mut progress,
+                        at.translation,
+                        &device.spot,
+                        &mut radio,
+                    );
                     Some("The isolation handle locks down. The terminal goes dark.".into())
                 } else {
                     None
                 }
             }
-            (AiConsoleChoice::BeginPurge, Mode::Rogue) if core && progress.access != Access::None => {
+            (AiConsoleChoice::BeginPurge, Mode::Rogue)
+                if core && progress.access != Access::None =>
+            {
                 progress.phase = AiPhase::Purge;
                 progress.purge = Purge {
                     heat_in: world.script.purge.heat_burst_seconds,
@@ -652,11 +723,18 @@ pub(super) fn act(
                 let (ending, line) = if request.choice == AiConsoleChoice::Wipe {
                     (AiEnding::Wiped, world.script.lines.purge_wiped.clone())
                 } else {
-                    (AiEnding::Restored, world.script.lines.purge_restored.clone())
+                    (
+                        AiEnding::Restored,
+                        world.script.lines.purge_restored.clone(),
+                    )
                 };
                 progress.shut_down();
                 station.after_purge(&world.script, ending);
-                radio.push(ops_line(&world.script, line.clone()).station_wide().positive());
+                radio.push(
+                    ops_line(&world.script, line.clone())
+                        .station_wide()
+                        .positive(),
+                );
                 Some(line)
             }
             _ => None,

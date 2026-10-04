@@ -4,7 +4,12 @@ Implementation date: 2026-09-02. Human comprehension and timing acceptance remai
 
 ## Approved experience
 
-Training is a separate, optional, solo session in a compact laboratory. The core
+Training is a separate solo session in a compact laboratory. A first-ever startup
+automatically begins the core course after the agreement and pre-release screens.
+Players may leave immediately; completion is optional. The introduction is marked
+as started when launched, so leaving or quitting does not trigger it again.
+Returning players retain their usual startup flow. Main menu Training remains
+available for replay and resuming. The core
 course targets 10–15 minutes of active play without deadlines. Seven independent
 practice lessons target 3–5 minutes each. A Lab Instructor supplies brief written
 context; objectives, physical observations, and optional hints do the teaching.
@@ -25,49 +30,81 @@ lesson selection, free practice, and leaving. After 45 active seconds without
 meaningful progress, guidance offers a hint once; reading and reaction processing
 do not consume that allowance.
 
+The local `onboarding.ron` marker is independent of completed/skipped exercises.
+Eligibility is saved before agreement acceptance so an interrupted legal screen
+does not accidentally bypass the introduction next launch. Existing legal
+acceptance, Training progress, or career slots grandfather returning players.
+An accepted invitation waits during first-run Training; its leave control joins
+the invitation after the solo transport closes. Ordinary Quit to menu retains a
+Join invited game control instead. Developer playtest/capture routes bypass the
+automatic introduction, and builds without the training map retain normal startup.
+
 Clarity revision requested on 2026-09-02: inspection is required once, when the
 first bottle is introduced. Later samples go straight to analysis and later
 bottles can be delivered without opening inspection. Analyzer measurements remain
-part of the preparation lessons. Each first hint gives the concrete next action;
-subsequent help addresses controls and common obstacles. The final exercise also
-shows its current objective instead of withholding the next step.
+part of the preparation lessons.
 
-A compact text box automatically marks the current machine, person, or pickup.
-Pickup boxes follow actual item positions, including dropped glassware. Once an
-item is carried, guidance points to the destination; if loaded elsewhere, it
-points back to that machine for ejection. Boxes hide while reading or using a
-panel and disappear when the exercise ends. They use current control bindings
-and never name unmeasured ingredients.
+The October 4 revision separates persistent next-action guidance from optional
+hints and explanations. A shared task view supplies the compact roaming HUD and
+an instruction strip inside machine, recipe, department, conversation, and
+inspection panels. Training help shows progressively deeper hints and a working
+explanation toggle. Rebuilding that help preserves scroll within the same step.
+The independent exercise shows its objective and delivery count; concrete actions
+and world callouts appear only after a requested hint. Instructor speech adds
+context and expands the current keyboard/controller bindings.
+
+Core exercises advance automatically and display a three-active-second recap
+alongside the next objective. World guidance follows the actual item, distinguishes
+active hand, other hand and backpack, and uses reachable path distance when
+choosing supplies. Hidden destinations show the next navigation waypoint. A
+missing route suppresses the pointer and offers restart guidance. Visible objects
+receive a label with a pointer toward their projected position; off-screen targets
+receive a direction cue. Labels and speech use measured bounds in scaled UI
+coordinates, avoid important HUD regions, and disappear while paused or in a
+panel. New speech replaces an existing bubble and resets its fade/read timer.
+
+Completion checks use successful action observations and relevant sample identity:
+clean 10u analysis at introduction and clean 20u for the independent supply order, actual
+mixer packaging, two simultaneous distinct 10u/20u batches, the same adjusted Water
+sample near pH 8 (±0.2), paper actually used on that sample, and correction within
+0.3 of neutral. Application requires two different clean 5u forms including a
+syringe, its actual 5u injection into the practice patient, then recovery. Thermal,
+report, extraction and spill exercises track their fixture or machine. Delivery
+rejections name the failed requirement and let players correct, separate, or
+remake without losing successful handovers. Reset clears pending observations.
 
 ## Course and exercise source map
 
 | ID | Objective and completion evidence | Source and implementation |
 |---|---|---|
-| bearings | Meet instructor; pick up glassware, switch hands (both hands full, left active), load and retrieve; read textbook | docs/chemistry-player-guide.md (first shift); containers, interaction, textbook |
+| bearings | Meet instructor; pick up glassware, switch hands (both hands full, left active), load and retrieve; open the working JOYEUSE Chemistry terminal | docs/chemistry-player-guide.md (first shift); containers, interaction, textbook; rogue_ai station services |
 | request | Hear, accept, and review a 10u Kelotane request | conversation-first-orders.md; order_intake and order directory |
-| batch | Consult book and prepare clean 10u Kelotane | docs/chemistry-player-guide.md (foundation medicines); chemistry data and ChemMaster 5000 |
+| batch | Open the recorded Kelotane recipe and prepare clean 10u Kelotane | docs/chemistry-player-guide.md (foundation medicines); chemistry data and ChemMaster 5000 |
 | delivery | Analyze, bottle, inspect and successfully deliver 10u | label-first-chemistry-plan.md; analyzer, mixer, inspection and actual delivery grading |
 | mistake | Analyze the labelled sample; recover clean medicine by correction, separation or replacement | docs/chemistry-player-guide.md (troubleshooting); labels and actual chemistry |
-| independent | Prepare and verify 20u; fulfil two successive 10u bottle requests with a visible current objective | Same real preparation and delivery path |
-| measurement | Prepare 10u and 20u, divide material, recombine 30u | docs/chemistry-player-guide.md (ratios); proportional transfers |
+| independent | Accept, prepare, verify and deliver one 20u bulk supply beaker independently with optional hints | Same real preparation and delivery path |
+| measurement | Prepare distinct simultaneous 10u and 20u, divide material, recombine 30u | docs/chemistry-player-guide.md (ratios); proportional transfers |
 | reports | Analyze, print, change and reanalyze a labelled sample | label-first-chemistry-plan.md; immutable analyzer reports |
 | thermal | Warm Nitrogen, eject it, cool below 300K | docs/chemistry-player-guide.md (temperature); thermostat and ambient heat exchange |
-| ph | Adjust Water, use pH paper, correct toward neutral | docs/chemistry-player-guide.md (pH); consumed buffer adjustments and strips |
+| ph | Adjust Water near pH 8, test the same sample, correct toward neutral | docs/chemistry-player-guide.md (pH); consumed buffer adjustments and strips |
 | extraction | Grind Aloe, separate Kelotane, compare HPLC recovery | Current produce data; grinder, mixer and purification |
-| application | Package two forms; administer Kelotane to a burned practice patient; observe recovery | docs/chemistry-player-guide.md (delivery routes); packaging and metabolism |
+| application | Package two different clean 5u forms including a syringe; administer Kelotane to a burned practice patient; observe recovery | docs/chemistry-player-guide.md (delivery routes); packaging and metabolism |
 | spills | Make a Water pool, observe a small Potassium–Water reaction and clear the bay | chemistry-simulation.md and chemistry-tutorial-scenarios.md; real floor chemistry |
 
 Core recipes use only the starting methods. The supplied mistake sample contains
-10u Kelotane and 5u Silicon, labelled “Kelotane.” Its contents are not revealed by
+10u Kelotane and 5u Silicon, labelled “Kelotane - practice sample.” Its contents are not revealed by
 the objective before analysis. Adding 5u Carbon yields clean 20u Kelotane; remaking
 is equally valid. Separating the original 10u of Kelotane also completes recovery.
-The independent exercise still requires a verified 20u batch.
+The independent exercise requires one verified 20u bulk supply beaker for one
+customer. Players scale a fresh batch with 10u of each ingredient in clean
+bulk glassware. Beakers use normal bulk grading, and the requester
+retains the actual medicine as supplies rather than drinking it. Delivery evidence
+requires a fresh matching scan of the same beaker; no split, second customer, or
+new package is required. Normal bottle dose limits remain in force.
 
-Implementation correction: ordinary bottles are single doses and Kelotane above
-15u is graded as an overdose. The independent exercise therefore divides its 20u
-batch into two 10u bottles for successive customers. It requires two successful
-measured handovers, preserving normal chemistry and delivery grading. The original
-20u single-bottle specification cannot pass those existing rules.
+The sample marker sits at the front-right of the sample bench, clear of its
+static vial rack. Item guidance names the practice bottle and uses a geometric
+tether and ring on the actual item; it does not reveal unmeasured contents.
 
 Concept-only topics cover catalysts, valid staged agitation, competing reactions
 and advanced synthesis without revealing new formulas or inventing fake reactions.
@@ -83,10 +120,17 @@ fixtures; clearing spills alone does not heal the player.
 ## Textbook content map
 
 The textbook is available immediately through Pause in all play modes, and never
-changes Knowledge. Its 23 structured pages use short purpose, action, observation,
+changes Knowledge. Its 24 structured pages use short purpose, action, observation,
 and experiment blocks, with small diagrams and related links. Each page has a
 140-word maximum; titles and keywords are searchable. Current key bindings replace
 control tokens. A glossary and symptom search links provide alternate entry points.
+
+The bearings exercise introduces JOYEUSE by opening the real wall-mounted
+Chemistry terminal inside the training area. Its ordinary console offers Station
+status and Recipe advisory, with a known Kelotane practice advisory that grants no
+new research. Opening the local Chemistry terminal panel completes the step;
+textbook visits and other terminals do not. Career encounters remain disabled in
+Training. The station-assistance article remains available as a reference.
 
 | Page IDs | Source material | Current gameplay authority |
 |---|---|---|

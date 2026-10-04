@@ -1,11 +1,11 @@
 use super::*;
 use crate::arc::{AntagId, ArcLifecycle, Mode};
+use crate::crew::Errand;
 use crate::utility_ai::{
     ActionKey, ActionResult, ConsequenceFailure, ConsequenceResult, InterruptPolicy,
     ReservationOwner, UtilityActionResolved, UtilityBucket, UtilityConsequenceLedger,
     UtilityConsequenceResolved, UtilityOpportunityBuffer,
 };
-use crate::crew::Errand;
 use acts::Step;
 use std::time::Duration;
 
@@ -260,7 +260,9 @@ fn cartridges(app: &mut App) -> usize {
 
 fn owner(app: &mut App) -> ControlOwner {
     let spy = operative(app).expect("operative on station");
-    *app.world().get::<ControlOwner>(spy).expect("a utility resident")
+    *app.world()
+        .get::<ControlOwner>(spy)
+        .expect("a utility resident")
 }
 
 fn set_owner(app: &mut App, to: ControlOwner) {
@@ -423,7 +425,11 @@ fn old_storyline_help_is_banked_once_as_security_doses() {
         "the credit is spent, and the module's own request slot is free"
     );
     step(&mut app, 1.0);
-    assert_eq!(op(&app).support.doses, script().support.doses, "banked once");
+    assert_eq!(
+        op(&app).support.doses,
+        script().support.doses,
+        "banked once"
+    );
 }
 
 #[test]
@@ -476,7 +482,11 @@ fn nothing_progresses_while_the_operative_is_away_from_the_site() {
     );
     assert_eq!(op(&app).freight, CrateState::None);
     step(&mut app, 60.0);
-    assert_eq!(op(&app).freight, CrateState::None, "time alone does nothing");
+    assert_eq!(
+        op(&app).freight,
+        CrateState::None,
+        "time alone does nothing"
+    );
 }
 
 #[test]
@@ -560,7 +570,11 @@ fn he_will_not_clamp_or_open_anything_in_front_of_a_witness() {
 
     app.world_mut().despawn(watcher);
     step(&mut app, 0.25);
-    assert_eq!(offered(&mut app), Some(Step::Fit), "alone again: back to it");
+    assert_eq!(
+        offered(&mut app),
+        Some(Step::Fit),
+        "alone again: back to it"
+    );
 }
 
 #[test]
@@ -723,7 +737,9 @@ fn a_downed_carrier_drops_one_cartridge_and_is_secured_exactly_once() {
     assert_eq!(op(&app).cartridge, CartridgeCustody::World);
     assert_eq!(cartridges(&mut app), 1);
     assert_eq!(
-        app.world().get::<Interactable>(carrier).map(|prompt| prompt.label.as_str()),
+        app.world()
+            .get::<Interactable>(carrier)
+            .map(|prompt| prompt.label.as_str()),
         Some(SECURE_LABEL)
     );
 
@@ -750,7 +766,9 @@ fn an_unexposed_casualty_is_not_a_hidden_species_scanner() {
     );
     step(&mut app, 0.5);
     assert_ne!(
-        app.world().get::<Interactable>(body).map(|prompt| prompt.label.as_str()),
+        app.world()
+            .get::<Interactable>(body)
+            .map(|prompt| prompt.label.as_str()),
         Some(SECURE_LABEL),
         "an unexposed casualty is only a name, like anyone else on the floor"
     );
@@ -891,7 +909,11 @@ fn the_operative_is_an_ordinary_resident_with_a_cover_job() {
     assert_eq!(profile.primary, home);
     assert!(!profile.works_in(JobDomain::Security));
     assert_eq!(owner(&mut app), ControlOwner::UtilityAction);
-    assert_eq!(offered(&mut app), Some(Step::Tag), "and a plot to get on with");
+    assert_eq!(
+        offered(&mut app),
+        Some(Step::Tag),
+        "and a plot to get on with"
+    );
 }
 
 // -- Security support: the order window as a remote control (rule 4G.2) ----
@@ -982,8 +1004,10 @@ fn hunting(app: &App, who: Entity) -> bool {
 
 /// `crew::run_errands` finishing a walk: there, and handed back.
 fn arrive(app: &mut App, who: Entity, at: Vec3) {
-    app.world_mut().get_mut::<Transform>(who).unwrap().translation =
-        Vec3::new(at.x, crate::crew::BODY_OFFSET, at.z);
+    app.world_mut()
+        .get_mut::<Transform>(who)
+        .unwrap()
+        .translation = Vec3::new(at.x, crate::crew::BODY_OFFSET, at.z);
     app.world_mut().entity_mut(who).remove::<Errand>();
     app.world_mut().write_message(crate::crew::ErrandResolved {
         walker: who,
@@ -999,10 +1023,18 @@ fn officer_at_the_crate(app: &mut App) -> Entity {
     deliver_support(app);
     assert_eq!(op(app).support.doses, 2);
     // Cargo's own people know what ought to be on the manifest.
-    bystander(app, "Miner Sato", "Cargo", FREIGHT + Vec3::new(4.0, 0.0, 0.0));
+    bystander(
+        app,
+        "Miner Sato",
+        "Cargo",
+        FREIGHT + Vec3::new(4.0, 0.0, 0.0),
+    );
     step(app, 0.5);
     assert!(op(app).crate_noticed);
-    assert!(walking(app, reyes), "Security goes to look at a flagged crate");
+    assert!(
+        walking(app, reyes),
+        "Security goes to look at a flagged crate"
+    );
     assert!(
         !op(app).exposed,
         "a crate names a place, not a person: someone has to go and look"
@@ -1010,7 +1042,10 @@ fn officer_at_the_crate(app: &mut App) -> Entity {
     arrive(app, reyes, FREIGHT + Vec3::new(1.0, 0.0, 0.0));
     step(app, 0.75);
     assert_eq!(op(app).cartridge, CartridgeCustody::World, "found it");
-    assert!(op(app).exposed, "and the routing tag names who signed for it");
+    assert!(
+        op(app).exposed,
+        "and the routing tag names who signed for it"
+    );
     assert!(radio_has(app, &script().lines.crate_searched));
     assert!(hunting(app, reyes), "and they go straight for him");
     reyes
@@ -1067,7 +1102,10 @@ fn a_supplied_officer_sedates_and_secures_the_operative() {
     // The chase itself is `combat::run_pursuers`; they have caught up.
     let spy = operative(&mut app).unwrap();
     let at = app.world().get::<Transform>(spy).unwrap().translation;
-    app.world_mut().get_mut::<Transform>(reyes).unwrap().translation = at + Vec3::X;
+    app.world_mut()
+        .get_mut::<Transform>(reyes)
+        .unwrap()
+        .translation = at + Vec3::X;
     step(&mut app, 3.0);
     let campaign = app.world().resource::<Campaign>();
     assert_eq!(
@@ -1090,7 +1128,10 @@ fn missed_attempts_spend_the_doses_and_the_officers_brawl_on() {
     let reyes = officer_at_the_crate(&mut app);
     let spy = operative(&mut app).unwrap();
     let at = app.world().get::<Transform>(spy).unwrap().translation;
-    app.world_mut().get_mut::<Transform>(reyes).unwrap().translation = at + Vec3::X;
+    app.world_mut()
+        .get_mut::<Transform>(reyes)
+        .unwrap()
+        .translation = at + Vec3::X;
     step(&mut app, 6.0);
     assert_eq!(op(&app).support.doses, 0);
     assert_eq!(app.world().resource::<Campaign>().sole().outcome, None);
@@ -1114,15 +1155,24 @@ fn without_the_sedative_officers_beat_him_down_and_cuff_him() {
     let far = officer(&mut app, "Officer Hart", CACHE + Vec3::new(0.0, 0.0, 30.0));
     expose(&mut app);
     step(&mut app, 0.25);
-    assert!(hunting(&app, reyes) && hunting(&app, bex), "two close by give chase");
+    assert!(
+        hunting(&app, reyes) && hunting(&app, bex),
+        "two close by give chase"
+    );
     assert!(!hunting(&app, far) && !walking(&app, far), "two is enough");
     let name = op(&app).cover(&script()).name.clone();
-    assert!(radio_has(&app, &script().support.dispatched_line.replace("{name}", &name)));
+    assert!(radio_has(
+        &app,
+        &script().support.dispatched_line.replace("{name}", &name)
+    ));
 
     // They catch him and land enough blows (`combat::run_pursuers`).
     let spy = operative(&mut app).unwrap();
     let at = app.world().get::<Transform>(spy).unwrap().translation;
-    app.world_mut().get_mut::<Transform>(reyes).unwrap().translation = at + Vec3::X;
+    app.world_mut()
+        .get_mut::<Transform>(reyes)
+        .unwrap()
+        .translation = at + Vec3::X;
     app.world_mut()
         .get_mut::<Body>(spy)
         .unwrap()
@@ -1268,7 +1318,10 @@ fn spy_incidents(app: &App) -> Vec<crate::utility_ai::IncidentRecord> {
 fn a_reported_clamp_and_the_emptied_locker_each_open_one_case() {
     let mut app = cases_app();
     to_carrying(&mut app);
-    assert!(spy_incidents(&app).is_empty(), "nothing found, nothing to investigate");
+    assert!(
+        spy_incidents(&app).is_empty(),
+        "nothing found, nothing to investigate"
+    );
     bystander(
         &mut app,
         "Engineer Petrov",
@@ -1292,7 +1345,11 @@ fn a_reported_clamp_and_the_emptied_locker_each_open_one_case() {
     wanted.sort_by_key(|(kind, _)| *kind as u8);
     assert_eq!(found, wanted);
     step(&mut app, 5.0);
-    assert_eq!(spy_incidents(&app).len(), 2, "one case per thing, never per sighting");
+    assert_eq!(
+        spy_incidents(&app).len(),
+        2,
+        "one case per thing, never per sighting"
+    );
 }
 
 #[test]
@@ -1338,8 +1395,14 @@ fn a_canvass_that_names_the_operative_exposes_him_and_nobody_else() {
     step(&mut app, 0.5);
     assert!(op(&app).exposed);
     let name = op(&app).cover(&script()).name.clone();
-    assert!(radio_has(&app, &script().lines.canvass_named.replace("{name}", &name)));
-    assert_eq!(app.world().resource::<Campaign>().sole().exposed, vec![name]);
+    assert!(radio_has(
+        &app,
+        &script().lines.canvass_named.replace("{name}", &name)
+    ));
+    assert_eq!(
+        app.world().resource::<Campaign>().sole().exposed,
+        vec![name]
+    );
 }
 
 #[test]
@@ -1537,7 +1600,12 @@ fn an_unnoticed_crate_raises_no_alarm_and_no_security() {
     assert!(!op(&app).crate_noticed);
     assert!(!walking(&app, reyes));
 
-    bystander(&mut app, "Miner Sato", "Cargo", FREIGHT + Vec3::new(4.0, 0.0, 0.0));
+    bystander(
+        &mut app,
+        "Miner Sato",
+        "Cargo",
+        FREIGHT + Vec3::new(4.0, 0.0, 0.0),
+    );
     step(&mut app, 1.0);
     assert!(op(&app).crate_noticed);
     assert!(radio_has(&app, "One of the outgoing crates"));
@@ -1568,7 +1636,11 @@ fn nothing_progresses_from_a_medical_bed() {
     expose(&mut app);
     set_collapsed(&mut app, true);
     step(&mut app, 0.5);
-    assert_eq!(op(&app).cartridge, CartridgeCustody::World, "dropped on the way down");
+    assert_eq!(
+        op(&app).cartridge,
+        CartridgeCustody::World,
+        "dropped on the way down"
+    );
 
     // Medical has him now (`crew::handle_crew_collapse` opened the case; the
     // ward owns his body). Back on his feet in a bed, still going nowhere.
@@ -1577,10 +1649,15 @@ fn nothing_progresses_from_a_medical_bed() {
     step(&mut app, 30.0);
     let spy = operative(&mut app).unwrap();
     assert_eq!(op(&app).phase, SpyPhase::CarryingObjective);
-    assert!(app.world().get::<CommittedStrike>(spy).is_none(), "no swing from a bed");
+    assert!(
+        app.world().get::<CommittedStrike>(spy).is_none(),
+        "no swing from a bed"
+    );
     assert_eq!(offered(&mut app), None, "no plot from a bed");
     assert_eq!(
-        app.world().get::<Interactable>(spy).map(|prompt| prompt.label.as_str()),
+        app.world()
+            .get::<Interactable>(spy)
+            .map(|prompt| prompt.label.as_str()),
         Some(SECURE_LABEL),
         "treatment is not capture, but a patient can still be secured"
     );
@@ -1598,15 +1675,23 @@ fn an_exposed_operative_warns_and_pauses_after_discharge_before_fighting_again()
 
     let spy = operative(&mut app).unwrap();
     assert_eq!(
-        app.world().get::<crate::speech::Speech>(spy).map(|line| line.text.as_str()),
+        app.world()
+            .get::<crate::speech::Speech>(spy)
+            .map(|line| line.text.as_str()),
         Some(script().lines.recovered.as_str())
     );
     assert!(op(&app).recovering > 0.0);
     step(&mut app, RECOVERY_SECONDS - 1.0);
-    assert!(app.world().get::<CommittedStrike>(spy).is_none(), "warned first");
+    assert!(
+        app.world().get::<CommittedStrike>(spy).is_none(),
+        "warned first"
+    );
     step(&mut app, 2.0);
     assert_eq!(op(&app).recovering, 0.0);
-    assert!(app.world().get::<CommittedStrike>(spy).is_some(), "trouble again");
+    assert!(
+        app.world().get::<CommittedStrike>(spy).is_some(),
+        "trouble again"
+    );
 }
 
 #[test]
@@ -1622,7 +1707,10 @@ fn securing_a_patient_ends_the_operation() {
     interact(&mut app, spy);
 
     assert_eq!(op(&app).custody, OperativeCustody::Secured);
-    assert!(operative(&mut app).is_none(), "Medical closes a case whose patient is gone");
+    assert!(
+        operative(&mut app).is_none(),
+        "Medical closes a case whose patient is gone"
+    );
     assert_eq!(
         app.world().resource::<Campaign>().sole().outcome,
         Some(ArcOutcome::StoppedDirectly)
@@ -1636,8 +1724,10 @@ fn hunters_go_back_to_work_when_the_player_secures_the_operative_first() {
     let mut app = support_app(0.0);
     let reyes = officer_at_the_crate(&mut app);
     // Reyes is a way off when the chemist gets there first.
-    app.world_mut().get_mut::<Transform>(reyes).unwrap().translation =
-        Vec3::new(FREIGHT.x + 6.0, crate::crew::BODY_OFFSET, FREIGHT.z);
+    app.world_mut()
+        .get_mut::<Transform>(reyes)
+        .unwrap()
+        .translation = Vec3::new(FREIGHT.x + 6.0, crate::crew::BODY_OFFSET, FREIGHT.z);
     set_collapsed(&mut app, true);
     let spy = operative(&mut app).unwrap();
     let at = app.world().get::<Transform>(spy).unwrap().translation;
@@ -1656,7 +1746,13 @@ fn hunters_go_back_to_work_when_the_player_secures_the_operative_first() {
 fn a_new_operation_starts_from_fresh_fixtures() {
     let mut app = app();
     to_theft(&mut app);
-    assert_eq!(app.world_mut().query::<&SpyDevice>().iter(app.world()).count(), 3);
+    assert_eq!(
+        app.world_mut()
+            .query::<&SpyDevice>()
+            .iter(app.world())
+            .count(),
+        3
+    );
 
     // The career's next Spy arc.
     app.world_mut().resource_mut::<Campaign>().sole_mut().id = CampaignId(7);
@@ -1688,7 +1784,11 @@ fn securing_him_after_the_stash_gives_up_the_crate() {
     step(&mut app, 0.25);
     interact(&mut app, spy);
     assert_eq!(op(&app).custody, OperativeCustody::Secured);
-    assert_eq!(op(&app).cartridge, CartridgeCustody::World, "he tells them which crate");
+    assert_eq!(
+        op(&app).cartridge,
+        CartridgeCustody::World,
+        "he tells them which crate"
+    );
     assert_eq!(cartridges(&mut app), 1);
     assert_eq!(
         app.world().resource::<Campaign>().sole().outcome,
@@ -1753,7 +1853,9 @@ fn a_stranded_carrier_gives_up_after_a_while() {
     assert_eq!(op(&app).cartridge, CartridgeCustody::World);
     let spy = operative(&mut app).unwrap();
     assert_eq!(
-        app.world().get::<Interactable>(spy).map(|prompt| prompt.label.as_str()),
+        app.world()
+            .get::<Interactable>(spy)
+            .map(|prompt| prompt.label.as_str()),
         Some(SECURE_LABEL),
         "giving up does not end it: someone still has to go and secure them"
     );
@@ -1769,7 +1871,9 @@ fn the_cover_is_fixed_by_the_campaign_and_old_saves_keep_hale() {
     let two = SpyOperation::new(CampaignId(2), &script);
     assert_eq!(
         one.cover(&script).name,
-        SpyOperation::new(CampaignId(1), &script).cover(&script).name
+        SpyOperation::new(CampaignId(1), &script)
+            .cover(&script)
+            .name
     );
     assert_ne!(one.cover(&script).name, two.cover(&script).name);
 
@@ -1790,7 +1894,9 @@ fn the_operative_carries_a_name_like_anyone_else_until_there_is_cause() {
     let spy = operative(&mut app).unwrap();
     let cover = op(&app).cover(&script()).clone();
     assert_eq!(
-        app.world().get::<Interactable>(spy).map(|prompt| prompt.label.clone()),
+        app.world()
+            .get::<Interactable>(spy)
+            .map(|prompt| prompt.label.clone()),
         Some(format!("{} — {}", cover.name, cover.role))
     );
 }
@@ -1834,12 +1940,13 @@ fn engineer(app: &mut App, name: &str, at: Vec3) -> Entity {
 #[test]
 fn an_unwitnessed_clamp_gets_a_routine_check_that_finds_it() {
     let mut app = app();
-    app.add_message::<crate::crew::ErrandResolved>().add_systems(
-        Update,
-        (case::run_panel_check, case::return_walkers)
-            .chain()
-            .after(case::update_case),
-    );
+    app.add_message::<crate::crew::ErrandResolved>()
+        .add_systems(
+            Update,
+            (case::run_panel_check, case::return_walkers)
+                .chain()
+                .after(case::update_case),
+        );
     // Off in Engineering, with a wall between them and the panel.
     let far = TAMPER + Vec3::new(0.0, 0.0, 30.0);
     let checker = engineer(&mut app, "Mechanic Torres", far);
@@ -1851,7 +1958,10 @@ fn an_unwitnessed_clamp_gets_a_routine_check_that_finds_it() {
     ));
     to_theft(&mut app);
     assert!(!op(&app).tamper_reported);
-    assert!(app.world().get::<case::PanelCheck>(checker).is_none(), "not yet");
+    assert!(
+        app.world().get::<case::PanelCheck>(checker).is_none(),
+        "not yet"
+    );
 
     step(&mut app, script().panel_check.after_seconds);
     assert!(app.world().get::<case::PanelCheck>(checker).is_some());
@@ -1908,7 +2018,11 @@ fn a_crew_member_who_sees_the_carrier_names_them_and_security_hears() {
         })
         .cloned()
         .expect("the witness said what they saw");
-    assert!(entry.text.contains(&noun) && !entry.text.contains('{'), "{}", entry.text);
+    assert!(
+        entry.text.contains(&noun) && !entry.text.contains('{'),
+        "{}",
+        entry.text
+    );
     assert_eq!(
         app.world().resource::<Campaign>().sole().exposed,
         vec![op(&app).cover(&script()).name.clone()]
@@ -1931,7 +2045,10 @@ fn searching_the_loaded_crate_recovers_the_cartridge_and_names_him() {
     assert_eq!(op(&app).cartridge, CartridgeCustody::World);
     assert_eq!(cartridges(&mut app), 1);
     assert!(op(&app).case.crate_read && op(&app).exposed);
-    assert!(radio_has(&app, "You pry the crate open. The assay cassette"));
+    assert!(radio_has(
+        &app,
+        "You pry the crate open. The assay cassette"
+    ));
     dispatch(&mut app, script().freight_dispatches as usize);
     assert_eq!(
         app.world().resource::<Campaign>().sole().outcome,
@@ -1978,7 +2095,11 @@ fn he_talks_the_locker_routine_out_of_the_mark_before_opening_it() {
     assert_eq!(op(&app).mark.as_deref(), Some("Yeoman Sissel"));
     assert!(!op(&app).has_access(&script()));
     step(&mut app, 0.25);
-    assert_eq!(offered(&mut app), Some(Step::Talk), "not straight to the locker");
+    assert_eq!(
+        offered(&mut app),
+        Some(Step::Talk),
+        "not straight to the locker"
+    );
 
     let mark = mark_entity(&mut app);
     let conversations = script().mark.conversations;
@@ -2027,7 +2148,11 @@ fn a_warned_mark_names_him_and_he_lifts_a_keycard_off_someone_else() {
     to_theft(&mut app);
     let mark = mark_entity(&mut app);
     let other = if mark == odera {
-        bridge_crew(&mut app, "Ensign Park", BRIDGE_DESK + Vec3::new(0.0, 0.0, 15.0))
+        bridge_crew(
+            &mut app,
+            "Ensign Park",
+            BRIDGE_DESK + Vec3::new(0.0, 0.0, 15.0),
+        )
     } else {
         odera
     };
@@ -2149,7 +2274,11 @@ fn a_bridge_that_is_never_empty_does_not_stall_him_for_good() {
     teleport(&mut app, TAMPER);
     assert_eq!(act(&mut app, Step::Fit), ConsequenceResult::Applied);
     assert_eq!(op(&app).tamper, TamperState::Armed);
-    assert_eq!(op(&app).covert_wait, 0.0, "the next covert step waits afresh");
+    assert_eq!(
+        op(&app).covert_wait,
+        0.0,
+        "the next covert step waits afresh"
+    );
 }
 
 #[test]
@@ -2160,7 +2289,11 @@ fn a_named_operative_turns_on_a_chemist_who_closes_in() {
     teleport(&mut app, CACHE);
     let spy = operative(&mut app).unwrap();
     step(&mut app, 0.25);
-    assert_eq!(owner(&mut app), ControlOwner::UtilityAction, "nobody near: he walks on");
+    assert_eq!(
+        owner(&mut app),
+        ControlOwner::UtilityAction,
+        "nobody near: he walks on"
+    );
 
     // Coming up behind him, a few metres back.
     let player = chemist(
@@ -2168,12 +2301,21 @@ fn a_named_operative_turns_on_a_chemist_who_closes_in() {
         CACHE + Vec3::new(0.0, crate::crew::BODY_OFFSET, 3.0),
     );
     step(&mut app, 0.25);
-    assert_eq!(owner(&mut app), ControlOwner::ScriptedErrand, "he turns to fight");
-    assert!(app.world().get::<Errand>(spy).is_some(), "and closes on them");
+    assert_eq!(
+        owner(&mut app),
+        ControlOwner::ScriptedErrand,
+        "he turns to fight"
+    );
+    assert!(
+        app.world().get::<Errand>(spy).is_some(),
+        "and closes on them"
+    );
 
     // In reach: he stands and swings rather than walking.
-    app.world_mut().get_mut::<Transform>(player).unwrap().translation =
-        CACHE + Vec3::new(0.0, crate::crew::BODY_OFFSET, 1.0);
+    app.world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation = CACHE + Vec3::new(0.0, crate::crew::BODY_OFFSET, 1.0);
     step(&mut app, 0.25);
     assert!(app.world().get::<Errand>(spy).is_none());
     assert!(app.world().get::<CrewRoute>(spy).is_some());
@@ -2183,8 +2325,10 @@ fn a_named_operative_turns_on_a_chemist_who_closes_in() {
     );
 
     // Backed right off: back to his own business.
-    app.world_mut().get_mut::<Transform>(player).unwrap().translation =
-        CACHE + Vec3::new(0.0, crate::crew::BODY_OFFSET, 15.0);
+    app.world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation = CACHE + Vec3::new(0.0, crate::crew::BODY_OFFSET, 15.0);
     step(&mut app, 0.25);
     assert_eq!(owner(&mut app), ControlOwner::UtilityAction);
     assert!(app.world().get::<CrewRoute>(spy).is_none());
@@ -2196,7 +2340,10 @@ fn an_unnamed_operative_never_picks_a_fight() {
     let mut app = app();
     to_theft(&mut app);
     teleport(&mut app, CACHE);
-    chemist(&mut app, CACHE + Vec3::new(0.0, crate::crew::BODY_OFFSET, 2.0));
+    chemist(
+        &mut app,
+        CACHE + Vec3::new(0.0, crate::crew::BODY_OFFSET, 2.0),
+    );
     step(&mut app, 0.5);
     assert_eq!(owner(&mut app), ControlOwner::UtilityAction);
 }
@@ -2207,7 +2354,10 @@ fn a_beaten_fighter_surrenders_and_stands_still() {
     to_carrying(&mut app);
     expose(&mut app);
     teleport(&mut app, CACHE);
-    chemist(&mut app, CACHE + Vec3::new(0.0, crate::crew::BODY_OFFSET, 1.0));
+    chemist(
+        &mut app,
+        CACHE + Vec3::new(0.0, crate::crew::BODY_OFFSET, 1.0),
+    );
     step(&mut app, 0.25);
     assert_eq!(owner(&mut app), ControlOwner::ScriptedErrand);
     let spy = operative(&mut app).unwrap();
@@ -2237,8 +2387,10 @@ fn a_cuffed_operative_is_walked_through_booking_into_a_cell() {
     spots.insert("security.booking.officer", desk, 1);
     spots.insert("security.cell.1", cell, 1);
     spots.insert("security.cell.2", cell + Vec3::new(-4.0, 0.0, 0.0), 1);
-    app.insert_resource(spots)
-        .add_systems(Update, custody::escort_prisoners.after(case::return_walkers));
+    app.insert_resource(spots).add_systems(
+        Update,
+        custody::escort_prisoners.after(case::return_walkers),
+    );
     to_carrying(&mut app);
     let reyes = officer(&mut app, "Officer Reyes", LOCKER + Vec3::new(5.0, 0.0, 0.0));
     expose(&mut app);
@@ -2247,21 +2399,41 @@ fn a_cuffed_operative_is_walked_through_booking_into_a_cell() {
     // Beaten into surrendering, on his feet, with Reyes standing over him.
     let spy = operative(&mut app).unwrap();
     let at = app.world().get::<Transform>(spy).unwrap().translation;
-    app.world_mut().get_mut::<Transform>(reyes).unwrap().translation = at + Vec3::X;
-    app.world_mut().get_mut::<Body>(spy).unwrap().0.apply(Damage::of(
-        chem_sim::DamageKind::Brute,
-        chem_sim::Units::whole(script().surrender_damage as i32 + 5),
-    ));
+    app.world_mut()
+        .get_mut::<Transform>(reyes)
+        .unwrap()
+        .translation = at + Vec3::X;
+    app.world_mut()
+        .get_mut::<Body>(spy)
+        .unwrap()
+        .0
+        .apply(Damage::of(
+            chem_sim::DamageKind::Brute,
+            chem_sim::Units::whole(script().surrender_damage as i32 + 5),
+        ));
     step(&mut app, 0.5);
     assert_eq!(op(&app).custody, OperativeCustody::Secured);
     assert!(operative(&mut app).is_none(), "no longer the operative");
-    assert!(app.world().get_entity(spy).is_ok(), "but still on the station");
+    assert!(
+        app.world().get_entity(spy).is_ok(),
+        "but still on the station"
+    );
 
     let goal = |app: &App, who: Entity| app.world().get::<Errand>(who).map(|errand| errand.goal());
-    let to = |at: Vec3| Some(crate::crew::ErrandGoal::Point(Vec3::new(at.x, crate::crew::BODY_OFFSET, at.z)));
+    let to = |at: Vec3| {
+        Some(crate::crew::ErrandGoal::Point(Vec3::new(
+            at.x,
+            crate::crew::BODY_OFFSET,
+            at.z,
+        )))
+    };
     step(&mut app, 0.25);
     assert_eq!(goal(&app, spy), to(booking), "led to booking");
-    assert_eq!(goal(&app, reyes), to(desk), "the officer who cuffed him goes behind the counter");
+    assert_eq!(
+        goal(&app, reyes),
+        to(desk),
+        "the officer who cuffed him goes behind the counter"
+    );
 
     arrive(&mut app, spy, booking);
     arrive(&mut app, reyes, desk);
@@ -2272,5 +2444,8 @@ fn a_cuffed_operative_is_walked_through_booking_into_a_cell() {
     arrive(&mut app, spy, cell);
     step(&mut app, 0.25);
     assert!(app.world().get::<Errand>(spy).is_none());
-    assert!(app.world().get::<CrewRoute>(spy).is_some(), "and stays there");
+    assert!(
+        app.world().get::<CrewRoute>(spy).is_some(),
+        "and stays there"
+    );
 }

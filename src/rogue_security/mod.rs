@@ -32,9 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio::{EmitWorldSfx, Sfx};
 use crate::body::{ApplyHeldRequested, Body};
 use crate::chem_data::ChemDb;
-use crate::containers::{
-    active_hand_item, item_in_hand, ActiveHand, Container, InventorySlot,
-};
+use crate::containers::{active_hand_item, item_in_hand, ActiveHand, Container, InventorySlot};
 use crate::crew::{spawn_crew_member, CrewDef, CrewPhase, CrewRoute};
 use crate::hazards::{HazardFelt, HazardKind};
 use crate::interaction::{InteractRequested, Interactable};
