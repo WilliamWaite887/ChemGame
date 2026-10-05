@@ -202,6 +202,12 @@ pub enum Sfx {
     RadiationPulse,
     Cough,
     AssaultImpact,
+    /// Blob tissue taking a blow.
+    BlobStruck,
+    /// The Blob core lashing out.
+    BlobAttack,
+    /// Blob tissue bursting as it dies.
+    BlobBurst,
     /// Filing or amending a personal request.
     PaperScribble,
     /// A Cargo parcel entering or completing its handoff.
@@ -251,7 +257,10 @@ impl Sfx {
             | Sfx::HazardSmoke
             | Sfx::HazardExplosion
             | Sfx::RadiationPulse
-            | Sfx::AssaultImpact => 0.8,
+            | Sfx::AssaultImpact
+            | Sfx::BlobStruck
+            | Sfx::BlobAttack
+            | Sfx::BlobBurst => 0.8,
             Sfx::Slip => 0.7,
             // Under every other one-shot on purpose. It fires whenever anyone
             // in the room opens their mouth, which is often, and it is meant
@@ -372,6 +381,9 @@ struct SfxAssets {
     radiation_pulses: [Handle<AudioSource>; 12],
     coughs: [Handle<AudioSource>; 4],
     assault_impact: Handle<AudioSource>,
+    blob_struck: Handle<AudioSource>,
+    blob_attack: Handle<AudioSource>,
+    blob_burst: Handle<AudioSource>,
     paper_scribble: Handle<AudioSource>,
     cargo_beep: Handle<AudioSource>,
     evidence_scan: Handle<AudioSource>,
@@ -432,6 +444,9 @@ impl SfxAssets {
             }
             Sfx::Cough => &self.coughs[usize::from(variant) % self.coughs.len()],
             Sfx::AssaultImpact => &self.assault_impact,
+            Sfx::BlobStruck => &self.blob_struck,
+            Sfx::BlobAttack => &self.blob_attack,
+            Sfx::BlobBurst => &self.blob_burst,
             // Reuses an already-credited one-shot rather than introducing an
             // asset, exactly as the radio channel-ident palette above does
             // (see `CREDITS.md`). A dedicated sample would be better and is
@@ -509,6 +524,9 @@ fn load_sfx(mut commands: Commands, assets: Res<AssetServer>) {
             assets.load("sounds/ss14/male_cough_2.ogg"),
         ],
         assault_impact: assets.load("sounds/ss14/soft_thump.ogg"),
+        blob_struck: assets.load("sounds/attackblob.ogg"),
+        blob_attack: assets.load("sounds/blobattack.ogg"),
+        blob_burst: assets.load("sounds/blob_spore_burst.ogg"),
         paper_scribble: assets.load("sounds/starlight/paper_scribble.ogg"),
         cargo_beep: assets.load("sounds/starlight/cargo_beep.ogg"),
         evidence_scan: assets.load("sounds/starlight/evidence_scan.ogg"),

@@ -3,15 +3,18 @@
 
 use std::collections::{HashMap, HashSet};
 
+use bevy::ecs::entity::MapEntities;
 use bevy::gltf::GltfAssetLabel;
 use bevy::prelude::*;
 use bevy_replicon::prelude::*;
+use chem_sim::{Solution, WorldEffect};
 use serde::{Deserialize, Serialize};
 
 use crate::arc::{AntagId, ArcOutcome, Campaign, CampaignId};
 use crate::audio::{EmitWorldSfx, Sfx};
 use crate::body::{ApplyHeldRequested, Body};
 use crate::chem_data::ChemDb;
+use crate::chem_world::ChemicalPuddle;
 use crate::containers::{item_in_hand, Container, ContainerKind, InventorySlot};
 use crate::door::Door;
 use crate::hazards::{HazardFelt, HazardKind};
@@ -38,6 +41,8 @@ impl Plugin for BlobPlugin {
         .init_resource::<BlobProgress>()
         .add_systems(OnEnter(crate::AppState::Playing), load_blob_visuals)
         .add_message::<BlobHit>()
+        .add_message::<crate::hazards::ReactionImpact>()
+        .add_mapped_server_message::<BlobReaction>(Channel::Ordered)
         .add_systems(
             Update,
             (
@@ -45,9 +50,11 @@ impl Plugin for BlobPlugin {
                     inspect_sites,
                     apply_chemistry,
                     receive_strikes,
+                    expose_to_world,
                     drive_front,
                     report_sightings,
                     sync_world,
+                    play_reaction_sounds,
                 )
                     .chain()
                     .run_if(crate::net::is_authority)
@@ -58,9 +65,12 @@ impl Plugin for BlobPlugin {
                     .run_if(resource_exists::<MapReady>),
                 (
                     dress_sites,
+                    receive_reactions,
                     animate_sites,
                     animate_trace_pieces,
                     animate_rupture_marks,
+                    animate_sear_marks,
+                    animate_warning_cue,
                 )
                     .chain(),
             )
@@ -149,6 +159,40 @@ pub struct BlobScript {
     pub wither_seconds: f32,
     pub joint_strikes: u8,
     pub core_strikes: u8,
+    /// How corrosion, fire, heat and blasts convert into strike-equivalent
+    /// damage. Older scripts without it get the defaults.
+    #[serde(default)]
+    pub damage: DamageTuning,
+}
+
+/// Every non-melee route to destroying tissue, in strike-equivalent points:
+/// one accepted exposed punch is one point, and the existing strike
+/// requirements stay the destruction thresholds.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(default)]
+pub struct DamageTuning {
+    /// Corrode strength x purity x units for one point.
+    pub corrosion_per_point: f32,
+    /// Points per second per unit of fire intensity.
+    pub fire_points_per_second: f32,
+    /// Blast and reaction-heat damage units for one point.
+    pub impact_per_point: f32,
+    /// Share of chemical, thermal and blast damage the core takes.
+    pub core_share: f32,
+    /// Effective units at which a direct ignition reaches full intensity.
+    pub ignition_full_units: f32,
+}
+
+impl Default for DamageTuning {
+    fn default() -> Self {
+        Self {
+            corrosion_per_point: 20.0,
+            fire_points_per_second: 0.25,
+            impact_per_point: 10.0,
+            core_share: 0.5,
+            ignition_full_units: 5.0,
+        }
+    }
 }
 
 impl BlobScript {
@@ -167,6 +211,11 @@ impl BlobScript {
             self.infestation_injury_seconds,
             self.core_attack_seconds,
             self.core_warning_seconds,
+            self.damage.corrosion_per_point,
+            self.damage.fire_points_per_second,
+            self.damage.impact_per_point,
+            self.damage.core_share,
+            self.damage.ignition_full_units,
         ]
         .into_iter()
         .any(|seconds| !seconds.is_finite() || seconds <= 0.0)
@@ -274,6 +323,15 @@ impl BlobScript {
             .collect()
     }
 
+    /// Strike-equivalent points that destroy this site.
+    pub fn threshold(&self, index: usize) -> f32 {
+        match self.sites[index].role {
+            SiteRole::Core => f32::from(self.core_strikes),
+            SiteRole::Joint | SiteRole::Supply => f32::from(self.joint_strikes),
+            SiteRole::Surface => 1.0,
+        }
+    }
+
     /// The core whose tree this site belongs to.
     fn root_of(&self, mut index: usize) -> usize {
         let mut steps = 0;
@@ -328,6 +386,18 @@ impl SiteStage {
             Self::Active | Self::Suppressed { .. } | Self::Recovering { .. }
         )
     }
+
+    /// Living tissue that chemistry, fire and blasts can still hurt.
+    fn living(self) -> bool {
+        matches!(
+            self,
+            Self::Active
+                | Self::Budding { .. }
+                | Self::Suppressed { .. }
+                | Self::SuppressedBud { .. }
+                | Self::Recovering { .. }
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -339,6 +409,26 @@ pub struct SiteState {
     /// A designated joint/core retains committed structural damage when its
     /// sheath closes. Only an opened sheath can accept the next strike.
     pub rupture: u8,
+    /// Permanent strike-equivalent damage from corrosion, fire, heat and
+    /// blasts, on top of `rupture`'s accepted punches.
+    #[serde(default)]
+    pub damage: f32,
+    /// A direct ignition still burning on the tissue.
+    #[serde(default)]
+    pub burn_intensity: f32,
+    #[serde(default)]
+    pub burn_left: f32,
+    /// How fiercely it burned on the last step, own fire or neighbours'.
+    /// Rebuilt every step, so never saved.
+    #[serde(skip)]
+    pub burning_now: f32,
+}
+
+impl SiteState {
+    /// Every committed wound, punches and chemistry alike.
+    pub fn wounds(&self) -> f32 {
+        f32::from(self.rupture) + self.damage
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -385,6 +475,10 @@ impl BlobRun {
                     },
                     rupture: 0,
                     established_seconds: 0.0,
+                    damage: 0.0,
+                    burn_intensity: 0.0,
+                    burn_left: 0.0,
+                    burning_now: 0.0,
                 })
                 .collect(),
             growth_left: script.growth_seconds,
@@ -455,19 +549,162 @@ impl BlobRun {
             return false;
         }
         state.rupture = state.rupture.saturating_add(1);
-        let needed = if site.role == SiteRole::Core {
-            script.core_strikes
-        } else {
-            script.joint_strikes
-        };
-        if state.rupture >= needed {
-            state.stage = SiteStage::Spent;
-            if site.role == SiteRole::Core {
-                self.resolved = true;
-            }
-            self.disconnect(script);
+        if state.wounds() >= script.threshold(index) {
+            self.destroy(script, index);
         }
         true
+    }
+
+    /// Every way of killing tissue ends here: severing, downstream withering
+    /// and, for the core, the end of the run.
+    fn destroy(&mut self, script: &BlobScript, index: usize) {
+        let state = &mut self.sites[index];
+        state.stage = SiteStage::Spent;
+        state.burn_intensity = 0.0;
+        state.burn_left = 0.0;
+        if script.sites[index].role == SiteRole::Core {
+            self.resolved = true;
+        }
+        self.disconnect(script);
+    }
+
+    /// Chemical, thermal or blast damage, in strike-equivalent points. Needs
+    /// no open sheath; the core takes only its share. True when it kills.
+    pub fn harm(&mut self, script: &BlobScript, index: usize, points: f32) -> bool {
+        let Some(state) = self.sites.get_mut(index) else {
+            return false;
+        };
+        if !state.stage.living() || !points.is_finite() || points <= 0.0 {
+            return false;
+        }
+        let share = if script.sites[index].role == SiteRole::Core {
+            script.damage.core_share
+        } else {
+            1.0
+        };
+        state.damage += points * share;
+        if state.wounds() >= script.threshold(index) - 1e-4 {
+            self.destroy(script, index);
+            return true;
+        }
+        false
+    }
+
+    /// Peels a structural sheath back without clearing anything. Thin growth
+    /// has no sheath, so this leaves it be.
+    pub fn open(&mut self, script: &BlobScript, index: usize) -> bool {
+        script
+            .sites
+            .get(index)
+            .is_some_and(|site| site.role != SiteRole::Surface)
+            && self.suppress(script, index)
+    }
+
+    pub fn ignite(&mut self, script: &BlobScript, index: usize, intensity: f32, seconds: f32) {
+        let Some(state) = self.sites.get_mut(index) else {
+            return;
+        };
+        if !state.stage.living() || intensity <= 0.0 || seconds <= 0.0 {
+            return;
+        }
+        state.burn_intensity = state.burn_intensity.max(intensity);
+        state.burn_left = state.burn_left.max(seconds);
+        self.open(script, index);
+    }
+
+    pub fn extinguish(&mut self, index: usize) -> bool {
+        let Some(state) = self.sites.get_mut(index) else {
+            return false;
+        };
+        let was = state.burn_left > 0.0;
+        state.burn_intensity = 0.0;
+        state.burn_left = 0.0;
+        was
+    }
+
+    /// One applied dose. Cleaner opens (or clears thin growth) and puts fire
+    /// out; corrosion opens and eats; ignition sets the tissue alight.
+    pub fn treat(
+        &mut self,
+        script: &BlobScript,
+        index: usize,
+        treatment: &Treatment,
+        cleaning_threshold: f32,
+    ) -> TreatOutcome {
+        let mut out = TreatOutcome::default();
+        if self
+            .sites
+            .get(index)
+            .is_none_or(|state| !state.stage.living())
+        {
+            return out;
+        }
+        let cleans = treatment.cleaning > 0.0 && treatment.cleaning >= cleaning_threshold - 1e-4;
+        if cleans || treatment.extinguishes {
+            out.doused = self.extinguish(index);
+        }
+        if cleans {
+            out.cleaned = self.suppress(script, index);
+        }
+        if treatment.corrosion > 0.0 && self.sites[index].stage.living() {
+            out.corroded = true;
+            self.open(script, index);
+            self.harm(
+                script,
+                index,
+                treatment.corrosion / script.damage.corrosion_per_point,
+            );
+        }
+        if let Some((intensity, seconds)) = treatment.ignition {
+            if self.sites[index].stage.living() {
+                self.ignite(script, index, intensity, seconds);
+                out.ignited = true;
+            }
+        }
+        out.killed = self.sites[index].stage == SiteStage::Spent;
+        out
+    }
+
+    /// How fiercely each site is burning: its own ignition, or the strongest
+    /// flame touching it (`around`), never the two added together.
+    pub fn burning(&self, index: usize, around: f32) -> f32 {
+        let state = &self.sites[index];
+        let own = if state.burn_left > 0.0 {
+            state.burn_intensity
+        } else {
+            0.0
+        };
+        own.max(around)
+    }
+
+    /// One step of fire. Burning tissue stays open, cannot bud or prepare an
+    /// attack, and is eaten at the tuned rate. Returns the sites it killed.
+    pub fn burn(&mut self, script: &BlobScript, dt: f32, around: &[f32]) -> Vec<usize> {
+        let mut killed = Vec::new();
+        if !dt.is_finite() || dt <= 0.0 {
+            return killed;
+        }
+        for index in 0..self.sites.len() {
+            let intensity = self.burning(index, around.get(index).copied().unwrap_or(0.0));
+            let state = &mut self.sites[index];
+            state.burning_now = if state.stage.living() { intensity } else { 0.0 };
+            state.burn_left = (state.burn_left - dt).max(0.0);
+            if state.burn_left <= 0.0 {
+                state.burn_intensity = 0.0;
+            }
+            if intensity <= 0.0 || !state.stage.living() {
+                continue;
+            }
+            self.open(script, index);
+            if self.harm(
+                script,
+                index,
+                script.damage.fire_points_per_second * intensity * dt,
+            ) {
+                killed.push(index);
+            }
+        }
+        killed
     }
 
     /// Growth is budding through a department door right now.
@@ -578,6 +815,15 @@ impl BlobRun {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreatOutcome {
+    pub cleaned: bool,
+    pub corroded: bool,
+    pub ignited: bool,
+    pub doused: bool,
+    pub killed: bool,
+}
+
 /// Authority-only state. World entities are rebuilt from this after loading.
 #[derive(Resource, Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BlobProgress {
@@ -642,10 +888,31 @@ pub struct BlobSite {
     /// How far a bud has crept from its parent, 0 to [`GROWN`]. Coarse, so a
     /// long bud replicates a handful of times rather than every frame.
     pub grown: u8,
+    /// How fiercely it is burning, 0 (not) to 4.
+    pub burn: u8,
+    /// Progress through the current timed stage (open, recovering,
+    /// withering), 0 to [`GROWN`], so the sheath closes on the real clock.
+    pub phase: u8,
+    /// How much of the tissue chemistry and fire have eaten, 0 to 10.
+    pub seared: u8,
 }
 
 /// A fully grown site's `BlobSite::grown`.
 const GROWN: u8 = 20;
+
+fn phase(stage: SiteStage, script: &BlobScript) -> u8 {
+    let done =
+        |left: f32, total: f32| ((1.0 - left / total).clamp(0.0, 1.0) * f32::from(GROWN)) as u8;
+    match stage {
+        SiteStage::Suppressed { left } | SiteStage::SuppressedBud { left } => {
+            done(left, script.suppression_seconds)
+        }
+        SiteStage::Recovering { left } => done(left, script.bud_seconds),
+        SiteStage::Withering { left } => done(left, script.wither_seconds),
+        SiteStage::Spent => GROWN,
+        _ => 0,
+    }
+}
 
 fn grown(stage: SiteStage, bud_seconds: f32) -> u8 {
     match stage {
@@ -696,6 +963,54 @@ impl BlobSite {
 #[derive(Message, Clone, Copy, Debug)]
 pub struct BlobHit {
     pub target: Entity,
+    /// Which way the blow travelled, attacker to tissue.
+    pub direction: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlobReactionKind {
+    /// A punch on a closed sheath: a dent and a spasm, nothing committed.
+    ProtectedPunch,
+    /// A punch on open tissue: torn, spraying.
+    ExposedPunch,
+    Cleaned,
+    Corroded,
+    Ignited,
+    /// Heat or a blast reached it.
+    Scorched,
+    /// It died: a burst, then the collapse.
+    Ruptured,
+    /// The core lashed out.
+    CorePulse,
+}
+
+/// A confirmed outcome, sent once as it happens so every peer can animate it.
+/// Late joiners see the condition (`BlobSite`), never old impacts replayed.
+#[derive(Message, Clone, Copy, Debug, Serialize, Deserialize, MapEntities)]
+pub struct BlobReaction {
+    #[entities]
+    pub target: Entity,
+    pub kind: BlobReactionKind,
+    pub direction: Vec3,
+    pub strength: f32,
+}
+
+fn react(
+    reactions: &mut MessageWriter<ToClients<BlobReaction>>,
+    target: Entity,
+    kind: BlobReactionKind,
+    direction: Vec3,
+    strength: f32,
+) {
+    reactions.write(ToClients {
+        targets: SendTargets::All,
+        message: BlobReaction {
+            target,
+            kind,
+            direction,
+            strength,
+        },
+    });
 }
 
 fn site_index(site: &BlobSite, campaign: CampaignId, count: usize) -> Option<usize> {
@@ -733,17 +1048,7 @@ fn inspect_sites(
             continue;
         }
         let from = actor.translation;
-        let to = at.translation;
-        if !crate::interaction::authority_target_in_reach(from, to, crate::interaction::REACH)
-            || solids.iter().any(|(transform, solid)| {
-                crate::interaction::authority_segment_blocked(
-                    from,
-                    to,
-                    transform.translation,
-                    solid.half_extents,
-                )
-            })
-        {
+        if reachable(from, site, at, crate::interaction::REACH, &solids).is_none() {
             continue;
         }
         let description = match (site.role, site.stage) {
@@ -765,8 +1070,76 @@ fn inspect_sites(
     }
 }
 
+/// What one applied dose does to tissue, read off its reagents' authored
+/// world effects, weighted by how much of each is there and how pure.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Treatment {
+    /// Clean strength x purity x units.
+    pub cleaning: f32,
+    /// Corrode strength x purity x units.
+    pub corrosion: f32,
+    /// Direct ignition: (intensity, seconds).
+    pub ignition: Option<(f32, f32)>,
+    pub extinguishes: bool,
+    /// Fuel, ignition or flammables: the dose also goes on into the world.
+    pub pyrotechnic: bool,
+}
+
+impl Treatment {
+    pub fn of(dose: &Solution, db: &ChemDb, tuning: &DamageTuning) -> Self {
+        let mut out = Self::default();
+        for (reagent, amount) in dose.iter() {
+            let purity = dose.purity_of(reagent).clamp(0.0, 1.0);
+            let effective = amount.as_f32().max(0.0) * purity;
+            let def = db.reagents.get(reagent);
+            out.pyrotechnic |= def.material.fuel.is_some();
+            for effect in &def.world_effects {
+                match *effect {
+                    WorldEffect::Clean { strength } => out.cleaning += strength * effective,
+                    WorldEffect::Corrode { strength } => out.corrosion += strength * effective,
+                    WorldEffect::Ignite { intensity, seconds } => {
+                        out.pyrotechnic = true;
+                        let scale = (effective / tuning.ignition_full_units).clamp(0.0, 1.0);
+                        let (intensity, seconds) = (intensity * purity * scale, seconds * purity);
+                        if intensity > 0.0 && seconds > 0.0 {
+                            let (best, longest) = out.ignition.unwrap_or_default();
+                            out.ignition = Some((best.max(intensity), longest.max(seconds)));
+                        }
+                    }
+                    WorldEffect::Flammable { .. } => out.pyrotechnic = true,
+                    WorldEffect::Extinguish { .. } => out.extinguishes |= effective > 0.0,
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The cleaning strength of `treatment_units` of pure treatment reagent: any
+/// cleaner at least that strong opens tissue the way Space Cleaner does.
+fn cleaning_threshold(script: &BlobScript, db: &ChemDb) -> f32 {
+    let strength = db
+        .reagents
+        .get(db.reagent(&script.treatment))
+        .world_effects
+        .iter()
+        .filter_map(|effect| match effect {
+            WorldEffect::Clean { strength } => Some(*strength),
+            _ => None,
+        })
+        .fold(0.0_f32, f32::max);
+    strength.max(1.0) * script.treatment_units
+}
+
+/// Marks a spill released by a direct application, so its corrosion is not
+/// counted a second time against the tissue it was already applied to.
+#[derive(Component)]
+struct DirectRelease;
+
 #[allow(clippy::too_many_arguments)]
 fn apply_chemistry(
+    mut commands: Commands,
     mut requests: MessageReader<FromClient<ApplyHeldRequested>>,
     script: Option<Res<Script>>,
     db: Option<Res<ChemDb>>,
@@ -779,6 +1152,8 @@ fn apply_chemistry(
     inventory: Query<(Entity, &InventorySlot)>,
     mut containers: Query<&mut Container>,
     mut radio: ResMut<RadioLog>,
+    mut reactions: MessageWriter<ToClients<BlobReaction>>,
+    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     let (Some(script), Some(db)) = (script, db) else {
         return;
@@ -792,6 +1167,7 @@ fn apply_chemistry(
     let Some(run) = progress.run.as_mut() else {
         return;
     };
+    let threshold = cleaning_threshold(&script.0, &db);
     for request in requests.read() {
         let Some(target) = request.target else {
             continue;
@@ -802,10 +1178,7 @@ fn apply_chemistry(
         let Some(index) = site_index(site, blob_id, run.sites.len()) else {
             continue;
         };
-        if matches!(
-            run.sites[index].stage,
-            SiteStage::Dormant | SiteStage::Spent | SiteStage::Withering { .. }
-        ) {
+        if !run.sites[index].stage.living() {
             continue;
         }
         let Some(player) = chemist_entity(&chemists, request.client_id) else {
@@ -834,38 +1207,72 @@ fn apply_chemistry(
             continue;
         }
         let from = actor.translation;
-        let to = at.translation;
-        if !crate::interaction::authority_target_in_reach(from, to, kind.reach())
-            || solids.iter().any(|(transform, solid)| {
-                crate::interaction::authority_segment_blocked(
-                    from,
-                    to,
-                    transform.translation,
-                    solid.half_extents,
-                )
-            })
-        {
+        let Some(touched) = reachable(from, site, at, kind.reach(), &solids) else {
             continue;
-        }
+        };
         let (dose, _) = container.mutate(&db, |solution| solution.split(kind.application_dose()));
         run.chemical_attempts = run.chemical_attempts.saturating_add(1);
-        let reagent = db.reagent(&script.0.treatment);
-        let effective = dose.volume_of(reagent).as_f32() * dose.purity_of(reagent);
-        if effective >= script.0.treatment_units && run.suppress(&script.0, index) {
+        let treatment = Treatment::of(&dose, &db, &script.0.damage);
+        let outcome = run.treat(&script.0, index, &treatment, threshold);
+        if outcome.cleaned {
             run.effective_doses = run.effective_doses.saturating_add(1);
-            radio.push(
-                RadioEntry::new(
-                    RadioChannel::Lab,
-                    "The skin shrinks back from the splash, baring something soft underneath.",
-                )
-                .positive()
-                .silent(),
-            );
-        } else {
-            radio.push(
-                RadioEntry::new(RadioChannel::Lab, "The growth barely notices that.").silent(),
-            );
         }
+        let toward = (touched - from).normalize_or_zero();
+        for (happened, kind, strength) in [
+            (outcome.cleaned, BlobReactionKind::Cleaned, 1.0),
+            (
+                outcome.corroded,
+                BlobReactionKind::Corroded,
+                treatment.corrosion / script.0.damage.corrosion_per_point,
+            ),
+            (
+                outcome.ignited,
+                BlobReactionKind::Ignited,
+                treatment.ignition.map_or(0.0, |(intensity, _)| intensity),
+            ),
+            (outcome.killed, BlobReactionKind::Ruptured, 1.0),
+        ] {
+            if happened {
+                react(&mut reactions, target, kind, toward, strength);
+            }
+        }
+        if let Some(sounds) = sounds.as_mut() {
+            if outcome.corroded {
+                sounds.write(EmitWorldSfx::new(Sfx::Corrosion, touched));
+            }
+            if outcome.ignited {
+                sounds.write(EmitWorldSfx::new(Sfx::Ignite, touched));
+            }
+        }
+        // Fuel and fire carry on as real chemistry: the spill under the
+        // tissue can burn, spread, or wait for a spark like any other.
+        if treatment.pyrotechnic {
+            let floor = footing(at, site.mount).foot.y;
+            let point = at.translation.with_y(floor + 0.05);
+            if let Some(spill) =
+                crate::chem_world::spawn_puddle(&mut commands, dose, point, Some(player))
+            {
+                commands.entity(spill).insert(DirectRelease);
+            }
+        }
+        let (line, good) = if outcome.killed {
+            ("It splits open and slumps.", true)
+        } else if outcome.ignited {
+            ("The growth writhes as it catches.", true)
+        } else if outcome.corroded {
+            ("The tissue blisters and sloughs where it hit.", true)
+        } else if outcome.cleaned {
+            (
+                "The skin shrinks back from the splash, baring something soft underneath.",
+                true,
+            )
+        } else if outcome.doused {
+            ("The flames on it gutter out.", false)
+        } else {
+            ("The growth barely notices that.", false)
+        };
+        let entry = RadioEntry::new(RadioChannel::Lab, line).silent();
+        radio.push(if good { entry.positive() } else { entry });
     }
 }
 
@@ -876,6 +1283,7 @@ fn receive_strikes(
     mut progress: ResMut<BlobProgress>,
     sites: Query<&BlobSite>,
     mut radio: ResMut<RadioLog>,
+    mut reactions: MessageWriter<ToClients<BlobReaction>>,
 ) {
     let (Some(script), Some(run)) = (script, progress.run.as_mut()) else {
         return;
@@ -896,17 +1304,27 @@ fn receive_strikes(
         run.melee_attempts = run.melee_attempts.saturating_add(1);
         if run.strike(&script.0, index) {
             run.effective_hits = run.effective_hits.saturating_add(1);
-            let state = &run.sites[index];
+            let killed = run.sites[index].stage == SiteStage::Spent;
+            react(
+                &mut reactions,
+                hit.target,
+                BlobReactionKind::ExposedPunch,
+                hit.direction,
+                1.0,
+            );
+            if killed {
+                react(
+                    &mut reactions,
+                    hit.target,
+                    BlobReactionKind::Ruptured,
+                    hit.direction,
+                    1.0,
+                );
+            }
             radio.push(
                 RadioEntry::new(
                     RadioChannel::Lab,
-                    if state.rupture
-                        >= if site.role == SiteRole::Core {
-                            script.0.core_strikes
-                        } else {
-                            script.0.joint_strikes
-                        }
-                    {
+                    if killed {
                         "It tears apart."
                     } else {
                         "It tears, but it's still pumping."
@@ -918,10 +1336,15 @@ fn receive_strikes(
         } else if matches!(
             site.role,
             SiteRole::Core | SiteRole::Supply | SiteRole::Joint
-        ) && !matches!(
-            run.sites[index].stage,
-            SiteStage::Spent | SiteStage::Withering { .. }
-        ) {
+        ) && run.sites[index].stage.living()
+        {
+            react(
+                &mut reactions,
+                hit.target,
+                BlobReactionKind::ProtectedPunch,
+                hit.direction,
+                1.0,
+            );
             radio.push(
                 RadioEntry::new(
                     RadioChannel::Lab,
@@ -930,6 +1353,181 @@ fn receive_strikes(
                 .silent(),
             );
         }
+    }
+}
+
+/// Chemistry that reaches tissue without being aimed at it: fire burning
+/// against it, a corrosive or extinguishing spill landing beside it, and the
+/// heat and blast of reactions going off nearby.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn expose_to_world(
+    time: Res<Time>,
+    script: Option<Res<Script>>,
+    campaign: Res<Campaign>,
+    db: Option<Res<ChemDb>>,
+    mut progress: ResMut<BlobProgress>,
+    mut impacts: MessageReader<crate::hazards::ReactionImpact>,
+    sites: Query<(Entity, &BlobSite, &Transform)>,
+    puddles: Query<(&Transform, &ChemicalPuddle)>,
+    fresh: Query<(&Transform, &ChemicalPuddle), (Added<ChemicalPuddle>, Without<DirectRelease>)>,
+    solids: Query<(&Transform, &Solid)>,
+    mut reactions: MessageWriter<ToClients<BlobReaction>>,
+) {
+    let (Some(script), Some(db)) = (script, db) else {
+        impacts.clear();
+        return;
+    };
+    let script = &script.0;
+    let Some(blob_id) = blob_arc(&campaign)
+        .filter(|arc| arc.outcome.is_none())
+        .map(|arc| arc.id)
+    else {
+        impacts.clear();
+        return;
+    };
+    let Some(run) = progress.run.as_mut() else {
+        impacts.clear();
+        return;
+    };
+    let live: Vec<(Entity, usize, &BlobSite, &Transform)> = sites
+        .iter()
+        .filter_map(|(entity, site, at)| {
+            site_index(site, blob_id, run.sites.len()).map(|index| (entity, index, site, at))
+        })
+        .collect();
+    let mut around = vec![0.0_f32; run.sites.len()];
+    let mut killed = Vec::new();
+    for &(entity, index, site, at) in &live {
+        if !run.sites[index].stage.living() {
+            continue;
+        }
+        // The strongest flame against it, not the sum of every puddle.
+        for (spill, puddle) in &puddles {
+            if puddle.ignited && spill_reaches(spill.translation, puddle.radius, site, at, &solids)
+            {
+                around[index] = around[index].max(puddle.ignition_intensity.max(0.75));
+            }
+        }
+        let mut corrosion = 0.0;
+        let mut doused = false;
+        for (spill, puddle) in &fresh {
+            let solution = &puddle.solution;
+            for (reagent, amount) in solution.iter() {
+                let purity = solution.purity_of(reagent).clamp(0.0, 1.0);
+                for effect in &db.reagents.get(reagent).world_effects {
+                    match *effect {
+                        // The same footprint a corrosive spill has on a door.
+                        WorldEffect::Corrode { strength }
+                            if spill_reaches(
+                                spill.translation,
+                                0.65 + strength * purity * 0.45,
+                                site,
+                                at,
+                                &solids,
+                            ) =>
+                        {
+                            corrosion += strength * purity * amount.as_f32();
+                        }
+                        WorldEffect::Extinguish { radius, .. }
+                            if spill_reaches(
+                                spill.translation,
+                                radius * purity.sqrt(),
+                                site,
+                                at,
+                                &solids,
+                            ) =>
+                        {
+                            doused = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if doused && run.extinguish(index) {
+            around[index] = 0.0;
+        }
+        if corrosion > 0.0 {
+            run.open(script, index);
+            let points = corrosion / script.damage.corrosion_per_point;
+            react(
+                &mut reactions,
+                entity,
+                BlobReactionKind::Corroded,
+                Vec3::NEG_Y,
+                points,
+            );
+            if run.harm(script, index, points) {
+                killed.push((entity, Vec3::Y));
+            }
+        }
+    }
+    for impact in impacts.read() {
+        for &(entity, index, site, at) in &live {
+            if !run.sites[index].stage.living() {
+                continue;
+            }
+            let point = tissue_point(site, at, impact.origin);
+            let distance = point.distance(impact.origin);
+            let mut damage = chem_sim::body::explosion_damage(impact.blast, distance)
+                .total()
+                .as_f32();
+            if distance < 1.5 {
+                damage += impact.burn.max(0.0) * (1.0 - distance / 1.5);
+            }
+            if damage <= 0.0 || occluded(impact.origin, point, solids.iter()) {
+                continue;
+            }
+            let direction = (point - impact.origin).normalize_or(Vec3::Y);
+            let points = damage / script.damage.impact_per_point;
+            run.open(script, index);
+            react(
+                &mut reactions,
+                entity,
+                BlobReactionKind::Scorched,
+                direction,
+                points,
+            );
+            if run.harm(script, index, points) {
+                killed.push((entity, direction));
+            }
+        }
+    }
+    let dt = time.delta_secs().clamp(0.0, 0.25);
+    for index in run.burn(script, dt, &around) {
+        if let Some(&(entity, ..)) = live.iter().find(|(_, other, ..)| *other == index) {
+            killed.push((entity, Vec3::Y));
+        }
+    }
+    for (entity, direction) in killed {
+        react(
+            &mut reactions,
+            entity,
+            BlobReactionKind::Ruptured,
+            direction,
+            1.0,
+        );
+    }
+}
+
+/// One positional sound per confirmed reaction, from where it happened.
+/// Corrosion and ignition already sound off at their own call sites.
+fn play_reaction_sounds(
+    mut reactions: MessageReader<ToClients<BlobReaction>>,
+    sites: Query<(&BlobSite, &Transform)>,
+    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
+) {
+    for ToClients { message, .. } in reactions.read() {
+        let sound = match message.kind {
+            BlobReactionKind::ProtectedPunch | BlobReactionKind::ExposedPunch => Sfx::BlobStruck,
+            BlobReactionKind::Ruptured => Sfx::BlobBurst,
+            BlobReactionKind::CorePulse => Sfx::BlobAttack,
+            _ => continue,
+        };
+        let (Some(sounds), Ok((site, at))) = (sounds.as_mut(), sites.get(message.target)) else {
+            continue;
+        };
+        sounds.write(EmitWorldSfx::new(sound, tissue_center(site, at)));
     }
 }
 
@@ -1095,7 +1693,7 @@ fn drive_front(
     };
     let origin = origin.translation;
     let can_reach = |at: Vec3| {
-        at.distance(origin) <= 2.2
+        at.distance(origin) <= CORE_ATTACK_METRES
             && !solids.iter().any(|(transform, solid)| {
                 crate::interaction::authority_segment_blocked(
                     origin,
@@ -1122,6 +1720,9 @@ fn drive_front(
             )
             .station_wide(),
         );
+        if let Some(sounds) = sounds.as_mut() {
+            sounds.write(EmitWorldSfx::new(Sfx::StabilityRumble, origin));
+        }
         run.core_warned = true;
     }
     if run.core_attack_left <= 0.0 {
@@ -1403,6 +2004,7 @@ fn apply_infestation(
 /// How close to live growth a crew member must be working to be hurt by it.
 const INJURY_METRES: f32 = 2.5;
 
+#[allow(clippy::too_many_arguments)]
 fn sync_world(
     mut commands: Commands,
     script: Option<Res<Script>>,
@@ -1410,6 +2012,8 @@ fn sync_world(
     campaign: Res<Campaign>,
     progress: Res<BlobProgress>,
     mut sites: Query<(Entity, &mut BlobSite, &mut Interactable)>,
+    mut reactions: MessageWriter<ToClients<BlobReaction>>,
+    mut pulses: Local<Option<u32>>,
 ) {
     let (Some(script), Some(run)) = (script, progress.run.as_ref()) else {
         return;
@@ -1434,10 +2038,14 @@ fn sync_world(
             role: def.role,
             mount: def.mount,
             stage: run.sites[index].stage.into(),
-            rupture: run.sites[index].rupture,
+            rupture: run.sites[index].wounds().floor().min(255.0) as u8,
             warning: def.role == SiteRole::Core && run.core_warned,
             spread: spread_tier(run.sites[index].established_seconds),
             grown: grown(run.sites[index].stage, script.0.bud_seconds),
+            burn: (run.sites[index].burning_now.clamp(0.0, 4.0)).ceil() as u8,
+            phase: phase(run.sites[index].stage, &script.0),
+            seared: ((run.sites[index].damage / script.0.threshold(index)).clamp(0.0, 1.0) * 10.0)
+                .round() as u8,
         };
         if let Some((_, mut site, mut prompt)) = sites
             .iter_mut()
@@ -1458,6 +2066,22 @@ fn sync_world(
             crate::until_we_leave_the_lab(),
         ));
     }
+    // The core lashing out, once per pulse, for every peer to see.
+    if pulses.is_some_and(|seen| seen < run.core_pulses) {
+        if let Some((entity, ..)) = sites
+            .iter()
+            .find(|(_, site, _)| site.campaign == blob_id.0 && usize::from(site.index) == run.core)
+        {
+            react(
+                &mut reactions,
+                entity,
+                BlobReactionKind::CorePulse,
+                Vec3::Y,
+                1.0,
+            );
+        }
+    }
+    *pulses = Some(run.core_pulses);
     for (entity, site, _) in &mut sites {
         if site.campaign != blob_id.0
             || usize::from(site.index) >= script.0.sites.len()
@@ -1480,7 +2104,61 @@ struct BlobVisualMotion {
     age: f32,
     phase: f32,
     base: Transform,
+    /// The latest confirmed reaction still playing out, in the site's frame.
+    kick: Option<Kick>,
+    /// Size when it died, so the collapse starts from what was there.
+    dying_from: f32,
+    /// Time toward the next tongue of flame while burning.
+    flame_clock: f32,
 }
+
+#[derive(Clone, Copy)]
+struct Kick {
+    kind: BlobReactionKind,
+    age: f32,
+    direction: Vec3,
+    strength: f32,
+}
+
+impl Kick {
+    fn seconds(self) -> f32 {
+        match self.kind {
+            BlobReactionKind::ProtectedPunch => 0.45,
+            BlobReactionKind::ExposedPunch => 0.6,
+            BlobReactionKind::Cleaned => 0.9,
+            BlobReactionKind::Corroded => 1.1,
+            BlobReactionKind::Ignited => 0.9,
+            BlobReactionKind::Scorched => 0.5,
+            BlobReactionKind::Ruptured => 0.25,
+            BlobReactionKind::CorePulse => 0.5,
+        }
+    }
+
+    /// 1 at the moment of the reaction, easing to 0.
+    fn envelope(self) -> f32 {
+        let left = (1.0 - self.age / self.seconds()).clamp(0.0, 1.0);
+        left * left
+    }
+}
+
+/// How long dead tissue takes to collapse once it bursts.
+const COLLAPSE_SECONDS: f32 = 1.2;
+
+/// A darkening decal over tissue eaten by chemistry or fire.
+#[derive(Component)]
+struct BlobSearMark {
+    opacity: f32,
+}
+
+/// The core's ground cue: the 2.2 m it is about to lash across.
+#[derive(Component)]
+struct BlobWarningCue {
+    opacity: f32,
+    flash: f32,
+}
+
+/// The core's attack radius, shared by the attack and its ground cue.
+const CORE_ATTACK_METRES: f32 = 2.2;
 
 #[derive(Clone, Copy, Debug)]
 struct TraceSegment {
@@ -1615,6 +2293,117 @@ fn footing(at: &Transform, mount: SiteMount) -> Footing {
             }
         }
     }
+}
+
+/// How each mount's tissue model sits on its site: on the floor below a floor
+/// marker, flat against the wall, or hanging from the ceiling panel.
+fn scene_frame(mount: SiteMount) -> Transform {
+    match mount {
+        SiteMount::Floor => Transform::from_xyz(0.0, -FLOOR_BELOW_MARKER, 0.0),
+        SiteMount::Wall => {
+            Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2))
+                .with_translation(Vec3::NEG_Z * WALL_STANDOFF)
+        }
+        SiteMount::Ceiling => Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::PI))
+            .with_translation(Vec3::Y * (0.25 - crate::lab::CEILING_PANEL_DROP)),
+    }
+}
+
+/// How much bigger than the authored model each kind of tissue is drawn.
+fn tissue_scale(role: SiteRole) -> f32 {
+    match role {
+        SiteRole::Core => 2.0,
+        SiteRole::Supply | SiteRole::Joint => 1.5,
+        SiteRole::Surface => 1.2,
+    }
+}
+
+/// The drawn tissue as a sphere: (radius, height of its centre off the
+/// surface), measured off the main mass of each GLB and scaled up.
+fn tissue_bounds(role: SiteRole) -> (f32, f32) {
+    let (radius, height) = match role {
+        SiteRole::Core => (0.45, 0.27),
+        SiteRole::Supply | SiteRole::Joint => (0.27, 0.17),
+        SiteRole::Surface => (0.31, 0.055),
+    };
+    let scale = tissue_scale(role);
+    (radius * scale, height * scale)
+}
+
+fn tissue_center(site: &BlobSite, at: &Transform) -> Vec3 {
+    let frame = scene_frame(site.mount);
+    let normal = at.rotation * (frame.rotation * Vec3::Y);
+    at.transform_point(frame.translation) + normal * tissue_bounds(site.role).1
+}
+
+/// The nearest point of the drawn tissue to `from`. Reach, occlusion and
+/// blast distance are all measured to this, so a bigger mass is approachable
+/// without widening anybody's reach.
+pub(crate) fn tissue_point(site: &BlobSite, at: &Transform, from: Vec3) -> Vec3 {
+    let center = tissue_center(site, at);
+    let radius = tissue_bounds(site.role).0;
+    let offset = from - center;
+    if offset.length() <= radius {
+        from
+    } else {
+        center + offset.normalize() * radius
+    }
+}
+
+fn occluded<'a>(
+    from: Vec3,
+    to: Vec3,
+    mut solids: impl Iterator<Item = (&'a Transform, &'a Solid)>,
+) -> bool {
+    solids.any(|(transform, solid)| {
+        // A blast inside a bench or machine is not shielded by its own casing.
+        let inside = (from - transform.translation)
+            .abs()
+            .cmple(solid.half_extents.abs())
+            .all();
+        !inside
+            && crate::interaction::authority_segment_blocked(
+                from,
+                to,
+                transform.translation,
+                solid.half_extents,
+            )
+    })
+}
+
+/// The tissue point an actor at `from` can touch with `reach`, unoccluded.
+pub(crate) fn reachable(
+    from: Vec3,
+    site: &BlobSite,
+    at: &Transform,
+    reach: f32,
+    solids: &Query<(&Transform, &Solid)>,
+) -> Option<Vec3> {
+    let to = tissue_point(site, at, from);
+    (crate::interaction::authority_target_in_reach(from, to, reach)
+        && !occluded(from, to, solids.iter()))
+    .then_some(to)
+}
+
+/// Whether a floor spill of `radius` at `from` lies against this tissue: the
+/// same deck, close enough, and nothing solid between. Spills never reach
+/// wall or ceiling growth.
+fn spill_reaches(
+    from: Vec3,
+    radius: f32,
+    site: &BlobSite,
+    at: &Transform,
+    solids: &Query<(&Transform, &Solid)>,
+) -> bool {
+    if site.mount != SiteMount::Floor || radius <= 0.0 {
+        return false;
+    }
+    let center = tissue_center(site, at);
+    let foot = footing(at, site.mount).foot;
+    (foot.y - from.y).abs() <= 0.4
+        && Vec2::new(center.x - from.x, center.z - from.z).length()
+            <= radius + tissue_bounds(site.role).0
+        && !occluded(from + Vec3::Y * 0.3, center, solids.iter())
 }
 
 /// A maintenance stair as lab.map builds it: twelve 0.3 m risers and 0.55 m
@@ -1868,8 +2657,6 @@ fn dress_sites(
     mut materials: ResMut<Assets<StandardMaterial>>,
     added: Query<(Entity, &BlobSite, &Transform), Without<BlobDressed>>,
     all_sites: Query<(&BlobSite, &Transform), Without<BlobTracePiece>>,
-    changed: Query<(&BlobSite, &Children), Changed<BlobSite>>,
-    mut scenes: Query<&mut Visibility, With<BlobSceneVisual>>,
 ) {
     let Some(assets) = assets else {
         return;
@@ -1903,26 +2690,25 @@ fn dress_sites(
             SiteRole::Supply | SiteRole::Joint => assets.joint.clone(),
             SiteRole::Surface => assets.surface.clone(),
         };
-        let scene_transform = match site.mount {
-            SiteMount::Floor => Transform::from_xyz(0.0, -1.0, 0.0),
-            SiteMount::Wall => {
-                Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2))
-                    .with_translation(Vec3::NEG_Z * 0.225)
-            }
-            SiteMount::Ceiling => {
-                Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::PI))
-                    .with_translation(Vec3::Y * (0.25 - crate::lab::CEILING_PANEL_DROP))
-            }
-        };
+        let scene_transform =
+            scene_frame(site.mount).with_scale(Vec3::splat(tissue_scale(site.role)));
         commands.spawn((
             BlobSceneVisual,
             WorldAssetRoot(scene),
             scene_transform,
             BlobVisualMotion {
                 stage: site.stage,
-                age: 0.0,
+                // Already dead when this peer first sees it: no collapse replay.
+                age: if site.stage == BlobVisualStage::Spent {
+                    COLLAPSE_SECONDS
+                } else {
+                    0.0
+                },
                 phase: f32::from(site.index) * 0.87,
                 base: scene_transform,
+                kick: None,
+                dying_from: 0.0,
+                flame_clock: 0.0,
             },
             if site.stage == BlobVisualStage::Dormant || site.stage == BlobVisualStage::Spent {
                 Visibility::Hidden
@@ -1931,6 +2717,61 @@ fn dress_sites(
             },
             ChildOf(entity),
         ));
+        let size = tissue_scale(site.role);
+        let flat = scene_transform.rotation * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        // Chemistry and fire leave the tissue stained and charred.
+        {
+            let mut material = materials
+                .get(&assets.pool_materials[0])
+                .expect("Blob pool material")
+                .clone();
+            material.base_color = Color::srgba(0.16, 0.12, 0.07, 0.0);
+            let normal = scene_transform.rotation * Vec3::Y;
+            let (radius, height) = tissue_bounds(site.role);
+            commands.spawn((
+                Name::new("Blob seared tissue"),
+                BlobSearMark { opacity: 0.0 },
+                Mesh3d(assets.pool_mesh.clone()),
+                MeshMaterial3d(materials.add(material)),
+                Transform::from_translation(scene_transform.translation + normal * (height * 0.6))
+                    .with_rotation(flat)
+                    .with_scale(Vec3::new(radius / 1.1, radius / 1.1, 1.0)),
+                Visibility::Hidden,
+                ChildOf(entity),
+            ));
+        }
+        if site.role == SiteRole::Core {
+            let mut material = materials
+                .get(&assets.pool_materials[1])
+                .expect("Blob pool material")
+                .clone();
+            material.base_color = Color::srgba(0.86, 0.42, 0.40, 0.0);
+            material.emissive = LinearRgba::rgb(0.35, 0.06, 0.05);
+            let foot = footing(root, site.mount).foot;
+            let floor = root.rotation.inverse() * (foot + Vec3::Y * 0.012 - root.translation);
+            commands.spawn((
+                Name::new("Blob core warning"),
+                BlobWarningCue {
+                    opacity: 0.0,
+                    flash: 0.0,
+                },
+                Mesh3d(assets.pool_mesh.clone()),
+                MeshMaterial3d(materials.add(material)),
+                // The pool mesh is 2.2 m across; the cue spans the attack.
+                Transform::from_translation(floor)
+                    .with_rotation(
+                        root.rotation.inverse()
+                            * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                    )
+                    .with_scale(Vec3::new(
+                        CORE_ATTACK_METRES / 1.1,
+                        CORE_ATTACK_METRES / 1.1,
+                        1.0,
+                    )),
+                Visibility::Hidden,
+                ChildOf(entity),
+            ));
+        }
         // Keep structural damage in the same pixel-painted surface language
         // as the surrounding infestation. The marks are local to this site,
         // persist when its sheath regrows, and fade with the supplied tissue.
@@ -1947,16 +2788,14 @@ fn dress_sites(
                     .clone();
                 material.base_color = Color::srgba(0.72, 0.79, 0.52, 0.0);
                 let material = materials.add(material);
-                let side = if hit == 1 { -0.43 } else { 0.43 };
+                let side = if hit == 1 { -0.43 } else { 0.43 } * size;
                 let base = Transform::from_translation(
                     scene_transform.translation
                         + scene_transform.rotation * Vec3::X * side
                         + normal * 0.014,
                 )
-                .with_rotation(
-                    scene_transform.rotation * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
-                )
-                .with_scale(Vec3::new(0.18, 0.18, 1.0));
+                .with_rotation(flat)
+                .with_scale(Vec3::new(0.18 * size, 0.18 * size, 1.0));
                 commands.spawn((
                     Name::new(format!("Blob structural wound {hit}")),
                     BlobRuptureMark {
@@ -1978,9 +2817,8 @@ fn dress_sites(
         {
             let normal = scene_transform.rotation * Vec3::Y;
             let base = Transform::from_translation(scene_transform.translation + normal * 0.008)
-                .with_rotation(
-                    scene_transform.rotation * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
-                );
+                .with_rotation(flat)
+                .with_scale(Vec3::new(size, size, 1.0));
             commands.spawn((
                 BlobTracePiece {
                     pool: true,
@@ -2165,19 +3003,6 @@ fn dress_sites(
             walked += distance;
         }
     }
-    for (site, children) in &changed {
-        for child in children.iter() {
-            if let Ok(mut visibility) = scenes.get_mut(child) {
-                *visibility = if site.stage == BlobVisualStage::Dormant
-                    || site.stage == BlobVisualStage::Spent
-                {
-                    Visibility::Hidden
-                } else {
-                    Visibility::Inherited
-                };
-            }
-        }
-    }
 }
 
 fn animate_trace_pieces(
@@ -2316,14 +3141,24 @@ fn animate_rupture_marks(
 
 /// Client-side tissue motion only. The parent BlobSite remains the stationary,
 /// replicated authority target for interaction, chemistry, and melee validation.
+#[allow(clippy::type_complexity)]
 fn animate_sites(
     time: Res<Time>,
-    sites: Query<&BlobSite>,
-    mut visuals: Query<(&ChildOf, &mut Transform, &mut BlobVisualMotion), With<BlobSceneVisual>>,
+    sites: Query<(&BlobSite, &GlobalTransform)>,
+    mut visuals: Query<
+        (
+            &ChildOf,
+            &mut Transform,
+            &mut Visibility,
+            &mut BlobVisualMotion,
+        ),
+        With<BlobSceneVisual>,
+    >,
+    mut sprays: Option<ResMut<Messages<crate::fx::TissueSpray>>>,
 ) {
     let dt = time.delta_secs().min(0.1);
-    for (parent, mut transform, mut motion) in &mut visuals {
-        let Ok(site) = sites.get(parent.parent()) else {
+    for (parent, mut transform, mut visibility, mut motion) in &mut visuals {
+        let Ok((site, root)) = sites.get(parent.parent()) else {
             continue;
         };
         if motion.stage != site.stage {
@@ -2334,38 +3169,296 @@ fn animate_sites(
         }
         let t = motion.age;
         let phase = motion.phase;
-        let beat = if site.warning && site.role == SiteRole::Core {
+        let alive = !matches!(
+            site.stage,
+            BlobVisualStage::Dormant | BlobVisualStage::Withering | BlobVisualStage::Spent
+        );
+        let warning = alive && site.warning && site.role == SiteRole::Core;
+        // A severed branch stops pumping the moment it is cut.
+        let beat = if !alive {
+            0.0
+        } else if warning {
             // An attack warning has a rapid double beat before the core lashes.
             0.5 + 0.5 * (t * 18.0 + phase).sin()
         } else {
             0.5 + 0.5 * (t * 4.2 + phase).sin()
         };
-        let growth = match site.stage {
-            BlobVisualStage::Dormant | BlobVisualStage::Spent => 0.05,
+        // Timed stages follow the authority's own clock.
+        let progress = f32::from(site.phase) / f32::from(GROWN);
+        let collapse = (t / COLLAPSE_SECONDS).clamp(0.0, 1.0);
+        let mut growth = match site.stage {
+            BlobVisualStage::Dormant => 0.05,
+            // A short rupture swell, then the mass slumps away.
+            BlobVisualStage::Spent if collapse < 0.15 => {
+                motion.dying_from * (1.0 + 0.25 * collapse / 0.15)
+            }
+            BlobVisualStage::Spent => motion.dying_from * 1.25 * (1.0 - (collapse - 0.15) / 0.85),
             BlobVisualStage::Budding => {
                 let progress = f32::from(site.grown) / f32::from(GROWN);
                 0.16 + 0.84 * progress * progress * (3.0 - 2.0 * progress)
             }
             BlobVisualStage::Open => 0.69,
-            BlobVisualStage::Recovering => (0.69 + 0.31 * (t / 5.0)).min(1.0),
-            BlobVisualStage::Withering => (1.0 - 0.85 * (t / 8.0)).max(0.15),
+            BlobVisualStage::Recovering => 0.69 + 0.31 * progress,
+            BlobVisualStage::Withering => (1.0 - 0.85 * progress).max(0.15),
             BlobVisualStage::Active => 1.0,
         };
+        if warning {
+            // Drawn tight before it lashes.
+            growth *= 0.9;
+        }
+        let burn = f32::from(site.burn.min(4)) / 4.0;
+        if alive && burn > 0.0 {
+            // Burning tissue convulses.
+            growth *= 1.0 - 0.14 * burn * (t * 13.0 + phase).sin().abs();
+        }
+        if site.stage != BlobVisualStage::Spent {
+            motion.dying_from = growth;
+        }
+        let wanted = if site.stage == BlobVisualStage::Dormant
+            || (site.stage == BlobVisualStage::Spent && collapse >= 1.0)
+        {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        };
+        if *visibility != wanted {
+            *visibility = wanted;
+        }
+
+        let size = tissue_scale(site.role);
+        let (_, height) = tissue_bounds(site.role);
+        let normal = motion.base.rotation * Vec3::Y;
+        let mut offset = Vec3::ZERO;
+        let mut squash = 1.0;
+        let mut spasm = 0.0;
+        if let Some(kick) = motion.kick.as_mut() {
+            kick.age += dt;
+        }
+        if let Some(kick) = motion.kick {
+            let e = kick.envelope() * kick.strength.clamp(0.5, 1.5);
+            let shake = (kick.age * 55.0).sin();
+            match kick.kind {
+                BlobReactionKind::ProtectedPunch => {
+                    offset = kick.direction * 0.07 * size * e;
+                    squash = 1.0 - 0.22 * e;
+                    spasm = 0.09 * e * shake;
+                }
+                BlobReactionKind::ExposedPunch => {
+                    offset = kick.direction * 0.12 * size * e;
+                    squash = 1.0 - 0.3 * e;
+                    spasm = 0.05 * e * shake;
+                }
+                BlobReactionKind::Cleaned => squash = 1.0 - 0.25 * e,
+                BlobReactionKind::Corroded => {
+                    squash = 1.0 - 0.1 * e;
+                    spasm = 0.05 * e * (kick.age * 30.0).sin();
+                }
+                BlobReactionKind::Ignited => {
+                    squash = 1.0 - 0.3 * e * (kick.age * 25.0).sin().abs();
+                }
+                BlobReactionKind::Scorched => {
+                    offset = kick.direction * 0.08 * size * e;
+                    squash = 1.0 - 0.15 * e;
+                }
+                BlobReactionKind::Ruptured => squash = 1.0 + 0.2 * e,
+                BlobReactionKind::CorePulse => squash = 1.0 + 0.35 * e,
+            }
+            if kick.age >= kick.seconds() {
+                motion.kick = None;
+            }
+        }
+        // Flames lick off burning tissue, at the shared particle budget.
+        if alive && burn > 0.0 {
+            motion.flame_clock += dt;
+            let every = 0.22 / (0.5 + burn);
+            if motion.flame_clock >= every {
+                motion.flame_clock = 0.0;
+                if let Some(sprays) = sprays.as_mut() {
+                    sprays.write(crate::fx::TissueSpray {
+                        at: root.transform_point(motion.base.translation + normal * height),
+                        direction: Vec3::Y,
+                        kind: crate::fx::SprayKind::Flame,
+                        strength: size * (0.5 + burn),
+                    });
+                }
+            }
+        }
+
         let (breath, sway) = match site.role {
             SiteRole::Core => (0.10 * beat, 0.012),
             SiteRole::Supply => (0.07 * beat, 0.018),
             SiteRole::Joint => (0.055 * beat, 0.026),
             SiteRole::Surface => (0.035 * beat, 0.009),
         };
-        let normal = motion.base.rotation * Vec3::Y;
-        transform.translation = motion.base.translation + normal * (0.018 * beat * growth);
+        // A dent flattens against the surface and bulges sideways; a swell
+        // grows all round.
+        let spread = if squash < 1.0 {
+            1.0 + (1.0 - squash) * 0.5
+        } else {
+            squash
+        };
+        transform.translation =
+            motion.base.translation + normal * (0.018 * size * beat * growth) + offset;
         transform.rotation =
             motion.base.rotation * Quat::from_rotation_y(sway * (t * 2.3 + phase).sin());
-        transform.scale = Vec3::new(
-            growth * (1.0 + breath * 0.5),
-            growth * (1.0 + breath),
-            growth * (1.0 - breath * 0.28),
-        );
+        let collapsing = if site.stage == BlobVisualStage::Spent {
+            1.0 - 0.6 * collapse
+        } else {
+            1.0
+        };
+        transform.scale = motion.base.scale
+            * Vec3::new(
+                growth * (1.0 + breath * 0.5) * spread,
+                growth * (1.0 + breath) * squash * (1.0 + spasm) * collapsing,
+                growth * (1.0 - breath * 0.28) * spread,
+            );
+    }
+}
+
+/// Plays a confirmed outcome on this peer: the tissue's own reaction, and
+/// what comes off it.
+fn receive_reactions(
+    mut reactions: MessageReader<BlobReaction>,
+    sites: Query<(&BlobSite, &GlobalTransform, &Children)>,
+    mut visuals: Query<&mut BlobVisualMotion>,
+    mut cues: Query<&mut BlobWarningCue>,
+    mut sprays: Option<ResMut<Messages<crate::fx::TissueSpray>>>,
+) {
+    use crate::fx::SprayKind;
+    for reaction in reactions.read() {
+        let Ok((site, root, children)) = sites.get(reaction.target) else {
+            continue;
+        };
+        let root = root.compute_transform();
+        let local = root.rotation.inverse() * reaction.direction.normalize_or_zero();
+        for child in children.iter() {
+            if let Ok(mut motion) = visuals.get_mut(child) {
+                motion.kick = Some(Kick {
+                    kind: reaction.kind,
+                    age: 0.0,
+                    direction: local,
+                    strength: reaction.strength,
+                });
+            }
+            if reaction.kind == BlobReactionKind::CorePulse {
+                if let Ok(mut cue) = cues.get_mut(child) {
+                    cue.flash = 1.0;
+                }
+            }
+        }
+        let center = tissue_center(site, &root);
+        let size = tissue_scale(site.role);
+        let sprays_for: &[(SprayKind, f32)] = match reaction.kind {
+            BlobReactionKind::ExposedPunch => &[(SprayKind::Fluid, 1.0)],
+            BlobReactionKind::Corroded => &[(SprayKind::Fragments, 1.0)],
+            BlobReactionKind::Ignited => &[(SprayKind::Flame, 3.0)],
+            BlobReactionKind::Scorched => &[(SprayKind::Fragments, 0.6)],
+            BlobReactionKind::Ruptured => &[(SprayKind::Burst, 1.0), (SprayKind::Fluid, 1.4)],
+            _ => &[],
+        };
+        let Some(sprays) = sprays.as_mut() else {
+            continue;
+        };
+        for &(kind, weight) in sprays_for {
+            sprays.write(crate::fx::TissueSpray {
+                // Out of the side that was hit.
+                at: center
+                    - reaction.direction.normalize_or_zero() * tissue_bounds(site.role).0 * 0.6,
+                direction: reaction.direction,
+                kind,
+                strength: weight * size.sqrt() * reaction.strength.clamp(0.5, 2.0),
+            });
+        }
+    }
+}
+
+/// Stain and char: how much of the tissue chemistry and fire have eaten.
+fn animate_sear_marks(
+    time: Res<Time>,
+    sites: Query<&BlobSite>,
+    mut marks: Query<(
+        &ChildOf,
+        &mut BlobSearMark,
+        &MeshMaterial3d<StandardMaterial>,
+        &mut Visibility,
+    )>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let dt = time.delta_secs().clamp(0.0, 0.1);
+    for (parent, mut mark, material, mut visibility) in &mut marks {
+        let Ok(site) = sites.get(parent.parent()) else {
+            continue;
+        };
+        let target = match site.stage {
+            BlobVisualStage::Dormant | BlobVisualStage::Spent | BlobVisualStage::Withering => 0.0,
+            _ => (f32::from(site.seared.min(10)) / 10.0 * 0.8).max(if site.burn > 0 {
+                0.3
+            } else {
+                0.0
+            }),
+        };
+        let rate = if target > mark.opacity {
+            1.5
+        } else {
+            1.0 / 8.0
+        };
+        mark.opacity += (target - mark.opacity).clamp(-rate * dt, rate * dt);
+        if let Some(mut surface) = materials.get_mut(&material.0) {
+            surface.base_color.set_alpha(mark.opacity);
+        }
+        let wanted = if mark.opacity > 0.01 {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *visibility != wanted {
+            *visibility = wanted;
+        }
+    }
+}
+
+/// The core's attack radius, drawn on the floor while it builds up, flashed
+/// when it lashes, and gone the moment treatment interrupts it.
+fn animate_warning_cue(
+    time: Res<Time>,
+    sites: Query<&BlobSite>,
+    mut cues: Query<(
+        &ChildOf,
+        &mut BlobWarningCue,
+        &MeshMaterial3d<StandardMaterial>,
+        &mut Transform,
+        &mut Visibility,
+    )>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let dt = time.delta_secs().clamp(0.0, 0.1);
+    let now = time.elapsed_secs();
+    for (parent, mut cue, material, mut transform, mut visibility) in &mut cues {
+        let Ok(site) = sites.get(parent.parent()) else {
+            continue;
+        };
+        let warning = site.warning && site.stage == BlobVisualStage::Active;
+        let target = if warning {
+            0.3 + 0.2 * (0.5 + 0.5 * (now * 18.0).sin())
+        } else {
+            0.0
+        };
+        cue.opacity += (target - cue.opacity).clamp(-6.0 * dt, 6.0 * dt);
+        cue.flash = (cue.flash - dt * 2.0).max(0.0);
+        let alpha = (cue.opacity + 0.6 * cue.flash).min(0.9);
+        if let Some(mut surface) = materials.get_mut(&material.0) {
+            surface.base_color.set_alpha(alpha);
+        }
+        let across = CORE_ATTACK_METRES / 1.1 * (1.0 + 0.12 * cue.flash);
+        transform.scale = Vec3::new(across, across, 1.0);
+        let wanted = if alpha > 0.01 {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *visibility != wanted {
+            *visibility = wanted;
+        }
     }
 }
 
@@ -2447,6 +3540,9 @@ mod tests {
                     warning: false,
                     spread: 3,
                     grown: GROWN,
+                    burn: 0,
+                    phase: 0,
+                    seared: 0,
                 })
                 .id();
             let material = app
@@ -2568,6 +3664,9 @@ mod tests {
                 warning: false,
                 spread: 0,
                 grown: GROWN,
+                burn: 0,
+                phase: 0,
+                seared: 0,
             })
             .id();
         let material = app
@@ -3266,6 +4365,565 @@ mod tests {
                 .toxin
                 .is_positive(),
             "growth on the ceiling reaches whoever works underneath it"
+        );
+    }
+
+    // -- Chemical counters ---------------------------------------------------
+
+    fn db() -> ChemDb {
+        ChemDb(
+            chem_sim::ChemData::from_ron(
+                include_str!("../../assets/data/chem.reagents.ron"),
+                include_str!("../../assets/data/chem.reactions.ron"),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn dose(db: &ChemDb, parts: &[(&str, f64, f32)]) -> Solution {
+        let mut solution = Solution::unbounded();
+        for &(key, units, purity) in parts {
+            let id = db.reagent(key);
+            let _ = solution.add_profiled(
+                id,
+                chem_sim::Units::from_f64(units),
+                purity,
+                db.reagents.get(id).ph,
+            );
+        }
+        solution
+    }
+
+    fn treat(
+        run: &mut BlobRun,
+        script: &BlobScript,
+        db: &ChemDb,
+        index: usize,
+        parts: &[(&str, f64, f32)],
+    ) -> TreatOutcome {
+        let treatment = Treatment::of(&dose(db, parts), db, &script.damage);
+        run.treat(script, index, &treatment, cleaning_threshold(script, db))
+    }
+
+    #[test]
+    fn any_cleaner_as_strong_as_a_unit_of_space_cleaner_opens_tissue() {
+        let (script, db) = (script(), db());
+        let joint = at(&script, "a_feed");
+        let opens = |parts: &[(&str, f64, f32)]| {
+            let mut run = tunnel_run(&script);
+            treat(&mut run, &script, &db, joint, parts).cleaned
+        };
+        assert!(
+            opens(&[("space_cleaner", 1.0, 1.0)]),
+            "the existing dose still works"
+        );
+        assert!(!opens(&[("space_cleaner", 0.9, 1.0)]));
+        assert!(
+            !opens(&[("space_cleaner", 1.0, 0.5)]),
+            "impure cleaner is weaker"
+        );
+        assert!(opens(&[("space_cleaner", 2.0, 0.5)]));
+        assert!(
+            opens(&[("sterilizine", 0.5, 1.0)]),
+            "a stronger cleaner needs less"
+        );
+        assert!(
+            !opens(&[("drying_agent", 1.0, 1.0)]),
+            "a weak one needs more"
+        );
+        assert!(opens(&[("drying_agent", 2.0, 1.0)]));
+        assert!(!opens(&[]), "an empty splash does nothing");
+        assert!(!opens(&[("water", 10.0, 1.0)]));
+    }
+
+    #[test]
+    fn corrosion_opens_and_accumulates_until_the_joint_dies() {
+        let (script, db) = (script(), db());
+        let mut run = tunnel_run(&script);
+        let feed = at(&script, "a_feed");
+        run.sites[at(&script, "a_tunnel")].stage = SiteStage::Active;
+        let acid = [("fluorosulfuric_acid", 10.0, 1.0)];
+        let first = treat(&mut run, &script, &db, feed, &acid);
+        assert!(first.corroded && !first.killed);
+        assert!(matches!(
+            run.sites[feed].stage,
+            SiteStage::Suppressed { .. }
+        ));
+        assert!(
+            (run.sites[feed].damage - 1.75).abs() < 1e-3,
+            "35 strength-units is 1.75 points"
+        );
+        // Closing the sheath keeps the damage.
+        for _ in 0..(script.suppression_seconds + script.bud_seconds) as usize + 2 {
+            run.tick(&script, 1.0);
+        }
+        assert_eq!(run.sites[feed].stage, SiteStage::Active);
+        assert!(treat(&mut run, &script, &db, feed, &acid).killed);
+        assert_eq!(run.sites[feed].stage, SiteStage::Spent);
+        assert!(
+            matches!(
+                run.sites[at(&script, "a_tunnel")].stage,
+                SiteStage::Withering { .. }
+            ),
+            "downstream tissue withers the same way a severed branch does"
+        );
+        assert!(!run.resolved);
+    }
+
+    #[test]
+    fn weak_corrosion_on_thin_growth_takes_more_than_one_splash() {
+        let (script, db) = (script(), db());
+        let mut run = tunnel_run(&script);
+        let surface = at(&script, "a_medical_1");
+        run.sites[surface].stage = SiteStage::Active;
+        assert!(!treat(&mut run, &script, &db, surface, &[("lye", 10.0, 1.0)]).killed);
+        assert!(treat(&mut run, &script, &db, surface, &[("lye", 10.0, 1.0)]).killed);
+    }
+
+    #[test]
+    fn direct_ignition_scales_with_quantity_burns_and_is_put_out_by_cleaner() {
+        let (script, db) = (script(), db());
+        let half = Treatment::of(&dose(&db, &[("phlogiston", 2.5, 1.0)]), &db, &script.damage);
+        let full = Treatment::of(
+            &dose(&db, &[("phlogiston", 10.0, 1.0)]),
+            &db,
+            &script.damage,
+        );
+        assert!(half.pyrotechnic && full.pyrotechnic);
+        let (half_intensity, _) = half.ignition.unwrap();
+        let (full_intensity, seconds) = full.ignition.unwrap();
+        assert!(
+            (full_intensity - 2.0).abs() < 1e-4,
+            "full authored intensity from 5u"
+        );
+        assert!((half_intensity - 1.0).abs() < 1e-4);
+        assert!((seconds - 12.0).abs() < 1e-4);
+
+        let mut run = tunnel_run(&script);
+        let feed = at(&script, "a_feed");
+        assert!(treat(&mut run, &script, &db, feed, &[("phlogiston", 10.0, 1.0)]).ignited);
+        // 0.25 x intensity 2 = half a point a second.
+        for _ in 0..10 {
+            run.burn(&script, 0.1, &[]);
+        }
+        assert!((run.sites[feed].damage - 0.5).abs() < 1e-3);
+        assert!(
+            matches!(run.sites[feed].stage, SiteStage::Suppressed { .. }),
+            "burning keeps it open"
+        );
+        let doused = treat(&mut run, &script, &db, feed, &[("space_cleaner", 5.0, 1.0)]);
+        assert!(doused.doused);
+        let scarred = run.sites[feed].damage;
+        run.burn(&script, 1.0, &[]);
+        assert_eq!(run.sites[feed].damage, scarred, "out, but the damage stays");
+    }
+
+    #[test]
+    fn unlit_fuel_and_dry_thermite_are_only_preparation() {
+        let (script, db) = (script(), db());
+        for fuel in ["welding_fuel", "thermite", "oil"] {
+            let treatment = Treatment::of(&dose(&db, &[(fuel, 10.0, 1.0)]), &db, &script.damage);
+            assert!(treatment.pyrotechnic, "{fuel} still goes on into the world");
+            assert_eq!(treatment.ignition, None, "{fuel} does no damage by itself");
+            assert_eq!(treatment.corrosion, 0.0);
+        }
+    }
+
+    #[test]
+    fn a_burning_core_cannot_prepare_an_attack_and_takes_half() {
+        let script = script();
+        let mut run = tunnel_run(&script);
+        let core = run.core;
+        run.ignite(&script, core, 2.0, 30.0);
+        run.burn(&script, 1.0, &[]);
+        assert!(matches!(
+            run.sites[core].stage,
+            SiteStage::Suppressed { .. }
+        ));
+        assert!((run.sites[core].damage - 0.25).abs() < 1e-4, "half of 0.5");
+        // Long enough fire takes the core all by itself.
+        for _ in 0..30 {
+            run.burn(&script, 1.0, &[]);
+            run.ignite(&script, core, 2.0, 30.0);
+        }
+        assert!(run.resolved);
+    }
+
+    #[test]
+    fn blasts_alone_can_destroy_the_core() {
+        let script = script();
+        let mut run = tunnel_run(&script);
+        let core = run.core;
+        let point_blank = chem_sim::body::explosion_damage(6.0, 0.0).total().as_f32();
+        assert!(run.harm(&script, core, point_blank / script.damage.impact_per_point));
+        assert!(run.resolved);
+        assert!(run.sites.iter().all(|site| !site.stage.conducts()));
+    }
+
+    #[test]
+    fn older_saves_keep_their_rupture_and_partial_damage_reloads() {
+        let legacy: SiteState = ron::from_str("(stage:Suppressed(left:4.0),rupture:1)").unwrap();
+        assert_eq!(legacy.rupture, 1);
+        assert_eq!(legacy.damage, 0.0);
+        assert_eq!(legacy.wounds(), 1.0);
+        let untuned: String = include_str!("../../assets/data/station.blob.ron")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("damage:"))
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
+        let legacy: BlobScript = ron::from_str(&untuned).unwrap();
+        assert_eq!(legacy.damage.corrosion_per_point, 20.0);
+        legacy.validate().unwrap();
+
+        let script = script();
+        let mut run = tunnel_run(&script);
+        let feed = at(&script, "a_feed");
+        run.suppress(&script, feed);
+        run.strike(&script, feed);
+        run.harm(&script, feed, 0.6);
+        run.ignite(&script, feed, 1.5, 6.0);
+        let reloaded: BlobRun = ron::from_str(&ron::to_string(&run).unwrap()).unwrap();
+        assert!((reloaded.sites[feed].wounds() - 1.6).abs() < 1e-4);
+        assert_eq!(reloaded.sites[feed].burn_left, 6.0);
+        // One more punch-equivalent finishes it either way.
+        let mut reloaded = reloaded;
+        assert!(reloaded.harm(&script, feed, 0.4));
+    }
+
+    #[test]
+    fn enlarged_tissue_is_reached_at_its_edge_without_more_reach() {
+        let core = BlobSite {
+            campaign: 1,
+            index: 0,
+            parent: None,
+            role: SiteRole::Core,
+            mount: SiteMount::Floor,
+            stage: BlobVisualStage::Active,
+            rupture: 0,
+            warning: false,
+            spread: 0,
+            grown: GROWN,
+            burn: 0,
+            phase: 0,
+            seared: 0,
+        };
+        let marker = Transform::from_xyz(0.0, 1.0, 0.0);
+        let reach = crate::interaction::REACH;
+        let near_edge = Vec3::new(3.45, 0.9, 0.0);
+        assert!(
+            !crate::interaction::authority_target_in_reach(near_edge, marker.translation, reach),
+            "out of reach of the marker itself"
+        );
+        let point = tissue_point(&core, &marker, near_edge);
+        assert!(crate::interaction::authority_target_in_reach(
+            near_edge, point, reach
+        ));
+        let too_far = Vec3::new(4.8, 0.9, 0.0);
+        assert!(!crate::interaction::authority_target_in_reach(
+            too_far,
+            tissue_point(&core, &marker, too_far),
+            reach
+        ));
+        let joint = BlobSite {
+            role: SiteRole::Joint,
+            ..core
+        };
+        assert!(
+            tissue_point(&joint, &marker, near_edge).distance(near_edge)
+                > point.distance(near_edge),
+            "smaller tissue is not reached as far"
+        );
+    }
+
+    // -- The world reaching tissue ------------------------------------------
+
+    fn exposure_app() -> App {
+        let script = script();
+        let mut campaign = Campaign::new(AntagId::Blob, crate::arc::Mode::Chemist, 4);
+        campaign.sole_mut().lifecycle = crate::arc::ArcLifecycle::Module;
+        let progress = BlobProgress {
+            campaign: Some(campaign.sole().id),
+            run: Some(tunnel_run(&script)),
+            ..default()
+        };
+        let mut app = App::new();
+        app.insert_resource(threat::Authored(script))
+            .insert_resource(db())
+            .insert_resource(campaign)
+            .insert_resource(progress)
+            .init_resource::<Time>()
+            .add_message::<crate::hazards::ReactionImpact>()
+            .add_message::<ToClients<BlobReaction>>()
+            .add_systems(Update, expose_to_world);
+        app
+    }
+
+    /// One live site of the tunnel tree, at `marker`.
+    fn place(app: &mut App, id: &str, marker: Vec3) -> usize {
+        let script = app.world().resource::<Script>().0.clone();
+        let index = at(&script, id);
+        let campaign = app.world().resource::<Campaign>().sole().id.0;
+        let def = &script.sites[index];
+        app.world_mut().spawn((
+            BlobSite {
+                campaign,
+                index: index as u8,
+                parent: None,
+                role: def.role,
+                mount: def.mount,
+                stage: BlobVisualStage::Active,
+                rupture: 0,
+                warning: false,
+                spread: 0,
+                grown: GROWN,
+                burn: 0,
+                phase: 0,
+                seared: 0,
+            },
+            def.placed(marker),
+        ));
+        app.world_mut()
+            .resource_mut::<BlobProgress>()
+            .run
+            .as_mut()
+            .unwrap()
+            .sites[index]
+            .stage = SiteStage::Active;
+        index
+    }
+
+    fn spill(app: &mut App, parts: &[(&str, f64, f32)], at: Vec3, ignited: f32) -> Entity {
+        let solution = dose(app.world().resource::<ChemDb>(), parts);
+        let mut puddle = ChemicalPuddle::from_solution(solution, None);
+        puddle.ignited = ignited > 0.0;
+        puddle.ignition_intensity = ignited;
+        app.world_mut()
+            .spawn((puddle, Transform::from_translation(at)))
+            .id()
+    }
+
+    fn tick(app: &mut App, seconds: f32) {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(seconds));
+        app.update();
+    }
+
+    fn damage(app: &App, index: usize) -> f32 {
+        app.world()
+            .resource::<BlobProgress>()
+            .run
+            .as_ref()
+            .unwrap()
+            .sites[index]
+            .damage
+    }
+
+    #[test]
+    fn a_fire_beside_floor_tissue_burns_it_and_overlapping_flames_do_not_stack() {
+        let mut app = exposure_app();
+        // A floor joint: its marker a metre over a floor at y = 0.
+        let joint = place(&mut app, "a_tunnel", Vec3::new(0.0, 1.0, 0.0));
+        spill(
+            &mut app,
+            &[("welding_fuel", 10.0, 1.0)],
+            Vec3::new(0.6, 0.02, 0.0),
+            2.0,
+        );
+        spill(
+            &mut app,
+            &[("welding_fuel", 10.0, 1.0)],
+            Vec3::new(-0.6, 0.02, 0.0),
+            2.0,
+        );
+        tick(&mut app, 0.0);
+        tick(&mut app, 0.2);
+        // One fire's worth: 0.25 x 2 x 0.2 s.
+        assert!(
+            (damage(&app, joint) - 0.1).abs() < 1e-3,
+            "{}",
+            damage(&app, joint)
+        );
+    }
+
+    #[test]
+    fn unlit_fuel_and_fires_on_another_deck_or_behind_a_wall_do_nothing() {
+        let mut app = exposure_app();
+        let joint = place(&mut app, "a_tunnel", Vec3::new(0.0, 1.0, 0.0));
+        let wall = place(&mut app, "a_feed", Vec3::new(0.0, 1.75, 1.0));
+        spill(
+            &mut app,
+            &[("welding_fuel", 10.0, 1.0)],
+            Vec3::new(0.5, 0.02, 0.0),
+            0.0,
+        );
+        spill(
+            &mut app,
+            &[("welding_fuel", 10.0, 1.0)],
+            Vec3::new(0.5, -3.58, 0.0),
+            2.0,
+        );
+        spill(
+            &mut app,
+            &[("welding_fuel", 10.0, 1.0)],
+            Vec3::new(0.0, 0.02, 1.2),
+            2.0,
+        );
+        // Close enough to burn it, but on the far side of a wall.
+        spill(
+            &mut app,
+            &[("welding_fuel", 10.0, 1.0)],
+            Vec3::new(5.2, 0.02, 0.0),
+            2.0,
+        );
+        app.world_mut().spawn((
+            Transform::from_xyz(4.9, 1.5, 0.0),
+            Solid {
+                half_extents: Vec3::new(0.05, 1.5, 3.0),
+            },
+        ));
+        place(&mut app, "a_rim", Vec3::new(4.6, 1.0, 0.0));
+        let rim = at(&app.world().resource::<Script>().0, "a_rim");
+        for _ in 0..5 {
+            tick(&mut app, 0.2);
+        }
+        assert_eq!(damage(&app, joint), 0.0, "unlit fuel is preparation");
+        assert_eq!(
+            damage(&app, wall),
+            0.0,
+            "a floor fire never reaches wall tissue"
+        );
+        assert_eq!(damage(&app, rim), 0.0, "nor through a wall");
+    }
+
+    #[test]
+    fn a_corrosive_spill_counts_once_and_an_extinguisher_puts_tissue_out() {
+        let mut app = exposure_app();
+        let joint = place(&mut app, "a_tunnel", Vec3::new(0.0, 1.0, 0.0));
+        spill(
+            &mut app,
+            &[("fluorosulfuric_acid", 10.0, 1.0)],
+            Vec3::new(0.5, 0.02, 0.0),
+            0.0,
+        );
+        let direct = spill(
+            &mut app,
+            &[("fluorosulfuric_acid", 10.0, 1.0)],
+            Vec3::new(-0.5, 0.02, 0.0),
+            0.0,
+        );
+        app.world_mut().entity_mut(direct).insert(DirectRelease);
+        tick(&mut app, 0.1);
+        tick(&mut app, 0.1);
+        assert!(
+            (damage(&app, joint) - 1.75).abs() < 1e-3,
+            "{}",
+            damage(&app, joint)
+        );
+        {
+            let mut progress = app.world_mut().resource_mut::<BlobProgress>();
+            let run = progress.run.as_mut().unwrap();
+            run.sites[joint].burn_intensity = 1.0;
+            run.sites[joint].burn_left = 20.0;
+        }
+        spill(
+            &mut app,
+            &[("carbon_dioxide", 10.0, 1.0)],
+            Vec3::new(1.5, 0.02, 0.0),
+            0.0,
+        );
+        tick(&mut app, 0.1);
+        let run = app.world().resource::<BlobProgress>().run.clone().unwrap();
+        assert_eq!(run.sites[joint].burn_left, 0.0);
+        assert!(run.sites[joint].damage >= 1.75);
+    }
+
+    #[test]
+    fn blasts_fall_off_with_distance_and_reach_ceiling_tissue() {
+        let mut app = exposure_app();
+        let joint = place(&mut app, "a_tunnel", Vec3::new(0.0, 1.0, 0.0));
+        let far = place(&mut app, "a_rim", Vec3::new(4.0, 1.0, 0.0));
+        let ceiling = place(&mut app, "a_gate", Vec3::new(-1.0, 2.9, 0.0));
+        app.world_mut()
+            .resource_mut::<Messages<crate::hazards::ReactionImpact>>()
+            .write(crate::hazards::ReactionImpact {
+                origin: Vec3::new(0.0, 0.5, 0.0),
+                // Weak enough to leave the joint, and so the tree, alive.
+                blast: 1.8,
+                burn: 0.0,
+            });
+        tick(&mut app, 0.01);
+        let near = damage(&app, joint);
+        assert!(near > 0.5, "{near}");
+        assert!(damage(&app, far) < near * 0.5);
+        assert!(damage(&app, ceiling) > 0.0, "blasts are not floor-bound");
+    }
+
+    #[test]
+    fn punches_ruptures_and_core_pulses_each_sound_off_where_they_happen() {
+        let mut app = App::new();
+        app.add_message::<ToClients<BlobReaction>>()
+            .add_message::<EmitWorldSfx>()
+            .add_systems(Update, play_reaction_sounds);
+        let core = app
+            .world_mut()
+            .spawn((
+                BlobSite {
+                    campaign: 1,
+                    index: 0,
+                    parent: None,
+                    role: SiteRole::Core,
+                    mount: SiteMount::Floor,
+                    stage: BlobVisualStage::Active,
+                    rupture: 0,
+                    warning: false,
+                    spread: 0,
+                    grown: GROWN,
+                    burn: 0,
+                    phase: 0,
+                    seared: 0,
+                },
+                Transform::from_xyz(5.0, 1.0, 0.0),
+            ))
+            .id();
+        for kind in [
+            BlobReactionKind::ProtectedPunch,
+            BlobReactionKind::ExposedPunch,
+            BlobReactionKind::Ruptured,
+            BlobReactionKind::CorePulse,
+            BlobReactionKind::Corroded,
+        ] {
+            app.world_mut()
+                .resource_mut::<Messages<ToClients<BlobReaction>>>()
+                .write(ToClients {
+                    targets: SendTargets::All,
+                    message: BlobReaction {
+                        target: core,
+                        kind,
+                        direction: Vec3::X,
+                        strength: 1.0,
+                    },
+                });
+        }
+        app.update();
+        let heard: Vec<Sfx> = app
+            .world()
+            .resource::<Messages<EmitWorldSfx>>()
+            .iter_current_update_messages()
+            .map(|sound| sound.sound)
+            .collect();
+        assert_eq!(
+            heard,
+            [
+                Sfx::BlobStruck,
+                Sfx::BlobStruck,
+                Sfx::BlobBurst,
+                Sfx::BlobAttack
+            ],
+            "corrosion already has its own cue"
         );
     }
 }

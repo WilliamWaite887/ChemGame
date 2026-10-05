@@ -57,7 +57,8 @@ pub(super) struct ChemicalParticlePlugin;
 
 impl Plugin for ChemicalParticlePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ParticleAssets>()
+        app.add_message::<TissueSpray>()
+            .init_resource::<ParticleAssets>()
             .init_resource::<ParticleMaterials>()
             .add_systems(OnExit(AppState::Playing), clear_particle_materials)
             .add_systems(
@@ -68,6 +69,7 @@ impl Plugin for ChemicalParticlePlugin {
                     ensure_cloud_emitters,
                     emit_particles,
                     spawn_bursts,
+                    spray_tissue,
                     present_blasts,
                     animate_particles,
                     fade_blast_effects,
@@ -1359,6 +1361,30 @@ fn burst(
     upward: f32,
     gravity: f32,
 ) {
+    burst_toward(
+        commands,
+        assets,
+        materials,
+        at,
+        profile,
+        count,
+        (outward, upward, gravity),
+        Vec3::ZERO,
+    );
+}
+
+/// [`burst`], with every particle also thrown along `push`.
+#[allow(clippy::too_many_arguments)]
+fn burst_toward(
+    commands: &mut Commands,
+    assets: &ParticleAssets,
+    materials: &mut Assets<StandardMaterial>,
+    at: Vec3,
+    profile: ParticleProfile,
+    count: usize,
+    (outward, upward, gravity): (f32, f32, f32),
+    push: Vec3,
+) {
     let sprite = assets.sprite(profile.motion);
     let handles = [0, 1, 2].map(|stage| materials.add(stage_material(&profile, &sprite, stage)));
     let mut rng = rand::rng();
@@ -1369,9 +1395,118 @@ fn burst(
             + direction * profile.spawn_radius * rng.random::<f32>().sqrt()
             + Vec3::Y * rng.random_range(profile.min_y..=profile.max_y);
         let velocity = direction * outward * rng.random_range(0.5..1.0)
-            + Vec3::Y * upward * rng.random_range(0.6..1.2);
+            + Vec3::Y * upward * rng.random_range(0.6..1.2)
+            + push * rng.random_range(0.6..1.1);
         spawn_particle(
             commands, assets, &handles, &profile, position, velocity, gravity, None, &mut rng,
+        );
+    }
+}
+
+/// Blob tissue reacting to a blow, chemistry or fire. `blob` asks; this
+/// module owns the particles and their budget.
+#[derive(Message, Clone, Copy, Debug)]
+pub(crate) struct TissueSpray {
+    pub(crate) at: Vec3,
+    pub(crate) direction: Vec3,
+    pub(crate) kind: SprayKind,
+    pub(crate) strength: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SprayKind {
+    /// Pale fluid out of torn tissue.
+    Fluid,
+    /// Eroded flecks sloughing off, and a curl of fume.
+    Fragments,
+    /// Tongues of flame off burning tissue.
+    Flame,
+    /// The whole mass bursting.
+    Burst,
+}
+
+fn spray_tissue(
+    mut commands: Commands,
+    assets: Res<ParticleAssets>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut sprays: MessageReader<TissueSpray>,
+    live: Query<(), With<ChemicalParticle>>,
+) {
+    let mut room = MAX_LIVE_PARTICLES.saturating_sub(live.iter().count());
+    for spray in sprays.read() {
+        let strength = spray.strength.clamp(0.2, 2.0);
+        let (profile, count, motion, push) = match spray.kind {
+            SprayKind::Fluid => (
+                burst_profile(
+                    ParticleMotion::Fall,
+                    Color::srgb(0.93, 0.95, 0.78),
+                    Color::srgb(0.72, 0.78, 0.55),
+                    0.035,
+                    0.7,
+                    0.0,
+                    0.1,
+                ),
+                (10.0 * strength) as usize,
+                (0.8, 1.4, 6.0),
+                2.2,
+            ),
+            SprayKind::Fragments => (
+                burst_profile(
+                    ParticleMotion::Fall,
+                    Color::srgb(0.55, 0.62, 0.25),
+                    Color::srgb(0.32, 0.30, 0.16),
+                    0.045,
+                    1.1,
+                    0.0,
+                    0.35,
+                ),
+                (8.0 * strength) as usize,
+                (0.6, 0.5, 4.0),
+                0.4,
+            ),
+            SprayKind::Flame => (
+                burst_profile(
+                    ParticleMotion::Flame,
+                    Color::srgb(1.0, 0.9, 0.6),
+                    Color::srgb(1.0, 0.32, 0.06),
+                    0.09,
+                    0.45,
+                    4.0,
+                    0.3 * strength,
+                ),
+                (2.0 * strength).ceil() as usize,
+                (0.2, 1.2, 0.0),
+                0.0,
+            ),
+            SprayKind::Burst => (
+                burst_profile(
+                    ParticleMotion::Fall,
+                    Color::srgb(0.9, 0.93, 0.72),
+                    Color::srgb(0.5, 0.55, 0.32),
+                    0.06,
+                    0.9,
+                    0.0,
+                    0.4 * strength,
+                ),
+                (22.0 * strength) as usize,
+                (2.4, 2.0, 7.0),
+                0.0,
+            ),
+        };
+        let count = count.min(room);
+        if count == 0 {
+            continue;
+        }
+        room -= count;
+        burst_toward(
+            &mut commands,
+            &assets,
+            &mut materials,
+            spray.at,
+            profile,
+            count,
+            motion,
+            spray.direction.normalize_or_zero() * push,
         );
     }
 }

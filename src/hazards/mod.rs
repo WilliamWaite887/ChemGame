@@ -70,6 +70,7 @@ impl Plugin for HazardPlugin {
             .add_message::<ChemicalExposure>()
             .add_message::<ChemicalImpulse>()
             .add_message::<ElectricalPulse>()
+            .add_message::<ReactionImpact>()
             .add_message::<EmitWorldSfx>()
             .add_server_message::<HazardFelt>(Channel::Ordered)
             .init_resource::<IncidentSchedule>()
@@ -459,6 +460,15 @@ struct ChemicalImpulse {
     displacement: Vec3,
 }
 
+/// One resolved reaction's heat and blast, folded, at where it went off.
+/// Authority-local; `blob` reads it to burn and blast tissue.
+#[derive(Message, Clone, Copy, Debug)]
+pub(crate) struct ReactionImpact {
+    pub(crate) origin: Vec3,
+    pub(crate) blast: f32,
+    pub(crate) burn: f32,
+}
+
 /// Also read by `rogue_ai`, whose fixtures an EMP silences.
 #[derive(Message, Clone, Copy, Debug)]
 pub(crate) struct ElectricalPulse {
@@ -472,6 +482,7 @@ struct HazardMessages<'w> {
     felt: MessageWriter<'w, ToClients<HazardFelt>>,
     impulses: MessageWriter<'w, ChemicalImpulse>,
     electrical: MessageWriter<'w, ElectricalPulse>,
+    impacts: MessageWriter<'w, ReactionImpact>,
 }
 
 /// Share of a blast's reach, from the centre, that knocks people down.
@@ -700,6 +711,13 @@ fn spawn_hazards(
             },
             |s| s.kind,
         );
+        if power > 0.0 || burn_power > 0.0 {
+            messages.impacts.write(ReactionImpact {
+                origin,
+                blast: power,
+                burn: burn_power,
+            });
+        }
 
         if burn_power > 0.0 {
             for (entity, mut body, mut blood, _) in &mut bodies {
@@ -1348,6 +1366,7 @@ mod tests {
             .add_message::<ChemicalExposure>()
             .add_message::<ChemicalImpulse>()
             .add_message::<ElectricalPulse>()
+            .add_message::<ReactionImpact>()
             .add_message::<ToClients<HazardFelt>>()
             .add_systems(
                 Update,

@@ -28,7 +28,7 @@ use crate::settings::Settings;
 use crate::AppState;
 
 mod chem_particles;
-pub(crate) use chem_particles::FxOnly;
+pub(crate) use chem_particles::{FxOnly, SprayKind, TissueSpray};
 
 pub struct FxPlugin;
 

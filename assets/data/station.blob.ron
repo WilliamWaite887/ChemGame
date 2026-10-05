@@ -34,6 +34,13 @@
     wither_seconds: 8.0,
     joint_strikes: 2,
     core_strikes: 3,
+    // Chemistry, fire and blasts in strike-equivalent points (one exposed
+    // punch is one point; the strike counts above stay the thresholds).
+    // Corrosion: Corrode strength x purity x units per point. Fire: points
+    // per second per unit of intensity. Blasts and reaction heat: damage
+    // units per point. The core takes `core_share` of all of it. A direct
+    // ignition reaches full intensity at `ignition_full_units`.
+    damage: (corrosion_per_point: 20.0, fire_points_per_second: 0.25, impact_per_point: 10.0, core_share: 0.5, ignition_full_units: 5.0),
     sites: [
         (id: "a_core", spot: "blob.core", role: Core, mount: Floor, parent: None, door_bridge: None, infests: None, initially_active: true),
         (id: "a_feed", spot: "blob.a_feed", role: Supply, mount: Wall, parent: Some("a_core"), door_bridge: None, infests: None, initially_active: true, facing: 90.0),

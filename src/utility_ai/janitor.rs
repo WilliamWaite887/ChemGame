@@ -95,10 +95,7 @@ pub(super) fn register(app: &mut App) {
                 .run_if(in_state(crate::AppState::Playing))
                 .run_if(crate::session::career_session),
         )
-        .add_systems(
-            Update,
-            (dress_residue, hide_spent_blob_tissue).in_set(UtilityAiSet::Publish),
-        );
+        .add_systems(Update, dress_residue.in_set(UtilityAiSet::Publish));
 }
 
 pub fn spawn_residue(commands: &mut Commands, kind: ResidueKind, at: Vec3, radius: f32) -> Entity {
@@ -589,21 +586,6 @@ fn dress_residue(
     }
 }
 
-/// Dead tissue hands its public appearance over to the cleanable floor
-/// residue. Live sites retain their visibility and their domain simulation.
-fn hide_spent_blob_tissue(mut sites: Query<(&crate::blob::BlobSite, &mut Visibility)>) {
-    for (site, mut visibility) in &mut sites {
-        let wanted = if site.stage == crate::blob::BlobVisualStage::Spent {
-            Visibility::Hidden
-        } else {
-            Visibility::Inherited
-        };
-        if *visibility != wanted {
-            *visibility = wanted;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,10 +594,7 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<ResidueHistory>()
             .add_message::<crate::stagecraft::BlastCue>()
-            .add_systems(
-                Update,
-                (record_burns, record_blob_remains, hide_spent_blob_tissue).chain(),
-            );
+            .add_systems(Update, (record_burns, record_blob_remains).chain());
         app
     }
 
@@ -677,6 +656,9 @@ mod tests {
                     warning: false,
                     spread: 1,
                     grown: 20,
+                    burn: 0,
+                    phase: 0,
+                    seared: 0,
                 },
                 Transform::default(),
                 Visibility::Inherited,
@@ -693,7 +675,8 @@ mod tests {
         assert_eq!(count(&mut app, ResidueKind::BlobGoo), 1);
         assert_eq!(
             *app.world().get::<Visibility>(live).unwrap(),
-            Visibility::Hidden
+            Visibility::Inherited,
+            "the Blob's own collapse decides when dead tissue disappears"
         );
         app.world_mut().despawn(live);
         app.update();

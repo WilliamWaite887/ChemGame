@@ -125,7 +125,7 @@ pub struct Assaulted {
 /// station fixture pretend to be a living Body.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct ObjectHitTargets<'w, 's> {
-    blob_sites: Query<'w, 's, (), With<crate::blob::BlobSite>>,
+    blob_sites: Query<'w, 's, &'static crate::blob::BlobSite>,
     blob_hits: Option<ResMut<'w, Messages<crate::blob::BlobHit>>>,
     ai_devices: Query<'w, 's, &'static crate::rogue_ai::AiDevice>,
     ai_hits: Option<ResMut<'w, Messages<crate::rogue_ai::AiHit>>>,
@@ -190,10 +190,15 @@ pub(crate) fn handle_melee(
         if next_swing.get(&player).is_some_and(|at| now < *at) {
             continue;
         }
-        let (Ok(from), Ok(to)) = (transforms.get(player), transforms.get(target)) else {
+        let (Ok(from), Ok(target_at)) = (transforms.get(player), transforms.get(target)) else {
             continue;
         };
-        let (from, to) = (from.translation, to.translation);
+        let from = from.translation;
+        // Blob tissue is measured to its drawn surface, not its marker.
+        let to = match object_hits.blob_sites.get(target) {
+            Ok(site) => crate::blob::tissue_point(site, target_at, from),
+            Err(_) => target_at.translation,
+        };
         if !crate::interaction::authority_target_in_reach(from, to, swing.reach)
             || solids.iter().any(|(transform, solid)| {
                 crate::interaction::authority_segment_blocked(
@@ -225,7 +230,10 @@ pub(crate) fn handle_melee(
         if object_hits.blob_sites.get(target).is_ok() {
             next_swing.insert(player, now + swing.every / tempo);
             if let Some(hits) = object_hits.blob_hits.as_mut() {
-                hits.write(crate::blob::BlobHit { target });
+                hits.write(crate::blob::BlobHit {
+                    target,
+                    direction: (to - from).normalize_or_zero(),
+                });
             }
             crate::stagecraft::action(
                 &mut commands,
