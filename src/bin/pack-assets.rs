@@ -21,6 +21,8 @@ struct Manifest {
     public: Vec<Rule>,
     #[serde(default)]
     required_files: Vec<String>,
+    #[serde(default)]
+    required_public_files: Vec<String>,
     ignored: Vec<Rule>,
     ignored_files: Vec<String>,
 }
@@ -131,6 +133,11 @@ fn run() -> Result<(), String> {
     }
 
     check_required_files(&asset_root, &manifest.required_files, &classification)?;
+    check_required_public_files(
+        &asset_root,
+        &manifest.required_public_files,
+        &classification,
+    )?;
 
     let all_files = walk_files(&asset_root)?;
     let unclassified: Vec<_> = all_files
@@ -279,6 +286,23 @@ fn file_hash(path: &Path) -> Result<String, String> {
     ))
 }
 
+fn check_required_public_files(
+    asset_root: &Path,
+    required_files: &[String],
+    classification: &HashMap<String, String>,
+) -> Result<(), String> {
+    for path in required_files {
+        let path = normalize_manifest_path(path)?;
+        if !asset_root.join(&path).is_file() {
+            return Err(format!("required public asset is missing: {path}"));
+        }
+        if classification.get(&path).map(String::as_str) != Some("public") {
+            return Err(format!("required public asset is not public: {path}"));
+        }
+    }
+    Ok(())
+}
+
 fn classify(
     classification: &mut HashMap<String, String>,
     path: &str,
@@ -370,4 +394,51 @@ fn path_to_forward_slashes(path: &Path) -> Result<String, String> {
     path.to_str()
         .map(|path| path.replace('\\', "/"))
         .ok_or_else(|| format!("path is not valid UTF-8: {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cult_required_audio_stays_public_and_protected_requirements_stay_packed() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let manifest: Manifest = ron::from_str(include_str!("../../release/assets.ron")).unwrap();
+        assert_eq!(manifest.required_public_files.len(), 6);
+        let mut classification = HashMap::new();
+        for path in &manifest.required_public_files {
+            classification.insert(path.clone(), "public".into());
+        }
+        assert!(check_required_public_files(
+            &root,
+            &manifest.required_public_files,
+            &classification
+        )
+        .is_ok());
+        assert!(
+            check_required_files(&root, &manifest.required_public_files, &classification).is_err()
+        );
+        classification.insert(
+            manifest.required_public_files[0].clone(),
+            "content_00.cgp".into(),
+        );
+        assert!(check_required_public_files(
+            &root,
+            &manifest.required_public_files,
+            &classification
+        )
+        .unwrap_err()
+        .contains("not public"));
+    }
+
+    #[test]
+    fn a_missing_required_public_clip_fails_release_validation() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let missing = vec!["sounds/cult/required-clip-that-does-not-exist.ogg".into()];
+        assert!(
+            check_required_public_files(&root, &missing, &HashMap::new())
+                .unwrap_err()
+                .contains("missing")
+        );
+    }
 }

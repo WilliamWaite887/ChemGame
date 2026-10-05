@@ -814,26 +814,6 @@ fn practice(world: &mut World, player: Entity, goal: Goal) -> bool {
             );
             false
         }
-        Goal::PhStrip => {
-            let target = with_reagent(world, "water").unwrap();
-            let paper = world
-                .query::<(Entity, &Container)>()
-                .iter(world)
-                .find(|(_, c)| c.kind == ContainerKind::PhPaper)
-                .unwrap()
-                .0;
-            hold(world, player, paper);
-            near(world, player, target);
-            request(
-                world,
-                crate::body::ApplyHeldRequested {
-                    hand: crate::containers::Hand::Right,
-                    target: Some(target),
-                    point: None,
-                },
-            );
-            true
-        }
         Goal::Ground => {
             grind(world, player);
             true

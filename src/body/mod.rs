@@ -415,35 +415,6 @@ fn handle_apply_held(
             continue;
         }
 
-        if kind == ContainerKind::PhPaper {
-            let Some(target) = request.target.filter(|target| *target != held_entity) else {
-                continue;
-            };
-            let Ok(sample) = containers.get(target) else {
-                continue;
-            };
-            if sample.solution.is_empty() {
-                continue;
-            }
-            let reading = ContainerKind::used_ph_paper(sample.solution.ph());
-            crate::interaction::observations::record(
-                &mut commands,
-                crate::interaction::observations::ActionCommitted::PaperTest {
-                    actor: player,
-                    strip: held_entity,
-                    sample: target,
-                    ph: sample.solution.ph(),
-                },
-            );
-            if let Ok(mut strip) = containers.get_mut(held_entity) {
-                strip.kind = reading;
-            }
-            commands
-                .entity(held_entity)
-                .insert(crate::interaction::Interactable::new(reading.label()));
-            continue;
-        }
-
         // A mop clears the nearest spill under it, a swipe at a time. It
         // holds nothing and never fills up: the spill is simply gone.
         if kind == ContainerKind::Mop {
@@ -1627,81 +1598,6 @@ mod tests {
             .unwrap()
             .solution
             .clone()
-    }
-
-    #[test]
-    fn ph_paper_consumes_one_strip_and_reports_only_an_approximate_band() {
-        let mut app = test_app();
-        let (_player, strip) = chemist_holding(&mut app, ContainerKind::PhPaper, "water", 0);
-        let db = app.world().resource::<ChemDb>().0.clone();
-        let acid = db.reagent("sulphuric_acid");
-        let mut sample = Container::new(ContainerKind::Beaker);
-        let _ = sample
-            .solution
-            .add_profiled(acid, Units::whole(10), 1.0, db.reagents.get(acid).ph);
-        let target = app
-            .world_mut()
-            .spawn((sample, Transform::from_xyz(1.0, 1.0, 0.0)))
-            .id();
-
-        apply(&mut app, Some(target));
-
-        assert_eq!(
-            app.world().get::<Container>(strip).unwrap().kind,
-            ContainerKind::PhPaperStrongAcid
-        );
-        assert_eq!(
-            app.world()
-                .get::<crate::interaction::Interactable>(strip)
-                .unwrap()
-                .label,
-            "pH Paper — strong acid (0–2)"
-        );
-        assert_eq!(
-            app.world()
-                .get::<Container>(target)
-                .unwrap()
-                .solution
-                .total_volume(),
-            Units::whole(10),
-            "testing does not consume the sample"
-        );
-    }
-
-    #[test]
-    fn committed_paper_evidence_follows_authorized_use_and_rejects_distant_targets() {
-        use crate::interaction::observations::ActionCommitted;
-        let mut app = test_app();
-        app.add_message::<ActionCommitted>();
-        let (player, strip) = chemist_holding(&mut app, ContainerKind::PhPaper, "water", 0);
-        let sample = bench_beaker(&mut app, &[("water", 20)]);
-        app.world_mut()
-            .get_mut::<Transform>(sample)
-            .unwrap()
-            .translation = Vec3::new(10.0, 1.0, 0.0);
-        apply(&mut app, Some(sample));
-        assert!(app
-            .world()
-            .resource::<Messages<ActionCommitted>>()
-            .is_empty());
-        assert_eq!(
-            app.world().get::<Container>(strip).unwrap().kind,
-            ContainerKind::PhPaper
-        );
-        app.world_mut()
-            .get_mut::<Transform>(sample)
-            .unwrap()
-            .translation = Vec3::new(1.0, 1.0, 0.0);
-        apply(&mut app, Some(sample));
-        let event = app
-            .world_mut()
-            .resource_mut::<Messages<ActionCommitted>>()
-            .drain()
-            .next()
-            .unwrap();
-        assert!(
-            matches!(event,ActionCommitted::PaperTest {actor,strip:s,sample:c,ph} if actor == player && s == strip && c == sample && (ph-7.0).abs() < 0.01)
-        );
     }
 
     #[test]

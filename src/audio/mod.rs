@@ -140,6 +140,7 @@ impl Plugin for SfxPlugin {
                     play_collapse_sfx.run_if(is_authority),
                     play_status_sfx.run_if(is_authority),
                     sync_machine_loops,
+                    sync_cult_loop.after(crate::cult::presentation::sync_presentation),
                     voice_conveyor_hums,
                     voice_parcel_drops,
                     sync_radiation_alarm,
@@ -218,6 +219,10 @@ pub enum Sfx {
     /// voice: its whole job is to make a chemist facing a machine panel look
     /// up, which the bubble on its own cannot do.
     Speak,
+    CultNotice,
+    CultAttackWindup,
+    CultWardBreak,
+    CultSeal,
 }
 
 impl Sfx {
@@ -226,6 +231,9 @@ impl Sfx {
     /// hotter than everything else at the same dial position.
     fn volume(self) -> f32 {
         match self {
+            Sfx::CultNotice | Sfx::CultAttackWindup => 0.55,
+            Sfx::CultWardBreak => 0.65,
+            Sfx::CultSeal => 0.75,
             Sfx::DoorOpen | Sfx::DoorClosed => 0.5,
             Sfx::DispensePour
             | Sfx::Eject
@@ -338,8 +346,10 @@ impl VariantCursor {
     }
 }
 
-#[derive(Resource)]
+#[derive(Resource, Default)]
 struct SfxAssets {
+    cult: [Handle<AudioSource>; 4],
+    cult_loops: [Handle<AudioSource>; 2],
     dispense_pour: Handle<AudioSource>,
     eject: Handle<AudioSource>,
     buffer_transfer: Handle<AudioSource>,
@@ -398,6 +408,10 @@ struct SfxAssets {
 impl SfxAssets {
     fn handle(&self, sfx: Sfx, variant: u8) -> Handle<AudioSource> {
         match sfx {
+            Sfx::CultNotice => &self.cult[0],
+            Sfx::CultAttackWindup => &self.cult[1],
+            Sfx::CultWardBreak => &self.cult[2],
+            Sfx::CultSeal => &self.cult[3],
             Sfx::DispensePour => &self.dispense_pour,
             Sfx::Eject => &self.eject,
             Sfx::BufferTransfer => &self.buffer_transfer,
@@ -465,6 +479,10 @@ impl SfxAssets {
 /// needs no loading-state gate: every handle can be requested immediately.
 fn load_sfx(mut commands: Commands, assets: Res<AssetServer>) {
     commands.insert_resource(SfxAssets {
+        cult_loops: ["rite_ambience", "finale_ambience"]
+            .map(|name| assets.load(format!("sounds/cult/{name}.ogg"))),
+        cult: ["notice", "attack_windup", "ward_break", "seal"]
+            .map(|name| assets.load(format!("sounds/cult/{name}.ogg"))),
         dispense_pour: assets.load("sounds/dispense_pour.ogg"),
         eject: assets.load("sounds/eject.ogg"),
         buffer_transfer: assets.load("sounds/buffer_transfer.ogg"),
@@ -917,6 +935,80 @@ fn sync_machine_loops(
     }
 }
 
+#[derive(Component)]
+struct CultLoop {
+    campaign: crate::arc::CampaignId,
+    phase: crate::cult::presentation::RitualPhase,
+    gain: f32,
+    retiring: bool,
+}
+
+fn sync_cult_loop(
+    mut commands: Commands,
+    time: Res<Time<Real>>,
+    assets: Res<SfxAssets>,
+    rituals: Query<(&crate::cult::presentation::RitualPresentation, &Transform), Without<CultLoop>>,
+    mut playing: Query<(
+        Entity,
+        &mut CultLoop,
+        Option<&mut SpatialAudioSink>,
+        &mut Transform,
+    )>,
+) {
+    use crate::cult::presentation::RitualPhase;
+    let desired = rituals.iter().next();
+    let mut retained = false;
+    for (entity, mut looped, sink, mut at) in &mut playing {
+        let current = desired.filter(|(state, _)| {
+            !retained
+                && !looped.retiring
+                && state.campaign == looped.campaign
+                && state.phase == looped.phase
+        });
+        let target = if let Some((state, position)) = current {
+            retained = true;
+            at.translation = position.translation;
+            if state.phase == RitualPhase::Gathering {
+                0.12
+            } else {
+                0.18
+            }
+        } else {
+            looped.retiring = true;
+            0.0
+        };
+        let step = time.delta_secs() * 0.9;
+        if sink.is_some() {
+            looped.gain += (target - looped.gain).clamp(-step, step);
+        }
+        if let Some(mut sink) = sink {
+            sink.set_volume(Volume::Linear(looped.gain));
+        }
+        if looped.retiring && looped.gain <= 0.0 {
+            commands.entity(entity).despawn();
+        }
+    }
+    if !retained {
+        if let Some((state, at)) = desired {
+            let index = usize::from(state.phase == RitualPhase::Finale);
+            commands.spawn((
+                CultLoop {
+                    campaign: state.campaign,
+                    phase: state.phase,
+                    gain: 0.0,
+                    retiring: false,
+                },
+                AudioPlayer::new(assets.cult_loops[index].clone()),
+                PlaybackSettings::LOOP
+                    .with_volume(Volume::Linear(0.0))
+                    .with_spatial(true),
+                *at,
+                crate::until_we_leave_the_lab(),
+            ));
+        }
+    }
+}
+
 /// `CrisisOrder` replicates for exactly this reason (see its
 /// `.replicate::<CrisisOrder>()` registration in `crate::net`, which already
 /// leans on the same guarantee for `crisis::pulse_alert_lighting`) — every
@@ -1130,7 +1222,7 @@ fn play_radio_sfx(
         cursor.sequence = newest;
         return;
     }
-    let last = cursor.sequence;
+    let last = cursor.sequence.max(log.history_through());
     for entry in log
         .entries
         .iter()
@@ -1286,6 +1378,7 @@ fn schedule_ambience(
     time: Res<Time>,
     shift: Res<Shift>,
     active_crises: Query<(), With<CrisisOrder>>,
+    rituals: Query<&crate::cult::presentation::RitualPresentation>,
     playing: Query<(), With<AmbiencePlayer>>,
     mut cooldown: ResMut<AmbienceCooldown>,
     mut local: MessageWriter<AmbienceCue>,
@@ -1304,7 +1397,11 @@ fn schedule_ambience(
     }
     cooldown.0 = None;
 
-    let pool = if tense_moment(&shift, &active_crises) {
+    let pool = if tense_moment(&shift, &active_crises)
+        || rituals
+            .iter()
+            .any(|state| state.phase == crate::cult::presentation::RitualPhase::Finale)
+    {
         AmbiencePool::Tense
     } else {
         AmbiencePool::Calm
@@ -1395,6 +1492,53 @@ mod tests {
             ));
         app.update();
         assert_eq!(app.world().resource::<HeardRadio>().0, [Sfx::RadioCargo]);
+    }
+
+    #[test]
+    fn cult_guest_skips_historical_countdown_audio_but_hears_the_next_live_warning_once() {
+        let mut app = App::new();
+        app.init_resource::<RadioLog>()
+            .init_resource::<RadioCursor>()
+            .init_resource::<HeardRadio>()
+            .add_message::<PlaySfx>()
+            .add_message::<crate::radio::RadioSync>()
+            .add_systems(
+                Update,
+                (crate::radio::apply_radio, play_radio_sfx, collect_radio_sfx).chain(),
+            );
+        app.update();
+        let mut host = RadioLog::default();
+        for seconds in [60, 30] {
+            host.push(
+                crate::radio::RadioEntry::new(
+                    RadioChannel::Common,
+                    format!("Chapel rite: {seconds} seconds remain."),
+                )
+                .negative()
+                .urgent()
+                .station_wide(),
+            );
+        }
+        app.world_mut().write_message(crate::radio::RadioSync(
+            host.entries.iter().cloned().collect(),
+        ));
+        app.update();
+        assert!(app.world().resource::<HeardRadio>().0.is_empty());
+        host.push(
+            crate::radio::RadioEntry::new(RadioChannel::Common, "Chapel rite: 10 seconds remain.")
+                .negative()
+                .urgent()
+                .station_wide(),
+        );
+        app.world_mut().write_message(crate::radio::RadioSync(
+            host.entries.iter().cloned().collect(),
+        ));
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world().resource::<HeardRadio>().0,
+            [Sfx::RadioBlip, Sfx::BridgePriority]
+        );
     }
 
     #[test]
@@ -1936,5 +2080,150 @@ mod tests {
             .collect();
         assert_eq!(repeated.len(), 1);
         assert_eq!(repeated[0].sound, Sfx::Cough);
+    }
+    #[test]
+    fn cult_chapel_loop_replaces_phase_and_fades_out_after_public_state_removal() {
+        use crate::cult::presentation::{RitualPhase, RitualPresentation};
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .insert_resource(SfxAssets::default())
+            .add_systems(Update, sync_cult_loop);
+        let state = app
+            .world_mut()
+            .spawn((
+                RitualPresentation {
+                    campaign: crate::arc::CampaignId(1),
+                    phase: RitualPhase::Gathering,
+                    seconds_left: 100,
+                    treated: chem_sim::Units::ZERO,
+                    needed: chem_sim::Units::ZERO,
+                },
+                Transform::default(),
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(std::time::Duration::from_millis(250));
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query::<&CultLoop>()
+                .iter(app.world())
+                .count(),
+            1
+        );
+        app.world_mut()
+            .get_mut::<RitualPresentation>(state)
+            .unwrap()
+            .phase = RitualPhase::Finale;
+        app.update();
+        app.update();
+        let loops: Vec<_> = app
+            .world_mut()
+            .query::<&CultLoop>()
+            .iter(app.world())
+            .map(|looped| looped.phase)
+            .collect();
+        assert_eq!(loops, vec![RitualPhase::Finale]);
+        app.world_mut().despawn(state);
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query::<&CultLoop>()
+                .iter(app.world())
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn cult_sfx_fanout_plays_each_new_physical_cue_once_for_host_and_guest() {
+        let mut app = App::new();
+        app.add_message::<EmitWorldSfx>()
+            .add_message::<WorldSfx>()
+            .add_message::<ToClients<WorldSfx>>()
+            .init_resource::<VariantCursor>()
+            .add_systems(Update, fanout_world_sfx);
+        let cues = [
+            Sfx::CultNotice,
+            Sfx::CultAttackWindup,
+            Sfx::CultWardBreak,
+            Sfx::CultSeal,
+        ];
+        for sound in cues {
+            app.world_mut()
+                .write_message(EmitWorldSfx::new(sound, Vec3::X));
+        }
+        app.update();
+        let local: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<WorldSfx>>()
+            .drain()
+            .collect();
+        let remote: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<ToClients<WorldSfx>>>()
+            .drain()
+            .collect();
+        assert_eq!(local.len(), 4);
+        assert_eq!(remote.len(), 4);
+        for (host, guest) in local.iter().zip(remote.iter()) {
+            assert_eq!(*host, guest.message);
+        }
+        app.update();
+        assert!(app.world().resource::<Messages<WorldSfx>>().is_empty());
+    }
+
+    #[test]
+    fn cult_finale_selects_tense_ambience_during_an_otherwise_calm_shift() {
+        use crate::cult::presentation::{RitualPhase, RitualPresentation};
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Shift>()
+            .insert_resource(AmbienceCooldown(Some(Timer::from_seconds(
+                0.0,
+                TimerMode::Once,
+            ))))
+            .add_message::<AmbienceCue>()
+            .add_message::<ToClients<AmbienceCue>>()
+            .add_systems(Update, schedule_ambience);
+        app.world_mut().spawn(RitualPresentation {
+            campaign: crate::arc::CampaignId(1),
+            phase: RitualPhase::Finale,
+            seconds_left: 94,
+            treated: chem_sim::Units::ZERO,
+            needed: chem_sim::Units::whole(40),
+        });
+        app.update();
+        let cue = app
+            .world_mut()
+            .resource_mut::<Messages<AmbienceCue>>()
+            .drain()
+            .next()
+            .unwrap();
+        assert_eq!(cue.pool, AmbiencePool::Tense);
+    }
+
+    #[test]
+    fn cult_imports_have_assets_credits_and_pinned_provenance() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let credits = fs::read_to_string(root.join("CREDITS.md")).unwrap();
+        let provenance = fs::read_to_string(root.join("tools/cult_audio_sources.json")).unwrap();
+        for clip in [
+            "notice",
+            "attack_windup",
+            "ward_break",
+            "seal",
+            "rite_ambience",
+            "finale_ambience",
+        ] {
+            assert!(root
+                .join(format!("assets/sounds/cult/{clip}.ogg"))
+                .is_file());
+            assert!(credits.contains(&format!("`cult/{clip}.ogg`")));
+            assert!(provenance.contains(&format!("sounds/cult/{clip}.ogg")));
+        }
+        assert!(provenance.contains("1d99bd7f599fcd687fd563cbe01370d0b020e46f"));
     }
 }

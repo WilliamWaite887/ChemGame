@@ -161,6 +161,18 @@ impl Default for Bloodstream {
 }
 
 impl Bloodstream {
+    /// Restore registry identities while retaining delayed effects and statuses.
+    pub fn remap_reagents(&mut self, map: impl Fn(ReagentId) -> Option<ReagentId>) {
+        self.blood.remap_reagents(&map);
+        self.stomach.remap_reagents(&map);
+        self.exposure_ticks = self
+            .exposure_ticks
+            .iter()
+            .filter_map(|(id, ticks)| map(*id).map(|id| (id, *ticks)))
+            .collect();
+        self.exposure_ticks.sort_by_key(|(id, _)| *id);
+    }
+
     pub fn drain_reactions(
         &mut self,
     ) -> impl Iterator<Item = (BodyCompartment, ResolveReport)> + '_ {
@@ -897,5 +909,21 @@ pub fn explosion_damage(power: f32, distance: f32) -> Damage {
         brute: Units::from_f64((power * 6.0 * falloff) as f64),
         burn: Units::from_f64((power * 4.0 * falloff) as f64),
         ..Damage::default()
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    #[test]
+    fn remapping_keeps_delayed_onset_and_status_duration() {
+        let mut blood = Bloodstream::default();
+        let _ = blood.blood.add(ReagentId(2), Units::whole(7));
+        blood.exposure_ticks.push((ReagentId(2), 23));
+        blood.add_status(StatusKind::Sedated, 14.0, 2.0);
+        blood.remap_reagents(|id| Some(ReagentId(id.0 + 5)));
+        assert_eq!(blood.blood.volume_of(ReagentId(7)), Units::whole(7));
+        assert_eq!(blood.ticks_present(ReagentId(7)), 23);
+        assert_eq!(blood.status(StatusKind::Sedated).remaining, 14.0);
     }
 }

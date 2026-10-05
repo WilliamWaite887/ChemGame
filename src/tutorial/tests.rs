@@ -811,9 +811,8 @@ fn scan_requires_the_clean_requested_batch_and_can_be_corrected_in_place() {
 }
 
 #[test]
-fn ph_paper_and_neutral_correction_must_follow_the_same_adjusted_sample() {
-    use crate::interaction::observations::ActionCommitted;
-    let (mut app, worker, _, sample) = app();
+fn neutral_correction_must_follow_the_same_adjusted_sample() {
+    let (mut app, _, _, sample) = app();
     app.world_mut().resource_mut::<Runner>().lesson = "ph".into();
     app.world_mut()
         .entity_mut(sample)
@@ -841,33 +840,6 @@ fn ph_paper_and_neutral_correction_must_follow_the_same_adjusted_sample() {
         .buffer_ph(2.0, 0.0);
     app.update();
     assert!(app.world().resource::<Runner>().evidence.has(Goal::PhShift));
-    let strip = app
-        .world_mut()
-        .spawn(Container::new(ContainerKind::PhPaperNeutral))
-        .id();
-    app.update();
-    assert!(
-        !app.world().resource::<Runner>().evidence.has(Goal::PhStrip),
-        "a used strip alone is insufficient"
-    );
-    for (tested, ph) in [(Entity::PLACEHOLDER, 8.0), (sample, 6.0)] {
-        app.world_mut().write_message(ActionCommitted::PaperTest {
-            actor: worker,
-            strip,
-            sample: tested,
-            ph,
-        });
-        app.update();
-        assert!(!app.world().resource::<Runner>().evidence.has(Goal::PhStrip));
-    }
-    app.world_mut().write_message(ActionCommitted::PaperTest {
-        actor: worker,
-        strip,
-        sample,
-        ph: 8.0,
-    });
-    app.update();
-    assert!(app.world().resource::<Runner>().evidence.has(Goal::PhStrip));
     app.world_mut()
         .get_mut::<Container>(sample)
         .unwrap()

@@ -248,13 +248,6 @@ fn item_selection(world: &mut World, stage: &Stage, eye: Vec3) -> (Option<Entity
             }),
             "Water sample",
         ),
-        Goal::PhStrip => (
-            nearest(world, eye, |w, e| {
-                w.get::<Container>(e)
-                    .is_some_and(|c| c.kind == ContainerKind::PhPaper)
-            }),
-            "pH paper",
-        ),
         Goal::Analyze | Goal::TwoForms => (
             nearest(world, eye, |w, e| {
                 w.get::<Container>(e).is_some_and(|c| {
@@ -355,15 +348,10 @@ fn target(world: &mut World, stage: &Stage, eye: Vec3) -> Option<(Vec3, String)>
             return Some(target);
         }
     }
-    if stage.goal == Goal::PhStrip {
-        if let Some(sample) = world.resource::<Runner>().evidence.ph_sample {
-            return anchor(world, sample, "Test Water sample · {apply}".into());
-        }
-    }
     // Reading and inventory-only objectives have no world destination.
     if matches!(
         stage.goal,
-        Goal::Select | Goal::Book | Goal::Directory | Goal::Inspect | Goal::PhStrip
+        Goal::Select | Goal::Book | Goal::Directory | Goal::Inspect
     ) {
         return None;
     }

@@ -43,7 +43,7 @@ use crate::crew::{spawn_crew_member, CrewDef, CrewPhase, CrewRoute};
 use crate::hazards::{SmokeCloud, SmokePayload};
 use crate::interaction::{InteractRequested, Interactable};
 use crate::lab::{CrisisSpots, MapReady};
-use crate::machines::chemist_entity;
+
 use crate::net::is_authority;
 use crate::player::Chemist;
 use crate::radio::{RadioEntry, RadioLog};
@@ -67,6 +67,7 @@ impl Plugin for ShowdownPlugin {
                         arm_showdown.run_if(crate::session::career_session),
                         run_siege.run_if(crate::session::career_session),
                         handle_breach_delivery.run_if(crate::session::career_session),
+                        sync_breach_prompt.run_if(crate::session::career_session),
                         turn_hostile_on_arrival.run_if(crate::session::career_session),
                         crate::combat::run_pursuers
                             .run_if(crate::session::career_or_trailer_session),
@@ -97,6 +98,10 @@ impl Plugin for ShowdownPlugin {
 #[derive(Component, Serialize, Deserialize)]
 pub struct Breach;
 
+/// Authority-only ownership for validating treatment requests against the live showdown.
+#[derive(Component)]
+struct BreachOwner(crate::arc::CampaignId);
+
 /// Marks the crew entity that turned out not to be crew.
 ///
 /// Replicated for the same reason as [`Breach`]: without it a guest would see
@@ -118,7 +123,7 @@ pub struct RequestShowdown {
 pub struct Showdown {
     /// Stable owner so a future second active campaign cannot resolve the
     /// wrong confrontation.
-    campaign: crate::arc::CampaignId,
+    pub(crate) campaign: crate::arc::CampaignId,
     /// Seconds left before the arc is lost.
     deadline: f32,
     /// Seconds until the next gas vent (siege only).
@@ -133,6 +138,22 @@ pub struct Showdown {
 }
 
 impl Showdown {
+    #[cfg(test)]
+    pub(crate) fn test_ritual(
+        campaign: crate::arc::CampaignId,
+        deadline: f32,
+        treated: Units,
+        needed: Units,
+    ) -> Self {
+        Self {
+            campaign,
+            deadline,
+            next_vent: 12.0,
+            treated,
+            needed,
+            ritual: true,
+        }
+    }
     /// Seconds left, and the cure landed against the cure needed. Read-only,
     /// for diagnostics (`cult::debug_log`).
     pub(crate) fn status(&self) -> (f32, Units, Units) {
@@ -156,11 +177,14 @@ type TurnedResidents<'w, 's> = Query<
         Entity,
         &'static crate::crew::CrewMember,
         &'static Body,
+        &'static Transform,
+        &'static crate::body::Bloodstream,
+        Option<&'static mut Pursuit>,
         Option<&'static crate::utility_ai::CurrentAction>,
         &'static mut crate::utility_ai::ControlOwner,
         &'static mut crate::utility_ai::LocomotionOwner,
     ),
-    (With<crate::utility_ai::UtilityAgent>, Without<Pursuit>),
+    With<crate::utility_ai::UtilityAgent>,
 >;
 
 /// Hands every standing Bound member of this campaign to relentless pursuit.
@@ -171,16 +195,23 @@ fn join_the_finale(
     campaign: &crate::arc::CampaignArc,
     allegiance: Option<&crate::allegiance::AllegianceLedger>,
     residents: &mut TurnedResidents,
+    sounds: &mut Option<ResMut<Messages<EmitWorldSfx>>>,
 ) -> usize {
     let Some(ledger) = allegiance else {
         return 0;
     };
     let mut joined = 0;
-    for (entity, member, body, action, mut owner, mut locomotion) in residents {
+    for (entity, member, body, at, blood, pursuit, action, mut owner, mut locomotion) in residents {
         if body.0.collapsed
+            || blood.0.incapacitated()
             || ledger.rung(&member.name, campaign.antag, campaign.id)
                 != Some(crate::allegiance::Rung::Bound)
         {
+            continue;
+        }
+        if let Some(mut pursuit) = pursuit {
+            pursuit.promote_cult_finale();
+            joined += 1;
             continue;
         }
         if crate::utility_ai::interrupt_utility_action(
@@ -202,11 +233,31 @@ fn join_the_finale(
                 script.showdown.hit_every_seconds,
                 script.showdown.hit_brute,
             )
-            .relentless(),
+            .relentless()
+            .with_notice(),
         );
+        cue_cult_notice(commands, sounds, entity, at.translation);
         joined += 1;
     }
     joined
+}
+
+fn cue_cult_notice(
+    commands: &mut Commands,
+    sounds: &mut Option<ResMut<Messages<EmitWorldSfx>>>,
+    actor: Entity,
+    position: Vec3,
+) {
+    crate::cult::emit_sound(sounds, crate::audio::Sfx::CultNotice, position);
+    crate::stagecraft::action(
+        commands,
+        crate::stagecraft::ActionCue {
+            actor,
+            item: None,
+            kind: crate::stagecraft::ActionKind::CultNotice,
+            target: position,
+        },
+    );
 }
 
 /// Opens the confrontation once the plot has climbed far enough.
@@ -228,6 +279,7 @@ fn arm_showdown(
     mut residents: TurnedResidents,
     mut leases: ResMut<crate::arc::director::PressureLeases>,
     chemists: Query<(), With<Chemist>>,
+    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     let (Some(script), Some(roster)) = (script, campaign) else {
         return;
@@ -274,6 +326,7 @@ fn arm_showdown(
             };
             commands.spawn((
                 Breach,
+                BreachOwner(campaign.id),
                 transform,
                 Visibility::default(),
                 Interactable::new(format!("Treat it — {cure_reagent} or anything like it")),
@@ -297,6 +350,7 @@ fn arm_showdown(
             };
             commands.spawn((
                 Breach,
+                BreachOwner(campaign.id),
                 crate::cult::CultVisual(crate::cult::CultVisualId::FinaleFocus),
                 transform,
                 Visibility::default(),
@@ -315,6 +369,7 @@ fn arm_showdown(
                 &campaign,
                 allegiance.as_deref(),
                 &mut residents,
+                &mut sounds,
             );
             let wards = campaign.resolved_objectives();
             let extra = wards.saturating_sub(crate::cult::FINALE_WARDS);
@@ -334,6 +389,12 @@ fn arm_showdown(
                     color: [0.42, 0.05, 0.10],
                 };
                 let entity = spawn_crew_member(&mut commands, &guard_def, 0.0);
+                cue_cult_notice(
+                    &mut commands,
+                    &mut sounds,
+                    entity,
+                    guard_transform.translation,
+                );
                 commands.entity(entity).remove::<CrewRoute>().insert((
                     guard_transform,
                     crate::cult::Cultist {
@@ -345,7 +406,8 @@ fn arm_showdown(
                         script.showdown.hit_every_seconds,
                         script.showdown.hit_brute,
                     )
-                    .relentless(),
+                    .relentless()
+                    .with_notice(),
                     // Without one, Focus never locks on, so no punch lands.
                     Interactable::new(guard_name.clone()),
                     Replicated,
@@ -428,6 +490,7 @@ fn run_siege(
     campaign: Option<Res<Campaign>>,
     showdown: Option<ResMut<Showdown>>,
     breaches: Query<&Transform, With<Breach>>,
+    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     let (Some(script), Some(roster), Some(mut showdown)) = (script, campaign, showdown) else {
         return;
@@ -468,6 +531,7 @@ fn run_siege(
     let units = (script.showdown.gas_units as i32 - extra as i32).max(1);
     let _ = payload.add(gas, Units::whole(units));
 
+    crate::cult::emit_sound(&mut sounds, crate::audio::Sfx::HazardSmoke, origin);
     commands.spawn((
         SmokeCloud {
             radius: BREACH_SMOKE_RADIUS,
@@ -498,18 +562,19 @@ fn run_siege(
 /// of the counter-agent's category exactly like an ordinary lenient order does.
 #[allow(clippy::too_many_arguments)]
 fn handle_breach_delivery(
-    mut commands: Commands,
     db: Res<ChemDb>,
     script: Option<Res<Script>>,
     campaign: Option<Res<Campaign>>,
     showdown: Option<ResMut<Showdown>>,
     mut requests: MessageReader<FromClient<InteractRequested>>,
-    breaches: Query<(), With<Breach>>,
-    containers: Query<&Container>,
+    breaches: Query<(&Transform, &BreachOwner), With<Breach>>,
+    mut containers: Query<&mut Container>,
     active: Query<&ActiveHand>,
     inventory: Query<(Entity, &InventorySlot)>,
-    chemists: Query<(Entity, &Chemist)>,
+    chemists: crate::cult::InteractionActors,
+    solids: Query<(&Transform, &crate::lab::Solid)>,
     mut radio: ResMut<RadioLog>,
+    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     let (Some(script), Some(roster), Some(mut showdown)) = (script, campaign, showdown) else {
         requests.clear();
@@ -533,33 +598,68 @@ fn handle_breach_delivery(
         return;
     };
 
+    if campaign.outcome.is_some() {
+        return;
+    }
+    let mut seen = std::collections::HashSet::new();
     for request in requests.read() {
-        if !breaches.contains(request.target) {
-            continue;
+        if showdown.treated >= showdown.needed {
+            break;
         }
-        let Some(player) = chemist_entity(&chemists, request.client_id) else {
+        let Ok((at, owner)) = breaches.get(request.target) else {
             continue;
         };
+        if owner.0 != showdown.campaign {
+            continue;
+        }
+        let Some(player) =
+            crate::cult::interaction_player(&chemists, request.client_id, at.translation, &solids)
+        else {
+            continue;
+        };
+        if !seen.insert((player, request.target)) {
+            continue;
+        }
         let Some(container_entity) = active_hand_item(player, &active, &inventory) else {
             continue;
         };
-        let Ok(container) = containers.get(container_entity) else {
+        let Ok(mut container) = containers.get_mut(container_entity) else {
             continue;
         };
 
         let landed = crate::orders::category_units(&db, &container.solution, cure);
         if !landed.is_positive() {
             radio.push(
-                RadioEntry::new(crate::radio::RadioChannel::Lab, "That did nothing to it.")
+                RadioEntry::new(crate::radio::RadioChannel::Lab, format!(
+                    "That mixture contains no matching chemistry. Bring {}u {} chemistry to finish sealing.",
+                    (showdown.needed - showdown.treated).as_f32(),
+                    crate::orders::reference_category(&db, cure).map(|category| category.label()).unwrap_or(cure_reagent)
+                ))
                     .negative()
                     .urgent(),
             );
             continue;
         }
 
-        showdown.treated += landed;
-        // The glassware goes with it, same as a delivery to a crew member.
-        commands.entity(container_entity).despawn();
+        let removed = crate::orders::consume_category_units(
+            &db,
+            &mut container.solution,
+            cure,
+            landed.min(showdown.needed - showdown.treated),
+        );
+        showdown.treated += removed;
+        crate::cult::emit_sound(&mut sounds, crate::audio::Sfx::DirectPour, at.translation);
+        crate::cult::emit_sound(
+            &mut sounds,
+            if !showdown.ritual {
+                crate::audio::Sfx::Corrosion
+            } else if showdown.treated >= showdown.needed {
+                crate::audio::Sfx::CultSeal
+            } else {
+                crate::audio::Sfx::CultWardBreak
+            },
+            at.translation,
+        );
         radio.push(
             RadioEntry::new(
                 crate::radio::RadioChannel::Lab,
@@ -572,6 +672,45 @@ fn handle_breach_delivery(
             .positive()
             .urgent(),
         );
+    }
+}
+
+fn sync_breach_prompt(
+    live: Option<Res<Showdown>>,
+    roster: Option<Res<Campaign>>,
+    script: Option<Res<Script>>,
+    db: Res<ChemDb>,
+    mut breaches: Query<&mut Interactable, With<Breach>>,
+) {
+    let (Some(live), Some(roster), Some(script)) = (live, roster, script) else {
+        return;
+    };
+    let Some(arc) = roster.active_by_id(live.campaign) else {
+        return;
+    };
+    let Some(def) = script.antagonist(arc.antag) else {
+        return;
+    };
+    let reference = match &def.showdown {
+        ShowdownForm::Siege { cure_reagent, .. } | ShowdownForm::Ritual { cure_reagent, .. } => {
+            cure_reagent
+        }
+        _ => return,
+    };
+    let family = db
+        .reagents
+        .id_of(reference)
+        .and_then(|id| crate::orders::reference_category(&db, id))
+        .map(|category| category.label())
+        .unwrap_or(reference);
+    let label = format!(
+        "Seal - {}u {family} chemistry remaining",
+        (live.needed - live.treated).clamp_non_negative().as_f32()
+    );
+    for mut target in &mut breaches {
+        if target.label != label {
+            target.label.clone_from(&label);
+        }
     }
 }
 
@@ -636,7 +775,13 @@ fn turn_hostile_on_arrival(
 /// forever, and a showdown that leaves its breach behind would block every
 /// future one on the `arm_showdown` guard.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn resolve_showdown(
+fn crossed_ritual_warning(before: f32, after: f32) -> Option<u16> {
+    [10u16, 30, 60]
+        .into_iter()
+        .find(|threshold| before > f32::from(*threshold) && after <= f32::from(*threshold))
+}
+
+pub(crate) fn resolve_showdown(
     mut commands: Commands,
     time: Res<Time>,
     script: Option<Res<Script>>,
@@ -675,7 +820,22 @@ fn resolve_showdown(
         return;
     }
 
+    let before = showdown.deadline;
     showdown.deadline -= time.delta_secs();
+    if showdown.ritual && showdown.treated < showdown.needed && showdown.deadline > 0.0 {
+        if let Some(threshold) = crossed_ritual_warning(before, showdown.deadline) {
+            radio.push(
+                RadioEntry::new(
+                    crate::radio::RadioChannel::Common,
+                    format!("Chapel rite: {threshold} seconds remain. Seal it with chemistry now."),
+                )
+                .speaker("Duty Officer")
+                .negative()
+                .urgent()
+                .station_wide(),
+            );
+        }
+    }
 
     // Won: the breach is treated, the assailant is down, or every piece of
     // finale muscle is (`wards_incident: None` — a base guard still standing
@@ -1411,4 +1571,5 @@ mod tests {
             Some(&crate::utility_ai::ControlOwner::UtilityAction)
         );
     }
+    include!("polish_tests.rs");
 }

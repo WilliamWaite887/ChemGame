@@ -1474,6 +1474,8 @@ struct ProgressSave {
     /// reached. See `cult::CultProgress`.
     #[serde(default)]
     cult_progress: usize,
+    #[serde(default)]
+    cult_campaign: Option<crate::arc::CampaignId>,
     /// Authority-only timed Cult state added after the original stage index.
     /// Separate defaulted fields keep the old scalar save format readable.
     #[serde(default)]
@@ -1821,6 +1823,7 @@ fn load_progress(
         progress.0 = save.obsessed_progress;
     }
     if let Some(mut progress) = cult_progress {
+        progress.campaign = save.cult_campaign;
         progress.next_stage = save.cult_progress;
         progress.wave_remaining = save.cult_wave_remaining;
         progress.offered_stage = save.cult_offered_stage;
@@ -2051,6 +2054,7 @@ fn persist_progress(
         underworld_standing: underworld.map(|u| u.level()).unwrap_or(0),
         rogue_redeemed: rogue_redeemed.map(|r| r.0).unwrap_or(false),
         obsessed_progress: obsessed_progress.map(|p| p.0).unwrap_or(0),
+        cult_campaign: cult_progress.as_ref().and_then(|p| p.campaign),
         cult_progress: cult_progress.as_ref().map(|p| p.next_stage).unwrap_or(0),
         cult_wave_remaining: cult_progress
             .as_ref()
@@ -4129,6 +4133,7 @@ mod tests {
     #[test]
     fn timed_cult_state_survives_a_save_round_trip() {
         let save = ProgressSave {
+            cult_campaign: Some(crate::arc::CampaignId(77)),
             cult_progress: 2,
             cult_wave_remaining: 317.5,
             cult_offered_stage: Some(2),
@@ -4138,7 +4143,10 @@ mod tests {
         };
         let text = ron::ser::to_string(&save).unwrap();
         let restored: ProgressSave = ron::from_str(&text).unwrap();
+        assert_eq!(restored.cult_campaign, Some(crate::arc::CampaignId(77)));
         assert_eq!(restored.cult_progress, 2);
+        let legacy: ProgressSave = ron::from_str("(cult_progress:2)").unwrap();
+        assert_eq!(legacy.cult_campaign, None);
         assert_eq!(restored.cult_wave_remaining, 317.5);
         assert_eq!(restored.cult_offered_stage, Some(2));
         assert_eq!(restored.cult_banked_intel, 1);

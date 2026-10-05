@@ -14,7 +14,7 @@ pub(crate) struct AssetTour {
     elapsed: f32,
     pub(crate) shot: usize,
     positioned: bool,
-    saved: usize,
+    pub(crate) saved: usize,
     failed: bool,
 }
 
@@ -38,6 +38,7 @@ pub(super) fn register(app: &mut App) {
     };
     std::fs::create_dir_all(&output).expect("create asset-tour output directory");
     super::cult_tour::register(app);
+    super::cult_polish::register(app);
     super::effect_tour::register(app);
     app.insert_resource(AssetTour {
         output,
@@ -178,7 +179,9 @@ fn tour(
     {
         return;
     }
-    let views = if spy.is_some() {
+    let views = if std::env::args().any(|arg| arg == "--cult-polish-tour") {
+        super::cult_polish::VIEWS
+    } else if spy.is_some() {
         crate::spy::visual_review::VIEWS
     } else if changeling.is_some() {
         crate::changeling::presentation::review::VIEWS
@@ -197,6 +200,11 @@ fn tour(
     } else {
         VIEWS
     };
+    // The Cult fixture changes HUD state between views. Keep that state until
+    // readback completes instead of capturing the next view's text.
+    if std::env::args().any(|arg| arg == "--cult-polish-tour") && tour.shot > tour.saved {
+        return;
+    }
     tour.elapsed += time.delta_secs();
     if tour.elapsed < 0.0 {
         return;

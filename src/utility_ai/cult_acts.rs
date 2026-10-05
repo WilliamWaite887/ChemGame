@@ -95,6 +95,7 @@ pub(super) fn register(app: &mut App) {
             )
                 .chain()
                 .after(super::resolve_reference_actions)
+                .after(crate::allegiance::break_hold_by_chemistry)
                 .in_set(super::UtilityAiSet::Resolve)
                 .run_if(crate::net::is_authority)
                 .run_if(in_state(crate::AppState::Playing))
@@ -141,11 +142,7 @@ const PENDING_DEFACER_SECONDS: f32 = 10.0;
 /// Whether the listener's blood already carries what breaks a hold. Someone
 /// with a clear head does not get talked into anything — which gives the
 /// deconversion family a preventive use as well as a cure.
-fn clear_headed(db: &ChemDb, breaker: Option<&HoldBreaker>, blood: &Bloodstream) -> bool {
-    breaker.is_some_and(|breaker| {
-        crate::orders::category_units(db, &blood.0.blood, breaker.treatment).is_positive()
-    })
-}
+use crate::cult::clear_headed;
 
 /// How far one conversation moves this listener. Mood matters: a euphoric or
 /// hallucinating listener is easy, a paranoid one hard.
@@ -195,6 +192,7 @@ fn offer_recruitment(
     sight: super::covert::CovertSight,
     actors: Query<(Entity, &CrewMember, &Transform), With<UtilityAgent>>,
     listeners: Listeners,
+    bodies: Query<&crate::body::Body>,
 ) {
     let (Some(script), Some(campaign)) = (script, campaign) else {
         return;
@@ -233,6 +231,7 @@ fn offer_recruitment(
                     && ledger
                         .rung(&listener.name, AntagId::Cult, campaign.id)
                         .is_none()
+                    && bodies.get(*target).is_ok_and(|body| !body.0.collapsed)
                     && !blood.0.incapacitated()
                     && !clear_headed(&db, breaker.as_deref(), blood)
                     && cooldowns.ready(actor, *target, now)
@@ -286,6 +285,9 @@ fn apply_recruitment(
     breaker: Option<Res<HoldBreaker>>,
     mut cooldowns: ResMut<RecruitCooldowns>,
     crew: Query<(&CrewMember, &Transform, &Bloodstream)>,
+    listeners: Listeners,
+    bodies: Query<&crate::body::Body>,
+    social: Option<Res<crate::social::SocialState>>,
 ) {
     let (Some(script), Some(campaign)) = (script, campaign) else {
         results.clear();
@@ -309,14 +311,28 @@ fn apply_recruitment(
         if result.result != ActionResult::Completed {
             continue;
         }
-        let (Ok((actor, actor_at, _)), Ok((listener, listener_at, blood))) =
+        let (Ok((actor, actor_at, actor_blood)), Ok((listener, listener_at, blood))) =
             (crew.get(result.agent), crew.get(target))
         else {
             continue;
         };
-        if ledger
-            .rung(&actor.name, AntagId::Cult, campaign.id)
-            .is_none()
+        if campaign.outcome.is_some()
+            || progress.finale_started
+            || actor_blood.0.incapacitated()
+            || !bodies.get(result.agent).is_ok_and(|body| !body.0.collapsed)
+            || !listeners.contains(target)
+            || !bodies.get(target).is_ok_and(|body| !body.0.collapsed)
+            || blood.0.incapacitated()
+            || !crate::cult::may_convert(&script, social.as_deref(), &listener.name)
+            || ledger
+                .get(&listener.name)
+                .is_some_and(|entry| entry.campaign == campaign.id && entry.broken)
+            || ledger
+                .rung(&listener.name, AntagId::Cult, campaign.id)
+                .is_some()
+            || ledger
+                .rung(&actor.name, AntagId::Cult, campaign.id)
+                .is_none()
             || actor_at.translation.distance(listener_at.translation) > RECRUIT_RANGE
             || clear_headed(&db, breaker.as_deref(), blood)
         {
@@ -362,7 +378,7 @@ fn offer_rite_attendance(
             // Bound members hold their post; the rite is for the rest.
             Some(Rung::Bound) | None => continue,
         };
-        if rite.attendees.contains(&member.name) {
+        if rite.attendees.contains_key(&member.name) {
             continue;
         }
         for pew in PEWS {
@@ -379,7 +395,7 @@ fn offer_rite_attendance(
                 )
                 .with_target(ActionTarget::Point(spot.at))
                 .with_reservation(ReservationKey(format!("utility.spot.{pew}")), spot.capacity)
-                .with_timing(ATTEND_SECONDS, ATTEND_SECONDS + 60.0),
+                .with_timing(rite.remaining + 60.0, rite.remaining + 90.0),
             );
         }
     }
@@ -639,28 +655,55 @@ fn witness_defacements(
 }
 
 /// Someone who sat through their share of the rite is present for it.
-fn record_rite_attendance(
-    mut results: MessageReader<UtilityActionResolved>,
+pub(crate) fn record_rite_attendance(
     rite: Option<ResMut<crate::cult::RiteOpen>>,
-    crew: Query<&CrewMember>,
+    ledger: Res<AllegianceLedger>,
+    spots: Res<super::UtilitySpots>,
+    mut crew: Query<(
+        &CrewMember,
+        &Transform,
+        &crate::body::Body,
+        &Bloodstream,
+        &super::ControlOwner,
+        &mut super::CurrentAction,
+    )>,
 ) {
     let Some(mut rite) = rite else {
-        results.clear();
         return;
     };
-    for result in results.read() {
-        if result.key.action != UtilityActionId::AttendRite
-            || result.result != ActionResult::Completed
-        {
+    let mut qualified = std::collections::BTreeMap::new();
+    for (member, at, body, blood, owner, mut action) in &mut crew {
+        if action.key.action != UtilityActionId::AttendRite {
             continue;
         }
-        let Ok(member) = crew.get(result.agent) else {
-            continue;
-        };
-        if !rite.attendees.contains(&member.name) {
-            rite.attendees.push(member.name.clone());
+        let pew = PEWS
+            .iter()
+            .find(|pew| super::stable_text_key(pew) == action.key.target_key);
+        let valid = *owner == super::ControlOwner::UtilityAction
+            && !body.0.collapsed
+            && !blood.0.incapacitated()
+            && !blood.0.knocked_down()
+            && ledger
+                .rung(&member.name, AntagId::Cult, rite.campaign)
+                .is_some()
+            && pew.and_then(|pew| spots.get(pew)).is_some_and(|spot| {
+                at.translation.is_finite() && at.translation.distance(spot.at) <= 1.5
+            });
+        if action.phase == super::ActionPhase::Performing {
+            if !valid {
+                action.finish(ActionResult::Interrupted);
+            } else if action.phase_elapsed >= ATTEND_SECONDS {
+                qualified.insert(
+                    member.name.clone(),
+                    crate::cult::RiteAttendance {
+                        pew: (*pew.unwrap()).to_string(),
+                        action_instance: action.instance,
+                    },
+                );
+            }
         }
     }
+    rite.attendees = qualified;
 }
 
 #[cfg(test)]
@@ -923,7 +966,8 @@ mod tests {
 
         app.insert_resource(crate::cult::RiteOpen {
             remaining: 60.0,
-            attendees: Vec::new(),
+            campaign: app.world().resource::<Campaign>().sole().id,
+            attendees: Default::default(),
         });
         app.world_mut()
             .resource_mut::<UtilityOpportunityBuffer>()
@@ -973,45 +1017,49 @@ mod tests {
     #[test]
     fn sitting_through_the_rite_is_what_counts_as_present() {
         let mut app = app();
-        let at = lounge();
-        let ada = resident(&mut app, "Ada", at);
+        let ada = resident(&mut app, "Ada", Vec3::ZERO);
         convert(&mut app, "Ada", 0.3);
         app.insert_resource(crate::cult::RiteOpen {
+            campaign: app.world().resource::<Campaign>().sole().id,
             remaining: 60.0,
-            attendees: Vec::new(),
+            attendees: Default::default(),
         });
-        let resolve = |app: &mut App, result| {
-            app.world_mut().write_message(UtilityActionResolved {
-                agent: ada,
-                key: ActionKey {
-                    action: UtilityActionId::AttendRite,
-                    target_key: 0,
-                },
-                claim: ReservationOwner {
-                    agent: ada,
-                    action_instance: 1,
-                },
-                result,
-            });
-            app.update();
-        };
-        resolve(&mut app, ActionResult::Interrupted);
+        app.world_mut()
+            .entity_mut(ada)
+            .insert(super::super::test_rite_action(PEWS[0], 1, 19.9));
+        app.update();
         assert!(app
             .world()
             .resource::<crate::cult::RiteOpen>()
             .attendees
             .is_empty());
-        resolve(&mut app, ActionResult::Completed);
-        resolve(&mut app, ActionResult::Completed);
-        assert_eq!(
-            app.world().resource::<crate::cult::RiteOpen>().attendees,
-            vec!["Ada".to_string()]
-        );
         app.world_mut()
-            .resource_mut::<UtilityOpportunityBuffer>()
-            .clear();
+            .get_mut::<super::super::CurrentAction>(ada)
+            .unwrap()
+            .phase_elapsed = 20.0;
         app.update();
-        assert!(pew_offers(&app, ada).is_empty(), "attended once is enough");
+        assert!(app
+            .world()
+            .resource::<crate::cult::RiteOpen>()
+            .attendees
+            .contains_key("Ada"));
+        app.world_mut()
+            .get_mut::<Transform>(ada)
+            .unwrap()
+            .translation = Vec3::X * 10.0;
+        app.update();
+        assert!(app
+            .world()
+            .resource::<crate::cult::RiteOpen>()
+            .attendees
+            .is_empty());
+        assert_eq!(
+            app.world()
+                .get::<super::super::CurrentAction>(ada)
+                .unwrap()
+                .result,
+            Some(ActionResult::Interrupted)
+        );
     }
 
     const MARK: &str = "cult.scar.hall_marks";
@@ -1137,5 +1185,92 @@ mod tests {
         assert!(seen
             .iter()
             .any(|stimulus| stimulus.subject == Some(residue) && stimulus.actor == Some(ada)));
+    }
+    #[test]
+    fn cult_completed_recruitment_revalidates_listener_protections() {
+        for invalid in [
+            "immune",
+            "spy",
+            "collapsed",
+            "sedated",
+            "chemistry",
+            "already-member",
+            "broken",
+        ] {
+            let mut app = app();
+            let actor = resident(&mut app, "Ada", lounge());
+            let name = if invalid == "immune" {
+                "Warden Bex"
+            } else {
+                "Bo"
+            };
+            let listener = resident(&mut app, name, lounge());
+            convert(&mut app, "Ada", 0.3);
+            match invalid {
+                "spy" => {
+                    app.world_mut()
+                        .entity_mut(listener)
+                        .insert(crate::spy::SpyOperative);
+                }
+                "collapsed" => {
+                    app.world_mut()
+                        .get_mut::<Body>(listener)
+                        .unwrap()
+                        .0
+                        .collapsed = true
+                }
+                "sedated" => app
+                    .world_mut()
+                    .get_mut::<Bloodstream>(listener)
+                    .unwrap()
+                    .0
+                    .add_status(chem_sim::StatusKind::Sedated, 10.0, 3.0),
+                "chemistry" => {
+                    let reagent = app
+                        .world()
+                        .resource::<ChemDb>()
+                        .reagents
+                        .id_of("dylovene")
+                        .unwrap();
+                    app.insert_resource(HoldBreaker {
+                        faction: AntagId::Cult,
+                        campaign: app.world().resource::<Campaign>().sole().id,
+                        treatment: reagent,
+                        amount: chem_sim::Units::whole(10),
+                    });
+                    let _ = app
+                        .world_mut()
+                        .get_mut::<Bloodstream>(listener)
+                        .unwrap()
+                        .0
+                        .blood
+                        .add(reagent, chem_sim::Units::from_raw(1));
+                }
+                "already-member" => convert(&mut app, name, 0.3),
+                "broken" => {
+                    convert(&mut app, name, 0.3);
+                    app.world_mut()
+                        .resource_mut::<AllegianceLedger>()
+                        .get_mut(name)
+                        .unwrap()
+                        .broken = true;
+                }
+                _ => {}
+            }
+            let before = app
+                .world()
+                .resource::<AllegianceLedger>()
+                .get(name)
+                .map(|entry| entry.devotion);
+            finish(&mut app, actor, listener, ActionResult::Completed);
+            assert_eq!(
+                app.world()
+                    .resource::<AllegianceLedger>()
+                    .get(name)
+                    .map(|entry| entry.devotion),
+                before,
+                "{invalid}"
+            );
+        }
     }
 }

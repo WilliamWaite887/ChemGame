@@ -349,16 +349,17 @@ impl ContainerKind {
         }
     }
 
-    /// Approximate band shown by a one-use strip. Exact pH remains analyzer
-    /// territory, so the portable tool is useful without replacing machinery.
-    pub fn used_ph_paper(ph: f32) -> Self {
-        match ph.clamp(0.0, 14.0) {
-            value if value < 3.0 => ContainerKind::PhPaperStrongAcid,
-            value if value < 6.0 => ContainerKind::PhPaperAcid,
-            value if value < 9.0 => ContainerKind::PhPaperNeutral,
-            value if value < 12.0 => ContainerKind::PhPaperBase,
-            _ => ContainerKind::PhPaperStrongBase,
-        }
+    /// Retained enum values are readable in legacy saves, but no longer playable.
+    pub fn is_ph_paper(self) -> bool {
+        matches!(
+            self,
+            Self::PhPaper
+                | Self::PhPaperStrongAcid
+                | Self::PhPaperAcid
+                | Self::PhPaperNeutral
+                | Self::PhPaperBase
+                | Self::PhPaperStrongBase
+        )
     }
 }
 
@@ -950,46 +951,25 @@ fn spawn_starting_glassware(
     if restored.is_some_and(|restored| restored.loaded_from_disk()) {
         return;
     }
-    // Glassware waiting on the benches at the start of a shift.
-    let bench_top = 0.9 + 0.065;
-    for (index, x) in [-1.6f32, -1.15, -0.7].into_iter().enumerate() {
-        let kind = if index == 2 {
-            ContainerKind::LargeBeaker
-        } else {
-            ContainerKind::Beaker
-        };
-        spawn_container(&mut commands, kind, Vec3::new(x, bench_top, 0.9));
-    }
-    for x in [-1.6f32, -1.15] {
+    // Authored Chemistry islands: TB (88, -80) and (88, 140) map to
+    // (2, -2.2) and (-3.5, -2.2). Machines sit at z=-5.05; the
+    // north edge is the clear player-facing side of each tabletop.
+    for (kind, x) in [
+        (ContainerKind::Beaker, 1.15),
+        (ContainerKind::Beaker, 1.60),
+        (ContainerKind::LargeBeaker, 2.05),
+        (ContainerKind::LargeBeaker, 2.50),
+        (ContainerKind::LargeBeaker, 2.85),
+        (ContainerKind::Syringe, -3.45),
+        (ContainerKind::Mop, -2.50),
+    ] {
+        let height = kind.dimensions().1;
         spawn_container(
             &mut commands,
-            ContainerKind::LargeBeaker,
-            Vec3::new(x, bench_top, -1.2),
+            kind,
+            Vec3::new(x, 0.95 + height * 0.5, -1.88),
         );
     }
-
-    // One syringe to start with. Cargo's restock deliberately ignores syringes
-    // — they come out of the Mixing Chamber — so this is the only one that
-    // exists until the player makes another.
-    spawn_container(
-        &mut commands,
-        ContainerKind::Syringe,
-        Vec3::new(-0.7, bench_top, -1.2),
-    );
-    for x in [-0.35f32, -0.20, -0.05] {
-        spawn_container(
-            &mut commands,
-            ContainerKind::PhPaper,
-            Vec3::new(x, bench_top, -1.2),
-        );
-    }
-    // Spills are part of the job, so the lab owns a mop.
-    let (_, mop_height) = ContainerKind::Mop.dimensions();
-    spawn_container(
-        &mut commands,
-        ContainerKind::Mop,
-        Vec3::new(0.25, bench_top + mop_height * 0.5, -1.2),
-    );
 }
 
 /// A chemist wants to put down whatever they are carrying.

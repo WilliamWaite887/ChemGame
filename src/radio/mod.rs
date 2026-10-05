@@ -295,6 +295,8 @@ impl RadioEntry {
 pub struct RadioLog {
     pub entries: VecDeque<RadioEntry>,
     next_sequence: u64,
+    snapshot_received: bool,
+    history_through: Option<u64>,
 }
 
 impl RadioLog {
@@ -307,12 +309,22 @@ impl RadioLog {
         }
     }
 
-    fn replace_snapshot(&mut self, entries: impl IntoIterator<Item = RadioEntry>) {
+    pub(crate) fn replace_snapshot(&mut self, entries: impl IntoIterator<Item = RadioEntry>) {
         self.entries = entries.into_iter().collect();
+        if !self.snapshot_received {
+            self.snapshot_received = true;
+            self.history_through = self.entries.back().map(|entry| entry.sequence);
+        }
         self.next_sequence = self
             .entries
             .back()
             .map_or(0, |entry| entry.sequence.saturating_add(1));
+    }
+
+    /// The first remote snapshot is history, even when UI/audio already saw an
+    /// empty frame while the guest was connecting. Later arrivals remain live.
+    pub(crate) fn history_through(&self) -> Option<u64> {
+        self.history_through
     }
 }
 
@@ -603,7 +615,7 @@ fn deliver_broadcasts(
 
 /// The visible feed, pushed to clients whenever a line lands.
 #[derive(Message, Serialize, Deserialize, Clone)]
-pub struct RadioSync(Vec<RadioEntry>);
+pub struct RadioSync(pub(crate) Vec<RadioEntry>);
 
 fn broadcast_radio(log: Res<RadioLog>, mut outgoing: MessageWriter<ToClients<RadioSync>>) {
     if !log.is_changed() {
@@ -615,7 +627,7 @@ fn broadcast_radio(log: Res<RadioLog>, mut outgoing: MessageWriter<ToClients<Rad
     });
 }
 
-fn apply_radio(mut log: ResMut<RadioLog>, mut incoming: MessageReader<RadioSync>) {
+pub(crate) fn apply_radio(mut log: ResMut<RadioLog>, mut incoming: MessageReader<RadioSync>) {
     for sync in incoming.read() {
         log.replace_snapshot(sync.0.iter().cloned());
     }

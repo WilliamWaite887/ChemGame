@@ -942,10 +942,6 @@ fn update_prompt(
                 .and_then(|container| {
                     let empty = container.solution.total_volume().is_zero();
                     match (container.kind, empty) {
-                        (ContainerKind::PhPaper, _) => focus
-                            .target
-                            .filter(|target| containers.contains(*target))
-                            .map(|_| format!("[{apply}]  test approximate pH")),
                         (ContainerKind::Syringe | ContainerKind::SyringeGun, true) => focus
                             .target
                             .filter(|target| containers.contains(*target))

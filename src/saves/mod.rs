@@ -86,9 +86,9 @@ impl SaveSlot {
         self.write(&self.progress_path(), text);
     }
 
-    /// Writes the live lab snapshot.
-    pub fn write_world(&self, text: &str) {
-        self.write(&self.world_path(), text);
+    /// Writes the live lab snapshot, reporting failure so autosave can retry.
+    pub fn write_world(&self, text: &str) -> std::io::Result<()> {
+        try_write_slot_text(&self.world_path(), text)
     }
 
     /// Creates the directory on the way past, signs the payload with this
@@ -209,29 +209,19 @@ fn rename_slot_at(root: &Path, old_name: &str, new_name: &str) -> std::io::Resul
 /// Writes a signed save payload. Shared by slot-local files and the small
 /// cross-save campaign file, so neither becomes the weak editable exception.
 pub fn write_slot_text(path: &Path, text: &str) {
-    let Some(parent) = path.parent() else {
-        warn!(
-            "could not determine a parent directory for {}",
-            path.display()
-        );
-        return;
-    };
-    if let Err(error) = std::fs::create_dir_all(parent) {
-        warn!("could not create {}: {error}", parent.display());
-        return;
-    }
-
-    let key = match integrity_key() {
-        Ok(key) => key,
-        Err(error) => {
-            warn!("could not prepare save integrity key: {error}");
-            return;
-        }
-    };
-    let bytes = encode_envelope(text.as_bytes(), &key);
-    if let Err(error) = write_recoverable(path, &bytes) {
+    if let Err(error) = try_write_slot_text(path, text) {
         warn!("could not write {}: {error}", path.display());
     }
+}
+
+fn try_write_slot_text(path: &Path, text: &str) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("save has no parent directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let key = integrity_key()?;
+    let bytes = encode_envelope(text.as_bytes(), &key);
+    write_recoverable(path, &bytes)
 }
 
 /// Where all mutable career data lives. Keeping this under Local AppData is

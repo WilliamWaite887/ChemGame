@@ -175,11 +175,21 @@ impl Pursuit {
         self
     }
 
+    /// Enables windups without restarting a chase or its attack cooldown.
+    pub(crate) fn with_attack_telegraphs(mut self) -> Self {
+        self.telegraph_attacks = true;
+        self
+    }
+
+    pub(crate) fn promote_cult_finale(&mut self) {
+        self.leashed = false;
+        self.telegraph_attacks = true;
+    }
+
     /// Cult guards first acknowledge the player, then telegraph each strike.
     pub(crate) fn with_notice(mut self) -> Self {
         self.notice_remaining = 1.0;
-        self.telegraph_attacks = true;
-        self
+        self.with_attack_telegraphs()
     }
 
     /// Whether they are actually closing on someone right now.
@@ -218,6 +228,8 @@ pub(crate) fn run_pursuers(
         Option<&mut crate::utility_ai::ControlOwner>,
         Option<&mut crate::utility_ai::LocomotionOwner>,
         Option<&Home>,
+        Has<crate::cult::Cultist>,
+        Option<&crate::allegiance::Vested>,
     )>,
     mut chemists: Query<
         (
@@ -253,6 +265,8 @@ pub(crate) fn run_pursuers(
         mut owner,
         mut locomotion,
         home,
+        cultist,
+        vested,
     ) in &mut pursuers
     {
         if body.is_some_and(|body| body.0.collapsed)
@@ -387,6 +401,9 @@ pub(crate) fn run_pursuers(
         if pursuit.telegraph_attacks && !pursuit.attack_announced && pursuit.cooldown <= 0.4 {
             pursuit.attack_announced = true;
             pursuit.cooldown = 0.4;
+            if cultist || vested.is_some_and(|vested| vested.faction == crate::arc::AntagId::Cult) {
+                crate::cult::emit_sound(&mut sounds, Sfx::CultAttackWindup, transform.translation);
+            }
             crate::stagecraft::action(
                 &mut commands,
                 crate::stagecraft::ActionCue {
@@ -543,11 +560,16 @@ mod tests {
             None,
         );
         let mut app = pursuit_app(areas);
-        app.add_message::<crate::stagecraft::ActionCue>();
+        app.add_message::<crate::stagecraft::ActionCue>()
+            .add_message::<EmitWorldSfx>();
         let (hunter, target) = spawn_pursuit_pair(&mut app, Vec3::ZERO, Vec3::X * 0.5);
-        app.world_mut()
-            .entity_mut(hunter)
-            .insert(Pursuit::new(1.6, 1.5, 5).with_notice());
+        app.world_mut().entity_mut(hunter).insert((
+            Pursuit::new(1.6, 1.5, 5).with_notice(),
+            crate::cult::Cultist {
+                wards_incident: None,
+                tier: crate::cult::CultistTier::Blooded,
+            },
+        ));
         app.world_mut()
             .resource_mut::<Time>()
             .advance_by(Duration::from_secs_f32(0.1));
@@ -566,6 +588,13 @@ mod tests {
             .resource_mut::<Messages<crate::stagecraft::ActionCue>>()
             .drain()
             .collect();
+        let sounds: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<EmitWorldSfx>>()
+            .drain()
+            .map(|cue| cue.sound)
+            .collect();
+        assert_eq!(sounds, vec![Sfx::CultAttackWindup]);
         assert!(cues.iter().any(
             |cue| cue.actor == hunter && cue.kind == crate::stagecraft::ActionKind::CultAttack
         ));
@@ -1127,5 +1156,20 @@ mod tests {
             hits_before,
             "nobody keeps hitting someone who is already down"
         );
+    }
+    #[test]
+    fn cult_finale_promotion_preserves_target_route_cooldown_and_existing_windup() {
+        let target = Entity::from_bits(42);
+        let mut pursuit = Pursuit::new(2.0, 7.0, 5).at(target);
+        pursuit.cooldown = 1.7;
+        pursuit.attack_announced = true;
+        pursuit.trail.plan(None, Vec3::ZERO, Vec3::X);
+        let route = pursuit.trail.remaining(Vec3::ZERO);
+        pursuit.promote_cult_finale();
+        assert_eq!(pursuit.target, Some(target));
+        assert_eq!(pursuit.cooldown, 1.7);
+        assert!(pursuit.attack_announced && pursuit.telegraph_attacks && !pursuit.leashed);
+        assert_eq!(pursuit.notice_remaining, 0.0);
+        assert_eq!(pursuit.trail.remaining(Vec3::ZERO), route);
     }
 }

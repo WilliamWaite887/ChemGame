@@ -119,7 +119,6 @@ enum Goal {
     Cool,
     RemovedWarm,
     PhShift,
-    PhStrip,
     PhReturn,
     Ground,
     Extracted,
@@ -566,15 +565,6 @@ fn prepare(world: &mut World) {
             None,
         );
     }
-    for i in 0..4 {
-        fixture(
-            world,
-            ContainerKind::PhPaper,
-            supplies + Vec3::Z * 0.35 + Vec3::X * (i as f32 * 0.18),
-            &[],
-            None,
-        );
-    }
     let patient = actor(
         world,
         "Practice Patient",
@@ -929,7 +919,7 @@ fn observe(world: &mut World) {
                 feedback = Some("Aim for pH 8 (7.8–8.2). Check the same Water sample after each 1u addition; use Acidic Buffer to correct an overshoot.");
             }
             if evidence.ph_sample == Some(*id)
-                && evidence.has(Goal::PhStrip)
+                && evidence.has(Goal::PhShift)
                 && (sol.ph() - 7.0).abs() < 0.3
             {
                 evidence.set(Goal::PhReturn);
@@ -970,18 +960,6 @@ fn observe(world: &mut World) {
         .unwrap_or_default();
     for action in actions {
         match action {
-            ActionCommitted::PaperTest {
-                actor,
-                strip,
-                sample,
-                ph,
-            } if actor == player
-                && evidence.ph_sample == Some(sample)
-                && world.get::<Container>(strip).is_some()
-                && (ph - 8.0).abs() <= 0.2 =>
-            {
-                evidence.set(Goal::PhStrip)
-            }
             ActionCommitted::Packaged {
                 actor,
                 machine,

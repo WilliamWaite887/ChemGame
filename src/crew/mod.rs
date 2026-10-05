@@ -463,7 +463,7 @@ pub struct CrewAppearance {
 }
 
 /// Where a crew member is in their visit.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum CrewPhase {
     Arriving,
     Waiting,
@@ -500,7 +500,45 @@ pub struct CrewRoute {
     recovery_remaining: f32,
 }
 
+/// Persistent navigation intent; waypoints are regenerated against the loaded map.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CrewRouteSave {
+    goal: Option<[f32; 3]>,
+    phase: CrewPhase,
+    counter_bound: bool,
+    delivery_lane: DeliveryLane,
+    lane_offset: f32,
+}
+impl CrewRouteSave {
+    pub(crate) fn restore(&self, position: Vec3) -> CrewRoute {
+        let mut route = CrewRoute::to(self.goal.map(Vec3::from_array).unwrap_or(position));
+        route.pending = self.goal.map(Vec3::from_array);
+        route.phase = self.phase;
+        route.counter_bound = self.counter_bound;
+        route.delivery_lane = self.delivery_lane;
+        route.lane_offset = self.lane_offset;
+        route
+    }
+}
+
 impl CrewRoute {
+    pub(crate) fn save(&self) -> CrewRouteSave {
+        CrewRouteSave {
+            goal: self
+                .pending
+                .or_else(|| {
+                    self.is_moving()
+                        .then(|| self.waypoints.last().copied())
+                        .flatten()
+                })
+                .map(|position| position.to_array()),
+            phase: self.phase,
+            counter_bound: self.counter_bound,
+            delivery_lane: self.delivery_lane,
+            lane_offset: self.lane_offset,
+        }
+    }
+
     /// Whether they are actually walking somewhere right now.
     ///
     /// `pub` for `speech`, which pairs off idle residents for an overheard

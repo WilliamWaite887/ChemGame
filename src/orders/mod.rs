@@ -1457,6 +1457,35 @@ pub fn category_units(db: &ChemDb, solution: &Solution, reference: ReagentId) ->
         .sum()
 }
 
+/// Removes only matching material, in stable reagent order. Partial removal
+/// preserves the vessel's temperature and each remaining portion's quality.
+pub fn consume_category_units(
+    db: &ChemDb,
+    solution: &mut Solution,
+    reference: ReagentId,
+    requested: Units,
+) -> Units {
+    let category = reference_category(db, reference);
+    let portions: Vec<_> = solution
+        .iter()
+        .filter(|(id, _)| match category {
+            Some(category) => db.reagents.get(*id).categories.contains(&category),
+            None => *id == reference,
+        })
+        .collect();
+    let mut remaining = requested.clamp_non_negative();
+    let mut removed = Units::ZERO;
+    for (id, available) in portions {
+        let taken = solution.remove(id, available.min(remaining));
+        removed += taken;
+        remaining -= taken;
+        if !remaining.is_positive() {
+            break;
+        }
+    }
+    removed
+}
+
 /// What an order is graded against: exact for an [`IllicitOrder`] or a
 /// [`specific`](Order::specific) one, otherwise the category its reference
 /// reagent belongs to — falling back to exact only if that reagent somehow

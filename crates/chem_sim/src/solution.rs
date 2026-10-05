@@ -35,6 +35,19 @@ impl Solution {
         Solution::new(Units::from_raw(i32::MAX))
     }
 
+    /// Rebind a persisted mixture to a changed reagent registry.
+    pub fn remap_reagents(&mut self, map: impl Fn(ReagentId) -> Option<ReagentId>) {
+        let mut restored = Self::new(self.max_volume);
+        restored.temperature = self.temperature;
+        for (id, amount) in self.iter() {
+            if let Some(new_id) = map(id) {
+                let _ =
+                    restored.add_profiled(new_id, amount, self.purity_of(id), self.reagent_ph(id));
+            }
+        }
+        *self = restored;
+    }
+
     pub fn max_volume(&self) -> Units {
         self.max_volume
     }

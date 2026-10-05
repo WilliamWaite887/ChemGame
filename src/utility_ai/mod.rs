@@ -27,7 +27,7 @@ mod bridge;
 mod capacity;
 mod cargo_pilot;
 mod covert;
-mod cult_acts;
+pub(crate) mod cult_acts;
 mod deals;
 mod decision_log;
 mod department;
@@ -1817,7 +1817,9 @@ fn tick_current_actions(time: Res<Time>, mut actions: Query<&mut CurrentAction>)
         // Extends the deadline rather than pausing `elapsed`, because
         // `elapsed` also decides when a worker may be interrupted, and a long
         // walk should still count toward that commitment.
-        if action.phase == ActionPhase::Traveling {
+        if action.phase == ActionPhase::Traveling
+            && action.key.action != UtilityActionId::AttendRite
+        {
             action.timeout += dt;
         }
         if action.timed_out() {
@@ -3366,7 +3368,7 @@ fn release_interrupted_actions(
     }
 }
 
-fn resolve_reference_actions(
+pub(crate) fn resolve_reference_actions(
     mut commands: Commands,
     mut reservations: ResMut<ReservationBook>,
     jobs: Option<ResMut<JobBoard>>,
@@ -7092,5 +7094,28 @@ mod tests {
             "a withdrawn offer was still acted on, so the buffer is behaving \
              like a persistent request queue"
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_rite_action(pew: &str, instance: u64, performed: f32) -> CurrentAction {
+    CurrentAction {
+        key: ActionKey {
+            action: UtilityActionId::AttendRite,
+            target_key: stable_text_key(pew),
+        },
+        bucket: UtilityBucket::Routine,
+        phase: ActionPhase::Performing,
+        target: None,
+        reservation: Some(ReservationKey(format!("utility.spot.{pew}"))),
+        reservation_capacity: 1,
+        elapsed: performed,
+        phase_elapsed: performed,
+        perform_for: 210.0,
+        minimum_commitment: 210.0,
+        timeout: 240.0,
+        interrupt_policy: InterruptPolicy::Emergency,
+        instance,
+        result: None,
     }
 }

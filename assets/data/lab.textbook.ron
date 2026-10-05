@@ -175,7 +175,7 @@
     title: "pH and buffers",
     keywords: "acid base alkaline neutral strips paper buffer stall",
     summary: "pH describes a mixture’s acid–base condition and can affect reaction eligibility and product quality.",
-    steps: ["Read pH with an instrument, or use pH paper for an approximate band.", "To raise pH, add Basic Buffer. To lower it, add Acidic Buffer, a small amount at a time, to a nonempty sample.", "Measure again before another correction; work toward the conditions of the recorded method."],
+    steps: ["Read pH with the instrument before adjusting the sample.", "To raise pH, add Basic Buffer. To lower it, add Acidic Buffer, a small amount at a time, to a nonempty sample.", "Measure again before another correction; work toward the conditions of the recorded method."],
     watch: "Buffers are consumed while shifting pH. A neutral reading does not prove the original chemicals are gone or the sample is safe.",
     experiment: "Adjust a Water sample and compare its strip band with the precise reading.",
     diagram: "Measure -> small correction -> measure",

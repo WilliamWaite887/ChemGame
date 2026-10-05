@@ -18,6 +18,12 @@ Freesound page that had since been deleted) were excluded rather than guessed at
 
 | File | tgstation source | License | Original author | Source |
 |---|---|---|---|---|
+| `cult/notice.ogg` | `sound/effects/magic/enter_blood.ogg` | CC BY-SA 3.0 (tgstation project default) | tgstation contributors | https://github.com/tgstation/tgstation/blob/1d99bd7f599fcd687fd563cbe01370d0b020e46f/sound/effects/magic/enter_blood.ogg |
+| `cult/attack_windup.ogg` | `sound/items/weapons/thudswoosh.ogg` | CC BY-SA 3.0 (tgstation project default) | tgstation contributors | https://github.com/tgstation/tgstation/blob/1d99bd7f599fcd687fd563cbe01370d0b020e46f/sound/items/weapons/thudswoosh.ogg |
+| `cult/ward_break.ogg` | `sound/effects/magic/exit_blood.ogg` | CC BY-SA 3.0 (tgstation project default) | tgstation contributors | https://github.com/tgstation/tgstation/blob/1d99bd7f599fcd687fd563cbe01370d0b020e46f/sound/effects/magic/exit_blood.ogg |
+| `cult/seal.ogg` | `sound/effects/magic/magic_block_holy.ogg` | CC BY-SA 3.0 (tgstation project default) | tgstation contributors | https://github.com/tgstation/tgstation/blob/1d99bd7f599fcd687fd563cbe01370d0b020e46f/sound/effects/magic/magic_block_holy.ogg |
+| `cult/rite_ambience.ogg` | `sound/music/antag/bloodcult/ghost_whisper.ogg` | CC BY-SA 3.0 (tgstation project default) | tgstation contributors | https://github.com/tgstation/tgstation/blob/1d99bd7f599fcd687fd563cbe01370d0b020e46f/sound/music/antag/bloodcult/ghost_whisper.ogg |
+| `cult/finale_ambience.ogg` | `sound/music/antag/bloodcult/ghosty_wind.ogg` | CC BY-SA 3.0 (tgstation project default) | tgstation contributors | https://github.com/tgstation/tgstation/blob/1d99bd7f599fcd687fd563cbe01370d0b020e46f/sound/music/antag/bloodcult/ghosty_wind.ogg |
 | `dispense_pour.ogg` | `sound/effects/liquid_pour/liquid_pour1.ogg` | CC BY-SA 3.0 (tgstation project default) | tgstation contributors | https://github.com/tgstation/tgstation/blob/master/sound/effects/liquid_pour/liquid_pour1.ogg |
 | `eject.ogg` | `sound/machines/eject.ogg` | CC BY-SA 3.0 (tgstation project default) | tgstation contributors | https://github.com/tgstation/tgstation/blob/master/sound/machines/eject.ogg |
 | `buffer_transfer.ogg` | `sound/effects/bubbles/bubbles.ogg` | CC BY-SA 3.0 (tgstation project default) | tgstation contributors | https://github.com/tgstation/tgstation/blob/master/sound/effects/bubbles/bubbles.ogg |
@@ -122,4 +128,6 @@ Nothing in [assets/textures/](assets/textures/) or [assets/3dassets/](assets/3da
 
 ## Scope of this file
 
-This is the single place third-party asset credits live. Everything shipped in [assets/sounds/](assets/sounds/) is accounted for above — 71 `.ogg` files, all of them from tgstation, Space Station 14, or Starlight SS14 — so a reader looking for the provenance of any audio asset needs only this document. Adding a sound means adding a row here, in the table matching its upstream project.
+This is the single place third-party asset credits live. Everything shipped in [assets/sounds/](assets/sounds/) is accounted for above — 77 `.ogg` files, all of them from tgstation, Space Station 14, or Starlight SS14 — so a reader looking for the provenance of any audio asset needs only this document. Adding a sound means adding a row here, in the table matching its upstream project.
+
+Cult audio is pinned to commit `1d99bd7f599fcd687fd563cbe01370d0b020e46f`. All six clips were processed to mono, 44.1 kHz Ogg Vorbis quality 5 with timing retained. Original and processed SHA-256 hashes and source URLs are recorded in `tools/cult_audio_sources.json`; reimport with `tools/import_cult_audio.py`. These adaptations retain CC BY-SA 3.0 under [tgstation's pinned license statement](https://github.com/tgstation/tgstation/blob/1d99bd7f599fcd687fd563cbe01370d0b020e46f/README.md).

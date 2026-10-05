@@ -29,7 +29,7 @@ use crate::saves::SaveSlot;
 use crate::social::{EvidenceItem, ParcelPayload, SocialParcel};
 use crate::AppState;
 
-const WORLD_FORMAT_VERSION: u32 = 8;
+const WORLD_FORMAT_VERSION: u32 = 9;
 const AUTOSAVE_SECONDS: f32 = 2.0;
 
 pub struct WorldStatePlugin;
@@ -65,11 +65,23 @@ impl Plugin for WorldStatePlugin {
                     restore_lobby_players,
                     restore_placed_items,
                     restore_accepted_orders,
-                    capture_world_cache,
-                    autosave_world,
+                    restore_physical_world.after(crate::crew::start_crew_at_their_department),
                 )
                     .chain()
                     .run_if(in_state(AppState::Playing))
+                    .run_if(is_authority),
+            )
+            .add_systems(
+                PostUpdate,
+                (capture_world_cache, autosave_world)
+                    .chain()
+                    .run_if(in_state(AppState::Playing))
+                    .run_if(is_authority),
+            )
+            .add_systems(
+                Last,
+                flush_world
+                    .run_if(on_message::<AppExit>)
                     .run_if(is_authority),
             )
             .add_systems(
@@ -115,11 +127,36 @@ pub struct PendingWorldState {
     players: VecDeque<PlayerSave>,
     placed: Vec<PlacedItemSave>,
     accepted: Vec<AcceptedOrderSave>,
+    crew: Vec<CrewSave>,
+    machines: Vec<MachineSave>,
 }
 
 impl PendingWorldState {
     pub fn loaded_from_disk(&self) -> bool {
         self.loaded_from_disk
+    }
+
+    /// Inventory is dropped by the disconnect handler; retain the person's
+    /// condition so reconnecting cannot replace an injured body with a fresh one.
+    pub(crate) fn remember_departing_player(
+        &mut self,
+        account: AccountId,
+        transform: &Transform,
+        yaw: f32,
+        body: &crate::body::Body,
+        blood: &crate::body::Bloodstream,
+        db: &ChemDb,
+    ) {
+        self.players.retain(|saved| saved.account != Some(account));
+        self.players.push_back(PlayerSave {
+            account: Some(account),
+            host: false,
+            position: transform.translation.to_array(),
+            yaw,
+            active_hand: Hand::Right,
+            items: Vec::new(),
+            physical: Some(PhysicalSave::capture(body, blood, db)),
+        });
     }
 }
 
@@ -136,6 +173,61 @@ struct WorldSave {
     /// Orders the player has already accepted, and the crew waiting on them.
     #[serde(default)]
     accepted: Vec<AcceptedOrderSave>,
+    #[serde(default)]
+    crew: Vec<CrewSave>,
+    #[serde(default)]
+    machines: Vec<MachineSave>,
+}
+
+impl WorldSave {
+    fn remove_retired_items(&mut self) {
+        self.placed.retain(|placed| !placed.item.is_retired());
+        for player in &mut self.players {
+            player.items.retain(|item| !item.item.is_retired());
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct PhysicalSave {
+    body: crate::body::Body,
+    blood: crate::body::Bloodstream,
+    reagent_keys: Vec<String>,
+}
+impl PhysicalSave {
+    fn capture(body: &crate::body::Body, blood: &crate::body::Bloodstream, db: &ChemDb) -> Self {
+        Self {
+            body: *body,
+            blood: blood.clone(),
+            reagent_keys: db.reagents.iter().map(|r| r.key.clone()).collect(),
+        }
+    }
+    fn restore(mut self, db: &ChemDb) -> (crate::body::Body, crate::body::Bloodstream) {
+        self.blood.0.remap_reagents(|id| {
+            self.reagent_keys
+                .get(id.0 as usize)
+                .and_then(|key| db.reagents.id_of(key))
+        });
+        (self.body, self.blood)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct CrewSave {
+    name: String,
+    transform: TransformSave,
+    physical: Option<PhysicalSave>,
+    route: Option<crate::crew::CrewRouteSave>,
+    at_counter: Option<crate::lab::DeliveryLane>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct MachineSave {
+    locator: MachineLocator,
+    buffer: Option<Solution>,
+    reagent_keys: Vec<String>,
+    hopper: Option<Vec<ProduceId>>,
+    dispense: Option<Units>,
+    disabled_for: f32,
+    thermostat: Option<crate::machines::Thermostat>,
 }
 
 /// One accepted order and the crew member who made it.
@@ -145,11 +237,9 @@ struct WorldSave {
 /// arrival clock anyway — but an accepted order is work the player agreed to,
 /// and dropping it on quit silently voids a delivery they were mid-way through.
 ///
-/// The crew member is respawned from their roster identity rather than their
-/// exact position: they walk back in through the door and re-queue at the
-/// counter, which reuses the whole live arrival path instead of trying to
-/// restore a half-finished nav route (`CrewRoute`'s waypoints are derived
-/// state and the lab may not even have finished spawning when this runs).
+/// The order reuses the roster spawn path; the physical snapshot then restores
+/// that crew member's location and navigation intent. Older saves without a
+/// crew snapshot retain the arrival-path fallback. Waypoints remain derived.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct AcceptedOrderSave {
     name: String,
@@ -189,6 +279,8 @@ struct PlayerSave {
     active_hand: Hand,
     #[serde(default)]
     items: Vec<InventoryItemSave>,
+    #[serde(default)]
+    physical: Option<PhysicalSave>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -267,6 +359,11 @@ enum MachineSlot {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 enum ItemSave {
+    ArmedCharge {
+        item: Box<ItemSave>,
+        remaining: f32,
+        owner: Option<AccountId>,
+    },
     Report(crate::analysis_reports::AnalysisReport),
     Annotated {
         item: Box<ItemSave>,
@@ -304,6 +401,18 @@ enum ItemSave {
     ContainmentCase {
         campaign: u64,
     },
+}
+
+impl ItemSave {
+    fn is_retired(&self) -> bool {
+        match self {
+            Self::Container(container) | Self::EvidenceContainer { container, .. } => {
+                container.kind.is_ph_paper()
+            }
+            Self::Annotated { item, .. } | Self::ArmedCharge { item, .. } => item.is_retired(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -438,7 +547,7 @@ fn load_world(mut commands: Commands, slot: Option<Res<SaveSlot>>) {
         return;
     };
     match ron::from_str::<WorldSave>(&text) {
-        Ok(save) => {
+        Ok(mut save) => {
             if save.version > WORLD_FORMAT_VERSION {
                 warn!(
                     "ignoring {} written by newer world format {}",
@@ -451,6 +560,7 @@ fn load_world(mut commands: Commands, slot: Option<Res<SaveSlot>>) {
                 });
                 return;
             }
+            save.remove_retired_items();
             commands.insert_resource(save.security);
             commands.insert_resource(PendingWorldState {
                 loaded_from_disk: true,
@@ -458,6 +568,8 @@ fn load_world(mut commands: Commands, slot: Option<Res<SaveSlot>>) {
                 players: save.players.into(),
                 placed: save.placed,
                 accepted: save.accepted,
+                crew: save.crew,
+                machines: save.machines,
             });
         }
         Err(error) => {
@@ -517,6 +629,9 @@ fn restore_lobby_players(
         commands
             .entity(entity)
             .insert(ActiveHand(saved.active_hand));
+        if let Some(physical) = saved.physical {
+            commands.entity(entity).insert(physical.restore(&db));
+        }
         let player_position = transform.translation;
         let mut claimed: Vec<CarrySlot> = Vec::new();
         for inventory in saved.items {
@@ -551,6 +666,95 @@ fn restore_lobby_players(
             }
         }
     }
+}
+
+#[derive(Component)]
+struct SavedChargeOwner(AccountId);
+
+fn restore_physical_world(
+    mut commands: Commands,
+    db: Res<ChemDb>,
+    mut pending: ResMut<PendingWorldState>,
+    accounts: Query<(Entity, &PlayerAccount)>,
+    mut charges: Query<(
+        Entity,
+        &SavedChargeOwner,
+        &mut crate::containers::ArmedCharge,
+    )>,
+    mut crew: Query<(Entity, &crate::crew::CrewMember, &mut Transform), Without<Machine>>,
+    mut machines: Query<(Entity, &mut Machine, &Transform), Without<crate::crew::CrewMember>>,
+) {
+    for (entity, owner, mut charge) in &mut charges {
+        if let Some((player, _)) = accounts.iter().find(|(_, account)| account.0 == owner.0) {
+            charge.owner = player;
+            commands.entity(entity).remove::<SavedChargeOwner>();
+        }
+    }
+    pending.crew.retain(|saved| {
+        let Some((entity, _, mut transform)) = crew
+            .iter_mut()
+            .find(|(_, member, _)| member.name == saved.name)
+        else {
+            return true;
+        };
+        *transform = saved.transform.into_transform();
+        if let Some(route) = &saved.route {
+            commands
+                .entity(entity)
+                .insert(route.restore(transform.translation));
+        } else {
+            commands.entity(entity).remove::<crate::crew::CrewRoute>();
+        }
+        if let Some(lane) = saved.at_counter {
+            commands.entity(entity).insert(crate::crew::AtCounter(lane));
+        } else {
+            commands.entity(entity).remove::<crate::crew::AtCounter>();
+        }
+        commands
+            .entity(entity)
+            .remove::<crate::crew::NeedsDepartmentPlacement>();
+        if let Some(physical) = saved.physical.clone() {
+            commands.entity(entity).insert(physical.restore(&db));
+        }
+        false
+    });
+    pending.machines.retain(|saved| {
+        let Some((entity, mut machine, _)) = machines.iter_mut().find(|(_, machine, transform)| {
+            machine.kind == saved.locator.kind
+                && transform
+                    .translation
+                    .distance_squared(Vec3::from_array(saved.locator.position))
+                    < 0.01
+        }) else {
+            return true;
+        };
+        machine.disabled_for = saved.disabled_for;
+        if let Some(thermostat) = saved.thermostat {
+            commands.entity(entity).insert(thermostat);
+        }
+        if let Some(mut buffer) = saved.buffer.clone() {
+            buffer.remap_reagents(|id| {
+                saved
+                    .reagent_keys
+                    .get(id.0 as usize)
+                    .and_then(|key| db.reagents.id_of(key))
+            });
+            commands
+                .entity(entity)
+                .insert(crate::machines::Buffer(buffer));
+        }
+        if let Some(hopper) = &saved.hopper {
+            commands
+                .entity(entity)
+                .insert(crate::machines::Hopper(hopper.clone()));
+        }
+        if let Some(amount) = saved.dispense {
+            commands
+                .entity(entity)
+                .insert(crate::machines::DispenseAmount(amount));
+        }
+        false
+    });
 }
 
 fn restore_placed_items(
@@ -716,6 +920,26 @@ fn spawn_item(
     transform: Transform,
     db: &ChemDb,
 ) -> Entity {
+    if let ItemSave::ArmedCharge {
+        item,
+        remaining,
+        owner,
+    } = saved
+    {
+        let entity = spawn_item(commands, *item, transform, db);
+        // An absent owner cannot stall a live fuse. The charge itself is a
+        // valid replicated attribution fallback until its account reconnects.
+        commands
+            .entity(entity)
+            .insert(crate::containers::ArmedCharge {
+                remaining_secs: remaining,
+                owner: entity,
+            });
+        if let Some(owner) = owner {
+            commands.entity(entity).insert(SavedChargeOwner(owner));
+        }
+        return entity;
+    }
     if let ItemSave::Annotated {
         item,
         label,
@@ -747,7 +971,7 @@ fn spawn_item(
     }
     let mut entity = commands.spawn((transform, Replicated, crate::until_we_leave_the_lab()));
     match saved {
-        ItemSave::Annotated { .. } => unreachable!(),
+        ItemSave::Annotated { .. } | ItemSave::ArmedCharge { .. } => unreachable!(),
         ItemSave::Report(report) => {
             entity.insert((
                 report,
@@ -849,7 +1073,16 @@ struct SnapshotSource<'w, 's> {
     players: PlayerQuery<'w, 's>,
     items: ItemQuery<'w, 's>,
     slot_c: Query<'w, 's, &'static InSlotC>,
+    charges: Query<
+        'w,
+        's,
+        (
+            &'static crate::containers::ArmedCharge,
+            Option<&'static SavedChargeOwner>,
+        ),
+    >,
     reports: Query<'w, 's, &'static crate::analysis_reports::AnalysisReport>,
+    at_counter: Query<'w, 's, &'static crate::crew::AtCounter>,
     // Beside `items` rather than in it: that tuple is at Bevy's 15-element
     // limit.
     weapons: Query<'w, 's, &'static crate::combat::MeleeWeapon>,
@@ -861,6 +1094,36 @@ struct SnapshotSource<'w, 's> {
     report_outputs: Query<'w, 's, &'static crate::analysis_reports::ReportOutput>,
     security: Option<Res<'w, crate::security_case::SecurityCaseState>>,
     machines: Query<'w, 's, (&'static Machine, &'static Transform)>,
+    machine_contents: Query<
+        'w,
+        's,
+        (
+            &'static Machine,
+            &'static Transform,
+            Option<&'static crate::machines::Buffer>,
+            Option<&'static crate::machines::Hopper>,
+            Option<&'static crate::machines::DispenseAmount>,
+            Option<&'static crate::machines::Thermostat>,
+        ),
+    >,
+    bodies: Query<
+        'w,
+        's,
+        (
+            &'static crate::body::Body,
+            &'static crate::body::Bloodstream,
+        ),
+    >,
+    crew: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static crate::crew::CrewMember,
+            &'static Transform,
+            Option<&'static crate::crew::CrewRoute>,
+        ),
+    >,
     accepted: Query<
         'w,
         's,
@@ -927,6 +1190,11 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
                     yaw: look.yaw,
                     active_hand: active_hand.copied().unwrap_or_default().0,
                     items: Vec::new(),
+                    physical: source
+                        .bodies
+                        .get(entity)
+                        .ok()
+                        .map(|(body, blood)| PhysicalSave::capture(body, blood, db)),
                 },
             )
         })
@@ -995,6 +1263,21 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
             })
         else {
             continue;
+        };
+        let item = if let Ok((armed, pending_owner)) = source.charges.get(_entity) {
+            ItemSave::ArmedCharge {
+                item: Box::new(item),
+                remaining: armed.remaining_secs,
+                owner: pending_owner.map(|owner| owner.0).or_else(|| {
+                    source
+                        .players
+                        .get(armed.owner)
+                        .ok()
+                        .map(|(_, account, ..)| account.0)
+                }),
+            }
+        } else {
+            item
         };
         let sample = source.samples.get(_entity).ok().map(|s| s.0);
         let case_sample = source.case_samples.get(_entity).ok().map(|s| s.0);
@@ -1105,6 +1388,41 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
         placed,
         security: source.security.as_deref().cloned().unwrap_or_default(),
         accepted,
+        crew: source
+            .crew
+            .iter()
+            .map(|(entity, member, transform, route)| CrewSave {
+                name: member.name.clone(),
+                route: route.map(|r| r.save()),
+                at_counter: source.at_counter.get(entity).ok().map(|counter| counter.0),
+                transform: TransformSave::from_transform(transform),
+                physical: source
+                    .bodies
+                    .get(entity)
+                    .ok()
+                    .map(|(body, blood)| PhysicalSave::capture(body, blood, db)),
+            })
+            .chain(pending.crew.iter().cloned())
+            .collect(),
+        machines: source
+            .machine_contents
+            .iter()
+            .map(
+                |(machine, transform, buffer, hopper, dispense, thermostat)| MachineSave {
+                    locator: MachineLocator {
+                        kind: machine.kind,
+                        position: transform.translation.to_array(),
+                    },
+                    buffer: buffer.map(|b| b.0.clone()),
+                    reagent_keys: db.reagents.iter().map(|r| r.key.clone()).collect(),
+                    hopper: hopper.map(|h| h.0.clone()),
+                    dispense: dispense.map(|d| d.0),
+                    disabled_for: machine.disabled_for,
+                    thermostat: thermostat.copied(),
+                },
+            )
+            .chain(pending.machines.iter().cloned())
+            .collect(),
     }
 }
 
@@ -1160,10 +1478,10 @@ fn write_cached_world(
         return;
     }
     match ron::ser::to_string_pretty(&save, ron::ser::PrettyConfig::default()) {
-        Ok(text) => {
-            slot.write_world(&text);
-            written.0 = Some(save.clone());
-        }
+        Ok(text) => match slot.write_world(&text) {
+            Ok(()) => written.0 = Some(save.clone()),
+            Err(error) => warn!("could not write live lab state: {error}"),
+        },
         Err(error) => warn!("could not serialize live lab state: {error}"),
     }
 }
@@ -1180,6 +1498,247 @@ mod tests {
         let reactions: crate::chem_data::ReactionList =
             ron::from_str(include_str!("../assets/data/chem.reactions.ron")).unwrap();
         ChemDb(ChemData::from_defs(reagents.0, reactions.0).unwrap())
+    }
+
+    #[test]
+    fn physical_world_round_trip_keeps_injuries_doses_positions_and_machine_contents() {
+        let db = db();
+        let mut world = World::new();
+        world.insert_resource(self::db());
+        world.init_resource::<PendingWorldState>();
+        world.init_resource::<CachedWorldState>();
+        let mut body = crate::body::Body::default();
+        body.0.damage.brute = Units::whole(42);
+        let mut blood = crate::body::Bloodstream::default();
+        let _ = blood.0.blood.add(db.reagent("water"), Units::whole(7));
+        let _ = blood.0.stomach.add(db.reagent("water"), Units::whole(3));
+        blood.0.add_status(chem_sim::StatusKind::Sedated, 18.0, 1.5);
+        let account = AccountId::from_bytes([3; 16]);
+        world.spawn((
+            PlayerAccount(account),
+            Chemist {
+                client: ClientId::Server,
+            },
+            Transform::from_xyz(2.0, 1.7, 3.0),
+            Look::default(),
+            body,
+            blood.clone(),
+        ));
+        world.spawn((
+            crate::crew::CrewMember {
+                name: "Saved crew".into(),
+                role: "Medical".into(),
+            },
+            Transform::from_xyz(10.0, 0.93, 12.0),
+            body,
+            blood.clone(),
+            crate::crew::CrewRoute::to(Vec3::new(13.0, 0.93, 14.0)),
+        ));
+        let mut solution = Solution::unbounded();
+        let _ = solution.add_profiled(db.reagent("water"), Units::whole(11), 0.75, 5.5);
+        solution.temperature = Kelvin(401.0);
+        let thermostat = crate::machines::Thermostat {
+            target: Kelvin(430.0),
+            powered: true,
+        };
+        world.spawn((
+            Machine::new(MachineKind::MixingChamber),
+            Transform::from_xyz(4.0, 0.0, 5.0),
+            crate::machines::Buffer(solution.clone()),
+            thermostat,
+            crate::machines::DispenseAmount(Units::whole(25)),
+        ));
+        world.run_system_once(capture_world_cache).unwrap();
+        let save = world.resource::<CachedWorldState>().0.as_ref().unwrap();
+        let decoded: WorldSave =
+            ron::from_str(&ron::ser::to_string_pretty(save, default()).unwrap()).unwrap();
+        let mut restored = World::new();
+        restored.insert_resource(db);
+        restored.insert_resource(PendingWorldState {
+            players: decoded.players.into(),
+            crew: decoded.crew,
+            machines: decoded.machines,
+            ..default()
+        });
+        let player = restored
+            .spawn((
+                PlayerAccount(account),
+                Chemist {
+                    client: ClientId::Server,
+                },
+                Transform::default(),
+                Look::default(),
+            ))
+            .id();
+        restored.run_system_once(restore_lobby_players).unwrap();
+        assert_eq!(restored.get::<crate::body::Body>(player), Some(&body));
+        assert_eq!(
+            restored.get::<crate::body::Bloodstream>(player),
+            Some(&blood)
+        );
+        // Deferred map/crew entries survive until their target exists.
+        restored.run_system_once(restore_physical_world).unwrap();
+        assert_eq!(restored.resource::<PendingWorldState>().machines.len(), 1);
+        assert_eq!(restored.resource::<PendingWorldState>().crew.len(), 1);
+        let crew = restored
+            .spawn((
+                crate::crew::CrewMember {
+                    name: "Saved crew".into(),
+                    role: "Medical".into(),
+                },
+                Transform::default(),
+                crate::crew::NeedsDepartmentPlacement,
+            ))
+            .id();
+        let machine = restored
+            .spawn((
+                Machine::new(MachineKind::MixingChamber),
+                Transform::from_xyz(4.0, 0.0, 5.0),
+            ))
+            .id();
+        restored.run_system_once(restore_physical_world).unwrap();
+        assert_eq!(
+            restored.get::<Transform>(crew).unwrap().translation,
+            Vec3::new(10.0, 0.93, 12.0)
+        );
+        assert!(restored
+            .get::<crate::crew::NeedsDepartmentPlacement>(crew)
+            .is_none());
+        assert_eq!(restored.get::<crate::body::Bloodstream>(crew), Some(&blood));
+        assert_eq!(
+            restored.get::<crate::machines::Buffer>(machine).unwrap().0,
+            solution
+        );
+        assert_eq!(
+            restored.get::<crate::machines::Thermostat>(machine),
+            Some(&thermostat)
+        );
+        assert_eq!(
+            restored
+                .get::<crate::machines::DispenseAmount>(machine)
+                .unwrap()
+                .0,
+            Units::whole(25)
+        );
+    }
+
+    #[test]
+    fn body_reagent_keys_survive_a_reordered_registry() {
+        let old = db();
+        let mut blood = crate::body::Bloodstream::default();
+        let _ = blood
+            .0
+            .blood
+            .add_profiled(old.reagent("water"), Units::whole(7), 0.8, 6.2);
+        blood.0.add_status(chem_sim::StatusKind::Sedated, 12.0, 2.0);
+        let saved = PhysicalSave::capture(&crate::body::Body::default(), &blood, &old);
+        let mut reagents: crate::chem_data::ReagentList =
+            ron::from_str(include_str!("../assets/data/chem.reagents.ron")).unwrap();
+        reagents.0.reverse();
+        let reactions: crate::chem_data::ReactionList =
+            ron::from_str(include_str!("../assets/data/chem.reactions.ron")).unwrap();
+        let new = ChemDb(ChemData::from_defs(reagents.0, reactions.0).unwrap());
+        assert_ne!(old.reagent("water"), new.reagent("water"));
+        let (_, restored) = saved.restore(&new);
+        assert_eq!(
+            restored.0.blood.volume_of(new.reagent("water")),
+            Units::whole(7)
+        );
+        assert_eq!(restored.0.blood.purity_of(new.reagent("water")), 0.8);
+        assert_eq!(
+            restored.0.status(chem_sim::StatusKind::Sedated),
+            blood.0.status(chem_sim::StatusKind::Sedated)
+        );
+    }
+
+    #[test]
+    fn a_loaded_charge_keeps_its_fuse_and_rebinds_its_owner() {
+        let account = AccountId::from_bytes([9; 16]);
+        let item = ItemSave::ArmedCharge {
+            item: Box::new(ItemSave::Container(ContainerSave::from_live(
+                &Container::new(ContainerKind::ChemicalCharge5),
+                None,
+                &db(),
+            ))),
+            remaining: 3.25,
+            owner: Some(account),
+        };
+        let decoded: ItemSave = ron::from_str(&ron::to_string(&item).unwrap()).unwrap();
+        let mut world = World::new();
+        world.insert_resource(db());
+        world.insert_resource(PendingWorldState {
+            placed: vec![PlacedItemSave {
+                transform: TransformSave::from_transform(&Transform::default()),
+                placement: PlacementSave::World,
+                item: decoded,
+            }],
+            ..default()
+        });
+        world.run_system_once(restore_placed_items).unwrap();
+        let player = world.spawn(PlayerAccount(account)).id();
+        world.run_system_once(restore_physical_world).unwrap();
+        let armed = world
+            .query::<&crate::containers::ArmedCharge>()
+            .single(&world)
+            .unwrap();
+        assert_eq!(armed.remaining_secs, 3.25);
+        assert_eq!(armed.owner, player);
+    }
+
+    #[test]
+    fn legacy_paper_is_removed_without_losing_other_saved_items() {
+        let item = |kind| {
+            ItemSave::Container(ContainerSave::from_live(&Container::new(kind), None, &db()))
+        };
+        let mut save = WorldSave {
+            placed: [
+                ContainerKind::PhPaper,
+                ContainerKind::PhPaperAcid,
+                ContainerKind::Beaker,
+            ]
+            .into_iter()
+            .map(|kind| PlacedItemSave {
+                transform: TransformSave::from_transform(&Transform::default()),
+                placement: PlacementSave::World,
+                item: item(kind),
+            })
+            .collect(),
+            players: vec![PlayerSave {
+                account: None,
+                host: true,
+                position: [0.0; 3],
+                yaw: 0.0,
+                active_hand: Hand::Right,
+                physical: None,
+                items: [ContainerKind::PhPaperNeutral, ContainerKind::Syringe]
+                    .into_iter()
+                    .map(|kind| InventoryItemSave {
+                        slot: 0,
+                        active: true,
+                        carry: Some(CarrySlot::Hand(Hand::Right)),
+                        item: ItemSave::Annotated {
+                            item: Box::new(item(kind)),
+                            label: Some("kept label".into()),
+                            sample: None,
+                            case_sample: None,
+                            custody: None,
+                        },
+                    })
+                    .collect(),
+            }],
+            ..default()
+        };
+        let encoded = ron::to_string(&save).unwrap();
+        save = ron::from_str(&encoded).unwrap();
+        save.remove_retired_items();
+        assert_eq!(save.placed.len(), 1);
+        assert_eq!(save.players[0].items.len(), 1);
+        assert!(
+            matches!(save.placed[0].item, ItemSave::Container(ref container) if container.kind == ContainerKind::Beaker)
+        );
+        assert!(
+            matches!(save.players[0].items[0].item, ItemSave::Annotated { ref label, .. } if label.as_deref() == Some("kept label"))
+        );
     }
 
     #[test]
@@ -1916,6 +2475,7 @@ mod tests {
             position,
             yaw: if host { 0.25 } else { -0.75 },
             active_hand,
+            physical: None,
             items: vec![InventoryItemSave {
                 slot: 0,
                 active: slot.is_hand(),
@@ -1956,6 +2516,7 @@ mod tests {
             .into(),
             placed: Vec::new(),
             accepted: Vec::new(),
+            ..default()
         });
         let host = world
             .spawn((

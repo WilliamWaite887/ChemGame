@@ -430,6 +430,7 @@ pub(crate) fn clean_residue(
     mut containers: Query<(&mut Container, &InventorySlot)>,
     solids: Query<(&Transform, &Solid)>,
     mut radio: ResMut<RadioLog>,
+    mut sounds: Option<ResMut<Messages<crate::audio::EmitWorldSfx>>>,
 ) {
     let Some(mut campaign) = campaign else {
         requests.clear();
@@ -513,6 +514,15 @@ pub(crate) fn clean_residue(
             // Keep the vessel, surplus cleaner and unrelated reagents intact.
             container.solution.remove(cleaner, needed);
         }
+        super::emit_sound(
+            &mut sounds,
+            if record.spent && record.site.cleanup == Cleanup::Dismantle {
+                crate::audio::Sfx::GlassClunk
+            } else {
+                crate::audio::Sfx::Corrosion
+            },
+            target_transform.translation,
+        );
         let name = record.site.name.clone();
         campaign.cult_aftermath.sites[index].cleared = true;
         commands.entity(request.target).despawn();

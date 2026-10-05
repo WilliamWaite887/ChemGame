@@ -53,6 +53,7 @@ use crate::AppState;
 
 mod book;
 mod bookmarks;
+pub(crate) mod cult;
 pub(crate) mod icons;
 pub(crate) mod mixing;
 pub(crate) mod projected;
@@ -243,6 +244,7 @@ pub struct UiPlugin;
 
 impl Plugin for UiPlugin {
     fn build(&self, app: &mut App) {
+        cult::register(app);
         app.add_systems(
             OnEnter(AppState::Playing),
             (
@@ -1039,6 +1041,7 @@ pub(crate) struct ArcHeadline {
     /// A replacement arc's public lead: what is wrong, where, what to do.
     case_line: Option<String>,
     cleanup_only: bool,
+    finale_active: bool,
     support_only: bool,
     /// A replacement arc: fought out on the station, not through the old
     /// department countermeasure track.
@@ -1081,6 +1084,7 @@ fn arc_headline_with_case(
     }
     let named = campaign.reveal == Reveal::Named || campaign.outcome.is_some();
     Some(ArcHeadline {
+        finale_active: false,
         name: named.then(|| {
             script
                 .and_then(|script| script.antagonist(campaign.antag))
@@ -1280,6 +1284,7 @@ struct BoardView<'w, 's> {
     department_status: Query<'w, 's, DepartmentStatusData>,
     /// The replacement Spy's public case line. Replicated, so a guest's board
     /// says the same thing.
+    ritual: Query<'w, 's, &'static crate::cult::presentation::RitualPresentation>,
     spy_lead: Query<'w, 's, &'static crate::spy::SpyLead>,
     /// The replacement Changeling's, likewise.
     changeling_lead: Query<'w, 's, &'static crate::changeling::ChangelingLead>,
@@ -1702,13 +1707,24 @@ fn sync_panel(
 
     // Built before the signature so both the comparison and the panel body can
     // read it - the signature itself is moved into `previous` on the way past.
-    let arcs = campaign.as_deref().map_or_else(Vec::new, |roster| {
+    let mut arcs = campaign.as_deref().map_or_else(Vec::new, |roster| {
         board_notices(
             roster,
             arc_script.as_deref().map(|s| &s.0),
             &board.case_lines(),
         )
     });
+    if board
+        .ritual
+        .iter()
+        .any(|state| state.phase == crate::cult::presentation::RitualPhase::Finale)
+    {
+        for arc in &mut arcs {
+            if arc.incidents > 0 {
+                arc.finale_active = true;
+            }
+        }
+    }
     // Same reasoning as `arc` above: built once, read by both the comparison
     // and the panel body, because the signature is moved into `previous`.
     let stage = board.stage(&knowledge);
@@ -3618,6 +3634,8 @@ fn draw_arc_notice(panel: &mut ChildSpawnerCommands, arc: &ArcHeadline) {
             "Ritual concluded - all known contamination cleared."
         } else if arc.resolved.is_some() {
             "Ritual concluded - remaining contamination needs physical cleanup."
+        } else if arc.finale_active {
+            "Chapel rite active - sealing required before the countdown ends."
         } else if arc.treated_incidents >= crate::cult::FINALE_WARDS {
             "Source exposed - the Chapel focus can be confronted."
         } else if arc.treated_incidents >= 3 {
@@ -3649,7 +3667,10 @@ fn draw_cult_cleanup(panel: &mut ChildSpawnerCommands, arc: &ArcHeadline) {
         let cleanup = if arc.cult_pending == 0 {
             "Cleanup: all known sites cleared.".to_string()
         } else {
-            format!("Cleanup: {} sites remain ({} spent). Space Cleaner for residue; empty hands for spent shrines, caches and banners.", arc.cult_pending, arc.cult_spent)
+            format!(
+                "Cleanup: {} sites remain ({} spent). Space Cleaner for residue; empty hands for spent shrines, caches and banners.",
+                arc.cult_pending, arc.cult_spent
+            )
         };
         panel.spawn(label(cleanup, 12.0, TEXT_DIM));
         if let Some(site) = &arc.cult_next {
@@ -7157,6 +7178,9 @@ fn rail_recipes<'a>(
 /// gate lives in its callers, here and in [`render_recipe_node`] - so the
 /// `is_known` check below is what keeps the research economy honest if the
 /// list's filter ever loosens again.
+#[derive(Component)]
+pub(crate) struct MachineReferenceRail;
+
 fn machine_reference_rail(
     parent: &mut ChildSpawnerCommands,
     db: &ChemDb,
@@ -7193,6 +7217,7 @@ fn machine_reference_rail(
             },
             BackgroundColor(PANEL_BG),
             shell_chrome(category_color(view.rail_category)),
+            MachineReferenceRail,
         ))
         .with_children(|rail| {
             // Wraps so the button drops under the title on a narrow rail
@@ -8496,7 +8521,8 @@ fn preparation_line(db: &ChemDb, reaction: &chem_sim::Reaction) -> String {
                 "Workstation: Reaction Chamber; ordinary container mixing is allowed once the temperature is valid."
                     .to_string()
             } else {
-                "Workstation: ordinary container or ChemMaster 5000; combines on contact.".to_string()
+                "Workstation: ordinary container or ChemMaster 5000; combines on contact."
+                    .to_string()
             }
         }
         chem_sim::ReactionProcess::Agitated { side_a, side_b } => format!(
@@ -9594,6 +9620,9 @@ fn damage_color(kind: DamageKind) -> Color {
 /// Fixed slots, filled in each frame - the same pattern as the order queue and
 /// for the same reason. Four bars that decay every tick would otherwise force a
 /// full despawn-and-rebuild of the panel every frame.
+#[derive(Component)]
+pub(crate) struct VitalsPanel;
+
 fn spawn_vitals_panel(mut commands: Commands) {
     commands
         .spawn((
@@ -9609,6 +9638,7 @@ fn spawn_vitals_panel(mut commands: Commands) {
                 ..default()
             },
             BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.82)),
+            VitalsPanel,
             crate::until_we_leave_the_lab(),
             projected::AvoidProjected,
         ))
@@ -9885,6 +9915,7 @@ impl RadioDispatchQueue {
             self.cursor = log.entries.back().map(|entry| entry.sequence);
             return;
         }
+        self.cursor = self.cursor.max(log.history_through());
         let cursor = self.cursor;
         let arrivals: Vec<RadioEntry> = log
             .entries
@@ -12467,6 +12498,43 @@ mod tests {
         log.push(RadioEntry::new(RadioChannel::Cargo, "first arrival"));
         queue.ingest(&log);
         assert_eq!(queue.pending.front().unwrap().entry.text, "first arrival");
+    }
+
+    #[test]
+    fn cult_guest_skips_historical_countdown_banners_but_presents_new_warnings() {
+        let mut queue = RadioDispatchQueue::default();
+        let mut guest = RadioLog::default();
+        queue.ingest(&guest);
+        let mut host = RadioLog::default();
+        for seconds in [60, 30] {
+            host.push(
+                RadioEntry::new(
+                    RadioChannel::Common,
+                    format!("Chapel rite: {seconds} seconds remain."),
+                )
+                .negative()
+                .urgent()
+                .station_wide(),
+            );
+        }
+        guest.replace_snapshot(host.entries.iter().cloned());
+        queue.ingest(&guest);
+        assert!(queue.pending.is_empty());
+        assert!(queue.banner.is_none());
+        host.push(
+            RadioEntry::new(RadioChannel::Common, "Chapel rite: 10 seconds remain.")
+                .negative()
+                .urgent()
+                .station_wide(),
+        );
+        guest.replace_snapshot(host.entries.iter().cloned());
+        queue.ingest(&guest);
+        queue.ingest(&guest);
+        assert_eq!(queue.pending.len(), 1);
+        assert_eq!(
+            queue.pending.front().unwrap().entry.text,
+            "Chapel rite: 10 seconds remain."
+        );
     }
 
     #[test]

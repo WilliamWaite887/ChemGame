@@ -22,6 +22,7 @@ use crate::character_animation::{
     character_animation_speed, load_character_graph, symptom_start_time, AnimationContext,
     CharacterAnimation, CharacterNodes, PresentedSymptom, ReactionSelection,
 };
+use crate::chem_data::ChemDb;
 use crate::interaction::{Focus, InteractionMode};
 use crate::lab::{self, Solid};
 use crate::net::{is_authority, AccountId, ConnectedAccount, LocalAccount};
@@ -381,7 +382,17 @@ fn despawn_leaving_chemists(
 fn expire_reconnect_grace(
     mut commands: Commands,
     time: Res<Time>,
-    mut waiting: Query<(Entity, &Transform, &mut ReconnectGrace)>,
+    mut pending: Option<ResMut<crate::world_state::PendingWorldState>>,
+    db: Option<Res<ChemDb>>,
+    mut waiting: Query<(
+        Entity,
+        &Transform,
+        &mut ReconnectGrace,
+        Option<&PlayerAccount>,
+        Option<&Body>,
+        Option<&Bloodstream>,
+        Option<&Look>,
+    )>,
     mut items: Query<
         (
             Entity,
@@ -397,7 +408,7 @@ fn expire_reconnect_grace(
         Without<ReconnectGrace>,
     >,
 ) {
-    for (chemist, transform, mut grace) in &mut waiting {
+    for (chemist, transform, mut grace, account, body, blood, look) in &mut waiting {
         grace.0.tick(time.delta());
         if !grace.0.just_finished() {
             continue;
@@ -416,6 +427,18 @@ fn expire_reconnect_grace(
                 .entity(item)
                 .remove::<crate::containers::InventorySlot>()
                 .remove::<crate::containers::HeldBy>();
+        }
+        if let (Some(pending), Some(db), Some(account), Some(body), Some(blood)) =
+            (pending.as_deref_mut(), db.as_deref(), account, body, blood)
+        {
+            pending.remember_departing_player(
+                account.0,
+                transform,
+                look.map_or(0.0, |look| look.yaw),
+                body,
+                blood,
+                db,
+            );
         }
         commands.entity(chemist).despawn();
         info!("a disconnected chemist's reconnect window expired");

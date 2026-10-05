@@ -345,7 +345,7 @@
 (
     id: "ph",
     title: "pH and buffers",
-    recap: "You adjusted, tested, and corrected the same Water sample.",
+    recap: "You measured and corrected the same Water sample with the instrument.",
     core: false,
     stages: [(
     goal: PhShift,
@@ -357,15 +357,6 @@
     article: "buffers",
     hints: ("Load the supplied Water into the ChemMaster 5000 and open its controls to read the pH.", "Select 1u and keep adding Basic Buffer until the reading reaches pH 8. Read it after each addition.", "If you are still stuck, Pause > Training help > Restart exercise restores this lesson and its supplies."),
 ), (
-    goal: PhStrip,
-    objective: "Test the adjusted sample with pH paper.",
-    next_action: "Eject the sample, hold unused pH paper in your active hand, aim at the sample, and use {apply}.",
-    explanation: "A strip gives a band; instruments give a precise reading. Neither proves the full composition.",
-    marker: "Supply bench",
-    focus: "supplies",
-    article: "buffers",
-    hints: ("Put the adjusted sample on the floor with {drop}, then pick up unused pH paper.", "Aim at the sample from nearby and press {apply}. Use a fresh strip if the one in your active hand is already used.", "If you are still stuck, Pause > Training help > Restart exercise restores this lesson and its supplies."),
-), (
     goal: PhReturn,
     objective: "Bring that sample back near pH 7.",
     next_action: "Add Acidic Buffer in 1u steps until the same sample returns near pH 7. Check the reading after each addition.",
@@ -373,7 +364,7 @@
     marker: "Use ChemMaster 5000 · {interact}",
     focus: "chemmaster5000.a",
     article: "buffers",
-    hints: ("Reload the same adjusted sample into the ChemMaster 5000 and read its current pH.", "If above 7, add 1u Acidic Buffer at a time; if below 7, use Basic Buffer. Stop near 7.", "If you are still stuck, Pause > Training help > Restart exercise restores this lesson and its supplies."),
+    hints: ("Keep the same adjusted sample in the ChemMaster 5000 and read its current pH.", "If above 7, add 1u Acidic Buffer at a time; if below 7, use Basic Buffer. Stop near 7.", "If you are still stuck, Pause > Training help > Restart exercise restores this lesson and its supplies."),
 )],
 ),
 (

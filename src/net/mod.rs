@@ -63,7 +63,7 @@ pub mod steam;
 /// Explicit revision for replicated Rust types that are not represented by
 /// the authored chemistry catalogs below. Bump it when one of those wire
 /// shapes changes incompatibly.
-const PROTOCOL_REVISION: u64 = 39;
+const PROTOCOL_REVISION: u64 = 40;
 
 /// FNV-1a is deliberately small and `const`: the protocol id is derived at
 /// compile time from every catalog whose list position crosses the wire.
@@ -1050,6 +1050,7 @@ fn register_replication(app: &mut App) {
         // alongside the Cultist work below since the same audit found it.
         .replicate::<RitualAnchor>()
         .replicate::<RitualFocus>()
+        .replicate::<crate::cult::presentation::RitualPresentation>()
         .replicate::<CultVisual>()
         .replicate::<crate::cult::aftermath::CultResidue>()
         .replicate::<CultHerald>()
@@ -2348,5 +2349,101 @@ mod tests {
         assert_eq!(MAX_REMOTE_CLIENTS, 3);
         assert_eq!(steam::LOBBY_CAPACITY, 4);
         assert_eq!(steam::MAX_REMOTE_CLIENTS, MAX_REMOTE_CLIENTS);
+    }
+    #[test]
+    fn cult_public_ritual_state_replicates_to_current_and_late_guests_and_despawns() {
+        use crate::cult::presentation::{RitualPhase, RitualPresentation};
+        let (mut server, mut client) = connected_pair();
+        let public = server
+            .world_mut()
+            .spawn((
+                Replicated,
+                Transform::default(),
+                RitualPresentation {
+                    campaign: crate::arc::CampaignId(77),
+                    phase: RitualPhase::Finale,
+                    seconds_left: 94,
+                    treated: Units::whole(7),
+                    needed: Units::whole(40),
+                },
+            ))
+            .id();
+        // The authority has secret attendance beside it; it is never registered for replication.
+        server.insert_resource(crate::cult::RiteOpen {
+            campaign: crate::arc::CampaignId(77),
+            remaining: 94.0,
+            ..default()
+        });
+        settle(&mut server, &mut client);
+        assert_eq!(
+            client
+                .world_mut()
+                .query::<&RitualPresentation>()
+                .single(client.world())
+                .unwrap()
+                .treated,
+            Units::whole(7)
+        );
+        assert!(client
+            .world()
+            .get_resource::<crate::cult::RiteOpen>()
+            .is_none());
+        server
+            .world_mut()
+            .get_mut::<RitualPresentation>(public)
+            .unwrap()
+            .treated = Units::whole(15);
+        server
+            .world_mut()
+            .get_mut::<RitualPresentation>(public)
+            .unwrap()
+            .seconds_left = 30;
+        settle(&mut server, &mut client);
+        let mut late = App::new();
+        late.add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+        ));
+        register_replication(&mut late);
+        late.add_mapped_client_message::<crate::order_intake::OpenOrderConversation>(
+            Channel::Ordered,
+        )
+        .add_mapped_client_message::<crate::order_intake::AcceptOrder>(Channel::Ordered)
+        .add_mapped_server_message::<crate::order_intake::OrderConversationOpened>(
+            Channel::Ordered,
+        );
+        late.finish();
+        server.connect_client(&mut late);
+        settle(&mut server, &mut late);
+        let current = late
+            .world_mut()
+            .query::<&RitualPresentation>()
+            .single(late.world())
+            .unwrap();
+        assert_eq!(current.treated, Units::whole(15));
+        assert_eq!(current.seconds_left, 30);
+        assert!(late
+            .world()
+            .get_resource::<crate::cult::RiteOpen>()
+            .is_none());
+        server.world_mut().despawn(public);
+        settle(&mut server, &mut client);
+        settle(&mut server, &mut late);
+        assert_eq!(
+            client
+                .world_mut()
+                .query::<&RitualPresentation>()
+                .iter(client.world())
+                .count(),
+            0
+        );
+        assert_eq!(
+            late.world_mut()
+                .query::<&RitualPresentation>()
+                .iter(late.world())
+                .count(),
+            0
+        );
     }
 }

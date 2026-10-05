@@ -8,6 +8,8 @@ use std::collections::HashMap;
 #[cfg(debug_assertions)]
 pub(crate) mod asset_tour;
 #[cfg(debug_assertions)]
+mod cult_polish;
+#[cfg(debug_assertions)]
 mod cult_tour;
 #[cfg(debug_assertions)]
 mod effect_tour;
@@ -136,7 +138,8 @@ fn hide_hud(
         (With<Node>, Without<ChildOf>, Without<CaptureTitle>),
     >,
 ) {
-    let hide = state.hide_hud || state.free_camera || state.title;
+    let hide = (state.hide_hud || state.free_camera || state.title)
+        && !std::env::args().any(|arg| arg == "--cult-polish-tour");
     let panels = state.keep_panels && !state.free_camera && !state.title;
     state.hidden.retain(|entity, _| roots.contains(*entity));
     for (entity, mut visibility, panel) in &mut roots {

@@ -155,3 +155,5 @@ tools/build_antagonist_art.py
 tools/antag_art/organic.py
 assets/3dassets/station_starter_kit/prop_labels.py
 assets/3dassets/station_starter_kit/remove_prop_labels.py
+tools/import_cult_audio.py
+tools/cult_audio_sources.json

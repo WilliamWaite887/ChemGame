@@ -4,12 +4,6 @@ use chem_sim::{ReagentId, Solution, Units};
 
 #[derive(Message, Clone)]
 pub(crate) enum ActionCommitted {
-    PaperTest {
-        actor: Entity,
-        strip: Entity,
-        sample: Entity,
-        ph: f32,
-    },
     Packaged {
         actor: Entity,
         machine: Entity,

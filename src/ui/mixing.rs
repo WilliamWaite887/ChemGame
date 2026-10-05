@@ -456,7 +456,6 @@ pub(super) fn body(
                                 ContainerKind::ChemicalCharge5,
                                 ContainerKind::ChemicalCharge10,
                                 ContainerKind::ChemicalCharge20,
-                                ContainerKind::PhPaper,
                                 ContainerKind::SmokeProjector,
                             ] {
                                 let mut option = grid.spawn(styled_button(
@@ -477,13 +476,9 @@ pub(super) fn body(
                     PanelAction::FocusPackageLabel,
                     ButtonTone::Utility,
                 ));
-                let auto = if draft.kind == ContainerKind::PhPaper {
-                    "pH paper".into()
-                } else {
-                    buffer.map_or(String::new(), |b| {
-                        crate::machines::automatic_label(&b.0, db)
-                    })
-                };
+                let auto = buffer.map_or(String::new(), |b| {
+                    crate::machines::automatic_label(&b.0, db)
+                });
                 let shown = if draft.text.is_empty() {
                     if auto.is_empty() {
                         "Move chemicals into the chamber".into()
@@ -548,13 +543,12 @@ pub(super) fn body(
                     TEXT,
                 ));
                 let valid = !locked
-                    && (draft.kind == ContainerKind::PhPaper
-                        || (amount.is_positive()
-                            && (draft.kind.charge_fuse().is_none()
-                                || buffer.is_some_and(|b| {
-                                    b.0.iter()
-                                        .any(|(r, _)| db.reagents.get(r).explosive.is_some())
-                                }))));
+                    && (amount.is_positive()
+                        && (draft.kind.charge_fuse().is_none()
+                            || buffer.is_some_and(|b| {
+                                b.0.iter()
+                                    .any(|(r, _)| db.reagents.get(r).explosive.is_some())
+                            })));
                 if valid {
                     output.spawn(styled_button(
                         "Package",

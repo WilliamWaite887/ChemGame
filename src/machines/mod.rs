@@ -2346,17 +2346,15 @@ fn handle_package(
                 | ContainerKind::ChemicalCharge5
                 | ContainerKind::ChemicalCharge10
                 | ContainerKind::ChemicalCharge20
-                | ContainerKind::PhPaper
         ) {
             continue;
         }
-        if request.kind != ContainerKind::PhPaper
-            && (buffer.0.is_empty()
-                || (request.kind.charge_fuse().is_some()
-                    && !buffer
-                        .0
-                        .iter()
-                        .any(|(r, _)| db.reagents.get(r).explosive.is_some())))
+        if buffer.0.is_empty()
+            || (request.kind.charge_fuse().is_some()
+                && !buffer
+                    .0
+                    .iter()
+                    .any(|(r, _)| db.reagents.get(r).explosive.is_some()))
         {
             continue;
         }
@@ -2370,9 +2368,7 @@ fn handle_package(
             .as_deref()
             .map(crate::labels::clean_label)
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                (request.kind != ContainerKind::PhPaper).then(|| automatic_label(&portion, &db))
-            });
+            .or_else(|| Some(automatic_label(&portion, &db)));
         let preferred = active_hands
             .get(player)
             .ok()
@@ -3326,21 +3322,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mixing_chamber_dispenses_ph_paper_without_consuming_chemicals() {
+    fn mixing_chamber_rejects_retired_ph_paper() {
         let mut app = test_app();
         let machine = app
             .world_mut()
             .spawn((Buffer(Solution::unbounded()), Transform::default()))
             .id();
-
         request_package(&mut app, machine, ContainerKind::PhPaper);
-
-        let mut containers = app.world_mut().query::<&Container>();
-        let paper = containers
-            .single(app.world())
-            .expect("one strip should be dispensed");
-        assert_eq!(paper.kind, ContainerKind::PhPaper);
-        assert!(paper.solution.is_empty());
+        assert_eq!(
+            app.world_mut()
+                .query::<&Container>()
+                .iter(app.world())
+                .count(),
+            0
+        );
     }
 
     #[test]
@@ -6220,7 +6215,6 @@ pub(crate) mod tests {
             ContainerKind::Bottle,
             ContainerKind::Pill,
             ContainerKind::Syringe,
-            ContainerKind::PhPaper,
         ] {
             let mut app = test_app();
             let (client, machine, _, _) = staged_mixer(&mut app, &[], &[]);
@@ -6558,7 +6552,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn packaging_defaults_include_every_chemical_and_paper_does_not_mask_readings() {
+    fn packaging_defaults_include_every_chemical_and_reject_retired_paper() {
         let mut app = test_app();
         let (client, machine, _, _) = staged_mixer(&mut app, &[], &[]);
         let water = reagent(&app, "water");
@@ -6594,12 +6588,7 @@ pub(crate) mod tests {
             .as_ref()
             .unwrap();
         assert!(label.contains("Water") && label.contains("Ethanol"));
-        assert!(items
-            .iter()
-            .find(|(k, _)| *k == ContainerKind::PhPaper)
-            .unwrap()
-            .1
-            .is_none());
+        assert!(items.iter().all(|(k, _)| !k.is_ph_paper()));
     }
 
     // -- Right click: the active hand's item on the other hand's -------------

@@ -114,6 +114,9 @@ pub(crate) fn clear_session_state(world: &mut World) {
     // inherit the last career's place in the story.
     reset::<crate::obsessed::ObsessedProgress>(world);
     reset::<crate::cult::CultProgress>(world);
+    reset::<crate::cult::CultIncidentsRestored>(world);
+    world.remove_resource::<crate::cult::RiteOpen>();
+    world.remove_resource::<crate::allegiance::HoldBreaker>();
     reset::<crate::allegiance::AllegianceLedger>(world);
     reset::<crate::smuggler::SmugglerProgress>(world);
     reset::<crate::saboteur::SaboteurProgress>(world);
@@ -463,5 +466,29 @@ mod tests {
         clear(&mut world);
 
         assert!(world.resource::<crate::arc::ThwartedAntags>().0.is_empty());
+    }
+    #[test]
+    fn cult_session_teardown_removes_gathering_and_hold_breaker() {
+        let mut world = dirty_world();
+        world.insert_resource(crate::cult::RiteOpen {
+            campaign: crate::arc::CampaignId(77),
+            remaining: 120.0,
+            ..default()
+        });
+        world.insert_resource(crate::allegiance::HoldBreaker {
+            faction: AntagId::Cult,
+            campaign: crate::arc::CampaignId(77),
+            treatment: chem_sim::ReagentId(0),
+            amount: chem_sim::Units::whole(10),
+        });
+        clear_session_state(&mut world);
+        assert!(world.get_resource::<crate::cult::RiteOpen>().is_none());
+        assert!(world
+            .get_resource::<crate::allegiance::HoldBreaker>()
+            .is_none());
+        assert!(world
+            .resource::<crate::cult::CultProgress>()
+            .campaign
+            .is_none());
     }
 }

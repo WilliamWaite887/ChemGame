@@ -21,7 +21,9 @@ use crate::utility_ai::{
 };
 
 const INSPECT_KIND: &str = "security.inspect_drugs";
-const MAX_INSPECTIONS: usize = 8;
+const MAX_INSPECTIONS: usize = 1;
+const ROUTINE_CHECK_COOLDOWN: f32 = 60.0;
+const INSPECTION_REACH: f32 = 1.85;
 
 #[derive(Default)]
 struct Episode {
@@ -35,6 +37,10 @@ pub(crate) struct DrugObservations {
     episodes: HashMap<Entity, Episode>,
     symptoms: HashMap<Entity, HashMap<StatusKind, f32>>,
     examined_until: HashMap<Entity, f32>,
+    routine_ready_at: f32,
+    // Keep the bottle identity separate from JobTicket::subject: subject-bearing
+    // work requires incident memory, whereas routine glassware checks do not.
+    inspection_subjects: HashMap<JobTicketId, Entity>,
 }
 
 fn visible_symptom(kind: StatusKind) -> bool {
@@ -305,6 +311,7 @@ fn publish_inspections(
     ),
     mut observations: ResMut<DrugObservations>,
     mut board: ResMut<JobBoard>,
+    mut actions: Query<&mut ai::CurrentAction>,
 ) {
     let (Some(db), Some(script), Some(areas), Some(nav)) = (db, script, areas, nav) else {
         return;
@@ -339,14 +346,29 @@ fn publish_inspections(
         .filter(|ticket| {
             ticket.deadline.is_some_and(|deadline| deadline <= now)
                 || match ticket.target {
-                    ActionTarget::Point(_) => false,
+                    ActionTarget::Point(_) => observations
+                        .inspection_subjects
+                        .get(&ticket.id)
+                        .is_none_or(|who| !live.contains(who)),
                     ActionTarget::Entity(who) => !live.contains(&who),
                 }
         })
         .map(|ticket| ticket.id)
         .collect();
     for id in canceled {
+        // Closing the ticket must also end its walk. Ordinary utility travel
+        // suspends the action timeout while moving and otherwise keeps going.
+        for mut action in &mut actions {
+            if action.key.action == UtilityActionId::PerformJob && action.key.target_key == id.0 {
+                action.finish(ActionResult::TimedOut);
+            }
+        }
         board.cancel(id);
+        observations.inspection_subjects.remove(&id);
+        observations.routine_ready_at = now + ROUTINE_CHECK_COOLDOWN;
+    }
+    if now < observations.routine_ready_at {
+        return;
     }
     for (who, point, solution) in targets {
         observations.qualify(who, illicit(&db, solution), now, script.rearm_seconds);
@@ -365,6 +387,11 @@ fn publish_inspections(
             continue;
         }
         // Publishing depends on seeing glassware/liquid, never on its secret contents.
+        // Inspect from adjacent open floor rather than inside the bottle's table.
+        let approach = nav.standable_goal(point);
+        if approach.xz().distance(point.xz()) > INSPECTION_REACH {
+            continue;
+        }
         let visible = officers.iter().any(|(member, observer, body, blood)| {
             alert(
                 member,
@@ -373,31 +400,34 @@ fn publish_inspections(
                 addictions.as_deref(),
                 addiction_script.as_deref(),
             ) && ai::can_see(observer.translation, point, &areas, &boxes, ai::SIGHT_RANGE)
-                && nav
-                    .path(observer.translation, nav.standable_goal(point))
-                    .is_some()
+                && nav.path(observer.translation, approach).is_some()
         });
         if !visible {
             continue;
         }
-        let _ = board.publish(JobTicket {
+        let published = board.publish(JobTicket {
             id: inspection_id(who),
             domain: JobDomain::Security,
             kind: INSPECT_KIND.into(),
             // The room is public knowledge once an officer reports the visible object.
-            target: ActionTarget::Entity(who),
+            target: ActionTarget::Point(approach),
             subject: None,
-            reservation: ReservationKey(format!("security.inspect.{:016x}", who.to_bits())),
+            reservation: ReservationKey(INSPECT_KIND.into()),
             reservation_capacity: 1,
             bucket: UtilityBucket::Routine,
             urgency: Normalized::new(0.55).unwrap(),
             required_capability: JobCapability::new("security.patrol"),
             created_at: now,
-            deadline: Some(now + 90.0),
+            deadline: Some(now + 15.0),
             risk: Normalized::ZERO,
-            perform_seconds: 4.0,
+            perform_seconds: 2.0,
             state: JobTicketState::Available,
         });
+        if published.is_ok() {
+            observations
+                .inspection_subjects
+                .insert(inspection_id(who), who);
+        }
     }
     // Keep hidden/stored entities' episode credit; prune only despawned entities.
 }
@@ -441,13 +471,14 @@ pub(super) fn apply_inspections(
         {
             continue;
         }
+        observations.routine_ready_at = time.elapsed_secs() + ROUTINE_CHECK_COOLDOWN;
         if result.result != ActionResult::Completed {
             if board
                 .ticket(id)
                 .is_some_and(|ticket| ticket.state == JobTicketState::Available)
             {
                 if let Some(ticket) = board.cancel(id) {
-                    if let ActionTarget::Entity(who) = ticket.target {
+                    if let Some(who) = observations.inspection_subjects.remove(&ticket.id) {
                         observations
                             .examined_until
                             .insert(who, time.elapsed_secs() + script.rearm_seconds);
@@ -459,7 +490,7 @@ pub(super) fn apply_inspections(
         let Ok(ticket) = board.take_completed(id, result.claim) else {
             continue;
         };
-        let ActionTarget::Entity(who) = ticket.target else {
+        let Some(who) = observations.inspection_subjects.remove(&ticket.id) else {
             continue;
         };
         let now = time.elapsed_secs();
@@ -486,7 +517,7 @@ pub(super) fn apply_inspections(
         let Some(point) = point else {
             continue;
         };
-        let visible = officer_at.translation.xz().distance(point.xz()) <= 1.85
+        let visible = officer_at.translation.xz().distance(point.xz()) <= INSPECTION_REACH
             && (officer_at.translation.y - point.y).abs() < 1.1
             && ai::can_see(
                 officer_at.translation,
@@ -873,6 +904,164 @@ mod tests {
     }
 
     #[test]
+    fn glassware_on_a_table_gets_an_adjacent_floor_destination() {
+        let (mut app, officer) = inspection_app();
+        let bottle = bottle(&mut app, "water");
+        // The visible room includes the table, but its occupied footprint is
+        // absent from navigable floor. Glassware sits at x=1, open aisle x>=2.
+        let mut floor = WalkableAreas::default();
+        floor.push(
+            crate::lab::Bounds {
+                min_x: 2.0,
+                max_x: 20.0,
+                min_z: -10.0,
+                max_z: 10.0,
+            },
+            Some("Service".into()),
+        );
+        app.insert_resource(crate::nav::NavGraph::build(&floor, crate::nav::NAV_RADIUS));
+        app.world_mut()
+            .get_mut::<Transform>(officer)
+            .unwrap()
+            .translation
+            .x = 3.0;
+        step(&mut app, 0.1);
+        let ticket = app
+            .world()
+            .resource::<JobBoard>()
+            .ticket(inspection_id(bottle))
+            .unwrap();
+        let ActionTarget::Point(approach) = ticket.target else {
+            panic!("expected open floor");
+        };
+        assert!(approach.x > 2.0);
+        assert!(approach.xz().distance(Vec2::new(1.0, 0.0)) <= INSPECTION_REACH);
+        app.world_mut()
+            .get_mut::<Transform>(officer)
+            .unwrap()
+            .translation
+            .x = approach.x;
+        complete(&mut app, officer, bottle);
+        assert_eq!(pressure(&app), 0);
+    }
+
+    #[test]
+    fn routine_check_does_not_recruit_a_squad_or_chain_through_every_bottle() {
+        let (mut app, officer) = inspection_app();
+        let first = bottle(&mut app, "water");
+        let second = bottle(&mut app, "water");
+        person(&mut app, "Novak", "Security", 0.0);
+        person(&mut app, "Dlamini", "Security", 0.0);
+        step(&mut app, 0.1);
+        let board = app.world().resource::<JobBoard>();
+        assert_eq!(
+            board
+                .iter()
+                .filter(|ticket| ticket.kind == INSPECT_KIND)
+                .count(),
+            1
+        );
+        let ticket = board
+            .iter()
+            .find(|ticket| ticket.kind == INSPECT_KIND)
+            .unwrap();
+        let selected = *app
+            .world()
+            .resource::<DrugObservations>()
+            .inspection_subjects
+            .get(&ticket.id)
+            .unwrap();
+        assert!(selected == first || selected == second);
+        let other = if selected == first { second } else { first };
+        assert_eq!(ticket.subject, None);
+        assert_eq!(
+            app.world()
+                .resource::<DrugObservations>()
+                .inspection_subjects
+                .get(&ticket.id),
+            Some(&selected)
+        );
+        assert!(matches!(ticket.target, ActionTarget::Point(_)));
+        complete(&mut app, officer, selected);
+        step(&mut app, 1.0);
+        assert!(app
+            .world()
+            .resource::<JobBoard>()
+            .ticket(inspection_id(other))
+            .is_none());
+        assert_eq!(pressure(&app), 0);
+        step(&mut app, ROUTINE_CHECK_COOLDOWN);
+        assert_eq!(
+            app.world()
+                .resource::<JobBoard>()
+                .iter()
+                .filter(|ticket| ticket.kind == INSPECT_KIND)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn expired_routine_walk_closes_and_cools_down_instead_of_recruiting_again() {
+        let (mut app, officer) = inspection_app();
+        let bottle = bottle(&mut app, "water");
+        step(&mut app, 0.1);
+        let id = inspection_id(bottle);
+        app.world_mut()
+            .resource_mut::<JobBoard>()
+            .claim(
+                id,
+                ai::ReservationOwner {
+                    agent: officer,
+                    action_instance: 1,
+                },
+            )
+            .unwrap();
+        app.world_mut()
+            .entity_mut(officer)
+            .insert(ai::CurrentAction {
+                key: ai::ActionKey {
+                    action: UtilityActionId::PerformJob,
+                    target_key: id.0,
+                },
+                bucket: UtilityBucket::Routine,
+                phase: ai::ActionPhase::Traveling,
+                target: None,
+                reservation: None,
+                reservation_capacity: 1,
+                elapsed: 0.0,
+                phase_elapsed: 0.0,
+                perform_for: 2.0,
+                minimum_commitment: 0.0,
+                timeout: 62.0,
+                interrupt_policy: ai::InterruptPolicy::Emergency,
+                instance: 1,
+                result: None,
+            });
+        assert!(app
+            .world()
+            .resource::<JobBoard>()
+            .ticket(inspection_id(bottle))
+            .is_some());
+        step(&mut app, 16.0);
+        let action = app.world().get::<ai::CurrentAction>(officer).unwrap();
+        assert_eq!(action.phase, ai::ActionPhase::Resolving);
+        assert_eq!(action.result, Some(ActionResult::TimedOut));
+        assert!(app
+            .world()
+            .resource::<JobBoard>()
+            .ticket(inspection_id(bottle))
+            .is_none());
+        step(&mut app, 1.0);
+        assert!(app
+            .world()
+            .resource::<JobBoard>()
+            .ticket(inspection_id(bottle))
+            .is_none());
+        assert_eq!(pressure(&app), 0);
+    }
+
+    #[test]
     fn examination_is_physical_and_publishing_does_not_reveal_contents() {
         for key in ["space_drugs", "water", "ephedrine", "empty"] {
             let (mut app, officer) = inspection_app();
@@ -892,7 +1081,7 @@ mod tests {
                     .ticket(inspection_id(bottle))
                     .unwrap()
                     .perform_seconds,
-                4.0
+                2.0
             );
             complete(&mut app, officer, bottle);
             assert_eq!(pressure(&app), if key == "space_drugs" { 5 } else { 0 });

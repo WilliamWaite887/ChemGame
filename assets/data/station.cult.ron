@@ -21,7 +21,7 @@
                 (
                     name: "Wet chalk sigil",
                     visual: WetChalkSigil,
-                    clue: "MAINT: A dark chalk mark has appeared at the primary maintenance junction. It smears into a caustic film; ordinary water only spreads it.",
+                    clue: "MAINT: A dark chalk mark has appeared at the primary maintenance junction. Its caustic-looking film resists ordinary rinsing.",
                     spot: "cult.wet_chalk_sigil",
                     treatment: "space_cleaner",
                     amount: 10,
@@ -29,7 +29,7 @@
                 (
                     name: "Whispering residue",
                     visual: WhisperingResidue,
-                    clue: "QUARANTINE: A sweet chemical residue is making the sealed room swim. Someone needs to neutralise it.",
+                    clue: "QUARANTINE: A sweet-smelling chemical residue streaks the sealed room. Someone needs to neutralise it.",
                     spot: "cult.whispering_residue",
                     treatment: "dylovene",
                     amount: 10,
@@ -62,7 +62,7 @@
                 (
                     name: "Scorched invocation",
                     visual: ScorchedInvocation,
-                    clue: "CHAPEL: The rear floor is blistering hot. The markings are burning outward through the grout toward the public nave.",
+                    clue: "CHAPEL: Old scorch marks blacken the rear floor. Dark markings follow the grout toward the public nave.",
                     spot: "cult.scorched_invocation",
                     treatment: "kelotane",
                     amount: 10,
@@ -86,7 +86,7 @@
                 (
                     name: "Airless candle",
                     visual: AirlessCandle,
-                    clue: "ATMOS/UTILITY: A candle is burning beside the life-support plant without consuming air. Every breath near it feels thin and shallow.",
+                    clue: "ATMOS/UTILITY: A pale candle burns beside the life-support plant. Its wax carries an unfamiliar stain.",
                     spot: "cult.airless_candle",
                     treatment: "inaprovaline",
                     amount: 10,
@@ -94,7 +94,7 @@
                 (
                     name: "Rift-seal scar",
                     visual: RiftSealScar,
-                    clue: "REAR MAINT: The wall is sweating pale vapour around a cut in reality. The fumes sting the lungs and won't settle.",
+                    clue: "REAR MAINT: Pale residue coats the wall around a strange cut in reality. Its edges shimmer in the light.",
                     spot: "cult.rift_seal_scar",
                     treatment: "dylovene",
                     amount: 12,

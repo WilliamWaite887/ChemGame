@@ -39,6 +39,16 @@
         (root: "sounds", extensions: ["ogg"]),
     ],
 
+    // Dedicated Cult audio stays public, but every clip must be present.
+    required_public_files: [
+        "sounds/cult/notice.ogg",
+        "sounds/cult/attack_windup.ogg",
+        "sounds/cult/ward_break.ogg",
+        "sounds/cult/seal.ogg",
+        "sounds/cult/rite_ambience.ogg",
+        "sounds/cult/finale_ambience.ogg",
+    ],
+
     // These antagonist visuals are loaded by name at runtime. Directory rules
     // above pack them, while this list makes a missing export fail the build.
     required_files: [
