@@ -8,6 +8,8 @@ use bevy::{
 };
 use chem_sim::{Bloodstream, StatusKind};
 
+mod ragdoll;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum CharacterAnimation {
@@ -471,7 +473,8 @@ impl Plugin for CharacterAnimationPlugin {
     }
 }
 
-/// A downed body, thrown about procedurally on top of the `Collapsed` clip.
+/// A downed body, simulated over the `Collapsed` clip on the floor; Medical
+/// beds retain their authored placement and restrained procedural settling.
 /// Lives on a character's `AnimationPlayer` while that clip is the main one;
 /// `update_ragdoll` adds and removes it. Presentation only, never replicated.
 ///
@@ -486,7 +489,17 @@ pub(crate) struct Ragdoll {
     limbs: Vec<Limb>,
     /// World pose for the pelvis on a bed, or `None` for the floor.
     bed: Option<Transform>,
+    physics: Option<ragdoll::PhysicsRagdoll>,
+    velocity: Vec3,
+    last_pose: Vec<(Entity, Transform)>,
+    rest_translations: Vec<(Entity, Vec3)>,
+    /// Gameplay root and its standing height. Cosmetic model wobble must
+    /// never move the deck or supply impulses to a collapsed body.
+    body: Option<(Entity, f32)>,
 }
+
+#[derive(Component, Default)]
+struct RagdollRecovery(f32);
 
 impl Ragdoll {
     /// Lays the body on a bed (see `bed_pelvis`) or back on the floor. A
@@ -496,6 +509,7 @@ impl Ragdoll {
             self.bed = bed;
             self.age = 0.0;
             self.landed = false;
+            self.physics = None;
         }
     }
 }
@@ -543,12 +557,8 @@ const FLOPPY: [(&str, f32, bool); 12] = [
 ];
 /// Seconds from upright to flat on the floor.
 const FALL_SECS: f32 = 0.45;
-/// The pelvis's rest height and its height lying down, in rig space; the rig
-/// origin stands `crew::BODY_OFFSET` above the floor.
+/// The authored pelvis rest height, in rig space.
 const STAND_PELVIS_Y: f32 = -0.13;
-const LIE_PELVIS_Y: f32 = -crate::crew::BODY_OFFSET + 0.13;
-/// How far back the pelvis lands, so the body falls rather than folds.
-const FALL_BACK: f32 = 0.35;
 const BOUNCE_HEIGHT: f32 = 0.14;
 const SPRING: f32 = 90.0;
 const DAMPING: f32 = 4.5;
@@ -560,14 +570,23 @@ pub(crate) fn update_ragdoll(
     rig: Entity,
     was: CharacterAnimation,
     now: CharacterAnimation,
+    velocity: Vec3,
+    body: Option<(Entity, f32)>,
 ) {
     use CharacterAnimation::Collapsed;
     match (was == Collapsed, now == Collapsed) {
         (false, true) => {
-            commands.entity(rig).insert(Ragdoll::default());
+            commands
+                .entity(rig)
+                .remove::<RagdollRecovery>()
+                .insert(Ragdoll {
+                    velocity,
+                    body,
+                    ..default()
+                });
         }
         (true, false) => {
-            commands.entity(rig).remove::<Ragdoll>();
+            commands.entity(rig).insert(RagdollRecovery::default());
         }
         _ => {}
     }
@@ -609,34 +628,44 @@ fn bed_pose(age: f32, rig: &Transform, bed: &Transform) -> Transform {
         )
 }
 
-/// The pelvis, `age` seconds into the fall: tipped over backwards under
-/// gravity, then bounced off the floor twice.
-fn pelvis_pose(age: f32, seed: u64) -> Transform {
-    let (tip, bounce) = fall_curve(age);
-    Transform::from_xyz(
-        noise(seed, 1) * 0.15 * tip,
-        STAND_PELVIS_Y.lerp(LIE_PELVIS_Y, tip) + bounce,
-        -FALL_BACK * tip,
-    )
-    .with_rotation(
-        Quat::from_rotation_y(noise(seed, 2) * 0.6 * tip)
-            * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2 * tip + bounce * 2.5)
-            * Quat::from_rotation_z(noise(seed, 3) * 0.35 * tip),
-    )
-}
-
 fn flop_ragdolls(
+    mut commands: Commands,
     time: Res<Time>,
-    mut dolls: Query<(Entity, &mut Ragdoll)>,
+    mut dolls: Query<(Entity, &mut Ragdoll, Option<&mut RagdollRecovery>)>,
     children: Query<&Children>,
     names: Query<&Name>,
     parents: Query<&ChildOf>,
     globals: Query<&GlobalTransform>,
+    solids: Query<(&GlobalTransform, &crate::lab::Solid)>,
+    areas: Option<Res<crate::lab::WalkableAreas>>,
     mut transforms: Query<&mut Transform>,
 ) {
     // A hitch must not blow the springs up.
     let dt = time.delta_secs().min(1.0 / 30.0);
-    for (rig, mut doll) in &mut dolls {
+    for (rig, mut doll, recovery) in &mut dolls {
+        if let Some(mut recovery) = recovery {
+            recovery.0 += time.delta_secs();
+            let weight = (recovery.0 / 0.5).clamp(0.0, 1.0);
+            let weight = weight * weight * (3.0 - 2.0 * weight);
+            for &(bone, from) in &doll.last_pose {
+                if let Ok(mut at) = transforms.get_mut(bone) {
+                    // Most clips only key rotation. Restore the original
+                    // joint offsets instead of preserving solver corrections.
+                    let target = doll
+                        .rest_translations
+                        .iter()
+                        .find(|(entity, _)| *entity == bone)
+                        .map(|(_, translation)| *translation)
+                        .unwrap_or(at.translation);
+                    at.translation = from.translation.lerp(target, weight);
+                    at.rotation = from.rotation.slerp(at.rotation, weight);
+                }
+            }
+            if recovery.0 >= 0.5 {
+                commands.entity(rig).remove::<(Ragdoll, RagdollRecovery)>();
+            }
+            continue;
+        }
         let seed = rig.to_bits();
         if doll.pelvis.is_none() {
             for bone in children.iter_descendants(rig) {
@@ -679,10 +708,69 @@ fn flop_ragdolls(
             .get(pelvis)
             .and_then(|parent| globals.get(parent.parent()))
             .map(GlobalTransform::compute_transform);
-        let pose = match (&doll.bed, rig_world) {
-            (Some(bed), Ok(rig_world)) => bed_pose(age, &rig_world, bed),
-            _ => pelvis_pose(age, seed),
+        if doll.bed.is_none() {
+            let body = doll.body.and_then(|(entity, height)| {
+                transforms
+                    .get(entity)
+                    .ok()
+                    .map(|at| (at.translation, at.translation.y - height))
+            });
+            if doll.physics.is_none() {
+                doll.physics = ragdoll::PhysicsRagdoll::capture(
+                    rig,
+                    seed,
+                    doll.velocity,
+                    &children,
+                    &names,
+                    &parents,
+                    &globals,
+                );
+                if let Some(physics) = &doll.physics {
+                    doll.rest_translations = physics.rest_translations();
+                }
+                if let (Some(physics), Some((position, floor))) = (&mut doll.physics, body) {
+                    physics.anchor_to_body(position, floor);
+                }
+            }
+            if let (Some(physics), Ok(root)) = (&mut doll.physics, &rig_world) {
+                // Cull to the body's immediate neighborhood, retaining the
+                // game's axis-aligned Solid contract (extents are world units).
+                let obstacles: Vec<_> = solids
+                    .iter()
+                    .filter_map(|(at, solid)| {
+                        let center = at.translation();
+                        let nearest = root
+                            .translation
+                            .clamp(center - solid.half_extents, center + solid.half_extents);
+                        (nearest.distance_squared(root.translation) < 9.0).then_some(
+                            ragdoll::Obstacle {
+                                min: center - solid.half_extents,
+                                max: center + solid.half_extents,
+                            },
+                        )
+                    })
+                    .collect();
+                physics.advance(
+                    time.delta_secs(),
+                    body.map_or(root.translation, |(position, _)| position),
+                    &obstacles,
+                    areas.as_deref(),
+                );
+                physics.apply(&parents, &mut transforms);
+                doll.last_pose = children
+                    .iter_descendants(rig)
+                    .filter_map(|bone| transforms.get(bone).ok().map(|at| (bone, *at)))
+                    .collect();
+                continue;
+            }
+            // Bones may still be loading; retry capture next frame rather
+            // than starting the solver from a procedurally flattened body.
+            continue;
+        }
+        let (Some(bed), Ok(rig_world)) = (&doll.bed, rig_world) else {
+            continue;
         };
+        let pose = bed_pose(age, &rig_world, bed);
         if let Ok(mut at) = transforms.get_mut(pelvis) {
             *at = pose.with_scale(at.scale);
         }
@@ -708,6 +796,10 @@ fn flop_ragdolls(
                 at.rotation * flop
             };
         }
+        doll.last_pose = children
+            .iter_descendants(rig)
+            .filter_map(|bone| transforms.get(bone).ok().map(|at| (bone, *at)))
+            .collect();
     }
 }
 
@@ -1166,17 +1258,8 @@ mod tests {
     }
 
     #[test]
-    fn a_ragdoll_ends_on_its_back_on_the_floor() {
+    fn a_patient_lies_on_the_mattress_facing_the_pillow() {
         let seed = 12345;
-        let standing = pelvis_pose(0.0, seed);
-        assert_eq!(standing.translation.y, STAND_PELVIS_Y);
-        let settled = pelvis_pose(5.0, seed);
-        assert!((settled.translation.y - LIE_PELVIS_Y).abs() < 0.01);
-        // Spine along the floor, chest to the ceiling: the rig faces +Z.
-        let spine = settled.rotation * Vec3::Y;
-        let front = settled.rotation * Vec3::Z;
-        assert!(spine.y.abs() < 0.4 && spine.z < -0.7, "spine {spine}");
-        assert!(front.y > 0.7, "face up: {front}");
         assert!(noise(seed, 1) != noise(seed, 2));
 
         // In bed: on the mattress, spine toward the pillow, face up, however

@@ -392,6 +392,7 @@ fn drive_test_subject_animation(
     bloods: Query<(&Bloodstream, Option<&crate::body::Body>)>,
     locomotion_previews: Query<(), With<LocomotionPreview>>,
     mut players: Query<(
+        Entity,
         &mut AnimationPlayer,
         &mut AnimationTransitions,
         &mut TestSubjectAnimationPlayer,
@@ -400,7 +401,7 @@ fn drive_test_subject_animation(
     let Some(assets) = assets else {
         return;
     };
-    for (mut player, mut transitions, mut controller) in &mut players {
+    for (rig, mut player, mut transitions, mut controller) in &mut players {
         let Ok((blood, body)) = bloods.get(controller.subject) else {
             continue;
         };
@@ -435,6 +436,14 @@ fn drive_test_subject_animation(
             commands
                 .entity(controller.subject)
                 .insert(PresentedSymptom(desired.authored_symptom()));
+            crate::character_animation::update_ragdoll(
+                &mut commands,
+                rig,
+                controller.current,
+                desired,
+                Vec3::ZERO,
+                Some((controller.subject, SUBJECT_POSITION.y)),
+            );
             controller.current = desired;
         } else if let Some(active) = player.animation_mut(node) {
             active.set_speed(speed);

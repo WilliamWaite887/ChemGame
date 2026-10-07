@@ -565,6 +565,7 @@ struct ChemistAnimationController {
     current: CharacterAnimation,
     reaction: ReactionSelection,
     last_position: Option<Vec3>,
+    last_velocity: Vec3,
     motion_hold: f32,
 }
 
@@ -723,6 +724,7 @@ fn attach_chemist_animation(
                 current: initial,
                 reaction: ReactionSelection::default(),
                 last_position: None,
+                last_velocity: Vec3::ZERO,
                 motion_hold: 0.0,
             },
         ));
@@ -762,7 +764,18 @@ fn drive_chemist_animation(
         // MoveIntent belongs to the authority. Remote observers still see the
         // gait through replicated displacement, held between network updates.
         controller.motion_hold = (controller.motion_hold - time.delta_secs()).max(0.0);
+        let mut fall_velocity = controller.last_velocity;
         if let Ok(at) = transforms.get(controller.chemist) {
+            if let Some(old) = controller.last_position {
+                let displacement = at.translation - old;
+                if displacement.length_squared() > 0.000004 {
+                    fall_velocity = displacement / time.delta_secs().max(1.0 / 120.0);
+                    controller.last_velocity = fall_velocity;
+                } else if controller.motion_hold <= 0.0 {
+                    fall_velocity = Vec3::ZERO;
+                    controller.last_velocity = Vec3::ZERO;
+                }
+            }
             if controller
                 .last_position
                 .is_some_and(|old| old.distance_squared(at.translation) > 0.000004)
@@ -815,6 +828,8 @@ fn drive_chemist_animation(
                 rig,
                 controller.current,
                 desired,
+                fall_velocity,
+                Some((controller.chemist, EYE_HEIGHT)),
             );
             controller.current = desired;
         } else if let Some(active) = player.animation_mut(node) {
@@ -1715,6 +1730,7 @@ mod tests {
                     current: CharacterAnimation::Idle,
                     reaction: ReactionSelection::default(),
                     last_position: None,
+                    last_velocity: Vec3::ZERO,
                     motion_hold: 0.0,
                 },
             ))
