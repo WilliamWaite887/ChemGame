@@ -689,12 +689,19 @@ fn gait_offset(blood: &ChemBloodstream, t: f32, authored: Option<StatusKind>) ->
 /// tinting never drifts frame over frame the way blending onto the *current*
 /// material colour would.
 fn status_tint(base: Color, blood: &ChemBloodstream) -> Color {
+    status_tint_with_mutation(base, blood, true)
+}
+
+fn status_tint_with_mutation(base: Color, blood: &ChemBloodstream, global_mutation: bool) -> Color {
     let base = base.to_srgba();
     let (mut r, mut g, mut b) = (base.red, base.green, base.blue);
 
     // A stable palette gives every status a third-person identity. Blend in
     // enum order so the result is deterministic across peers and replays.
     for (kind, state) in blood.active_statuses() {
+        if kind == StatusKind::Mutating && !global_mutation {
+            continue;
+        }
         let target = status_color(kind).to_srgba();
         let amount = (0.10 * state.intensity.max(0.0)).clamp(0.0, 0.42);
         r += (target.red - r) * amount;
@@ -801,6 +808,15 @@ fn apply_part_tint(
     blood: &chem_sim::Bloodstream,
 ) {
     let tint = status_tint(base_color, blood);
+    apply_surface_tint(materials, handle, tint, base_alpha_mode);
+}
+
+fn apply_surface_tint(
+    materials: &mut Assets<StandardMaterial>,
+    handle: &Handle<StandardMaterial>,
+    tint: Color,
+    base_alpha_mode: &AlphaMode,
+) {
     let alpha_mode = if tint.to_srgba().alpha < 0.999 {
         AlphaMode::Blend
     } else {
@@ -842,19 +858,22 @@ fn animate_crew_body(
             part.rest_rotation,
             offset,
             roll,
-            body_scale(&blood.0, t),
+            if part.prototype {
+                Vec3::ONE
+            } else {
+                body_scale(&blood.0, t)
+            },
         );
     }
     for (surface, material) in &surfaces {
         let Ok((blood, _)) = bloods.get(surface.crew) else {
             continue;
         };
-        apply_part_tint(
+        apply_surface_tint(
             &mut materials,
             &material.0,
-            surface.base_color,
+            status_tint_with_mutation(surface.base_color, &blood.0, !surface.prototype),
             &surface.base_alpha_mode,
-            &blood.0,
         );
     }
 }
@@ -911,10 +930,20 @@ fn animate_test_subject(
 
 #[cfg(test)]
 mod tests {
-    //! The camera/material systems need a real window and are exercised by
-    //! playtesting, per the plan. What is worth pinning headlessly is the
-    //! pure arithmetic: a status should move and tint something, and nothing
-    //! should when there is nothing to react to.
+    #[test]
+    fn npc_mutation_uses_local_colors_while_preserving_other_status_tints() {
+        let mut blood = chem_sim::Bloodstream::default();
+        blood.add_status(chem_sim::StatusKind::Mutating, 10.0, 3.0);
+        let base = bevy::prelude::Color::srgb(0.67, 0.58, 0.86);
+        assert_eq!(super::status_tint_with_mutation(base, &blood, false), base);
+        assert_ne!(super::status_tint(base, &blood), base);
+        blood.add_status(chem_sim::StatusKind::Sedated, 10.0, 1.0);
+        assert_ne!(super::status_tint_with_mutation(base, &blood, false), base);
+    }
+    // The camera/material systems need a real window and are exercised by
+    // playtesting, per the plan. What is worth pinning headlessly is the
+    // pure arithmetic: a status should move and tint something, and nothing
+    // should when there is nothing to react to.
 
     use super::*;
     use chem_sim::Bloodstream as ChemBloodstream;

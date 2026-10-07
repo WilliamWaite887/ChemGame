@@ -29,10 +29,14 @@ use crate::saves::SaveSlot;
 use crate::social::{EvidenceItem, ParcelPayload, SocialParcel};
 use crate::AppState;
 
-const WORLD_FORMAT_VERSION: u32 = 9;
+const WORLD_FORMAT_VERSION: u32 = 10;
 const AUTOSAVE_SECONDS: f32 = 2.0;
 
 pub struct WorldStatePlugin;
+
+/// Appearance assignment waits for a saved NPC identity to be restored.
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RestorePhysicalWorld;
 
 /// Ordering shared with default entity spawners on `OnEnter(Playing)`.
 ///
@@ -65,7 +69,9 @@ impl Plugin for WorldStatePlugin {
                     restore_lobby_players,
                     restore_placed_items,
                     restore_accepted_orders,
-                    restore_physical_world.after(crate::crew::start_crew_at_their_department),
+                    restore_physical_world
+                        .in_set(RestorePhysicalWorld)
+                        .after(crate::crew::start_crew_at_their_department),
                 )
                     .chain()
                     .run_if(in_state(AppState::Playing))
@@ -176,6 +182,8 @@ struct WorldSave {
     #[serde(default)]
     crew: Vec<CrewSave>,
     #[serde(default)]
+    appearances: HashMap<String, crate::crew::CrewAppearance>,
+    #[serde(default)]
     machines: Vec<MachineSave>,
 }
 
@@ -214,6 +222,8 @@ impl PhysicalSave {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct CrewSave {
     name: String,
+    #[serde(default)]
+    appearance: Option<crate::crew::CrewAppearance>,
     transform: TransformSave,
     physical: Option<PhysicalSave>,
     route: Option<crate::crew::CrewRouteSave>,
@@ -537,6 +547,7 @@ fn load_world(mut commands: Commands, slot: Option<Res<SaveSlot>>) {
     commands.insert_resource(WrittenWorldState::default());
     commands.insert_resource(WorldAutosaveClock::default());
     commands.insert_resource(crate::security_case::SecurityCaseState::default());
+    commands.insert_resource(crate::crew::appearance::AppearanceRoster::default());
     let Some(slot) = slot else {
         commands.insert_resource(PendingWorldState::default());
         return;
@@ -561,6 +572,14 @@ fn load_world(mut commands: Commands, slot: Option<Res<SaveSlot>>) {
                 return;
             }
             save.remove_retired_items();
+            for crew in &save.crew {
+                if let Some(appearance) = crew.appearance {
+                    save.appearances
+                        .entry(crew.name.clone())
+                        .or_insert(appearance);
+                }
+            }
+            commands.insert_resource(crate::crew::appearance::AppearanceRoster(save.appearances));
             commands.insert_resource(save.security);
             commands.insert_resource(PendingWorldState {
                 loaded_from_disk: true,
@@ -698,6 +717,9 @@ fn restore_physical_world(
             return true;
         };
         *transform = saved.transform.into_transform();
+        if let Some(appearance) = saved.appearance {
+            commands.entity(entity).insert(appearance);
+        }
         if let Some(route) = &saved.route {
             commands
                 .entity(entity)
@@ -1070,6 +1092,7 @@ type ItemQuery<'w, 's> = Query<
 
 #[derive(SystemParam)]
 struct SnapshotSource<'w, 's> {
+    appearances: Option<Res<'w, crate::crew::appearance::AppearanceRoster>>,
     players: PlayerQuery<'w, 's>,
     items: ItemQuery<'w, 's>,
     slot_c: Query<'w, 's, &'static InSlotC>,
@@ -1122,6 +1145,7 @@ struct SnapshotSource<'w, 's> {
             &'static crate::crew::CrewMember,
             &'static Transform,
             Option<&'static crate::crew::CrewRoute>,
+            Option<&'static crate::crew::CrewAppearance>,
         ),
     >,
     accepted: Query<
@@ -1384,6 +1408,18 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
 
     WorldSave {
         version: WORLD_FORMAT_VERSION,
+        appearances: {
+            let mut appearances = source
+                .appearances
+                .as_ref()
+                .map_or_else(HashMap::new, |roster| roster.0.clone());
+            for (_, member, _, _, appearance) in &source.crew {
+                if let Some(appearance) = appearance {
+                    appearances.insert(member.name.clone(), *appearance);
+                }
+            }
+            appearances
+        },
         players,
         placed,
         security: source.security.as_deref().cloned().unwrap_or_default(),
@@ -1391,8 +1427,9 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
         crew: source
             .crew
             .iter()
-            .map(|(entity, member, transform, route)| CrewSave {
+            .map(|(entity, member, transform, route, appearance)| CrewSave {
                 name: member.name.clone(),
+                appearance: appearance.copied(),
                 route: route.map(|r| r.save()),
                 at_counter: source.at_counter.get(entity).ok().map(|counter| counter.0),
                 transform: TransformSave::from_transform(transform),
@@ -1514,6 +1551,14 @@ mod tests {
         let _ = blood.0.stomach.add(db.reagent("water"), Units::whole(3));
         blood.0.add_status(chem_sim::StatusKind::Sedated, 18.0, 1.5);
         let account = AccountId::from_bytes([3; 16]);
+        let appearance = crate::crew::CrewAppearance {
+            species: crate::crew::appearance::CrewSpecies::HumanFeminine,
+            hair_style: 3,
+            hair_color: 2,
+            skin_tone: 1,
+            mutation_seed: 12345,
+            ..default()
+        };
         world.spawn((
             PlayerAccount(account),
             Chemist {
@@ -1529,6 +1574,7 @@ mod tests {
                 name: "Saved crew".into(),
                 role: "Medical".into(),
             },
+            appearance,
             Transform::from_xyz(10.0, 0.93, 12.0),
             body,
             blood.clone(),
@@ -1552,6 +1598,7 @@ mod tests {
         let save = world.resource::<CachedWorldState>().0.as_ref().unwrap();
         let decoded: WorldSave =
             ron::from_str(&ron::ser::to_string_pretty(save, default()).unwrap()).unwrap();
+        assert_eq!(decoded.appearances.get("Saved crew"), Some(&appearance));
         let mut restored = World::new();
         restored.insert_resource(db);
         restored.insert_resource(PendingWorldState {
@@ -1605,6 +1652,10 @@ mod tests {
             .get::<crate::crew::NeedsDepartmentPlacement>(crew)
             .is_none());
         assert_eq!(restored.get::<crate::body::Bloodstream>(crew), Some(&blood));
+        assert_eq!(
+            restored.get::<crate::crew::CrewAppearance>(crew),
+            Some(&appearance)
+        );
         assert_eq!(
             restored.get::<crate::machines::Buffer>(machine).unwrap().0,
             solution

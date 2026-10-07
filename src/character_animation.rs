@@ -838,6 +838,13 @@ fn named_clip(
     animation: CharacterAnimation,
     sources: &[Option<&Gltf>; 3],
 ) -> (Handle<AnimationClip>, bool) {
+    // NPC exports bake these same actions against each species' rest joints.
+    // Prefer those retargeted clips; players and legacy Cult keep their sources.
+    if let Some(gltf) = sources[0].filter(|gltf| gltf.named_nodes.contains_key("NpcForm0")) {
+        if let Some(clip) = gltf.named_animations.get(animation.name()) {
+            return (clip.clone(), false);
+        }
+    }
     if let Some(clip) =
         sources[animation.source()].and_then(|gltf| gltf.named_animations.get(animation.name()))
     {
@@ -852,6 +859,14 @@ fn named_clip(
 }
 
 fn mild_clip(animation: CharacterAnimation, sources: &[Option<&Gltf>; 3]) -> Handle<AnimationClip> {
+    if let Some(gltf) = sources[0].filter(|gltf| gltf.named_nodes.contains_key("NpcForm0")) {
+        if let Some(clip) = gltf
+            .named_animations
+            .get(format!("{}Mild", animation.name()).as_str())
+        {
+            return clip.clone();
+        }
+    }
     if animation.authored_symptom().is_some() {
         if let Some(clip) = sources[2].and_then(|gltf| {
             gltf.named_animations

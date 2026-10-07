@@ -1260,6 +1260,11 @@ fn slip_bodies_in_puddles(
         transform.translation = crate::player::resolve_forced_body_position(
             position,
             slide,
+            if chemist {
+                crate::player::EYE_HEIGHT
+            } else {
+                crate::crew::BODY_OFFSET
+            },
             solids.iter(),
             areas.as_deref(),
         );
@@ -2598,15 +2603,28 @@ mod tests {
             ))
             .id();
         let beaker = app.world_mut().spawn(crate::containers::HeldBy(body)).id();
-        app.insert_resource(db).init_resource::<Time>().add_systems(
-            Update,
-            (
-                initialize_puddle_profile,
-                slip_bodies_in_puddles,
-                crate::body::drop_items_when_knocked_down,
-            )
-                .chain(),
+        let mut areas = crate::lab::WalkableAreas::default();
+        areas.push(
+            crate::lab::Bounds {
+                min_x: -10.0,
+                max_x: 10.0,
+                min_z: -10.0,
+                max_z: 10.0,
+            },
+            None,
         );
+        app.insert_resource(areas)
+            .insert_resource(db)
+            .init_resource::<Time>()
+            .add_systems(
+                Update,
+                (
+                    initialize_puddle_profile,
+                    slip_bodies_in_puddles,
+                    crate::body::drop_items_when_knocked_down,
+                )
+                    .chain(),
+            );
         app.world_mut()
             .resource_mut::<Time>()
             .advance_by(Duration::from_secs(10));
@@ -2630,6 +2648,12 @@ mod tests {
             .world()
             .get::<crate::containers::HeldBy>(beaker)
             .is_none();
+        assert!(
+            (app.world().get::<Transform>(body).unwrap().translation.y - crate::crew::BODY_OFFSET)
+                .abs()
+                < 0.001,
+            "a floor slide must not raise an NPC to player eye height"
+        );
         (down, dropped)
     }
 

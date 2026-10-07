@@ -4,6 +4,7 @@
 //! such as the counter or a department, and navigation supplies safe doorway
 //! and corridor waypoints.
 
+pub(crate) mod appearance;
 pub(crate) mod fluff;
 
 use std::collections::HashSet;
@@ -61,6 +62,7 @@ pub struct CrewPlugin;
 impl Plugin for CrewPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Departments>()
+            .init_resource::<appearance::AppearanceRoster>()
             .init_resource::<CrewPosts>()
             .add_message::<ErrandResolved>()
             // Owned by `utility_ai::reports`; read here to announce a
@@ -136,6 +138,7 @@ impl Plugin for CrewPlugin {
                         dress_crew,
                         redress_vested.after(dress_crew),
                         configure_crew_faces.after(dress_crew),
+                        appearance::configure_models.after(dress_crew),
                         tag_crew_surfaces.after(dress_crew),
                         attach_crew_animation.after(dress_crew),
                         drive_crew_animation
@@ -143,7 +146,9 @@ impl Plugin for CrewPlugin {
                             .after(crate::stagecraft::PresentActions),
                     )
                         .after(assign_crew_appearances),
-                    assign_crew_appearances.run_if(is_authority),
+                    assign_crew_appearances
+                        .after(crate::world_state::RestorePhysicalWorld)
+                        .run_if(is_authority),
                 )
                     .run_if(in_state(AppState::Playing)),
             );
@@ -454,12 +459,22 @@ pub struct CrewMember {
     pub role: String,
 }
 
-/// Replicated once-per-spawn appearance identity. Keeping the random choice
+/// Replicated appearance identity, retained by name within a save. Keeping the choice
 /// beside the NPC means every peer sees the same face and later presentation
 /// rebuilds cannot silently reroll it.
-#[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrewAppearance {
     pub face_variant: u8,
+    #[serde(default)]
+    pub species: appearance::CrewSpecies,
+    #[serde(default)]
+    pub hair_style: u8,
+    #[serde(default)]
+    pub hair_color: u8,
+    #[serde(default)]
+    pub skin_tone: u8,
+    #[serde(default)]
+    pub mutation_seed: u32,
 }
 
 /// Where a crew member is in their visit.
@@ -727,30 +742,20 @@ fn spawn_z() -> f32 {
     crate::lab::ROOMS[crate::lab::LOBBY].max_z + 2.5
 }
 
-/// Department and Cult campaign variants share one geometry/rig/animation
-/// contract; only authored palette and small role accessories differ.
+/// NPC species and the existing Cult outfits share the animation contract.
 #[derive(Resource)]
 pub struct CrewAssets {
-    models: [CrewModelAsset; 9],
+    models: Vec<CrewModelAsset>,
 }
 
 impl CrewAssets {
-    fn theme_for(role: &str) -> usize {
-        match role {
-            "Medical" => 0,
-            "Security" => 1,
-            "Engineering" => 2,
-            "Cargo" => 3,
-            _ => 4,
-        }
-    }
-
     fn model_for(
         &self,
-        role: &str,
+        _role: &str,
         herald: bool,
         cultist: Option<&crate::cult::Cultist>,
         vested: Option<&crate::allegiance::Vested>,
+        appearance: &CrewAppearance,
     ) -> (usize, &CrewModelAsset) {
         use crate::allegiance::Rung;
         let theme = if herald {
@@ -769,7 +774,7 @@ impl CrewAssets {
                 Rung::Bound => 8,
             }
         } else {
-            Self::theme_for(role)
+            9 + appearance.species as usize
         };
         (theme, &self.models[theme])
     }
@@ -801,7 +806,7 @@ fn load_crew_assets(
     mut animation_graphs: ResMut<Assets<AnimationGraph>>,
 ) {
     let assets = CrewAssets {
-        models: [
+        models: vec![
             load_crew_model(
                 &mut commands,
                 "3dassets/glb/first_char_medical.glb",
@@ -856,6 +861,42 @@ fn load_crew_assets(
                 &asset_server,
                 &mut animation_graphs,
             ),
+            load_crew_model(
+                &mut commands,
+                "3dassets/glb/npc_crew_human_masculine.glb",
+                &asset_server,
+                &mut animation_graphs,
+            ),
+            load_crew_model(
+                &mut commands,
+                "3dassets/glb/npc_crew_human_feminine.glb",
+                &asset_server,
+                &mut animation_graphs,
+            ),
+            load_crew_model(
+                &mut commands,
+                "3dassets/glb/npc_crew_brine.glb",
+                &asset_server,
+                &mut animation_graphs,
+            ),
+            load_crew_model(
+                &mut commands,
+                "3dassets/glb/npc_crew_veil.glb",
+                &asset_server,
+                &mut animation_graphs,
+            ),
+            load_crew_model(
+                &mut commands,
+                "3dassets/glb/npc_crew_cairn.glb",
+                &asset_server,
+                &mut animation_graphs,
+            ),
+            load_crew_model(
+                &mut commands,
+                "3dassets/glb/npc_crew_loop.glb",
+                &asset_server,
+                &mut animation_graphs,
+            ),
         ],
     };
     commands.insert_resource(assets);
@@ -876,6 +917,8 @@ pub(crate) struct CrewBody {
     pub(crate) rest: Vec3,
     pub(crate) rest_rotation: Quat,
     pub(crate) face_variant: u8,
+    pub(crate) appearance: CrewAppearance,
+    pub(crate) prototype: bool,
     theme: usize,
 }
 
@@ -883,6 +926,7 @@ pub(crate) struct CrewBody {
 #[derive(Component)]
 pub(crate) struct CrewSurface {
     pub(crate) crew: Entity,
+    pub(crate) prototype: bool,
     pub(crate) base_color: Color,
     pub(crate) base_alpha_mode: AlphaMode,
 }
@@ -948,12 +992,20 @@ pub fn spawn_crew_member(commands: &mut Commands, def: &CrewDef, lane: f32) -> E
 /// interaction raycast depend on; a child can be animated freely.
 fn assign_crew_appearances(
     mut commands: Commands,
-    crew: Query<Entity, (Added<CrewMember>, Without<CrewAppearance>)>,
+    crew: Query<(Entity, &CrewMember), (Added<CrewMember>, Without<CrewAppearance>)>,
+    roster: Option<ResMut<appearance::AppearanceRoster>>,
 ) {
-    for entity in &crew {
-        commands.entity(entity).insert(CrewAppearance {
-            face_variant: rand::random_range(0..3),
-        });
+    let mut roster = roster;
+    for (entity, member) in &crew {
+        let appearance = if let Some(roster) = roster.as_mut() {
+            *roster
+                .0
+                .entry(member.name.clone())
+                .or_insert_with(CrewAppearance::random)
+        } else {
+            CrewAppearance::random()
+        };
+        commands.entity(entity).insert(appearance);
     }
 }
 
@@ -969,20 +1021,27 @@ fn dress_crew(
             Option<&crate::cult::Cultist>,
             Option<&crate::allegiance::Vested>,
         ),
-        Added<CrewAppearance>,
+        Changed<CrewAppearance>,
     >,
+    children: Query<&Children>,
+    visuals: Query<&CrewBody>,
 ) {
     let Some(assets) = assets else {
         return;
     };
 
     for (entity, member, appearance, herald, cultist, vested) in &crew {
+        if let Ok(children) = children.get(entity) {
+            for child in children.iter().filter(|child| visuals.contains(*child)) {
+                commands.entity(child).despawn();
+            }
+        }
         // A replicated crew member arrives without `Visibility` — presentation
         // is not on the wire — and a parent with none cannot propagate it to
         // the children below. Mirrors `player::dress_chemists`'s identical fix.
         commands.entity(entity).insert_if_new(Visibility::default());
 
-        let (theme, model) = assets.model_for(&member.role, herald, cultist, vested);
+        let (theme, model) = assets.model_for(&member.role, herald, cultist, vested, appearance);
         spawn_crew_body(&mut commands, entity, member, appearance, theme, model);
     }
 }
@@ -1000,12 +1059,18 @@ fn spawn_crew_body(
         Name::new(format!("{} department character", member.role)),
         WorldAssetRoot(model.scene.clone()),
         Transform::from_translation(body_rest),
-        Visibility::default(),
+        if theme >= 9 {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        },
         CrewBody {
             crew: entity,
             rest: body_rest,
             rest_rotation: Quat::IDENTITY,
             face_variant: appearance.face_variant.min(2),
+            appearance: *appearance,
+            prototype: theme >= 9,
             theme,
         },
         ChildOf(entity),
@@ -1043,7 +1108,7 @@ fn redress_vested(
         let Ok((member, appearance, herald, cultist, vested, children)) = crew.get(entity) else {
             continue;
         };
-        let (theme, model) = assets.model_for(&member.role, herald, cultist, vested);
+        let (theme, model) = assets.model_for(&member.role, herald, cultist, vested, appearance);
         let Some(old) = children
             .iter()
             .find(|child| bodies.get(*child).is_ok_and(|body| body.theme != theme))
@@ -1359,28 +1424,41 @@ fn tag_crew_surfaces(
     mut commands: Commands,
     mut materials: ResMut<Assets<StandardMaterial>>,
     meshes: Query<
-        (Entity, &MeshMaterial3d<StandardMaterial>),
+        (Entity, &MeshMaterial3d<StandardMaterial>, Option<&Name>),
         (With<Mesh3d>, Without<CrewSurface>),
     >,
     parents: Query<&ChildOf>,
     visuals: Query<&CrewBody>,
+    members: Query<&CrewMember>,
 ) {
-    for (entity, material) in &meshes {
+    for (entity, material, name) in &meshes {
         let Some(visual_entity) = crew_visual_ancestor(entity, &parents, &visuals) else {
             continue;
         };
         let Ok(visual) = visuals.get(visual_entity) else {
             continue;
         };
-        let Some(source) = materials.get(&material.0).cloned() else {
+        let Some(mut source) = materials.get(&material.0).cloned() else {
             continue;
         };
+        if visual.prototype {
+            let role = members
+                .get(visual.crew)
+                .map_or("Service", |member| member.role.as_str());
+            source.base_color = appearance::part_color(
+                name.map_or("", |name| name.as_str()),
+                role,
+                &visual.appearance,
+                source.base_color,
+            );
+        }
         let base_color = source.base_color;
         let base_alpha_mode = source.alpha_mode;
         commands.entity(entity).insert((
             MeshMaterial3d(materials.add(source)),
             CrewSurface {
                 crew: visual.crew,
+                prototype: visual.prototype,
                 base_color,
                 base_alpha_mode,
             },

@@ -205,6 +205,7 @@ fn seed(world: &mut World, patrol: Entity, point: Vec3) -> Option<Fixture> {
             crate::crew::CrewRoute::standing(),
             crate::crew::CrewAppearance {
                 face_variant: i as u8,
+                ..default()
             },
             crate::body::Body(vitals),
             crate::body::Bloodstream(blood),

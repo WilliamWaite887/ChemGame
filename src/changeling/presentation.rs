@@ -49,16 +49,31 @@ pub(super) fn dress(
     mut commands: Commands,
     assets: Option<Res<Visuals>>,
     forms: Query<(Entity, &ChangelingForm)>,
-    limbs: Query<&Limb>,
+    limbs: Query<(Entity, &Limb)>,
     tissue: Query<(Entity, &ChangelingTissue)>,
     children: Query<&Children>,
     mut models: Query<(&mut TissueModel, &mut WorldAssetRoot)>,
+    crew_bodies: Query<&crate::crew::CrewBody>,
     cases: Query<Entity, (With<ContainmentCase>, Without<ItemDressed>)>,
     scraps: Query<Entity, (With<TissueScrap>, Without<ItemDressed>)>,
 ) {
     let Some(assets) = assets else { return };
     for (owner, form) in &forms {
-        if !(form.changing || form.revealed) || limbs.iter().any(|limb| limb.owner == owner) {
+        // The new species body already contains its animated striking limb.
+        // Retain the socket-driven legacy limb for players and older outfits.
+        if children.get(owner).is_ok_and(|children| {
+            children
+                .iter()
+                .any(|child| crew_bodies.get(child).is_ok_and(|body| body.prototype))
+        }) {
+            for (entity, limb) in &limbs {
+                if limb.owner == owner {
+                    commands.entity(entity).despawn();
+                }
+            }
+            continue;
+        }
+        if !(form.changing || form.revealed) || limbs.iter().any(|(_, limb)| limb.owner == owner) {
             continue;
         }
         commands.spawn((

@@ -1238,8 +1238,12 @@ pub(crate) fn follow_chemist(
 /// current vertical body span participate. That keeps door headers harmless
 /// and separates the ground floor from underfloor tunnel structure.
 fn push_out(position: Vec3, center: Vec3, half_extents: Vec3) -> Vec3 {
-    let body_min_y = position.y - EYE_HEIGHT;
-    let body_max_y = position.y + 0.15;
+    push_out_at_height(position, center, half_extents, EYE_HEIGHT)
+}
+
+fn push_out_at_height(position: Vec3, center: Vec3, half_extents: Vec3, body_offset: f32) -> Vec3 {
+    let body_min_y = position.y - body_offset;
+    let body_max_y = body_min_y + EYE_HEIGHT + 0.15;
     let solid_min_y = center.y - half_extents.y;
     let solid_max_y = center.y + half_extents.y;
     if body_max_y <= solid_min_y || body_min_y >= solid_max_y {
@@ -1265,11 +1269,12 @@ fn push_out(position: Vec3, center: Vec3, half_extents: Vec3) -> Vec3 {
 }
 
 /// Resolves an externally-forced body displacement against the same walls and
-/// walkable floors as ordinary player movement. Chemical pulses use this so a
-/// dramatic shove cannot put a player through a wall or outside the station.
+/// walkable floors as ordinary movement. The root's standing height must match
+/// its owner: NPC roots are at body centre, while player roots are at eye height.
 pub(crate) fn resolve_forced_body_position<'a>(
     start: Vec3,
     displacement: Vec3,
+    body_offset: f32,
     solids: impl IntoIterator<Item = (&'a Transform, &'a Solid)> + Clone,
     areas: Option<&lab::WalkableAreas>,
 ) -> Vec3 {
@@ -1284,10 +1289,15 @@ pub(crate) fn resolve_forced_body_position<'a>(
     for _ in 0..segments {
         position += step;
         for (solid_transform, solid) in solids.clone() {
-            position = push_out(position, solid_transform.translation, solid.half_extents);
+            position = push_out_at_height(
+                position,
+                solid_transform.translation,
+                solid.half_extents,
+                body_offset,
+            );
         }
         if let Some(areas) = areas {
-            position = areas.contain_on_surface(position, PLAYER_RADIUS, EYE_HEIGHT);
+            position = areas.contain_on_surface(position, PLAYER_RADIUS, body_offset);
         }
     }
     position

@@ -1,0 +1,38 @@
+[
+  {
+    "file": "npc_crew_human_masculine.glb",
+    "forms": 5,
+    "hair_styles": 4,
+    "bytes": 1445468
+  },
+  {
+    "file": "npc_crew_human_feminine.glb",
+    "forms": 5,
+    "hair_styles": 4,
+    "bytes": 1425220
+  },
+  {
+    "file": "npc_crew_brine.glb",
+    "forms": 5,
+    "hair_styles": 0,
+    "bytes": 1249960
+  },
+  {
+    "file": "npc_crew_veil.glb",
+    "forms": 5,
+    "hair_styles": 0,
+    "bytes": 1271752
+  },
+  {
+    "file": "npc_crew_cairn.glb",
+    "forms": 5,
+    "hair_styles": 0,
+    "bytes": 1161252
+  },
+  {
+    "file": "npc_crew_loop.glb",
+    "forms": 5,
+    "hair_styles": 0,
+    "bytes": 1143868
+  }
+]

@@ -3005,6 +3005,24 @@ fn dress_sites(
     }
 }
 
+/// Peek before `get_mut`: reaching for it at all dirties the asset, which
+/// re-prepares the material and re-specializes every mesh using it. Done every
+/// frame for every piece, that cost grew with the infestation.
+fn set_alpha(
+    materials: &mut Assets<StandardMaterial>,
+    handle: &Handle<StandardMaterial>,
+    alpha: f32,
+) {
+    if materials
+        .get(handle)
+        .is_some_and(|m| m.base_color.alpha() != alpha)
+    {
+        if let Some(mut material) = materials.get_mut(handle) {
+            material.base_color.set_alpha(alpha);
+        }
+    }
+}
+
 fn animate_trace_pieces(
     time: Res<Time>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -3039,9 +3057,7 @@ fn animate_trace_pieces(
         } else {
             1.0
         };
-        if let Some(mut material) = materials.get_mut(&material.0) {
-            material.base_color.set_alpha(piece.opacity);
-        }
+        set_alpha(&mut materials, &material.0, piece.opacity);
         if dying {
             // Leave its footprint in place while opacity falls. Spent may
             // arrive immediately for the core, or after Withering for a child;
@@ -3128,9 +3144,7 @@ fn animate_rupture_marks(
         } else {
             (mark.opacity - dt * 4.0).max(0.0)
         };
-        if let Some(mut surface) = materials.get_mut(&material.0) {
-            surface.base_color.set_alpha(mark.opacity);
-        }
+        set_alpha(&mut materials, &material.0, mark.opacity);
         *visibility = if mark.opacity > 0.01 {
             Visibility::Inherited
         } else {
@@ -3403,9 +3417,7 @@ fn animate_sear_marks(
             1.0 / 8.0
         };
         mark.opacity += (target - mark.opacity).clamp(-rate * dt, rate * dt);
-        if let Some(mut surface) = materials.get_mut(&material.0) {
-            surface.base_color.set_alpha(mark.opacity);
-        }
+        set_alpha(&mut materials, &material.0, mark.opacity);
         let wanted = if mark.opacity > 0.01 {
             Visibility::Inherited
         } else {
@@ -3446,9 +3458,7 @@ fn animate_warning_cue(
         cue.opacity += (target - cue.opacity).clamp(-6.0 * dt, 6.0 * dt);
         cue.flash = (cue.flash - dt * 2.0).max(0.0);
         let alpha = (cue.opacity + 0.6 * cue.flash).min(0.9);
-        if let Some(mut surface) = materials.get_mut(&material.0) {
-            surface.base_color.set_alpha(alpha);
-        }
+        set_alpha(&mut materials, &material.0, alpha);
         let across = CORE_ATTACK_METRES / 1.1 * (1.0 + 0.12 * cue.flash);
         transform.scale = Vec3::new(across, across, 1.0);
         let wanted = if alpha > 0.01 {

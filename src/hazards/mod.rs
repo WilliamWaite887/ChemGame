@@ -1081,17 +1081,22 @@ fn apply_electrical_pulses(
 /// the same collision resolution as ordinary walking.
 fn apply_chemical_impulses(
     mut impulses: MessageReader<ChemicalImpulse>,
-    mut bodies: Query<&mut Transform, With<Body>>,
+    mut bodies: Query<(&mut Transform, Has<crate::player::Chemist>), With<Body>>,
     solids: Query<(&Transform, &Solid), Without<Body>>,
     areas: Option<Res<WalkableAreas>>,
 ) {
     for impulse in impulses.read() {
-        let Ok(mut transform) = bodies.get_mut(impulse.target) else {
+        let Ok((mut transform, chemist)) = bodies.get_mut(impulse.target) else {
             continue;
         };
         transform.translation = crate::player::resolve_forced_body_position(
             transform.translation,
             impulse.displacement,
+            if chemist {
+                crate::player::EYE_HEIGHT
+            } else {
+                crate::crew::BODY_OFFSET
+            },
             solids.iter(),
             areas.as_deref(),
         );
@@ -1785,6 +1790,113 @@ mod tests {
         assert!(hurt(near) > hurt(far), "closer should hurt more");
         assert!(hurt(far).is_positive());
         assert_eq!(hurt(clear), Units::ZERO, "and the blast has a limit");
+    }
+
+    #[test]
+    fn a_service_room_blast_keeps_npc_and_player_roots_on_their_floor() {
+        let mut app = test_app();
+        let areas = crate::lab::tb_map::authored_walkable_areas();
+        // The authored Service cleanup point, beside the room in the report.
+        let at = Vec3::new(-31.5, 0.0, 33.0);
+        assert_eq!(areas.room_at(at), Some("Service"));
+        app.insert_resource(areas);
+        for (center, half_extents) in crate::lab::tb_map::authored_solid_colliders() {
+            app.world_mut()
+                .spawn((Transform::from_translation(center), Solid { half_extents }));
+        }
+        let beaker = beaker_at(&mut app, at + Vec3::Y * 0.93, &[("oil", 1)]);
+        let crew = crew_at(&mut app, at + Vec3::new(0.0, crate::crew::BODY_OFFSET, 1.0));
+        let player = chemist_at(
+            &mut app,
+            at + Vec3::new(0.0, crate::player::EYE_HEIGHT, -1.0),
+        );
+        let before = app.world().get::<Transform>(crew).unwrap().translation;
+
+        report(&mut app, beaker, vec![ReactionEffect::Explosion(3.0)]);
+        app.update();
+        assert!(
+            app.world()
+                .get::<Transform>(crew)
+                .unwrap()
+                .translation
+                .distance(before)
+                > 0.1
+        );
+        for (entity, height) in [
+            (crew, crate::crew::BODY_OFFSET),
+            (player, crate::player::EYE_HEIGHT),
+        ] {
+            assert!(app
+                .world()
+                .get::<Bloodstream>(entity)
+                .unwrap()
+                .0
+                .knocked_down());
+            assert!(
+                (app.world().get::<Transform>(entity).unwrap().translation.y - height).abs()
+                    < 0.001,
+                "blast must preserve the owner's standing height"
+            );
+            app.world_mut()
+                .get_mut::<Bloodstream>(entity)
+                .unwrap()
+                .0
+                .counter_status(chem_sim::StatusKind::KnockedDown, 10.0, 10.0);
+        }
+        app.update();
+        assert!(
+            (app.world().get::<Transform>(crew).unwrap().translation.y - crate::crew::BODY_OFFSET)
+                .abs()
+                < 0.001,
+            "recovery must not leave the NPC standing 77 cm above the floor"
+        );
+    }
+
+    #[test]
+    fn chemical_pushes_preserve_each_body_height_on_a_raised_deck() {
+        let mut app = test_app();
+        let mut areas = WalkableAreas::default();
+        areas.push_surface(
+            crate::lab::Bounds {
+                min_x: -10.0,
+                max_x: 10.0,
+                min_z: -10.0,
+                max_z: 10.0,
+            },
+            None,
+            None,
+            crate::lab::FloorProfile::Flat(4.0),
+        );
+        app.insert_resource(areas);
+        let source = beaker_at(&mut app, Vec3::new(0.0, 4.93, 0.0), &[("radium", 1)]);
+        let crew = crew_at(
+            &mut app,
+            Vec3::new(1.0, 4.0 + crate::crew::BODY_OFFSET, 0.0),
+        );
+        let player = chemist_at(
+            &mut app,
+            Vec3::new(-1.0, 4.0 + crate::player::EYE_HEIGHT, 0.0),
+        );
+        report(
+            &mut app,
+            source,
+            vec![ReactionEffect::Pulse {
+                kind: PulseKind::Push,
+                power: 4.0,
+            }],
+        );
+        app.update();
+        for (entity, height) in [
+            (crew, crate::crew::BODY_OFFSET),
+            (player, crate::player::EYE_HEIGHT),
+        ] {
+            let at = app.world().get::<Transform>(entity).unwrap().translation;
+            assert!(at.x.abs() > 1.1, "pulse must actually shove the body");
+            assert!(
+                (at.y - 4.0 - height).abs() < 0.001,
+                "pulse must preserve deck and body offset: {at}"
+            );
+        }
     }
 
     #[test]

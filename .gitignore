@@ -157,3 +157,6 @@ assets/3dassets/station_starter_kit/prop_labels.py
 assets/3dassets/station_starter_kit/remove_prop_labels.py
 tools/import_cult_audio.py
 tools/cult_audio_sources.json
+assets/3dassets/validate_npc_crew.py
+assets/3dassets/npc_crew_geometry.py
+assets/3dassets/build_npc_crew.py

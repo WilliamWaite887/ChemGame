@@ -541,6 +541,13 @@ mod tests {
     use bevy::ecs::system::RunSystemOnce;
 
     fn fixture(velocity: Vec3) -> (App, Entity, PhysicsRagdoll) {
+        fixture_from_asset(
+            velocity,
+            include_bytes!("../../assets/3dassets/glb/first_char_player.glb"),
+        )
+    }
+
+    fn fixture_from_asset(velocity: Vec3, asset: &[u8]) -> (App, Entity, PhysicsRagdoll) {
         let mut app = App::new();
         app.init_resource::<Time>().add_plugins(TransformPlugin);
         let root = app
@@ -552,10 +559,7 @@ mod tests {
             .id();
         // Use the shipped rig, including Blender/glTF bone axes and offsets.
         // An invented skeleton would miss exactly the old wrong-axis bug.
-        let gltf = gltf::Gltf::from_slice(include_bytes!(
-            "../../assets/3dassets/glb/first_char_player.glb"
-        ))
-        .unwrap();
+        let gltf = gltf::Gltf::from_slice(asset).unwrap();
         fn spawn(world: &mut World, node: gltf::Node, parent: Entity, rig: &mut Option<Entity>) {
             let (translation, rotation, scale) = node.transform().decomposed();
             let entity = world
@@ -604,6 +608,54 @@ mod tests {
         let root = solver.last_root;
         for _ in 0..(hz * 8.0) as usize {
             solver.advance(1.0 / hz, root, obstacles, None);
+        }
+    }
+
+    #[test]
+    fn every_new_npc_rig_lands_on_the_deck_after_a_blast_shove() {
+        let mut areas = crate::lab::WalkableAreas::default();
+        areas.push_surface(
+            crate::lab::Bounds {
+                min_x: -10.0,
+                max_x: 10.0,
+                min_z: -10.0,
+                max_z: 10.0,
+            },
+            None,
+            None,
+            crate::lab::FloorProfile::Flat(4.0),
+        );
+        for species in [
+            "human_masculine",
+            "human_feminine",
+            "brine",
+            "veil",
+            "cairn",
+            "loop",
+        ] {
+            let path = format!(
+                "{}/assets/3dassets/glb/npc_crew_{species}.glb",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let (_, _, mut doll) = fixture_from_asset(Vec3::Z * 3.0, &std::fs::read(path).unwrap());
+            let root = crate::player::resolve_forced_body_position(
+                doll.last_root,
+                Vec3::Z,
+                crate::crew::BODY_OFFSET,
+                std::iter::empty::<(&Transform, &crate::lab::Solid)>(),
+                Some(&areas),
+            );
+            doll.advance(0.0, root, &[], Some(&areas));
+            doll.anchor_to_body(root, root.y - crate::crew::BODY_OFFSET);
+            for _ in 0..180 {
+                doll.advance(1.0 / 60.0, root, &[], Some(&areas));
+            }
+            assert!(
+                doll.points[0].at.y < 4.35 && doll.points[4].at.y < 4.45,
+                "{species} landed above the deck: pelvis={}, head={}",
+                doll.points[0].at,
+                doll.points[4].at
+            );
         }
     }
 
