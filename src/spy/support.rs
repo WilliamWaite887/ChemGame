@@ -360,7 +360,12 @@ pub(super) fn respond(
             super::give_up_the_crate(&mut commands, spy, op, &spots);
             op.custody = OperativeCustody::Secured;
             op.phase = SpyPhase::Resolved;
-            super::custody::take_into_custody(&mut commands, operative, down, &op.cover(spy).name);
+            super::custody::take_into_custody(
+                &mut commands,
+                operative,
+                spy_body.0.collapsed,
+                &op.cover(spy).name,
+            );
             if let (Some(arc), Some(arc_state)) = (&arc, campaign.active_by_id_mut(op.campaign)) {
                 let line = op
                     .cover(spy)

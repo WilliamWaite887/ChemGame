@@ -75,8 +75,8 @@ fn brush_extents(brush: &bevy_trenchbroom::brush::Brush) -> Option<(Vec3, Vec3)>
 }
 
 /// Textures that are scenery: floors, ceilings and the painted door thresholds.
-/// A brush textured entirely with these gets no collider, matching `decor_box`
-/// in the hand-built lab.
+/// A brush textured entirely with these gets no movement collider, matching
+/// `decor_box` in the hand-built lab. Roofs receive a separate spray barrier.
 fn is_scenery(texture: &str) -> bool {
     texture.starts_with("floor_") || matches!(texture, "ceiling" | "stripe")
 }
@@ -128,6 +128,20 @@ impl LabWorldspawn {
         view: &mut QuakeClassSpawnView,
     ) -> bevy_trenchbroom::anyhow::Result<()> {
         for brush in &view.src_entity.brushes {
+            if !brush.surfaces.is_empty()
+                && brush
+                    .surfaces
+                    .iter()
+                    .all(|surface| surface.texture == "ceiling")
+            {
+                if let Some((min, max)) = brush_extents(brush) {
+                    view.world.spawn((
+                        super::ceiling::spray_barrier(min, max),
+                        ChildOf(view.entity),
+                    ));
+                }
+                continue;
+            }
             if brush
                 .surfaces
                 .iter()
@@ -2217,6 +2231,7 @@ impl Plugin for LabTrenchBroomPlugin {
             // scene world. The scene spawner panics on any component it cannot
             // find in the registry, so they have to be here too.
             .register_type::<Solid>()
+            .register_type::<super::SprayBarrier>()
             .register_type::<AcousticOccluder>()
             .register_type::<FloorProfile>()
             .register_type::<WalkableSurface>()

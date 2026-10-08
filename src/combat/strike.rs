@@ -112,6 +112,7 @@ pub(crate) fn run_committed_strikes(
         Option<&Bloodstream>,
         Option<&crate::utility_ai::CurrentAction>,
         Option<&mut crate::utility_ai::LocomotionOwner>,
+        Has<super::ImpactRecovery>,
     )>,
     mut chemists: Query<(Entity, &Transform, &mut Body, &Chemist), Without<CommittedStrike>>,
     solids: Solids,
@@ -119,8 +120,10 @@ pub(crate) fn run_committed_strikes(
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     let dt = time.delta_secs();
-    for (entity, mut transform, mut strike, body, blood, action, mut locomotion) in &mut strikers {
-        if !can_act(body, blood) {
+    for (entity, mut transform, mut strike, body, blood, action, mut locomotion, recovering) in
+        &mut strikers
+    {
+        if recovering || !can_act(body, blood) {
             // Real incapacity interrupts; the next attempt starts over.
             strike.phase = StrikePhase::Ready {
                 cooldown: strike.every,
@@ -395,6 +398,41 @@ mod tests {
             .unwrap()
             .translation = Vec3::new(0.0, 0.0, 5.0);
         step(&mut app, 1.1);
+        assert_eq!(brute(&app, player), Units::ZERO);
+    }
+
+    #[test]
+    fn staff_impact_cancels_a_committed_attack_and_requires_a_new_warning() {
+        let mut app = app();
+        let player = chemist(&mut app, Vec3::Z);
+        let striker = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                CommittedStrike::new(10, 1.5, 1.0, 1.0, 2.0),
+            ))
+            .id();
+        step(&mut app, 0.05);
+        assert!(app
+            .world()
+            .get::<CommittedStrike>(striker)
+            .unwrap()
+            .winding_up());
+        app.world_mut()
+            .entity_mut(striker)
+            .insert(super::super::ImpactRecovery { remaining: 0.65 });
+        step(&mut app, 1.1);
+        assert_eq!(brute(&app, player), Units::ZERO);
+        app.world_mut()
+            .entity_mut(striker)
+            .remove::<super::super::ImpactRecovery>();
+        step(&mut app, 2.1);
+        step(&mut app, 0.05);
+        assert!(app
+            .world()
+            .get::<CommittedStrike>(striker)
+            .unwrap()
+            .winding_up());
         assert_eq!(brute(&app, player), Units::ZERO);
     }
 

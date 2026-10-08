@@ -797,6 +797,13 @@ pub struct Solid {
     pub half_extents: Vec3,
 }
 
+/// A scenery surface that stops airborne chemistry without blocking movement.
+#[derive(Component, Reflect)]
+#[reflect(Component)]
+pub(crate) struct SprayBarrier {
+    pub half_extents: Vec3,
+}
+
 /// Marks a [`Solid`] as a real structural wall — the only kind of solid
 /// proximity voice chat should let muffle a voice.
 ///
@@ -1385,6 +1392,11 @@ fn spawn_shell(
             room.center() + Vec3::Y * (ROOM_HEIGHT + 0.05),
             span,
         );
+        let center = room.center() + Vec3::Y * (ROOM_HEIGHT + 0.05);
+        commands.spawn((
+            ceiling::spray_barrier(center - span * 0.5, center + span * 0.5),
+            crate::until_we_leave_the_lab(),
+        ));
     }
 
     // Walls, cut around their doorways.

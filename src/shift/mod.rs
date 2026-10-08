@@ -775,6 +775,9 @@ pub enum NpcRequisitionKind {
     LindqvistWrench,
     /// Security's only sale: a baton, off the Warden's own trust.
     BexBaton,
+    BexStaff,
+    LindqvistAxe,
+    LindqvistChemicalJet,
 }
 
 impl NpcRequisitionKind {
@@ -787,8 +790,10 @@ impl NpcRequisitionKind {
             NpcRequisitionKind::LindqvistOverclock
             | NpcRequisitionKind::LindqvistSyringeGun
             | NpcRequisitionKind::LindqvistPressureSprayer
-            | NpcRequisitionKind::LindqvistWrench => "Tech Lindqvist",
-            NpcRequisitionKind::BexBaton => crate::social::BEX,
+            | NpcRequisitionKind::LindqvistWrench
+            | NpcRequisitionKind::LindqvistAxe
+            | NpcRequisitionKind::LindqvistChemicalJet => "Tech Lindqvist",
+            NpcRequisitionKind::BexBaton | NpcRequisitionKind::BexStaff => crate::social::BEX,
         }
     }
 }
@@ -809,6 +814,9 @@ pub(crate) const WATER_GUN_COST: i32 = 2;
 /// The melee weapons, on the same scale. First pass, not playtested.
 pub(crate) const WRENCH_COST: i32 = 4;
 pub(crate) const BATON_COST: i32 = 6;
+pub(crate) const STAFF_COST: i32 = 8;
+pub(crate) const AXE_COST: i32 = 8;
+pub(crate) const CHEMICAL_JET_COST: i32 = 8;
 
 /// Books a purchase from one NPC's own shop, or does nothing at all — the
 /// individual-standing sibling of [`apply_requisition`], with the same
@@ -901,6 +909,21 @@ pub fn apply_npc_requisition(
                 delivery_station,
                 0.3,
             );
+            true
+        }
+        NpcRequisitionKind::BexStaff | NpcRequisitionKind::LindqvistAxe => {
+            let (weapon, cost) = if kind == NpcRequisitionKind::BexStaff {
+                (crate::combat::MeleeKind::Staff, STAFF_COST)
+            } else {
+                (crate::combat::MeleeKind::Axe, AXE_COST)
+            };
+            shift.spend_npc_goodwill(owner, cost);
+            crate::combat::spawn_melee_weapon(commands, weapon, delivery_station, 0.45);
+            true
+        }
+        NpcRequisitionKind::LindqvistChemicalJet => {
+            shift.spend_npc_goodwill(owner, CHEMICAL_JET_COST);
+            spawn_purchased_item(commands, ContainerKind::ChemicalJet, delivery_station, 0.75);
             true
         }
         NpcRequisitionKind::BexBaton => {
@@ -3030,6 +3053,12 @@ mod tests {
     fn each_confrontation_item_is_bought_from_the_right_seller_at_the_right_price() {
         let cases = [
             (
+                NpcRequisitionKind::LindqvistChemicalJet,
+                "Tech Lindqvist",
+                CHEMICAL_JET_COST,
+                ContainerKind::ChemicalJet,
+            ),
+            (
                 NpcRequisitionKind::LindqvistSyringeGun,
                 "Tech Lindqvist",
                 SYRINGE_GUN_COST,
@@ -3072,6 +3101,18 @@ mod tests {
     fn each_melee_weapon_is_bought_from_the_right_seller_at_the_right_price() {
         use crate::combat::{MeleeKind, MeleeWeapon};
         let cases = [
+            (
+                NpcRequisitionKind::BexStaff,
+                crate::social::BEX,
+                STAFF_COST,
+                MeleeKind::Staff,
+            ),
+            (
+                NpcRequisitionKind::LindqvistAxe,
+                "Tech Lindqvist",
+                AXE_COST,
+                MeleeKind::Axe,
+            ),
             (
                 NpcRequisitionKind::LindqvistWrench,
                 "Tech Lindqvist",

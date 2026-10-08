@@ -50,6 +50,25 @@ pub(crate) fn combat_tempo(blood: Option<&Bloodstream>) -> f32 {
     blood.map_or(1.0, |blood| blood.0.movement_multiplier().clamp(0.25, 1.8))
 }
 
+/// A staff impact interrupts attacks without adding a chemical status or injury.
+#[derive(Component)]
+pub(crate) struct ImpactRecovery {
+    pub remaining: f32,
+}
+
+fn tick_impact_recovery(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut impacts: Query<(Entity, &mut ImpactRecovery)>,
+) {
+    for (entity, mut impact) in &mut impacts {
+        impact.remaining -= time.delta_secs();
+        if impact.remaining <= 0.0 {
+            commands.entity(entity).remove::<ImpactRecovery>();
+        }
+    }
+}
+
 pub struct CombatPlugin;
 
 impl Plugin for CombatPlugin {
@@ -61,6 +80,9 @@ impl Plugin for CombatPlugin {
             (
                 (
                     tick_aggro_cooldowns,
+                    tick_impact_recovery
+                        .before(melee::handle_melee)
+                        .before(strike::run_committed_strikes),
                     (melee::handle_melee, security::security_responds).chain(),
                     strike::run_committed_strikes.run_if(resource_exists::<crate::lab::MapReady>),
                 )
@@ -230,6 +252,7 @@ pub(crate) fn run_pursuers(
         Option<&Home>,
         Has<crate::cult::Cultist>,
         Option<&crate::allegiance::Vested>,
+        Has<ImpactRecovery>,
     )>,
     mut chemists: Query<
         (
@@ -267,9 +290,11 @@ pub(crate) fn run_pursuers(
         home,
         cultist,
         vested,
+        recovering,
     ) in &mut pursuers
     {
-        if body.is_some_and(|body| body.0.collapsed)
+        if recovering
+            || body.is_some_and(|body| body.0.collapsed)
             || blood.is_some_and(|blood| {
                 blood.0.incapacitated()
                     || blood.0.status(chem_sim::StatusKind::Pacified).intensity > 0.0

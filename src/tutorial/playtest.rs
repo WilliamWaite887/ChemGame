@@ -922,6 +922,8 @@ fn practice(world: &mut World, player: Entity, goal: Goal) -> bool {
                 request(
                     world,
                     crate::body::ApplyHeldRequested {
+                        aim: None,
+                        spray_payload: None,
                         hand: crate::containers::Hand::Right,
                         target: None,
                         point: Some(Vec3::new(point.x, 0.0, point.z)),

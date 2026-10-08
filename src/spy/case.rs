@@ -93,7 +93,11 @@ impl SpyLead {
             SpyLead::CrateAtCargo => {
                 "The dead clamp was paired to a routing tag. It carries a Cargo outgoing-freight stamp."
             }
-            SpyLead::CartridgeSafe => "Whatever was worth the clamp is in Chemistry's keeping now.",
+            // Also when he dropped it, or it came out of the crate onto the
+            // floor: nobody has necessarily picked it up.
+            SpyLead::CartridgeSafe => {
+                "Whatever was worth the clamp is out of the locker, and nobody's carrying it off."
+            }
             SpyLead::OperativeLoose => "A person of interest is still walking around the station.",
             SpyLead::OperativeStranded => {
                 "The person of interest is hanging around Cargo with nowhere left to go."

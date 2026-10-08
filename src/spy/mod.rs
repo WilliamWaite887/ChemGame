@@ -1379,7 +1379,12 @@ fn handle_spy_interactions(
             op.custody = OperativeCustody::Secured;
             op.phase = SpyPhase::Resolved;
             op.work_left = None;
-            custody::take_into_custody(&mut commands, request.target, down, &op.cover(script).name);
+            custody::take_into_custody(
+                &mut commands,
+                request.target,
+                body.0.collapsed,
+                &op.cover(script).name,
+            );
             if let (Some(arc), Some(spy)) = (&arc, campaign.active_by_id_mut(op.campaign)) {
                 crate::arc::finish_with_line(
                     arc,

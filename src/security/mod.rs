@@ -85,6 +85,18 @@ const FORGERY_PENALTY: i32 = -6;
 /// `instability::INCOMPETENCE_PER_IGNORED_SHENANIGAN` for the same scale.
 const RAID_INSTABILITY: i32 = 8;
 
+/// What a completed sweep that seized nothing gives back. Small, so a run of
+/// failed raids still tightens the next one, but not a one-way ratchet: a
+/// lab that keeps its bench clean slowly earns the slack back.
+const CLEAN_SWEEP_REWARD: i32 = 1;
+
+/// How close an officer must stand to a container to inspect it.
+const REACH: f32 = 1.85;
+
+/// [`threat::Countdown`] variant for a raid armed by
+/// [`RaidSchedule::arm_sting`] rather than by suspicion crossing the threshold.
+const STING: usize = 1;
+
 // ---------------------------------------------------------------------------
 // Data
 // ---------------------------------------------------------------------------
@@ -187,7 +199,7 @@ impl RaidSchedule {
             self.pending_sting.get_or_insert(seconds);
             return false;
         }
-        self.clock.arm(seconds, 0);
+        self.clock.arm(seconds, STING);
         true
     }
 }
@@ -219,7 +231,7 @@ fn schedule_raid(
         return;
     }
     if let Some(seconds) = schedule.pending_sting.take() {
-        schedule.clock.arm(seconds, 0);
+        schedule.clock.arm(seconds, STING);
         radio.push(
             RadioEntry::new(crate::radio::RadioChannel::Security, STING_WARNING_LINE)
                 .speaker("Warden Bex")
@@ -231,8 +243,17 @@ fn schedule_raid(
 
     match schedule.clock.tick(time.delta_secs()) {
         threat::Ticked::Waiting => return,
-        threat::Ticked::Fires(_) => {
+        threat::Ticked::Fires(variant) => {
             schedule.searching = true;
+            // A sting skips the threshold path, so it resolves suspicion here
+            // instead; otherwise a meter already over the line would arm a
+            // second, full raid the moment this one's cooldown ends.
+            if variant == STING {
+                clear_suspicion(&mut suspicion);
+            }
+            if let Some(instability) = instability.as_mut() {
+                crate::instability::nudge_instability(instability, RAID_INSTABILITY);
+            }
             let officer_def = CrewDef {
                 name: "Security".to_string(),
                 role: "Security".to_string(),
@@ -310,12 +331,6 @@ fn schedule_raid(
         // delivery during the warning window starts building fresh rather
         // than instantly re-triggering the moment this one clears.
         clear_suspicion(&mut suspicion);
-        // A raid actually *firing* — not the raw suspicion, which resets
-        // whether the raid succeeds or fails either way — is the discrete,
-        // "this went unresolved" signal worth sampling.
-        if let Some(instability) = instability.as_mut() {
-            crate::instability::nudge_instability(instability, RAID_INSTABILITY);
-        }
     }
 }
 
@@ -440,7 +455,11 @@ fn run_sweep(
     };
     for (entity, mut officer, mut route, position, body, blood) in &mut officers {
         officer.elapsed += time.delta_secs();
+        // Generic crew reactions (sedation, paranoia, a harmful splash) send
+        // the officer home with `route.leave()`; close the sweep here rather
+        // than let them despawn at the door with nothing charged or reported.
         let failed = officer.elapsed >= script.search_seconds
+            || route.phase == CrewPhase::Leaving
             || route.routing_failed()
             || body.is_some_and(|body| body.0.collapsed)
             || blood.is_some_and(|blood| blood.0.incapacitated());
@@ -484,7 +503,7 @@ fn run_sweep(
                 let next = candidates.into_iter().find(|(id, _, _, at)| {
                     let reachable = nav.as_ref().is_none_or(|nav| {
                         let approach = nav.standable_goal(at.translation);
-                        approach.xz().distance(at.translation.xz()) <= 1.85
+                        approach.xz().distance(at.translation.xz()) <= REACH
                             && (approach.y + crate::crew::BODY_OFFSET - at.translation.y).abs()
                                 < 1.1
                             && nav.path(position.translation, approach).is_some()
@@ -498,7 +517,13 @@ fn run_sweep(
                 let Some((target, _, _, at)) = next else {
                     break;
                 };
-                if position.translation.xz().distance(at.translation.xz()) > 1.85 {
+                // The walk counts as arrived within `ARRIVE_EPSILON` of the
+                // approach, so a container right at `REACH` from it can be a
+                // hair further from where the officer actually stops. Without
+                // the slack they re-route to the spot they already stand on
+                // until the search times out.
+                let reach = REACH + crate::crew::ARRIVE_EPSILON;
+                if position.translation.xz().distance(at.translation.xz()) > reach {
                     if let Some(nav) = nav.as_ref() {
                         officer.target = Some(target);
                         officer.dwell = script.dwell_seconds;
@@ -520,7 +545,7 @@ fn run_sweep(
                     .filter(|(id, _, _, at)| {
                         !officer.checked.contains(id)
                             && lab_room(at.translation)
-                            && position.translation.xz().distance(at.translation.xz()) <= 1.85
+                            && position.translation.xz().distance(at.translation.xz()) <= reach
                             && (position.translation.y - at.translation.y).abs() < 1.1
                             && !solids.iter().any(|(solid_at, solid)| {
                                 crate::interaction::authority_segment_blocked(
@@ -571,6 +596,8 @@ fn run_sweep(
                 RAID_PENALTY
             };
             shift.adjust(Department::Security, penalty);
+        } else if !officer.incomplete {
+            shift.adjust(Department::Security, CLEAN_SWEEP_REWARD);
         }
         let line = if officer.seized {
             if officer.forged {
@@ -840,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn a_clean_sweep_costs_nothing() {
+    fn a_clean_sweep_earns_a_little_standing_back() {
         let mut app = sweep_app();
         officer_waiting(&mut app, 0.5);
         beaker_of(&mut app, "kelotane", 20);
@@ -851,7 +878,7 @@ mod tests {
             app.world()
                 .resource::<Shift>()
                 .standing(Department::Security),
-            0
+            CLEAN_SWEEP_REWARD
         );
     }
 
@@ -885,7 +912,7 @@ mod tests {
             app.world()
                 .resource::<Shift>()
                 .standing(Department::Security),
-            0,
+            CLEAN_SWEEP_REWARD,
             "an empty beaker gives the sweep nothing to find"
         );
     }
@@ -943,8 +970,8 @@ mod tests {
             app.world()
                 .resource::<Shift>()
                 .standing(Department::Security),
-            TAKES_YOUR_WORD,
-            "a sweep that finds nothing costs nothing"
+            TAKES_YOUR_WORD + CLEAN_SWEEP_REWARD,
+            "a cover story that held reads as a clean bench, reward and all"
         );
     }
 
@@ -1115,7 +1142,7 @@ mod tests {
             app.world()
                 .resource::<Shift>()
                 .standing(Department::Security),
-            READS_EVERYTHING,
+            READS_EVERYTHING + CLEAN_SWEEP_REWARD,
             "a sweep judges contents; a label only ever explains them"
         );
     }
@@ -1181,6 +1208,18 @@ mod tests {
             .restore(5);
         advance(&mut app, 1.0);
         assert_eq!(app.world().resource::<SecuritySuspicion>().level(), 5);
+    }
+
+    #[test]
+    fn a_sting_raid_resolves_suspicion_so_a_second_raid_does_not_follow() {
+        let mut app = schedule_app();
+        app.world_mut()
+            .resource_mut::<SecuritySuspicion>()
+            .restore(15);
+        assert!(app.world_mut().resource_mut::<RaidSchedule>().arm_sting(6.0));
+        advance(&mut app, 6.1);
+        assert_eq!(app.world().resource::<SecuritySuspicion>().level(), 0);
+        assert!(app.world().resource::<RaidSchedule>().searching);
     }
 
     #[test]
@@ -1313,7 +1352,8 @@ mod tests {
             app.world()
                 .resource::<Shift>()
                 .standing(Department::Security),
-            0
+            CLEAN_SWEEP_REWARD,
+            "nothing was within the sweep's reach, so it reads as a clean bench"
         );
         assert!(batches.iter().all(|batch| app
             .world()
@@ -1359,5 +1399,51 @@ mod tests {
                 .contains("could not complete"));
             assert!(app.world().get::<RaidOfficer>(officer).is_none());
         }
+    }
+
+    #[test]
+    fn an_officer_sent_home_mid_sweep_still_charges_what_was_seized() {
+        let mut app = sweep_app();
+        app.init_resource::<RaidSchedule>();
+        let mut areas = crate::lab::WalkableAreas::default();
+        areas.push(
+            crate::lab::Bounds {
+                min_x: -4.0,
+                max_x: 13.0,
+                min_z: -4.0,
+                max_z: 4.0,
+            },
+            Some("Chemistry".into()),
+        );
+        let nav = crate::nav::NavGraph::build(&areas, crate::nav::NAV_RADIUS);
+        app.insert_resource(areas).insert_resource(nav);
+        let officer = officer_waiting(&mut app, 0.0);
+        let near = beaker_of(&mut app, "space_drugs", 10);
+        let far = beaker_of(&mut app, "space_drugs", 10);
+        app.world_mut()
+            .get_mut::<Transform>(far)
+            .unwrap()
+            .translation
+            .x = 9.0;
+
+        advance(&mut app, 0.1);
+        assert!(in_custody(&app, near));
+        assert!(app.world().get::<RaidOfficer>(officer).is_some());
+
+        // What `react_to_chemical_statuses` or `send_exposed_victim_away` does.
+        app.world_mut().get_mut::<CrewRoute>(officer).unwrap().leave();
+        advance(&mut app, 0.1);
+
+        assert!(app.world().get::<RaidOfficer>(officer).is_none());
+        assert_eq!(
+            app.world()
+                .resource::<Shift>()
+                .standing(Department::Security),
+            RAID_PENALTY
+        );
+        assert_eq!(app.world().resource::<RaidSchedule>().cooldown, 60.0);
+        assert!(app.world().resource::<RadioLog>().entries[0]
+            .text
+            .contains("Some areas could not be checked"));
     }
 }

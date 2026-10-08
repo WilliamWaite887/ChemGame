@@ -28,6 +28,10 @@ pub(crate) enum ActionKind {
     PunchL,
     SplashL,
     InjectL,
+    Spray,
+    SprayL,
+    Swing,
+    SwingL,
 }
 impl ActionKind {
     /// The one-handed gestures, made with the hand that acted: the hand you
@@ -37,6 +41,8 @@ impl ActionKind {
             (Self::Punch, crate::containers::Hand::Left) => Self::PunchL,
             (Self::Splash, crate::containers::Hand::Left) => Self::SplashL,
             (Self::Inject, crate::containers::Hand::Left) => Self::InjectL,
+            (Self::Spray, crate::containers::Hand::Left) => Self::SprayL,
+            (Self::Swing, crate::containers::Hand::Left) => Self::SwingL,
             (kind, _) => kind,
         }
     }
@@ -54,6 +60,10 @@ impl ActionKind {
             Self::PunchL => CharacterAnimation::PunchL,
             Self::SplashL => CharacterAnimation::SplashL,
             Self::InjectL => CharacterAnimation::InjectL,
+            Self::Spray => CharacterAnimation::Spray,
+            Self::SprayL => CharacterAnimation::SprayL,
+            Self::Swing => CharacterAnimation::Swing,
+            Self::SwingL => CharacterAnimation::SwingL,
         }
     }
     /// The same gesture as seen from behind your own eyes, for the ones the
@@ -66,6 +76,10 @@ impl ActionKind {
             Self::PunchL => Some(CharacterAnimation::FpPunchL),
             Self::SplashL => Some(CharacterAnimation::FpSplashL),
             Self::InjectL => Some(CharacterAnimation::FpInjectL),
+            Self::Spray => Some(CharacterAnimation::FpSpray),
+            Self::SprayL => Some(CharacterAnimation::FpSprayL),
+            Self::Swing => Some(CharacterAnimation::FpSwing),
+            Self::SwingL => Some(CharacterAnimation::FpSwingL),
             _ => None,
         }
     }
@@ -81,6 +95,8 @@ impl ActionKind {
             Self::Punch | Self::PunchL => 0.5,
             Self::Splash | Self::SplashL => 0.7,
             Self::Inject | Self::InjectL => 0.6,
+            Self::Spray | Self::SprayL => 0.45,
+            Self::Swing | Self::SwingL => 0.7,
         }
     }
 }
@@ -128,7 +144,55 @@ impl Performance {
 struct ItemGesture {
     kind: ActionKind,
     elapsed: f32,
+    target: Vec3,
 }
+
+#[derive(Component)]
+struct SprayTrigger;
+
+pub(crate) fn dress_spray_trigger(
+    commands: &mut Commands,
+    visual: Entity,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    let pivot = commands
+        .spawn((
+            SprayTrigger,
+            Transform::from_xyz(0.0, 0.047, -0.020),
+            Visibility::Inherited,
+            ChildOf(visual),
+        ))
+        .id();
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(0.012, 0.033, 0.009))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.035, 0.05, 0.065),
+            ..default()
+        })),
+        Transform::from_xyz(0.0, -0.016, 0.0),
+        ChildOf(pivot),
+    ));
+}
+
+fn animate_spray_triggers(
+    gestures: Query<&ItemGesture>,
+    mut triggers: Query<(&ChildOf, &mut Transform), With<SprayTrigger>>,
+) {
+    for (parent, mut transform) in &mut triggers {
+        let squeeze = gestures
+            .get(parent.parent())
+            .ok()
+            .filter(|g| matches!(g.kind, ActionKind::Spray | ActionKind::SprayL))
+            .map_or(0.0, |g| {
+                (g.elapsed / g.kind.duration() * std::f32::consts::PI)
+                    .sin()
+                    .max(0.0)
+            });
+        transform.rotation = Quat::from_rotation_x(-0.45 * squeeze);
+    }
+}
+
 #[derive(Component)]
 struct EffectPart {
     elapsed: f32,
@@ -167,6 +231,7 @@ impl Plugin for StagecraftPlugin {
                     dress_charge_lamps,
                     animate_charge_lamps,
                     animate_items,
+                    animate_spray_triggers.after(animate_items),
                     fizz_agitated_batches,
                     animate_effects,
                     animate_rituals,
@@ -231,6 +296,7 @@ fn receive_actions(
                     commands.entity(entity).insert(ItemGesture {
                         kind: cue.kind,
                         elapsed: 0.0,
+                        target: cue.target,
                     });
                 }
             }
@@ -365,6 +431,21 @@ fn animate_items(
                     }
                     t.rotation = Quat::from_rotation_z(0.9 * weight);
                 }
+                ActionKind::Spray | ActionKind::SprayL => {
+                    t.translation += Vec3::new(0.0, 0.008, 0.018) * weight;
+                    if let Ok((_, _, root)) = held.get(visual.0) {
+                        let from = root.transform_point(t.translation);
+                        let aim = root
+                            .affine()
+                            .inverse()
+                            .transform_vector3(g.target - from)
+                            .normalize_or_zero();
+                        if aim != Vec3::ZERO {
+                            t.rotation = Quat::from_rotation_arc(Vec3::NEG_Z, aim);
+                        }
+                    }
+                    t.rotation *= Quat::from_rotation_x(-0.10 * weight);
+                }
                 ActionKind::Charge => {
                     t.translation.y = -0.045 * weight;
                     t.rotation = Quat::from_rotation_x(-0.25 * weight);
@@ -396,6 +477,7 @@ fn part(
 ) -> Entity {
     commands
         .spawn((
+            crate::fx::FxOnly,
             Mesh3d(assets.sphere.clone()),
             MeshMaterial3d(materials.add(StandardMaterial {
                 base_color: color.with_alpha(alpha),
@@ -712,6 +794,7 @@ mod tests {
                     receive_actions,
                     expire_performances,
                     animate_items,
+                    animate_spray_triggers.after(animate_items),
                     animate_effects,
                 )
                     .chain(),
@@ -852,6 +935,76 @@ mod tests {
         assert_eq!(remote.len(), 1);
         assert_eq!(local[0].actor, remote[0].message.actor);
         assert_eq!(local[0].target, remote[0].message.target);
+    }
+
+    #[test]
+    fn spray_has_its_own_left_and_right_hand_clips() {
+        assert_eq!(ActionKind::Spray.animation(), CharacterAnimation::Spray);
+        assert_eq!(
+            ActionKind::Spray.first_person(),
+            Some(CharacterAnimation::FpSpray)
+        );
+        let left = ActionKind::Spray.with_hand(crate::containers::Hand::Left);
+        assert_eq!(left.animation(), CharacterAnimation::SprayL);
+        assert_eq!(left.first_person(), Some(CharacterAnimation::FpSprayL));
+    }
+
+    #[test]
+    fn a_spray_squeezes_its_trigger_then_releases_without_moving_the_item_root() {
+        let mut app = app();
+        let item = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(2.0, 1.0, 3.0),
+                GlobalTransform::from_translation(Vec3::new(2.0, 1.0, 3.0)),
+            ))
+            .id();
+        let visual = app
+            .world_mut()
+            .spawn((
+                ContainerVisual(item),
+                Transform::default(),
+                GlobalTransform::default(),
+                ChildOf(item),
+            ))
+            .id();
+        let trigger = app
+            .world_mut()
+            .spawn((SprayTrigger, Transform::default(), ChildOf(visual)))
+            .id();
+        app.world_mut().write_message(ActionCue {
+            actor: item,
+            item: Some(item),
+            kind: ActionKind::Spray,
+            target: Vec3::new(2.0, 1.0, 1.0),
+        });
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(0.05));
+        app.update();
+        assert_ne!(
+            app.world().get::<Transform>(trigger).unwrap().rotation,
+            Quat::IDENTITY
+        );
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(0.7));
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(trigger).unwrap().rotation,
+            Quat::IDENTITY
+        );
+        assert_eq!(
+            app.world_mut()
+                .query::<&EffectPart>()
+                .iter(app.world())
+                .count(),
+            0
+        );
+        assert_eq!(
+            app.world().get::<Transform>(item).unwrap().translation,
+            Vec3::new(2.0, 1.0, 3.0)
+        );
     }
 }
 

@@ -130,18 +130,20 @@ pub enum ContainerKind {
     WaterGun,
     /// Clears floor spills a swipe at a time. Holds nothing and never fills.
     Mop,
+    /// A precise chemical jet: surface delivery beyond cone-sprayer range.
+    ChemicalJet,
 }
 
 impl ContainerKind {
     /// Ordered wire schema. Container variants are append-only because serde's
     /// binary representation uses their discriminants in multiplayer.
-    pub const NETWORK_SCHEMA: &'static str = "Beaker|LargeBeaker|Bottle|Pill|Syringe|ChemicalCharge5|ChemicalCharge10|ChemicalCharge20|SprayBottle|Patch|PhPaper|PhPaperStrongAcid|PhPaperAcid|PhPaperNeutral|PhPaperBase|PhPaperStrongBase|SmokeProjector|SyringeGun|PressureSprayer|WaterGun|Mop";
+    pub const NETWORK_SCHEMA: &'static str = "Beaker|LargeBeaker|Bottle|Pill|Syringe|ChemicalCharge5|ChemicalCharge10|ChemicalCharge20|SprayBottle|Patch|PhPaper|PhPaperStrongAcid|PhPaperAcid|PhPaperNeutral|PhPaperBase|PhPaperStrongBase|SmokeProjector|SyringeGun|PressureSprayer|WaterGun|Mop|ChemicalJet";
 
     /// Every variant, in no particular order. Unlike [`Self::NETWORK_SCHEMA`]
     /// this is not wire-sensitive — it only drives which label textures
     /// `load_container_assets` loads up front — so nothing stops it being
     /// reordered or extended freely.
-    pub const ALL: [ContainerKind; 21] = [
+    pub const ALL: [ContainerKind; 22] = [
         ContainerKind::Beaker,
         ContainerKind::LargeBeaker,
         ContainerKind::Bottle,
@@ -163,6 +165,7 @@ impl ContainerKind {
         ContainerKind::PressureSprayer,
         ContainerKind::WaterGun,
         ContainerKind::Mop,
+        ContainerKind::ChemicalJet,
     ];
 
     pub fn capacity(self) -> Units {
@@ -182,6 +185,7 @@ impl ContainerKind {
             // shots before a trip back to refill.
             ContainerKind::PressureSprayer => Units::whole(45),
             ContainerKind::WaterGun => Units::whole(45),
+            ContainerKind::ChemicalJet => Units::whole(30),
             // Never holds anything; see `body::handle_apply_held`.
             ContainerKind::Mop => Units::ZERO,
             ContainerKind::Patch => Units::whole(10),
@@ -218,6 +222,7 @@ impl ContainerKind {
             ContainerKind::PressureSprayer => "Pressure Sprayer",
             ContainerKind::WaterGun => "Water Gun",
             ContainerKind::Mop => "Mop",
+            ContainerKind::ChemicalJet => "Chemical Jet",
         }
     }
 
@@ -251,6 +256,7 @@ impl ContainerKind {
             // Drawn from plain shapes in `dress_containers`; this texture is
             // only loaded because every kind gets a material.
             ContainerKind::Mop => "textures/items/bottle.png",
+            ContainerKind::ChemicalJet => "textures/items/pressure_sprayer.png",
         }
     }
 
@@ -278,6 +284,7 @@ impl ContainerKind {
             ContainerKind::PressureSprayer => (0.05, 0.20),
             ContainerKind::WaterGun => (0.045, 0.14),
             ContainerKind::Mop => (0.06, 0.8),
+            ContainerKind::ChemicalJet => (0.03, 0.14),
         }
     }
 
@@ -305,6 +312,7 @@ impl ContainerKind {
             ContainerKind::SyringeGun => 6.0,
             ContainerKind::PressureSprayer => 4.5,
             ContainerKind::WaterGun => 5.0,
+            ContainerKind::ChemicalJet => 7.0,
             _ => crate::interaction::REACH,
         }
     }
@@ -329,14 +337,34 @@ impl ContainerKind {
     }
 
     /// How much this item transfers per application — per hand-pour, per
-    /// splash, or (for a cone spray) per body caught in one press. Reuses
+    /// splash, or per airborne spray shot. Broad clouds share this fixed dose
+    /// across bodies caught at their first contact plane. Reuses
     /// `body`'s own `SPRAY_DOSE`/`HAND_TRANSFER` constants rather than a
     /// second, driftable copy of the numbers.
     pub fn application_dose(self) -> Units {
         match self {
             ContainerKind::SprayBottle | ContainerKind::PressureSprayer => crate::body::SPRAY_DOSE,
             ContainerKind::WaterGun => crate::body::WATER_GUN_DOSE,
+            ContainerKind::ChemicalJet => Units::whole(5),
             _ => crate::body::HAND_TRANSFER,
+        }
+    }
+
+    /// Surface delivery tools share body, floor and antagonist chemical routes.
+    pub fn is_spray(self) -> bool {
+        matches!(
+            self,
+            Self::SprayBottle | Self::PressureSprayer | Self::WaterGun | Self::ChemicalJet
+        )
+    }
+
+    pub(crate) fn nozzle(self) -> Vec3 {
+        match self {
+            Self::SprayBottle => Vec3::new(0.0, 0.055, -0.051),
+            Self::PressureSprayer => Vec3::new(0.0, 0.054, -0.093),
+            Self::WaterGun => Vec3::new(0.0, 0.027, -0.089),
+            Self::ChemicalJet => Vec3::new(0.0, 0.050, -0.151),
+            _ => Vec3::ZERO,
         }
     }
 
@@ -716,6 +744,11 @@ pub(crate) fn model_path(kind: ContainerKind) -> Option<&'static str> {
         ContainerKind::ChemicalCharge5
         | ContainerKind::ChemicalCharge10
         | ContainerKind::ChemicalCharge20 => "3dassets/glb/chem_charge.glb",
+        ContainerKind::SprayBottle => "3dassets/glb/chem_spray_bottle.glb",
+        ContainerKind::PressureSprayer => "3dassets/glb/chem_pressure_sprayer.glb",
+        ContainerKind::WaterGun => "3dassets/glb/chem_water_gun.glb",
+        ContainerKind::SyringeGun => "3dassets/glb/chem_syringe_gun.glb",
+        ContainerKind::ChemicalJet => "3dassets/glb/chem_chemical_jet.glb",
         _ => return None,
     })
 }
@@ -727,6 +760,11 @@ pub(crate) fn liquid_geometry(kind: ContainerKind) -> (f32, f32, f32) {
     match kind {
         ContainerKind::Bottle => (0.030, 0.064, -0.015),
         ContainerKind::Syringe => (0.009, 0.051, -0.003),
+        ContainerKind::SprayBottle => (0.029, 0.070, -0.009),
+        ContainerKind::PressureSprayer => (0.043, 0.134, -0.020),
+        ContainerKind::WaterGun => (0.029, 0.053, 0.053),
+        ContainerKind::SyringeGun => (0.009, 0.081, 0.051),
+        ContainerKind::ChemicalJet => (0.024, 0.065, 0.064),
         _ => (radius * 0.86, height * 0.92, 0.0),
     }
 }
@@ -766,6 +804,7 @@ fn is_glassware(kind: ContainerKind) -> bool {
             | ContainerKind::SprayBottle
             | ContainerKind::PressureSprayer
             | ContainerKind::WaterGun
+            | ContainerKind::ChemicalJet
     )
 }
 
@@ -871,6 +910,14 @@ pub(crate) fn dress_containers(
                 Mesh3d(meshes.add(Cylinder::new(radius, height))),
                 MeshMaterial3d(assets.material(kind)),
             ));
+        }
+        if kind == ContainerKind::SprayBottle {
+            crate::stagecraft::dress_spray_trigger(
+                &mut commands,
+                visual,
+                &mut meshes,
+                &mut materials,
+            );
         }
         // Most glassware uses its kind as the prompt. Debug fixtures and
         // future authored samples may arrive with a more useful replicated
@@ -1471,6 +1518,15 @@ fn update_liquid_visuals(
         // leave the liquid floating in the middle of the glass.
         let (_, height, center) = liquid_geometry(container.kind);
         transform.translation.y = center - (1.0 - fill) * height * 0.5;
+        if let Some(z) = match container.kind {
+            ContainerKind::WaterGun => Some(0.034),
+            ContainerKind::SyringeGun => Some(-0.005),
+            ContainerKind::ChemicalJet => Some(0.029),
+            _ => None,
+        } {
+            transform.rotation = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+            transform.translation = Vec3::new(0.0, center, z + (1.0 - fill) * height * 0.5);
+        }
 
         if let Some(material) = materials.get_mut(&material.0).as_mut() {
             let [r, g, b] = container.solution.color(&db.reagents);

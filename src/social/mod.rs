@@ -1094,6 +1094,9 @@ fn handle_parcel_opening(
     transforms: Query<&Transform>,
 ) {
     for request in requests.read() {
+        if request.spray_payload.is_some() {
+            continue;
+        }
         let Some(player) = crate::machines::chemist_entity(&chemists, request.client_id) else {
             continue;
         };

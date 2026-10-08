@@ -1187,30 +1187,45 @@ fn apply_chemistry(
         let Ok((actor, body)) = actors.get(player) else {
             continue;
         };
-        if body.0.collapsed {
+        if body.0.collapsed && request.spray_payload.is_none() {
             continue;
         }
-        let Some(item) = item_in_hand(player, request.hand, &inventory) else {
+        let Some(item) = request
+            .spray_payload
+            .or_else(|| item_in_hand(player, request.hand, &inventory))
+        else {
             continue;
         };
         let Ok(mut container) = containers.get_mut(item) else {
             continue;
         };
         let kind = container.kind;
+        let impact = request.spray_payload.is_some();
+        if kind.is_spray() && !impact {
+            continue;
+        }
         if !matches!(
             kind,
             ContainerKind::Beaker
                 | ContainerKind::LargeBeaker
                 | ContainerKind::Bottle
                 | ContainerKind::SprayBottle
-        ) {
+        ) && !kind.is_spray()
+        {
             continue;
         }
         let from = actor.translation;
-        let Some(touched) = reachable(from, site, at, kind.reach(), &solids) else {
+        let Some(touched) = (if impact {
+            request.point.or(Some(at.translation))
+        } else {
+            reachable(from, site, at, kind.reach(), &solids)
+        }) else {
             continue;
         };
         let (dose, _) = container.mutate(&db, |solution| solution.split(kind.application_dose()));
+        if dose.is_empty() {
+            continue;
+        }
         run.chemical_attempts = run.chemical_attempts.saturating_add(1);
         let treatment = Treatment::of(&dose, &db, &script.0.damage);
         let outcome = run.treat(&script.0, index, &treatment, threshold);
@@ -4757,6 +4772,82 @@ mod tests {
             "{}",
             damage(&app, joint)
         );
+    }
+
+    #[test]
+    fn every_spray_tool_can_open_blob_tissue_with_real_cleaner() {
+        for kind in [
+            ContainerKind::SprayBottle,
+            ContainerKind::PressureSprayer,
+            ContainerKind::WaterGun,
+            ContainerKind::ChemicalJet,
+        ] {
+            let mut app = exposure_app();
+            app.init_resource::<RadioLog>()
+                .add_message::<FromClient<ApplyHeldRequested>>()
+                .add_systems(Update, apply_chemistry.before(expose_to_world));
+            let index = place(&mut app, "a_tunnel", Vec3::new(0.0, 1.0, 0.0));
+            let target = app
+                .world_mut()
+                .query::<(Entity, &BlobSite)>()
+                .iter(app.world())
+                .find(|(_, site)| site.index as usize == index)
+                .unwrap()
+                .0;
+            let player = app
+                .world_mut()
+                .spawn((
+                    Chemist {
+                        client: ClientId::Server,
+                    },
+                    Body::default(),
+                    Transform::from_xyz(1.2, 1.0, 0.0),
+                ))
+                .id();
+            let mut container = Container::new(kind);
+            let cleaner = app.world().resource::<ChemDb>().reagent("space_cleaner");
+            let _ = container.solution.add(cleaner, chem_sim::Units::whole(15));
+            let item = app
+                .world_mut()
+                .spawn((
+                    container,
+                    InventorySlot {
+                        owner: player,
+                        slot: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
+                    },
+                ))
+                .id();
+            app.world_mut().write_message(FromClient {
+                client_id: ClientId::Server,
+                message: ApplyHeldRequested {
+                    aim: None,
+                    spray_payload: Some(item),
+                    hand: crate::containers::Hand::Right,
+                    target: Some(target),
+                    point: None,
+                },
+            });
+            app.update();
+            assert_eq!(
+                app.world()
+                    .resource::<BlobProgress>()
+                    .run
+                    .as_ref()
+                    .unwrap()
+                    .effective_doses,
+                1,
+                "{kind:?}"
+            );
+            assert_eq!(
+                app.world()
+                    .get::<Container>(item)
+                    .unwrap()
+                    .solution
+                    .total_volume(),
+                chem_sim::Units::whole(15) - kind.application_dose(),
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]

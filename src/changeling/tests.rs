@@ -885,6 +885,8 @@ fn the_full_finish_chills_tears_and_seals_it() {
     app.world_mut().write_message(FromClient {
         client_id: ClientId::Server,
         message: ApplyHeldRequested {
+            aim: None,
+            spray_payload: None,
             hand: Hand::Right,
             target: Some(knot),
             point: None,
@@ -919,6 +921,58 @@ fn the_full_finish_chills_tears_and_seals_it() {
         0,
         "the case went with it"
     );
+}
+
+#[test]
+fn ranged_spray_tools_can_chill_exposed_tissue_without_replacing_the_containment_loop() {
+    for kind in [
+        ContainerKind::PressureSprayer,
+        ContainerKind::WaterGun,
+        ContainerKind::ChemicalJet,
+    ] {
+        let mut app = app();
+        let courier = revealed(&mut app);
+        knock_down(&mut app, courier);
+        step(&mut app, 0.5);
+        let knot = one::<ChangelingTissue>(&mut app).unwrap();
+        let player = one::<Chemist>(&mut app).unwrap();
+        let chest = app.world().get::<Transform>(knot).unwrap().translation;
+        teleport(&mut app, player, chest + Vec3::X * (kind.reach() - 0.2));
+        let bottle = one::<Container>(&mut app).unwrap();
+        app.world_mut().get_mut::<Container>(bottle).unwrap().kind = kind;
+        app.world_mut().entity_mut(bottle).insert(InventorySlot {
+            owner: player,
+            slot: CarrySlot::Hand(Hand::Right),
+        });
+        // A measured spray may need several presses to reach the authored chill threshold.
+        for _ in 0..10 {
+            app.world_mut().write_message(FromClient {
+                client_id: ClientId::Server,
+                message: ApplyHeldRequested {
+                    aim: None,
+                    spray_payload: Some(bottle),
+                    hand: Hand::Right,
+                    target: Some(knot),
+                    point: None,
+                },
+            });
+            app.update();
+            if app.world().get::<ChangelingTissue>(knot).unwrap().state == TissueState::Stiff {
+                break;
+            }
+        }
+        assert_eq!(
+            app.world().get::<ChangelingTissue>(knot).unwrap().state,
+            TissueState::Stiff,
+            "{kind:?}"
+        );
+        assert_eq!(
+            op(&app).rupture,
+            0,
+            "cooling still needs strikes and containment"
+        );
+        assert_eq!(outcome(&app), None);
+    }
 }
 
 #[test]

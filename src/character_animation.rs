@@ -66,10 +66,18 @@ pub(crate) enum CharacterAnimation {
     SwirlL,
     FpSwirlR,
     FpSwirlL,
+    Spray,
+    SprayL,
+    FpSpray,
+    FpSprayL,
+    Swing,
+    SwingL,
+    FpSwing,
+    FpSwingL,
 }
 
 impl CharacterAnimation {
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 57] = [
         Self::Idle,
         Self::Stimulated,
         Self::Sedated,
@@ -119,6 +127,14 @@ impl CharacterAnimation {
         Self::SwirlL,
         Self::FpSwirlR,
         Self::FpSwirlL,
+        Self::Spray,
+        Self::SprayL,
+        Self::FpSpray,
+        Self::FpSprayL,
+        Self::Swing,
+        Self::SwingL,
+        Self::FpSwing,
+        Self::FpSwingL,
     ];
     pub const COUNT: usize = Self::ALL.len();
 
@@ -173,6 +189,14 @@ impl CharacterAnimation {
             Self::SwirlL => "SwirlL",
             Self::FpSwirlR => "FpSwirlR",
             Self::FpSwirlL => "FpSwirlL",
+            Self::Spray => "Spray",
+            Self::SprayL => "SprayL",
+            Self::FpSpray => "FpSpray",
+            Self::FpSprayL => "FpSprayL",
+            Self::Swing => "Swing",
+            Self::SwingL => "SwingL",
+            Self::FpSwing => "FpSwing",
+            Self::FpSwingL => "FpSwingL",
         }
     }
 
@@ -203,7 +227,15 @@ impl CharacterAnimation {
             | Self::SwirlR
             | Self::SwirlL
             | Self::FpSwirlR
-            | Self::FpSwirlL => 1,
+            | Self::FpSwirlL
+            | Self::Spray
+            | Self::SprayL
+            | Self::FpSpray
+            | Self::FpSprayL
+            | Self::Swing
+            | Self::SwingL
+            | Self::FpSwing
+            | Self::FpSwingL => 1,
             Self::Shiver
             | Self::WalkShiver
             | Self::Suspicious
@@ -330,7 +362,11 @@ impl CharacterAnimation {
             | Self::InjectL
             | Self::FpPunchL
             | Self::FpSplashL
-            | Self::FpInjectL => Some(1),
+            | Self::FpInjectL
+            | Self::SprayL
+            | Self::FpSprayL
+            | Self::SwingL
+            | Self::FpSwingL => Some(1),
             Self::Apply
             | Self::Charge
             | Self::CultAttack
@@ -342,7 +378,11 @@ impl CharacterAnimation {
             | Self::Inject
             | Self::FpPunch
             | Self::FpSplash
-            | Self::FpInject => Some(0),
+            | Self::FpInject
+            | Self::Spray
+            | Self::FpSpray
+            | Self::Swing
+            | Self::FpSwing => Some(0),
             _ => None,
         }
     }

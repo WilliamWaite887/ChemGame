@@ -231,6 +231,8 @@ mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: ClientId::Server,
                 message: ApplyHeldRequested {
+                    aim: None,
+                    spray_payload: None,
                     hand: Hand::Right,
                     target: Some(target),
                     point: None,

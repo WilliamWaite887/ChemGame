@@ -4681,13 +4681,13 @@
 }
 {
 "classname" "utility_spot"
-"origin" "245 4120 0"
+"origin" "300 4110 0"
 "id" "security.cell.1"
 "capacity" "1"
 }
 {
 "classname" "utility_spot"
-"origin" "245 4280 0"
+"origin" "300 4270 0"
 "id" "security.cell.2"
 "capacity" "1"
 }

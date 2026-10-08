@@ -72,6 +72,7 @@ mod showdown;
 mod smuggler;
 mod social;
 mod speech;
+mod spray;
 mod spy;
 mod stagecraft;
 mod textbook;

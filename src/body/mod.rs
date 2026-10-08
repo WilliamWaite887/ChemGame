@@ -84,6 +84,7 @@ pub struct BodyPlugin;
 
 impl Plugin for BodyPlugin {
     fn build(&self, app: &mut App) {
+        app.add_plugins(crate::spray::SprayPlugin);
         recovery::register(app);
         app.init_resource::<MetabolismClock>()
             .add_message::<ChemicalExposure>()
@@ -175,6 +176,11 @@ pub struct ApplyHeldRequested {
     pub target: Option<Entity>,
     /// World-space camera hit, used when the application is a floor pour.
     pub point: Option<Vec3>,
+    /// Camera direction is independent of crosshair focus, so spray can fire into open air.
+    pub aim: Option<Vec3>,
+    /// Authority-only payload at an already simulated impact. Never accepted from the wire.
+    #[serde(skip)]
+    pub(crate) spray_payload: Option<Entity>,
 }
 
 /// **R** - drink.
@@ -227,8 +233,10 @@ fn request_apply_held(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Option<Res<ButtonInput<MouseButton>>>,
     settings: Res<crate::settings::Settings>,
+    cameras: Query<(&GlobalTransform, &crate::player::PlayerCamera)>,
     players: Query<
         (
+            Entity,
             &crate::interaction::Focus,
             &crate::interaction::InteractionMode,
             &crate::containers::ActiveHand,
@@ -257,12 +265,17 @@ fn request_apply_held(
     if !use_hand && !apply {
         return;
     }
-    for (focus, mode, active) in &players {
+    for (player, focus, mode, active) in &players {
         if mode.is_roaming() {
             requests.write(ApplyHeldRequested {
                 hand: active.0,
                 target: focus.target,
                 point: focus.point,
+                aim: cameras
+                    .iter()
+                    .find(|(_, camera)| camera.chemist == player)
+                    .map(|(transform, _)| *transform.forward()),
+                spray_payload: None,
             });
         }
     }
@@ -322,7 +335,7 @@ fn handle_apply_held(
     held: Query<(Entity, &crate::containers::InventorySlot)>,
     mut containers: Query<&mut Container>,
     // Paired only because this system is at Bevy's parameter limit.
-    (chemist_bodies, mut puddles, residue): (
+    (chemist_bodies, mut puddles, residue, chemical_surfaces): (
         Query<(), With<Chemist>>,
         Query<(Entity, &Transform, &mut crate::chem_world::ChemicalPuddle)>,
         Query<(
@@ -330,6 +343,14 @@ fn handle_apply_held(
             &Transform,
             &crate::utility_ai::janitor::FloorResidue,
         )>,
+        Query<
+            (),
+            Or<(
+                With<crate::blob::BlobSite>,
+                With<crate::changeling::ChangelingTissue>,
+                With<crate::rogue_ai::AiDevice>,
+            )>,
+        >,
     ),
     test_subjects: Query<(), With<crate::character_lab::TestSubject>>,
     orders: Query<(
@@ -354,9 +375,10 @@ fn handle_apply_held(
         if !actor_position.is_finite() || request.point.is_some_and(|point| !point.is_finite()) {
             continue;
         }
-        if bodies
-            .get(player)
-            .is_ok_and(|(_, body, blood)| body.0.collapsed || blood.0.incapacitated())
+        if request.spray_payload.is_none()
+            && bodies
+                .get(player)
+                .is_ok_and(|(_, body, blood)| body.0.collapsed || blood.0.incapacitated())
         {
             continue;
         }
@@ -364,13 +386,45 @@ fn handle_apply_held(
         // confrontation item (a Syringe Gun, a Pressure Sprayer, a Water Gun)
         // reaches further than `ContainerKind::reach`'s ordinary hand-reach
         // default, and that per-item distance is not knowable until `kind` is.
-        let Some(held_entity) = crate::containers::item_in_hand(player, request.hand, &held) else {
+        let Some(held_entity) = request
+            .spray_payload
+            .or_else(|| crate::containers::item_in_hand(player, request.hand, &held))
+        else {
             continue;
         };
         let Ok(container) = containers.get(held_entity) else {
             continue;
         };
         let kind = container.kind;
+        let impact = request.spray_payload.is_some();
+        if kind.is_spray() && !impact {
+            let direction = request
+                .aim
+                .or_else(|| request.point.map(|p| p - actor_position))
+                .or_else(|| {
+                    request.target.and_then(|t| {
+                        transforms
+                            .get(t)
+                            .ok()
+                            .map(|at| at.translation - actor_position)
+                    })
+                })
+                .unwrap_or(*actor_transform.forward());
+            if let Ok(mut source) = containers.get_mut(held_entity) {
+                crate::spray::launch(
+                    &mut commands,
+                    &db,
+                    player,
+                    request.client_id,
+                    held_entity,
+                    request.hand,
+                    actor_transform,
+                    direction,
+                    &mut source,
+                );
+            }
+            continue;
+        }
 
         // A chemical charge is sealed. F is deliberately not another way to
         // pour or splash its payload.
@@ -388,12 +442,16 @@ fn handle_apply_held(
                 continue;
             };
             let endpoint = target_transform.translation;
-            if !crate::interaction::authority_target_in_reach(actor_position, endpoint, reach) {
+            if !impact
+                && !crate::interaction::authority_target_in_reach(actor_position, endpoint, reach)
+            {
                 continue;
             }
             Some(endpoint)
         } else if let Some(point) = request.point {
-            if !crate::interaction::authority_point_in_reach(actor_position, point, reach) {
+            if !impact
+                && !crate::interaction::authority_point_in_reach(actor_position, point, reach)
+            {
                 continue;
             }
             Some(point)
@@ -402,16 +460,18 @@ fn handle_apply_held(
             // floor hit was supplied.
             None
         };
-        if endpoint.is_some_and(|endpoint| {
-            solids.iter().any(|(transform, solid)| {
-                crate::interaction::authority_segment_blocked(
-                    actor_position,
-                    endpoint,
-                    transform.translation,
-                    solid.half_extents,
-                )
+        if !impact
+            && endpoint.is_some_and(|endpoint| {
+                solids.iter().any(|(transform, solid)| {
+                    crate::interaction::authority_segment_blocked(
+                        actor_position,
+                        endpoint,
+                        transform.translation,
+                        solid.half_extents,
+                    )
+                })
             })
-        }) {
+        {
             continue;
         }
 
@@ -516,120 +576,27 @@ fn handle_apply_held(
                     }
                     if let Ok(transform) = transforms.get(target) {
                         emit_world_sfx(&mut sounds, Sfx::DirectPour, transform.translation);
-                        crate::stagecraft::action(
-                            &mut commands,
-                            crate::stagecraft::ActionCue {
-                                actor: player,
-                                item: Some(held_entity),
-                                kind: crate::stagecraft::ActionKind::Pour,
-                                target: transform.translation,
-                            },
-                        );
+                        if !impact {
+                            crate::stagecraft::action(
+                                &mut commands,
+                                crate::stagecraft::ActionCue {
+                                    actor: player,
+                                    item: Some(held_entity),
+                                    kind: crate::stagecraft::ActionKind::Pour,
+                                    target: transform.translation,
+                                },
+                            );
+                        }
                     }
                 }
                 continue;
             }
 
-            // A cone-spray item (Pressure Sprayer, Water Gun) hits every body
-            // within its cone, regardless of which specific entity (if any)
-            // the crosshair actually resolved to — aiming a hose is about
-            // direction, not a single point target. `endpoint` is already
-            // reach/occlusion-validated above, so it is a safe aim source.
-            if kind.is_cone_spray() {
-                let Some(endpoint) = endpoint else {
-                    continue;
-                };
-                let aim_direction = (endpoint - actor_position).normalize_or_zero();
-                if aim_direction == Vec3::ZERO {
-                    continue;
-                }
-                let candidates = bodies.iter().filter_map(|(entity, _, _)| {
-                    transforms.get(entity).ok().map(|t| (entity, t.translation))
-                });
-                let hits = crate::interaction::bodies_in_cone(
-                    actor_position,
-                    aim_direction,
-                    reach,
-                    kind.cone_half_angle_deg(),
-                    candidates,
-                    &solids,
-                );
-                if hits.is_empty() {
-                    // Nobody caught in the cone — still wets the floor, same
-                    // as an ordinary hand-pour aimed at nothing but the
-                    // ground.
-                    if let Some(point) = request.point {
-                        let spilled = containers
-                            .get_mut(held_entity)
-                            .map(|mut source| {
-                                source
-                                    .mutate(&db, |solution| solution.split(kind.application_dose()))
-                                    .0
-                            })
-                            .unwrap_or_else(|_| chem_sim::Solution::unbounded());
-                        if spawn_puddle(&mut commands, spilled, point, Some(player)).is_some() {
-                            emit_world_sfx(&mut sounds, Sfx::Splash, point);
-                        }
-                    }
-                    continue;
-                }
-                for target in hits {
-                    let mut dose = containers
-                        .get_mut(held_entity)
-                        .map(|mut source| {
-                            source
-                                .mutate(&db, |solution| solution.split(kind.application_dose()))
-                                .0
-                        })
-                        .unwrap_or_else(|_| chem_sim::Solution::unbounded());
-                    if dose.is_empty() {
-                        // The container ran dry mid-cone; every further hit
-                        // would draw nothing too.
-                        break;
-                    }
-                    let snapshot = dose.clone();
-                    let Ok((_, mut body, mut blood)) = bodies.get_mut(target) else {
-                        continue;
-                    };
-                    let route = Route::Sprayed;
-                    let assessment = assess_exposure(&snapshot, route, &body, &blood, &db);
-                    let requested =
-                        orders
-                            .get(target)
-                            .is_ok_and(|(order, illicit, crisis, counter)| {
-                                !assessment.overdose
-                                    && order_authorizes_dose(
-                                        &snapshot,
-                                        order,
-                                        crate::orders::OrderKind::of(illicit, crisis, counter),
-                                        &db,
-                                    )
-                            });
-                    let crisis_care = crisis_targets.contains(target)
-                        && assessment.helpful
-                        && !assessment.illicit
-                        && !assessment.overdose;
-                    blood.0.receive(&mut dose, route, &mut body.0, &db);
-                    exposures.write(ChemicalExposure {
-                        actor: Some(player),
-                        target,
-                        route,
-                        source: ExposureSource::Direct,
-                        solution: snapshot,
-                        authorized: target == player
-                            || chemist_bodies.contains(target)
-                            || test_subjects.contains(target)
-                            || requested
-                            || crisis_care,
-                        helpful: assessment.helpful,
-                        harmful: assessment.harmful,
-                        illicit: assessment.illicit,
-                        overdose: assessment.overdose,
-                    });
-                    if let Ok(transform) = transforms.get(target) {
-                        emit_world_sfx(&mut sounds, Sfx::Splash, transform.translation);
-                    }
-                }
+            // Exposed antagonist surfaces own their chemical response.
+            if request
+                .target
+                .is_some_and(|target| chemical_surfaces.contains(target))
+            {
                 continue;
             }
 
@@ -653,7 +620,7 @@ fn handle_apply_held(
                     let Ok((_, mut body, mut blood)) = bodies.get_mut(target) else {
                         continue;
                     };
-                    let route = if kind == ContainerKind::SprayBottle {
+                    let route = if kind.is_spray() {
                         Route::Sprayed
                     } else {
                         Route::Touched
@@ -694,15 +661,18 @@ fn handle_apply_held(
                     });
                     if let Ok(transform) = transforms.get(target) {
                         emit_world_sfx(&mut sounds, Sfx::Splash, transform.translation);
-                        crate::stagecraft::action(
-                            &mut commands,
-                            crate::stagecraft::ActionCue {
-                                actor: player,
-                                item: Some(held_entity),
-                                kind: crate::stagecraft::ActionKind::Splash.with_hand(request.hand),
-                                target: transform.translation,
-                            },
-                        );
+                        if !impact {
+                            crate::stagecraft::action(
+                                &mut commands,
+                                crate::stagecraft::ActionCue {
+                                    actor: player,
+                                    item: Some(held_entity),
+                                    kind: crate::stagecraft::ActionKind::Splash
+                                        .with_hand(request.hand),
+                                    target: transform.translation,
+                                },
+                            );
+                        }
                     }
                     continue;
                 }
@@ -912,7 +882,7 @@ fn handle_consume(
             }
             continue;
         }
-        if container.kind == ContainerKind::SprayBottle {
+        if container.kind.is_spray() {
             continue;
         }
 
@@ -1324,7 +1294,13 @@ mod tests {
             .add_message::<ReactionsFired>()
             .add_systems(
                 Update,
-                (handle_apply_held, handle_consume, run_metabolism).chain(),
+                (
+                    crate::spray::advance,
+                    handle_apply_held,
+                    handle_consume,
+                    run_metabolism,
+                )
+                    .chain(),
             );
         app
     }
@@ -1361,6 +1337,45 @@ mod tests {
         assert_eq!(requests[0].hand, Hand::Left);
         assert_eq!(requests[0].target, Some(target));
         assert_eq!(requests[0].point, Some(Vec3::new(1.0, 2.0, 3.0)));
+    }
+
+    #[test]
+    fn applying_with_no_focus_still_sends_the_camera_aim() {
+        let mut app = App::new();
+        app.init_resource::<crate::local_input::LocalInputFrame>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<crate::settings::Settings>()
+            .add_message::<ApplyHeldRequested>()
+            .add_systems(Update, request_apply_held);
+        let player = app
+            .world_mut()
+            .spawn((
+                crate::player::LocalPlayer,
+                crate::interaction::Focus::default(),
+                crate::interaction::InteractionMode::Roaming,
+                crate::containers::ActiveHand(Hand::Left),
+            ))
+            .id();
+        let view = Transform::from_rotation(Quat::from_rotation_x(0.7));
+        app.world_mut().spawn((
+            crate::player::PlayerCamera { chemist: player },
+            GlobalTransform::from(view),
+        ));
+        app.world_mut()
+            .resource_mut::<crate::local_input::LocalInputFrame>()
+            .press_for_test(crate::local_input::Action::Apply);
+        app.update();
+        let requests: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<ApplyHeldRequested>>()
+            .drain()
+            .collect();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].target, None);
+        assert_eq!(requests[0].point, None);
+        assert!(requests[0].aim.unwrap().distance(*view.forward()) < 0.000001);
+        assert_eq!(requests[0].hand, Hand::Left);
+        assert!(requests[0].spray_payload.is_none());
     }
 
     /// A chemist holding `kind` filled with `amount` of `reagent`.
@@ -1566,12 +1581,15 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                aim: None,
+                spray_payload: None,
                 hand: Hand::Right,
                 target,
                 point: None,
             },
         });
         app.update();
+        crate::spray::finish_flights(app);
     }
 
     /// A loose beaker on the bench holding `contents`.
@@ -1732,6 +1750,8 @@ mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: ClientId::Server,
                 message: ApplyHeldRequested {
+                    aim: None,
+                    spray_payload: None,
                     hand,
                     target: None,
                     point: None,
@@ -1766,6 +1786,8 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                aim: None,
+                spray_payload: None,
                 hand: Hand::Left,
                 target: None,
                 point: None,
@@ -2038,6 +2060,8 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                aim: None,
+                spray_payload: None,
                 hand: Hand::Right,
                 target: None,
                 point: Some(Vec3::new(1.0, 0.0, 0.0)),
@@ -2073,6 +2097,8 @@ mod tests {
         let swipe = || FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                aim: None,
+                spray_payload: None,
                 hand: Hand::Right,
                 target: None,
                 point: Some(Vec3::new(1.1, 0.0, 0.0)),
@@ -2123,6 +2149,8 @@ mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: ClientId::Server,
                 message: ApplyHeldRequested {
+                    aim: None,
+                    spray_payload: None,
                     hand: Hand::Right,
                     target: None,
                     point: Some(Vec3::new(1.1, 0.0, 0.0)),
@@ -2150,6 +2178,8 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                aim: None,
+                spray_payload: None,
                 hand: Hand::Right,
                 target: Some(target),
                 point: Some(Vec3::new(20.0, crate::player::EYE_HEIGHT, 0.0)),
@@ -2190,6 +2220,8 @@ mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: ClientId::Server,
                 message: ApplyHeldRequested {
+                    aim: None,
+                    spray_payload: None,
                     hand: Hand::Right,
                     target: None,
                     point: Some(point),
@@ -2234,6 +2266,8 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                aim: None,
+                spray_payload: None,
                 hand: Hand::Right,
                 target: Some(target),
                 point: None,
@@ -2294,6 +2328,77 @@ mod tests {
     }
 
     #[test]
+    fn chemical_jet_delivers_a_measured_surface_dose_at_range_without_dosing_a_bystander() {
+        let mut app = test_app();
+        app.add_message::<crate::stagecraft::ActionCue>();
+        let (_, source) = chemist_holding(&mut app, ContainerKind::ChemicalJet, "dylovene", 5);
+        let target = app
+            .world_mut()
+            .spawn((
+                Body::default(),
+                Bloodstream::default(),
+                Transform::from_xyz(6.5, crate::player::EYE_HEIGHT, 0.0),
+            ))
+            .id();
+        let bystander = app
+            .world_mut()
+            .spawn((
+                Body::default(),
+                Bloodstream::default(),
+                Transform::from_xyz(6.4, crate::player::EYE_HEIGHT, 0.7),
+            ))
+            .id();
+        apply(&mut app, Some(target));
+        assert!(contents_of(&app, source).is_empty());
+        assert!(!blood_of(&app, target).is_empty());
+        assert!(blood_of(&app, bystander).is_empty());
+        let exposures: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<ChemicalExposure>>()
+            .drain()
+            .collect();
+        assert_eq!(exposures.len(), 1);
+        assert_eq!(exposures[0].route, Route::Sprayed);
+        assert_eq!(exposures[0].solution.total_volume(), Units::whole(5));
+        apply(&mut app, Some(target));
+        assert_eq!(
+            app.world_mut()
+                .resource_mut::<Messages<crate::stagecraft::ActionCue>>()
+                .drain()
+                .count(),
+            0,
+            "an empty tool emits no spray animation"
+        );
+    }
+
+    #[test]
+    fn chemical_jet_spends_a_shot_but_cannot_dose_through_walls_or_beyond_its_falling_arc() {
+        for (distance, blocked) in [(9.0, false), (6.0, true)] {
+            let mut app = test_app();
+            let (_, source) = chemist_holding(&mut app, ContainerKind::ChemicalJet, "dylovene", 20);
+            let target = app
+                .world_mut()
+                .spawn((
+                    Body::default(),
+                    Bloodstream::default(),
+                    Transform::from_xyz(distance, crate::player::EYE_HEIGHT, 0.0),
+                ))
+                .id();
+            if blocked {
+                app.world_mut().spawn((
+                    Transform::from_xyz(3.0, crate::player::EYE_HEIGHT, 0.0),
+                    crate::lab::Solid {
+                        half_extents: Vec3::new(0.1, 3.0, 3.0),
+                    },
+                ));
+            }
+            apply(&mut app, Some(target));
+            assert_eq!(contents_of(&app, source).total_volume(), Units::whole(15));
+            assert!(blood_of(&app, target).is_empty());
+        }
+    }
+
+    #[test]
     fn an_ordinary_syringe_still_cannot_reach_five_metres() {
         // Regression guard: widening the Syringe branch to include
         // SyringeGun must not widen an ordinary Syringe's own reach too.
@@ -2351,12 +2456,15 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                aim: None,
+                spray_payload: None,
                 hand: Hand::Right,
                 target: None,
                 point: Some(Vec3::new(3.0, crate::player::EYE_HEIGHT, 0.0)),
             },
         });
         app.update();
+        crate::spray::finish_flights(&mut app);
 
         let dylovene = app.world().resource::<ChemDb>().reagent("dylovene");
         assert!(blood_of(&app, in_cone_a)
@@ -2371,11 +2479,10 @@ mod tests {
             blood_of(&app, outside_cone).is_empty(),
             "a body outside the cone's half-angle is untouched — a cone weapon has no ally/hostile filter, only geometry"
         );
-        // Each of the two hits independently drew SPRAY_DOSE from the one
-        // shared tank.
+        // The bodies share the fixed shot, rather than multiplying its chemical volume.
         assert_eq!(
             contents_of(&app, source).total_volume(),
-            Units::whole(30 - 3 - 3)
+            Units::whole(30 - 3)
         );
         let records: Vec<_> = app
             .world_mut()
@@ -2386,7 +2493,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cone_sprays_second_hit_is_a_true_no_op_once_the_tank_runs_dry() {
+    fn a_cone_shares_its_last_dose_across_adjacent_bodies_without_duplicating_it() {
         let mut app = test_app();
         // Exactly one SPRAY_DOSE in the tank — only one of the two bodies can
         // possibly be dosed.
@@ -2411,17 +2518,20 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                aim: None,
+                spray_payload: None,
                 hand: Hand::Right,
                 target: None,
                 point: Some(Vec3::new(3.0, crate::player::EYE_HEIGHT, 0.0)),
             },
         });
         app.update();
+        crate::spray::finish_flights(&mut app);
 
         assert_eq!(
             contents_of(&app, source).total_volume(),
             Units::ZERO,
-            "the whole tank went to exactly one hit"
+            "the whole tank went to one shot"
         );
         let records: Vec<_> = app
             .world_mut()
@@ -2430,8 +2540,8 @@ mod tests {
             .collect();
         assert_eq!(
             records.len(),
-            1,
-            "the second hit drew from an empty tank and wrote no exposure"
+            2,
+            "both adjacent bodies share one fixed shot"
         );
         let dylovene = app.world().resource::<ChemDb>().reagent("dylovene");
         let hit_total = blood_of(&app, a).blood.volume_of(dylovene)
@@ -2464,14 +2574,17 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                aim: None,
+                spray_payload: None,
                 hand: Hand::Right,
                 target: Some(target),
                 point: None,
             },
         });
         app.update();
+        crate::spray::finish_flights(&mut app);
 
-        assert_eq!(contents_of(&app, source).total_volume(), Units::whole(30));
+        assert_eq!(contents_of(&app, source).total_volume(), Units::whole(27));
         assert!(blood_of(&app, target).is_empty());
     }
 

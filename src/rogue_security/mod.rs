@@ -538,6 +538,9 @@ fn handle_deterrent_use(
     mut officers: Query<&mut CrewRoute, With<RogueOfficer>>,
 ) {
     for request in requests.read() {
+        if request.spray_payload.is_some() {
+            continue;
+        }
         let Some(player) = chemist_entity(&chemists, request.client_id) else {
             continue;
         };

@@ -71,29 +71,38 @@ pub(super) fn intake(
         let Some(player) = chemist_entity(&chemists, request.client_id) else {
             continue;
         };
-        let Some(item) = item_in_hand(player, request.hand, &inventory) else {
+        let Some(item) = request
+            .spray_payload
+            .or_else(|| item_in_hand(player, request.hand, &inventory))
+        else {
             continue;
         };
         let Ok(mut container) = containers.get_mut(item) else {
             continue;
         };
         let kind = container.kind;
-        if !matches!(
+        let impact = request.spray_payload.is_some();
+        if kind.is_spray() && !impact {
+            continue;
+        }
+        if (!matches!(
             kind,
             ContainerKind::Beaker
                 | ContainerKind::LargeBeaker
                 | ContainerKind::Bottle
                 | ContainerKind::SprayBottle
-        ) || valid_action(
-            request.client_id,
-            target,
-            at.translation,
-            &chemists,
-            &actors,
-            &solids,
-            kind.reach(),
-        )
-        .is_none()
+        ) && !kind.is_spray())
+            || (!impact
+                && valid_action(
+                    request.client_id,
+                    target,
+                    at.translation,
+                    &chemists,
+                    &actors,
+                    &solids,
+                    kind.reach(),
+                )
+                .is_none())
         {
             continue;
         }

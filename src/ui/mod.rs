@@ -42,8 +42,8 @@ use crate::radio::{RadioChannel, RadioEntry, RadioLog, RadioPriority, RadioTone}
 use crate::shift::{
     can_call_it, shift_report, CallItAShift, CareerStage, ConditionChange, NpcRequisitionKind,
     NpcRequisitionRequested, OpenUpAgain, RequisitionKind, RequisitionRequested, ShiftReport,
-    ToggleAcceptingOrders, BATON_COST, OVERCLOCK_COST, PRESSURE_SPRAYER_COST, SYRINGE_GUN_COST,
-    WATER_GUN_COST, WRENCH_COST,
+    ToggleAcceptingOrders, AXE_COST, BATON_COST, CHEMICAL_JET_COST, OVERCLOCK_COST,
+    PRESSURE_SPRAYER_COST, STAFF_COST, SYRINGE_GUN_COST, WATER_GUN_COST, WRENCH_COST,
 };
 use crate::social::{
     resident_department, ConversationHistory, FavorOutcome, PersonalHistory, PublicRelationship,
@@ -184,7 +184,7 @@ pub(crate) fn section_title_color(kind: MachineKind) -> Color {
 /// Border, glow and top-down wash for a full panel frame, all in one accent.
 /// The wash sits over the frame's own `BackgroundColor` and fades out a third
 /// of the way down, so body text below it stays on plain `PANEL_BG`.
-fn shell_chrome(accent: Color) -> impl Bundle {
+pub(crate) fn shell_chrome(accent: Color) -> impl Bundle {
     (
         BorderColor::all(accent.mix(&PANEL_BG, 0.35)),
         BoxShadow(vec![
@@ -211,7 +211,7 @@ fn shell_chrome(accent: Color) -> impl Bundle {
 }
 
 /// A thin rule under a panel title that fades from the accent to nothing.
-fn accent_rule(accent: Color) -> impl Bundle {
+pub(crate) fn accent_rule(accent: Color) -> impl Bundle {
     (
         Node {
             width: percent(100),
@@ -283,7 +283,7 @@ impl Plugin for UiPlugin {
                 // the same ordering `settings::sync_sliders` uses and for the
                 // same reason.
                 sync_thermostat_slider,
-                animate_beaker_previews,
+                (animate_beaker_previews, mixing::update_live_readouts),
                 update_phase_banner,
                 update_order_queue,
                 (update_vitals_panel, update_hotbar, update_room_label),
@@ -322,6 +322,8 @@ impl Plugin for UiPlugin {
         .init_resource::<BookIconAssets>()
         .init_resource::<TooltipState>()
         .init_resource::<mixing::PackagingDraft>()
+        .init_resource::<mixing::AmountDraft>()
+        .init_resource::<mixing::TransferTargets>()
         .add_systems(
             Update,
             mixing::type_label
@@ -396,10 +398,17 @@ enum PanelAction {
     Empty(MachineSlot),
     ToBuffer(ReagentId, Units, MachineSlot),
     ToContainer(ReagentId, Units, MachineSlot),
+    /// Mixing Chamber only: from this beaker into the other one.
+    ToOtherBeaker(ReagentId, Units, MachineSlot),
     Agitate(AgitateDirection),
     Package(ContainerKind),
     FinishPackage,
     FocusPackageLabel,
+    /// Start typing a custom transfer amount - see [`mixing::AmountDraft`].
+    FocusAmount,
+    /// Mixing Chamber: where this side's transfer buttons pour (`C` is the
+    /// chamber) - see [`mixing::TransferTargets`].
+    SetTransferTarget(MachineSlot, MachineSlot),
     PrintReport(u64),
     Analyze,
     /// Locally highlights a band in the analyzer. The actual separation is
@@ -713,6 +722,8 @@ struct PanelViews<'w, 's> {
     hplc: Res<'w, HplcView>,
     icons: Res<'w, BookIconAssets>,
     packaging: Res<'w, mixing::PackagingDraft>,
+    amount: Res<'w, mixing::AmountDraft>,
+    targets: Res<'w, mixing::TransferTargets>,
     mixing_scroll: Query<'w, 's, (&'static mixing::ScrollArea, &'static ScrollPosition)>,
     reports: Query<'w, 's, &'static crate::analysis_reports::AnalyzerSnapshot>,
     panes: Query<'w, 's, &'static ScrollPosition, (With<ScrollPane>, Without<SkipScrollRestore>)>,
@@ -821,8 +832,10 @@ struct PanelSignature {
     /// updates smoothly without rebuilding the entire panel every frame.
     agitation: Option<(Entity, MachineSlot, i32, i32)>,
     packaging: mixing::PackagingDraft,
+    amount_draft: mixing::AmountDraft,
+    transfer_targets: mixing::TransferTargets,
     report: Option<u64>,
-    buffer_metrics: Option<(i32, i16, i16)>,
+    buffer_metrics: Option<(i16, i16)>,
     security_text: String,
     amount: Option<Units>,
     /// Whole seconds of EMP lockout remaining. The coarse bucket keeps the
@@ -949,6 +962,8 @@ impl Default for PanelSignature {
             reacting_c: false,
             agitation: None,
             packaging: default(),
+            amount_draft: default(),
+            transfer_targets: default(),
             report: None,
             buffer_metrics: None,
             security_text: String::new(),
@@ -1762,10 +1777,13 @@ fn sync_panel(
 
     let signature = PanelSignature {
         packaging: views.packaging.clone(),
-        buffer_metrics: machine_parts.and_then(|(_, _, b, ..)| b).map(|b| {
-            let (ph, purity) = panel_quality(&b.0);
-            ((b.0.temperature.0 * 10.0) as i32, ph, purity)
-        }),
+        amount_draft: views.amount.clone(),
+        transfer_targets: views.targets.clone(),
+        // No temperature: drift rebuilt the whole panel every few frames and
+        // threw away the scroll. `mixing::update_live_readouts` patches it.
+        buffer_metrics: machine_parts
+            .and_then(|(_, _, b, ..)| b)
+            .map(|b| panel_quality(&b.0)),
         security_text: board
             .security
             .as_deref()
@@ -2119,6 +2137,7 @@ fn sync_panel(
                                                 marked,
                                                 reacting,
                                                 &views.icons,
+                                                &views.amount,
                                             );
                                         }
                                         MachineKind::MixingChamber => {
@@ -2133,6 +2152,8 @@ fn sync_panel(
                                                 loaded_b,
                                                 agitation,
                                                 &views.packaging,
+                                                &views.amount,
+                                                &views.targets,
                                                 std::array::from_fn(|index| {
                                                     views
                                                         .mixing_scroll
@@ -3314,7 +3335,7 @@ fn draw_department_sellers(
                     .collect();
                 items.push((
                     "Water Gun".to_string(),
-                    "Cheap and weak, but hits everyone caught in its spray, not just one target."
+                    "Cheap and weak. Fires a broad airborne spray; nearby bodies share its dose, and missed liquid falls onto the floor."
                         .to_string(),
                     WATER_GUN_COST,
                     PanelAction::NpcPack(NpcRequisitionKind::SatoWaterGun),
@@ -3332,7 +3353,7 @@ fn draw_department_sellers(
             panel,
             "Tech Lindqvist",
             shift.npc_standing("Tech Lindqvist"),
-            "Sells a coil that overclocks the Reaction Chamber, a pair of longer-reach confrontation tools, and a wrench.",
+            "Sells chemistry delivery tools, an overclock coil, and heavy melee tools.",
             &[
                 (
                     "Overclock Coil".to_string(),
@@ -3350,10 +3371,22 @@ fn draw_department_sellers(
                 ),
                 (
                     "Pressure Sprayer".to_string(),
-                    "A pressurized sprayer: longer reach than a hand bottle, and it catches everyone in its cone."
+                    "A pressurized sprayer with a longer airborne arc. Nearby bodies share its broad spray; missed liquid lands on the floor."
                         .to_string(),
                     PRESSURE_SPRAYER_COST,
                     PanelAction::NpcPack(NpcRequisitionKind::LindqvistPressureSprayer),
+                ),
+                (
+                    "Chemical Jet".to_string(),
+                    "Fires a narrow 5u chemical jet. Aim its falling arc at bodies or exposed surfaces; missed liquid becomes a floor spill.".to_string(),
+                    CHEMICAL_JET_COST,
+                    PanelAction::NpcPack(NpcRequisitionKind::LindqvistChemicalJet),
+                ),
+                (
+                    "Emergency Axe".to_string(),
+                    crate::combat::MeleeKind::Axe.description().to_string(),
+                    AXE_COST,
+                    PanelAction::NpcPack(NpcRequisitionKind::LindqvistAxe),
                 ),
                 (
                     "Wrench".to_string(),
@@ -3367,12 +3400,17 @@ fn draw_department_sellers(
             panel,
             crate::social::BEX,
             shift.npc_standing(crate::social::BEX),
-            "Issues a baton to a chemist the Warden trusts to use it.",
+            "Issues defensive melee tools to a chemist the Warden trusts to use them.",
             &[(
                 "Security Baton".to_string(),
                 "Light and quick, with a little more reach than a fist.".to_string(),
                 BATON_COST,
                 PanelAction::NpcPack(NpcRequisitionKind::BexBaton),
+            ), (
+                "Defensive Staff".to_string(),
+                crate::combat::MeleeKind::Staff.description().to_string(),
+                STAFF_COST,
+                PanelAction::NpcPack(NpcRequisitionKind::BexStaff),
             )],
         ),
         // Bridge trades in information, not supplies, so it has no shop —
@@ -3730,6 +3768,7 @@ fn chemmaster5000_body(
     marked: Option<&crate::labels::Label>,
     reacting: bool,
     icons: &BookIconAssets,
+    draft: &mixing::AmountDraft,
 ) {
     let selected = amount.map(|a| a.0).unwrap_or(Units::whole(10));
 
@@ -3834,8 +3873,9 @@ fn chemmaster5000_body(
                         "METERED TRANSFER",
                         "Choose the exact volume used by every stock control.",
                         |section| {
-                            section.spawn(row()).with_children(|row| {
-                                for step in [1, 5, 10, 25, 50] {
+                            const STEPS: [i32; 5] = [1, 5, 10, 25, 50];
+                            section.spawn(wrap_row()).with_children(|row| {
+                                for step in STEPS {
                                     let units = Units::whole(step);
                                     let mut entity = row.spawn(styled_button(
                                         format!("{step}u"),
@@ -3846,6 +3886,17 @@ fn chemmaster5000_body(
                                         entity.insert(Selected);
                                     }
                                 }
+                                let custom = !STEPS.iter().any(|s| Units::whole(*s) == selected);
+                                mixing::amount_field(
+                                    row,
+                                    draft,
+                                    if custom {
+                                        selected.to_string()
+                                    } else {
+                                        "Custom".into()
+                                    },
+                                    custom,
+                                );
                             });
                         },
                     );
@@ -9352,6 +9403,7 @@ fn hotbar_container_name(kind: ContainerKind) -> &'static str {
         ContainerKind::SmokeProjector => "Smoke Proj.",
         ContainerKind::LargeBeaker => "Lg. Beaker",
         ContainerKind::PressureSprayer => "Press. Spr.",
+        ContainerKind::ChemicalJet => "Chem. Jet",
         ContainerKind::SprayBottle => "Spray Btl.",
         ContainerKind::Patch => "Patch",
         _ => kind.label(),
@@ -11525,6 +11577,8 @@ fn handle_panel_clicks(
     mut hplc_view: ResMut<HplcView>,
     mut social_view: ResMut<SocialView>,
     mut packaging: ResMut<mixing::PackagingDraft>,
+    mut amount_draft: ResMut<mixing::AmountDraft>,
+    mut targets: ResMut<mixing::TransferTargets>,
     activation: crate::menu::ControlActivation,
 ) {
     let Some((player, mut mode)) = modes.iter_mut().next() else {
@@ -11700,6 +11754,9 @@ fn handle_panel_clicks(
         if !matches!(action, PanelAction::FocusPackageLabel) {
             packaging.editing = false;
         }
+        if !matches!(action, PanelAction::FocusAmount) {
+            amount_draft.editing = false;
+        }
         match action {
             PanelAction::SetAmount(units) => {
                 if let Ok(mut amount) = amounts.get_mut(machine) {
@@ -11758,6 +11815,15 @@ fn handle_panel_clicks(
                     slot: *slot,
                 });
             }
+            PanelAction::ToOtherBeaker(reagent, amount, slot) => {
+                out.transfer.write(BufferTransferRequested {
+                    machine,
+                    reagent: *reagent,
+                    amount: *amount,
+                    direction: BufferDirection::ToOtherBeaker,
+                    slot: *slot,
+                });
+            }
             PanelAction::Agitate(direction) => {
                 out.agitate.write(AgitateRequested {
                     machine,
@@ -11770,6 +11836,11 @@ fn handle_panel_clicks(
             }
             PanelAction::FocusPackageLabel => {
                 packaging.editing = true;
+            }
+            PanelAction::SetTransferTarget(from, to) => targets.set(*from, *to),
+            PanelAction::FocusAmount => {
+                amount_draft.cursor = amount_draft.text.len();
+                amount_draft.editing = true;
             }
             PanelAction::FinishPackage => {
                 packaging.nonce += 1;
@@ -12297,6 +12368,8 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<BookView>()
             .init_resource::<mixing::PackagingDraft>()
+            .init_resource::<mixing::AmountDraft>()
+            .init_resource::<mixing::TransferTargets>()
             .init_resource::<HplcView>()
             .init_resource::<SocialView>()
             .add_message::<DispenseRequested>()

@@ -35,7 +35,7 @@ use crate::AppState;
 /// Walking pace, metres per second.
 const WALK_SPEED: f32 = 2.1;
 /// Close enough to count as arrived.
-const ARRIVE_EPSILON: f32 = 0.12;
+pub(crate) const ARRIVE_EPSILON: f32 = 0.12;
 /// Close enough to a post to count as *standing at* it rather than merely
 /// having walked nearby — used only for presentation (which animation to
 /// play), so it stays generous relative to [`ARRIVE_EPSILON`]'s tight

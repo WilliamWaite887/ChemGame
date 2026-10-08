@@ -33,7 +33,8 @@ const CELL_SPOTS: [&str; 2] = ["security.cell.1", "security.cell.2"];
 const BOOKING_SECONDS: f32 = 4.0;
 /// The escort stops this far short, in the corridor outside a cell rather
 /// than in its 1.5 m opening, where he would block the prisoner going in.
-const ESCORT_REACH: f32 = 2.4;
+/// The cell spots sit 2.5 m inside the opening, so this must clear that.
+const ESCORT_REACH: f32 = 3.5;
 /// Close enough to be standing at the terminal behind the counter.
 const DESK_REACH: f32 = 0.5;
 
@@ -78,16 +79,17 @@ impl Leg {
     }
 }
 
-/// Replaces despawning a secured operative. One who cannot walk is carried
-/// off as before; one who can stops being the operative and becomes a
-/// [`Prisoner`].
+/// Replaces despawning a secured operative. One who has collapsed is carried
+/// off as before; anyone else stops being the operative and becomes a
+/// [`Prisoner`]. A sedated one is led in once he comes round (an errand
+/// waits out sedation), and one in Medical's hands once they let him go.
 pub(super) fn take_into_custody(
     commands: &mut Commands,
     operative: Entity,
-    down: bool,
+    collapsed: bool,
     name: &str,
 ) {
-    if down {
+    if collapsed {
         commands.entity(operative).despawn();
         return;
     }

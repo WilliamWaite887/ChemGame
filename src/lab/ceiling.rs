@@ -1,4 +1,4 @@
-//! Shallow ceiling finishes derived from the existing roof, with no collision.
+//! Shallow ceiling finishes and spray barriers derived from the existing roof.
 //!
 //! Roof brushes remain the shell authority. Panel seams, support ribs, vents,
 //! and housings for the map's existing lights are combined by material in
@@ -21,11 +21,23 @@ use crate::AppState;
 const PANEL_PITCH: f32 = 1.6;
 const RIB_PITCH: f32 = PANEL_PITCH * 3.0;
 const CHUNK_SIZE: f32 = PANEL_PITCH * 8.0;
-#[cfg(any(feature = "trenchbroom", test))]
 const MAX_DROP: f32 = 0.12;
-#[cfg(feature = "trenchbroom")]
 const MIN_CLEARANCE: f32 = 2.75;
 const EPSILON: f32 = 0.0001;
+
+/// The panel underside is the visible impact plane. Low tunnel roofs have no
+/// decorative finish, so their authored underside remains the impact plane.
+pub(super) fn spray_barrier(mut min: Vec3, max: Vec3) -> (Transform, super::SprayBarrier) {
+    if min.y - MAX_DROP >= MIN_CLEARANCE {
+        min.y -= super::CEILING_PANEL_DROP;
+    }
+    (
+        Transform::from_translation((min + max) * 0.5),
+        super::SprayBarrier {
+            half_extents: (max - min) * 0.5,
+        },
+    )
+}
 
 pub(super) struct CeilingPlugin;
 
@@ -532,6 +544,17 @@ mod tests {
             .collect();
         assert_eq!(above.len(), 1);
         assert_eq!(above[0].height, 3.0);
+    }
+
+    #[test]
+    fn spray_barriers_follow_visible_panels_and_unfinished_tunnel_roofs() {
+        for (roof, expected) in [(3.0, 3.0 - super::super::CEILING_PANEL_DROP), (1.5, 1.5)] {
+            let (at, barrier) =
+                spray_barrier(Vec3::new(-4.0, roof, -2.0), Vec3::new(4.0, roof + 0.1, 2.0));
+            assert!((at.translation.y - barrier.half_extents.y - expected).abs() < EPSILON);
+            assert_eq!(barrier.half_extents.x, 4.0);
+            assert_eq!(barrier.half_extents.z, 2.0);
+        }
     }
 
     #[test]

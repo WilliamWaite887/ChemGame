@@ -172,6 +172,8 @@ fn equip(world: &mut World, player: Entity, contents: &[(&str, i32)]) {
 
 fn pour(world: &mut World, target: Entity) {
     world.write_message(crate::body::ApplyHeldRequested {
+        aim: None,
+        spray_payload: None,
         hand: Hand::Right,
         target: Some(target),
         point: None,

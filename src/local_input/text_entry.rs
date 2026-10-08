@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 pub(crate) enum Target {
     Label(Entity),
     Packaging(Entity),
+    /// A typed transfer amount at the ChemMaster 5000 or Mixing Chamber.
+    Amount(Entity),
     Search,
     SaveName,
     NewCareerName,
@@ -35,10 +37,24 @@ struct Session {
 impl Session {
     fn insert(&mut self, text: &str) {
         self.cursor = boundary(&self.text, self.cursor);
+        // An amount takes a character at a time, each only if the result is
+        // still an amount - so a third decimal or second point never lands.
+        if self.numeric() {
+            for c in text.chars() {
+                if self.text.chars().count() >= self.limit {
+                    break;
+                }
+                let mut next = self.text.clone();
+                next.insert(self.cursor, c);
+                if amount_shape(&next) {
+                    self.text = next;
+                    self.cursor += c.len_utf8();
+                }
+            }
+            return;
+        }
         let room = self.limit.saturating_sub(self.text.chars().count());
-        // Control characters only: every remaining field is free text, so the
-        // filter that used to narrow an address to IP syntax has no target
-        // left to narrow.
+        // Control characters only: every remaining field is free text.
         let value: String = text
             .chars()
             .filter(|c| !c.is_control())
@@ -52,7 +68,7 @@ impl Session {
         match key {
             KeyCode::Enter | KeyCode::NumpadEnter => self.finish(Outcome::Submit),
             KeyCode::Escape => self.finish(Outcome::Cancel),
-            KeyCode::Tab if matches!(self.target, Some(Target::Packaging(_))) => {
+            KeyCode::Tab if matches!(self.target, Some(Target::Packaging(_) | Target::Amount(_))) => {
                 self.finish(Outcome::Cancel)
             }
             KeyCode::Tab => {}
@@ -83,6 +99,11 @@ impl Session {
             }
         }
     }
+    /// Amount fields get the numpad, for every input device: a controller
+    /// has no keys, and a mouse can click it as easily as type.
+    fn numeric(&self) -> bool {
+        matches!(self.target, Some(Target::Amount(_)))
+    }
     fn finish(&mut self, outcome: Outcome) {
         if outcome == Outcome::Cancel {
             self.text.clone_from(&self.original);
@@ -92,6 +113,14 @@ impl Session {
         self.fallback = false;
         self.steam_open = false;
     }
+}
+/// Digits with at most one point and at most two digits after it - the
+/// hundredths a `Units` holds. Partial input like `3.` is fine.
+pub(crate) fn amount_shape(text: &str) -> bool {
+    let (whole, decimals) = text.split_once('.').unwrap_or((text, ""));
+    whole.chars().all(|c| c.is_ascii_digit())
+        && decimals.len() <= 2
+        && decimals.chars().all(|c| c.is_ascii_digit())
 }
 fn boundary(text: &str, cursor: usize) -> usize {
     let mut cursor = cursor.min(text.len());
@@ -155,6 +184,7 @@ fn select_and_edit(
     modes: Query<&InteractionMode, With<LocalPlayer>>,
     labels: Option<Res<crate::labels::LabelDraft>>,
     packaging: Option<Res<crate::ui::mixing::PackagingDraft>>,
+    amount: Option<Res<crate::ui::mixing::AmountDraft>>,
     book: Option<Res<crate::textbook::TextbookView>>,
     rename: Option<Res<crate::menu::PendingRename>>,
     new_career: Option<Res<crate::menu::PendingNewCareer>>,
@@ -205,6 +235,12 @@ fn select_and_edit(
                     )
                 })
             })
+            .or_else(|| {
+                amount.as_ref().filter(|d| d.editing).and_then(|d| {
+                    d.machine
+                        .map(|e| (Target::Amount(e), d.text.clone(), 8))
+                })
+            })
         }
     } else {
         None
@@ -222,6 +258,9 @@ fn select_and_edit(
             editor.session.limit = limit;
             editor.session.insert(&text);
             editor.session.original = editor.session.text.clone();
+            // Up at once, and never Steam's keyboard, which is for words.
+            editor.session.fallback = editor.session.numeric();
+            editor.session.requested = editor.session.numeric();
         }
         // Opening a field with A/Enter must not also submit it.
         events.clear();
@@ -255,7 +294,7 @@ fn controller_text(
         input.consume_all();
         return;
     }
-    let reopen = input.take(Action::TextEntry);
+    let reopen = input.take(Action::TextEntry) && !editor.session.numeric();
     if input.controller != ControllerSource::None && (!editor.session.requested || reopen) {
         editor.session.requested = true;
         editor.session.steam_open = client
@@ -332,8 +371,10 @@ fn open_steam_keyboard(editor: &mut TextEntry, client: &bevy_steamworks::Client)
     success
 }
 
+/// Whether the drawn keyboard is the numpad, so switching straight from a
+/// text field to an amount field redraws it.
 #[derive(Component)]
-struct KeyboardRoot;
+struct KeyboardRoot(bool);
 #[derive(Component)]
 struct KeyboardText;
 #[derive(Component, Clone, Copy)]
@@ -345,6 +386,7 @@ enum KeyboardKey {
     Right,
     Submit,
     Cancel,
+    Clear,
 }
 
 fn keyboard_clicks(
@@ -373,6 +415,10 @@ fn keyboard_clicks(
             KeyboardKey::Right => editor.session.key(KeyCode::ArrowRight, None),
             KeyboardKey::Submit => editor.session.finish(Outcome::Submit),
             KeyboardKey::Cancel => editor.session.finish(Outcome::Cancel),
+            KeyboardKey::Clear => {
+                editor.session.text.clear();
+                editor.session.cursor = 0;
+            }
         }
     }
 }
@@ -380,30 +426,47 @@ fn keyboard_clicks(
 fn draw_keyboard(
     mut commands: Commands,
     editor: Res<TextEntry>,
-    roots: Query<Entity, With<KeyboardRoot>>,
+    roots: Query<(Entity, &KeyboardRoot)>,
     mut texts: Query<&mut Text, With<KeyboardText>>,
+    machines: Query<&crate::machines::Machine>,
 ) {
-    if !editor.session.fallback {
-        for root in &roots {
+    let numeric = editor.session.numeric();
+    let mut drawn = false;
+    for (root, kind) in &roots {
+        if editor.session.fallback && kind.0 == numeric {
+            drawn = true;
+        } else {
             commands.entity(root).try_despawn();
         }
+    }
+    if !editor.session.fallback {
         return;
     }
-    let caption = format!(
-        "{}|{}\nA: select key   B: cancel   Shift: {}",
-        &editor.session.text[..editor.session.cursor],
-        &editor.session.text[editor.session.cursor..],
-        if editor.session.shifted { "on" } else { "off" }
-    );
+    let (before, after) = editor.session.text.split_at(editor.session.cursor);
+    let caption = if numeric {
+        format!("{before}|{after} u")
+    } else {
+        format!(
+            "{before}|{after}\nA: select key   B: cancel   Shift: {}",
+            if editor.session.shifted { "on" } else { "off" }
+        )
+    };
     for mut text in &mut texts {
         text.0.clone_from(&caption);
     }
-    if !roots.is_empty() {
+    if drawn {
+        return;
+    }
+    if let Some(Target::Amount(machine)) = editor.session.target {
+        let accent = machines
+            .get(machine)
+            .map_or(crate::ui::BOOK_ACCENT, |m| crate::ui::machine_accent(m.kind));
+        draw_numpad(&mut commands, caption, accent);
         return;
     }
     commands
         .spawn((
-            KeyboardRoot,
+            KeyboardRoot(false),
             crate::menu::NavigationScope(1000),
             GlobalZIndex(1000),
             Node {
@@ -459,6 +522,99 @@ fn draw_keyboard(
         });
 }
 
+/// A calculator-style pad for typing an amount, framed like the machine
+/// panel it opened from: same chrome, accent, readout box and button tones.
+fn draw_numpad(commands: &mut Commands, caption: String, accent: Color) {
+    use crate::ui::{label, styled_button, ButtonTone, LABEL_INK, PANEL_BG, SECTION_BG, TEXT, TEXT_DIM};
+    let key = |text: char| (text.to_string(), KeyboardKey::Character(text), ButtonTone::Choice);
+    let rows = [
+        [key('7'), key('8'), key('9')],
+        [key('4'), key('5'), key('6')],
+        [key('1'), key('2'), key('3')],
+        [
+            key('.'),
+            key('0'),
+            ("Del".into(), KeyboardKey::Backspace, ButtonTone::Utility),
+        ],
+        [
+            ("Cancel".into(), KeyboardKey::Cancel, ButtonTone::Utility),
+            ("Clear".into(), KeyboardKey::Clear, ButtonTone::Utility),
+            ("Done".into(), KeyboardKey::Submit, ButtonTone::Primary),
+        ],
+    ];
+    commands
+        .spawn((
+            KeyboardRoot(true),
+            crate::menu::NavigationScope(1000),
+            GlobalZIndex(1000),
+            Node {
+                position_type: PositionType::Absolute,
+                left: percent(50),
+                top: percent(50),
+                margin: UiRect::new(px(-142), px(0), px(-215), px(0)),
+                width: px(284),
+                padding: UiRect::all(px(16)),
+                row_gap: px(8),
+                flex_direction: FlexDirection::Column,
+                border: UiRect::all(px(2)),
+                border_radius: BorderRadius::all(px(8)),
+                ..default()
+            },
+            BackgroundColor(PANEL_BG),
+            crate::ui::shell_chrome(accent),
+        ))
+        .with_children(|pad| {
+            pad.spawn(label("AMOUNT", 13.0, accent.mix(&TEXT, 0.25)));
+            pad.spawn(crate::ui::accent_rule(accent));
+            pad.spawn((
+                Node {
+                    width: percent(100),
+                    padding: UiRect::axes(px(12), px(8)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                    justify_content: JustifyContent::FlexEnd,
+                    ..default()
+                },
+                BackgroundColor(SECTION_BG),
+                BorderColor::all(LABEL_INK),
+            ))
+            .with_children(|readout| {
+                readout.spawn((label(caption, 24.0, LABEL_INK), KeyboardText));
+            });
+            for row in rows {
+                pad.spawn(Node {
+                    width: percent(100),
+                    justify_content: JustifyContent::SpaceBetween,
+                    ..default()
+                })
+                .with_children(|line| {
+                    for (text, key, tone) in row {
+                        line.spawn(styled_button(text, key, tone)).insert(Node {
+                            width: px(76),
+                            height: px(42),
+                            margin: UiRect::all(px(2)),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            border: UiRect {
+                                left: px(1),
+                                right: px(1),
+                                top: px(1),
+                                bottom: px(2),
+                            },
+                            border_radius: BorderRadius::all(px(4)),
+                            ..default()
+                        });
+                    }
+                });
+            }
+            pad.spawn(label(
+                "Exact to 0.01u.  Type or press keys - Enter / A to confirm, Esc / B to cancel.",
+                12.0,
+                TEXT_DIM,
+            ));
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,6 +643,19 @@ mod tests {
         pasted.insert("host.local:5327 /é\n");
         assert_eq!(pasted.text, "host.local:5327 /é");
     }
+    #[test]
+    fn amount_fields_take_only_digits_and_a_point() {
+        let mut session = Session {
+            target: Some(Target::Amount(Entity::PLACEHOLDER)),
+            limit: 8,
+            ..default()
+        };
+        session.insert("1a2.-5u");
+        assert_eq!(session.text, "12.5");
+        session.insert("6.79");
+        assert_eq!(session.text, "12.56", "a third decimal or second point never lands");
+    }
+
     #[test]
     fn stale_keyboard_callback_cannot_submit_a_new_field() {
         let mut editor = TextEntry {

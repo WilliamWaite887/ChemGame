@@ -958,7 +958,8 @@ fn update_prompt(
                         (
                             ContainerKind::SprayBottle
                             | ContainerKind::PressureSprayer
-                            | ContainerKind::WaterGun,
+                            | ContainerKind::WaterGun
+                            | ContainerKind::ChemicalJet,
                             false,
                         ) => Some(format!("[{apply}]  spray chemical")),
                         (ContainerKind::SmokeProjector, false) => {

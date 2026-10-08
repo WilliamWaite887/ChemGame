@@ -761,32 +761,44 @@ fn apply_chemistry(
         let Ok((actor, body)) = actors.get(player) else {
             continue;
         };
-        if body.0.collapsed {
+        if body.0.collapsed && request.spray_payload.is_none() {
             continue;
         }
-        let Some(item) = item_in_hand(player, request.hand, &inventory) else {
+        let Some(item) = request
+            .spray_payload
+            .or_else(|| item_in_hand(player, request.hand, &inventory))
+        else {
             continue;
         };
         let Ok(mut container) = containers.get_mut(item) else {
             continue;
         };
         let kind = container.kind;
+        let impact = request.spray_payload.is_some();
+        if kind.is_spray() && !impact {
+            continue;
+        }
         if !matches!(
             kind,
             ContainerKind::Beaker
                 | ContainerKind::LargeBeaker
                 | ContainerKind::Bottle
                 | ContainerKind::SprayBottle
-        ) {
+        ) && !kind.is_spray()
+        {
             continue;
         }
         let (from, to) = (actor.translation, at.translation);
-        if !crate::interaction::authority_target_in_reach(from, to, kind.reach())
-            || !clear_line(from, to, &solids)
+        if !impact
+            && (!crate::interaction::authority_target_in_reach(from, to, kind.reach())
+                || !clear_line(from, to, &solids))
         {
             continue;
         }
         let (dose, _) = container.mutate(&db, |solution| solution.split(kind.application_dose()));
+        if dose.is_empty() {
+            continue;
+        }
         let line = if chill_in(&dose, &db) >= script.chill_units && op.chill(script) {
             "The seam stiffens and goes grey with cold."
         } else {

@@ -49,6 +49,8 @@ pub(crate) const FISTS: Swing = Swing {
 pub enum MeleeKind {
     Wrench,
     Baton,
+    Staff,
+    Axe,
 }
 
 impl MeleeKind {
@@ -56,6 +58,8 @@ impl MeleeKind {
         match self {
             MeleeKind::Wrench => "Wrench",
             MeleeKind::Baton => "Security baton",
+            MeleeKind::Staff => "Defensive staff",
+            MeleeKind::Axe => "Emergency axe",
         }
     }
 
@@ -63,6 +67,8 @@ impl MeleeKind {
         match self {
             MeleeKind::Wrench => "Heavy steel. Slow to swing, and it lands hard.",
             MeleeKind::Baton => "Light and quick, with a little more reach than a fist.",
+            MeleeKind::Staff => "Long reach. Low damage, but a hit briefly interrupts attacks so you can retreat or change hands.",
+            MeleeKind::Axe => "Heavy cutting head. High damage and good reach, followed by a long recovery. Cleaner still opens Blob tissue first.",
         }
     }
 
@@ -81,6 +87,16 @@ impl MeleeKind {
                 every: 0.6,
                 reach: 1.8,
             },
+            MeleeKind::Staff => Swing {
+                brute: 3,
+                every: 1.3,
+                reach: 2.4,
+            },
+            MeleeKind::Axe => Swing {
+                brute: 14,
+                every: 1.9,
+                reach: 2.0,
+            },
         }
     }
 
@@ -88,6 +104,8 @@ impl MeleeKind {
         match self {
             MeleeKind::Wrench => Vec3::new(0.06, 0.025, 0.28),
             MeleeKind::Baton => Vec3::new(0.045, 0.045, 0.48),
+            MeleeKind::Staff => Vec3::new(0.05, 0.05, 0.84),
+            MeleeKind::Axe => Vec3::new(0.24, 0.05, 0.60),
         }
     }
 
@@ -97,11 +115,13 @@ impl MeleeKind {
         self.size().z * 0.35
     }
 
-    fn texture(self) -> &'static str {
+    fn model(self) -> &'static str {
         match self {
-            MeleeKind::Wrench => "textures/items/wrench.png",
+            MeleeKind::Wrench => "3dassets/glb/tool_wrench.glb",
             // Already painted as a gunmetal baton with a grip band.
-            MeleeKind::Baton => "textures/items/deterrent.png",
+            MeleeKind::Baton => "3dassets/glb/tool_baton.glb",
+            MeleeKind::Staff => "3dassets/glb/tool_staff.glb",
+            MeleeKind::Axe => "3dassets/glb/tool_axe.glb",
         }
     }
 }
@@ -155,12 +175,16 @@ pub(crate) fn handle_melee(
     )>,
     // Server-only and unsaved: the elapsed time each chemist may swing again.
     mut next_swing: Local<HashMap<Entity, f32>>,
+    recovering: Query<(), With<super::ImpactRecovery>>,
     mut assaults: MessageWriter<Assaulted>,
     mut felt: MessageWriter<ToClients<HazardFelt>>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     let now = time.elapsed_secs();
     for request in requests.read() {
+        if request.spray_payload.is_some() {
+            continue;
+        }
         let Some(player) = chemist_entity(&chemists, request.client_id) else {
             continue;
         };
@@ -176,6 +200,16 @@ pub(crate) fn handle_melee(
                 Err(_) => continue,
             },
         };
+        if recovering.contains(player) {
+            continue;
+        }
+        let gesture =
+            if held.is_some_and(|item| weapons.get(item).is_ok_and(|w| w.0 != MeleeKind::Staff)) {
+                ActionKind::Swing
+            } else {
+                ActionKind::Punch
+            }
+            .with_hand(request.hand);
         // Pax is what stops hostile NPCs swinging; it stops you too.
         if bodies.get(player).is_ok_and(|(body, blood, ..)| {
             body.0.collapsed
@@ -221,7 +255,7 @@ pub(crate) fn handle_melee(
                 ActionCue {
                     actor: player,
                     item: held,
-                    kind: ActionKind::Punch.with_hand(request.hand),
+                    kind: gesture,
                     target: to,
                 },
             );
@@ -240,7 +274,7 @@ pub(crate) fn handle_melee(
                 ActionCue {
                     actor: player,
                     item: held,
-                    kind: ActionKind::Punch.with_hand(request.hand),
+                    kind: gesture,
                     target: to,
                 },
             );
@@ -263,7 +297,7 @@ pub(crate) fn handle_melee(
                 ActionCue {
                     actor: player,
                     item: held,
-                    kind: ActionKind::Punch.with_hand(request.hand),
+                    kind: gesture,
                     target: to,
                 },
             );
@@ -286,13 +320,22 @@ pub(crate) fn handle_melee(
             blood.0.reconcile_collapse(&mut body.0, false);
         }
 
+        if held.is_some_and(|item| {
+            weapons
+                .get(item)
+                .is_ok_and(|weapon| weapon.0 == MeleeKind::Staff)
+        }) {
+            commands
+                .entity(target)
+                .insert(super::ImpactRecovery { remaining: 0.65 });
+        }
         // Everyone else sees the body swing; you see the viewmodel's take.
         crate::stagecraft::action(
             &mut commands,
             ActionCue {
                 actor: player,
                 item: held,
-                kind: ActionKind::Punch.with_hand(request.hand),
+                kind: gesture,
                 target: to,
             },
         );
@@ -352,23 +395,22 @@ pub fn spawn_melee_weapon(
 pub(crate) fn dress_melee_weapons(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
     added: Query<(Entity, &MeleeWeapon), Added<MeleeWeapon>>,
 ) {
     for (entity, weapon) in &added {
-        crate::containers::dress_item_visual(
-            &mut commands,
-            entity,
-            meshes.add(Cuboid::from_size(weapon.0.size())),
-            materials.add(StandardMaterial {
-                base_color_texture: Some(asset_server.load(weapon.0.texture())),
-                perceptual_roughness: 0.35,
-                metallic: 0.6,
-                ..default()
-            }),
-            weapon.0.label(),
-        );
+        commands.entity(entity).insert((
+            crate::interaction::Interactable::new(weapon.0.label()),
+            Visibility::Inherited,
+        ));
+        commands.spawn((
+            crate::containers::ContainerVisual(entity),
+            WorldAssetRoot(
+                asset_server.load(GltfAssetLabel::Scene(0).from_asset(weapon.0.model())),
+            ),
+            Transform::default(),
+            Visibility::Inherited,
+            ChildOf(entity),
+        ));
     }
 }
 
@@ -415,6 +457,8 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                aim: None,
+                spray_payload: None,
                 hand: Hand::Right,
                 target: Some(target),
                 point: None,
@@ -463,6 +507,8 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                aim: None,
+                spray_payload: None,
                 hand: Hand::Left,
                 target: Some(crew),
                 point: None,
@@ -535,6 +581,59 @@ mod tests {
             brute(&app, crew),
             Units::whole(MeleeKind::Wrench.swing().brute)
         );
+    }
+
+    #[test]
+    fn staff_reaches_beyond_a_baton_and_interrupts_attackers_without_sedating_them() {
+        let mut app = melee_app();
+        let (chemist, crew) = spawn_pair(&mut app, 2.6);
+        let weapon = app
+            .world_mut()
+            .spawn((
+                MeleeWeapon(MeleeKind::Baton),
+                InventorySlot {
+                    owner: chemist,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+            ))
+            .id();
+        swing_at(&mut app, crew);
+        assert_eq!(brute(&app, crew), Units::ZERO);
+        app.world_mut().get_mut::<MeleeWeapon>(weapon).unwrap().0 = MeleeKind::Staff;
+        swing_at(&mut app, crew);
+        assert_eq!(brute(&app, crew), Units::whole(3));
+        assert!(app
+            .world()
+            .get::<super::super::ImpactRecovery>(crew)
+            .is_some());
+        assert!(app.world().get::<Bloodstream>(crew).unwrap().0.is_empty());
+        // An interrupted player cannot counterattack immediately either.
+        app.world_mut()
+            .entity_mut(chemist)
+            .insert(super::super::ImpactRecovery { remaining: 0.65 });
+        wait(&mut app, 2.0);
+        swing_at(&mut app, crew);
+        assert_eq!(brute(&app, crew), Units::whole(3));
+    }
+
+    #[test]
+    fn axe_lands_a_heavy_blow_but_must_finish_its_long_recovery() {
+        let mut app = melee_app();
+        let (chemist, crew) = spawn_pair(&mut app, 1.9);
+        app.world_mut().spawn((
+            MeleeWeapon(MeleeKind::Axe),
+            InventorySlot {
+                owner: chemist,
+                slot: CarrySlot::Hand(Hand::Right),
+            },
+        ));
+        swing_at(&mut app, crew);
+        wait(&mut app, 1.3);
+        swing_at(&mut app, crew);
+        assert_eq!(brute(&app, crew), Units::whole(14));
+        wait(&mut app, 0.61);
+        swing_at(&mut app, crew);
+        assert_eq!(brute(&app, crew), Units::whole(28));
     }
 
     #[test]

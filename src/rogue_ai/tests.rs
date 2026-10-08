@@ -1823,6 +1823,8 @@ fn real_intake_records_completed_upkeep_odd_requests_and_bargain_outcomes_once()
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                aim: None,
+                spray_payload: None,
                 target: Some(target),
                 hand: Hand::Right,
                 point: None,
@@ -1917,6 +1919,75 @@ fn real_intake_records_completed_upkeep_odd_requests_and_bargain_outcomes_once()
 }
 
 #[test]
+fn all_spray_tools_deliver_real_chemistry_into_the_core_intake() {
+    use crate::body::ApplyHeldRequested;
+    use crate::containers::{CarrySlot, Container, ContainerKind, Hand, InventorySlot};
+    for kind in [
+        ContainerKind::SprayBottle,
+        ContainerKind::PressureSprayer,
+        ContainerKind::WaterGun,
+        ContainerKind::ChemicalJet,
+    ] {
+        let (mut app, target, player) = console_app(AiProgress::default());
+        app.add_message::<FromClient<ApplyHeldRequested>>()
+            .add_message::<crate::machines::ReactionsFired>()
+            .add_systems(
+                Update,
+                purge::intake.after(console::act).before(purge::tick),
+            );
+        let quantity = kind.application_dose();
+        let mut container = Container::new(kind);
+        let silicon = app
+            .world()
+            .resource::<crate::chem_data::ChemDb>()
+            .reagent("silicon");
+        let _ = container.solution.add(silicon, quantity);
+        let item = app
+            .world_mut()
+            .spawn((
+                container,
+                InventorySlot {
+                    owner: player,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+            ))
+            .id();
+        app.world_mut().resource_mut::<AiStation>().request = Some(station::StationRequest {
+            reagent: "silicon".into(),
+            units: quantity.as_f32(),
+            delivered: 0.0,
+            reason: "Logic boards".into(),
+            left: 60.0,
+            odd: false,
+        });
+        app.world_mut().write_message(FromClient {
+            client_id: ClientId::Server,
+            message: ApplyHeldRequested {
+                aim: None,
+                spray_payload: Some(item),
+                hand: Hand::Right,
+                target: Some(target),
+                point: None,
+            },
+        });
+        app.update();
+        assert!(
+            app.world()
+                .get::<Container>(item)
+                .unwrap()
+                .solution
+                .is_empty(),
+            "{kind:?}"
+        );
+        assert_eq!(
+            app.world().resource::<AiStation>().memory.upkeep_filled,
+            1,
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
 fn forced_access_and_isolation_react_only_to_successful_actions() {
     use crate::body::ApplyHeldRequested;
     use crate::containers::{CarrySlot, Container, ContainerKind, Hand, InventorySlot};
@@ -1947,6 +2018,8 @@ fn forced_access_and_isolation_react_only_to_successful_actions() {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: ApplyHeldRequested {
+                aim: None,
+                spray_payload: None,
                 target: Some(target),
                 hand: Hand::Right,
                 point: None,

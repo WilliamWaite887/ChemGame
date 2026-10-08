@@ -338,6 +338,9 @@ fn handle_overclock_use(
     mut tools: Query<&mut Overclock>,
 ) {
     for request in requests.read() {
+        if request.spray_payload.is_some() {
+            continue;
+        }
         let Some(player) = chemist_entity(&chemists, request.client_id) else {
             continue;
         };
@@ -594,6 +597,8 @@ pub struct TakeRequested {
 pub enum BufferDirection {
     ToBuffer,
     ToContainer,
+    /// From the request's slot straight into the Mixing Chamber's other beaker.
+    ToOtherBeaker,
 }
 
 /// Which of a machine's container slots a request means.
@@ -2166,6 +2171,69 @@ fn handle_buffer_transfer(
         {
             continue;
         }
+        if request.direction == BufferDirection::ToOtherBeaker {
+            let a = slotted_container(request.machine, &slotted);
+            let b = slotted_container_b(request.machine, &slotted_b);
+            let (Some(from), Some(to)) = (match request.slot {
+                MachineSlot::A => (a, b),
+                MachineSlot::B => (b, a),
+                MachineSlot::C => (None, None),
+            }) else {
+                continue;
+            };
+            let Ok([mut source, mut destination]) = containers.get_many_mut([from, to]) else {
+                continue;
+            };
+            let source_prepared = prepared
+                .as_ref()
+                .and_then(|p| p.get(from, &source.solution));
+            let destination_prepared = prepared
+                .as_ref()
+                .and_then(|p| p.get(to, &destination.solution));
+            let destination_empty = destination.solution.is_empty();
+            let purity = source.solution.purity_of(request.reagent);
+            let ph = source.solution.reagent_ph(request.reagent);
+            let temperature = source.solution.temperature.0;
+            let before = destination.solution.total_volume().as_f32();
+            let moved = source.solution.remove(request.reagent, request.amount);
+            let (overflow, report) = destination.mutate(&db, |solution| {
+                let overflow = solution.add_profiled(request.reagent, moved, purity, ph);
+                let accepted = (moved - overflow).as_f32();
+                if accepted > 0.0 {
+                    solution.temperature = Kelvin(
+                        (solution.temperature.0 * before + temperature * accepted)
+                            / (before + accepted),
+                    );
+                }
+                overflow
+            });
+            if overflow.is_positive() {
+                let _ = source
+                    .solution
+                    .add_profiled(request.reagent, overflow, purity, ph);
+            }
+            if let Some(message) = ReactionsFired::from_report(to, &report) {
+                fired.write(message);
+            }
+            if moved == overflow {
+                continue;
+            }
+            if let Some(prepared) = prepared.as_mut() {
+                prepared.transfer(
+                    from,
+                    to,
+                    &source.solution,
+                    &destination.solution,
+                    source_prepared,
+                    destination_prepared,
+                    destination_empty,
+                );
+            }
+            if let Ok(transform) = transforms.get(request.machine) {
+                emit_world_sfx(&mut sounds, Sfx::BufferTransfer, transform.translation);
+            }
+            continue;
+        }
         let Ok(mut buffer) = buffers.get_mut(request.machine) else {
             continue;
         };
@@ -2241,6 +2309,7 @@ fn handle_buffer_transfer(
                 }
                 moved != overflow
             }
+            BufferDirection::ToOtherBeaker => false,
         };
         if moved_any {
             if let Some(observations) = observations.as_mut() {
@@ -2282,6 +2351,7 @@ fn handle_buffer_transfer(
                         container_prepared,
                         container_empty,
                     ),
+                    BufferDirection::ToOtherBeaker => {}
                 }
             }
             if let Ok(transform) = transforms.get(request.machine) {
@@ -4743,6 +4813,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_reagent_pours_beaker_to_beaker_without_touching_the_chamber() {
+        let mut app = test_app();
+        let sugar = reagent(&app, "sugar");
+        let mut chamber = Solution::new(Units::whole(300));
+        let _ = chamber.add(sugar, Units::whole(7));
+        let machine = app.world_mut().spawn(Buffer(chamber)).id();
+        let a = app
+            .world_mut()
+            .spawn((Container::new(ContainerKind::Beaker), InSlot(machine)))
+            .id();
+        let mut source = Container::new(ContainerKind::Beaker);
+        let _ = source.solution.add(sugar, Units::whole(30));
+        let b = app.world_mut().spawn((source, InSlotB(machine))).id();
+
+        app.world_mut().write_message(FromClient {
+            client_id: ClientId::Server,
+            message: BufferTransferRequested {
+                machine,
+                reagent: sugar,
+                amount: Units::whole(10),
+                direction: BufferDirection::ToOtherBeaker,
+                slot: MachineSlot::B,
+            },
+        });
+        app.update();
+
+        let volume = |e| {
+            app.world()
+                .get::<Container>(e)
+                .unwrap()
+                .solution
+                .volume_of(sugar)
+        };
+        assert_eq!(volume(a), Units::whole(10));
+        assert_eq!(volume(b), Units::whole(20));
+        assert_eq!(
+            app.world()
+                .get::<Buffer>(machine)
+                .unwrap()
+                .0
+                .volume_of(sugar),
+            Units::whole(7),
+            "the chamber's own sugar must not ride along"
+        );
+    }
+
+    #[test]
     fn grinding_produce_yields_its_extract_and_a_contaminant() {
         let mut app = test_app();
         let ambrosia = produce(&app, "Ambrosia");
@@ -5978,6 +6095,8 @@ pub(crate) mod tests {
         app.world_mut().write_message(FromClient {
             client_id: client,
             message: ApplyHeldRequested {
+                aim: None,
+                spray_payload: None,
                 hand: Hand::Right,
                 target: Some(mixer),
                 point: None,
@@ -6013,6 +6132,8 @@ pub(crate) mod tests {
         app.world_mut().write_message(FromClient {
             client_id: client,
             message: ApplyHeldRequested {
+                aim: None,
+                spray_payload: None,
                 hand: Hand::Right,
                 target: Some(machine),
                 point: None,
