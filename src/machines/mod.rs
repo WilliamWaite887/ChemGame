@@ -3484,6 +3484,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn clamp_swab_hplc_preserves_evidence_identity_and_yields_a_clean_isolate() {
+        let mut app = test_app();
+        let lube = reagent(&app, "space_lube");
+        let machine = spawn_hplc(&mut app);
+        let sample = crate::security_case::clamp_swab_for_test(app.world().resource::<ChemDb>());
+        let source = app
+            .world_mut()
+            .spawn((
+                sample,
+                InSlot(machine),
+                crate::analysis_reports::SampleId(88),
+                crate::security_case::CaseSample(77),
+            ))
+            .id();
+        request_purification(&mut app, machine, lube);
+        let refined = app.world().get::<Container>(source).unwrap();
+        assert_eq!(refined.solution.total_volume(), Units::from_raw(360));
+        assert_eq!(refined.solution.iter().count(), 1);
+        assert!((refined.solution.purity_of(lube) - 0.95).abs() < 0.001);
+        assert_eq!(
+            app.world()
+                .get::<crate::analysis_reports::SampleId>(source)
+                .unwrap()
+                .0,
+            88
+        );
+        assert_eq!(
+            app.world()
+                .get::<crate::security_case::CaseSample>(source)
+                .unwrap()
+                .0,
+            77
+        );
+        assert_eq!(
+            app.world().get::<Buffer>(machine).unwrap().0.total_volume(),
+            Units::from_raw(640)
+        );
+    }
+
+    #[test]
     fn hplc_purifies_a_clean_inverse_pair_member_without_converting_it() {
         let mut app = test_app();
         let medicine = reagent(&app, "libital");

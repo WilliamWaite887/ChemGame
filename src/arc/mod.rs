@@ -179,6 +179,9 @@ pub enum ArcOutcome {
     StoppedDirectly,
     /// Every counter-track step was delivered.
     StoppedByDepartments,
+    /// The operation was blocked, but the unidentified antagonist escaped.
+    /// A partial victory: the objective is safe, nobody was caught.
+    StoppedUncaught,
 }
 
 /// Which side this save is played from.
@@ -1777,6 +1780,28 @@ fn apply_campaign(mut commands: Commands, mut incoming: MessageReader<CampaignSy
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn uncaught_prevention_is_a_win_and_preserves_existing_outcome_encodings() {
+        use super::{AntagId, ArcOutcome, Campaign, Mode};
+        for (outcome, tag) in [
+            (ArcOutcome::PlotSucceeded, 0),
+            (ArcOutcome::StoppedDirectly, 1),
+            (ArcOutcome::StoppedByDepartments, 2),
+            (ArcOutcome::StoppedUncaught, 3),
+        ] {
+            let bytes = postcard::to_allocvec(&outcome).unwrap();
+            assert_eq!(bytes, vec![tag]);
+            assert_eq!(postcard::from_bytes::<ArcOutcome>(&bytes).unwrap(), outcome);
+        }
+        let mut campaign = Campaign::new(AntagId::Spy, Mode::Chemist, 4);
+        campaign.sole_mut().outcome = Some(ArcOutcome::StoppedUncaught);
+        assert_eq!(campaign.sole().player_won(), Some(true));
+        let bytes = postcard::to_allocvec(&campaign).unwrap();
+        assert_eq!(postcard::from_bytes::<Campaign>(&bytes).unwrap(), campaign);
+        let saved = ron::to_string(&campaign).unwrap();
+        assert_eq!(ron::from_str::<Campaign>(&saved).unwrap(), campaign);
+    }
+
     use super::*;
     use crate::orders::Outcome;
     use std::time::Duration;

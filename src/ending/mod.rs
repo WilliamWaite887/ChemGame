@@ -113,6 +113,7 @@ impl Ending {
         match outcome {
             ArcOutcome::StoppedDirectly => "YOU STOPPED THEM".to_string(),
             ArcOutcome::StoppedByDepartments => "THEY WERE STOPPED".to_string(),
+            ArcOutcome::StoppedUncaught => "STOPPED, BUT NOT CAUGHT".to_string(),
             ArcOutcome::PlotSucceeded => "THEY GOT WHAT THEY WANTED".to_string(),
         }
     }
@@ -131,6 +132,10 @@ impl Ending {
             ),
             ArcOutcome::StoppedByDepartments => format!(
                 "Every countermeasure went out of your window, and the departments stopped {}.",
+                self.name
+            ),
+            ArcOutcome::StoppedUncaught => format!(
+                "You blocked {}'s operation, but the operative escaped unidentified. The objective is safe; the case remains unsolved.",
                 self.name
             ),
             ArcOutcome::PlotSucceeded => format!(
@@ -460,6 +465,7 @@ mod tests {
         for outcome in [
             ArcOutcome::StoppedDirectly,
             ArcOutcome::StoppedByDepartments,
+            ArcOutcome::StoppedUncaught,
         ] {
             let mut app = ending_app(live_campaign());
             app.world_mut()
@@ -717,6 +723,7 @@ mod tests {
             ArcOutcome::PlotSucceeded,
             ArcOutcome::StoppedDirectly,
             ArcOutcome::StoppedByDepartments,
+            ArcOutcome::StoppedUncaught,
         ] {
             let ending = ending(outcome);
             assert!(!ending.headline().is_empty());

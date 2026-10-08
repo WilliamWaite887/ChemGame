@@ -1874,17 +1874,29 @@ mod tests {
         let _ = container
             .solution
             .add(db.reagent("water"), Units::whole(12));
-        let report = crate::analysis_reports::AnalysisReport::measure(
+        let mut report = crate::analysis_reports::AnalysisReport::measure(
             &container.solution,
             &db,
             17,
             30.0,
             Some(42),
         );
+        report.revision = 3;
         let saved = WorldSave {
             version: WORLD_FORMAT_VERSION,
             security: crate::security_case::SecurityCaseState {
                 complaints: 3,
+                investigations: vec![crate::security_case::suspects::Investigation {
+                    campaign: crate::arc::CampaignId(9), operative: "Hale".into(),
+                    arrests: vec![crate::security_case::suspects::WrongHold {
+                        resident: "Janitor Malik".into(), remaining: 119.0, release_reason: None,
+                    }],
+                }],
+                traces: vec![
+                    ron::from_str("(id:42,campaign:(9),sample:17,at:(0.0,0.0,0.0),collected:true,delivered:true,finding:None,retry_left:0.0,next_revision:3)").unwrap(),
+                    ron::from_str("(id:43,campaign:(9),sample:18,at:(0.0,0.0,0.0),collected:false,delivered:false,finding:None,retry_left:4.0,next_revision:0,kind:Blood(resident:\"Yeoman Sissel\",known_intake:[\"Ethanol\"]))").unwrap(),
+                    ron::from_str("(id:44,campaign:(9),sample:19,at:(0.0,0.0,0.0),collected:true,delivered:true,finding:Some((report:3,scanned_at:30.0,compound:Some(\"Space Lube\"),source:Some(\"operative kit stores\"),confidence:95.0,revision:3,reagent:Some(\"space_lube\"))),retry_left:0.0,next_revision:3,kind:Crate)").unwrap(),
+                ],
                 history: vec![crate::security_case::CaseRecord {
                     id: 41,
                     customer: "Customer".into(),

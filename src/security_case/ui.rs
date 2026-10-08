@@ -62,7 +62,16 @@ fn buttons(
                 });
             }
             // Grounds stays open so the authority's explanation can replace it.
-            if action.0 != Some(CaseAction::Grounds) {
+            if !matches!(
+                action.0,
+                Some(
+                    CaseAction::Grounds
+                        | CaseAction::ReviewTrace
+                        | CaseAction::ReviewHold
+                        | CaseAction::ReviewBlood
+                        | CaseAction::ReviewCrate
+                )
+            ) {
                 *mode = InteractionMode::Roaming;
             }
         }
@@ -75,15 +84,15 @@ fn draw(
     summary: Res<SecurityCaseSummary>,
     panels: Query<Entity, With<Panel>>,
     targets: Query<(), With<Interactable>>,
-    mut signature: Local<Option<(u64, Entity, String)>>,
+    mut signature: Local<Option<(u64, Entity, String, Vec<(CaseAction, String)>)>>,
 ) {
     let Some(mut mode) = modes.iter_mut().next() else {
         return;
     };
     if *mode == InteractionMode::SecurityConversation
         && view.0.as_ref().is_none_or(|v| {
-            summary.case != Some(v.case)
-                || summary.stage != Some(v.stage)
+            !((summary.case == Some(v.case) && summary.stage == Some(v.stage))
+                || (summary.traces.contains(&v.case) && v.stage == Stage::Custody))
                 || targets.get(v.target).is_err()
         })
     {
@@ -94,7 +103,7 @@ fn draw(
     } else {
         None
     };
-    let next = shown.map(|v| (v.case, v.target, v.text.clone()));
+    let next = shown.map(|v| (v.case, v.target, v.text.clone(), v.actions.clone()));
     if *signature == next && (next.is_none() || !panels.is_empty()) {
         return;
     }

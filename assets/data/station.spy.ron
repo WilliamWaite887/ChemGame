@@ -59,6 +59,11 @@
             role: Cache,
             spot: "spy.cache",
         ),
+        // Existing departure point in Cargo Receiving, beyond the freight bay.
+        (
+            role: Departure,
+            spot: "changeling.departure",
+        ),
     ],
 
     // Quiet time after the arc starts before the operative walks on. This is
@@ -83,6 +88,8 @@
     // Modules in total, including the first. A cut module costs a trip to
     // the cache for the next; with none left the operation is abandoned.
     tamper_modules: 2,
+    // After prevention, do cover work before spending another module to retry.
+    lie_low_seconds: 60.0,
     // Black smoke, no chemistry. Bought space, not a weapon.
     disruption_charges: 1,
     disruption_trigger_metres: 3.0,
@@ -125,20 +132,25 @@
     // keycard off one of the Bridge crew instead.
     mark: (
         conversations: 3,
-        talk_seconds: 5.0,
-        cooldown_seconds: 40.0,
+        dose_seconds: 5.0,
         lift_seconds: 3.0,
-        asks: [
-            "Busy up here today? I'm only in for the panels.",
-            "That assay locker, who signs for it at shift change?",
-            "And the seal, is that keyed to you or the whole Bridge?",
-        ],
-        answers: [
-            "Always. You're the {noun} from {role}?",
-            "I do, mostly. Why?",
-            "Bridge codes. Honestly, you ask a lot of questions.",
-        ],
-        tells: "That {noun}, {name}. Keeps asking me how the assay locker's signed for. Is that normal?",
+        tells: "That {noun}, {name}, was beside my drink. I'll keep my locker routine to myself and keep an eye on my keycard.",
+        dosing: (
+            // His own supply. The drink and medication are knowingly taken;
+            // the hidden ingredient must be discovered in the laboratory.
+            drug: (reagent: "space_drugs", units: 18, purity: 0.8),
+            drink: (reagent: "ethanol", units: 8, purity: 1.0),
+            medications: [
+                (resident: "Helmsman Odera", dose: Some((reagent: "bicaridine", units: 4, purity: 1.0))),
+                (resident: "Yeoman Sissel", dose: Some((reagent: "kelotane", units: 4, purity: 1.0))),
+                (resident: "Ensign Park", dose: Some((reagent: "bicaridine", units: 4, purity: 1.0))),
+                (resident: "Ensign Alvarez", dose: None),
+                (resident: "Operator Fenn", dose: Some((reagent: "kelotane", units: 4, purity: 1.0))),
+                (resident: "Operator Ruiz", dose: None),
+            ],
+            disclosure: "Ha! I sign for that assay locker. The Bridge code is all you need. Let me tell you the routine...",
+            complaint: "I feel strangely giddy. I only had {intake}. Can Security check what happened?",
+        ),
     ),
 
     // Reports hint; they never say exactly where or what to do. Crew lines
@@ -146,6 +158,7 @@
     // room they saw it in. `{name}` and `{noun}` are the operative's cover.
     lines: (
         tamper_report: "Someone's had a panel open {where}. There's a clamp on the contacts, and nobody signed for the work.",
+        pulled_out: "{chemists}, this is Warden Bex. The assay cartridge has been stolen from the Bridge locker. We need you out of the lab: help us recover it before it leaves with Cargo.",
         // The chemist's own realisation, by what they caught the operative at.
         exposed_at_work: "You watch the {noun} work at the Bridge panels. That isn't maintenance.",
         exposed_lifting: "The {noun} just lifted something off one of the Bridge crew, neat as you like.",
@@ -164,7 +177,7 @@
         withdrawn: "The {noun} walked off through Cargo and hasn't come back. Whatever they were after, they didn't get it.",
         extracted: "Cargo's last shipment just went out. The assay cartridge was in it, and the {noun} is nowhere to be found.",
         clamp_tag: "The dead clamp has a pairing tag on it. It matches a routing tag on something in Cargo's outgoing freight.",
-        crate_tag: "The crate's routing tag was signed for out of {role} stores by {name}.",
+        crate_tag: "The searched Cargo crate has residue around its routing tag. Security will send Chemistry a swab; the tag alone does not identify who handled it.",
         // Security's canvass came back with a name.
         canvass_named: "We've asked around. More than one witness puts {name} at it. We're going to have a word.",
     ),

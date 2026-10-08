@@ -1,5 +1,6 @@
 use super::*;
 use crate::arc::{AntagId, ArcLifecycle, Mode};
+use crate::combat::Pursuit;
 use crate::crew::Errand;
 use crate::utility_ai::{
     ActionKey, ActionResult, ConsequenceFailure, ConsequenceResult, InterruptPolicy,
@@ -22,6 +23,7 @@ const FREIGHT: Vec3 = Vec3::new(0.0, 0.0, -20.0);
 const TAMPER: Vec3 = Vec3::new(10.0, 0.0, 0.0);
 const LOCKER: Vec3 = Vec3::new(13.0, 0.0, 0.0);
 const CACHE: Vec3 = Vec3::new(0.0, 0.0, 20.0);
+const DEPARTURE: Vec3 = Vec3::new(-10.0, 0.0, -35.0);
 
 /// Hands out a fresh action instance per injected completion, as the
 /// selector would, so the acknowledgement ledger sees distinct claims.
@@ -37,11 +39,19 @@ fn app() -> App {
         ("spy.tamper", TAMPER),
         ("spy.locker", LOCKER),
         ("spy.cache", CACHE),
+        ("changeling.departure", DEPARTURE),
     ] {
         spots.insert(id, Transform::from_translation(at));
     }
     let mut app = App::new();
     app.insert_resource(threat::Authored(script()))
+        .insert_resource(crate::chem_data::ChemDb(
+            chem_sim::ChemData::from_ron(
+                include_str!("../../assets/data/chem.reagents.ron"),
+                include_str!("../../assets/data/chem.reactions.ron"),
+            )
+            .unwrap(),
+        ))
         .insert_resource(threat::Authored(arc_script()))
         .insert_resource(campaign)
         .insert_resource(spots)
@@ -67,6 +77,7 @@ fn app() -> App {
                 crate::utility_ai::clear_opportunity_buffer,
                 handle_spy_interactions,
                 drive_operation,
+                dose::respond,
                 sync_world,
                 case::update_case,
                 acts::offer_spy_acts,
@@ -189,7 +200,8 @@ fn offered(app: &mut App) -> Option<Step> {
         Step::Tag,
         Step::Fit,
         Step::Restock,
-        Step::Talk,
+        Step::Dose,
+        Step::Listen,
         Step::Lift,
         Step::Open,
         Step::Stash,
@@ -201,12 +213,24 @@ fn offered(app: &mut App) -> Option<Step> {
 }
 
 fn chemist(app: &mut App, at: Vec3) -> Entity {
+    // Existing witness tests place a chemist looking at the operative.
+    // Tests about looking away override this rotation explicitly.
+    let target = operative(app)
+        .and_then(|spy| app.world().get::<Transform>(spy))
+        .map(|transform| transform.translation.with_y(at.y));
+    let transform = Transform::from_translation(at);
+    let transform = match target {
+        Some(target) if target.distance_squared(at) > 0.001 => {
+            transform.looking_at(target, Vec3::Y)
+        }
+        _ => transform,
+    };
     app.world_mut()
         .spawn((
             Chemist {
                 client: ClientId::Server,
             },
-            Transform::from_translation(at),
+            transform,
             Body::default(),
         ))
         .id()
@@ -347,6 +371,7 @@ fn the_script_parses_and_names_every_site() {
         SiteRole::Tamper,
         SiteRole::Locker,
         SiteRole::Cache,
+        SiteRole::Departure,
     ] {
         assert!(script.sites.iter().any(|site| site.role == role));
     }
@@ -598,13 +623,15 @@ fn the_crate_ships_on_cargos_work_whatever_happens_to_him() {
 }
 
 #[test]
-fn cutting_the_tamper_costs_a_restock_and_the_last_one_ends_the_operation() {
+fn cutting_the_tamper_pauses_each_attempt_and_exhaustion_is_a_partial_win() {
     let mut app = app();
     start(&mut app);
     teleport(&mut app, FREIGHT);
     act(&mut app, Step::Tag);
     begin_fit(&mut app);
     assert_eq!(op(&app).tamper_stock, 1);
+    idle(&mut app);
+    teleport(&mut app, CACHE);
 
     chemist(
         &mut app,
@@ -613,26 +640,48 @@ fn cutting_the_tamper_costs_a_restock_and_the_last_one_ends_the_operation() {
     let tamper = device(&mut app, |d| matches!(d, SpyDevice::Tamper(_)));
     interact(&mut app, tamper);
     interact(&mut app, tamper);
-    idle(&mut app);
     step(&mut app, 0.5);
-    assert_eq!(op(&app).phase, SpyPhase::Restock);
+    assert_eq!(op(&app).phase, SpyPhase::LyingLow);
+    assert_eq!(offered(&mut app), None, "only cover work during the pause");
     assert_eq!(op(&app).tamper_stock, 1);
+    assert!(!op(&app).exposed);
+    step(&mut app, script().lie_low_seconds - 2.0);
+    assert_eq!(op(&app).phase, SpyPhase::LyingLow);
+    step(&mut app, 2.0);
+    assert_eq!(op(&app).phase, SpyPhase::Restock);
 
     teleport(&mut app, CACHE);
     assert_eq!(act(&mut app, Step::Restock), ConsequenceResult::Applied);
     assert_eq!(op(&app).phase, SpyPhase::InstallTamper);
+    let chemist = app
+        .world_mut()
+        .query_filtered::<Entity, With<Chemist>>()
+        .single(app.world())
+        .unwrap();
+    app.world_mut()
+        .get_mut::<Transform>(chemist)
+        .unwrap()
+        .translation = Vec3::new(-40.0, 0.93, 0.0);
     begin_fit(&mut app);
     assert_eq!(op(&app).tamper_stock, 0);
+    idle(&mut app);
+    teleport(&mut app, CACHE);
+    app.world_mut()
+        .get_mut::<Transform>(chemist)
+        .unwrap()
+        .translation = TAMPER + Vec3::new(-1.0, crate::crew::BODY_OFFSET, 0.0);
     let tamper = device(&mut app, |d| matches!(d, SpyDevice::Tamper(_)));
     interact(&mut app, tamper);
-    idle(&mut app);
     step(&mut app, 0.5);
+    assert_eq!(op(&app).phase, SpyPhase::LyingLow);
+    assert_eq!(app.world().resource::<Campaign>().sole().outcome, None);
+    step(&mut app, script().lie_low_seconds);
     assert_eq!(op(&app).phase, SpyPhase::Withdrawing);
 
-    teleport(&mut app, FREIGHT);
+    teleport(&mut app, DEPARTURE);
     assert_eq!(act(&mut app, Step::Leave), ConsequenceResult::Applied);
     let campaign = app.world().resource::<Campaign>();
-    assert_eq!(campaign.sole().outcome, Some(ArcOutcome::StoppedDirectly));
+    assert_eq!(campaign.sole().outcome, Some(ArcOutcome::StoppedUncaught));
     assert_eq!(campaign.sole().player_won(), Some(true));
     assert_eq!(op(&app).custody, OperativeCustody::Withdrawn);
 }
@@ -662,7 +711,12 @@ fn the_locker_opens_for_the_player_only_once_the_tampering_is_known() {
     );
     idle(&mut app);
     step(&mut app, 0.5);
-    assert_eq!(op(&app).phase, SpyPhase::Withdrawing);
+    assert_eq!(op(&app).phase, SpyPhase::LyingLow);
+    assert!(
+        !op(&app).pulled_out,
+        "safe player recovery is not a theft call"
+    );
+    assert!(!radio_has(&app, "The assay cartridge has been stolen"));
 }
 
 #[test]
@@ -712,6 +766,140 @@ fn a_witnessed_carrier_is_exposed_and_fair_game() {
         app.world().get::<InterventionGrounds>(carrier)
     ));
     assert!(app.world().get::<CommittedStrike>(carrier).is_some());
+}
+
+#[test]
+fn player_sightings_require_the_approved_horizontal_view() {
+    let mut app = app();
+    to_carrying(&mut app);
+    let player = chemist(
+        &mut app,
+        LOCKER + Vec3::new(0.0, crate::crew::BODY_OFFSET, 6.0),
+    );
+    for degrees in [180.0_f32, 61.0] {
+        app.world_mut()
+            .get_mut::<Transform>(player)
+            .unwrap()
+            .rotation = Quat::from_rotation_y(degrees.to_radians());
+        step(&mut app, 0.5);
+        assert!(!op(&app).exposed, "outside the view at {degrees} degrees");
+    }
+    app.world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .rotation = Quat::from_rotation_y(59.0_f32.to_radians());
+    step(&mut app, 0.5);
+    assert!(op(&app).exposed, "inside the view at 59 degrees");
+}
+
+#[test]
+fn facing_the_carrier_does_not_bypass_walls_range_decks_or_collapse() {
+    let mut app = app();
+    to_carrying(&mut app);
+    let player = chemist(
+        &mut app,
+        LOCKER + Vec3::new(0.0, crate::crew::BODY_OFFSET, 10.0),
+    );
+    step(&mut app, 0.5);
+    assert!(!op(&app).exposed, "outside the nine-metre range");
+    app.world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation = LOCKER + Vec3::new(0.0, 4.0, 6.0);
+    step(&mut app, 0.5);
+    assert!(!op(&app).exposed, "on a different deck");
+    app.world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation
+        .y = crate::crew::BODY_OFFSET;
+    app.world_mut().get_mut::<Body>(player).unwrap().0.collapsed = true;
+    step(&mut app, 0.5);
+    assert!(!op(&app).exposed, "unconscious players cannot witness");
+    app.world_mut().get_mut::<Body>(player).unwrap().0.collapsed = false;
+    let wall = app
+        .world_mut()
+        .spawn((
+            Transform::from_translation(LOCKER + Vec3::new(0.0, 1.0, 3.0)),
+            Solid {
+                half_extents: Vec3::new(1.0, 2.0, 0.2),
+            },
+        ))
+        .id();
+    step(&mut app, 0.5);
+    assert!(!op(&app).exposed, "a wall still blocks the sighting");
+    app.world_mut().despawn(wall);
+    step(&mut app, 0.5);
+    assert!(op(&app).exposed, "a clear view names the carrier");
+}
+
+#[test]
+fn the_theft_call_addresses_both_chemists_once_and_survives_reload() {
+    let mut app = app();
+    to_theft(&mut app);
+    let accounts = [
+        crate::net::AccountId::from_bytes([7; 16]),
+        crate::net::AccountId::from_bytes([8; 16]),
+    ];
+    for (index, account) in accounts.into_iter().enumerate() {
+        let player = chemist(&mut app, Vec3::new(-40.0, 0.93, index as f32));
+        app.world_mut()
+            .entity_mut(player)
+            .insert(crate::player::PlayerAccount(account));
+    }
+    teleport(&mut app, LOCKER);
+    assert_eq!(act(&mut app, Step::Open), ConsequenceResult::Applied);
+    let call = app
+        .world()
+        .resource::<RadioLog>()
+        .entries
+        .iter()
+        .find(|entry| entry.text.contains("The assay cartridge has been stolen"))
+        .expect("the successful theft prompts Bex's urgent call");
+    for account in accounts {
+        assert!(call.text.contains(&crate::player::display_name(account)));
+    }
+    assert_eq!(call.speaker.as_deref(), Some("Warden Bex"));
+    assert_eq!(call.channel, RadioChannel::Security);
+    assert_eq!(call.priority, crate::radio::RadioPriority::Urgent);
+    assert!(!call.text.contains(&op(&app).cover(&script()).name));
+    assert!(
+        !op(&app).exposed,
+        "the theft alarm does not identify the operative"
+    );
+    assert_eq!(
+        act(&mut app, Step::Open),
+        ConsequenceResult::Prevented(ConsequenceFailure::Unauthorized)
+    );
+    let encoded = ron::to_string(&op(&app)).unwrap();
+    let saved: SpyOperation = ron::from_str(&encoded).unwrap();
+    assert!(saved.pulled_out);
+    app.insert_resource(SpyState(Some(saved)));
+    step(&mut app, 1.0);
+    assert_eq!(
+        app.world()
+            .resource::<RadioLog>()
+            .entries
+            .iter()
+            .filter(|entry| entry.text.contains("The assay cartridge has been stolen"))
+            .count(),
+        1
+    );
+    let legacy: SpyOperation = ron::from_str(&encoded.replace(",pulled_out:true", "")).unwrap();
+    assert!(!legacy.pulled_out, "older saves retain compatibility");
+}
+
+#[test]
+fn an_unfinished_or_remote_theft_never_prompts_the_personal_call() {
+    let mut app = app();
+    to_theft(&mut app);
+    assert!(!op(&app).pulled_out);
+    assert_eq!(
+        act(&mut app, Step::Open),
+        ConsequenceResult::Prevented(ConsequenceFailure::OutOfReach)
+    );
+    assert!(!op(&app).pulled_out);
+    assert!(!radio_has(&app, "The assay cartridge has been stolen"));
 }
 
 #[test]
@@ -887,8 +1075,277 @@ fn replan_never_revives_a_finished_or_withdrawing_operation() {
     let mut op = SpyOperation::new(CampaignId(1), &script());
     op.phase = SpyPhase::Withdrawing;
     op.freight = CrateState::Searched;
-    op.replan();
+    op.replan(&script());
     assert_eq!(op.phase, SpyPhase::Withdrawing);
+}
+
+#[test]
+fn an_empty_crate_search_pauses_then_retries_with_another_module() {
+    let mut app = app();
+    to_theft(&mut app);
+    teleport(&mut app, CACHE);
+    chemist(
+        &mut app,
+        FREIGHT + Vec3::new(-1.0, crate::crew::BODY_OFFSET, 0.0),
+    );
+    let tagged = device(&mut app, |d| matches!(d, SpyDevice::Crate(_)));
+    interact(&mut app, tagged);
+    step(&mut app, 0.25);
+    assert_eq!(op(&app).phase, SpyPhase::LyingLow);
+    assert_eq!(op(&app).cartridge, CartridgeCustody::Locker);
+    assert_eq!(op(&app).tamper_stock, 1);
+    assert_eq!(offered(&mut app), None);
+    step(&mut app, script().lie_low_seconds - 2.0);
+    assert_eq!(op(&app).phase, SpyPhase::LyingLow);
+    step(&mut app, 2.0);
+    assert_eq!(op(&app).phase, SpyPhase::TagCrate);
+    assert_eq!(op(&app).tamper, TamperState::None);
+    teleport(&mut app, FREIGHT);
+    assert_eq!(act(&mut app, Step::Tag), ConsequenceResult::Applied);
+    begin_fit(&mut app);
+    assert_eq!(
+        op(&app).tamper_stock,
+        0,
+        "a new crate route is not a free retry"
+    );
+    assert_eq!(act(&mut app, Step::Fit), ConsequenceResult::Applied);
+}
+
+#[test]
+fn a_secured_cartridge_gives_an_unidentified_operative_one_pause_before_escape() {
+    let mut app = app();
+    to_theft(&mut app);
+    teleport(&mut app, CACHE);
+    chemist(
+        &mut app,
+        LOCKER + Vec3::new(-1.0, crate::crew::BODY_OFFSET, 0.0),
+    );
+    let locker = device(&mut app, |d| matches!(d, SpyDevice::Locker { .. }));
+    interact(&mut app, locker);
+    step(&mut app, 0.25);
+    assert_eq!(op(&app).phase, SpyPhase::LyingLow);
+    assert!(!op(&app).exposed);
+    assert_eq!(cartridges(&mut app), 1);
+    step(&mut app, script().lie_low_seconds - 2.0);
+    assert_eq!(op(&app).phase, SpyPhase::LyingLow);
+    assert_eq!(app.world().resource::<Campaign>().sole().outcome, None);
+    step(&mut app, 2.0);
+    assert_eq!(op(&app).phase, SpyPhase::Withdrawing);
+    teleport(&mut app, DEPARTURE);
+    assert_eq!(act(&mut app, Step::Leave), ConsequenceResult::Applied);
+    assert_eq!(
+        app.world().resource::<Campaign>().sole().outcome,
+        Some(ArcOutcome::StoppedUncaught)
+    );
+    assert_eq!(
+        cartridges(&mut app),
+        1,
+        "abandoning the theft cannot clone its objective"
+    );
+}
+
+#[test]
+fn withdrawal_requires_the_departure_point_and_missing_or_failed_walks_do_not_escape() {
+    let mut app = app();
+    start(&mut app);
+    {
+        let mut state = app.world_mut().resource_mut::<SpyState>();
+        let op = state.0.as_mut().unwrap();
+        op.phase = SpyPhase::Withdrawing;
+        op.tamper_stock = 0;
+    }
+    teleport(&mut app, FREIGHT);
+    step(&mut app, 0.25);
+    let spy = operative(&mut app).unwrap();
+    let offer = app
+        .world()
+        .resource::<UtilityOpportunityBuffer>()
+        .for_agent(spy)
+        .find(|offer| offer.action == UtilityActionId::SpyAct)
+        .unwrap();
+    assert_eq!(
+        offer.target,
+        Some(crate::utility_ai::ActionTarget::Point(
+            DEPARTURE.with_y(crate::crew::BODY_OFFSET)
+        ))
+    );
+    assert_eq!(
+        act(&mut app, Step::Leave),
+        ConsequenceResult::Prevented(ConsequenceFailure::OutOfReach)
+    );
+    let campaign = op(&app).campaign;
+    app.world_mut().write_message(UtilityActionResolved {
+        agent: spy,
+        key: ActionKey {
+            action: UtilityActionId::SpyAct,
+            target_key: Step::Leave.key(campaign),
+        },
+        claim: ReservationOwner {
+            agent: spy,
+            action_instance: 1000,
+        },
+        result: ActionResult::Unreachable,
+    });
+    app.update();
+    assert_eq!(
+        app.world()
+            .resource::<UtilityConsequenceLedger>()
+            .entries(spy)
+            .last()
+            .unwrap()
+            .result,
+        ConsequenceResult::Prevented(ConsequenceFailure::Execution(ActionResult::Unreachable))
+    );
+    let spots = app.world().resource::<CrisisSpots>().clone();
+    app.insert_resource(CrisisSpots::default());
+    step(&mut app, 0.25);
+    assert_eq!(offered(&mut app), None);
+    assert_eq!(
+        act(&mut app, Step::Leave),
+        ConsequenceResult::Prevented(ConsequenceFailure::InvalidTarget)
+    );
+    assert_eq!(app.world().resource::<Campaign>().sole().outcome, None);
+    assert!(operative(&mut app).is_some());
+    app.insert_resource(spots);
+    teleport(&mut app, DEPARTURE);
+    assert_eq!(act(&mut app, Step::Leave), ConsequenceResult::Applied);
+    assert_eq!(
+        app.world().resource::<Campaign>().sole().outcome,
+        Some(ArcOutcome::StoppedUncaught)
+    );
+}
+
+#[test]
+fn identification_during_withdrawal_prevents_even_a_finished_leave_act() {
+    let mut app = app();
+    start(&mut app);
+    {
+        let mut state = app.world_mut().resource_mut::<SpyState>();
+        let op = state.0.as_mut().unwrap();
+        op.phase = SpyPhase::Withdrawing;
+        op.tamper_stock = 0;
+        op.exposed = true;
+    }
+    teleport(&mut app, DEPARTURE);
+    assert_eq!(
+        act(&mut app, Step::Leave),
+        ConsequenceResult::Prevented(ConsequenceFailure::Unauthorized)
+    );
+    assert_eq!(op(&app).phase, SpyPhase::Stranded);
+    assert_eq!(op(&app).custody, OperativeCustody::Free);
+    assert_eq!(app.world().resource::<Campaign>().sole().outcome, None);
+    assert!(operative(&mut app).is_some());
+    step(&mut app, script().stranded_surrender_seconds);
+    assert_eq!(op(&app).custody, OperativeCustody::Surrendered);
+    let spy = operative(&mut app).unwrap();
+    let at = app.world().get::<Transform>(spy).unwrap().translation;
+    chemist(&mut app, at + Vec3::X);
+    interact(&mut app, spy);
+    assert_eq!(
+        app.world().resource::<Campaign>().sole().outcome,
+        Some(ArcOutcome::StoppedDirectly),
+        "capture remains a full win"
+    );
+}
+
+#[test]
+fn a_named_operative_with_no_modules_remains_an_arrest_target() {
+    let script = script();
+    let mut op = SpyOperation::new(CampaignId(1), &script);
+    op.phase = SpyPhase::TheftAttempt;
+    op.tamper = TamperState::Cut;
+    op.tamper_stock = 0;
+    op.exposed = true;
+    op.replan(&script);
+    assert_eq!(op.phase, SpyPhase::LyingLow);
+    op.advance_lie_low(script.lie_low_seconds);
+    assert_eq!(op.phase, SpyPhase::Stranded);
+    assert_eq!(acts::wanted(&op, &script), Some(Step::Hold));
+}
+
+#[test]
+fn lying_low_cancels_the_plot_commitment_but_keeps_utility_control() {
+    let mut app = app();
+    start(&mut app);
+    teleport(&mut app, FREIGHT);
+    act(&mut app, Step::Tag);
+    begin_fit(&mut app);
+    {
+        let mut state = app.world_mut().resource_mut::<SpyState>();
+        state.0.as_mut().unwrap().tamper = TamperState::Cut;
+    }
+    step(&mut app, 0.25);
+    assert_eq!(op(&app).phase, SpyPhase::LyingLow);
+    let spy = operative(&mut app).unwrap();
+    assert!(app.world().get::<CurrentAction>(spy).is_none());
+    assert_eq!(owner(&mut app), ControlOwner::UtilityAction);
+    assert_eq!(
+        app.world().get::<LocomotionOwner>(spy),
+        Some(&LocomotionOwner::None)
+    );
+    assert_eq!(offered(&mut app), None);
+    assert_eq!(
+        act(&mut app, Step::Fit),
+        ConsequenceResult::Prevented(ConsequenceFailure::Unauthorized)
+    );
+    assert_eq!(op(&app).tamper, TamperState::Cut);
+}
+
+#[test]
+fn lying_low_preserves_cover_work_and_takes_no_urgent_pressure_lease() {
+    let mut app = app();
+    to_theft(&mut app);
+    teleport(&mut app, CACHE);
+    {
+        let mut state = app.world_mut().resource_mut::<SpyState>();
+        state.0.as_mut().unwrap().tamper = TamperState::Cut;
+    }
+    perform(&mut app, Step::Fit);
+    let spy = operative(&mut app).unwrap();
+    app.world_mut()
+        .get_mut::<CurrentAction>(spy)
+        .unwrap()
+        .key
+        .action = UtilityActionId::PerformJob;
+    step(&mut app, 0.25);
+    assert_eq!(op(&app).phase, SpyPhase::LyingLow);
+    assert_eq!(
+        app.world().get::<CurrentAction>(spy).unwrap().key.action,
+        UtilityActionId::PerformJob,
+        "ordinary work continues"
+    );
+    assert_eq!(offered(&mut app), None);
+    assert!(app
+        .world()
+        .resource::<PressureLeases>()
+        .room_for(CampaignId(999), 1));
+}
+
+#[test]
+fn a_reload_keeps_the_remaining_pause_and_old_saves_default_to_no_pause() {
+    let mut first = app();
+    to_theft(&mut first);
+    {
+        let mut state = first.world_mut().resource_mut::<SpyState>();
+        state.0.as_mut().unwrap().tamper = TamperState::Cut;
+    }
+    step(&mut first, 20.0);
+    let saved = op(&first);
+    assert_eq!(saved.phase, SpyPhase::LyingLow);
+    assert!((saved.lie_low_left - 40.0).abs() < 0.01);
+    let encoded = ron::to_string(&saved).unwrap();
+    let mut restored = app();
+    restored.world_mut().resource_mut::<SpyState>().0 = Some(ron::from_str(&encoded).unwrap());
+    step(&mut restored, 1.0);
+    assert_eq!(op(&restored).phase, SpyPhase::LyingLow);
+    assert!(op(&restored).lie_low_left < saved.lie_low_left);
+    assert_eq!(op(&restored).tamper_stock, saved.tamper_stock);
+    step(&mut restored, saved.lie_low_left);
+    assert_eq!(op(&restored).phase, SpyPhase::Restock);
+    let (before_pause, _) = encoded.rsplit_once(",lie_low_left:").unwrap();
+    let legacy = format!("{before_pause})");
+    let old: SpyOperation = ron::from_str(&legacy).unwrap();
+    assert_eq!(old.lie_low_left, 0.0);
 }
 
 #[test]
@@ -1016,7 +1473,7 @@ fn arrive(app: &mut App, who: Entity, at: Vec3) {
 }
 
 /// The cartridge stashed, a Cargo worker who flags the crate, and a Security
-/// officer who goes through it, reads the tag, and takes up the chase.
+/// officer who goes through it, followed by independent lab authorization.
 fn officer_at_the_crate(app: &mut App) -> Entity {
     let reyes = officer(app, "Officer Reyes", CACHE + Vec3::new(0.0, 0.0, 10.0));
     to_stashed(app);
@@ -1043,10 +1500,17 @@ fn officer_at_the_crate(app: &mut App) -> Entity {
     step(app, 0.75);
     assert_eq!(op(app).cartridge, CartridgeCustody::World, "found it");
     assert!(
-        op(app).exposed,
-        "and the routing tag names who signed for it"
+        !op(app).exposed,
+        "the routing tag still requires laboratory evidence"
     );
     assert!(radio_has(app, &script().lines.crate_searched));
+    app.world_mut()
+        .resource_mut::<SpyState>()
+        .0
+        .as_mut()
+        .unwrap()
+        .evidence_named = true;
+    step(app, 0.25);
     assert!(hunting(app, reyes), "and they go straight for him");
     reyes
 }
@@ -1353,7 +1817,7 @@ fn a_reported_clamp_and_the_emptied_locker_each_open_one_case() {
 }
 
 #[test]
-fn a_canvass_that_names_the_operative_exposes_him_and_nobody_else() {
+fn a_canvass_attribution_does_not_replace_lab_identification() {
     let mut app = cases_app();
     to_theft(&mut app);
     let petrov = bystander(
@@ -1393,16 +1857,13 @@ fn a_canvass_that_names_the_operative_exposes_him_and_nobody_else() {
         .attribute(case, spy)
         .unwrap();
     step(&mut app, 0.5);
-    assert!(op(&app).exposed);
+    assert!(!op(&app).exposed);
     let name = op(&app).cover(&script()).name.clone();
-    assert!(radio_has(
+    assert!(!radio_has(
         &app,
         &script().lines.canvass_named.replace("{name}", &name)
     ));
-    assert_eq!(
-        app.world().resource::<Campaign>().sole().exposed,
-        vec![name]
-    );
+    assert!(app.world().resource::<Campaign>().sole().exposed.is_empty());
 }
 
 #[test]
@@ -1438,7 +1899,7 @@ fn lead(app: &mut App) -> Option<SpyLead> {
 }
 
 #[test]
-fn clamp_then_crate_names_the_operative_and_nobody_else() {
+fn clamp_then_crate_opens_lab_leads_without_naming_anyone() {
     let mut app = app();
     to_theft(&mut app);
     // An ordinary technician who turns up at the panel afterwards. He is who
@@ -1473,14 +1934,11 @@ fn clamp_then_crate_names_the_operative_and_nobody_else() {
     interact(&mut app, relay);
     step(&mut app, 0.5);
     assert!(op(&app).case.crate_read);
-    assert!(op(&app).exposed);
-    assert_eq!(
-        app.world().resource::<Campaign>().sole().exposed,
-        vec![op(&app).cover(&script()).name.clone()]
-    );
-    assert_eq!(lead(&mut app), Some(SpyLead::OperativeLoose));
+    assert!(!op(&app).exposed);
+    assert!(app.world().resource::<Campaign>().sole().exposed.is_empty());
+    assert_ne!(lead(&mut app), Some(SpyLead::OperativeLoose));
     let hale = operative(&mut app).unwrap();
-    assert!(crate::combat::force_permitted(
+    assert!(!crate::combat::force_permitted(
         app.world().get::<InterventionGrounds>(hale)
     ));
     assert!(
@@ -1881,8 +2339,9 @@ fn the_cover_is_fixed_by_the_campaign_and_old_saves_keep_hale() {
     old.operative = None;
     assert_eq!(old.cover(&script).name, "Technician Hale");
     for cover in &script.operatives {
-        let line = cover.fill(&script.lines.crate_tag);
+        let line = cover.fill(&script.support.halt_line);
         assert!(line.contains(&cover.name) && !line.contains('{'), "{line}");
+        assert!(!script.lines.crate_tag.contains(&cover.name));
     }
 }
 
@@ -1935,6 +2394,87 @@ fn engineer(app: &mut App, name: &str, at: Vec3) -> Entity {
         crate::utility_ai::LocomotionOwner::None,
     ));
     resident
+}
+
+#[test]
+fn a_replacement_clamp_restarts_the_engineering_check_and_is_reported_again() {
+    let mut app = app();
+    app.add_message::<crate::crew::ErrandResolved>()
+        .add_systems(
+            Update,
+            (case::run_panel_check, case::return_walkers)
+                .chain()
+                .after(case::update_case),
+        );
+    to_theft(&mut app);
+    let checker = engineer(&mut app, "Mechanic Torres", TAMPER + Vec3::X);
+    step(&mut app, 0.5);
+    assert!(op(&app).tamper_reported);
+    idle(&mut app);
+    teleport(&mut app, CACHE);
+    app.world_mut()
+        .get_mut::<Transform>(checker)
+        .unwrap()
+        .translation = TAMPER + Vec3::Z * 30.0;
+    app.world_mut().spawn((
+        Transform::from_translation(TAMPER + Vec3::new(0.0, 1.0, 15.0)),
+        Solid {
+            half_extents: Vec3::new(10.0, 2.0, 0.1),
+        },
+    ));
+    let player = chemist(
+        &mut app,
+        TAMPER + Vec3::new(-1.0, crate::crew::BODY_OFFSET, 0.0),
+    );
+    let clamp = device(&mut app, |d| matches!(d, SpyDevice::Tamper(_)));
+    interact(&mut app, clamp);
+    app.world_mut().despawn(player);
+    step(&mut app, script().lie_low_seconds);
+    assert_eq!(act(&mut app, Step::Restock), ConsequenceResult::Applied);
+    assert!(
+        op(&app).tamper_reported,
+        "the first report remains until new work starts"
+    );
+    // An old check clock cannot make this replacement an immediate check.
+    app.world_mut()
+        .resource_mut::<SpyState>()
+        .0
+        .as_mut()
+        .unwrap()
+        .panel_check_in = Some(0.0);
+    begin_fit(&mut app);
+    assert!(!op(&app).tamper_reported);
+    assert!(op(&app).panel_check_in.unwrap() > script().panel_check.after_seconds - 1.0);
+    assert!(app.world().get::<case::PanelCheck>(checker).is_none());
+    assert_eq!(act(&mut app, Step::Fit), ConsequenceResult::Applied);
+    idle(&mut app);
+    teleport(&mut app, CACHE);
+    step(&mut app, script().panel_check.after_seconds);
+    assert!(app.world().get::<case::PanelCheck>(checker).is_some());
+    assert!(
+        !op(&app).tamper_reported,
+        "the check must still physically arrive"
+    );
+    app.world_mut()
+        .get_mut::<Transform>(checker)
+        .unwrap()
+        .translation = TAMPER + Vec3::new(1.0, crate::crew::BODY_OFFSET, 0.0);
+    app.world_mut().entity_mut(checker).remove::<Errand>();
+    app.world_mut().write_message(crate::crew::ErrandResolved {
+        walker: checker,
+        outcome: crate::crew::ErrandOutcome::Arrived,
+    });
+    step(&mut app, 0.5);
+    assert!(op(&app).tamper_reported);
+    assert_eq!(
+        app.world()
+            .resource::<RadioLog>()
+            .entries
+            .iter()
+            .filter(|entry| entry.text.contains("Someone's had a panel open"))
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -2030,7 +2570,7 @@ fn a_crew_member_who_sees_the_carrier_names_them_and_security_hears() {
 }
 
 #[test]
-fn searching_the_loaded_crate_recovers_the_cartridge_and_names_him() {
+fn searching_the_loaded_crate_recovers_the_cartridge_without_naming_him() {
     let mut app = app();
     to_stashed(&mut app);
     teleport(&mut app, CACHE);
@@ -2044,7 +2584,7 @@ fn searching_the_loaded_crate_recovers_the_cartridge_and_names_him() {
     assert_eq!(op(&app).freight, CrateState::Searched);
     assert_eq!(op(&app).cartridge, CartridgeCustody::World);
     assert_eq!(cartridges(&mut app), 1);
-    assert!(op(&app).case.crate_read && op(&app).exposed);
+    assert!(op(&app).case.crate_read && !op(&app).exposed);
     assert!(radio_has(
         &app,
         "You pry the crate open. The assay cassette"
@@ -2067,7 +2607,7 @@ fn bridge_crew(app: &mut App, name: &str, at: Vec3) -> Entity {
     let resident = bystander(app, name, "Bridge", at);
     app.world_mut()
         .entity_mut(resident)
-        .insert(crate::crew::StationResident);
+        .insert((crate::crew::StationResident, Bloodstream::default()));
     resident
 }
 
@@ -2087,8 +2627,17 @@ fn beside(app: &mut App, who: Entity) {
     teleport(app, at + Vec3::new(1.0, 0.0, 0.0));
 }
 
+fn metabolism_tick(app: &mut App, who: Entity) {
+    app.world_mut()
+        .resource_scope(|world, db: Mut<crate::chem_data::ChemDb>| {
+            let mut q = world.query::<(&mut Body, &mut Bloodstream)>();
+            let (mut body, mut blood) = q.get_mut(world, who).unwrap();
+            chem_sim::metabolise(&mut body.0, &mut blood.0, &db.0);
+        });
+}
+
 #[test]
-fn he_talks_the_locker_routine_out_of_the_mark_before_opening_it() {
+fn he_doses_the_mark_and_gets_one_disclosure_after_real_absorption() {
     let mut app = app();
     bridge_crew(&mut app, "Yeoman Sissel", BRIDGE_DESK);
     to_theft(&mut app);
@@ -2097,29 +2646,34 @@ fn he_talks_the_locker_routine_out_of_the_mark_before_opening_it() {
     step(&mut app, 0.25);
     assert_eq!(
         offered(&mut app),
-        Some(Step::Talk),
+        Some(Step::Dose),
         "not straight to the locker"
     );
 
     let mark = mark_entity(&mut app);
-    let conversations = script().mark.conversations;
-    for done in 1..=conversations {
-        beside(&mut app, mark);
-        assert_eq!(act(&mut app, Step::Talk), ConsequenceResult::Applied);
-        assert_eq!(op(&app).rapport, done);
-        assert!(
-            app.world().get::<crate::speech::Speech>(mark).is_some(),
-            "the conversation is out loud"
-        );
-        idle(&mut app);
-        if done < conversations {
-            step(&mut app, 0.25);
-            assert_eq!(offered(&mut app), None, "a while between conversations");
-            step(&mut app, script().mark.cooldown_seconds);
-            assert_eq!(offered(&mut app), Some(Step::Talk));
-        }
-    }
+    beside(&mut app, mark);
+    assert_eq!(act(&mut app, Step::Dose), ConsequenceResult::Applied);
+    assert!(op(&app).mark_dosed);
+    assert_eq!(
+        op(&app).rapport,
+        0,
+        "swallowing is not immediate absorption"
+    );
     step(&mut app, 0.25);
+    assert_eq!(
+        offered(&mut app),
+        Some(Step::Listen),
+        "remain nearby while absorption begins"
+    );
+    metabolism_tick(&mut app, mark);
+    step(&mut app, 0.25);
+    assert!(op(&app).has_access(&script()));
+    assert!(op(&app).blood_reported);
+    assert!(app.world().get::<crate::speech::Speech>(mark).is_some());
+    assert!(op(&app)
+        .known_intake
+        .iter()
+        .all(|s| !s.contains("Space Drugs")));
     assert_eq!(offered(&mut app), Some(Step::Open));
 }
 
@@ -2130,7 +2684,7 @@ fn a_mark_who_walked_off_heard_nothing() {
     to_theft(&mut app);
     teleport(&mut app, BRIDGE_DESK + Vec3::new(6.0, 0.0, 0.0));
     assert_eq!(
-        act(&mut app, Step::Talk),
+        act(&mut app, Step::Dose),
         ConsequenceResult::Prevented(ConsequenceFailure::OutOfReach)
     );
     assert_eq!(op(&app).rapport, 0);
@@ -2163,10 +2717,23 @@ fn a_warned_mark_names_him_and_he_lifts_a_keycard_off_someone_else() {
     interact(&mut app, mark);
     assert!(!op(&app).mark_lost);
 
+    let player = app
+        .world_mut()
+        .query_filtered::<Entity, With<Chemist>>()
+        .single(app.world())
+        .unwrap();
+    app.world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation = CACHE;
     beside(&mut app, mark);
-    assert_eq!(act(&mut app, Step::Talk), ConsequenceResult::Applied);
+    assert_eq!(act(&mut app, Step::Dose), ConsequenceResult::Applied);
     idle(&mut app);
     teleport(&mut app, CACHE);
+    app.world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation = at + Vec3::new(-1.0, 0.0, 0.0);
     interact(&mut app, mark);
     assert!(op(&app).mark_lost, "warned, they are no use to him");
     let name = op(&app).cover(&script()).name.clone();
@@ -2251,11 +2818,177 @@ fn the_mark_survives_a_save() {
     to_theft(&mut app);
     let mark = mark_entity(&mut app);
     beside(&mut app, mark);
-    act(&mut app, Step::Talk);
+    act(&mut app, Step::Dose);
     let saved: SpyOperation = ron::from_str(&ron::to_string(&op(&app)).unwrap()).unwrap();
     assert_eq!(saved.mark.as_deref(), Some("Yeoman Sissel"));
-    assert_eq!(saved.rapport, 1);
-    assert!(saved.talk_cooldown > 0.0);
+    assert_eq!(saved.rapport, 0);
+    assert!(saved.mark_dosed);
+    assert_eq!(saved.known_intake, op(&app).known_intake);
+}
+
+#[test]
+fn dose_is_vetoed_by_a_witness_and_cannot_be_replayed_or_replenished() {
+    let mut app = app();
+    let mark = bridge_crew(&mut app, "Yeoman Sissel", BRIDGE_DESK);
+    to_theft(&mut app);
+    beside(&mut app, mark);
+    let witness = bystander(
+        &mut app,
+        "Clerk Nwosu",
+        "Cargo",
+        BRIDGE_DESK + Vec3::X * 3.0,
+    );
+    assert_eq!(
+        act(&mut app, Step::Dose),
+        ConsequenceResult::Prevented(ConsequenceFailure::Observed)
+    );
+    assert!(!op(&app).mark_dosed);
+    assert!(app
+        .world()
+        .get::<Bloodstream>(mark)
+        .unwrap()
+        .0
+        .stomach
+        .is_empty());
+    app.world_mut().despawn(witness);
+    assert_eq!(act(&mut app, Step::Dose), ConsequenceResult::Applied);
+    let stomach = app
+        .world()
+        .get::<Bloodstream>(mark)
+        .unwrap()
+        .0
+        .stomach
+        .clone();
+    assert_eq!(
+        act(&mut app, Step::Dose),
+        ConsequenceResult::Prevented(ConsequenceFailure::Unauthorized)
+    );
+    assert_eq!(
+        app.world().get::<Bloodstream>(mark).unwrap().0.stomach,
+        stomach
+    );
+    let saved: SpyOperation = ron::from_str(&ron::to_string(&op(&app)).unwrap()).unwrap();
+    app.insert_resource(SpyState(Some(saved)));
+    assert_eq!(
+        act(&mut app, Step::Dose),
+        ConsequenceResult::Prevented(ConsequenceFailure::Unauthorized)
+    );
+}
+
+#[test]
+fn warning_after_euphoria_closes_access_and_preserves_the_blood_complaint() {
+    let mut app = app();
+    let mark = bridge_crew(&mut app, "Yeoman Sissel", BRIDGE_DESK);
+    to_theft(&mut app);
+    beside(&mut app, mark);
+    assert_eq!(act(&mut app, Step::Dose), ConsequenceResult::Applied);
+    metabolism_tick(&mut app, mark);
+    step(&mut app, 0.25);
+    assert!(op(&app).has_access(&script()));
+    teleport(&mut app, CACHE);
+    chemist(&mut app, BRIDGE_DESK + Vec3::X);
+    interact(&mut app, mark);
+    assert!(op(&app).blood_reported);
+    assert!(op(&app).mark_lost);
+    assert!(!op(&app).has_access(&script()));
+    assert_eq!(offered(&mut app), Some(Step::Lift));
+}
+
+#[test]
+fn treatment_that_removes_the_drug_denies_disclosure_without_a_second_dose() {
+    let mut app = app();
+    let mark = bridge_crew(&mut app, "Yeoman Sissel", BRIDGE_DESK);
+    to_theft(&mut app);
+    beside(&mut app, mark);
+    act(&mut app, Step::Dose);
+    app.world_mut()
+        .get_mut::<Bloodstream>(mark)
+        .unwrap()
+        .0
+        .stomach
+        .clear();
+    step(&mut app, 0.25);
+    assert!(op(&app).mark_dosed);
+    assert!(!op(&app).blood_reported);
+    assert!(op(&app).mark_lost);
+    assert_eq!(offered(&mut app), Some(Step::Lift));
+}
+
+#[test]
+fn resident_medications_are_optional_real_ingested_chemistry() {
+    let s = script();
+    let db = crate::chem_data::ChemDb(
+        chem_sim::ChemData::from_ron(
+            include_str!("../../assets/data/chem.reagents.ron"),
+            include_str!("../../assets/data/chem.reactions.ron"),
+        )
+        .unwrap(),
+    );
+    assert_eq!(s.mark.dosing.medications.len(), 6);
+    for profile in &s.mark.dosing.medications {
+        let mut op = SpyOperation::new(CampaignId(9), &s);
+        op.mark = Some(profile.resident.clone());
+        let mut body = Body::default();
+        let mut blood = Bloodstream::default();
+        dose::ingest(&mut op, &s, &mut body, &mut blood, &db);
+        assert!(blood.0.blood.is_empty());
+        assert!(blood
+            .0
+            .stomach
+            .volume_of(db.reagent("space_drugs"))
+            .is_positive());
+        assert_eq!(
+            op.known_intake.len(),
+            1 + usize::from(profile.dose.is_some())
+        );
+        if let Some(medication) = &profile.dose {
+            assert!(blood
+                .0
+                .stomach
+                .volume_of(db.reagent(&medication.reagent))
+                .is_positive());
+        }
+        chem_sim::metabolise(&mut body.0, &mut blood.0, &db.0);
+        assert!(blood.0.status(StatusKind::Euphoric).intensity > 0.0);
+        assert_eq!(
+            crate::character_animation::desired_character_animation(&blood.0, false),
+            crate::character_animation::CharacterAnimation::TrackingNothing
+        );
+    }
+}
+
+#[test]
+fn neither_dosing_nor_disclosure_reaches_through_a_wall() {
+    let mut app = app();
+    let mark = bridge_crew(&mut app, "Yeoman Sissel", BRIDGE_DESK);
+    to_theft(&mut app);
+    beside(&mut app, mark);
+    let wall = app
+        .world_mut()
+        .spawn((
+            Transform::from_xyz(BRIDGE_DESK.x + 0.5, 1.5, BRIDGE_DESK.z),
+            Solid {
+                half_extents: Vec3::new(0.15, 2.0, 0.8),
+            },
+        ))
+        .id();
+    assert_eq!(
+        act(&mut app, Step::Dose),
+        ConsequenceResult::Prevented(ConsequenceFailure::OutOfSight)
+    );
+    assert!(!op(&app).mark_dosed);
+    app.world_mut().despawn(wall);
+    assert_eq!(act(&mut app, Step::Dose), ConsequenceResult::Applied);
+    app.world_mut().spawn((
+        Transform::from_xyz(BRIDGE_DESK.x + 0.5, 1.5, BRIDGE_DESK.z),
+        Solid {
+            half_extents: Vec3::new(0.15, 2.0, 0.8),
+        },
+    ));
+    metabolism_tick(&mut app, mark);
+    step(&mut app, 0.25);
+    assert!(op(&app).blood_reported);
+    assert!(!op(&app).has_access(&script()));
 }
 
 #[test]
@@ -2448,4 +3181,57 @@ fn a_cuffed_operative_is_walked_through_booking_into_a_cell() {
         app.world().get::<CrewRoute>(spy).is_some(),
         "and stays there"
     );
+}
+
+#[test]
+fn lab_authorization_pauses_quiet_theft_and_security_fetches_him_without_a_fight() {
+    let mut app = support_app(1.0);
+    to_theft(&mut app);
+    app.world_mut()
+        .resource_mut::<SpyState>()
+        .0
+        .as_mut()
+        .unwrap()
+        .evidence_named = true;
+    teleport(&mut app, CACHE);
+    step(&mut app, 0.25);
+    assert_eq!(offered(&mut app), None);
+    let spy = operative(&mut app).unwrap();
+    assert!(app.world().get::<CommittedStrike>(spy).is_none());
+    let reyes = officer(&mut app, "Officer Reyes", CACHE + Vec3::X * 8.0);
+    step(&mut app, 0.25);
+    assert!(app.world().get::<Errand>(reyes).is_some());
+    assert!(app.world().get::<Pursuit>(reyes).is_none());
+    assert_eq!(op(&app).custody, OperativeCustody::Free);
+    let at = app.world().get::<Transform>(spy).unwrap().translation;
+    app.world_mut()
+        .get_mut::<Transform>(reyes)
+        .unwrap()
+        .translation = at + Vec3::X;
+    step(&mut app, 0.25);
+    assert_eq!(op(&app).custody, OperativeCustody::Secured);
+    assert_eq!(op(&app).cartridge, CartridgeCustody::Locker);
+    assert_eq!(
+        app.world().resource::<Campaign>().sole().outcome,
+        Some(ArcOutcome::StoppedByDepartments)
+    );
+}
+
+#[test]
+fn lab_identification_after_theft_uses_the_existing_security_hunt() {
+    let mut app = support_app(1.0);
+    to_carrying(&mut app);
+    teleport(&mut app, CACHE);
+    app.world_mut()
+        .resource_mut::<SpyState>()
+        .0
+        .as_mut()
+        .unwrap()
+        .evidence_named = true;
+    let reyes = officer(&mut app, "Officer Reyes", CACHE + Vec3::X * 6.0);
+    step(&mut app, 0.25);
+    assert!(app.world().get::<Pursuit>(reyes).is_some());
+    let spy = operative(&mut app).unwrap();
+    assert!(app.world().get::<CommittedStrike>(spy).is_some());
+    assert_eq!(op(&app).custody, OperativeCustody::Free);
 }

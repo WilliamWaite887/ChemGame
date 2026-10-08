@@ -1,0 +1,24 @@
+(
+    arrest_points: 180.0,
+    hold_seconds: 180.0,
+    wrong_arrest_penalty: 3,
+    clamp: [
+        (reagent: "space_lube", units: 4, purity: 0.8),
+        (reagent: "space_cleaner", units: 3, purity: 0.8),
+        (reagent: "water", units: 3, purity: 1.0),
+    ],
+    crate_swab: [
+        (reagent: "space_lube", units: 4, purity: 0.8),
+        (reagent: "space_cleaner", units: 3, purity: 0.8),
+        (reagent: "oil", units: 3, purity: 1.0),
+    ],
+    stores: [
+        (reagent: "space_lube", source: "operative kit stores", suspect: "$operative"),
+        (reagent: "space_cleaner", source: "Service cleaning supplies", suspect: "Janitor Malik"),
+        (reagent: "space_drugs", source: "operative kit stores", suspect: "$operative"),
+        (reagent: "ethanol", source: "Service drinks supplies", suspect: "Steward Amari"),
+        (reagent: "bicaridine", source: "Medical medicine supplies", suspect: "Dr. Vance"),
+        (reagent: "kelotane", source: "Medical medicine supplies", suspect: "Nurse Okonkwo"),
+        (reagent: "oil", source: "Engineering lubricants", suspect: "Tech Lindqvist"),
+    ],
+)

@@ -32,6 +32,9 @@ pub struct AnalysisReport {
     pub ph: f32,
     pub temperature: f32,
     pub case: Option<u64>,
+    /// Authority-issued trace revision, retained on reprints and across reloads.
+    #[serde(default)]
+    pub revision: u64,
 }
 impl AnalysisReport {
     pub fn measure(
@@ -58,6 +61,7 @@ impl AnalysisReport {
             ph: solution.ph(),
             temperature: solution.temperature.0,
             case,
+            revision: 0,
         }
     }
     pub fn matches(&self, solution: &Solution, db: &ChemDb) -> bool {
@@ -152,6 +156,7 @@ pub(crate) fn scan(
         Option<&SampleId>,
         Option<&crate::security_case::CaseSample>,
     )>,
+    mut security: Option<ResMut<crate::security_case::SecurityCaseState>>,
 ) {
     let mut scanned = std::collections::HashSet::new();
     for request in requests.read() {
@@ -176,13 +181,21 @@ pub(crate) fn scan(
         };
         let id = id.copied().unwrap_or_else(|| SampleId(rand::random()));
         commands.entity(item).insert(id);
-        let report = AnalysisReport::measure(
+        let mut report = AnalysisReport::measure(
             &container.solution,
             &db,
             id.0,
             time.elapsed_secs_f64(),
             case.map(|case| case.0),
         );
+        if let Some(trace) = security.as_mut().and_then(|s| {
+            s.traces
+                .iter_mut()
+                .find(|t| report.case == Some(t.id) && report.sample == t.sample)
+        }) {
+            trace.next_revision = trace.next_revision.saturating_add(1);
+            report.revision = trace.next_revision;
+        }
         commands
             .entity(request.machine)
             .insert(AnalyzerSnapshot { item, report });
@@ -494,6 +507,39 @@ mod tests {
             &app.world().get::<Container>(sample).unwrap().solution,
             app.world().resource::<ChemDb>()
         ));
+    }
+
+    #[test]
+    fn trace_scan_revision_survives_a_restarted_session_clock() {
+        let (mut app, machine, _, client) = fixture();
+        let mut state = crate::security_case::SecurityCaseState::default();
+        state.traces.push(ron::from_str("(id:456,campaign:(9),sample:123,at:(0.0,0.0,0.0),collected:true,delivered:true,finding:None,retry_left:0.0,next_revision:7)").unwrap());
+        app.insert_resource(state);
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs(100));
+        let old = analyze(&mut app, machine, client);
+        assert_eq!(old.revision, 8);
+        let saved = ron::to_string(
+            app.world()
+                .resource::<crate::security_case::SecurityCaseState>(),
+        )
+        .unwrap();
+        app.insert_resource(
+            ron::from_str::<crate::security_case::SecurityCaseState>(&saved).unwrap(),
+        );
+        app.insert_resource(Time::<()>::default());
+        let newer = analyze(&mut app, machine, client);
+        assert_eq!(newer.revision, 9);
+        assert!(newer.scanned_at < old.scanned_at);
+        request_print(&mut app, machine, newer.id, client);
+        app.update();
+        assert_eq!(reports(&mut app)[0].1.revision, 9);
+        assert_eq!(
+            newer,
+            postcard::from_bytes::<AnalysisReport>(&postcard::to_allocvec(&newer).unwrap())
+                .unwrap()
+        );
     }
 
     #[test]

@@ -45,6 +45,7 @@ fn fixture() -> Fixture {
         .init_resource::<crate::nav::NavGraph>()
         .init_resource::<Time>()
         .init_resource::<RadioLog>()
+        .init_resource::<evidence::EvidenceScript>()
         .add_message::<FromClient<OpenOrderConversation>>()
         .add_message::<FromClient<InteractRequested>>()
         .add_message::<FromClient<CaseActionRequested>>()
@@ -732,4 +733,416 @@ fn complaint_history_is_separate_from_department_standing_and_persists() {
     let saved = ron::to_string(&state).unwrap();
     let loaded: SecurityCaseState = ron::from_str(&saved).unwrap();
     assert_eq!(state, loaded);
+}
+
+fn clamp_case() -> evidence::TraceCase {
+    evidence::TraceCase {
+        id: 77,
+        campaign: crate::arc::CampaignId(9),
+        sample: 88,
+        at: [0.0, 0.0, 0.0],
+        collected: true,
+        delivered: true,
+        finding: None,
+        retry_left: 0.0,
+        next_revision: 0,
+        kind: evidence::TraceKind::Clamp,
+    }
+}
+fn clamp_report(db: &ChemDb, seconds: f64) -> AnalysisReport {
+    AnalysisReport::measure(
+        &evidence::swab(&evidence::EvidenceScript::default(), db).solution,
+        db,
+        88,
+        seconds,
+        Some(77),
+    )
+}
+fn trace_action(f: &mut Fixture, client: ClientId, action: CaseAction) {
+    f.app.world_mut().write_message(FromClient {
+        client_id: client,
+        message: CaseActionRequested {
+            target: f.warden,
+            case: 77,
+            action,
+        },
+    });
+    tick(&mut f.app, 0.01);
+}
+fn add_paper(f: &mut Fixture, owner: Entity, report: AnalysisReport) {
+    f.app.world_mut().spawn((
+        report,
+        InventorySlot {
+            owner,
+            slot: crate::containers::CarrySlot::Pack(0),
+        },
+    ));
+}
+
+#[test]
+fn clamp_raw_and_isolated_findings_use_authored_stores_and_volume() {
+    let db = db();
+    let script = evidence::EvidenceScript::default();
+    let raw = clamp_report(&db, 1.0);
+    assert_eq!(
+        raw.chemicals.iter().map(|c| c.amount_raw).sum::<i32>(),
+        Units::whole(10).raw()
+    );
+    let result = evidence::finding(&raw, &script);
+    assert!((result.confidence - 32.0).abs() < 0.001);
+    assert_eq!(result.source.as_deref(), Some("operative kit stores"));
+    let mut isolate = raw.clone();
+    isolate.chemicals.retain(|c| c.key == "space_cleaner");
+    isolate.chemicals[0].purity = 0.95;
+    assert_eq!(
+        evidence::finding(&isolate, &script).source.as_deref(),
+        Some("Service cleaning supplies")
+    );
+    assert!((evidence::finding(&isolate, &script).confidence - 95.0).abs() < 0.001);
+    isolate.chemicals[0].amount_raw = Units::from_raw(25).raw();
+    assert!((evidence::finding(&isolate, &script).confidence - 23.75).abs() < 0.001);
+    isolate.chemicals[0].key = "water".into();
+    assert_eq!(evidence::finding(&isolate, &script).confidence, 0.0);
+    let mut tie = raw.clone();
+    tie.chemicals.iter_mut().for_each(|c| c.amount_raw = 100);
+    assert!(evidence::finding(&tie, &script).source.is_none());
+    isolate.chemicals.clear();
+    assert_eq!(evidence::finding(&isolate, &script).confidence, 0.0);
+}
+
+#[test]
+fn bex_revises_one_trace_and_old_reprints_cannot_restore_an_older_finding() {
+    let mut f = fixture();
+    f.app
+        .world_mut()
+        .resource_mut::<SecurityCaseState>()
+        .traces
+        .push(clamp_case());
+    let raw = clamp_report(f.app.world().resource::<ChemDb>(), 1.0);
+    let player = f.player;
+    add_paper(&mut f, player, raw.clone());
+    at_warden(&mut f);
+    trace_action(&mut f, ClientId::Server, CaseAction::PresentReport);
+    assert_eq!(
+        f.app.world().resource::<SecurityCaseState>().traces[0]
+            .finding
+            .as_ref()
+            .unwrap()
+            .confidence,
+        32.0
+    );
+    let mut refined = raw.clone();
+    refined.id = 1000;
+    refined.scanned_at = 0.0;
+    refined.revision = 1;
+    refined.chemicals.retain(|c| c.key == "space_lube");
+    refined.chemicals[0].purity = 0.95;
+    let player = f.player;
+    add_paper(&mut f, player, refined.clone());
+    trace_action(&mut f, ClientId::Server, CaseAction::PresentReport);
+    let expected = f.app.world().resource::<SecurityCaseState>().traces[0]
+        .finding
+        .clone();
+    for _ in 0..3 {
+        trace_action(&mut f, ClientId::Server, CaseAction::PresentReport);
+    }
+    assert_eq!(
+        f.app.world().resource::<SecurityCaseState>().traces[0].finding,
+        expected
+    );
+    // Take the newer paper away, then submit a fresh print of the old scan.
+    let mut query = f.app.world_mut().query::<(Entity, &AnalysisReport)>();
+    let papers: Vec<_> = query
+        .iter(f.app.world())
+        .filter(|(_, r)| r.id == refined.id)
+        .map(|(e, _)| e)
+        .collect();
+    for paper in papers {
+        f.app.world_mut().despawn(paper);
+    }
+    add_paper(&mut f, player, raw);
+    trace_action(&mut f, ClientId::Server, CaseAction::PresentReport);
+    assert_eq!(
+        f.app.world().resource::<SecurityCaseState>().traces[0].finding,
+        expected
+    );
+    assert_eq!(
+        stage(&f),
+        Stage::Greeting,
+        "trace feedback must not affect a disputed batch"
+    );
+    assert_eq!(f.app.world().resource::<SecurityCaseState>().complaints, 0);
+    assert!(f.app.world().get::<OrderHold>(f.customer).is_none());
+}
+
+#[test]
+fn bex_requires_the_matching_paper_owner_hearing_range_and_an_awake_warden() {
+    let mut f = fixture();
+    f.app
+        .world_mut()
+        .resource_mut::<SecurityCaseState>()
+        .traces
+        .push(clamp_case());
+    let mut report = clamp_report(f.app.world().resource::<ChemDb>(), 1.0);
+    let player = f.player;
+    add_paper(&mut f, player, report.clone());
+    trace_action(&mut f, ClientId::Server, CaseAction::PresentReport);
+    assert!(f.app.world().resource::<SecurityCaseState>().traces[0]
+        .finding
+        .is_none());
+    at_warden(&mut f);
+    f.app
+        .world_mut()
+        .get_mut::<Body>(f.warden)
+        .unwrap()
+        .0
+        .collapsed = true;
+    trace_action(&mut f, ClientId::Server, CaseAction::PresentReport);
+    assert!(f.app.world().resource::<SecurityCaseState>().traces[0]
+        .finding
+        .is_none());
+    f.app
+        .world_mut()
+        .get_mut::<Body>(f.warden)
+        .unwrap()
+        .0
+        .collapsed = false;
+    f.app
+        .world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation = Vec3::ZERO;
+    trace_action(&mut f, ClientId::Server, CaseAction::PresentReport);
+    assert!(f.app.world().resource::<SecurityCaseState>().traces[0]
+        .finding
+        .is_none());
+    at_warden(&mut f);
+    // Reports in someone else's inventory and another sample's report do not count.
+    let mut papers = f.app.world_mut().query::<(Entity, &AnalysisReport)>();
+    let entities: Vec<_> = papers.iter(f.app.world()).map(|(e, _)| e).collect();
+    for e in entities {
+        f.app.world_mut().despawn(e);
+    }
+    report.sample += 1;
+    add_paper(&mut f, player, report);
+    trace_action(&mut f, ClientId::Server, CaseAction::PresentReport);
+    assert!(f.app.world().resource::<SecurityCaseState>().traces[0]
+        .finding
+        .is_none());
+}
+
+#[test]
+fn co_op_report_copies_share_one_saved_finding() {
+    let mut f = fixture();
+    f.app
+        .world_mut()
+        .resource_mut::<SecurityCaseState>()
+        .traces
+        .push(clamp_case());
+    let client_entity = f.app.world_mut().spawn_empty().id();
+    let client = ClientId::Client(client_entity);
+    let peer = f
+        .app
+        .world_mut()
+        .spawn((
+            crate::player::Chemist { client },
+            Transform::from_xyz(20.0, 0.93, 2.0),
+            Body::default(),
+            Bloodstream::default(),
+        ))
+        .id();
+    let report = clamp_report(f.app.world().resource::<ChemDb>(), 1.0);
+    let player = f.player;
+    add_paper(&mut f, player, report.clone());
+    at_warden(&mut f);
+    trace_action(&mut f, ClientId::Server, CaseAction::PresentReport);
+    f.app.world_mut().write_message(FromClient {
+        client_id: client,
+        message: InteractRequested { target: f.warden },
+    });
+    tick(&mut f.app, 0.01);
+    let expected = f.app.world().resource::<SecurityCaseState>().traces[0]
+        .finding
+        .clone();
+    trace_action(&mut f, client, CaseAction::PresentReport);
+    assert_eq!(
+        f.app.world().resource::<SecurityCaseState>().traces[0].finding,
+        expected
+    );
+    f.app.world_mut().resource_mut::<SecurityCaseState>().traces[0].finding = None;
+    trace_action(&mut f, client, CaseAction::PresentReport);
+    assert!(
+        f.app.world().resource::<SecurityCaseState>().traces[0]
+            .finding
+            .is_none(),
+        "a peer cannot submit a paper in the host's inventory"
+    );
+    add_paper(&mut f, peer, report);
+    trace_action(&mut f, client, CaseAction::PresentReport);
+    let state = f.app.world().resource::<SecurityCaseState>();
+    assert_eq!(state.traces[0].finding, expected);
+    assert_eq!(
+        *state,
+        ron::from_str::<SecurityCaseState>(&ron::to_string(state).unwrap()).unwrap()
+    );
+    let summary = SecurityCaseSummary {
+        traces: vec![77],
+        text: "Clamp trace".into(),
+        ..default()
+    };
+    assert_eq!(
+        summary,
+        postcard::from_bytes::<SecurityCaseSummary>(&postcard::to_allocvec(&summary).unwrap())
+            .unwrap()
+    );
+    let legacy: SecurityCaseState = ron::from_str("(ordinary_deliveries:0,cooperative_holds:0,refusals:0,complaints:0,cooldown:600.0,active:None,history:[])").unwrap();
+    assert!(legacy.traces.is_empty());
+}
+
+#[test]
+fn clamp_review_and_disputed_batch_can_be_opened_without_releasing_custody() {
+    let mut f = fixture();
+    hold(&mut f);
+    f.app
+        .world_mut()
+        .resource_mut::<SecurityCaseState>()
+        .traces
+        .push(clamp_case());
+    let report = clamp_report(f.app.world().resource::<ChemDb>(), 1.0);
+    let player = f.player;
+    add_paper(&mut f, player, report);
+    at_warden(&mut f);
+    trace_action(&mut f, ClientId::Server, CaseAction::ReviewHold);
+    let replies = f
+        .app
+        .world_mut()
+        .resource_mut::<Messages<ToClients<CaseConversationOpened>>>()
+        .drain()
+        .collect::<Vec<_>>();
+    assert_eq!(replies.last().unwrap().message.case, 11);
+    let warden = f.warden;
+    action(&mut f, warden, CaseAction::ReviewTrace);
+    let replies = f
+        .app
+        .world_mut()
+        .resource_mut::<Messages<ToClients<CaseConversationOpened>>>()
+        .drain()
+        .collect::<Vec<_>>();
+    assert_eq!(replies.last().unwrap().message.case, 77);
+    trace_action(&mut f, ClientId::Server, CaseAction::PresentReport);
+    assert_eq!(stage(&f), Stage::Custody);
+    assert_eq!(f.app.world().get::<CaseCustody>(f.batch).unwrap().0, 11);
+    assert_eq!(f.app.world().get::<OrderHold>(f.customer).unwrap().0, 11);
+    assert_eq!(f.app.world().resource::<SecurityCaseState>().complaints, 0);
+}
+
+#[test]
+fn bex_switches_between_blood_and_clamp_and_rejects_the_other_samples_report() {
+    let mut f = fixture();
+    let mut blood = clamp_case();
+    blood.id = 78;
+    blood.sample = 89;
+    blood.kind = evidence::TraceKind::Blood {
+        resident: "Yeoman Sissel".into(),
+        known_intake: vec!["a drink from Service (Ethanol)".into()],
+    };
+    f.app.world_mut().resource_mut::<SecurityCaseState>().traces = vec![clamp_case(), blood];
+    let report = clamp_report(f.app.world().resource::<ChemDb>(), 1.0);
+    let player = f.player;
+    add_paper(&mut f, player, report);
+    at_warden(&mut f);
+    trace_action(&mut f, ClientId::Server, CaseAction::ReviewBlood);
+    let replies = f
+        .app
+        .world_mut()
+        .resource_mut::<Messages<ToClients<CaseConversationOpened>>>()
+        .drain()
+        .collect::<Vec<_>>();
+    let response = &replies.last().unwrap().message;
+    assert_eq!(response.case, 78);
+    assert!(response
+        .actions
+        .iter()
+        .any(|(a, _)| *a == CaseAction::ReviewTrace));
+    assert!(!response.text.contains("Space Drugs"));
+    let submit = |f: &mut Fixture| {
+        f.app.world_mut().write_message(FromClient {
+            client_id: ClientId::Server,
+            message: CaseActionRequested {
+                target: f.warden,
+                case: 78,
+                action: CaseAction::PresentReport,
+            },
+        });
+        tick(&mut f.app, 0.01);
+    };
+    submit(&mut f);
+    assert!(f.app.world().resource::<SecurityCaseState>().traces[1]
+        .finding
+        .is_none());
+    let db = f.app.world().resource::<ChemDb>();
+    let mut isolate = chem_sim::Solution::unbounded();
+    let _ = isolate.add_profiled(db.reagent("space_drugs"), Units::whole(3), 0.95, 7.0);
+    let mut report = AnalysisReport::measure(&isolate, db, 89, 2.0, Some(78));
+    report.revision = 1;
+    add_paper(&mut f, player, report);
+    submit(&mut f);
+    let finding = f.app.world().resource::<SecurityCaseState>().traces[1]
+        .finding
+        .clone()
+        .unwrap();
+    assert_eq!(finding.confidence, 95.0);
+    assert_eq!(finding.source.as_deref(), Some("operative kit stores"));
+    for _ in 0..3 {
+        submit(&mut f);
+    }
+    assert_eq!(
+        f.app.world().resource::<SecurityCaseState>().traces[1]
+            .finding
+            .as_ref(),
+        Some(&finding)
+    );
+    assert!(f.app.world().resource::<SecurityCaseState>().traces[0]
+        .finding
+        .is_none());
+}
+
+#[test]
+fn trace_assignment_recalls_the_existing_utility_warden_to_security() {
+    use bevy::ecs::system::RunSystemOnce;
+    let mut f = fixture();
+    let state = &mut *f.app.world_mut().resource_mut::<SecurityCaseState>();
+    state.active = None;
+    state.traces.push(clamp_case());
+    let post = Vec3::new(20.0, crate::crew::BODY_OFFSET, 0.0);
+    let mut posts = crate::crew::CrewPosts::default();
+    posts.set_work(BEX.into(), post);
+    f.app.insert_resource(posts);
+    f.app
+        .world_mut()
+        .entity_mut(f.warden)
+        .remove::<CaseWarden>()
+        .insert((
+            Ambient::new(5.0),
+            CrewRoute::standing(),
+            crate::utility_ai::UtilityControlBundle::new(crate::utility_ai::UtilityAgent::new(
+                4, 0,
+            )),
+        ));
+    f.app.world_mut().run_system_once(reconcile).unwrap();
+    assert!(f.app.world().get::<CaseWarden>(f.warden).is_some());
+    assert!(f.app.world().get::<NpcCommitment>(f.warden).is_some());
+    assert!(f.app.world().get::<Ambient>(f.warden).is_none());
+    assert_eq!(
+        f.app
+            .world()
+            .get::<crate::utility_ai::ControlOwner>(f.warden),
+        Some(&crate::utility_ai::ControlOwner::OrderVisit)
+    );
+    assert_eq!(
+        f.app
+            .world()
+            .get::<crate::utility_ai::LocomotionOwner>(f.warden),
+        Some(&crate::utility_ai::LocomotionOwner::CrewRoute)
+    );
 }

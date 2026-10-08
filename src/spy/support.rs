@@ -333,7 +333,9 @@ pub(super) fn respond(
     let at = spy_at.translation;
     let medical = super::under_medical(spy_owner);
     let down = super::helpless(spy_body, blood.as_deref(), medical);
-    let hunt = op.exposed && op.custody == OperativeCustody::Free && !down && !medical;
+    let quiet = op.evidence_named && !op.exposed && op.cartridge == CartridgeCustody::Locker;
+    let hunt =
+        op.identified() && !quiet && op.custody == OperativeCustody::Free && !down && !medical;
     let cuff = op.securable(down) && !medical;
     let dt = time.delta_secs();
 

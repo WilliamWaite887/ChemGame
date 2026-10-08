@@ -376,7 +376,14 @@ pub(crate) fn claims(
     if let Some(spy) = spy {
         claims.insert(
             AntagId::Spy,
-            vec![at(&mut spy.sites.iter().map(|s| s.spot.as_str()))],
+            // Departure is shared transit through Cargo Receiving, not a
+            // planted fixture or an exclusive encounter. Reserving it would
+            // prevent the Spy and Changeling from sharing the station.
+            vec![at(&mut spy
+                .sites
+                .iter()
+                .filter(|site| site.role != crate::spy::SiteRole::Departure)
+                .map(|site| site.spot.as_str()))],
         );
     }
     claims

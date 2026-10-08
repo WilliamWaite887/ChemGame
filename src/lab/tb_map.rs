@@ -7502,6 +7502,52 @@ fn physical_walls_match_walkable_routes_and_airlock_gaps() {
 }
 
 #[test]
+fn spy_withdrawal_targets_reachable_cargo_receiving_beyond_the_freight_bay() {
+    let script: crate::spy::SpyScript =
+        ron::from_str(include_str!("../../assets/data/station.spy.ron")).unwrap();
+    let map = parse();
+    let site = |role| {
+        let spot = &script
+            .sites
+            .iter()
+            .find(|site| site.role == role)
+            .unwrap()
+            .spot;
+        let marker = map
+            .iter()
+            .find(|entity| {
+                classname(entity).as_deref() == Some("crisis_spot")
+                    && property(entity, "id").as_deref() == Some(spot.as_str())
+            })
+            .unwrap();
+        let (x, z) = origin_xz(marker).unwrap();
+        bevy::prelude::Vec3::new(x, crate::crew::BODY_OFFSET, z)
+    };
+    let freight = site(crate::spy::SiteRole::Freight);
+    let departure = site(crate::spy::SiteRole::Departure);
+    let areas = authored_walkable_areas();
+    assert_eq!(areas.room_at(departure), Some("Cargo Receiving"));
+    assert!(
+        freight.distance(departure) > 10.0,
+        "withdrawal must leave the crate behind"
+    );
+    let nav = NavGraph::build(&areas, NAV_RADIUS);
+    let route = nav
+        .path(freight, departure)
+        .expect("real Cargo Receiving route");
+    assert!(!route.is_empty());
+    for (center, half) in authored_solid_colliders() {
+        if center.y + half.y > 0.0 && center.y - half.y < crate::player::EYE_HEIGHT + 0.15 {
+            assert!(
+                (departure.x - center.x).abs() >= half.x + NAV_RADIUS
+                    || (departure.z - center.z).abs() >= half.z + NAV_RADIUS,
+                "departure point intersects a wall or furnishing at {center:?}",
+            );
+        }
+    }
+}
+
+#[test]
 fn every_runtime_crisis_location_has_one_unique_map_marker() {
     // These ids are the interface between content and layout. Duplicates are
     // ambiguous and a missing id would make the corresponding event silently

@@ -5,10 +5,10 @@
 //! 1. Engineering reports the clamp on the Bridge assay locker (a witness).
 //! 2. Cutting the clamp reads its pairing tag, which points at an outgoing
 //!    crate in Cargo's loading bay. The crate is now a known lead.
-//! 3. Searching the crate reads its routing tag, which names who signed it
-//!    out. That, or witnessing the operative at illicit work, is what
-//!    publicly names them. Nothing else does: an ordinary technician working
-//!    nearby is never implicated by proximity, role or suspicion.
+//! 3. Searching the crate opens a residue assignment for Chemistry. Independent
+//!    lab traces can authorize an arrest; tags and canvass conclusions alone
+//!    cannot. Direct sightings of illicit work or a carried cartridge still
+//!    publicly expose the operative.
 //!
 //! The board's case line is a projection of discovered facts only
 //! ([`SpyLead`], replicated on the locker), never of the private operation.
@@ -117,7 +117,7 @@ fn lead(op: &super::SpyOperation) -> SpyLead {
     if op.freight == CrateState::Loaded && op.crate_noticed {
         return SpyLead::CrateLoaded;
     }
-    if op.exposed {
+    if op.identified() {
         match op.custody {
             OperativeCustody::Surrendered => return SpyLead::OperativeSurrendered,
             OperativeCustody::Free if op.phase == SpyPhase::Stranded => {
@@ -253,13 +253,12 @@ pub(super) fn update_case(
             radio.push(RadioEntry::new(RadioChannel::Lab, script.lines.clamp_tag.clone()).urgent());
         }
     }
-    // The crate's routing tag: read when it is searched, and it names someone.
+    // Searching opens a residue assignment. A routing tag is not identification.
     if op.freight == CrateState::Searched
         && op.cartridge != CartridgeCustody::Extracted
         && !op.case.crate_read
     {
         op.case.crate_read = true;
-        op.exposed = true;
         radio.push(
             RadioEntry::new(
                 RadioChannel::Lab,
@@ -269,7 +268,7 @@ pub(super) fn update_case(
         );
     }
     // However they were exposed, the board names them once.
-    if op.exposed && !op.case.named {
+    if op.identified() && !op.case.named {
         op.case.named = true;
         let name = &op.cover(script).name;
         if let Some(arc) = campaign.active_by_id_mut(op.campaign) {
@@ -437,21 +436,19 @@ pub(super) struct SpyCases {
 /// Opens a real case for each thing found: the reported clamp (Tampering),
 /// and the emptied locker beside it once anyone knows to look (Theft).
 /// Security's investigators canvass them like any other covert incident, and
-/// a canvass that names the operative names him to the station.
+/// findings remain investigative leads; quiet identification requires lab traces.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn open_cases(
     time: Res<Time>,
     script: Option<Res<Script>>,
     mut state: ResMut<SpyState>,
-    mut radio: ResMut<RadioLog>,
     incidents: Option<ResMut<crate::utility_ai::IncidentLedger>>,
     mut created: Option<ResMut<Messages<crate::utility_ai::IncidentCreated>>>,
     mut cases: ResMut<SpyCases>,
     devices: Query<(Entity, &SpyDevice, &Transform)>,
-    operatives: Query<Entity, With<SpyOperative>>,
 ) {
     use crate::utility_ai::{IncidentKind, JobDomain, Normalized};
-    let (Some(script), Some(op), Some(mut incidents)) = (script, state.0.as_mut(), incidents)
+    let (Some(_script), Some(op), Some(mut incidents)) = (script, state.0.as_mut(), incidents)
     else {
         return;
     };
@@ -530,27 +527,6 @@ pub(super) fn open_cases(
         }) {
             cases.locker = open(IncidentKind::Theft, locker);
         }
-    }
-
-    // What the canvass concluded, read off the incident the way the Cult does.
-    let Ok(operative) = operatives.single() else {
-        return;
-    };
-    let named = [cases.clamp, cases.locker].into_iter().flatten().any(|id| {
-        incidents
-            .get(id)
-            .is_some_and(|case| case.source == Some(operative))
-    });
-    if named && !op.exposed && op.custody == OperativeCustody::Free {
-        op.exposed = true;
-        radio.push(
-            RadioEntry::new(
-                RadioChannel::Security,
-                op.cover(&script.0).fill(&script.0.lines.canvass_named),
-            )
-            .speaker("Warden Bex")
-            .urgent(),
-        );
     }
 }
 

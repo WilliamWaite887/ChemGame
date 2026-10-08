@@ -1,6 +1,12 @@
 //! Recorded Security custody and evidence-based, in-person appeals.
+mod evidence;
 #[cfg(debug_assertions)]
 mod playtest;
+pub(crate) mod suspects;
+#[cfg(test)]
+pub(crate) fn clamp_swab_for_test(db: &ChemDb) -> Container {
+    evidence::swab(&evidence::EvidenceScript::default(), db)
+}
 pub(crate) mod preparation;
 #[cfg(test)]
 mod tests;
@@ -86,6 +92,10 @@ pub struct SecurityCaseState {
     pub cooldown: f32,
     pub active: Option<SecurityCase>,
     pub history: Vec<CaseRecord>,
+    #[serde(default)]
+    pub traces: Vec<evidence::TraceCase>,
+    #[serde(default)]
+    pub investigations: Vec<suspects::Investigation>,
 }
 impl Default for SecurityCaseState {
     fn default() -> Self {
@@ -97,6 +107,8 @@ impl Default for SecurityCaseState {
             cooldown: 600.0,
             active: None,
             history: Vec::new(),
+            traces: Vec::new(),
+            investigations: Vec::new(),
         }
     }
 }
@@ -118,6 +130,8 @@ pub struct SecurityCaseSummary {
     pub case: Option<u64>,
     pub stage: Option<Stage>,
     pub text: String,
+    #[serde(default)]
+    pub traces: Vec<u64>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaseAction {
@@ -128,6 +142,10 @@ pub enum CaseAction {
     VerifyCustody,
     Collect,
     Abandon,
+    ReviewTrace,
+    ReviewHold,
+    ReviewBlood,
+    ReviewCrate,
 }
 #[derive(Message, Clone, Serialize, Deserialize, MapEntities)]
 pub struct CaseActionRequested {
@@ -155,6 +173,7 @@ impl Plugin for SecurityCasePlugin {
         }
         preparation::install(app);
         app.init_resource::<SecurityCaseState>()
+            .init_resource::<evidence::EvidenceScript>()
             .init_resource::<Runtime>()
             .init_resource::<SecurityCaseSummary>()
             .replicate::<CaseSample>()
@@ -168,11 +187,28 @@ impl Plugin for SecurityCasePlugin {
             .add_systems(
                 Update,
                 (
+                    evidence::collect,
+                    evidence::arrivals,
+                    evidence::carry,
+                    evidence::recover_collectors,
+                )
+                    .chain()
+                    .after(crate::utility_ai::UtilityAiSet::Navigate)
+                    .before(open)
+                    .run_if(crate::net::is_authority)
+                    .run_if(resource_exists::<crate::lab::MapReady>)
+                    .run_if(in_state(AppState::Playing))
+                    .run_if(crate::session::career_session),
+            )
+            .add_systems(
+                Update,
+                (
                     ensure_locker,
                     count_deliveries,
                     schedule,
                     open,
                     actions,
+                    suspects::update,
                     advance,
                     reconcile,
                     broadcast,
@@ -180,6 +216,16 @@ impl Plugin for SecurityCasePlugin {
                     .chain()
                     .before(crate::orders::expire_orders)
                     .run_if(crate::net::is_authority)
+                    .run_if(in_state(AppState::Playing))
+                    .run_if(crate::session::career_session),
+            )
+            .add_systems(
+                Update,
+                suspects::restore_holds
+                    .after(crate::world_state::RestorePhysicalWorld)
+                    .before(crate::utility_ai::UtilityAiSet::BuildContext)
+                    .run_if(crate::net::is_authority)
+                    .run_if(resource_exists::<crate::lab::MapReady>)
                     .run_if(in_state(AppState::Playing))
                     .run_if(crate::session::career_session),
             )
@@ -496,6 +542,15 @@ struct ReconcileWorld<'w, 's> {
         (With<Ambient>, Without<NpcCommitment>),
     >,
     holds: Query<'w, 's, (Entity, &'static OrderHold, Has<Order>)>,
+    control: Query<
+        'w,
+        's,
+        (
+            Option<&'static crate::utility_ai::CurrentAction>,
+            &'static mut crate::utility_ai::ControlOwner,
+            &'static mut crate::utility_ai::LocomotionOwner,
+        ),
+    >,
 }
 fn reconcile(
     mut commands: Commands,
@@ -506,17 +561,37 @@ fn reconcile(
     let case = state.active.as_ref();
     let custody_phase =
         case.is_some_and(|case| matches!(case.stage, Stage::Custody | Stage::Released));
-    if case.is_some() && world.wardens.is_empty() {
+    let trace_ready = state.traces.iter().any(|t| t.delivered);
+    if (case.is_some() || trace_ready) && world.wardens.is_empty() {
         if let Some((entity, ..)) = world.available.iter().find(|(_, member, body, blood)| {
             member.name == BEX && !body.0.collapsed && !blood.0.incapacitated()
         }) {
             if let Some(post) = world.posts.work(BEX) {
-                commands.entity(entity).remove::<Ambient>().insert((
-                    CaseWarden,
-                    NpcCommitment,
-                    crate::crew::ReturnsToDuty,
-                    CrewRoute::to(post),
-                ));
+                let recalled = if let Ok((action, mut owner, mut locomotion)) =
+                    world.control.get_mut(entity)
+                {
+                    !action.is_some_and(|a| a.bucket == crate::utility_ai::UtilityBucket::Emergency)
+                        && crate::utility_ai::interrupt_utility_action(
+                            &mut commands,
+                            entity,
+                            action,
+                            &mut owner,
+                            &mut locomotion,
+                            crate::utility_ai::ControlOwner::OrderVisit,
+                            crate::utility_ai::LocomotionOwner::CrewRoute,
+                        )
+                        .is_ok()
+                } else {
+                    true
+                };
+                if recalled {
+                    commands.entity(entity).remove::<Ambient>().insert((
+                        CaseWarden,
+                        NpcCommitment,
+                        crate::crew::ReturnsToDuty,
+                        CrewRoute::to(post),
+                    ));
+                }
             }
         }
     }
@@ -570,9 +645,11 @@ fn reconcile(
             )>();
             route.leave();
         }
-        for (entity, mut route) in &mut world.wardens {
-            commands.entity(entity).remove::<CaseWarden>();
-            route.leave();
+        if !trace_ready {
+            for (entity, mut route) in &mut world.wardens {
+                commands.entity(entity).remove::<CaseWarden>();
+                route.leave();
+            }
         }
         if runtime.requester.is_some() || runtime.customer.is_some() {
             *runtime = Runtime::default();
@@ -584,25 +661,68 @@ fn reconcile(
     }
 }
 fn broadcast(
+    script: Res<evidence::EvidenceScript>,
     time: Res<Time>,
     state: Res<SecurityCaseState>,
     mut timer: Local<f32>,
+    mut previous: Local<Option<SecurityCaseSummary>>,
     mut messages: MessageWriter<ToClients<SecurityCaseSummary>>,
 ) {
     *timer -= time.delta_secs();
     if !state.is_changed() && *timer > 0.0 {
         return;
     }
-    *timer = 2.0;
-    let summary = state.active.as_ref().map_or_else(SecurityCaseSummary::default,|case| SecurityCaseSummary {
+    let mut summary = state.active.as_ref().map_or_else(SecurityCaseSummary::default,|case| SecurityCaseSummary {
         case: Some(case.id), stage: Some(case.stage), text: format!("SECURITY CASE {:016X}\n{}\n{}",case.id,case.customer,match case.stage {
             Stage::Greeting => "Reyes is waiting to discuss a batch at the window.",
             Stage::Notice => "Inspection notice given. Reyes must reach the specified batch.",
             Stage::Inspecting => "Reyes is inspecting the specified batch in person.",
             Stage::Custody => "Batch in recorded custody. Analyze the retained sample; bring its printed report to Bex at Security.",
             Stage::Released => "Complaint upheld. Collect the released batch from the Security evidence locker.",
-        }),
+        }), traces: Vec::new(),
     });
+    for trace in state.traces.iter().filter(|t| t.delivered) {
+        summary.traces.push(trace.id);
+    }
+    for trace in &state.traces {
+        let text = if trace.delivered {
+            trace.finding.as_ref().map_or_else(|| format!("{} sample delivered to Chemistry. Analyze, isolate and take its printed report to Bex at Security.", trace.name()), |f| format!("{} trace recorded: {:.0}/100 confidence. Re-analyze to replace this finding.", trace.name(), f.confidence))
+        } else if trace.collected {
+            format!(
+                "Security is carrying the {} sample to Chemistry.",
+                trace.name().to_lowercase()
+            )
+        } else {
+            match &trace.kind {
+                evidence::TraceKind::Clamp => {
+                    "Security is collecting a swab from the reported Bridge clamp.".into()
+                }
+                evidence::TraceKind::Crate => {
+                    "Security is collecting a swab from the flagged Cargo crate.".into()
+                }
+                evidence::TraceKind::Blood { resident, .. } => {
+                    format!("Security is visiting {resident} for a blood draw.")
+                }
+            }
+        };
+        if !summary.text.is_empty() {
+            summary.text.push_str("\n\n");
+        }
+        summary.text.push_str(&format!(
+            "{} TRACE {:016X}\n{text}",
+            trace.name().to_uppercase(),
+            trace.id
+        ));
+    }
+    let docket = suspects::summary(&state, &script);
+    if !docket.is_empty() {
+        summary.text.push_str(&format!("\n\n{docket}"));
+    }
+    if previous.as_ref() == Some(&summary) && *timer > 0.0 {
+        return;
+    }
+    *timer = 2.0;
+    *previous = Some(summary.clone());
     messages.write(ToClients {
         targets: SendTargets::All,
         message: summary,
@@ -885,6 +1005,7 @@ fn menu(
 }
 #[allow(clippy::too_many_arguments)]
 fn open(
+    script: Res<evidence::EvidenceScript>,
     mut commands: Commands,
     mut requests: MessageReader<FromClient<OpenOrderConversation>>,
     mut interactions: MessageReader<FromClient<InteractRequested>>,
@@ -895,11 +1016,10 @@ fn open(
     mut heard: Query<&mut HeardCase>,
     wardens: Query<(&Body, &Bloodstream, &Transform), With<CaseWarden>>,
     lockers: Query<&Transform, With<CaseLocker>>,
+    papers: Query<(&AnalysisReport, &InventorySlot)>,
     mut replies: MessageWriter<ToClients<CaseConversationOpened>>,
 ) {
-    let Some(case) = &state.active else {
-        return;
-    };
+    let case = state.active.as_ref();
     let recovery = wardens.iter().all(|(body, blood, at)| {
         body.0.collapsed
             || blood.0.incapacitated()
@@ -909,7 +1029,7 @@ fn open(
     });
     let mut candidates = Vec::new();
     for request in requests.read() {
-        if case.stage == Stage::Greeting
+        if case.is_some_and(|case| case.stage == Stage::Greeting)
             && pending.get(request.target).is_ok_and(|(p, v)| {
                 p.context.source == RequestSource::Security
                     && p.context.id == request.id
@@ -935,6 +1055,38 @@ fn open(
             continue;
         };
         let warden = member.is_some_and(|member| member.name == BEX);
+        let trace = trace_for_player(&state, player, &papers);
+        let has_trace_paper = trace.is_some_and(|t| {
+            papers
+                .iter()
+                .any(|(r, s)| s.owner == player && r.case == Some(t.id) && r.sample == t.sample)
+        });
+        if warden
+            && trace.is_some()
+            && (has_trace_paper
+                || case.is_none_or(|c| !matches!(c.stage, Stage::Custody | Stage::Released)))
+        {
+            let trace = trace.unwrap();
+            record_heard(&mut commands, &mut heard, player, trace.id, target);
+            let mut response = trace.menu(target);
+            evidence::review_links(&mut response, &state);
+            suspects::annotate(&mut response, &state, &script);
+            if let Some(case) = case.filter(|c| matches!(c.stage, Stage::Custody | Stage::Released))
+            {
+                response.actions.push((
+                    CaseAction::ReviewHold,
+                    format!("Review disputed batch {:016X}", case.id),
+                ));
+            }
+            replies.write(ToClients {
+                targets: SendTargets::Single(client),
+                message: response,
+            });
+            continue;
+        }
+        let Some(case) = case else {
+            continue;
+        };
         if warden && !matches!(case.stage, Stage::Custody | Stage::Released) {
             continue;
         }
@@ -947,11 +1099,48 @@ fn open(
                     case.id, target,
                 )])));
         }
+        let mut response = menu(case, target, warden, locker, recovery);
+        if warden && trace.is_some() {
+            evidence::review_links(&mut response, &state);
+        }
         replies.write(ToClients {
             targets: SendTargets::Single(client),
-            message: menu(case, target, warden, locker, recovery),
+            message: response,
         });
     }
+}
+
+fn record_heard(
+    commands: &mut Commands,
+    heard: &mut Query<&mut HeardCase>,
+    player: Entity,
+    case: u64,
+    target: Entity,
+) {
+    if let Ok(mut history) = heard.get_mut(player) {
+        history.0.insert((case, target));
+    } else {
+        commands
+            .entity(player)
+            .insert(HeardCase(std::collections::HashSet::from([(case, target)])));
+    }
+}
+fn trace_for_player<'a>(
+    state: &'a SecurityCaseState,
+    player: Entity,
+    papers: &Query<(&AnalysisReport, &InventorySlot)>,
+) -> Option<&'a evidence::TraceCase> {
+    state
+        .traces
+        .iter()
+        .rev()
+        .filter(|t| t.delivered)
+        .find(|t| {
+            papers
+                .iter()
+                .any(|(r, s)| s.owner == player && r.case == Some(t.id) && r.sample == t.sample)
+        })
+        .or_else(|| state.traces.iter().rev().find(|t| t.delivered))
 }
 
 #[derive(SystemParam)]
@@ -1091,8 +1280,118 @@ fn actions(
     mut world: ActionWorld,
     mut radio: ResMut<RadioLog>,
     mut replies: MessageWriter<ToClients<CaseConversationOpened>>,
+    script: Res<evidence::EvidenceScript>,
 ) {
     for request in requests.read() {
+        if state.traces.iter().any(|t| t.id == request.case)
+            || matches!(
+                request.action,
+                CaseAction::ReviewTrace | CaseAction::ReviewBlood | CaseAction::ReviewCrate
+            )
+        {
+            let Some(player) = world.access.player(request.client_id, request.target) else {
+                continue;
+            };
+            if !world
+                .heard
+                .get(player)
+                .is_ok_and(|h| h.0.contains(&(request.case, request.target)))
+            {
+                continue;
+            }
+            let desk = world
+                .targets
+                .get(request.target)
+                .is_ok_and(|(m, _)| m.is_some_and(|m| m.name == BEX))
+                && world
+                    .wardens
+                    .get(request.target)
+                    .is_ok_and(|(body, blood, at)| {
+                        !body.0.collapsed
+                            && !blood.0.incapacitated()
+                            && world
+                                .lockers
+                                .iter()
+                                .any(|(_, l)| l.translation.distance(at.translation) < 5.0)
+                    });
+            if !desk {
+                continue;
+            }
+            let mut response = match request.action {
+                CaseAction::ReviewHold => {
+                    let Some(case) = state
+                        .active
+                        .as_ref()
+                        .filter(|c| matches!(c.stage, Stage::Custody | Stage::Released))
+                    else {
+                        continue;
+                    };
+                    record_heard(
+                        &mut commands,
+                        &mut world.heard,
+                        player,
+                        case.id,
+                        request.target,
+                    );
+                    let mut response = menu(case, request.target, true, false, false);
+                    evidence::review_links(&mut response, &state);
+                    replies.write(ToClients {
+                        targets: SendTargets::Single(request.client_id),
+                        message: response,
+                    });
+                    continue;
+                }
+                CaseAction::ReviewTrace | CaseAction::ReviewBlood | CaseAction::ReviewCrate => {
+                    let Some(trace) = state.traces.iter().rev().find(|t| {
+                        t.delivered
+                            && match request.action {
+                                CaseAction::ReviewBlood => {
+                                    matches!(t.kind, evidence::TraceKind::Blood { .. })
+                                }
+                                CaseAction::ReviewCrate => t.kind == evidence::TraceKind::Crate,
+                                _ => t.kind == evidence::TraceKind::Clamp,
+                            }
+                    }) else {
+                        continue;
+                    };
+                    record_heard(
+                        &mut commands,
+                        &mut world.heard,
+                        player,
+                        trace.id,
+                        request.target,
+                    );
+                    trace.menu(request.target)
+                }
+                CaseAction::PresentReport => {
+                    let Some(trace) = state
+                        .traces
+                        .iter_mut()
+                        .find(|t| t.id == request.case && t.delivered)
+                    else {
+                        continue;
+                    };
+                    evidence::present(trace, player, request.target, &world.papers, &script)
+                }
+                _ => continue,
+            };
+            evidence::review_links(&mut response, &state);
+            suspects::annotate(&mut response, &state, &script);
+            if state
+                .active
+                .as_ref()
+                .is_some_and(|c| matches!(c.stage, Stage::Custody | Stage::Released))
+            {
+                response
+                    .actions
+                    .push((CaseAction::ReviewHold, "Review disputed batch".into()));
+            }
+            replies.write(ToClients {
+                targets: SendTargets::Single(request.client_id),
+                message: response,
+            });
+            continue;
+        }
         let Some(case) = state
             .active
             .as_ref()
