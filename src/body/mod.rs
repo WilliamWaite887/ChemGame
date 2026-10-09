@@ -319,7 +319,7 @@ fn request_combine_hands(
 /// The whole of the syringe's behaviour lives here, keyed off what is in hand
 /// and what is being pointed at. Anything else in hand is ignored — the beaker
 /// you are carrying is not a weapon.
-fn handle_apply_held(
+pub(crate) fn handle_apply_held(
     mut commands: Commands,
     db: Res<ChemDb>,
     mut requests: MessageReader<FromClient<ApplyHeldRequested>>,
@@ -397,7 +397,7 @@ fn handle_apply_held(
         };
         let kind = container.kind;
         let impact = request.spray_payload.is_some();
-        if kind.is_spray() && !impact {
+        if (kind.is_spray() || kind == ContainerKind::SyringeGun) && !impact {
             let direction = request
                 .aim
                 .or_else(|| request.point.map(|p| p - actor_position))
@@ -882,6 +882,29 @@ fn handle_consume(
             }
             continue;
         }
+        // The gun is loaded, never drunk from: a filled syringe in the other
+        // hand goes into the empty chamber, and the shot gives it back.
+        if container.kind == ContainerKind::SyringeGun {
+            if container.solution.is_empty() {
+                if let Some(ammo) = crate::containers::item_in_hand(player, request.hand.other(), &held) {
+                    let loaded = containers
+                        .get_mut(ammo)
+                        .ok()
+                        .filter(|c| c.kind == ContainerKind::Syringe && !c.solution.is_empty())
+                        .map(|mut c| c.mutate(&db, |s| s.split(s.total_volume())).0);
+                    if let Some(mut dose) = loaded {
+                        commands.entity(ammo).despawn();
+                        if let Ok(mut gun) = containers.get_mut(entity) {
+                            gun.mutate(&db, |solution| {
+                                let volume = dose.total_volume();
+                                let _ = dose.transfer_to(solution, volume);
+                            });
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         if container.kind.is_spray() {
             continue;
         }
@@ -1295,8 +1318,8 @@ mod tests {
             .add_systems(
                 Update,
                 (
-                    crate::spray::advance,
                     handle_apply_held,
+                    crate::spray::advance,
                     handle_consume,
                     run_metabolism,
                 )
@@ -2307,24 +2330,45 @@ mod tests {
     }
 
     #[test]
-    fn a_syringe_gun_cannot_fire_past_its_own_reach() {
+    fn a_syringe_gun_is_loaded_from_the_other_hand_and_the_spent_syringe_lands_pickable() {
         let mut app = test_app();
-        let (_, source) = chemist_holding(&mut app, ContainerKind::SyringeGun, "dylovene", 15);
-        // Beyond even the Syringe Gun's 6.0m reach plus its own centre
-        // tolerance.
+        let (player, gun) = chemist_holding(&mut app, ContainerKind::SyringeGun, "dylovene", 0);
+        let dylovene = app.world().resource::<ChemDb>().reagent("dylovene");
+        let mut syringe = Container::new(ContainerKind::Syringe);
+        let _ = syringe.solution.add(dylovene, Units::whole(10));
+        let ammo = app
+            .world_mut()
+            .spawn((
+                syringe,
+                InventorySlot {
+                    owner: player,
+                    slot: crate::containers::CarrySlot::Hand(Hand::Left),
+                },
+            ))
+            .id();
+        consume(&mut app);
+        assert!(app.world().get_entity(ammo).is_err(), "the syringe is spent");
+        assert_eq!(contents_of(&app, gun).total_volume(), Units::whole(10));
+
         let target = app
             .world_mut()
             .spawn((
                 Body::default(),
                 Bloodstream::default(),
-                Transform::from_xyz(8.0, crate::player::EYE_HEIGHT, 0.0),
+                Transform::from_xyz(4.0, crate::crew::BODY_OFFSET, 0.0),
             ))
             .id();
-
         apply(&mut app, Some(target));
 
-        assert_eq!(contents_of(&app, source).total_volume(), Units::whole(15));
-        assert!(blood_of(&app, target).is_empty());
+        assert!(contents_of(&app, gun).is_empty());
+        assert!(blood_of(&app, target).blood.volume_of(dylovene).is_positive());
+        let landed = app
+            .world_mut()
+            .query::<(&Container, &Transform, Option<&InventorySlot>)>()
+            .iter(app.world())
+            .filter(|(c, _, slot)| c.kind == ContainerKind::Syringe && slot.is_none())
+            .count();
+        assert_eq!(landed, 1, "the dart comes down as a loose syringe");
     }
 
     #[test]

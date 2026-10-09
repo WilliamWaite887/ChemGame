@@ -942,11 +942,15 @@ fn update_prompt(
                 .and_then(|container| {
                     let empty = container.solution.total_volume().is_zero();
                     match (container.kind, empty) {
-                        (ContainerKind::Syringe | ContainerKind::SyringeGun, true) => focus
+                        (ContainerKind::SyringeGun, true) => {
+                            Some(format!("[{drink}]  load syringe from other hand"))
+                        }
+                        (ContainerKind::SyringeGun, false) => Some(format!("[{apply}]  fire")),
+                        (ContainerKind::Syringe, true) => focus
                             .target
                             .filter(|target| containers.contains(*target))
                             .map(|_| format!("[{apply}]  draw")),
-                        (ContainerKind::Syringe | ContainerKind::SyringeGun, false) => {
+                        (ContainerKind::Syringe, false) => {
                             Some(format!("[{apply}]  inject"))
                         }
                         (ContainerKind::Mop, _) => (focus.target.is_none()

@@ -15,7 +15,15 @@ impl Plugin for SprayPlugin {
     fn build(&self, app: &mut App) {
         app.replicate::<SprayCloud>().add_systems(
             Update,
-            (advance.run_if(is_authority), dress, expand_cloud)
+            (
+                // After the body handler, so the payload an impact spawns is
+                // flushed before the request that names it is read next frame.
+                advance
+                    .run_if(is_authority)
+                    .after(crate::body::handle_apply_held),
+                dress,
+                expand_cloud,
+            )
                 .run_if(in_state(crate::AppState::Playing)),
         );
     }
@@ -68,7 +76,14 @@ pub(crate) fn launch(
         return;
     };
     let kind = source.kind;
-    let (solution, _) = source.mutate(db, |s| s.split(kind.application_dose()));
+    // A dart carries its whole chamber; every other tool a measured dose.
+    let (solution, _) = source.mutate(db, |s| {
+        s.split(if kind == ContainerKind::SyringeGun {
+            s.total_volume()
+        } else {
+            kind.application_dose()
+        })
+    });
     if solution.is_empty() {
         return;
     }
@@ -115,6 +130,21 @@ pub(crate) fn launch(
             target: origin + direction * kind.reach(),
         },
     );
+}
+
+/// A spent dart is an ordinary syringe again, lying where it came down, with
+/// whatever the shot did not deliver still inside.
+fn land_syringe(commands: &mut Commands, at: Vec3, leftover: &mut chem_sim::Solution) {
+    let mut syringe = Container::new(ContainerKind::Syringe);
+    let volume = leftover.total_volume();
+    let _ = leftover.transfer_to(&mut syringe.solution, volume);
+    let lift = crate::containers::set_down_lift(Some(&syringe));
+    commands.spawn((
+        syringe,
+        Transform::from_translation(at + Vec3::Y * lift),
+        Replicated,
+        crate::until_we_leave_the_lab(),
+    ));
 }
 
 /// Swept segments avoid tunnelling through thin doors and moving targets.
@@ -389,6 +419,14 @@ pub(crate) fn advance(
                             },
                         });
                     }
+                    if flight.kind == ContainerKind::SyringeGun {
+                        let ground = Vec3::new(point.x, flight.floor, point.z);
+                        land_syringe(&mut commands, ground, &mut flight.solution);
+                    }
+                    commands.entity(entity).despawn();
+                    break;
+                } else if floor && flight.kind == ContainerKind::SyringeGun {
+                    land_syringe(&mut commands, point, &mut flight.solution);
                     commands.entity(entity).despawn();
                     break;
                 } else if floor {
@@ -444,6 +482,8 @@ pub(crate) fn finish_flights(app: &mut App) {
             .advance_by(std::time::Duration::from_secs_f32(0.02));
         app.update();
     }
+    // The handler reads an impact's request on the update after `advance`.
+    app.update();
 }
 
 fn dress(
@@ -459,8 +499,24 @@ fn dress(
         return;
     }
     let mesh = meshes.add(Sphere::new(0.008));
+    let dart = meshes.add(Cylinder::new(0.008, 0.09));
     for (entity, cloud) in &clouds {
         let color = cloud.color;
+        if cloud.kind == ContainerKind::SyringeGun {
+            commands.spawn((
+                Mesh3d(dart.clone()),
+                MeshMaterial3d(materials.add(StandardMaterial {
+                    base_color: Color::srgb(color[0], color[1], color[2]),
+                    unlit: true,
+                    ..default()
+                })),
+                // The cylinder's axis is Y; the flight's travel is -Z.
+                Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                ChildOf(entity),
+                crate::fx::FxOnly,
+            ));
+            continue;
+        }
         let material = materials.add(StandardMaterial {
             base_color: Color::srgba(color[0], color[1], color[2], 0.8),
             alpha_mode: AlphaMode::Blend,
