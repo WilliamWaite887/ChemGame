@@ -14,7 +14,7 @@
 //! lives in this module as pure functions, because balance that can only be
 //! checked by playing for an hour is balance nobody checks.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use bevy::ecs::entity::MapEntities;
 use bevy::prelude::*;
@@ -631,7 +631,7 @@ pub(crate) const COMPED_PATIENCE_BONUS_SECONDS: f32 = 30.0;
 /// Books a purchase, or does nothing at all.
 ///
 /// Returns whether it went through, so the caller never has to guess: a
-/// half-applied requisition that took the standing and delivered nothing is
+/// half-applied requisition that took the credits and delivered nothing is
 /// the worst outcome available here. Glassware, and every ward/bonus kind,
 /// bank into a [`Requisition`] field for something else to consume later —
 /// glassware still has to be carried in by hand, and the wards pay off
@@ -657,8 +657,13 @@ pub fn apply_requisition(
     delivery_station: DeliveryStation,
     kind: RequisitionKind,
 ) -> bool {
-    let department = kind.department();
-    shift.spend_goodwill(department, kind.cost());
+    // A crate with no courier to bring it would be money for nothing.
+    if kind == RequisitionKind::ProduceCrate && (catalog.is_none() || already_present) {
+        return false;
+    }
+    if !shift.try_spend(kind.price(shift)) {
+        return false;
+    }
 
     match kind {
         RequisitionKind::Glassware => {
@@ -667,15 +672,12 @@ pub fn apply_requisition(
         RequisitionKind::ProduceCrate => {
             // Cargo's institutional pull buys an impersonal, unthemed crate —
             // whatever's running low, balanced across the whole catalog —
-            // unlike one of Botanist Ivy's own curated packs, which spends
-            // her personal standing instead of Cargo's. Silently a no-op if
-            // she's already in the room; the standing was already spent on
-            // resolving affordability above, matching every other kind here.
+            // unlike one of Botanist Ivy's own curated packs, priced off her
+            // personal standing instead of Cargo's. Refused above when she's
+            // already in the room.
             if let Some(catalog) = catalog {
-                if !already_present {
-                    let items = produce::balanced_crate(catalog, present_produce, rng);
-                    produce::spawn_named_delivery(commands, station, catalog.courier_name(), items);
-                }
+                let items = produce::balanced_crate(catalog, present_produce, rng);
+                produce::spawn_named_delivery(commands, station, catalog.courier_name(), items);
             }
         }
         RequisitionKind::ResearchGrant => {
@@ -818,6 +820,59 @@ pub(crate) const STAFF_COST: i32 = 8;
 pub(crate) const AXE_COST: i32 = 8;
 pub(crate) const CHEMICAL_JET_COST: i32 = 8;
 
+/// Every `*_COST`, `RequisitionKind::cost` and authored pack `cost` is on the
+/// old 2-10 standing scale; this turns it into credits, so the relative
+/// balance between items survives the currency change. First pass.
+pub(crate) const PRICE_SCALE: u32 = 10;
+
+/// How much one point of the seller's standing moves a price: ±30% across
+/// the `STANDING_FLOOR..=STANDING_CEILING` scale.
+const PRICE_PER_STANDING: f32 = 0.03;
+
+/// A cost on the old scale, in credits, as this seller's standing prices it.
+pub fn price_at(cost: i32, standing: i32) -> u32 {
+    let base = (cost.max(0) as u32 * PRICE_SCALE) as f32;
+    (base * (1.0 - PRICE_PER_STANDING * standing as f32)).round() as u32
+}
+
+impl RequisitionKind {
+    /// In credits, at the department's current standing.
+    pub fn price(self, shift: &Shift) -> u32 {
+        price_at(self.cost(), shift.standing(self.department()))
+    }
+}
+
+impl NpcRequisitionKind {
+    /// On the old standing scale. `None` when the pack it names is not
+    /// loaded or no longer exists — nothing to sell.
+    pub fn cost(self, station: &StationData, catalog: Option<&ProduceCatalog>) -> Option<i32> {
+        Some(match self {
+            NpcRequisitionKind::IvyPack(id) => catalog?.pack(id)?.cost,
+            NpcRequisitionKind::SatoPack(id) => station.config.supply.pack(id)?.cost,
+            NpcRequisitionKind::SatoWaterGun => WATER_GUN_COST,
+            NpcRequisitionKind::LindqvistOverclock => OVERCLOCK_COST,
+            NpcRequisitionKind::LindqvistSyringeGun => SYRINGE_GUN_COST,
+            NpcRequisitionKind::LindqvistPressureSprayer => PRESSURE_SPRAYER_COST,
+            NpcRequisitionKind::LindqvistWrench => WRENCH_COST,
+            NpcRequisitionKind::LindqvistAxe => AXE_COST,
+            NpcRequisitionKind::LindqvistChemicalJet => CHEMICAL_JET_COST,
+            NpcRequisitionKind::BexBaton => BATON_COST,
+            NpcRequisitionKind::BexStaff => STAFF_COST,
+        })
+    }
+
+    /// In credits, at the seller's own standing.
+    pub fn price(
+        self,
+        shift: &Shift,
+        station: &StationData,
+        catalog: Option<&ProduceCatalog>,
+    ) -> Option<u32> {
+        let cost = self.cost(station, catalog)?;
+        Some(price_at(cost, shift.npc_standing(self.owner())))
+    }
+}
+
 /// Books a purchase from one NPC's own shop, or does nothing at all — the
 /// individual-standing sibling of [`apply_requisition`], with the same
 /// "never half-apply" contract.
@@ -846,34 +901,40 @@ pub fn apply_npc_requisition(
     if estranged.0.contains(owner) {
         return false;
     }
+    // Every refusal happens before the wallet is touched; after this the
+    // arms below can only deliver.
+    let walks_in = matches!(
+        kind,
+        NpcRequisitionKind::IvyPack(_) | NpcRequisitionKind::SatoPack(_)
+    );
+    if walks_in && already_present {
+        return false;
+    }
+    let Some(price) = kind.price(shift, station, catalog) else {
+        return false;
+    };
+    if !shift.try_spend(price) {
+        return false;
+    }
     match kind {
         NpcRequisitionKind::IvyPack(pack_id) => {
-            if already_present {
-                return false;
-            }
             let Some(catalog) = catalog else {
                 return false;
             };
             let Some(pack) = catalog.pack(pack_id) else {
                 return false;
             };
-            shift.spend_npc_goodwill(owner, pack.cost);
             produce::spawn_named_delivery(commands, station, owner, pack.expand_items());
             true
         }
         NpcRequisitionKind::SatoPack(pack_id) => {
-            if already_present {
-                return false;
-            }
             let Some(pack) = station.config.supply.pack(pack_id) else {
                 return false;
             };
-            shift.spend_npc_goodwill(owner, pack.cost);
             restock::queue_glassware_purchase(pending, pack.beakers, pack.large);
             true
         }
         NpcRequisitionKind::LindqvistOverclock => {
-            shift.spend_npc_goodwill(owner, OVERCLOCK_COST);
             if let Some(mut existing) = overclocks.iter_mut().next() {
                 existing.charges += machines::OVERCLOCK_CHARGES;
             } else {
@@ -882,12 +943,10 @@ pub fn apply_npc_requisition(
             true
         }
         NpcRequisitionKind::LindqvistSyringeGun => {
-            shift.spend_npc_goodwill(owner, SYRINGE_GUN_COST);
             spawn_purchased_item(commands, ContainerKind::SyringeGun, delivery_station, 0.6);
             true
         }
         NpcRequisitionKind::LindqvistPressureSprayer => {
-            shift.spend_npc_goodwill(owner, PRESSURE_SPRAYER_COST);
             spawn_purchased_item(
                 commands,
                 ContainerKind::PressureSprayer,
@@ -897,12 +956,10 @@ pub fn apply_npc_requisition(
             true
         }
         NpcRequisitionKind::SatoWaterGun => {
-            shift.spend_npc_goodwill(owner, WATER_GUN_COST);
             spawn_purchased_item(commands, ContainerKind::WaterGun, delivery_station, 0.6);
             true
         }
         NpcRequisitionKind::LindqvistWrench => {
-            shift.spend_npc_goodwill(owner, WRENCH_COST);
             crate::combat::spawn_melee_weapon(
                 commands,
                 crate::combat::MeleeKind::Wrench,
@@ -912,22 +969,19 @@ pub fn apply_npc_requisition(
             true
         }
         NpcRequisitionKind::BexStaff | NpcRequisitionKind::LindqvistAxe => {
-            let (weapon, cost) = if kind == NpcRequisitionKind::BexStaff {
-                (crate::combat::MeleeKind::Staff, STAFF_COST)
+            let weapon = if kind == NpcRequisitionKind::BexStaff {
+                crate::combat::MeleeKind::Staff
             } else {
-                (crate::combat::MeleeKind::Axe, AXE_COST)
+                crate::combat::MeleeKind::Axe
             };
-            shift.spend_npc_goodwill(owner, cost);
             crate::combat::spawn_melee_weapon(commands, weapon, delivery_station, 0.45);
             true
         }
         NpcRequisitionKind::LindqvistChemicalJet => {
-            shift.spend_npc_goodwill(owner, CHEMICAL_JET_COST);
             spawn_purchased_item(commands, ContainerKind::ChemicalJet, delivery_station, 0.75);
             true
         }
         NpcRequisitionKind::BexBaton => {
-            shift.spend_npc_goodwill(owner, BATON_COST);
             crate::combat::spawn_melee_weapon(
                 commands,
                 crate::combat::MeleeKind::Baton,
@@ -1329,6 +1383,7 @@ fn handle_call_it_a_shift(
             continue;
         }
         shift.called = true;
+        shift.pay_out();
         radio.push(
             RadioEntry::new(
                 crate::radio::RadioChannel::Bridge,
@@ -1358,6 +1413,7 @@ fn handle_open_up_again(
         shift.opened_at = Some(taken);
         shift.shift_number += 1;
         shift.called = false;
+        shift.paycheck.clear();
         shift.accepting_orders = true;
         radio.push(
             RadioEntry::new(
@@ -1378,7 +1434,7 @@ fn handle_open_up_again(
 /// A message names the machine it acts on, and a client is free to name any
 /// entity at all. Checking the kind here is what stops a crafted message from
 /// buying a requisition by pointing at the grinder.
-fn is_board(entity: Entity, boards: &Query<&Machine>) -> bool {
+pub(crate) fn is_board(entity: Entity, boards: &Query<&Machine>) -> bool {
     boards
         .get(entity)
         .is_ok_and(|machine| machine.kind == MachineKind::StandingBoard)
@@ -1480,6 +1536,16 @@ struct ProgressSave {
     /// separate UI snapshot.
     #[serde(default)]
     called: bool,
+    /// The wallet, and what this shift has earned so far. Losing the
+    /// paycheck on reload would make quitting before calling the shift cost
+    /// the whole shift's pay. A save from before credits starts with the
+    /// new-career balance.
+    #[serde(default = "crate::orders::starting_credits")]
+    credits: u32,
+    #[serde(default)]
+    paycheck: BTreeMap<String, u32>,
+    #[serde(default)]
+    underworld_open: bool,
     /// A career fact like any other — this game keeps no secrets from a
     /// player willing to open a save file in a text editor.
     #[serde(default)]
@@ -1836,6 +1902,9 @@ fn load_progress(
     shift.requisition = save.requisition;
     shift.accepting_orders = save.accepting_orders;
     shift.called = save.called;
+    shift.credits = save.credits;
+    shift.paycheck = save.paycheck;
+    shift.underworld_open = save.underworld_open;
     if let Some(mut underworld) = underworld {
         underworld.restore(save.underworld_standing);
     }
@@ -2074,6 +2143,9 @@ fn persist_progress(
         requisition: shift.requisition,
         accepting_orders: shift.accepting_orders,
         called: shift.called,
+        credits: shift.credits,
+        paycheck: shift.paycheck.clone(),
+        underworld_open: shift.underworld_open,
         underworld_standing: underworld.map(|u| u.level()).unwrap_or(0),
         rogue_redeemed: rogue_redeemed.map(|r| r.0).unwrap_or(false),
         obsessed_progress: obsessed_progress.map(|p| p.0).unwrap_or(0),
@@ -3078,14 +3150,16 @@ mod tests {
             ),
         ];
         for (kind, seller, cost, spawned_kind) in cases {
-            let (mut app, board) = with_npc_standing(seller, cost);
+            let (mut app, board) = with_npc_standing(seller, 0);
+            app.world_mut().resource_mut::<Shift>().credits = price_at(cost, 0);
             npc_requisition(&mut app, board, kind);
 
+            let shift = app.world().resource::<Shift>();
             assert_eq!(
-                app.world().resource::<Shift>().npc_standing(seller),
-                0,
-                "{seller} should be paid exactly {cost} for {spawned_kind:?}"
+                shift.credits, 0,
+                "{seller} should charge exactly {cost} for {spawned_kind:?}"
             );
+            assert_eq!(shift.npc_standing(seller), 0, "buying spends no standing");
             let world = app.world_mut();
             let mut query = world.query::<&Container>();
             assert!(
@@ -3127,10 +3201,11 @@ mod tests {
             ),
         ];
         for (kind, seller, cost, weapon) in cases {
-            let (mut app, board) = with_npc_standing(seller, cost);
+            let (mut app, board) = with_npc_standing(seller, 0);
+            app.world_mut().resource_mut::<Shift>().credits = price_at(cost, 0);
             npc_requisition(&mut app, board, kind);
 
-            assert_eq!(app.world().resource::<Shift>().npc_standing(seller), 0);
+            assert_eq!(app.world().resource::<Shift>().credits, 0);
             let world = app.world_mut();
             let mut query = world.query::<&MeleeWeapon>();
             assert!(
@@ -3141,25 +3216,18 @@ mod tests {
     }
 
     #[test]
-    fn a_confrontation_item_can_be_called_in_on_personal_goodwill_debt() {
-        let (mut app, board) = with_npc_standing("Tech Lindqvist", SYRINGE_GUN_COST - 1);
+    fn an_item_you_cannot_afford_is_refused_and_costs_nothing() {
+        let (mut app, board) = with_npc_standing("Tech Lindqvist", 0);
+        let short = price_at(SYRINGE_GUN_COST, 0) - 1;
+        app.world_mut().resource_mut::<Shift>().credits = short;
         npc_requisition(&mut app, board, NpcRequisitionKind::LindqvistSyringeGun);
 
-        assert_eq!(
-            app.world()
-                .resource::<Shift>()
-                .npc_standing("Tech Lindqvist"),
-            -1,
-            "the full favor cost should become personal goodwill debt"
-        );
+        assert_eq!(app.world().resource::<Shift>().credits, short);
         let world = app.world_mut();
         let mut query = world.query::<&Container>();
-        assert!(
-            query
-                .iter(world)
-                .any(|container| container.kind == ContainerKind::SyringeGun),
-            "the favor should still provide the item"
-        );
+        assert!(!query
+            .iter(world)
+            .any(|container| container.kind == ContainerKind::SyringeGun));
     }
 
     #[test]
@@ -3174,9 +3242,9 @@ mod tests {
         npc_requisition(&mut app, board, NpcRequisitionKind::SatoWaterGun);
 
         assert_eq!(
-            app.world().resource::<Shift>().npc_standing("Miner Sato"),
-            WATER_GUN_COST,
-            "an estranged seller's shop is locked, standing untouched"
+            app.world().resource::<Shift>().credits,
+            crate::orders::STARTING_CREDITS,
+            "an estranged seller's shop is locked, wallet untouched"
         );
         let world = app.world_mut();
         let mut query = world.query::<&Container>();
@@ -3192,9 +3260,10 @@ mod tests {
 
         let world = app.world();
         assert_eq!(
-            world.resource::<Shift>().standing(Department::Cargo),
-            10 - RequisitionKind::Glassware.cost()
+            world.resource::<Shift>().credits,
+            crate::orders::STARTING_CREDITS - price_at(RequisitionKind::Glassware.cost(), 10)
         );
+        assert_eq!(world.resource::<Shift>().standing(Department::Cargo), 10);
         assert_eq!(
             world.resource::<Shift>().requisition.glassware,
             config().supply.requisition_glassware_bonus
@@ -3259,33 +3328,10 @@ mod tests {
     }
 
     #[test]
-    fn a_department_requisition_records_its_full_cost_as_debt() {
-        let (mut app, board) = with_standing(Department::Engineering, 1);
-        unlock_book(&mut app);
-        let before = app.world().resource::<Knowledge>().research_points;
-        requisition(&mut app, board, RequisitionKind::ResearchGrant);
-
-        let world = app.world();
-        assert_eq!(
-            world.resource::<Shift>().standing(Department::Engineering),
-            1 - RequisitionKind::ResearchGrant.cost()
-        );
-        assert_eq!(
-            world.resource::<Knowledge>().research_points,
-            before + RESEARCH_GRANT
-        );
-    }
-
-    #[test]
-    fn repeated_department_favors_stop_at_the_standing_floor() {
-        let (mut app, board) = with_standing(Department::Cargo, crate::orders::STANDING_FLOOR);
-        requisition(&mut app, board, RequisitionKind::Glassware);
-        requisition(&mut app, board, RequisitionKind::Glassware);
-
-        assert_eq!(
-            app.world().resource::<Shift>().standing(Department::Cargo),
-            crate::orders::STANDING_FLOOR
-        );
+    fn standing_moves_prices_thirty_percent_either_way() {
+        assert_eq!(price_at(5, 0), 50);
+        assert_eq!(price_at(5, 10), 35);
+        assert_eq!(price_at(5, -10), 65);
     }
 
     #[test]
@@ -3302,8 +3348,8 @@ mod tests {
         requisition(&mut app, grinder, RequisitionKind::Glassware);
 
         assert_eq!(
-            app.world().resource::<Shift>().standing(Department::Cargo),
-            crate::orders::STANDING_CEILING
+            app.world().resource::<Shift>().credits,
+            crate::orders::STARTING_CREDITS
         );
     }
 
@@ -3515,6 +3561,32 @@ mod tests {
 
         call_it(&mut app, grinder);
         assert!(!app.world().resource::<Shift>().called);
+    }
+
+    #[test]
+    fn pay_lands_only_when_the_shift_is_called_and_only_once() {
+        let mut app = shift_app();
+        let board = board(&mut app);
+        let start = crate::orders::STARTING_CREDITS;
+        {
+            let mut shift = app.world_mut().resource_mut::<Shift>();
+            shift.bank_pay("Medical", 30);
+            shift.bank_pay("Medical", 10);
+            shift.bank_pay(crate::orders::OTHER_PAY, 5);
+        }
+        assert_eq!(app.world().resource::<Shift>().credits, start, "owed, not paid");
+
+        put_the_sign_down(&mut app, board);
+        call_it(&mut app, board);
+        call_it(&mut app, board);
+        let shift = app.world().resource::<Shift>();
+        assert_eq!(shift.credits, start + 45, "paid once, however often it's called");
+        assert_eq!(shift.paycheck["Medical"], 40, "kept for the debrief");
+
+        open_up(&mut app, board);
+        let shift = app.world().resource::<Shift>();
+        assert!(shift.paycheck.is_empty(), "the next shift starts owed nothing");
+        assert_eq!(shift.credits, start + 45);
     }
 
     #[test]

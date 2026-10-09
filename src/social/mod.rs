@@ -702,6 +702,7 @@ fn schedule_personal_favor(
         (With<Ambient>, Without<NpcCommitment>, Without<UtilityAgent>),
     >,
     mut sounds: MessageWriter<EmitWorldSfx>,
+    predicaments: Option<Res<crate::speech::Predicaments>>,
 ) {
     if !social.initialized
         || !shift.accepting_orders
@@ -721,8 +722,10 @@ fn schedule_personal_favor(
 
     let mut eligible: Vec<_> = residents
         .iter()
-        .filter(|(_, member, body, blood)| {
-            matches!(member.name.as_str(), OKONKWO | SATO | REYES)
+        .filter(|(entity, member, body, blood)| {
+            // Nobody asks a favour while drunk, bleeding or mid-fight.
+            !predicaments.as_ref().is_some_and(|p| p.claims(*entity))
+                && matches!(member.name.as_str(), OKONKWO | SATO | REYES)
                 && !body.0.collapsed
                 && !blood.0.incapacitated()
                 && !social.favored_this_shift.contains(&member.name)

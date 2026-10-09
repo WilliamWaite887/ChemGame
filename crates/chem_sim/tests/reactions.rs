@@ -2559,3 +2559,13 @@ fn an_instant_recipe_never_reads_as_a_running_batch() {
     resolve_step(&mut solution, &data.reactions, 0.0);
     assert!(!is_reacting(&solution, &data.reactions));
 }
+
+#[test]
+fn synthesis_steps_count_every_reaction_in_the_build_tree() {
+    let data = data();
+    let steps = data.synthesis_steps();
+    let of = |key| steps.get(&data.reagent(key)).copied();
+    assert_eq!(of("carbon"), Some(0), "dispenser stock");
+    assert_eq!(of("kelotane"), Some(1), "one reaction from stock");
+    assert_eq!(of("tricordrazine"), Some(3), "inaprovaline + dylovene + its own");
+}

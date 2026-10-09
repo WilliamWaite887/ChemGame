@@ -112,6 +112,7 @@
         // Antagonist contact sheets and Blob decal previews are authoring
         // references; the GLBs and six runtime textures are packed above.
         "3dassets/antagonist_props_preview.png",
+        "3dassets/hand_tools_preview.png",
         "3dassets/blob_props_preview.png",
         "3dassets/blob_feeding_trace_preview.png",
         "3dassets/blob_feeding_trace_1_preview.png",

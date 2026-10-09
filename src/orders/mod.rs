@@ -3,7 +3,7 @@
 //! Grading lives in [`grade`], a pure function with no ECS involvement, so the
 //! rules that decide whether a shift went well can be tested exhaustively.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bevy::prelude::*;
 use bevy_common_assets::ron::RonAssetPlugin;
@@ -1291,6 +1291,60 @@ pub struct Shift {
     /// wire format is positional.
     #[serde(default)]
     pub concurrent_arcs: u8,
+    /// The shop's currency, one wallet shared by every chemist. Only ever
+    /// grows on payday — see [`Shift::paycheck`].
+    #[serde(default = "starting_credits")]
+    pub credits: u32,
+    /// This shift's earnings by payer — a department label, or
+    /// [`OTHER_PAY`]. Banked per delivery, paid into `credits` when the shift
+    /// is called and kept for the debrief until the next shift opens. A shift
+    /// never called is never paid.
+    #[serde(default)]
+    pub paycheck: BTreeMap<String, u32>,
+    /// Set by the first illicit delivery; until then the board has no
+    /// Underworld section at all. Persisted.
+    #[serde(default)]
+    pub underworld_open: bool,
+    /// What the underworld will sell right now, priced on the host by
+    /// `antagonist::mirror_underworld_menu`. Clients get these prices, never
+    /// the hidden standing behind them. Empty while `underworld_open` is not
+    /// set. Not persisted: rebuilt from the standing on load.
+    #[serde(default)]
+    pub underworld_menu: Vec<UnderworldItem>,
+}
+
+/// One line of the underworld's menu.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnderworldItem {
+    /// Index into the authored offers, which is what a purchase names.
+    pub offer: u32,
+    pub label: String,
+    pub amounts: (u32, u32),
+    pub price: u32,
+    /// Below this offer's trust floor: shown, not sold.
+    pub available: bool,
+}
+
+/// What a brand new career has to spend before its first payday.
+pub const STARTING_CREDITS: u32 = 100;
+
+pub(crate) fn starting_credits() -> u32 {
+    STARTING_CREDITS
+}
+
+/// The debrief's payer for illicit sales: deliberately vague.
+pub const OTHER_PAY: &str = "Other";
+
+/// Credits per unit of difficulty. First pass, not playtested.
+pub const BASE_PAY: u32 = 5;
+
+/// What one good delivery earns: harder recipes (more reactions in the build
+/// tree, see `ChemData::synthesis_steps`) and stronger medicine pay more,
+/// scaled down by impurity. Potency adds on the same `saturating_sub(1)`
+/// convention research uses.
+pub fn delivery_pay(steps: u32, potency: u32, purity: f32) -> u32 {
+    let difficulty = 1 + steps + potency.saturating_sub(1);
+    ((BASE_PAY * difficulty) as f32 * purity.clamp(0.0, 1.0)).round() as u32
 }
 
 impl Default for Shift {
@@ -1315,6 +1369,10 @@ impl Default for Shift {
             closure_pressure: 0,
             evacuated: false,
             concurrent_arcs: 0,
+            credits: STARTING_CREDITS,
+            paycheck: BTreeMap::new(),
+            underworld_open: false,
+            underworld_menu: Vec::new(),
         }
     }
 }
@@ -1336,6 +1394,28 @@ impl Shift {
         }
     }
 
+    /// Owes `amount` to this shift's paycheck under `payer`.
+    pub fn bank_pay(&mut self, payer: &str, amount: u32) {
+        let owed = self.paycheck.entry(payer.to_string()).or_default();
+        *owed = owed.saturating_add(amount);
+    }
+
+    /// Payday: the whole paycheck goes into the wallet. The paycheck itself
+    /// stays for the debrief; opening the next shift clears it.
+    pub fn pay_out(&mut self) {
+        let total: u32 = self.paycheck.values().sum();
+        self.credits = self.credits.saturating_add(total);
+    }
+
+    /// Takes `price` from the wallet, or takes nothing and says so.
+    pub fn try_spend(&mut self, price: u32) -> bool {
+        let Some(left) = self.credits.checked_sub(price) else {
+            return false;
+        };
+        self.credits = left;
+        true
+    }
+
     /// The department number the standing board shows: the rounded average
     /// of its members' individual standing. Departments with exactly one
     /// member (Engineering, Cargo) reproduce that member's own value
@@ -1355,23 +1435,6 @@ impl Shift {
         let entry = self.npc_standing.entry(name.to_string()).or_insert(0);
         *entry = entry
             .saturating_add(delta)
-            .clamp(STANDING_FLOOR, STANDING_CEILING);
-    }
-
-    /// Voluntarily cashes in department goodwill, stopping at the same lower
-    /// bound as every other standing change.
-    pub fn spend_goodwill(&mut self, department: Department, cost: i32) {
-        for name in department.members() {
-            self.spend_npc_goodwill(name, cost);
-        }
-    }
-
-    /// The personal-favor sibling of [`Shift::spend_goodwill`].
-    pub fn spend_npc_goodwill(&mut self, name: &str, cost: i32) {
-        debug_assert!(cost >= 0, "goodwill costs must not be negative");
-        let entry = self.npc_standing.entry(name.to_string()).or_insert(0);
-        *entry = entry
-            .saturating_sub(cost.max(0))
             .clamp(STANDING_FLOOR, STANDING_CEILING);
     }
 
@@ -2645,6 +2708,20 @@ fn complete_delivery(
     let stopgap = outcome.is_good()
         && !is_named(order, kind)
         && use_plan.is_some_and(|plan| potency < plan.wanted_potency);
+    // Owed now, paid when the shift is called. Illicit money lands under a
+    // vague payer so the debrief never names the underworld. A believed
+    // label pays for the batch the customer thinks they got.
+    let payer = if kind.is_illicit() {
+        Some(OTHER_PAY)
+    } else {
+        Department::from_role(&member.role).map(Department::label)
+    };
+    if let (true, Some(payer), Some(reagent)) = (outcome.is_good(), payer, matched) {
+        let steps = db.synthesis_steps().get(&reagent).copied().unwrap_or(0);
+        let purity = if believed.is_some() { 1.0 } else { delivered_purity };
+        let paid_potency = if stopgap { 1 } else { potency };
+        shift.bank_pay(payer, delivery_pay(steps, paid_potency, purity));
+    }
     if !(kind.is_illicit() && outcome.is_good()) {
         adjust_for_role(
             shift,
@@ -5109,19 +5186,17 @@ mod tests {
     }
 
     #[test]
-    fn voluntary_goodwill_spending_stops_at_the_floor() {
-        let mut shift = Shift::default();
-        shift.spend_goodwill(Department::Cargo, 30);
-        shift.spend_goodwill(Department::Cargo, 7);
-
-        assert_eq!(shift.standing(Department::Cargo), STANDING_FLOOR);
+    fn harder_cleaner_stronger_deliveries_pay_more() {
+        assert_eq!(delivery_pay(0, 0, 1.0), BASE_PAY, "dispenser stock");
+        assert!(delivery_pay(3, 1, 1.0) > delivery_pay(1, 1, 1.0), "deeper recipe");
+        assert!(delivery_pay(1, 3, 1.0) > delivery_pay(1, 1, 1.0), "stronger medicine");
+        assert!(delivery_pay(1, 1, 0.5) < delivery_pay(1, 1, 1.0), "impure batch");
     }
 
     #[test]
     fn work_repays_goodwill_immediately_from_the_floor() {
         let mut shift = Shift::default();
-        shift.spend_goodwill(Department::Cargo, 37);
-        shift.adjust(Department::Cargo, -4);
+        shift.adjust(Department::Cargo, -41);
         assert_eq!(shift.standing(Department::Cargo), STANDING_FLOOR);
 
         shift.adjust(Department::Cargo, 5);

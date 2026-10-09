@@ -34,7 +34,7 @@ pub mod solution;
 pub mod thermal;
 pub mod units;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub use body::{
     blast_radius, explosion_damage, metabolise, Bloodstream, ExposureReport, Health, StatusState,
@@ -212,6 +212,52 @@ impl ChemData {
             }
         }
         reachable
+    }
+
+    /// The fewest reactions it takes to make each reagent, counting every
+    /// reaction in its build tree: a recipe costs one plus the steps of all
+    /// its reactants and catalysts. ChemMaster stock and raw inputs no
+    /// reaction produces (produce extracts) cost 0. Unmakeable reagents are
+    /// absent. This is what "a harder recipe" means to the pay formula.
+    ///
+    /// ponytail: a shared intermediate is counted once per use, so a tree
+    /// that reuses one is slightly overpriced; fine for a pay multiplier.
+    pub fn synthesis_steps(&self) -> HashMap<ReagentId, u32> {
+        let produced: HashSet<ReagentId> = self
+            .reactions
+            .iter()
+            .flat_map(|reaction| reaction.product_ids())
+            .collect();
+        let mut steps: HashMap<ReagentId, u32> = self
+            .reagents
+            .iter()
+            .filter(|reagent| reagent.dispensable || !produced.contains(&reagent.id))
+            .map(|reagent| (reagent.id, 0))
+            .collect();
+        loop {
+            let mut changed = false;
+            for reaction in self.reactions.iter() {
+                let Some(inputs) = reaction
+                    .reactants
+                    .iter()
+                    .chain(&reaction.catalysts)
+                    .map(|(reagent, _)| steps.get(reagent).copied())
+                    .sum::<Option<u32>>()
+                else {
+                    continue;
+                };
+                for product in reaction.product_ids() {
+                    let cost = inputs + 1;
+                    if steps.get(&product).is_none_or(|&old| cost < old) {
+                        steps.insert(product, cost);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                return steps;
+            }
+        }
     }
 
     /// Loads from RON source. The game feeds the same strings in through

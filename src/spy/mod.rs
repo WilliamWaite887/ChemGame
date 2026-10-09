@@ -851,7 +851,7 @@ type ChemistBodies<'w, 's> =
 /// walking on. Scripted-errand control: he closes on them, then stands and
 /// swings (his own `CommittedStrike`).
 #[derive(Component)]
-struct Fighting;
+pub(crate) struct Fighting;
 
 /// How close a chemist must come before a named operative turns to fight.
 const FIGHT_METRES: f32 = 4.0;

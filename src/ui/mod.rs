@@ -456,6 +456,8 @@ enum PanelAction {
     OpenUpAgain,
     Requisition(RequisitionKind),
     NpcPack(NpcRequisitionKind),
+    /// Buy one authored underworld offer, by index.
+    Underworld(u32),
     ShowSocialDepartment(Department),
     SelectSocialResident(String),
     /// Answer a live illicit approach from this crew member.
@@ -1959,13 +1961,10 @@ fn sync_panel(
             &board.social_view,
             &social_residents,
             shift,
-            catalog.as_deref(),
-            board.station.as_deref(),
             &views.icons,
             entrance,
             &station_conditions,
             &department_orders,
-            knowledge.known_count(),
         );
         return;
     }
@@ -2248,6 +2247,9 @@ fn sync_panel(
                                                 &arcs,
                                                 &board.radio,
                                                 radio_scroll,
+                                                board.station.as_deref(),
+                                                catalog.as_deref(),
+                                                knowledge.known_count(),
                                             );
                                         }
                                         MachineKind::ReactionChamber => {
@@ -2290,11 +2292,13 @@ fn sync_panel(
         });
 }
 
-/// Lab service controls and the station's radio history share one screen. Relationship standing and shops live in the anytime Social screen.
+/// Lab service controls, the shop and the station's radio history share one
+/// screen. Relationship records live in the anytime Social screen.
 ///
 /// One panel rather than a modal, exactly like the old shift board: this is
 /// per-player `InteractionMode`, and a modal would trap one chemist on a
 /// summary screen while the other was still working the counter.
+#[allow(clippy::too_many_arguments)]
 fn standing_board_body(
     panel: &mut ChildSpawnerCommands,
     shift: &Shift,
@@ -2302,6 +2306,9 @@ fn standing_board_body(
     arcs: &[ArcHeadline],
     radio: &RadioLog,
     radio_scroll: RadioScrollState,
+    station: Option<&StationData>,
+    catalog: Option<&ProduceCatalog>,
+    recipes_known: usize,
 ) {
     panel
         .spawn(Node {
@@ -2324,17 +2331,43 @@ fn standing_board_body(
                 .with_children(|service| {
                     service.spawn(heading("LAB SERVICE"));
                     match stage {
-                        BoardStage::Debrief(report) => draw_debrief(service, report),
+                        BoardStage::Debrief(report) => {
+                            draw_debrief(service, report);
+                            draw_paycheck(service, shift);
+                        }
                         _ => draw_sign_controls(service, shift, stage),
                     }
                     service.spawn(label(
-                        "Crew relationships and department shops: Social (Tab).",
+                        "Crew relationships: Social (Tab).",
                         12.0,
                         TEXT_DIM,
                     ));
                     for arc in arcs {
                         draw_arc_notice(service, arc);
                     }
+                });
+            columns
+                .spawn((
+                    Node {
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(8),
+                        flex_grow: 1.2,
+                        flex_basis: px(380),
+                        min_width: px(280),
+                        max_height: vh(70),
+                        overflow: Overflow::scroll_y(),
+                        ..default()
+                    },
+                    ScrollPane,
+                ))
+                .with_children(|shop| {
+                    shop.spawn(heading("SHOP"));
+                    draw_wallet(shop, shift);
+                    for department in Department::ALL {
+                        draw_department_shop(shop, shift, department, station, recipes_known);
+                        draw_department_sellers(shop, shift, department, catalog, station);
+                    }
+                    draw_underworld(shop, shift);
                 });
             columns
                 .spawn(Node {
@@ -2438,16 +2471,13 @@ fn signed_standing(standing: i32) -> String {
 /// pane, compact fact chips, inset cards, and the same blue active state.
 ///
 /// The parameter count is content, not accident: this screen draws the roster,
-/// the shops, the produce catalog, the station data and now the department
-/// conditions, and each is an independent read the caller already holds.
+/// the department conditions, and each is an independent read the caller already holds.
 #[allow(clippy::too_many_arguments)]
 fn spawn_social_directory(
     commands: &mut Commands,
     view: &SocialView,
     residents: &[ResidentSocialSnapshot],
     shift: &Shift,
-    catalog: Option<&ProduceCatalog>,
-    station: Option<&StationData>,
     icons: &BookIconAssets,
     // See `spawn_reference_book`: the same handoff, on the same shell.
     entrance: bookmarks::PanelEntrance,
@@ -2455,7 +2485,6 @@ fn spawn_social_directory(
     // draws all seven, the page draws the selected one.
     conditions: &StationStatusSnapshot,
     orders: &[DepartmentOrderLine],
-    recipes_known: usize,
 ) {
     let heard_lines: usize = residents
         .iter()
@@ -2583,12 +2612,9 @@ fn spawn_social_directory(
                                 view,
                                 residents,
                                 shift,
-                                catalog,
-                                station,
                                 icons,
                                 &conditions.selected,
                                 orders,
-                                recipes_known,
                             );
                         });
                 });
@@ -2804,12 +2830,9 @@ fn social_department_page(
     view: &SocialView,
     residents: &[ResidentSocialSnapshot],
     shift: &Shift,
-    catalog: Option<&ProduceCatalog>,
-    station: Option<&StationData>,
     icons: &BookIconAssets,
     status: &DepartmentStatusSnapshot,
     orders: &[DepartmentOrderLine],
-    recipes_known: usize,
 ) {
     columns
         .spawn((
@@ -2905,9 +2928,11 @@ fn social_department_page(
                     });
             }
 
-            pane.spawn(label("DEPARTMENT FAVORS", 13.0, BOOK_ACCENT));
-            draw_department_shop(pane, shift, view.department, station, recipes_known);
-            draw_department_sellers(pane, shift, view.department, catalog, station);
+            pane.spawn(label(
+                "Buy from this department at the standing board in the lab.",
+                12.0,
+                TEXT_DIM,
+            ));
 
             pane.spawn(label(format!("ORDERS  /  {}", orders.len()), 13.0, BOOK_ACCENT));
             if orders.is_empty() {
@@ -3235,8 +3260,83 @@ fn draw_radio_row(panel: &mut ChildSpawnerCommands, entry: &RadioEntry) {
         });
 }
 
-/// One department's standing, values, and live requisitions. The caller has
-/// already selected the department in the social directory's left rail.
+/// The wallet line at the top of the shop: what can be spent now, and what
+/// this shift has earned that only lands once it's called.
+fn draw_wallet(panel: &mut ChildSpawnerCommands, shift: &Shift) {
+    panel.spawn(label(format!("Credits  ¢{}", shift.credits), 16.0, TEXT));
+    let owed: u32 = shift.paycheck.values().sum();
+    if !shift.called {
+        panel.spawn(label(
+            format!("This shift  ¢{owed} owed  ·  paid when you call it a shift"),
+            12.0,
+            TEXT_DIM,
+        ));
+    }
+}
+
+/// The debrief's paycheck: what was paid in, by department.
+fn draw_paycheck(panel: &mut ChildSpawnerCommands, shift: &Shift) {
+    let total: u32 = shift.paycheck.values().sum();
+    panel.spawn(label(format!("Paycheck  ¢{total}"), 15.0, TEXT));
+    for (payer, amount) in &shift.paycheck {
+        panel.spawn(label(format!("  {payer}  ¢{amount}"), 12.0, TEXT_DIM));
+    }
+}
+
+/// A shop button: the price, dead when the wallet can't cover it. The
+/// server refuses an unaffordable purchase regardless; this only says so.
+fn price_button(
+    caption: &str,
+    price: u32,
+    credits: u32,
+    action: PanelAction,
+) -> impl Bundle {
+    styled_button(
+        format!("{caption}  ¢{price}"),
+        action,
+        if price <= credits {
+            ButtonTone::Choice
+        } else {
+            ButtonTone::Disabled
+        },
+    )
+}
+
+/// The underworld's menu. Absent until the first illicit delivery opens it
+/// (`Shift::underworld_open`); a purchase arrives by courier, in person.
+fn draw_underworld(panel: &mut ChildSpawnerCommands, shift: &Shift) {
+    if shift.underworld_menu.is_empty() {
+        return;
+    }
+    panel.spawn(label("Underworld", 14.0, TEXT));
+    panel.spawn(label(
+        "Paid here, handed over at the window by whoever brings it.",
+        12.0,
+        TEXT_DIM,
+    ));
+    panel.spawn(wrap_row()).with_children(|row| {
+        for item in &shift.underworld_menu {
+            let (low, high) = item.amounts;
+            let caption = if low == high {
+                format!("{} {low}u", item.label)
+            } else {
+                format!("{} {low}–{high}u", item.label)
+            };
+            if item.available {
+                row.spawn(price_button(
+                    &caption,
+                    item.price,
+                    shift.credits,
+                    PanelAction::Underworld(item.offer),
+                ));
+            } else {
+                row.spawn(label(format!("{caption}  ·  not yet"), 12.0, TEXT_DIM));
+            }
+        }
+    });
+}
+
+/// One department's requisitions, priced by its standing.
 fn draw_department_shop(
     panel: &mut ChildSpawnerCommands,
     shift: &Shift,
@@ -3249,16 +3349,16 @@ fn draw_department_shop(
         .filter(|kind| kind.department() == department)
         .collect();
     if kinds.is_empty() {
-        panel.spawn(label("No general requisitions available.", 12.0, TEXT_DIM));
         return;
     }
     panel.spawn(label(
         format!(
-            "Goodwill {}  ·  call in a favor now, repay it through successful work",
+            "{}  ·  standing {}",
+            department.label(),
             signed_standing(shift.standing(department))
         ),
-        12.0,
-        TEXT_DIM,
+        14.0,
+        TEXT,
     ));
     panel.spawn(wrap_row()).with_children(|row| {
         for &kind in &kinds {
@@ -3276,9 +3376,13 @@ fn draw_department_shop(
                 .insert(TooltipSource::new(kind.label(), kind.blurb()));
                 continue;
             }
-            let caption = format!("{}  −{}", kind.label(), kind.cost());
-            row.spawn(button(caption, PanelAction::Requisition(kind)))
-                .insert(TooltipSource::new(kind.label(), kind.blurb()));
+            row.spawn(price_button(
+                kind.label(),
+                kind.price(shift),
+                shift.credits,
+                PanelAction::Requisition(kind),
+            ))
+            .insert(TooltipSource::new(kind.label(), kind.blurb()));
         }
     });
 }
@@ -3309,6 +3413,7 @@ fn draw_department_sellers(
                     panel,
                     "Botanist Ivy",
                     shift.npc_standing("Botanist Ivy"),
+                    shift.credits,
                     "Sells themed packs off her own trust, not the department's.",
                     &items,
                 );
@@ -3344,6 +3449,7 @@ fn draw_department_sellers(
                     panel,
                     "Miner Sato",
                     shift.npc_standing("Miner Sato"),
+                    shift.credits,
                     "Sells glassware directly, off his own trust - faster than waiting on the deficit check.",
                     &items,
                 );
@@ -3353,6 +3459,7 @@ fn draw_department_sellers(
             panel,
             "Tech Lindqvist",
             shift.npc_standing("Tech Lindqvist"),
+            shift.credits,
             "Sells chemistry delivery tools, an overclock coil, and heavy melee tools.",
             &[
                 (
@@ -3400,6 +3507,7 @@ fn draw_department_sellers(
             panel,
             crate::social::BEX,
             shift.npc_standing(crate::social::BEX),
+            shift.credits,
             "Issues defensive melee tools to a chemist the Warden trusts to use them.",
             &[(
                 "Security Baton".to_string(),
@@ -3435,6 +3543,7 @@ fn draw_seller_section(
     panel: &mut ChildSpawnerCommands,
     seller_name: &str,
     seller_standing: i32,
+    credits: u32,
     seller_blurb: &str,
     items: &[(String, String, i32, PanelAction)],
 ) {
@@ -3444,16 +3553,20 @@ fn draw_seller_section(
 
     panel.spawn(label(
         format!(
-            "{seller_name}  ·  personal goodwill {}",
+            "{seller_name}  ·  standing {}",
             signed_standing(seller_standing)
         ),
-        15.0,
+        14.0,
         TEXT,
     ));
     panel.spawn(wrap_row()).with_children(|row| {
         for (item_label, blurb, cost, action) in items {
-            let caption = format!("{item_label}  −{cost}");
-            row.spawn(button(caption, action.clone()))
+            row.spawn(price_button(
+                item_label,
+                crate::shift::price_at(*cost, seller_standing),
+                credits,
+                action.clone(),
+            ))
                 .insert(TooltipSource::new(
                     item_label.clone(),
                     format!("{blurb} {seller_blurb}"),
@@ -11544,6 +11657,7 @@ struct PanelMessages<'w> {
     open_up: MessageWriter<'w, OpenUpAgain>,
     requisition: MessageWriter<'w, RequisitionRequested>,
     npc_requisition: MessageWriter<'w, NpcRequisitionRequested>,
+    underworld: MessageWriter<'w, crate::antagonist::UnderworldPurchaseRequested>,
     leave_machine: MessageWriter<'w, LeaveMachineRequested>,
     unlock_all: MessageWriter<'w, UnlockAllRequested>,
     buy_hint: MessageWriter<'w, BuyHintRequested>,
@@ -11740,6 +11854,17 @@ fn handle_panel_clicks(
                 }
                 continue;
             }
+            PanelAction::Underworld(offer) => {
+                if let Some(board) = shop_board {
+                    out.underworld
+                        .write(crate::antagonist::UnderworldPurchaseRequested {
+                            board,
+                            offer: *offer,
+                        });
+                    out.play.write(PlaySfx(Sfx::RequisitionConfirm));
+                }
+                continue;
+            }
             PanelAction::Close => {
                 let mut machines = machine_views.p0();
                 leave_machine(player, &mut mode, &mut machines, &mut out.leave_machine);
@@ -11918,6 +12043,7 @@ fn handle_panel_clicks(
             | PanelAction::AnswerApproach(_, _)
             | PanelAction::Requisition(_)
             | PanelAction::NpcPack(_)
+            | PanelAction::Underworld(_)
             | PanelAction::Close => {}
         }
     }
@@ -12089,8 +12215,6 @@ mod tests {
             &SocialView::default(),
             &residents,
             &Shift::default(),
-            None,
-            None,
             &icons,
             // This fixture asserts on the finished screen's contents, not on
             // how it arrives, so it starts settled.
@@ -12116,7 +12240,6 @@ mod tests {
                     detail: None,
                 },
             ],
-            0,
         );
     }
 
@@ -12145,7 +12268,7 @@ mod tests {
         }
         assert!(visible.contains("Dr. Vance"));
         assert!(visible.contains("Nurse Okonkwo"));
-        assert!(visible.contains("DEPARTMENT FAVORS"));
+        assert!(visible.contains("at the standing board"), "the shop moved to the board");
         assert!(visible.contains("Medical  0  Unproven"));
         assert!(visible.contains("ORDERS  /  3"));
         assert!(visible.contains("10u Kelotane"));
@@ -12390,6 +12513,7 @@ mod tests {
             .add_message::<OpenUpAgain>()
             .add_message::<RequisitionRequested>()
             .add_message::<NpcRequisitionRequested>()
+            .add_message::<crate::antagonist::UnderworldPurchaseRequested>()
             .add_message::<LeaveMachineRequested>()
             .add_message::<UnlockAllRequested>()
             .add_message::<BuyHintRequested>()

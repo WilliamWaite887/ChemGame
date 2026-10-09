@@ -159,6 +159,8 @@ impl Plugin for SpeechPlugin {
         .init_resource::<RoomMemory>()
         .init_resource::<Chatter>()
         .init_resource::<PendingRemarks>()
+        .init_resource::<Predicaments>()
+        .add_message::<crate::combat::Assaulted>()
         .add_systems(OnEnter(AppState::Playing), reset_chatter)
         .add_systems(
             Update,
@@ -170,6 +172,10 @@ impl Plugin for SpeechPlugin {
                 // here, and no client reads them. See `RoomMemory`.
                 (
                     remember_rooms,
+                    // First: everything below asks it who is spoken for.
+                    track_predicaments,
+                    bark_predicaments,
+                    notice_assaults,
                     notice_arrivals.run_if(crate::session::career_session),
                     notice_errands.run_if(crate::session::career_session),
                     notice_resolutions.run_if(crate::session::career_session),
@@ -428,6 +434,114 @@ pub struct SpeechScript {
     /// Two residents talking to each other, for you to overhear.
     pub exchanges: Vec<ExchangeDef>,
     pub exchange_gap_seconds: (f32, f32),
+    /// What someone says while something is happening *to them* — see
+    /// [`Predicament`]. Outranks every calm pool above.
+    #[serde(default)]
+    pub predicaments: Vec<PredicamentLineDef>,
+    /// Seconds between lines in an urgent predicament (a fight, a fire).
+    #[serde(default = "default_urgent_gap")]
+    pub urgent_gap_seconds: (f32, f32),
+    /// Seconds between lines in a lasting one (hurt, dosed). Longer, because
+    /// these can last minutes and a drunk on a loop is a stuck record.
+    #[serde(default = "default_ailment_gap")]
+    pub ailment_gap_seconds: (f32, f32),
+}
+
+fn default_urgent_gap() -> (f32, f32) {
+    (7.0, 12.0)
+}
+
+fn default_ailment_gap() -> (f32, f32) {
+    (25.0, 45.0)
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PredicamentLineDef {
+    pub predicament: Predicament,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub tone: SpeechTone,
+    pub text: String,
+}
+
+/// Something happening to this body that is louder than anything it was doing.
+///
+/// Every [`Situation`] is a calm state — working, passing, waiting — read off
+/// whatever components the body carries, so a body in trouble used to be
+/// handed whichever calm pool those components happened to match: the spy
+/// closing on a chemist rides `Errand` and said "just going to check your
+/// glassware", the work it was dragged off resolved `Interrupted` and said
+/// "fine, not now, apparently", and a resident on fire would greet you as
+/// they walked in.
+///
+/// [`Predicaments`] now claims those bodies first, every frame, and every
+/// unprompted pool in the game (arrivals, errands, action barks, overheard
+/// exchanges, favours) defers to it. A claimed body speaks from this pool or
+/// not at all.
+///
+/// Read only from what the body visibly shows: the fight it is in, the
+/// symptoms its animation already plays (see `character_animation`'s
+/// reactions), its injuries. A line here describes a symptom and never names
+/// a compound, a dose or a culprit — that would leak what `dose-identification`
+/// keeps for the scanner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+pub enum Predicament {
+    /// Closing on someone, or trading blows.
+    Attacking,
+    /// Exposed and running.
+    Fleeing,
+    /// In a fight and losing it.
+    Hurt,
+    /// Was just hit by a chemist, and was not fighting. Event-only.
+    Struck,
+    /// Medical has them: carried, bedded, treated.
+    Patient,
+    OnFire,
+    Choking,
+    /// Hurt enough that Medical would want them, and not in a fight.
+    Injured,
+    Hallucinating,
+    Paranoid,
+    Drunk,
+    /// Sedated or sluggish, short of going under.
+    Drowsy,
+    Chilled,
+    /// Irradiated or mutating: feeling wrong without a visible cause.
+    Sick,
+    Euphoric,
+    /// Hastened.
+    Wired,
+}
+
+impl Predicament {
+    /// Gets the short gap, and talks over a line already in progress.
+    fn urgent(self) -> bool {
+        matches!(
+            self,
+            Self::Attacking | Self::Fleeing | Self::Hurt | Self::Struck | Self::OnFire | Self::Choking
+        )
+    }
+
+    #[cfg(test)]
+    pub const ALL: [Predicament; 16] = [
+        Self::Attacking,
+        Self::Fleeing,
+        Self::Hurt,
+        Self::Struck,
+        Self::Patient,
+        Self::OnFire,
+        Self::Choking,
+        Self::Injured,
+        Self::Hallucinating,
+        Self::Paranoid,
+        Self::Drunk,
+        Self::Drowsy,
+        Self::Chilled,
+        Self::Sick,
+        Self::Euphoric,
+        Self::Wired,
+    ];
 }
 
 /// A short two-hander between two residents standing together.
@@ -716,8 +830,6 @@ pub enum Situation {
     /// the same event, and splitting them would divide the largest authored
     /// pool for no gain.
     Passing,
-    /// A [`Pursuit`]. Short, and not friendly.
-    Hostile,
     /// [`NpcActivity::Working`] — doing their own department's job.
     /// The commonest state on the station, and the one that was silent.
     Working,
@@ -778,11 +890,10 @@ impl Situation {
     /// whole utility-controlled crew could be mute while the suite stayed
     /// green — a hardcoded list cannot notice a variant nobody added to it.
     #[cfg(test)]
-    pub const ALL: [Situation; 15] = [
+    pub const ALL: [Situation; 14] = [
         Situation::Errand,
         Situation::Waiting,
         Situation::Passing,
-        Situation::Hostile,
         Situation::Working,
         Situation::Helping,
         Situation::Eating,
@@ -808,7 +919,6 @@ impl Situation {
             Situation::Errand => "Errand",
             Situation::Waiting => "Waiting",
             Situation::Passing => "Passing",
-            Situation::Hostile => "Hostile",
             Situation::Working => "Working",
             Situation::Helping => "Helping",
             Situation::Eating => "Eating",
@@ -976,6 +1086,7 @@ fn notice_arrivals(
     script: Option<Res<Script>>,
     memory: Res<RoomMemory>,
     supplies: Option<Res<DepartmentSupplies>>,
+    predicaments: Option<Res<Predicaments>>,
     mut last_seen: Local<HashMap<Entity, String>>,
     chemists: Query<&Transform, (With<Chemist>, Without<CrewMember>)>,
     mut crew: Query<
@@ -985,7 +1096,6 @@ fn notice_arrivals(
             &Transform,
             Option<&mut SpeechCooldown>,
             Has<Errand>,
-            Has<Pursuit>,
             Has<Ambient>,
             Has<Order>,
             // Public, replicated presentation only. Deliberately `Option`: crew
@@ -1016,7 +1126,6 @@ fn notice_arrivals(
         at,
         cooldown,
         errand,
-        hostile,
         ambient,
         waiting,
         activity,
@@ -1038,6 +1147,11 @@ fn notice_arrivals(
         // lapses while it stands there.
         if arrived {
             last_seen.insert(entity, room.to_string());
+        }
+        // After the bookkeeping, so walking out of a fight in the same room
+        // is not mistaken for walking in.
+        if claimed(&predicaments, entity) {
+            continue;
         }
 
         if let Some(mut cooldown) = cooldown {
@@ -1061,9 +1175,7 @@ fn notice_arrivals(
         // same reason: a utility agent recalled onto an errand or handed an
         // order still carries an `NpcActivity`, and what they are here to do
         // outranks what they were doing before.
-        let situation = if hostile {
-            Situation::Hostile
-        } else if errand {
+        let situation = if errand {
             Situation::Errand
         } else if waiting {
             Situation::Waiting
@@ -1144,12 +1256,17 @@ fn notice_errands(
         // The changeling's walks are its module's; it never barks.
         (Added<Errand>, Without<crate::changeling::Impostor>),
     >,
+    predicaments: Option<Res<Predicaments>>,
 ) {
     let Some(script) = script else {
         return;
     };
     let mut rng = rand::rng();
     for (entity, member, owner) in &starting {
+        // A fighter closing in rides an errand too.
+        if claimed(&predicaments, entity) {
+            continue;
+        }
         // Utility travel rides `Errand` too — every walk to a seat or a meal.
         // These lines are for a scripted walk the player should answer, and
         // on routine travel they read as crew raiding a closed lab.
@@ -1243,6 +1360,7 @@ fn notice_action_results(
     mut commands: Commands,
     script: Option<Res<Script>>,
     mut resolved: MessageReader<UtilityActionResolved>,
+    predicaments: Option<Res<Predicaments>>,
     chemists: Query<&Transform, (With<Chemist>, Without<CrewMember>)>,
     crew: Query<(&CrewMember, &Transform, Option<&SpeechCooldown>)>,
 ) {
@@ -1264,6 +1382,10 @@ fn notice_action_results(
         let Ok((member, at, cooldown)) = crew.get(report.agent) else {
             continue;
         };
+        // Being dragged into a fight is not "leaving that for later".
+        if claimed(&predicaments, report.agent) {
+            continue;
+        }
         // Ticked by `notice_arrivals`, which runs earlier in the same chain and
         // owns the countdown. Reading it here without decrementing is
         // deliberate: two systems subtracting `dt` from one timer would halve
@@ -1318,6 +1440,7 @@ fn notice_action_starts(
     mut commands: Commands,
     script: Option<Res<Script>>,
     mut announced: Local<HashMap<Entity, u64>>,
+    predicaments: Option<Res<Predicaments>>,
     chemists: Query<&Transform, (With<Chemist>, Without<CrewMember>)>,
     crew: Query<(
         Entity,
@@ -1344,6 +1467,15 @@ fn notice_action_starts(
             continue;
         }
         announced.insert(entity, action.instance);
+        // Only urgent or silent predicaments override this one: someone hurt
+        // setting off for Medical saying so is exactly the right line.
+        if predicaments
+            .as_ref()
+            .and_then(|p| p.0.get(&entity))
+            .is_some_and(|p| p.is_none_or(Predicament::urgent))
+        {
+            continue;
+        }
 
         let Some(spoken) = SpokenAction::of(action.key.action) else {
             continue;
@@ -1375,6 +1507,224 @@ fn notice_action_starts(
     }
 
     announced.retain(|entity, _| crew.contains(*entity));
+}
+
+/// Every crew body in a [`Predicament`], rebuilt each frame. `None` is a body
+/// that is claimed but silent: down, muted, or given up — still claimed, so no
+/// calm pool speaks for it either.
+#[derive(Resource, Default)]
+pub(crate) struct Predicaments(HashMap<Entity, Option<Predicament>>);
+
+impl Predicaments {
+    /// Whether something is happening to this body that calm small talk
+    /// would talk over.
+    pub(crate) fn claims(&self, entity: Entity) -> bool {
+        self.0.contains_key(&entity)
+    }
+}
+
+fn claimed(predicaments: &Option<Res<Predicaments>>, entity: Entity) -> bool {
+    predicaments.as_ref().is_some_and(|p| p.claims(entity))
+}
+
+/// Whole units of damage before someone sounds hurt. The same 30 as
+/// `crew::NEEDS_TREATMENT`, so they start complaining when Medical starts
+/// caring.
+const HURT_AT: i32 = 30;
+
+/// Status intensity before a symptom is worth a line. The animation's mild
+/// reaction plays from about here.
+const FELT: f32 = 0.5;
+
+/// The state a body is in, highest priority first. `None`: unclaimed, calm
+/// pools apply. `Some(None)`: claimed and silent.
+///
+/// Pure so the ladder is testable without a world.
+fn predicament_of(
+    pursuing: bool,
+    fighting: bool,
+    grounds: Option<&crate::combat::InterventionGrounds>,
+    body: Option<&crate::body::Body>,
+    blood: Option<&crate::body::Bloodstream>,
+    owner: Option<&crate::utility_ai::ControlOwner>,
+) -> Option<Option<Predicament>> {
+    use crate::combat::InterventionGrounds as Grounds;
+    use chem_sim::StatusKind as S;
+    let felt = |kinds: &[S]| {
+        blood.is_some_and(|b| kinds.iter().any(|k| b.0.status(*k).intensity >= FELT))
+    };
+    let silent = body.is_some_and(|b| b.0.collapsed)
+        || blood.is_some_and(|b| {
+            b.0.incapacitated() || b.0.knocked_down() || b.0.status(S::Muted).intensity > 0.0
+        })
+        || grounds == Some(&Grounds::Surrendered);
+    if silent {
+        return Some(None);
+    }
+    let damaged = body.is_some_and(|b| b.0.total() >= chem_sim::Units::whole(HURT_AT));
+    if owner == Some(&crate::utility_ai::ControlOwner::MedicalTransport) {
+        return Some(Some(Predicament::Patient));
+    }
+    if pursuing || fighting || grounds.is_some() {
+        return Some(Some(if damaged {
+            Predicament::Hurt
+        } else if grounds == Some(&Grounds::ExposedFleeing) && !pursuing && !fighting {
+            Predicament::Fleeing
+        } else {
+            Predicament::Attacking
+        }));
+    }
+    // Fixed order rather than strongest-first, so two decaying statuses never
+    // swap places mid-scene and restart the bark clock.
+    let ladder = [
+        (&[S::Burning][..], Predicament::OnFire),
+        (&[S::Choking], Predicament::Choking),
+        (&[], Predicament::Injured),
+        (&[S::Hallucinating], Predicament::Hallucinating),
+        (&[S::Paranoid], Predicament::Paranoid),
+        (&[S::Drunk, S::Unsteady], Predicament::Drunk),
+        (&[S::Sedated, S::Sluggish], Predicament::Drowsy),
+        (&[S::Chilled], Predicament::Chilled),
+        (&[S::Irradiated, S::Mutating], Predicament::Sick),
+        (&[S::Euphoric], Predicament::Euphoric),
+        (&[S::Hastened], Predicament::Wired),
+    ];
+    ladder
+        .iter()
+        .find(|(kinds, predicament)| {
+            if *predicament == Predicament::Injured {
+                damaged
+            } else {
+                felt(kinds)
+            }
+        })
+        .map(|(_, predicament)| Some(*predicament))
+}
+
+#[allow(clippy::type_complexity)]
+fn track_predicaments(
+    mut predicaments: ResMut<Predicaments>,
+    crew: Query<
+        (
+            Entity,
+            Has<Pursuit>,
+            Has<crate::spy::Fighting>,
+            Option<&crate::combat::InterventionGrounds>,
+            Option<&crate::body::Body>,
+            Option<&crate::body::Bloodstream>,
+            Option<&crate::utility_ai::ControlOwner>,
+        ),
+        // The changeling speaks for itself (see `notice_arrivals`).
+        (With<CrewMember>, Without<crate::changeling::Impostor>),
+    >,
+) {
+    predicaments.0.clear();
+    for (entity, pursuing, fighting, grounds, body, blood, owner) in &crew {
+        if let Some(state) = predicament_of(pursuing, fighting, grounds, body, blood, owner) {
+            predicaments.0.insert(entity, state);
+        }
+    }
+}
+
+fn predicament_line(
+    script: &SpeechScript,
+    member: &CrewMember,
+    predicament: Predicament,
+    rng: &mut impl Rng,
+) -> Option<(String, SpeechTone)> {
+    let line = pick(
+        script
+            .predicaments
+            .iter()
+            .filter(|line| line.predicament == predicament),
+        |line| line.role.as_deref(),
+        &member.role,
+        rng,
+    )?;
+    Some((fill(&line.text, member), line.tone))
+}
+
+/// A body in a predicament says so, on its own clock, while a chemist can
+/// hear. A change of predicament (a fight turning into a beating) speaks at
+/// once; the same one waits out its gap.
+#[allow(clippy::type_complexity)]
+fn bark_predicaments(
+    mut commands: Commands,
+    time: Res<Time>,
+    script: Option<Res<Script>>,
+    predicaments: Res<Predicaments>,
+    mut next: Local<HashMap<Entity, (Predicament, f32)>>,
+    chemists: Query<&Transform, (With<Chemist>, Without<CrewMember>)>,
+    crew: Query<(&CrewMember, &Transform, Has<Speech>)>,
+) {
+    let Some(script) = script else {
+        return;
+    };
+    let now = time.elapsed_secs();
+    let mut rng = rand::rng();
+    // Kept past the end of a predicament, so one that flickers off and back
+    // on does not restart the clock and repeat itself.
+    next.retain(|entity, _| crew.contains(*entity));
+    for (&entity, state) in &predicaments.0 {
+        let Some(predicament) = *state else {
+            continue;
+        };
+        let Ok((member, at, speaking)) = crew.get(entity) else {
+            continue;
+        };
+        let due = match next.get(&entity) {
+            Some((was, due)) if *was == predicament => *due,
+            // A lasting ailment starts staggered, so a room all dosed at once
+            // does not speak in chorus.
+            _ if predicament.urgent() => now,
+            _ => now + rng.random_range(0.0..3.0),
+        };
+        next.insert(entity, (predicament, due));
+        let heard = chemists.iter().any(|listener| {
+            listener.translation.distance_squared(at.translation) <= EARSHOT * EARSHOT
+        });
+        // Only an emergency talks over a line already in progress.
+        if now < due || !heard || (speaking && !predicament.urgent()) {
+            continue;
+        }
+        let gap = if predicament.urgent() {
+            script.urgent_gap_seconds
+        } else {
+            script.ailment_gap_seconds
+        };
+        next.insert(entity, (predicament, now + rng.random_range(gap.0..=gap.1)));
+        if let Some((text, tone)) = predicament_line(&script, member, predicament, &mut rng) {
+            say(&mut commands, entity, text, tone);
+        }
+    }
+}
+
+/// The first blow on someone who was not fighting back.
+fn notice_assaults(
+    mut commands: Commands,
+    script: Option<Res<Script>>,
+    predicaments: Res<Predicaments>,
+    mut assaults: MessageReader<crate::combat::Assaulted>,
+    crew: Query<&CrewMember>,
+) {
+    let Some(script) = script else {
+        assaults.clear();
+        return;
+    };
+    let mut rng = rand::rng();
+    for assault in assaults.read() {
+        // Down or muted: no reply.
+        if predicaments.0.get(&assault.target) == Some(&None) {
+            continue;
+        }
+        let Ok(member) = crew.get(assault.target) else {
+            continue;
+        };
+        if let Some((text, tone)) = predicament_line(&script, member, Predicament::Struck, &mut rng)
+        {
+            say(&mut commands, assault.target, text, tone);
+        }
+    }
 }
 
 /// What a witness says on delivering a report, for
@@ -2189,6 +2539,7 @@ fn handle_talk(
         Without<crate::changeling::Impostor>,
     >,
     social: Option<Res<crate::social::SocialState>>,
+    predicaments: Option<Res<Predicaments>>,
 ) {
     let Some(script) = script else {
         requests.clear();
@@ -2214,6 +2565,20 @@ fn handle_talk(
         // Let them finish the word before starting the next one.
         if talking.is_some_and(|timer| timer.0.elapsed_secs() < MIN_BEFORE_NEXT_REMARK) {
             continue;
+        }
+        // Nobody on fire or mid-fight stops to gossip. A lasting ailment
+        // (drunk, hurt) still answers: clues must not lock for minutes.
+        match predicaments.as_ref().and_then(|p| p.0.get(&request.target)) {
+            Some(None) => continue,
+            Some(Some(now)) if now.urgent() => {
+                if let Some((text, tone)) =
+                    predicament_line(&script, member, *now, &mut rand::rng())
+                {
+                    say(&mut commands, request.target, text, tone);
+                }
+                continue;
+            }
+            _ => {}
         }
 
         if let Some(favor) = favor {
@@ -2389,6 +2754,7 @@ fn start_exchanges(
     showdown: Option<Res<crate::showdown::Showdown>>,
     chemists: Query<&Transform, (With<Chemist>, Without<CrewMember>)>,
     residents: ResidentQuery,
+    predicaments: Option<Res<Predicaments>>,
     mut chatter: ResMut<Chatter>,
     mut pending: ResMut<PendingRemarks>,
     mut commands: Commands,
@@ -2413,7 +2779,7 @@ fn start_exchanges(
     }
 
     let mut rng = rand::rng();
-    let Some(pair) = idle_pair(&residents, &chemists, &mut rng) else {
+    let Some(pair) = idle_pair(&residents, &chemists, predicaments.as_deref(), &mut rng) else {
         // Nobody to talk to, or nobody around to overhear. Try again shortly
         // rather than burning the full gap — the lab empties and refills
         // constantly, and a missed roll should not mean a quiet minute.
@@ -2502,6 +2868,7 @@ type ResidentQuery<'w, 's> = Query<
 fn idle_pair(
     residents: &ResidentQuery,
     chemists: &Query<&Transform, (With<Chemist>, Without<CrewMember>)>,
+    predicaments: Option<&Predicaments>,
     rng: &mut impl Rng,
 ) -> Option<(Entity, Entity)> {
     let listeners: Vec<Vec3> = chemists.iter().map(|at| at.translation).collect();
@@ -2511,6 +2878,8 @@ fn idle_pair(
     let standing: Vec<(Entity, Vec3)> = residents
         .iter()
         .filter(|(_, _, _, route)| !route.is_moving())
+        // Someone drunk, bleeding or mid-fight is not having this chat.
+        .filter(|(entity, ..)| !predicaments.is_some_and(|p| p.0.contains_key(entity)))
         .map(|(entity, _, at, _)| (entity, at.translation))
         .filter(|(_, at)| {
             listeners
@@ -2666,12 +3035,6 @@ mod tests {
     /// audible: the cooldown is 16-30 s, so a player standing in one room for a
     /// couple of minutes hears four or five lines from the same body, and a
     /// pool of four guarantees a repeat inside that.
-    ///
-    /// [`Situation::Hostile`] is the deliberate exemption, asserted rather than
-    /// skipped. Its pool is short on purpose — the file's own note is that
-    /// "nobody making a speech is actually coming for you" — and a player hears
-    /// at most one of these before the encounter resolves, so breadth buys
-    /// nothing and dilutes lines chosen to land hard.
     #[test]
     fn no_situation_is_thin_enough_to_repeat_itself() {
         const FLOOR: usize = 5;
@@ -2682,15 +3045,6 @@ mod tests {
                 .iter()
                 .filter(|line| line.situation == situation)
                 .count();
-            if situation == Situation::Hostile {
-                assert!(
-                    total < FLOOR,
-                    "`Hostile` has grown past the short pool it is deliberately \
-                     kept to; if that is intended, move it out of this exemption \
-                     rather than widening the exemption"
-                );
-                continue;
-            }
             assert!(
                 total >= FLOOR,
                 "{situation:?} has {total} lines; under {FLOOR} a body repeats \
@@ -4117,6 +4471,100 @@ mod tests {
             ))
             .id();
         (app, worker)
+    }
+
+    /// The spy-fight regression: a body in a predicament speaks from that
+    /// pool and nothing else, even when it just interrupted its work.
+    #[test]
+    fn a_fighter_never_speaks_a_calm_line() {
+        let (mut app, worker) = app_with_worker(1.0);
+        app.init_resource::<Predicaments>().add_systems(
+            Update,
+            (track_predicaments, bark_predicaments).before(notice_action_results),
+        );
+        app.world_mut()
+            .entity_mut(worker)
+            .insert(crate::combat::InterventionGrounds::ExposedFleeing);
+        app.world_mut()
+            .write_message(resolution(worker, ActionResult::Interrupted));
+        app.update();
+
+        let script = script();
+        let said = &app.world().get::<Speech>(worker).expect("a fighter calls out").text;
+        assert!(
+            script
+                .predicaments
+                .iter()
+                .any(|line| line.predicament == Predicament::Fleeing && &line.text == said),
+            "a fleeing fighter said {said:?}, which is not a fleeing line"
+        );
+        assert!(app.world().get::<SpeechCooldown>(worker).is_none());
+    }
+
+    /// The ladder: what outranks what.
+    #[test]
+    fn the_loudest_predicament_wins() {
+        use crate::body::{Bloodstream, Body};
+        use crate::combat::InterventionGrounds as G;
+        use chem_sim::StatusKind as S;
+        let dosed = |kinds: &[S]| {
+            let mut blood = Bloodstream::default();
+            for kind in kinds {
+                blood.0.add_status(*kind, 30.0, 1.0);
+            }
+            blood
+        };
+        let mut hurt = Body::default();
+        hurt.0.apply(chem_sim::Damage::of(chem_sim::DamageKind::Brute, chem_sim::Units::whole(40)));
+        let calm = Bloodstream::default();
+        fn of(
+            pursuing: bool,
+            grounds: Option<&G>,
+            body: Option<&Body>,
+            blood: Option<&Bloodstream>,
+        ) -> Option<Option<Predicament>> {
+            predicament_of(pursuing, false, grounds, body, blood, None)
+        }
+
+        assert_eq!(of(false, None, None, Some(&calm)), None, "calm is unclaimed");
+        assert_eq!(of(false, Some(&G::Surrendered), None, None), Some(None));
+        assert_eq!(of(false, None, None, Some(&dosed(&[S::Muted]))), Some(None));
+        assert_eq!(of(true, None, Some(&hurt), None), Some(Some(Predicament::Hurt)));
+        assert_eq!(of(true, None, None, Some(&dosed(&[S::Drunk]))), Some(Some(Predicament::Attacking)));
+        assert_eq!(of(false, Some(&G::ExposedFleeing), None, None), Some(Some(Predicament::Fleeing)));
+        assert_eq!(
+            of(false, None, Some(&hurt), Some(&dosed(&[S::Burning, S::Drunk]))),
+            Some(Some(Predicament::OnFire))
+        );
+        assert_eq!(of(false, None, Some(&hurt), Some(&dosed(&[S::Drunk]))), Some(Some(Predicament::Injured)));
+        assert_eq!(
+            of(false, None, None, Some(&dosed(&[S::Euphoric, S::Drunk]))),
+            Some(Some(Predicament::Drunk))
+        );
+        assert_eq!(
+            predicament_of(
+                false,
+                false,
+                None,
+                None,
+                None,
+                Some(&crate::utility_ai::ControlOwner::MedicalTransport)
+            ),
+            Some(Some(Predicament::Patient))
+        );
+    }
+
+    #[test]
+    fn every_predicament_has_role_agnostic_lines() {
+        let script = script();
+        for predicament in Predicament::ALL {
+            let general = script
+                .predicaments
+                .iter()
+                .filter(|l| l.predicament == predicament && l.role.is_none())
+                .count();
+            assert!(general >= 4, "{predicament:?} has {general} general lines");
+        }
     }
 
     #[test]

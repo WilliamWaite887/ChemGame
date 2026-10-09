@@ -69,13 +69,6 @@
         (situation: Passing, role: Some("Service"), text: "Kitchen's doing something brave with the protein."),
         (situation: Passing, role: Some("Service"), text: "Come up to the bar sometime. It's nicer than this."),
 
-        // ---- Hostile ------------------------------------------------------
-        // Short. Nobody making a speech is actually coming for you.
-        (situation: Hostile, tone: Urgent, text: "Stay where you are."),
-        (situation: Hostile, tone: Urgent, text: "Don't."),
-        (situation: Hostile, tone: Urgent, text: "This was always going to happen."),
-        (situation: Hostile, tone: Urgent, text: "You should have kept your head down."),
-
         // ---- Working ------------------------------------------------------
         // The residents the utility AI drives. Until these existed, the whole
         // migrated crew — most of the station — could not speak at all: they
@@ -759,6 +752,135 @@
     // Two residents standing together, for you to overhear. `when` is checked
     // against the OPENER, so the same knowledge rule applies — an exchange
     // that leaks a department's clue must be opened by that department.
+    // What someone says while something is happening TO them (`Predicament`).
+    // These outrank every pool above: a body in a predicament says only these,
+    // so nobody on fire greets you and nobody closing in to hit you mentions
+    // your glassware.
+    //
+    // Describe the SYMPTOM, never the cause. No compound names, no doses, no
+    // culprits: identifying a dose is the Medical scanner's job. And keep
+    // fight lines true of anyone — a spy, a cultist and an officer all land
+    // in `Attacking`, so a line that names a motive belongs under a role.
+    predicaments: [
+        // ---- Attacking ----------------------------------------------------
+        // Short. Nobody making a speech is actually coming for you.
+        (predicament: Attacking, tone: Urgent, text: "Back off!"),
+        (predicament: Attacking, tone: Urgent, text: "Don't make this worse."),
+        (predicament: Attacking, tone: Urgent, text: "I'm warning you."),
+        (predicament: Attacking, tone: Urgent, text: "Stay back!"),
+        (predicament: Attacking, tone: Urgent, text: "Stay where you are."),
+        (predicament: Attacking, tone: Urgent, text: "Don't."),
+        (predicament: Attacking, tone: Urgent, text: "You don't want this."),
+        (predicament: Attacking, role: Some("Security"), tone: Urgent, text: "Stop resisting!"),
+        (predicament: Attacking, role: Some("Security"), tone: Urgent, text: "On the ground. Now."),
+        (predicament: Attacking, role: Some("Security"), tone: Urgent, text: "Hands where I can see them!"),
+
+        // ---- Fleeing ------------------------------------------------------
+        (predicament: Fleeing, tone: Urgent, text: "Out of my way!"),
+        (predicament: Fleeing, tone: Urgent, text: "Move!"),
+        (predicament: Fleeing, tone: Urgent, text: "Not today!"),
+        (predicament: Fleeing, tone: Urgent, text: "Get off me!"),
+        (predicament: Fleeing, tone: Urgent, text: "You can't hold me here!"),
+
+        // ---- Hurt (in a fight, and losing) --------------------------------
+        (predicament: Hurt, tone: Urgent, text: "Ow - enough!"),
+        (predicament: Hurt, tone: Urgent, text: "Stop - stop it!"),
+        (predicament: Hurt, tone: Urgent, text: "That's enough!"),
+        (predicament: Hurt, tone: Urgent, text: "I can't take much more of this."),
+        (predicament: Hurt, role: Some("Security"), tone: Urgent, text: "Backup! I need backup!"),
+
+        // ---- Struck -------------------------------------------------------
+        // Minding their own business, and just got hit. Never assumes the
+        // player had a reason.
+        (predicament: Struck, tone: Urgent, text: "Hey! What was that for?"),
+        (predicament: Struck, tone: Urgent, text: "Are you out of your mind?"),
+        (predicament: Struck, tone: Urgent, text: "Ow! What's wrong with you?"),
+        (predicament: Struck, tone: Urgent, text: "Somebody stop them!"),
+        (predicament: Struck, tone: Wary, text: "I didn't do anything!"),
+        (predicament: Struck, role: Some("Medical"), tone: Urgent, text: "I'm a medic! Don't!"),
+        (predicament: Struck, role: Some("Security"), tone: Urgent, text: "You just hit an officer."),
+
+        // ---- Patient ------------------------------------------------------
+        (predicament: Patient, tone: Wary, text: "Careful - careful."),
+        (predicament: Patient, tone: Wary, text: "Is it bad? Don't tell me."),
+        (predicament: Patient, tone: Wary, text: "Everything hurts."),
+        (predicament: Patient, tone: Wary, text: "Just get me to a bed."),
+        (predicament: Patient, text: "Thank you. I think."),
+
+        // ---- OnFire -------------------------------------------------------
+        (predicament: OnFire, tone: Urgent, text: "I'm on fire! I'm on fire!"),
+        (predicament: OnFire, tone: Urgent, text: "Get it off me!"),
+        (predicament: OnFire, tone: Urgent, text: "Water! Somebody!"),
+        (predicament: OnFire, tone: Urgent, text: "It burns!"),
+
+        // ---- Choking ------------------------------------------------------
+        (predicament: Choking, tone: Urgent, text: "Can't - breathe."),
+        (predicament: Choking, tone: Urgent, text: "Air. I need air."),
+        (predicament: Choking, tone: Urgent, text: "Something's in my lungs."),
+        (predicament: Choking, tone: Urgent, text: "Get me out of here - can't breathe."),
+
+        // ---- Injured (hurt, not fighting) ---------------------------------
+        (predicament: Injured, tone: Wary, text: "I need Medical."),
+        (predicament: Injured, tone: Wary, text: "Don't mind the blood."),
+        (predicament: Injured, tone: Wary, text: "I'm fine. I'm not fine."),
+        (predicament: Injured, tone: Wary, text: "Somebody should look at this."),
+        (predicament: Injured, tone: Wary, text: "It's exactly as bad as it looks."),
+        (predicament: Injured, role: Some("Security"), tone: Wary, text: "Took a hit. I'll live."),
+        (predicament: Injured, role: Some("Medical"), tone: Wary, text: "Physician, heal thyself. Apparently."),
+
+        // ---- Dosed --------------------------------------------------------
+        // What the animation is already showing, in words.
+        (predicament: Hallucinating, tone: Wary, text: "Did you see that?"),
+        (predicament: Hallucinating, tone: Wary, text: "Why is the wall breathing?"),
+        (predicament: Hallucinating, tone: Wary, text: "Who's that behind you?"),
+        (predicament: Hallucinating, text: "The lights are talking again."),
+        (predicament: Hallucinating, text: "Don't step on them. The little ones."),
+
+        (predicament: Paranoid, tone: Wary, text: "Why are you looking at me?"),
+        (predicament: Paranoid, tone: Wary, text: "Who sent you?"),
+        (predicament: Paranoid, tone: Wary, text: "Stay where I can see you."),
+        (predicament: Paranoid, tone: Wary, text: "Everyone's whispering about me."),
+        (predicament: Paranoid, tone: Wary, text: "I know what you're doing."),
+
+        (predicament: Drunk, text: "Is the floor moving, or is it me?"),
+        (predicament: Drunk, text: "I'm fine. I'm totally fine."),
+        (predicament: Drunk, text: "Love this station. Love it."),
+        (predicament: Drunk, text: "Which way's my department?"),
+        (predicament: Drunk, text: "Shh. Nobody tell my supervisor."),
+
+        (predicament: Drowsy, text: "So... tired..."),
+        (predicament: Drowsy, text: "Just resting my eyes."),
+        (predicament: Drowsy, text: "Is it night shift already?"),
+        (predicament: Drowsy, text: "Five more minutes."),
+        (predicament: Drowsy, text: "Can't keep my eyes open."),
+
+        (predicament: Chilled, text: "Is it freezing in here?"),
+        (predicament: Chilled, text: "Can't feel my fingers."),
+        (predicament: Chilled, text: "Who turned the heating off?"),
+        (predicament: Chilled, text: "So cold."),
+        (predicament: Chilled, text: "My teeth won't stop."),
+
+        (predicament: Sick, tone: Wary, text: "I don't feel right."),
+        (predicament: Sick, tone: Wary, text: "Something's wrong with me."),
+        (predicament: Sick, tone: Wary, text: "I think I'm going to be sick."),
+        (predicament: Sick, tone: Wary, text: "My skin's crawling. Really crawling."),
+        (predicament: Sick, tone: Wary, text: "I need to lie down."),
+
+        (predicament: Euphoric, text: "Isn't everything just wonderful?"),
+        (predicament: Euphoric, text: "Best shift ever."),
+        (predicament: Euphoric, text: "I love you. I love all of you."),
+        (predicament: Euphoric, text: "Ha! Sorry. Everything's funny."),
+        (predicament: Euphoric, text: "I could hug this console."),
+
+        (predicament: Wired, text: "Done that. Done that too. What's next?"),
+        (predicament: Wired, text: "Is everyone else moving slowly?"),
+        (predicament: Wired, text: "My heart's going a mile a minute."),
+        (predicament: Wired, text: "Can't sit still. Won't sit still."),
+        (predicament: Wired, text: "Fast. Everything fast. Good."),
+    ],
+    urgent_gap_seconds: (7.0, 12.0),
+    ailment_gap_seconds: (25.0, 45.0),
+
     exchange_gap_seconds: (70.0, 130.0),
     exchanges: [
         (lines: [

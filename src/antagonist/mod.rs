@@ -17,7 +17,8 @@ use bevy::prelude::*;
 use bevy_replicon::prelude::*;
 use chem_sim::{ReagentId, Units};
 use rand::prelude::*;
-use serde::Deserialize;
+use bevy::ecs::entity::MapEntities;
+use serde::{Deserialize, Serialize};
 
 use crate::chem_data::ChemDb;
 #[cfg(test)]
@@ -29,7 +30,7 @@ use crate::machines::{chemist_entity, ReactionsFired};
 use crate::net::is_authority;
 use crate::orders::{
     deliverable_amount, physical_reagent_inventory, IllicitOrder, Order, OrderResolved, Shift,
-    StationData,
+    StationData, UnderworldItem,
 };
 use crate::player::Chemist;
 use crate::produce::{Produce, ProduceCatalog};
@@ -81,6 +82,7 @@ impl Plugin for AntagonistPlugin {
         ))
         .init_resource::<UnderworldStanding>()
         .init_resource::<SecuritySuspicion>()
+        .add_mapped_client_message::<UnderworldPurchaseRequested>(Channel::Ordered)
         .add_systems(OnEnter(AppState::Playing), arm_spawner)
         .add_systems(
             Update,
@@ -89,6 +91,8 @@ impl Plugin for AntagonistPlugin {
                 handle_illicit_resolutions,
                 handle_illicit_offer_pickup,
                 expire_illicit_offers,
+                handle_underworld_purchase,
+                mirror_underworld_menu,
             )
                 .chain()
                 .run_if(is_authority)
@@ -319,6 +323,9 @@ struct IllicitOffer {
     cost: i32,
     patience: f32,
     waited: f32,
+    /// Credits already paid at the board. Non-zero makes the hand-over free,
+    /// and is refunded if the courier leaves without handing it over.
+    prepaid: u32,
 }
 
 /// Removes the private offer state and the offer-owned interaction prompt
@@ -327,8 +334,11 @@ struct IllicitOffer {
 /// that are not currently offering anything.
 pub(crate) fn cancel_illicit_offer(commands: &mut Commands, entity: Entity) {
     commands.queue(move |world: &mut World| {
-        if world.get::<IllicitOffer>(entity).is_none() {
+        let Some(prepaid) = world.get::<IllicitOffer>(entity).map(|offer| offer.prepaid) else {
             return;
+        };
+        if let Some(mut shift) = world.get_resource_mut::<Shift>() {
+            shift.credits = shift.credits.saturating_add(prepaid);
         }
         if let Ok(mut visitor) = world.get_entity_mut(entity) {
             visitor.remove::<IllicitOffer>().remove::<Interactable>();
@@ -439,6 +449,7 @@ fn generate_antagonist_orders(
             patience,
             &active,
             &mut residents,
+            0,
         ) == IllicitOfferSpawn::Retry
         {
             spawner.timer = Timer::from_seconds(RESIDENT_OFFER_RETRY_SECONDS, TimerMode::Once);
@@ -548,6 +559,7 @@ enum IllicitOfferSpawn {
     Invalid,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_illicit_offer(
     commands: &mut Commands,
     db: &ChemDb,
@@ -558,6 +570,7 @@ fn spawn_illicit_offer(
     patience: f32,
     active: &Query<&CrewMember, crate::crew::NotResident>,
     residents: &mut crate::crew::AvailableResidents,
+    prepaid: u32,
 ) -> IllicitOfferSpawn {
     let Some(reagent) = db.reagents.id_of(&offer.reagent) else {
         warn!("antagonist offer names unknown reagent '{}'", offer.reagent);
@@ -595,6 +608,7 @@ fn spawn_illicit_offer(
             cost: offer.cost,
             patience,
             waited: 0.0,
+            prepaid,
         },
         // Styled like `rogue_security::RogueOfficer`'s label, not `Order`'s
         // "hand over N X" template — this is the one client-visible
@@ -624,6 +638,7 @@ fn handle_illicit_resolutions(
     db: Res<ChemDb>,
     mut resolved: MessageReader<OrderResolved>,
     mut underworld: ResMut<UnderworldStanding>,
+    mut shift: ResMut<Shift>,
     mut broadcasts: ResMut<PendingBroadcasts>,
     mut radio: ResMut<RadioLog>,
     mut raid_schedule: Option<ResMut<crate::security::RaidSchedule>>,
@@ -651,6 +666,9 @@ fn handle_illicit_resolutions(
         // returning addicts asking for unauthored drugs. Security pressure
         // comes from discoveries and explicit incidents rather than the sale.
         nudge_underworld(&mut underworld, UNDERWORLD_PER_DELIVERY);
+        if !shift.underworld_open {
+            shift.underworld_open = true;
+        }
         if let Some(observed) = observed.as_deref_mut() {
             observed.write(crate::social::ObservedAction {
                 actor: Entity::PLACEHOLDER,
@@ -710,8 +728,113 @@ fn handle_illicit_resolutions(
 }
 
 // ---------------------------------------------------------------------------
-// Offers — the illicit shop, fully hidden
+// Offers — the illicit shop
 // ---------------------------------------------------------------------------
+
+/// An offer's credit price at this underworld standing: the department
+/// curve, with `0..=UNDERWORLD_MAX` stretched over the -10..10 standing scale,
+/// so a stranger pays +30% and a trusted regular -30%.
+pub fn underworld_price(cost: i32, level: i32) -> u32 {
+    let standing = level.clamp(0, UNDERWORLD_MAX) * 20 / UNDERWORLD_MAX - 10;
+    crate::shift::price_at(cost, standing)
+}
+
+/// Buy one authored offer off the board's Underworld section. A courier
+/// brings it; see [`handle_underworld_purchase`].
+#[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
+pub struct UnderworldPurchaseRequested {
+    #[entities]
+    pub board: Entity,
+    pub offer: u32,
+}
+
+/// Keeps `Shift::underworld_menu` in step with the hidden standing. Writes
+/// only on a real difference, because every write re-replicates `Shift`.
+fn mirror_underworld_menu(
+    script: Option<Res<Script>>,
+    db: Res<ChemDb>,
+    underworld: Res<UnderworldStanding>,
+    mut shift: ResMut<Shift>,
+) {
+    let menu: Vec<UnderworldItem> = match script.as_deref() {
+        Some(script) if shift.underworld_open => script
+            .offers
+            .iter()
+            .enumerate()
+            .map(|(index, offer)| UnderworldItem {
+                offer: index as u32,
+                label: db
+                    .reagents
+                    .id_of(&offer.reagent)
+                    .map(|id| db.reagents.get(id).name.clone())
+                    .unwrap_or_else(|| offer.reagent.clone()),
+                amounts: (
+                    offer.amounts.iter().copied().min().unwrap_or(0),
+                    offer.amounts.iter().copied().max().unwrap_or(0),
+                ),
+                price: underworld_price(offer.cost, underworld.level()),
+                available: offer.min_standing <= underworld.level(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    if shift.underworld_menu != menu {
+        shift.underworld_menu = menu;
+    }
+}
+
+/// Books an underworld purchase: checks everything, sends the courier, and
+/// only then takes the money — a courier who could not be found costs
+/// nothing. The price is recomputed here; the client's menu is only a view.
+#[allow(clippy::too_many_arguments)]
+fn handle_underworld_purchase(
+    mut commands: Commands,
+    mut requests: MessageReader<FromClient<UnderworldPurchaseRequested>>,
+    boards: Query<&crate::machines::Machine>,
+    db: Res<ChemDb>,
+    station: Option<Res<StationData>>,
+    script: Option<Res<Script>>,
+    underworld: Res<UnderworldStanding>,
+    mut shift: ResMut<Shift>,
+    active: Query<&CrewMember, crate::crew::NotResident>,
+    mut residents: crate::crew::AvailableResidents,
+) {
+    let (Some(station), Some(script)) = (station, script) else {
+        requests.clear();
+        return;
+    };
+    let mut rng = rand::rng();
+    for request in requests.read() {
+        if !crate::shift::is_board(request.board, &boards) || !shift.underworld_open {
+            continue;
+        }
+        let Some(offer) = script.offers.get(request.offer as usize) else {
+            continue;
+        };
+        let price = underworld_price(offer.cost, underworld.level());
+        if offer.min_standing > underworld.level() || shift.credits < price {
+            continue;
+        }
+        let rules = current_rules(&station.config, &shift, 1);
+        let patience = rules.patience_seconds.1;
+        let lane = active.iter().count() as f32 * 0.95;
+        if spawn_illicit_offer(
+            &mut commands,
+            &db,
+            &mut rng,
+            &station,
+            offer,
+            lane,
+            patience,
+            &active,
+            &mut residents,
+            price,
+        ) == IllicitOfferSpawn::Spawned
+        {
+            shift.try_spend(price);
+        }
+    }
+}
 
 /// The mirror image of `orders::handle_delivery`: the NPC gives, instead of
 /// receiving. An independent reader of `InteractRequested`, the same
@@ -734,7 +857,8 @@ fn handle_illicit_offer_pickup(
     mut containers: Query<&mut Container>,
     active: Query<&ActiveHand>,
     inventory: Query<(Entity, &InventorySlot)>,
-    mut underworld: ResMut<UnderworldStanding>,
+    underworld: Res<UnderworldStanding>,
+    mut shift: ResMut<Shift>,
     mut fired: MessageWriter<ReactionsFired>,
 ) {
     for request in requests.read() {
@@ -744,10 +868,14 @@ fn handle_illicit_offer_pickup(
         let Ok((offer, mut route)) = offers.get_mut(request.target) else {
             continue;
         };
-        // Rechecked here, not just at spawn time: `handle_crisis_resolutions`
-        // can zero `UnderworldStanding` outright while an offer visitor is
-        // still standing there waiting.
-        if underworld.level() < offer.cost {
+        // Priced at hand-over, at whatever the standing is by then. A
+        // courier the board already paid for asks nothing.
+        let price = if offer.prepaid > 0 {
+            0
+        } else {
+            underworld_price(offer.cost, underworld.level())
+        };
+        if shift.credits < price {
             continue;
         }
         let Some(container_entity) = active_hand_item(player, &active, &inventory) else {
@@ -758,7 +886,6 @@ fn handle_illicit_offer_pickup(
         };
         let reagent = offer.reagent;
         let amount = offer.amount;
-        let cost = offer.cost;
         let ph = db.reagents.get(reagent).ph;
         let (overflow, report) = container.mutate(&db, |solution| {
             solution.add_profiled(reagent, amount, 1.0, ph)
@@ -771,7 +898,7 @@ fn handle_illicit_offer_pickup(
         if let Some(message) = ReactionsFired::from_report(container_entity, &report) {
             fired.write(message);
         }
-        nudge_underworld(&mut underworld, -cost);
+        shift.try_spend(price);
         commands
             .entity(request.target)
             .remove::<IllicitOffer>()
@@ -792,6 +919,7 @@ fn expire_illicit_offers(
     time: Res<Time>,
     mut commands: Commands,
     mut offers: Query<(Entity, &mut IllicitOffer, &mut CrewRoute)>,
+    mut shift: ResMut<Shift>,
 ) {
     let dt = time.delta_secs();
     for (entity, mut offer, mut route) in &mut offers {
@@ -802,6 +930,7 @@ fn expire_illicit_offers(
         if offer.waited < offer.patience {
             continue;
         }
+        shift.credits = shift.credits.saturating_add(offer.prepaid);
         commands
             .entity(entity)
             .remove::<IllicitOffer>()
@@ -1129,6 +1258,7 @@ mod tests {
             .init_resource::<SecuritySuspicion>()
             .init_resource::<PendingBroadcasts>()
             .init_resource::<crate::radio::RadioLog>()
+            .init_resource::<Shift>()
             .add_message::<OrderResolved>()
             .add_systems(Update, handle_illicit_resolutions);
         app
@@ -1437,6 +1567,7 @@ mod tests {
         let mut app = App::new();
         app.insert_resource(ChemDb(data))
             .init_resource::<UnderworldStanding>()
+            .init_resource::<Shift>()
             .add_message::<FromClient<InteractRequested>>()
             .add_message::<ReactionsFired>()
             .add_systems(Update, handle_illicit_offer_pickup);
@@ -1455,6 +1586,7 @@ mod tests {
                     cost,
                     patience: 60.0,
                     waited: 0.0,
+                    prepaid: 0,
                 },
                 route,
             ))
@@ -1491,7 +1623,7 @@ mod tests {
     }
 
     #[test]
-    fn a_successful_pickup_drains_underworld_standing_by_the_offers_cost() {
+    fn a_successful_pickup_charges_credits_at_the_underworld_price() {
         let mut app = offer_pickup_app();
         app.world_mut()
             .resource_mut::<UnderworldStanding>()
@@ -1501,7 +1633,15 @@ mod tests {
 
         pick_up(&mut app, offer);
 
-        assert_eq!(app.world().resource::<UnderworldStanding>().level(), 6);
+        assert_eq!(
+            app.world().resource::<Shift>().credits,
+            crate::orders::STARTING_CREDITS - underworld_price(4, 10)
+        );
+        assert_eq!(
+            app.world().resource::<UnderworldStanding>().level(),
+            10,
+            "buying no longer spends the underworld's trust"
+        );
         assert!(
             app.world().get::<IllicitOffer>(offer).is_none(),
             "a successful pickup should remove the offer"
@@ -1511,17 +1651,15 @@ mod tests {
     #[test]
     fn an_unaffordable_pickup_is_a_true_no_op() {
         let mut app = offer_pickup_app();
-        app.world_mut()
-            .resource_mut::<UnderworldStanding>()
-            .restore(2);
+        app.world_mut().resource_mut::<Shift>().credits = 0;
         let offer = waiting_offer(&mut app, "space_drugs", 5, 4);
         player_holding(&mut app, ContainerKind::Beaker);
 
         pick_up(&mut app, offer);
 
         assert_eq!(
-            app.world().resource::<UnderworldStanding>().level(),
-            2,
+            app.world().resource::<Shift>().credits,
+            0,
             "an unaffordable pickup must not spend anything"
         );
         assert!(
@@ -1557,8 +1695,8 @@ mod tests {
         pick_up(&mut app, offer);
 
         assert_eq!(
-            app.world().resource::<UnderworldStanding>().level(),
-            10,
+            app.world().resource::<Shift>().credits,
+            crate::orders::STARTING_CREDITS,
             "a full container should accept nothing and spend nothing"
         );
         assert!(app.world().get::<IllicitOffer>(offer).is_some());
@@ -1567,6 +1705,7 @@ mod tests {
     fn expire_app() -> App {
         let mut app = App::new();
         app.init_resource::<Time>()
+            .init_resource::<Shift>()
             .add_systems(Update, expire_illicit_offers);
         app
     }
@@ -1590,6 +1729,7 @@ mod tests {
                     cost: 4,
                     patience: 1.0,
                     waited: 0.0,
+                    prepaid: 30,
                 },
                 route,
             ))
@@ -1604,5 +1744,16 @@ mod tests {
             app.world().get::<IllicitOffer>(entity).is_none(),
             "expiry should remove the offer"
         );
+        assert_eq!(
+            app.world().resource::<Shift>().credits,
+            crate::orders::STARTING_CREDITS + 30,
+            "a paid-for courier who leaves refunds the board purchase"
+        );
+    }
+
+    #[test]
+    fn underworld_prices_run_thirty_percent_either_way() {
+        assert_eq!(underworld_price(5, 0), 65, "a stranger pays more");
+        assert_eq!(underworld_price(5, UNDERWORLD_MAX), 35, "a regular pays less");
     }
 }
