@@ -14,6 +14,7 @@ use rand::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::*;
+use crate::audio::{EmitWorldSfx, Sfx};
 use crate::body::{Bloodstream, Body};
 use crate::chem_data::ChemDb;
 use crate::crew::CrewMember;
@@ -724,7 +725,7 @@ pub(super) struct Actors<'w, 's> {
 }
 
 impl Actors<'_, '_> {
-    fn reach(&self, client: ClientId, device: Entity, target: Vec3) -> Option<Entity> {
+    pub(super) fn reach(&self, client: ClientId, device: Entity, target: Vec3) -> Option<Entity> {
         valid_action(
             client,
             device,
@@ -866,6 +867,7 @@ pub(super) fn act(
     devices: Query<(&AiDevice, &Transform)>,
     mut replies: MessageWriter<ToClients<AiConsoleUpdated>>,
     mut radio: ResMut<RadioLog>,
+    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     let mut rng = rand::rng();
     for request in requests.read() {
@@ -898,12 +900,17 @@ pub(super) fn act(
             _ => 0.0,
         };
         let core = device.role == DeviceRole::Core;
+        // A valid session and reachable device are required before any beep.
+        // The reply text alone is not a success signal: starting a purge has
+        // no custom text, while a refused takeover has a useful explanation.
+        let mut feedback = Sfx::TerminalDeny;
         let result: Option<String> = match (request.choice, current) {
             (
                 AiConsoleChoice::Role | AiConsoleChoice::Request | AiConsoleChoice::History,
                 Mode::Online | Mode::Drift(_) | Mode::Rogue | Mode::Purge,
             )
             | (AiConsoleChoice::Transfer, Mode::Rogue | Mode::Purge) => {
+                feedback = Sfx::TerminalPrompt;
                 let phase = if current == Mode::Online {
                     dialogue::Phase::Online
                 } else {
@@ -945,27 +952,36 @@ pub(super) fn act(
                 }
             }
             (AiConsoleChoice::Status, Mode::Online | Mode::Drift(_)) => {
+                feedback = Sfx::TerminalPrompt;
                 Some(status(&world, corrupt, &mut rng))
             }
             (AiConsoleChoice::Advisory, Mode::Online | Mode::Drift(_))
                 if device.spot == LAB_TERMINAL =>
             {
+                feedback = Sfx::TerminalPrompt;
                 Some(advisory(&mut world, &mut station, corrupt, &mut rng))
             }
             (AiConsoleChoice::Department, Mode::Online | Mode::Drift(_)) => {
                 terminal_department(device).map(|department| {
+                    feedback = Sfx::TerminalPrompt;
                     let wrong = rng.random::<f32>() < corrupt;
                     world.departments.readout(department, wrong, &mut rng)
                 })
             }
             (AiConsoleChoice::Trace, Mode::Rogue | Mode::Purge) => {
+                feedback = Sfx::TerminalPrompt;
                 Some(trace(&world.script, &progress))
             }
             (AiConsoleChoice::Bargain, Mode::Rogue | Mode::Purge) => {
-                Some(offer_bargain(&world, &mut progress, &station, &mut rng))
+                let offer = offer_bargain(&world, &mut progress, &station, &mut rng);
+                if progress.bargain.is_some() {
+                    feedback = Sfx::TerminalConfirm;
+                }
+                Some(offer)
             }
             (AiConsoleChoice::Isolate, Mode::Rogue | Mode::Purge) if !core => {
                 if network::isolate(&mut progress, &world.script, &device.spot) {
+                    feedback = Sfx::TerminalConfirm;
                     notice_isolation(
                         &world.script,
                         &mut progress,
@@ -982,6 +998,7 @@ pub(super) fn act(
             (AiConsoleChoice::BeginPurge, Mode::Rogue)
                 if core && progress.access != Access::None =>
             {
+                feedback = Sfx::TerminalProcessing;
                 progress.phase = AiPhase::Purge;
                 progress.purge = Purge {
                     heat_in: world.script.purge.heat_burst_seconds,
@@ -994,6 +1011,11 @@ pub(super) fn act(
                 if core && progress.purge.counter == Countermeasure::None =>
             {
                 if progress.purge.holder.is_none_or(|holder| holder == player) {
+                    feedback = if progress.purge.holder.is_none() {
+                        Sfx::TerminalProcessing
+                    } else {
+                        Sfx::TerminalConfirm
+                    };
                     progress.purge.holder = Some(player);
                     None
                 } else {
@@ -1003,6 +1025,7 @@ pub(super) fn act(
             (AiConsoleChoice::Wipe | AiConsoleChoice::Restore, Mode::Purge)
                 if core && progress.purge.counter == Countermeasure::Choice =>
             {
+                feedback = Sfx::TerminalSuccess;
                 let (ending, line) = if request.choice == AiConsoleChoice::Wipe {
                     (AiEnding::Wiped, world.script.lines.purge_wiped.clone())
                 } else {
@@ -1028,6 +1051,9 @@ pub(super) fn act(
             }
             _ => None,
         };
+        if let Some(sounds) = &mut sounds {
+            sounds.write(EmitWorldSfx::new(feedback, at.translation));
+        }
         let mut screen = view(
             &world,
             &progress,

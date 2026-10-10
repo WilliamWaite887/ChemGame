@@ -63,7 +63,7 @@ pub mod steam;
 /// Explicit revision for replicated Rust types that are not represented by
 /// the authored chemistry catalogs below. Bump it when one of those wire
 /// shapes changes incompatibly.
-const PROTOCOL_REVISION: u64 = 47;
+const PROTOCOL_REVISION: u64 = 50;
 
 /// FNV-1a is deliberately small and `const`: the protocol id is derived at
 /// compile time from every catalog whose list position crosses the wire.
@@ -1025,6 +1025,7 @@ fn register_replication(app: &mut App) {
         .replicate::<crate::blob::BlobSite>()
         .replicate::<crate::rogue_ai::AiDevice>()
         .replicate::<crate::rogue_ai::AiWarning>()
+        .replicate::<crate::rogue_ai::DuctValve>()
         .replicate::<crate::spy::AssayCartridge>()
         // The Changeling's public projection. Who the courier really is, and
         // what it plans, stay in `changeling::ChangelingState` on the host.

@@ -55,6 +55,11 @@ pub struct AiStation {
     pub memory: super::dialogue::Memory,
     #[serde(default)]
     pub ambient_in: f32,
+    /// Air-net vents whose maintenance duct a chemist has shut (`ai.vent.*`
+    /// ids). Kept here rather than in `AiProgress`, which every arc wipes: a
+    /// shut valve stays shut until a chemist reopens it.
+    #[serde(default)]
+    pub closed_ducts: Vec<String>,
 }
 
 impl Default for AiStation {
@@ -69,6 +74,7 @@ impl Default for AiStation {
             advisory_cursor: 0,
             memory: default(),
             ambient_in: 0.0,
+            closed_ducts: Vec::new(),
         }
     }
 }

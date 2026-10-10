@@ -618,6 +618,12 @@ impl Interactable {
     }
 }
 
+/// A fixture that takes a pour from a held vessel, such as a maintenance air
+/// duct. Presentation only: the prompt offers the pour, the fixture's own
+/// authority system decides what it accepts.
+#[derive(Component)]
+pub struct PourTarget;
+
 /// What this player's crosshair is currently over.
 #[derive(Component, Default)]
 pub struct Focus {
@@ -836,6 +842,11 @@ fn spawn_hud(mut commands: Commands) {
     ));
 }
 
+/// Anything a held vessel can pour into, `true` for a real container. Pour
+/// targets share the query because `update_prompt` is at Bevy's parameter
+/// limit.
+type Pourable<'w, 's> = Query<'w, 's, Has<Container>, Or<(With<Container>, With<PourTarget>)>>;
+
 #[allow(clippy::too_many_arguments)]
 fn update_prompt(
     settings: Option<Res<crate::settings::Settings>>,
@@ -847,7 +858,7 @@ fn update_prompt(
     active: Query<&ActiveHand>,
     inventory: Query<(Entity, &InventorySlot)>,
     held_containers: Query<&Container>,
-    containers: Query<(), With<Container>>,
+    containers: Pourable,
     bodies: Query<(), With<crate::body::Body>>,
     crew: Query<&crate::crew::CrewMember>,
     written: Query<&crate::labels::Label>,
@@ -948,7 +959,7 @@ fn update_prompt(
                         (ContainerKind::SyringeGun, false) => Some(format!("[{apply}]  fire")),
                         (ContainerKind::Syringe, true) => focus
                             .target
-                            .filter(|target| containers.contains(*target))
+                            .filter(|target| containers.get(*target).is_ok_and(|real| real))
                             .map(|_| format!("[{apply}]  draw")),
                         (ContainerKind::Syringe, false) => {
                             Some(format!("[{apply}]  inject"))

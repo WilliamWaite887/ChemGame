@@ -20,6 +20,8 @@ STATION_INVENTORY = "art-source/life-between-departments/inventory.json"
 ROOT_FILES = ("Cargo.toml", "Cargo.lock", "build.rs", "CREDITS.md", "EULA.md", "PRIVACY.md", "rust-toolchain.toml", STATION_INVENTORY)
 ROOT_DIRS = ("src", "crates", "assets", "release", "tools", "docs")
 BINARIES = {"Windows": ("chemgame.exe", "steam_api64.dll"), "Linux": ("chemgame", "libsteam_api.so")}
+AUDIO_SOURCES = "tools/fulp_audio_sources.json"
+AUDIO_LICENSES = {"CC0-1.0": "CC0 1.0", "CC-BY-3.0": "CC BY 3.0", "CC-BY-4.0": "CC BY 4.0", "CC-BY-SA-3.0": "CC BY-SA 3.0"}
 
 def digest(path):
     h = hashlib.sha256()
@@ -115,6 +117,60 @@ def verify_snapshot(source):
     identity = hashlib.sha256(json.dumps(actual, sort_keys=True).encode()).hexdigest()
     if identity != manifest["snapshot_id"]: raise ValueError("snapshot identity is invalid")
     return manifest
+
+def verify_audio(source):
+    """Verify approved imports and notices before either platform builds."""
+    source = Path(source).resolve()
+    assets = source / "assets"
+    credits = (source / "CREDITS.md").read_text(encoding="utf-8-sig")
+    audio = [path for path in walk(assets / "sounds") if path.suffix.lower() == ".ogg"]
+    marker = f"{len(audio)} `.ogg` files"
+    if marker not in credits:
+        raise ValueError(f"CREDITS.md does not declare the audio count ({marker})")
+    manifest = read_json(source / AUDIO_SOURCES)
+    if manifest.get("schema_version") != 1 or not re.fullmatch(r"[0-9a-f]{40}", manifest.get("revision", "")):
+        raise ValueError("invalid pinned audio provenance manifest")
+    upstream = manifest.get("upstream_repository")
+    if upstream != "https://github.com/fulpstation/fulpstation":
+        raise ValueError("unexpected audio upstream repository")
+    pinned = f"{upstream}/blob/{manifest['revision']}/"
+    public_section = re.search(r"required_public_files:\s*\[(.*?)\]", (source / "release/assets.ron").read_text(encoding="utf-8"), re.S)
+    required = set(re.findall(r'"([^"\n]+)"', public_section[1])) if public_section else set()
+    prefixes = ("sound_", "terminal_")
+    registered = set(re.findall(r'"(sounds/(?:sound_|terminal_)[^"\n]+\.ogg)"', (source / "src/audio/selected.rs").read_text(encoding="utf-8")))
+    imported = {path.relative_to(assets).as_posix() for path in audio if path.name.startswith(prefixes)}
+    declared = set()
+    for record in manifest["files"]:
+        name = record["file"]
+        path = safe_path(assets, name)
+        if name in declared or not name.startswith(tuple("sounds/" + prefix for prefix in prefixes)) or path.suffix != ".ogg":
+            raise ValueError(f"invalid or duplicate audio import: {name}")
+        declared.add(name)
+        if not path.is_file(): raise ValueError(f"missing approved audio: {name}")
+        data = path.read_bytes()
+        if not data.startswith(b"OggS") or b"\x01vorbis" not in data[:128]:
+            raise ValueError(f"approved audio is not OGG Vorbis: {name}")
+        if hashlib.sha256(data).hexdigest() != record["sha256"]:
+            raise ValueError(f"approved audio hash changed: {name}")
+        blob = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+        if blob != record["git_blob_sha1"]:
+            raise ValueError(f"approved audio differs from its pinned upstream blob: {name}")
+        license_name = AUDIO_LICENSES.get(record.get("asset_license"))
+        if not license_name or not record.get("license_basis") or not record.get("credit") or not record.get("chemgame_changes"):
+            raise ValueError(f"incomplete audio attribution: {name}")
+        safe_path(Path("."), record["upstream_path"])
+        if record["upstream_url"] != pinned + record["upstream_path"] or not record.get("attribution_urls"):
+            raise ValueError(f"missing pinned audio source/attribution: {name}")
+        if any(not url.startswith(pinned) for url in record["attribution_urls"]):
+            raise ValueError(f"audio attribution is not pinned: {name}")
+        row = next((row for row in credits.splitlines() if f"`{path.name}`" in row), "")
+        if license_name not in row or record["upstream_url"] not in row or record["credit"] not in row:
+            raise ValueError(f"missing or stale audio credit row: {name}")
+        if name not in required: raise ValueError(f"approved audio must be required public audio: {name}")
+    if declared != imported or declared != registered:
+        raise ValueError(f"approved audio inventory/registration differs: missing={sorted((imported | registered) - declared)}, extra={sorted(declared - (imported & registered))}")
+    print(f"Verified {len(declared)} approved audio imports and credits for {len(audio)} OGG files")
+    return {"imports": len(declared), "ogg_files": len(audio)}
 
 def validate_binary(path, platform):
     with path.open("rb") as f:
@@ -257,6 +313,7 @@ def main():
     sub = p.add_subparsers(dest="command", required=True)
     s = sub.add_parser("snapshot"); s.add_argument("repo"); s.add_argument("destination")
     s = sub.add_parser("verify-snapshot"); s.add_argument("source")
+    s = sub.add_parser("verify-audio"); s.add_argument("source")
     s = sub.add_parser("stage")
     for key in ("source", "assets", "binaries", "platform", "destination"): s.add_argument(key)
     s.add_argument("--skip-tests", action="store_true")
@@ -269,6 +326,7 @@ def main():
     args = p.parse_args()
     if args.command == "snapshot": snapshot(args.repo, args.destination)
     elif args.command == "verify-snapshot": verify_snapshot(args.source)
+    elif args.command == "verify-audio": verify_audio(args.source)
     elif args.command == "stage": stage(args.source, args.assets, args.binaries, args.platform, args.destination, args.skip_tests)
     elif args.command == "audit": audit(args.stage, args.snapshot_id)
     elif args.command == "vdf": make_vdf(args.run, args.platforms, args.linux_id, args.target, args.branch)

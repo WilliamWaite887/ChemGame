@@ -3604,7 +3604,7 @@
 // entity 59
 {
 "classname" "func_walkable"
-"room" "Maintenance V2"
+"room" "Maintenance"
 // brush 0
 {
 ( 360 -660 0 ) ( 360 4500 0 ) ( 360 -660 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
@@ -3645,7 +3645,7 @@
 // entity 60
 {
 "classname" "func_walkable"
-"room" "Maintenance Lower"
+"room" "Lower Maintenance"
 // brush 0
 {
 ( -1740 1548 -144 ) ( -1740 1660 -144 ) ( -1740 1548 -124 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
@@ -3736,7 +3736,7 @@
 // entity 65
 {
 "classname" "func_walkable"
-"room" "Maintenance Stair Landings"
+"room" "Maintenance Stairs"
 // brush 0
 {
 ( 320 1548 0 ) ( 320 1660 0 ) ( 320 1548 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
@@ -9391,6 +9391,44 @@
 "origin" "-1180 735 20"
 "angles" "0 90 0"
 "id" "ai.vent.botany"
+}
+// Maintenance air-duct valves (src/rogue_ai/ducts.rs): one per air-net vent,
+// wall-mounted 1.2 m up, three on the ground ring and three on the lower deck.
+{
+"classname" "crisis_spot"
+"origin" "-240 4385 48"
+"angles" "0 -90 0"
+"id" "duct.security"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1520 4385 48"
+"angles" "0 -90 0"
+"id" "duct.cargo"
+}
+{
+"classname" "crisis_spot"
+"origin" "-800 -545 48"
+"angles" "0 90 0"
+"id" "duct.botany"
+}
+{
+"classname" "crisis_spot"
+"origin" "-360 1548 -96"
+"angles" "0 -90 0"
+"id" "duct.medical"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1144 3060 -96"
+"angles" "0 0 0"
+"id" "duct.engineering"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1256 1040 -96"
+"angles" "0 180 0"
+"id" "duct.service"
 }
 {
 "classname" "crisis_spot"

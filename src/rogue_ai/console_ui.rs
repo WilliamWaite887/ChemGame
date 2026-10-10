@@ -28,6 +28,9 @@ struct Panel;
 struct ScreenText;
 #[derive(Component)]
 struct ButtonAction(Option<AiConsoleChoice>);
+/// Console controls receive JOYEUSE's validated feedback instead of a generic click.
+#[derive(Component)]
+pub(crate) struct TerminalButton;
 type PanelSignature = (Entity, String, Vec<(AiConsoleChoice, String)>);
 
 type Pressed<'w, 's> = Query<
@@ -271,6 +274,7 @@ fn draw(
                         {
                             row.spawn((
                                 Button,
+                                TerminalButton,
                                 ButtonAction(action),
                                 Node {
                                     padding: UiRect::axes(px(16), px(12)),

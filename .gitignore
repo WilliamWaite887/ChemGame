@@ -162,3 +162,4 @@ assets/3dassets/npc_crew_geometry.py
 assets/3dassets/build_npc_crew.py
 assets/3dassets/build_hand_actions.py
 assets/3dassets/build_hand_tools.py
+tools/fulp_audio_sources.json

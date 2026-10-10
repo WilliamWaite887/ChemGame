@@ -3,8 +3,16 @@
 //! The core is free-standing and double-faced (it is reached from two
 //! concourses). Everything else is wall-mounted and single-faced: its origin
 //! sits on the wall face and the map marker's yaw turns it to its room.
-use super::{AiDevice, AiWarning, DeviceRole, HEAT_WARNING};
+use super::{AiDevice, AiWarning, DeviceRole, DuctValve, HEAT_WARNING};
 use bevy::{gltf::GltfAssetLabel, prelude::*};
+
+/// The station kit's pipe manifold, reused as a duct valve.
+const DUCT_MODEL: &str = "3dassets/station_starter_kit/glb/decor_eng_pipe_manifold.glb";
+/// The manifold's origin is at floor level; a valve's spot is this high up
+/// the wall.
+const DUCT_MOUNT: f32 = 1.2;
+/// The valve's status lamp, between the manifold's two gauges.
+const DUCT_LAMP: Vec3 = Vec3::new(0.49, 1.18 - DUCT_MOUNT, 0.2);
 
 pub(super) const MODEL_NAMES: [&str; 11] = [
     "ai_command_core",
@@ -47,6 +55,7 @@ pub(super) fn core_solid(at: &Transform) -> crate::lab::Solid {
 #[derive(Resource)]
 pub(super) struct AiVisuals {
     models: [Handle<WorldAsset>; 11],
+    duct: Handle<WorldAsset>,
     lamp: Handle<Mesh>,
     warning_floor: Handle<Mesh>,
     warning_vent: Handle<Mesh>,
@@ -68,6 +77,7 @@ pub(super) fn prepare_visuals(
         models: MODEL_NAMES.map(|name| {
             assets.load(GltfAssetLabel::Scene(0).from_asset(format!("3dassets/glb/{name}.glb")))
         }),
+        duct: assets.load(GltfAssetLabel::Scene(0).from_asset(DUCT_MODEL)),
         lamp: meshes.add(Cuboid::new(0.17, 0.018, 0.012)),
         warning_floor: meshes.add(Annulus::new(0.91, 1.0)),
         warning_vent: meshes.add(Cuboid::new(1.0, 0.012, 1.0)),
@@ -543,6 +553,68 @@ pub(super) fn animate_warnings(
     }
 }
 
+/// A duct valve's status lamp.
+#[derive(Component)]
+pub(super) struct DuctLamp;
+
+/// Dark when shut, flickering while a dose runs down it, green when open.
+fn duct_material(valve: &DuctValve, seconds: f32, visuals: &AiVisuals) -> Handle<StandardMaterial> {
+    if !valve.open {
+        visuals.dead.clone()
+    } else if valve.flowing && seconds.rem_euclid(0.5) < 0.25 {
+        visuals.charging.clone()
+    } else {
+        visuals.exposed.clone()
+    }
+}
+
+/// Dresses a replicated duct valve on every peer. `PourTarget` goes on here
+/// too, so each peer's prompt offers the pour.
+pub(super) fn dress_ducts(
+    mut commands: Commands,
+    time: Res<Time>,
+    visuals: Option<Res<AiVisuals>>,
+    valves: Query<(Entity, &DuctValve), Without<Dressed>>,
+) {
+    let Some(visuals) = visuals else { return };
+    for (entity, valve) in &valves {
+        commands
+            .entity(entity)
+            .insert((Dressed, crate::interaction::PourTarget))
+            .with_children(|parent| {
+                parent.spawn((
+                    Name::new("duct_valve"),
+                    WorldAssetRoot(visuals.duct.clone()),
+                    Transform::from_xyz(0.0, -DUCT_MOUNT, 0.0),
+                ));
+                parent.spawn((
+                    Mesh3d(visuals.lamp.clone()),
+                    MeshMaterial3d(duct_material(valve, time.elapsed_secs(), &visuals)),
+                    DuctLamp,
+                    Transform::from_translation(DUCT_LAMP),
+                ));
+            });
+    }
+}
+
+pub(super) fn refresh_ducts(
+    time: Res<Time>,
+    visuals: Option<Res<AiVisuals>>,
+    valves: Query<&DuctValve>,
+    mut lamps: Query<(&ChildOf, &mut MeshMaterial3d<StandardMaterial>), With<DuctLamp>>,
+) {
+    let Some(visuals) = visuals else { return };
+    for (parent, mut material) in &mut lamps {
+        let Ok(valve) = valves.get(parent.parent()) else {
+            continue;
+        };
+        let wanted = duct_material(valve, time.elapsed_secs(), &visuals);
+        if material.0 != wanted {
+            material.0 = wanted;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -686,6 +758,7 @@ mod tests {
         let lamp = meshes.add(Cuboid::new(0.17, 0.018, 0.012));
         AiVisuals {
             models: std::array::from_fn(|_| Handle::default()),
+            duct: Handle::default(),
             lamp: lamp.clone(),
             warning_floor: lamp.clone(),
             warning_vent: lamp,
@@ -800,6 +873,48 @@ mod tests {
             .query::<&ChildOf>()
             .iter(world)
             .all(|parent| parent.parent() != first));
+    }
+
+    #[test]
+    fn a_replicated_duct_valve_dresses_on_any_peer_and_shows_its_state() {
+        let visuals = visuals();
+        let dead = visuals.dead.clone();
+        let open = visuals.exposed.clone();
+        let mut app = App::new();
+        app.insert_resource(visuals)
+            .insert_resource(Time::<()>::default())
+            .add_systems(Update, (dress_ducts, refresh_ducts).chain());
+        let valve = app
+            .world_mut()
+            .spawn((
+                DuctValve {
+                    vent: "ai.vent.medical".into(),
+                    open: false,
+                    flowing: false,
+                },
+                Transform::default(),
+            ))
+            .id();
+        app.update();
+        assert!(
+            app.world()
+                .get::<crate::interaction::PourTarget>(valve)
+                .is_some(),
+            "every peer's prompt must offer the pour"
+        );
+        let lamp = |app: &mut App| {
+            let world = app.world_mut();
+            world
+                .query_filtered::<(&ChildOf, &MeshMaterial3d<StandardMaterial>), With<DuctLamp>>()
+                .iter(world)
+                .find(|(parent, _)| parent.parent() == valve)
+                .map(|(_, material)| material.0.clone())
+                .expect("the valve has a lamp")
+        };
+        assert_eq!(lamp(&mut app), dead, "shut");
+        app.world_mut().get_mut::<DuctValve>(valve).unwrap().open = true;
+        app.update();
+        assert_eq!(lamp(&mut app), open, "open");
     }
 
     #[test]

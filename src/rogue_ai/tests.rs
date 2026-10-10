@@ -184,7 +184,14 @@ fn spread_follows_the_tree_and_never_skips_a_parent() {
     let spots = map_spots();
     let mut progress = rogue_progress(&ai_campaign());
     let mut rng = rand::rngs::StdRng::seed_from_u64(3);
-    network::seize(&mut progress, &spots, &script, script.max_seized, &mut rng);
+    network::seize(
+        &mut progress,
+        &spots,
+        &script,
+        &[],
+        script.max_seized,
+        &mut rng,
+    );
     assert_eq!(progress.fixtures.len(), script.max_seized);
     for (index, fixture) in progress.fixtures.iter().enumerate() {
         let parent = script.parent(&fixture.spot).unwrap();
@@ -217,7 +224,7 @@ fn isolating_a_hub_takes_its_whole_branch_offline() {
         progress.live("ai.terminal.bridge"),
         "other branches are untouched"
     );
-    let eligible = network::eligible(&progress, &script);
+    let eligible = network::eligible(&progress, &script, &[]);
     assert!(
         !eligible.iter().any(|id| id.starts_with("ai.vent.")
             && *id != "ai.vent.bridge_mid"
@@ -241,7 +248,7 @@ fn spread_leans_towards_where_a_chemist_cut_something() {
     // Isolated beside the lab terminal: the next pick is near it.
     progress.pull = Some(spots.get(LAB_TERMINAL).unwrap().translation.to_array());
     let mut rng = rand::rngs::StdRng::seed_from_u64(9);
-    network::seize(&mut progress, &spots, &script, 4, &mut rng);
+    network::seize(&mut progress, &spots, &script, &[], 4, &mut rng);
     let picked = &progress.fixtures[3].spot;
     let pull = Vec3::from_array(progress.pull.unwrap());
     let distance = spots.get(picked).unwrap().translation.distance(pull);
@@ -951,6 +958,15 @@ fn every_scheduled_system_has_disjoint_access() {
         presentation::dress_devices,
         presentation::refresh_devices,
         presentation::dress_warnings,
+        presentation::dress_ducts,
+        presentation::refresh_ducts,
+    ));
+    schedule.add_systems((
+        ducts::toggle,
+        ducts::sync,
+        ducts::inject,
+        ducts::flow,
+        ducts::report,
     ));
     schedule.initialize(&mut world).expect("schedule builds");
 }
@@ -1268,6 +1284,118 @@ fn console_action(
         .drain()
         .last()
         .map(|reply| reply.message.0)
+}
+
+#[test]
+fn terminal_audio_requires_a_valid_reachable_session_and_does_not_replay_on_refresh() {
+    use crate::audio::{EmitWorldSfx, Sfx};
+    let (mut app, target, player) = console_app(AiProgress::default());
+    app.add_message::<EmitWorldSfx>();
+    let position = app.world().get::<Transform>(target).unwrap().translation;
+    let session = open_session(&mut app, target, ClientId::Server);
+    assert!(app.world().resource::<Messages<EmitWorldSfx>>().is_empty());
+    console_action(
+        &mut app,
+        target,
+        ClientId::Server,
+        session,
+        AiConsoleChoice::Role,
+    )
+    .unwrap();
+    let sounds: Vec<_> = app
+        .world_mut()
+        .resource_mut::<Messages<EmitWorldSfx>>()
+        .drain()
+        .collect();
+    assert_eq!(sounds, [EmitWorldSfx::new(Sfx::TerminalPrompt, position)]);
+    app.update();
+    assert!(app.world().resource::<Messages<EmitWorldSfx>>().is_empty());
+    assert!(console_action(
+        &mut app,
+        target,
+        ClientId::Server,
+        session + 1,
+        AiConsoleChoice::Role
+    )
+    .is_none());
+    assert!(app.world().resource::<Messages<EmitWorldSfx>>().is_empty());
+    app.world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation += Vec3::X * 10.0;
+    assert!(console_action(
+        &mut app,
+        target,
+        ClientId::Server,
+        session,
+        AiConsoleChoice::Role
+    )
+    .is_none());
+    assert!(app.world().resource::<Messages<EmitWorldSfx>>().is_empty());
+}
+
+#[test]
+fn terminal_purge_audio_distinguishes_denial_processing_and_success() {
+    use crate::audio::{EmitWorldSfx, Sfx};
+    let (mut app, target, _) = console_app(AiProgress {
+        campaign: Some(ai_campaign().sole().id),
+        phase: AiPhase::Rogue,
+        ..default()
+    });
+    app.add_message::<EmitWorldSfx>();
+    let session = open_session(&mut app, target, ClientId::Server);
+    let take = |app: &mut App| -> Vec<Sfx> {
+        app.world_mut()
+            .resource_mut::<Messages<EmitWorldSfx>>()
+            .drain()
+            .map(|cue| cue.sound)
+            .collect()
+    };
+    console_action(
+        &mut app,
+        target,
+        ClientId::Server,
+        session,
+        AiConsoleChoice::BeginPurge,
+    )
+    .unwrap();
+    assert_eq!(take(&mut app), [Sfx::TerminalDeny]);
+    assert_eq!(app.world().resource::<AiProgress>().phase, AiPhase::Rogue);
+    app.world_mut().resource_mut::<AiProgress>().access = Access::Forced;
+    console_action(
+        &mut app,
+        target,
+        ClientId::Server,
+        session,
+        AiConsoleChoice::BeginPurge,
+    )
+    .unwrap();
+    assert_eq!(take(&mut app), [Sfx::TerminalProcessing]);
+    assert_eq!(app.world().resource::<AiProgress>().phase, AiPhase::Purge);
+    console_action(
+        &mut app,
+        target,
+        ClientId::Server,
+        session,
+        AiConsoleChoice::HoldPurge,
+    )
+    .unwrap();
+    assert_eq!(
+        take(&mut app),
+        [Sfx::TerminalConfirm],
+        "holding again does not restart processing"
+    );
+    app.world_mut().resource_mut::<AiProgress>().purge.counter = Countermeasure::Choice;
+    console_action(
+        &mut app,
+        target,
+        ClientId::Server,
+        session,
+        AiConsoleChoice::Restore,
+    )
+    .unwrap();
+    assert_eq!(take(&mut app), [Sfx::TerminalSuccess]);
+    assert!(app.world().resource::<AiProgress>().isolated);
 }
 
 #[test]
@@ -2077,4 +2205,430 @@ fn forced_access_and_isolation_react_only_to_successful_actions() {
             .count(),
         1
     );
+}
+
+// ---------------------------------------------------------------------------
+// Maintenance air ducts
+// ---------------------------------------------------------------------------
+
+const MEDICAL_VENT: &str = "ai.vent.medical";
+
+/// A host running the duct systems, with a chemist standing at the Medical
+/// duct holding an empty beaker, and nobody else about.
+fn duct_app() -> (App, Entity, Entity, Entity) {
+    use crate::containers::{CarrySlot, Container, ContainerKind, Hand, InventorySlot};
+    let mut app = phase_app(AiProgress::default());
+    app.insert_resource(chem())
+        .insert_resource(crate::lab::tb_map::authored_walkable_areas())
+        .init_resource::<crate::antagonist::SecuritySuspicion>()
+        .init_resource::<crate::utility_ai::DepartmentSupplies>()
+        .add_message::<FromClient<crate::interaction::InteractRequested>>()
+        .add_message::<FromClient<crate::body::ApplyHeldRequested>>()
+        .add_systems(
+            Update,
+            (
+                ducts::toggle,
+                ducts::sync,
+                ducts::inject,
+                ducts::flow,
+                ducts::report,
+            )
+                .chain(),
+        );
+    app.update();
+    let valve = duct_valve(&mut app, MEDICAL_VENT);
+    let at = map_spots().get("duct.medical").unwrap();
+    let player = app
+        .world_mut()
+        .spawn((
+            Chemist {
+                client: ClientId::Server,
+            },
+            Body::default(),
+            Transform::from_translation(at.translation + facing(at)),
+        ))
+        .id();
+    let beaker = app
+        .world_mut()
+        .spawn((
+            Container::new(ContainerKind::Beaker),
+            InventorySlot {
+                owner: player,
+                slot: CarrySlot::Hand(Hand::Right),
+            },
+        ))
+        .id();
+    (app, valve, player, beaker)
+}
+
+fn duct_valve(app: &mut App, vent: &str) -> Entity {
+    let world = app.world_mut();
+    world
+        .query::<(Entity, &DuctValve)>()
+        .iter(world)
+        .find(|(_, valve)| valve.vent == vent)
+        .map(|(entity, _)| entity)
+        .unwrap_or_else(|| panic!("no duct valve for {vent}"))
+}
+
+fn fill_beaker(app: &mut App, beaker: Entity, reagent: &str, units: i32) {
+    let id = chem().reagents.id_of(reagent).unwrap();
+    let mut container = app
+        .world_mut()
+        .get_mut::<crate::containers::Container>(beaker)
+        .unwrap();
+    assert_eq!(
+        container.solution.add(id, chem_sim::Units::whole(units)),
+        chem_sim::Units::ZERO
+    );
+}
+
+fn beaker_volume(app: &App, beaker: Entity) -> f32 {
+    app.world()
+        .get::<crate::containers::Container>(beaker)
+        .unwrap()
+        .solution
+        .total_volume()
+        .as_f32()
+}
+
+fn pour_into(app: &mut App, valve: Entity) {
+    app.world_mut().write_message(FromClient {
+        client_id: ClientId::Server,
+        message: crate::body::ApplyHeldRequested {
+            aim: None,
+            spray_payload: None,
+            target: Some(valve),
+            hand: crate::containers::Hand::Right,
+            point: None,
+        },
+    });
+    app.update();
+}
+
+fn turn_valve(app: &mut App, valve: Entity) {
+    app.world_mut().write_message(FromClient {
+        client_id: ClientId::Server,
+        message: crate::interaction::InteractRequested { target: valve },
+    });
+    app.update();
+}
+
+/// Frame-sized steps: the duct's timer clamps a long frame, like `advance`.
+fn run_for(app: &mut App, seconds: f32) {
+    for _ in 0..(seconds / 0.25).ceil() as usize {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(250));
+        app.update();
+    }
+}
+
+/// Every smoke cloud: where, how much, and who it is blamed on.
+fn smoke(app: &mut App) -> Vec<(Vec3, f32, Option<Entity>)> {
+    let world = app.world_mut();
+    world
+        .query::<(
+            &Transform,
+            &crate::hazards::SmokePayload,
+            &crate::hazards::SmokeOwner,
+        )>()
+        .iter(world)
+        .map(|(at, payload, owner)| (at.translation, payload.0.total_volume().as_f32(), owner.0))
+        .collect()
+}
+
+fn lines_containing(app: &App, text: &str) -> usize {
+    app.world()
+        .resource::<RadioLog>()
+        .entries
+        .iter()
+        .filter(|line| line.text.contains(text))
+        .count()
+}
+
+#[test]
+fn every_air_net_vent_has_one_duct_valve_on_a_maintenance_wall() {
+    let script = script();
+    let spots = map_spots();
+    let solids = crate::lab::tb_map::authored_solid_colliders();
+    let areas = crate::lab::tb_map::authored_walkable_areas();
+    let inside = |point: Vec3| {
+        solids.iter().any(|(center, half)| {
+            (point.x - center.x).abs() <= half.x
+                && (point.z - center.z).abs() <= half.z
+                && (point.y - center.y).abs() <= half.y
+        })
+    };
+    let air_net: Vec<&str> = script
+        .fixtures
+        .iter()
+        .filter(|fixture| fixture.parent == AIR_HUB)
+        .map(|fixture| fixture.id.as_str())
+        .collect();
+    assert_eq!(air_net.len(), 6, "one vent per department on the air net");
+    let valves = spots.with_prefix("duct.");
+    assert_eq!(valves.len(), air_net.len(), "one valve per air-net vent");
+    for (id, at) in valves {
+        let vent = format!("{VENTS}{}", id.strip_prefix("duct.").unwrap());
+        assert!(
+            air_net.contains(&vent.as_str()),
+            "{id} names no air-net vent"
+        );
+        let front = facing(at);
+        assert!(
+            inside(at.translation - front * 0.15),
+            "{id} has no wall behind it"
+        );
+        let ahead = at.translation + front * 0.5;
+        assert!(!inside(ahead), "{id} faces into a wall");
+        let room = areas.room_at(ahead);
+        assert!(
+            room.is_some_and(|room| room.contains("Maintenance")),
+            "{id} opens onto {room:?}, not maintenance"
+        );
+    }
+}
+
+#[test]
+fn a_poured_dose_comes_out_of_its_own_vent_after_the_run() {
+    let (mut app, valve, _, beaker) = duct_app();
+    fill_beaker(&mut app, beaker, "water", 20);
+    pour_into(&mut app, valve);
+    let dose = crate::containers::ContainerKind::Beaker
+        .application_dose()
+        .as_f32();
+    assert!((beaker_volume(&app, beaker) - (20.0 - dose)).abs() < 0.01);
+    // The public view catches up on the next frame.
+    app.update();
+    assert!(app.world().get::<DuctValve>(valve).unwrap().flowing);
+    run_for(&mut app, ducts::TRAVEL_SECONDS - 0.5);
+    assert!(smoke(&mut app).is_empty(), "still running down the duct");
+    run_for(&mut app, 1.0);
+    let clouds = smoke(&mut app);
+    assert_eq!(clouds.len(), 1);
+    let (at, volume, owner) = clouds[0];
+    assert!((volume - dose).abs() < 0.01, "{volume}u came out");
+    assert_eq!(owner, None, "nobody saw the pour");
+    let spots = map_spots();
+    let vent = spots.get(MEDICAL_VENT).unwrap();
+    assert!(
+        at.distance(vent.translation) < 5.0,
+        "{at} is not at the vent"
+    );
+    assert!(
+        (at - vent.translation).dot(facing(vent)) > 1.0,
+        "the cloud must sit in the room, not behind the vent's wall"
+    );
+    assert!(at.distance(spots.get("ai.vent.security").unwrap().translation) > 20.0);
+    assert!(!app.world().get::<DuctValve>(valve).unwrap().flowing);
+}
+
+#[test]
+fn vent_smoke_is_reported_once_by_crew_who_can_see_it() {
+    let (mut app, valve, _, beaker) = duct_app();
+    fill_beaker(&mut app, beaker, "water", 10);
+    pour_into(&mut app, valve);
+    run_for(&mut app, ducts::TRAVEL_SECONDS + 0.5);
+    run_for(&mut app, 1.0);
+    assert_eq!(
+        lines_containing(&app, "coughed out"),
+        0,
+        "nobody is in Medical to see it"
+    );
+    let cloud = smoke(&mut app)[0].0;
+    app.world_mut().spawn((
+        CrewMember {
+            name: "Dr. Vance".into(),
+            role: "Medical".into(),
+        },
+        Transform::from_translation(Vec3::new(cloud.x, crate::crew::BODY_OFFSET, cloud.z + 2.0)),
+        Body::default(),
+    ));
+    run_for(&mut app, 1.0);
+    run_for(&mut app, 2.0);
+    assert_eq!(lines_containing(&app, "coughed out"), 1);
+    assert_eq!(lines_containing(&app, "in Medical"), 1);
+}
+
+#[test]
+fn a_shut_duct_refuses_a_pour_and_an_open_one_takes_it() {
+    let (mut app, valve, _, beaker) = duct_app();
+    fill_beaker(&mut app, beaker, "water", 20);
+    turn_valve(&mut app, valve);
+    assert!(app
+        .world()
+        .resource::<AiStation>()
+        .closed_ducts
+        .contains(&MEDICAL_VENT.to_string()));
+    assert!(!app.world().get::<DuctValve>(valve).unwrap().open);
+    pour_into(&mut app, valve);
+    assert_eq!(beaker_volume(&app, beaker), 20.0, "nothing goes in");
+    run_for(&mut app, ducts::TRAVEL_SECONDS + 0.5);
+    assert!(smoke(&mut app).is_empty());
+    turn_valve(&mut app, valve);
+    assert!(app.world().get::<DuctValve>(valve).unwrap().open);
+    pour_into(&mut app, valve);
+    assert_eq!(beaker_volume(&app, beaker), 10.0, "control: open takes it");
+}
+
+#[test]
+fn only_a_witnessed_pour_is_blamed_and_only_a_harmful_one_is_suspicious() {
+    for (reagent, watched, suspicious) in [
+        ("cyanide", true, true),
+        ("cyanide", false, false),
+        ("water", true, false),
+    ] {
+        let (mut app, valve, player, beaker) = duct_app();
+        if watched {
+            let at = app.world().get::<Transform>(player).unwrap().translation;
+            app.world_mut().spawn((
+                CrewMember {
+                    name: "Mechanic Torres".into(),
+                    role: "Engineering".into(),
+                },
+                Transform::from_translation(Vec3::new(
+                    at.x,
+                    -3.6 + crate::crew::BODY_OFFSET,
+                    at.z + 4.0,
+                )),
+                Body::default(),
+            ));
+        }
+        fill_beaker(&mut app, beaker, reagent, 10);
+        pour_into(&mut app, valve);
+        run_for(&mut app, ducts::TRAVEL_SECONDS + 0.5);
+        let clouds = smoke(&mut app);
+        let case = format!("{reagent}, watched: {watched}");
+        assert_eq!(clouds.len(), 1, "{case}");
+        assert_eq!(
+            clouds[0].2,
+            watched.then_some(player),
+            "{case}: only a witness can say who poured it"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<crate::antagonist::SecuritySuspicion>()
+                .level(),
+            if suspicious {
+                ducts::WITNESSED_SUSPICION
+            } else {
+                0
+            },
+            "{case}"
+        );
+        assert_eq!(
+            lines_containing(&app, "into an air duct"),
+            usize::from(suspicious),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn shutting_a_duct_stales_only_its_department_until_it_reopens() {
+    use crate::orders::Department;
+    let (mut app, valve, _, _) = duct_app();
+    turn_valve(&mut app, valve);
+    let supplies = app
+        .world()
+        .resource::<crate::utility_ai::DepartmentSupplies>();
+    assert!(supplies.pace_scale(Department::Medical) > 1.0);
+    assert!(supplies.risk_scale(Department::Medical) > 1.0);
+    assert_eq!(supplies.pace_scale(Department::Botany), 1.0);
+    turn_valve(&mut app, valve);
+    let supplies = app
+        .world()
+        .resource::<crate::utility_ai::DepartmentSupplies>();
+    assert_eq!(supplies.pace_scale(Department::Medical), 1.0);
+    assert_eq!(supplies.risk_scale(Department::Medical), 1.0);
+}
+
+#[test]
+fn the_ai_never_seizes_a_vent_behind_a_shut_duct() {
+    let script = script();
+    let spots = map_spots();
+    let closed = vec![MEDICAL_VENT.to_string()];
+    let mut progress = rogue_progress(&ai_campaign());
+    progress.fixtures.push(RogueFixture::seized(AIR_HUB, 0));
+    assert!(
+        network::eligible(&progress, &script, &[]).contains(&MEDICAL_VENT),
+        "control: behind an open duct it is fair game"
+    );
+    let eligible = network::eligible(&progress, &script, &closed);
+    assert!(!eligible.contains(&MEDICAL_VENT));
+    assert!(eligible.contains(&"ai.vent.security"));
+    let mut rng = rand::rngs::StdRng::seed_from_u64(5);
+    network::seize(
+        &mut progress,
+        &spots,
+        &script,
+        &closed,
+        script.max_seized,
+        &mut rng,
+    );
+    assert!(progress
+        .fixtures
+        .iter()
+        .all(|fixture| fixture.spot != MEDICAL_VENT));
+}
+
+#[test]
+fn a_shut_duct_holds_a_vent_and_reopening_hands_it_back_while_the_hub_lives() {
+    let script = script();
+    let mut progress = rogue_progress(&ai_campaign());
+    for spot in [AIR_HUB, MEDICAL_VENT, "ai.vent.cargo"] {
+        progress.fixtures.push(RogueFixture::seized(spot, 0));
+    }
+    assert!(!network::set_duct(
+        &mut progress,
+        &script,
+        MEDICAL_VENT,
+        false
+    ));
+    assert!(!progress.live(MEDICAL_VENT), "shut: the vent goes dark");
+    assert!(progress.live("ai.vent.cargo"), "other ducts are untouched");
+    assert!(network::set_duct(
+        &mut progress,
+        &script,
+        MEDICAL_VENT,
+        true
+    ));
+    assert!(progress.live(MEDICAL_VENT), "reopened: the AI has it back");
+    assert_eq!(
+        progress.fixture(MEDICAL_VENT).unwrap().attack,
+        AttackPhase::Cooldown { left: 8.0 }
+    );
+
+    // The vent's own handle still works while only its duct cuts it off.
+    network::set_duct(&mut progress, &script, MEDICAL_VENT, false);
+    assert!(network::isolate(&mut progress, &script, MEDICAL_VENT));
+    assert!(
+        !network::set_duct(&mut progress, &script, MEDICAL_VENT, true),
+        "a pulled handle stays pulled"
+    );
+    assert!(progress.fixture(MEDICAL_VENT).unwrap().isolated);
+
+    // With the air handler isolated, reopening relinks nothing.
+    network::set_duct(&mut progress, &script, "ai.vent.cargo", false);
+    assert!(network::isolate(&mut progress, &script, AIR_HUB));
+    assert!(!network::set_duct(
+        &mut progress,
+        &script,
+        "ai.vent.cargo",
+        true
+    ));
+    assert!(!progress.live("ai.vent.cargo"));
+}
+
+#[test]
+fn saves_without_ducts_load_with_every_duct_open() {
+    let old: AiStation = ron::from_str("(trust: 0.4)").unwrap();
+    assert!(old.closed_ducts.is_empty());
+    let station = AiStation {
+        closed_ducts: vec![MEDICAL_VENT.into()],
+        ..default()
+    };
+    let back: AiStation = ron::from_str(&ron::to_string(&station).unwrap()).unwrap();
+    assert_eq!(back, station);
 }

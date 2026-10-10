@@ -411,7 +411,7 @@ pub(crate) fn handle_apply_held(
                 })
                 .unwrap_or(*actor_transform.forward());
             if let Ok(mut source) = containers.get_mut(held_entity) {
-                crate::spray::launch(
+                if let Some(origin) = crate::spray::launch(
                     &mut commands,
                     &db,
                     player,
@@ -421,7 +421,9 @@ pub(crate) fn handle_apply_held(
                     actor_transform,
                     direction,
                     &mut source,
-                );
+                ) {
+                    emit_world_sfx(&mut sounds, Sfx::VentBlast, origin);
+                }
             }
             continue;
         }
@@ -719,11 +721,15 @@ pub(crate) fn handle_apply_held(
                 };
                 source.mutate(&db, |solution| solution.split(space)).0
             };
+            if drawn.is_empty() {
+                continue;
+            }
             if let Ok(mut syringe) = containers.get_mut(held_entity) {
                 syringe.mutate(&db, |solution| {
                     let drawn_volume = drawn.total_volume();
                     let _ = drawn.transfer_to(solution, drawn_volume);
                 });
+                emit_world_sfx(&mut sounds, Sfx::SyringeDraw, actor_position);
             }
             continue;
         }
@@ -875,7 +881,7 @@ fn handle_consume(
                 .get(player)
                 .map(|transform| transform.translation + transform.forward() * 0.8)
                 .unwrap_or(Vec3::ZERO);
-            if crate::hazards::spawn_projected_smoke(&mut commands, payload, player, position)
+            if crate::hazards::spawn_projected_smoke(&mut commands, payload, Some(player), position)
                 .is_some()
             {
                 emit_world_sfx(&mut sounds, Sfx::HazardSmoke, position);
@@ -886,7 +892,9 @@ fn handle_consume(
         // hand goes into the empty chamber, and the shot gives it back.
         if container.kind == ContainerKind::SyringeGun {
             if container.solution.is_empty() {
-                if let Some(ammo) = crate::containers::item_in_hand(player, request.hand.other(), &held) {
+                if let Some(ammo) =
+                    crate::containers::item_in_hand(player, request.hand.other(), &held)
+                {
                     let loaded = containers
                         .get_mut(ammo)
                         .ok()
@@ -899,6 +907,9 @@ fn handle_consume(
                                 let volume = dose.total_volume();
                                 let _ = dose.transfer_to(solution, volume);
                             });
+                            if let Ok(at) = transforms.get(player) {
+                                emit_world_sfx(&mut sounds, Sfx::SyringeDraw, at.translation);
+                            }
                         }
                     }
                 }
@@ -942,7 +953,15 @@ fn handle_consume(
             overdose: assessment.overdose,
         });
         if let Ok(transform) = transforms.get(player) {
-            emit_world_sfx(&mut sounds, Sfx::Drink, transform.translation);
+            emit_world_sfx(
+                &mut sounds,
+                if matches!(route, Route::Patched) {
+                    Sfx::PatchApply
+                } else {
+                    Sfx::Drink
+                },
+                transform.translation,
+            );
         }
 
         // An empty pill is a wrapper. Nothing else despawns on use, because a
@@ -1686,6 +1705,22 @@ mod tests {
             Units::whole(25),
             "and the rest stays in the beaker"
         );
+        let sounds: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<EmitWorldSfx>>()
+            .drain()
+            .collect();
+        assert_eq!(sounds.len(), 1);
+        assert_eq!(sounds[0].sound, Sfx::SyringeDraw);
+        apply(&mut app, Some(beaker));
+        assert!(
+            app.world_mut()
+                .resource_mut::<Messages<EmitWorldSfx>>()
+                .drain()
+                .next()
+                .is_none(),
+            "a full syringe cannot draw or make a draw sound"
+        );
     }
 
     #[test]
@@ -1714,6 +1749,35 @@ mod tests {
         apply(&mut app, Some(beaker));
 
         assert!(contents_of(&app, syringe).is_empty());
+        assert!(app
+            .world_mut()
+            .resource_mut::<Messages<EmitWorldSfx>>()
+            .drain()
+            .next()
+            .is_none());
+    }
+
+    #[test]
+    fn applying_a_patch_uses_bandage_audio_and_only_after_receiving_a_dose() {
+        let mut app = test_app();
+        let (player, patch) = chemist_holding(&mut app, ContainerKind::Patch, "kelotane", 5);
+        consume(&mut app);
+        assert!(app.world().get_entity(patch).is_err());
+        assert!(!blood_of(&app, player).blood.is_empty());
+        let sounds: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<EmitWorldSfx>>()
+            .drain()
+            .collect();
+        assert_eq!(sounds.len(), 1);
+        assert_eq!(sounds[0].sound, Sfx::PatchApply);
+        consume(&mut app);
+        assert!(app
+            .world_mut()
+            .resource_mut::<Messages<EmitWorldSfx>>()
+            .drain()
+            .next()
+            .is_none());
     }
 
     #[test]
@@ -2347,7 +2411,10 @@ mod tests {
             ))
             .id();
         consume(&mut app);
-        assert!(app.world().get_entity(ammo).is_err(), "the syringe is spent");
+        assert!(
+            app.world().get_entity(ammo).is_err(),
+            "the syringe is spent"
+        );
         assert_eq!(contents_of(&app, gun).total_volume(), Units::whole(10));
 
         let target = app
@@ -2361,7 +2428,10 @@ mod tests {
         apply(&mut app, Some(target));
 
         assert!(contents_of(&app, gun).is_empty());
-        assert!(blood_of(&app, target).blood.volume_of(dylovene).is_positive());
+        assert!(blood_of(&app, target)
+            .blood
+            .volume_of(dylovene)
+            .is_positive());
         let landed = app
             .world_mut()
             .query::<(&Container, &Transform, Option<&InventorySlot>)>()

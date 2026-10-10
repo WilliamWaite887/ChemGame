@@ -13,11 +13,16 @@
 //! way out is a staged purge at the core's console, each stage answered with
 //! chemistry (`purge`). Its arc state belongs to the campaign; the fixtures
 //! are rebuilt from map spots after a load.
+//!
+//! Each department vent's air duct has a valve down in maintenance (`ducts`):
+//! pour into it to vent a dose into that department, or shut it to take the
+//! vent off the air net.
 
 mod attacks;
 mod console;
 pub(crate) mod console_ui;
 mod dialogue;
+mod ducts;
 mod network;
 #[cfg(debug_assertions)]
 mod playtest;
@@ -32,12 +37,14 @@ mod witness;
 pub use console::{
     AiConsoleAction, AiConsoleChoice, AiConsoleClosed, AiConsoleOpened, AiConsoleUpdated,
 };
-pub(crate) use console_ui::visible_terminal;
+pub(crate) use console_ui::{visible_terminal, TerminalButton};
+pub use ducts::DuctValve;
 pub use station::{AiEnding, AiStation};
 pub use witness::AiLead;
 
 use presentation::{
-    animate_warnings, dress_devices, dress_warnings, prepare_visuals, refresh_devices,
+    animate_warnings, dress_devices, dress_ducts, dress_warnings, prepare_visuals, refresh_devices,
+    refresh_ducts,
 };
 #[cfg(test)]
 use presentation::{cover_transform, handle_transform};
@@ -132,6 +139,27 @@ impl Plugin for RogueAiPlugin {
                 .after(purge::tick)
                 .after(console::act),
         )
+        // The maintenance duct valves. Not gated on the arc: pouring into a
+        // duct works in every career.
+        .add_systems(
+            Update,
+            (
+                ducts::toggle,
+                ducts::sync,
+                ducts::inject,
+                ducts::flow,
+                ducts::report,
+            )
+                .chain()
+                .run_if(crate::net::is_authority)
+                .run_if(resource_exists::<MapReady>)
+                .run_if(resource_exists::<Script>)
+                .run_if(in_state(crate::AppState::Playing))
+                .run_if(crate::session::career_session)
+                .after(crate::threat::PromoteScripts)
+                .after(initialize)
+                .before(advance),
+        )
         .add_systems(
             Update,
             (
@@ -139,6 +167,8 @@ impl Plugin for RogueAiPlugin {
                 refresh_devices,
                 dress_warnings,
                 animate_warnings,
+                dress_ducts,
+                refresh_ducts,
             )
                 .chain()
                 .run_if(in_state(crate::AppState::Playing)),
@@ -694,6 +724,10 @@ pub struct WitnessLines {
     pub air_hub: String,
     pub camera_hub: String,
     pub core: String,
+    /// Crew who see a maintenance duct's dose come out of their vent.
+    pub duct_smoke: String,
+    /// Crew who see a chemist pour something harmful into a duct.
+    pub duct_tamper: String,
 }
 
 impl AiScript {
@@ -960,13 +994,27 @@ fn advance(
                 // The turn. Silent: someone has to notice.
                 progress.phase = AiPhase::Rogue;
                 let initial = script.initial_at(station.trust, progress.fed);
-                network::seize(&mut progress, &spots, &script, initial, &mut rand::rng());
+                network::seize(
+                    &mut progress,
+                    &spots,
+                    &script,
+                    &station.closed_ducts,
+                    initial,
+                    &mut rand::rng(),
+                );
             }
         }
         AiPhase::Rogue | AiPhase::Purge => {
             let chemists = chemists.iter().count().max(1);
             let wanted = network::wanted(&progress, &script, chemists);
-            network::seize(&mut progress, &spots, &script, wanted, &mut rand::rng());
+            network::seize(
+                &mut progress,
+                &spots,
+                &script,
+                &station.closed_ducts,
+                wanted,
+                &mut rand::rng(),
+            );
             for ceasefire in &mut progress.ceasefires {
                 ceasefire.left -= dt;
             }

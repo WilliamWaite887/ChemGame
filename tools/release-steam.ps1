@@ -115,6 +115,7 @@ try {
     $Support = Join-Path $Source 'tools/release_support.py'
     $Snapshot = Get-Content -LiteralPath (Join-Path $RunRoot 'snapshot.json') -Raw | ConvertFrom-Json
     Set-Location $Source
+    Invoke-Checked $Python $Support verify-audio $Source
     $StageFlags = @()
     if ($SkipTests) { $StageFlags += '--skip-tests' }
     if ($WithLinux) {

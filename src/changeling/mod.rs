@@ -742,6 +742,7 @@ fn apply_chemistry(
     inventory: Query<(Entity, &InventorySlot)>,
     mut containers: Query<&mut Container>,
     mut radio: ResMut<RadioLog>,
+    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     let (Some(script), Some(db), Some(op)) = (script, db, state.0.as_mut()) else {
         requests.clear();
@@ -800,8 +801,14 @@ fn apply_chemistry(
             continue;
         }
         let line = if chill_in(&dose, &db) >= script.chill_units && op.chill(script) {
+            if let Some(sounds) = &mut sounds {
+                sounds.write(EmitWorldSfx::new(Sfx::TissueCrack, at.translation));
+            }
             "The seam stiffens and goes grey with cold."
         } else {
+            if let Some(sounds) = &mut sounds {
+                sounds.write(EmitWorldSfx::new(Sfx::Splash, at.translation));
+            }
             "It twitches away from the splash and keeps pulsing."
         };
         radio.push(RadioEntry::new(RadioChannel::Lab, line).silent());
@@ -812,8 +819,9 @@ fn receive_strikes(
     mut hits: MessageReader<TissueHit>,
     script: Option<Res<Script>>,
     mut state: ResMut<ChangelingState>,
-    tissue: Query<&ChangelingTissue>,
+    tissue: Query<(&ChangelingTissue, Option<&Transform>)>,
     mut radio: ResMut<RadioLog>,
+    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     let (Some(script), Some(op)) = (script, state.0.as_mut()) else {
         hits.clear();
@@ -822,21 +830,24 @@ fn receive_strikes(
     for hit in hits.read() {
         if tissue
             .get(hit.target)
-            .is_ok_and(|knot| knot.campaign != op.campaign.0)
+            .is_ok_and(|(knot, _)| knot.campaign != op.campaign.0)
         {
             continue;
         }
-        let line = if op.strike(&script.0) {
+        let (line, sound) = if op.strike(&script.0) {
             if op.ruptured(&script.0) {
-                "The stiff knot splits wide open."
+                ("The stiff knot splits wide open.", Sfx::TissueBurst)
             } else {
-                "It cracks under the blow."
+                ("It cracks under the blow.", Sfx::TissueCrack)
             }
         } else if op.ruptured(&script.0) {
             continue;
         } else {
-            "The knot flexes and throws off the blow."
+            ("The knot flexes and throws off the blow.", Sfx::TissueHit)
         };
+        if let (Some(sounds), Ok((_, Some(at)))) = (&mut sounds, tissue.get(hit.target)) {
+            sounds.write(EmitWorldSfx::new(sound, at.translation));
+        }
         radio.push(RadioEntry::new(RadioChannel::Lab, line).silent());
     }
 }
@@ -1366,6 +1377,9 @@ fn drive_operation(
         }
         op.reveal_left = None;
         op.revealed = true;
+        if let Some(sounds) = &mut sounds {
+            sounds.write(EmitWorldSfx::new(Sfx::ChangelingReveal, at));
+        }
         // Found out: it makes for the dock.
         op.phase = Phase::Escaping;
     }

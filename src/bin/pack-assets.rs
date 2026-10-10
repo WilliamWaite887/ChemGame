@@ -170,6 +170,7 @@ fn run() -> Result<(), String> {
             "CREDITS.md does not declare the public audio count ({count_marker})"
         ));
     }
+    check_audio_credits(&credits, &manifest.required_public_files)?;
 
     fs::create_dir_all(&output)
         .map_err(|error| format!("could not create {}: {error}", output.display()))?;
@@ -396,15 +397,44 @@ fn path_to_forward_slashes(path: &Path) -> Result<String, String> {
         .ok_or_else(|| format!("path is not valid UTF-8: {}", path.display()))
 }
 
+fn check_audio_credits(credits: &str, required: &[String]) -> Result<(), String> {
+    for path in required {
+        let name = path
+            .strip_prefix("sounds/")
+            .ok_or_else(|| format!("public audio is outside sounds/: {path}"))?;
+        if !credits
+            .lines()
+            .any(|row| row.starts_with('|') && row.contains(&format!("`{name}`")))
+        {
+            return Err(format!(
+                "CREDITS.md is missing a required audio credit row: {name}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn cult_required_audio_stays_public_and_protected_requirements_stay_packed() {
+    fn required_audio_stays_public_and_protected_requirements_stay_packed() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
         let manifest: Manifest = ron::from_str(include_str!("../../release/assets.ron")).unwrap();
-        assert_eq!(manifest.required_public_files.len(), 6);
+        let provenance: serde_json::Value =
+            serde_json::from_str(include_str!("../../tools/fulp_audio_sources.json")).unwrap();
+        for record in provenance["files"].as_array().unwrap() {
+            assert!(manifest
+                .required_public_files
+                .iter()
+                .any(|path| path == record["file"].as_str().unwrap()));
+        }
+        assert!(check_audio_credits(
+            include_str!("../../CREDITS.md"),
+            &manifest.required_public_files
+        )
+        .is_ok());
         let mut classification = HashMap::new();
         for path in &manifest.required_public_files {
             classification.insert(path.clone(), "public".into());
@@ -440,5 +470,18 @@ mod tests {
                 .unwrap_err()
                 .contains("missing")
         );
+    }
+
+    #[test]
+    fn audio_credit_gate_requires_a_row_even_when_total_count_is_correct() {
+        let required = vec!["sounds/sound_test.ogg".into()];
+        assert!(check_audio_credits("110 `.ogg` files", &required)
+            .unwrap_err()
+            .contains("credit row"));
+        assert!(check_audio_credits(
+            "110 `.ogg` files\n| `sound_test.ogg` | CC BY-SA 3.0 |",
+            &required
+        )
+        .is_ok());
     }
 }

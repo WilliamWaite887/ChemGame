@@ -32,6 +32,7 @@ export CHEMGAME_ASSET_KEY
 [[ $CHEMGAME_ASSET_KEY =~ ^[0-9a-fA-F]{64}$ ]] || { echo 'Missing release asset key' >&2; exit 1; }
 cd /release/source
 python3 tools/release_support.py verify-snapshot /release/source
+python3 tools/release_support.py verify-audio /release/source
 if [[ ${3:-false} != true ]]; then
     cargo test --workspace --locked
 fi

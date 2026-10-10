@@ -68,12 +68,12 @@ pub(crate) fn launch(
     at: &Transform,
     direction: Vec3,
     source: &mut Container,
-) {
+) -> Option<Vec3> {
     if !direction.is_finite() || direction.length_squared() < 0.0001 {
-        return;
+        return None;
     }
     let Some(direction) = direction.try_normalize() else {
-        return;
+        return None;
     };
     let kind = source.kind;
     // A dart carries its whole chamber; every other tool a measured dose.
@@ -85,7 +85,7 @@ pub(crate) fn launch(
         })
     });
     if solution.is_empty() {
-        return;
+        return None;
     }
     // The authority supplies the origin. The client supplies only a unit aim
     // direction, so it cannot shoot from the far side of a wall.
@@ -130,6 +130,7 @@ pub(crate) fn launch(
             target: origin + direction * kind.reach(),
         },
     );
+    Some(origin)
 }
 
 /// A spent dart is an ordinary syringe again, lying where it came down, with

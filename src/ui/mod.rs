@@ -2337,11 +2337,7 @@ fn standing_board_body(
                         }
                         _ => draw_sign_controls(service, shift, stage),
                     }
-                    service.spawn(label(
-                        "Crew relationships: Social (Tab).",
-                        12.0,
-                        TEXT_DIM,
-                    ));
+                    service.spawn(label("Crew relationships: Social (Tab).", 12.0, TEXT_DIM));
                     for arc in arcs {
                         draw_arc_notice(service, arc);
                     }
@@ -3285,12 +3281,7 @@ fn draw_paycheck(panel: &mut ChildSpawnerCommands, shift: &Shift) {
 
 /// A shop button: the price, dead when the wallet can't cover it. The
 /// server refuses an unaffordable purchase regardless; this only says so.
-fn price_button(
-    caption: &str,
-    price: u32,
-    credits: u32,
-    action: PanelAction,
-) -> impl Bundle {
+fn price_button(caption: &str, price: u32, credits: u32, action: PanelAction) -> impl Bundle {
     styled_button(
         format!("{caption}  ¢{price}"),
         action,
@@ -3567,10 +3558,10 @@ fn draw_seller_section(
                 credits,
                 action.clone(),
             ))
-                .insert(TooltipSource::new(
-                    item_label.clone(),
-                    format!("{blurb} {seller_blurb}"),
-                ));
+            .insert(TooltipSource::new(
+                item_label.clone(),
+                format!("{blurb} {seller_blurb}"),
+            ));
         }
     });
 }
@@ -10545,7 +10536,7 @@ const RADIO_LOG_LINES: usize = 8;
 /// cursor nor the chemist's feet, so it can be read on the move - the moment it
 /// exists for is a line that scrolled past while you were across the station.
 #[derive(Resource, Default)]
-struct RadioLogOpen(bool);
+pub(crate) struct RadioLogOpen(pub(crate) bool);
 
 /// Keyed by the newest line drawn, so it redraws only when traffic lands.
 #[derive(Component)]
@@ -12268,7 +12259,10 @@ mod tests {
         }
         assert!(visible.contains("Dr. Vance"));
         assert!(visible.contains("Nurse Okonkwo"));
-        assert!(visible.contains("at the standing board"), "the shop moved to the board");
+        assert!(
+            visible.contains("at the standing board"),
+            "the shop moved to the board"
+        );
         assert!(visible.contains("Medical  0  Unproven"));
         assert!(visible.contains("ORDERS  /  3"));
         assert!(visible.contains("10u Kelotane"));

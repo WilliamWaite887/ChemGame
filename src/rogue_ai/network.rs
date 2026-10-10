@@ -20,12 +20,18 @@ pub(super) fn wanted(progress: &AiProgress, script: &AiScript, chemists: usize) 
     (progress.turned_with as usize + (elapsed / every.max(1.0)) as usize).min(script.max_seized)
 }
 
-/// Free fixtures the AI could take now: those whose parent it holds.
-pub(super) fn eligible<'a>(progress: &AiProgress, script: &'a AiScript) -> Vec<&'a str> {
+/// Free fixtures the AI could take now: those whose parent it holds. A vent
+/// behind a shut maintenance duct (`closed`) is off the air net entirely.
+pub(super) fn eligible<'a>(
+    progress: &AiProgress,
+    script: &'a AiScript,
+    closed: &[String],
+) -> Vec<&'a str> {
     script
         .fixtures
         .iter()
         .filter(|fixture| progress.fixture(&fixture.id).is_none())
+        .filter(|fixture| !closed.contains(&fixture.id))
         .filter(|fixture| {
             fixture.parent == CORE
                 || progress
@@ -43,6 +49,7 @@ pub(super) fn seize(
     progress: &mut AiProgress,
     spots: &CrisisSpots,
     script: &AiScript,
+    closed: &[String],
     wanted: usize,
     rng: &mut impl Rng,
 ) {
@@ -57,7 +64,7 @@ pub(super) fn seize(
             .or(progress.last_seen)
             .map(Vec3::from_array)
             .unwrap_or(core);
-        let mut options: Vec<(&str, f32)> = eligible(progress, script)
+        let mut options: Vec<(&str, f32)> = eligible(progress, script, closed)
             .into_iter()
             .filter_map(|id| {
                 spots
@@ -97,9 +104,31 @@ pub(super) fn descendants<'a>(script: &'a AiScript, spot: &str) -> Vec<&'a str> 
     found
 }
 
+/// Seconds a vent relinked through a reopened duct waits before it can fire,
+/// the same as a fresh seizure's.
+const RELINK_COOLDOWN: f32 = 8.0;
+
+/// Whether the AI can still reach `spot` from above: its parent is the core
+/// or a fixture the AI holds live.
+fn parent_live(progress: &AiProgress, script: &AiScript, spot: &str) -> bool {
+    script
+        .fixtures
+        .iter()
+        .find(|fixture| fixture.id == spot)
+        .is_some_and(|fixture| {
+            fixture.parent == CORE
+                || progress
+                    .fixture(&fixture.parent)
+                    .is_some_and(RogueFixture::live)
+        })
+}
+
 /// Pulls the handle on a seized fixture: it goes dark for good, and every
 /// seized fixture below it loses its link. Returns false if it was not live.
+/// A vent cut only by its shut duct still counts: its parent is live, and
+/// reopening the duct would hand it straight back.
 pub(super) fn isolate(progress: &mut AiProgress, script: &AiScript, spot: &str) -> bool {
+    let reachable = parent_live(progress, script, spot);
     let Some(fixture) = progress
         .fixtures
         .iter_mut()
@@ -107,7 +136,7 @@ pub(super) fn isolate(progress: &mut AiProgress, script: &AiScript, spot: &str) 
     else {
         return false;
     };
-    if !fixture.live() {
+    if fixture.isolated || (fixture.orphaned && !reachable) {
         return false;
     }
     fixture.isolated = true;
@@ -121,6 +150,41 @@ pub(super) fn isolate(progress: &mut AiProgress, script: &AiScript, spot: &str) 
             fixture.orphaned = true;
         }
     }
+    true
+}
+
+/// A shut maintenance duct takes its vent off the air net: a vent the AI
+/// holds goes dark with its handle still up. Reopening relinks it while its
+/// air handler is live, so a shut duct holds a vent rather than killing it;
+/// the handle stays the cure. Returns whether a held vent was relinked.
+pub(super) fn set_duct(
+    progress: &mut AiProgress,
+    script: &AiScript,
+    vent: &str,
+    open: bool,
+) -> bool {
+    let reachable = parent_live(progress, script, vent);
+    let Some(fixture) = progress
+        .fixtures
+        .iter_mut()
+        .find(|fixture| fixture.spot == vent)
+    else {
+        return false;
+    };
+    if fixture.isolated {
+        return false;
+    }
+    if !open {
+        fixture.orphaned = true;
+        return false;
+    }
+    if !fixture.orphaned || !reachable {
+        return false;
+    }
+    fixture.orphaned = false;
+    fixture.attack = AttackPhase::Cooldown {
+        left: RELINK_COOLDOWN,
+    };
     true
 }
 

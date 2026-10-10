@@ -341,6 +341,10 @@
         air_hub: "The air handler {where} is running a cycle nobody scheduled.",
         camera_hub: "Every feed on the camera bank {where} just switched over at once.",
         core: "The command core on the Bridge is running hot and not answering commands.",
+        // The maintenance air ducts (src/rogue_ai/ducts.rs). Not the AI's:
+        // these fire in every career, whoever poured.
+        duct_smoke: "The vent {where} just coughed out a cloud of something.",
+        duct_tamper: "Someone was pouring something into an air duct {where}.",
     ),
 
     // The board lead, once someone has reported it.

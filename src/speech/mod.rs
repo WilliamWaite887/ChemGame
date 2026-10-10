@@ -519,7 +519,12 @@ impl Predicament {
     fn urgent(self) -> bool {
         matches!(
             self,
-            Self::Attacking | Self::Fleeing | Self::Hurt | Self::Struck | Self::OnFire | Self::Choking
+            Self::Attacking
+                | Self::Fleeing
+                | Self::Hurt
+                | Self::Struck
+                | Self::OnFire
+                | Self::Choking
         )
     }
 
@@ -1120,18 +1125,8 @@ fn notice_arrivals(
     let mut rng = rand::rng();
 
     let now = time.elapsed_secs();
-    for (
-        entity,
-        member,
-        at,
-        cooldown,
-        errand,
-        ambient,
-        waiting,
-        activity,
-        witnessed,
-        needs,
-    ) in &mut crew
+    for (entity, member, at, cooldown, errand, ambient, waiting, activity, witnessed, needs) in
+        &mut crew
     {
         // The *room* is what makes this an arrival rather than "is nearby":
         // a body already standing in the room the chemist walked into has not
@@ -1550,9 +1545,8 @@ fn predicament_of(
 ) -> Option<Option<Predicament>> {
     use crate::combat::InterventionGrounds as Grounds;
     use chem_sim::StatusKind as S;
-    let felt = |kinds: &[S]| {
-        blood.is_some_and(|b| kinds.iter().any(|k| b.0.status(*k).intensity >= FELT))
-    };
+    let felt =
+        |kinds: &[S]| blood.is_some_and(|b| kinds.iter().any(|k| b.0.status(*k).intensity >= FELT));
     let silent = body.is_some_and(|b| b.0.collapsed)
         || blood.is_some_and(|b| {
             b.0.incapacitated() || b.0.knocked_down() || b.0.status(S::Muted).intensity > 0.0
@@ -1774,13 +1768,12 @@ pub(crate) fn collapse_line(
 /// knows to look up. The bubble alone cannot do that, and looking up is the
 /// entire point of the module.
 ///
-/// Reuses an already-credited one-shot rather than introducing an asset, the
-/// same way the radio channel-ident palette does (see `CREDITS.md`). A
-/// dedicated sample would be better and is worth doing before launch.
+/// The nearest audible speaker selects the species cue; simultaneous lines
+/// still produce one prompt to look up.
 fn announce_speech(
     mut spoken: MessageWriter<PlaySfx>,
     camera: Query<&GlobalTransform, With<PlayerCamera>>,
-    started: Query<&Transform, Changed<Speech>>,
+    started: Query<(&Transform, Option<&crate::crew::CrewAppearance>), Changed<Speech>>,
 ) {
     // Only for a line the player could actually be hearing. Without this the
     // cue was global: somebody talking in Botany ticked in your ear while you
@@ -1796,11 +1789,23 @@ fn announce_speech(
     let eye = camera.translation();
     // One cue however many people spoke this frame — two lines landing
     // together are still one thing to look up at.
-    if started
+    if let Some((_, appearance)) = started
         .iter()
-        .any(|at| eye.distance_squared(at.translation + Vec3::Y * HEAD_HEIGHT) <= EARSHOT * EARSHOT)
+        .filter(|(at, _)| {
+            eye.distance_squared(at.translation + Vec3::Y * HEAD_HEIGHT) <= EARSHOT * EARSHOT
+        })
+        .min_by(|(a, _), (b, _)| {
+            eye.distance_squared(a.translation)
+                .total_cmp(&eye.distance_squared(b.translation))
+        })
     {
-        spoken.write(PlaySfx(Sfx::Speak));
+        use crate::crew::appearance::CrewSpecies;
+        let sound = match appearance.map(|appearance| appearance.species) {
+            Some(CrewSpecies::Brine | CrewSpecies::Loop) => Sfx::SpeakWarble,
+            Some(CrewSpecies::Veil | CrewSpecies::Cairn) => Sfx::SpeakChitter,
+            _ => Sfx::Speak,
+        };
+        spoken.write(PlaySfx(sound));
     }
 }
 
@@ -2992,6 +2997,56 @@ mod tests {
             "a line spoken across the station rang in the player's ear with no \
              bubble anywhere to look at",
         );
+    }
+
+    #[test]
+    fn the_nearest_audible_speaker_uses_their_replicated_species_voice() {
+        use crate::crew::{appearance::CrewSpecies, CrewAppearance};
+        for (species, expected) in [
+            (CrewSpecies::HumanMasculine, Sfx::Speak),
+            (CrewSpecies::HumanFeminine, Sfx::Speak),
+            (CrewSpecies::Brine, Sfx::SpeakWarble),
+            (CrewSpecies::Loop, Sfx::SpeakWarble),
+            (CrewSpecies::Veil, Sfx::SpeakChitter),
+            (CrewSpecies::Cairn, Sfx::SpeakChitter),
+        ] {
+            let mut app = App::new();
+            app.add_message::<PlaySfx>()
+                .add_systems(Update, announce_speech);
+            let chemist = app.world_mut().spawn_empty().id();
+            app.world_mut()
+                .spawn((PlayerCamera { chemist }, GlobalTransform::default()));
+            for (distance, species) in [(5.0, CrewSpecies::HumanMasculine), (1.0, species)] {
+                app.world_mut().spawn((
+                    Speech {
+                        text: "over here".into(),
+                        tone: SpeechTone::default(),
+                    },
+                    CrewAppearance {
+                        species,
+                        ..default()
+                    },
+                    Transform::from_xyz(distance, 0.0, 0.0),
+                ));
+            }
+            app.update();
+            let sounds: Vec<_> = app
+                .world_mut()
+                .resource_mut::<Messages<PlaySfx>>()
+                .drain()
+                .collect();
+            assert_eq!(sounds.len(), 1);
+            assert_eq!(sounds[0].0, expected);
+            app.update();
+            assert!(
+                app.world_mut()
+                    .resource_mut::<Messages<PlaySfx>>()
+                    .drain()
+                    .next()
+                    .is_none(),
+                "unchanged speech is not repeated"
+            );
+        }
     }
 
     #[test]
@@ -4490,7 +4545,11 @@ mod tests {
         app.update();
 
         let script = script();
-        let said = &app.world().get::<Speech>(worker).expect("a fighter calls out").text;
+        let said = &app
+            .world()
+            .get::<Speech>(worker)
+            .expect("a fighter calls out")
+            .text;
         assert!(
             script
                 .predicaments
@@ -4515,7 +4574,10 @@ mod tests {
             blood
         };
         let mut hurt = Body::default();
-        hurt.0.apply(chem_sim::Damage::of(chem_sim::DamageKind::Brute, chem_sim::Units::whole(40)));
+        hurt.0.apply(chem_sim::Damage::of(
+            chem_sim::DamageKind::Brute,
+            chem_sim::Units::whole(40),
+        ));
         let calm = Bloodstream::default();
         fn of(
             pursuing: bool,
@@ -4526,17 +4588,38 @@ mod tests {
             predicament_of(pursuing, false, grounds, body, blood, None)
         }
 
-        assert_eq!(of(false, None, None, Some(&calm)), None, "calm is unclaimed");
+        assert_eq!(
+            of(false, None, None, Some(&calm)),
+            None,
+            "calm is unclaimed"
+        );
         assert_eq!(of(false, Some(&G::Surrendered), None, None), Some(None));
         assert_eq!(of(false, None, None, Some(&dosed(&[S::Muted]))), Some(None));
-        assert_eq!(of(true, None, Some(&hurt), None), Some(Some(Predicament::Hurt)));
-        assert_eq!(of(true, None, None, Some(&dosed(&[S::Drunk]))), Some(Some(Predicament::Attacking)));
-        assert_eq!(of(false, Some(&G::ExposedFleeing), None, None), Some(Some(Predicament::Fleeing)));
         assert_eq!(
-            of(false, None, Some(&hurt), Some(&dosed(&[S::Burning, S::Drunk]))),
+            of(true, None, Some(&hurt), None),
+            Some(Some(Predicament::Hurt))
+        );
+        assert_eq!(
+            of(true, None, None, Some(&dosed(&[S::Drunk]))),
+            Some(Some(Predicament::Attacking))
+        );
+        assert_eq!(
+            of(false, Some(&G::ExposedFleeing), None, None),
+            Some(Some(Predicament::Fleeing))
+        );
+        assert_eq!(
+            of(
+                false,
+                None,
+                Some(&hurt),
+                Some(&dosed(&[S::Burning, S::Drunk]))
+            ),
             Some(Some(Predicament::OnFire))
         );
-        assert_eq!(of(false, None, Some(&hurt), Some(&dosed(&[S::Drunk]))), Some(Some(Predicament::Injured)));
+        assert_eq!(
+            of(false, None, Some(&hurt), Some(&dosed(&[S::Drunk]))),
+            Some(Some(Predicament::Injured))
+        );
         assert_eq!(
             of(false, None, None, Some(&dosed(&[S::Euphoric, S::Drunk]))),
             Some(Some(Predicament::Drunk))

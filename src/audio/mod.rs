@@ -1,4 +1,4 @@
-//! Sound. Every `.ogg` in `assets/sounds/` (sourced from tgstation or Space
+//! Sound. Every `.ogg` in `assets/sounds/` (sourced from Fulpstation, tgstation or Space
 //! Station 14 — see
 //! `CREDITS.md`), and the one place that actually calls
 //! [`AudioPlayer`]/[`PlaybackSettings`].
@@ -33,10 +33,13 @@ use crate::radio::{RadioChannel, RadioLog, RadioPriority, RadioTone};
 use crate::settings::Settings;
 use crate::AppState;
 
+mod feedback;
+mod selected;
+
 /// Ambient loops, cycled at random rather than once on repeat — see
 /// `sound/ambience/general` in tgstation, `CREDITS.md` for licensing.
 /// Everything but the two reserved for [`tense_moment`].
-const CALM_AMBIENCE: [&str; 8] = [
+const CALM_AMBIENCE: [&str; 10] = [
     "sounds/ambience/ambigen1.ogg",
     "sounds/ambience/ambigen2.ogg",
     "sounds/ambience/ambigen3.ogg",
@@ -44,6 +47,8 @@ const CALM_AMBIENCE: [&str; 8] = [
     "sounds/ambience/ambigen9.ogg",
     "sounds/ambience/ambigen12.ogg",
     "sounds/ambience/ambigen13.ogg",
+    selected::MAINTENANCE_AMBIENCE[0],
+    selected::MAINTENANCE_AMBIENCE[1],
     "sounds/ambience/shipambience.ogg",
 ];
 
@@ -52,9 +57,10 @@ const CALM_AMBIENCE: [&str; 8] = [
 /// into ordinary rotation. Only eligible while [`tense_moment`] holds, which
 /// is the minority of a shift, so the calm pool still plays the most overall
 /// with no weighting needed.
-const TENSE_AMBIENCE: [&str; 2] = [
+const TENSE_AMBIENCE: [&str; 3] = [
     "sounds/ambience/ambigen10.ogg",
     "sounds/ambience/ambigen11.ogg",
+    selected::DISTANT_RUMBLE,
 ];
 
 /// Quieter than any one-shot — this is a bed, not a cue.
@@ -103,6 +109,7 @@ impl Plugin for SfxPlugin {
             .init_resource::<StabilityAudioCursor>()
             .init_resource::<AmbienceCooldown>()
             .init_resource::<VariantCursor>()
+            .init_resource::<feedback::FeedbackState>()
             .add_systems(Startup, load_sfx)
             // Baselines against whatever radio history is already there
             // rather than replaying an old save's chatter as fresh blips.
@@ -111,6 +118,7 @@ impl Plugin for SfxPlugin {
                 (
                     clear_menu_ambience,
                     reset_radio_cursor,
+                    feedback::reset,
                     |mut cursor: ResMut<StabilityAudioCursor>| cursor.0 = None,
                     |mut cooldown: ResMut<AmbienceCooldown>| {
                         cooldown.0 = None;
@@ -130,7 +138,20 @@ impl Plugin for SfxPlugin {
             // game instead of a silent launcher.
             .add_systems(
                 Update,
-                ((play_ui_click_sfx, play_sfx).chain(), sync_master_volume),
+                (
+                    (play_ui_click_sfx, feedback::play_panel_sfx, play_sfx).chain(),
+                    sync_master_volume,
+                ),
+            )
+            .add_systems(
+                PostUpdate,
+                (
+                    feedback::play_footsteps,
+                    feedback::play_heater_transitions,
+                    feedback::play_ai_transitions,
+                )
+                    .run_if(is_authority)
+                    .run_if(in_state(AppState::Playing)),
             )
             .add_systems(
                 Update,
@@ -223,6 +244,39 @@ pub enum Sfx {
     CultAttackWindup,
     CultWardBreak,
     CultSeal,
+    FootstepFloor,
+    FootstepMetal,
+    BeakerPlace,
+    LiquidSlosh,
+    BackpackTake,
+    BackpackStore,
+    SyringeDraw,
+    PatchApply,
+    ElectricalArc,
+    AiCharge,
+    AiHardwareStrain,
+    AiPowerDown,
+    VentBlast,
+    LeverStart,
+    LeverStop,
+    HeaterStart,
+    HeaterStop,
+    TissueCrack,
+    TissueHit,
+    TissueBurst,
+    ChangelingReveal,
+    SpeakChitter,
+    SpeakWarble,
+    UiOpen,
+    UiClose,
+    TerminalError,
+    TerminalOff,
+    TerminalOn,
+    TerminalProcessing,
+    TerminalPrompt,
+    TerminalConfirm,
+    TerminalDeny,
+    TerminalSuccess,
 }
 
 impl Sfx {
@@ -231,6 +285,21 @@ impl Sfx {
     /// hotter than everything else at the same dial position.
     fn volume(self) -> f32 {
         match self {
+            Sfx::TerminalOn | Sfx::TerminalOff => 0.3,
+            Sfx::TerminalProcessing => 0.25,
+            Sfx::TerminalPrompt | Sfx::TerminalConfirm => 0.35,
+            Sfx::TerminalDeny | Sfx::TerminalError | Sfx::TerminalSuccess => 0.4,
+            Sfx::FootstepFloor | Sfx::FootstepMetal => 0.18,
+            Sfx::LiquidSlosh | Sfx::BackpackTake | Sfx::BackpackStore => 0.3,
+            Sfx::BeakerPlace | Sfx::SyringeDraw | Sfx::PatchApply => 0.4,
+            Sfx::HeaterStart | Sfx::HeaterStop => 0.25,
+            Sfx::UiOpen | Sfx::UiClose => 0.35,
+            Sfx::UiClick => 0.45,
+            Sfx::LeverStart | Sfx::LeverStop | Sfx::AiCharge => 0.45,
+            Sfx::AiHardwareStrain | Sfx::AiPowerDown => 0.4,
+            Sfx::ElectricalArc | Sfx::VentBlast | Sfx::TissueBurst => 0.7,
+            Sfx::TissueCrack | Sfx::TissueHit | Sfx::ChangelingReveal => 0.55,
+            Sfx::SpeakChitter | Sfx::SpeakWarble => 0.2,
             Sfx::CultNotice | Sfx::CultAttackWindup => 0.55,
             Sfx::CultWardBreak => 0.65,
             Sfx::CultSeal => 0.75,
@@ -348,6 +417,7 @@ impl VariantCursor {
 
 #[derive(Resource, Default)]
 struct SfxAssets {
+    selected: HashMap<Sfx, Handle<AudioSource>>,
     cult: [Handle<AudioSource>; 4],
     cult_loops: [Handle<AudioSource>; 2],
     dispense_pour: Handle<AudioSource>,
@@ -390,7 +460,6 @@ struct SfxAssets {
     slip: Handle<AudioSource>,
     radiation_pulses: [Handle<AudioSource>; 12],
     coughs: [Handle<AudioSource>; 4],
-    assault_impact: Handle<AudioSource>,
     blob_struck: Handle<AudioSource>,
     blob_attack: Handle<AudioSource>,
     blob_burst: Handle<AudioSource>,
@@ -431,7 +500,7 @@ impl SfxAssets {
             Sfx::RadioCargo => &self.requisition_confirm,
             Sfx::RadioService => &self.package_pop,
             Sfx::RadioBridge => &self.ui_click,
-            Sfx::RadioUrgent => &self.ui_refused,
+            Sfx::RadioUrgent => &self.selected[&sfx],
             Sfx::BridgePriority => &self.attention,
             Sfx::Announce => &self.announce,
             Sfx::RedAlert => &self.red_alert,
@@ -440,7 +509,7 @@ impl SfxAssets {
             Sfx::StabilityRumble => &self.stability_rumble,
             Sfx::StabilityCritical => &self.stability_critical,
             Sfx::RequisitionConfirm => &self.requisition_confirm,
-            Sfx::UiClick => &self.ui_click,
+            Sfx::UiClick => &self.selected[&sfx],
             Sfx::UiRefused => &self.ui_refused,
             Sfx::DirectPour => &self.direct_pour,
             Sfx::Splash => &self.splash,
@@ -457,18 +526,47 @@ impl SfxAssets {
                 &self.radiation_pulses[usize::from(variant) % self.radiation_pulses.len()]
             }
             Sfx::Cough => &self.coughs[usize::from(variant) % self.coughs.len()],
-            Sfx::AssaultImpact => &self.assault_impact,
+            Sfx::AssaultImpact => &self.selected[&sfx],
             Sfx::BlobStruck => &self.blob_struck,
             Sfx::BlobAttack => &self.blob_attack,
             Sfx::BlobBurst => &self.blob_burst,
-            // Reuses an already-credited one-shot rather than introducing an
-            // asset, exactly as the radio channel-ident palette above does
-            // (see `CREDITS.md`). A dedicated sample would be better and is
-            // worth doing before launch.
-            Sfx::Speak => &self.package_pop,
+            Sfx::Speak => &self.selected[&sfx],
             Sfx::PaperScribble => &self.paper_scribble,
             Sfx::CargoBeep => &self.cargo_beep,
             Sfx::EvidenceScan => &self.evidence_scan,
+            Sfx::AiCharge => &self.selected[&Sfx::ElectricalArc],
+            Sfx::FootstepFloor
+            | Sfx::FootstepMetal
+            | Sfx::BeakerPlace
+            | Sfx::LiquidSlosh
+            | Sfx::BackpackTake
+            | Sfx::BackpackStore
+            | Sfx::SyringeDraw
+            | Sfx::PatchApply
+            | Sfx::ElectricalArc
+            | Sfx::AiHardwareStrain
+            | Sfx::AiPowerDown
+            | Sfx::VentBlast
+            | Sfx::LeverStart
+            | Sfx::LeverStop
+            | Sfx::HeaterStart
+            | Sfx::HeaterStop
+            | Sfx::TissueCrack
+            | Sfx::TissueHit
+            | Sfx::TissueBurst
+            | Sfx::ChangelingReveal
+            | Sfx::SpeakChitter
+            | Sfx::SpeakWarble
+            | Sfx::UiOpen
+            | Sfx::UiClose
+            | Sfx::TerminalError
+            | Sfx::TerminalOff
+            | Sfx::TerminalOn
+            | Sfx::TerminalProcessing
+            | Sfx::TerminalPrompt
+            | Sfx::TerminalConfirm
+            | Sfx::TerminalDeny
+            | Sfx::TerminalSuccess => &self.selected[&sfx],
         }
         .clone()
     }
@@ -479,6 +577,10 @@ impl SfxAssets {
 /// needs no loading-state gate: every handle can be requested immediately.
 fn load_sfx(mut commands: Commands, assets: Res<AssetServer>) {
     commands.insert_resource(SfxAssets {
+        selected: selected::ONE_SHOTS
+            .iter()
+            .map(|(sound, path)| (*sound, assets.load(*path)))
+            .collect(),
         cult_loops: ["rite_ambience", "finale_ambience"]
             .map(|name| assets.load(format!("sounds/cult/{name}.ogg"))),
         cult: ["notice", "attack_windup", "ward_break", "seal"]
@@ -541,7 +643,6 @@ fn load_sfx(mut commands: Commands, assets: Res<AssetServer>) {
             assets.load("sounds/ss14/male_cough_1.ogg"),
             assets.load("sounds/ss14/male_cough_2.ogg"),
         ],
-        assault_impact: assets.load("sounds/ss14/soft_thump.ogg"),
         blob_struck: assets.load("sounds/attackblob.ogg"),
         blob_attack: assets.load("sounds/blobattack.ogg"),
         blob_burst: assets.load("sounds/blob_spore_burst.ogg"),
@@ -549,12 +650,8 @@ fn load_sfx(mut commands: Commands, assets: Res<AssetServer>) {
         cargo_beep: assets.load("sounds/starlight/cargo_beep.ogg"),
         evidence_scan: assets.load("sounds/starlight/evidence_scan.ogg"),
         agitation_loop: assets.load("sounds/ss14/bubbles.ogg"),
-        heater_loop: assets.load("sounds/ss14/buzz_loop.ogg"),
-        // The same loop the heaters use, deliberately: it is the right
-        // texture of noise for a running belt, and shipping a placeholder we
-        // already have beats shipping a conveyor line that runs in silence.
-        // Swap this for a dedicated file when one turns up.
-        conveyor_loop: assets.load("sounds/ss14/buzz_loop.ogg"),
+        heater_loop: assets.load(selected::HEATER_LOOP),
+        conveyor_loop: assets.load(selected::FAN_LOOP),
         parcel_drop: assets.load("sounds/ss14/soft_thump.ogg"),
         calm_ambience: CALM_AMBIENCE
             .iter()
@@ -645,6 +742,10 @@ struct PlayingWorldSfx(Sfx);
 /// Most copies of one sound allowed to overlap. A row of spills, or several
 /// fires catching at once, otherwise stack dozens of identical clips and clip.
 const MAX_SAME_SFX: usize = 3;
+// Walking is already spaced by distance per actor. Allow nearby walkers to
+// share a frame; distant crew must not consume the listener's playback budget.
+const MAX_FOOTSTEP_SFX: usize = 8;
+const FOOTSTEP_EARSHOT: f32 = 12.0;
 /// The same sound never restarts sooner than this.
 const SAME_SFX_GAP: f32 = 0.06;
 
@@ -653,10 +754,12 @@ fn play_world_sfx(
     assets: Res<SfxAssets>,
     time: Res<Time>,
     mut requests: MessageReader<WorldSfx>,
+    listeners: Query<&GlobalTransform, With<SpatialListener>>,
     playing: Query<&PlayingWorldSfx>,
     mut last_started: Local<HashMap<Sfx, f32>>,
 ) {
     let now = time.elapsed_secs();
+    let ear = listeners.iter().next().map(GlobalTransform::translation);
     let mut live: HashMap<Sfx, usize> = HashMap::new();
     for sound in &playing {
         *live.entry(sound.0).or_default() += 1;
@@ -665,11 +768,25 @@ fn play_world_sfx(
         if !request.position.is_finite() {
             continue;
         }
+        let footstep = matches!(request.sound, Sfx::FootstepFloor | Sfx::FootstepMetal);
+        if footstep
+            && ear.is_some_and(|ear| {
+                ear.distance_squared(request.position) > FOOTSTEP_EARSHOT * FOOTSTEP_EARSHOT
+            })
+        {
+            continue;
+        }
         let count = live.entry(request.sound).or_default();
-        if *count >= MAX_SAME_SFX
-            || last_started
-                .get(&request.sound)
-                .is_some_and(|then| now - then < SAME_SFX_GAP)
+        if *count
+            >= if footstep {
+                MAX_FOOTSTEP_SFX
+            } else {
+                MAX_SAME_SFX
+            }
+            || !footstep
+                && last_started
+                    .get(&request.sound)
+                    .is_some_and(|then| now - then < SAME_SFX_GAP)
         {
             continue;
         }
@@ -1321,6 +1438,7 @@ fn play_ui_click_sfx(
             Changed<Interaction>,
             With<Button>,
             Without<crate::ui::HoldToConfirm>,
+            Without<crate::rogue_ai::TerminalButton>,
         ),
     >,
     mut play: MessageWriter<PlaySfx>,
@@ -1755,6 +1873,7 @@ mod tests {
             .into_iter()
             .chain(CALM_AMBIENCE)
             .chain(TENSE_AMBIENCE)
+            .chain(selected::paths())
         {
             assert!(
                 assets.join(path).is_file(),
@@ -1785,6 +1904,66 @@ mod tests {
                     row.contains(&format!("`starlight/{file}`")) && row.contains("CC0 1.0")
                 }),
                 "{file} needs an explicit CC0 credit row"
+            );
+        }
+    }
+
+    #[test]
+    fn nearby_walkers_share_a_frame_and_distant_steps_do_not_use_their_budget() {
+        let mut app = App::new();
+        let mut assets = SfxAssets::default();
+        assets
+            .selected
+            .insert(Sfx::FootstepFloor, Handle::default());
+        app.insert_resource(assets)
+            .init_resource::<Time>()
+            .add_message::<WorldSfx>()
+            .add_systems(Update, play_world_sfx);
+        app.world_mut()
+            .spawn((SpatialListener::new(0.18), GlobalTransform::default()));
+        for x in [100.0, 101.0, 102.0, 1.0, 2.0] {
+            app.world_mut().write_message(WorldSfx {
+                sound: Sfx::FootstepFloor,
+                variant: 0,
+                position: Vec3::X * x,
+            });
+        }
+        app.update();
+        let playing: Vec<_> = app
+            .world_mut()
+            .query_filtered::<&Transform, With<PlayingWorldSfx>>()
+            .iter(app.world())
+            .map(|at| at.translation.x)
+            .collect();
+        assert_eq!(playing, [1.0, 2.0]);
+    }
+
+    #[test]
+    fn every_selected_fulp_clip_decodes_with_the_games_audio_decoder() {
+        use bevy::audio::Decodable;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let provenance: serde_json::Value =
+            serde_json::from_str(include_str!("../../tools/fulp_audio_sources.json")).unwrap();
+        let registered: HashSet<_> = selected::paths().collect();
+        let credited: HashSet<_> = provenance["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| record["file"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            registered, credited,
+            "each approved import must be registered and have provenance"
+        );
+        for path in registered {
+            let source = AudioSource {
+                bytes: fs::read(root.join(path)).unwrap().into(),
+            };
+            let mut samples = source.decoder().peekable();
+            assert!(samples.peek().is_some(), "{path} contains no samples");
+            assert!(
+                samples.all(|sample| sample.is_finite()),
+                "{path} contains invalid samples"
             );
         }
     }

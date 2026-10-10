@@ -191,6 +191,7 @@ fn app_with(script: ChangelingScript) -> App {
         .add_message::<FromClient<InteractRequested>>()
         .add_message::<FromClient<ApplyHeldRequested>>()
         .add_message::<TissueHit>()
+        .add_message::<EmitWorldSfx>()
         .add_message::<CasualtyReported>()
         .add_systems(
             Update,
@@ -870,11 +871,23 @@ fn the_full_finish_chills_tears_and_seals_it() {
     let player = one::<Chemist>(&mut app).unwrap();
     let chest = app.world().get::<Transform>(knot).unwrap().translation;
     teleport(&mut app, player, chest + Vec3::X);
+    app.world_mut()
+        .resource_mut::<Messages<EmitWorldSfx>>()
+        .drain()
+        .for_each(drop);
 
     // Blows on live tissue do nothing.
     app.world_mut().write_message(TissueHit { target: knot });
     app.update();
     assert_eq!(op(&app).rupture, 0);
+    let sounds: Vec<_> = app
+        .world_mut()
+        .resource_mut::<Messages<EmitWorldSfx>>()
+        .drain()
+        .collect();
+    assert_eq!(sounds.len(), 1);
+    assert_eq!(sounds[0].sound, Sfx::TissueHit);
+    assert_eq!(sounds[0].position, chest);
 
     // Ice, from a bottle in hand.
     let bottle = one::<Container>(&mut app).unwrap();
@@ -897,11 +910,38 @@ fn the_full_finish_chills_tears_and_seals_it() {
         app.world().get::<ChangelingTissue>(knot).unwrap().state,
         TissueState::Stiff
     );
+    assert_eq!(
+        app.world_mut()
+            .resource_mut::<Messages<EmitWorldSfx>>()
+            .drain()
+            .next()
+            .unwrap()
+            .sound,
+        Sfx::TissueCrack
+    );
+    let mut last = None;
     for _ in 0..script().rupture_strikes {
         app.world_mut().write_message(TissueHit { target: knot });
         app.update();
+        last = app
+            .world_mut()
+            .resource_mut::<Messages<EmitWorldSfx>>()
+            .drain()
+            .next()
+            .map(|sound| sound.sound);
     }
     assert!(op(&app).ruptured(&script()));
+    assert_eq!(last, Some(Sfx::TissueBurst));
+    app.world_mut().write_message(TissueHit { target: knot });
+    app.update();
+    assert!(
+        app.world_mut()
+            .resource_mut::<Messages<EmitWorldSfx>>()
+            .drain()
+            .next()
+            .is_none(),
+        "an already ruptured knot does not burst twice"
+    );
 
     // Sealing needs the case in hand.
     interact(&mut app, knot);

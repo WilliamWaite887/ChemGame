@@ -1,6 +1,7 @@
 """Failure-path tests; synthetic executables are audit fixtures, never shipped."""
 import contextlib
 import io
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -13,6 +14,110 @@ import release_support as release
 _linux_spec = importlib.util.spec_from_file_location("linux_release", Path(__file__).with_name("linux-release.py"))
 linux_release = importlib.util.module_from_spec(_linux_spec)
 _linux_spec.loader.exec_module(linux_release)
+
+
+class AudioImportTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="chemgame audio release tests ")
+        self.addCleanup(self.temp.cleanup)
+        self.repo = Path(self.temp.name)
+        self.sound = self.repo / "assets/sounds/sound_test.ogg"
+        self.sound.parent.mkdir(parents=True)
+        # Header-only audit fixture. Playback decoding is tested with the real clips.
+        data = b"OggS" + b"\0" * 24 + b"\x01vorbis" + b"audit fixture"
+        self.sound.write_bytes(data)
+        revision = "a" * 40
+        self.pinned = f"https://github.com/fulpstation/fulpstation/blob/{revision}/"
+        self.record = {"file": "sounds/sound_test.ogg", "upstream_path": "sound/test.ogg", "upstream_url": self.pinned + "sound/test.ogg",
+                       "sha256": hashlib.sha256(data).hexdigest(), "git_blob_sha1": hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest(),
+                       "asset_license": "CC0-1.0", "license_basis": "explicit per-file metadata", "credit": "Test recorder",
+                       "chemgame_changes": "unmodified audio", "attribution_urls": [self.pinned + "sound/attribution.txt"]}
+        self.manifest = {"schema_version": 1, "upstream_repository": "https://github.com/fulpstation/fulpstation", "revision": revision, "files": [self.record]}
+        for directory in ("tools", "release", "src/audio"):
+            (self.repo / directory).mkdir(parents=True)
+        self.write_manifest()
+        (self.repo / "CREDITS.md").write_text(f"1 `.ogg` files\n| `sound_test.ogg` | CC0 1.0 | Test recorder | {self.record['upstream_url']} |\n", encoding="utf-8")
+        (self.repo / "release/assets.ron").write_text('required_public_files: ["sounds/sound_test.ogg"]', encoding="utf-8")
+        (self.repo / "src/audio/selected.rs").write_text('"sounds/sound_test.ogg"', encoding="utf-8")
+
+    def write_manifest(self):
+        release.write_json(self.repo / release.AUDIO_SOURCES, self.manifest)
+
+    def verify(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return release.verify_audio(self.repo)
+
+    def test_credited_registered_pinned_import_passes(self):
+        self.assertEqual(self.verify(), {"imports": 1, "ogg_files": 1})
+
+    def test_terminal_import_needs_the_same_credits_registration_and_public_requirement(self):
+        data = self.sound.read_bytes()
+        self.sound.unlink()
+        self.sound = self.sound.with_name("terminal_error.ogg")
+        self.sound.write_bytes(data)
+        self.record["file"] = "sounds/terminal_error.ogg"
+        self.record["upstream_path"] = "sound/machines/terminal/terminal_error.ogg"
+        self.record["upstream_url"] = self.pinned + self.record["upstream_path"]
+        self.write_manifest()
+        (self.repo / "CREDITS.md").write_text(f"1 `.ogg` files\n| `terminal_error.ogg` | CC0 1.0 | Test recorder | {self.record['upstream_url']} |\n", encoding="utf-8")
+        (self.repo / "release/assets.ron").write_text('required_public_files: ["sounds/terminal_error.ogg"]', encoding="utf-8")
+        (self.repo / "src/audio/selected.rs").write_text('"sounds/terminal_error.ogg"', encoding="utf-8")
+        self.assertEqual(self.verify(), {"imports": 1, "ogg_files": 1})
+        for name in ("CREDITS.md", "release/assets.ron", "src/audio/selected.rs"):
+            path = self.repo / name
+            original = path.read_text(encoding="utf-8")
+            path.write_text("1 `.ogg` files", encoding="utf-8")
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                self.verify()
+            path.write_text(original, encoding="utf-8")
+
+    def test_uncredited_terminal_import_cannot_hide_outside_the_inventory(self):
+        self.sound.with_name("terminal_uncredited.ogg").write_bytes(self.sound.read_bytes())
+        credits = self.repo / "CREDITS.md"
+        credits.write_text(credits.read_text(encoding="utf-8").replace("1 `.ogg`", "2 `.ogg`"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "inventory/registration differs"):
+            self.verify()
+
+    def test_changed_recording_fails_even_if_it_still_has_a_vorbis_header(self):
+        self.sound.write_bytes(self.sound.read_bytes() + b"changed")
+        with self.assertRaisesRegex(ValueError, "hash changed"):
+            self.verify()
+
+    def test_updating_only_the_local_hash_does_not_claim_modified_audio_is_upstream(self):
+        self.sound.write_bytes(self.sound.read_bytes() + b"changed")
+        self.record["sha256"] = release.digest(self.sound)
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError, "pinned upstream blob"):
+            self.verify()
+
+    def test_correct_total_count_does_not_hide_a_missing_credit_row(self):
+        (self.repo / "CREDITS.md").write_text("1 `.ogg` files", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "credit row"):
+            self.verify()
+
+    def test_import_cannot_ship_without_runtime_registration_or_public_requirement(self):
+        for path in ("src/audio/selected.rs", "release/assets.ron"):
+            with self.subTest(path=path):
+                file = self.repo / path
+                original = file.read_text(encoding="utf-8")
+                file.write_text("", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    self.verify()
+                file.write_text(original, encoding="utf-8")
+
+    def test_extra_import_and_unsupported_license_are_rejected(self):
+        extra = self.sound.with_name("sound_uncredited.ogg")
+        extra.write_bytes(self.sound.read_bytes())
+        credits = self.repo / "CREDITS.md"
+        credits.write_text(credits.read_text(encoding="utf-8").replace("1 `.ogg`", "2 `.ogg`"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "inventory/registration differs"):
+            self.verify()
+        extra.unlink()
+        credits.write_text(credits.read_text(encoding="utf-8").replace("2 `.ogg`", "1 `.ogg`"), encoding="utf-8")
+        self.record["asset_license"] = "CC-BY-NC-3.0"
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError, "incomplete audio attribution"):
+            self.verify()
 
 
 class ReleaseTests(unittest.TestCase):

@@ -20,7 +20,7 @@
 //! Shared Storage's locker (`aid::collect_locker_donations`, Medical only so
 //! far) is the obvious next step.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
 
@@ -67,6 +67,12 @@ const INFESTED_RISK_BONUS: f32 = 3.0;
 const INTERFERED_PACE_COST: f32 = 1.0;
 /// How much likelier an accident is with the terminal seized.
 const INTERFERED_RISK_BONUS: f32 = 1.0;
+/// How much longer a job takes while a chemist has the department's air duct
+/// shut in maintenance: 0.5 is half as long again. Enough that shutting every
+/// duct against the rogue AI is a real price, not a free precaution.
+const STALE_AIR_PACE_COST: f32 = 0.5;
+/// How much likelier an accident is in stale air.
+const STALE_AIR_RISK_BONUS: f32 = 0.5;
 
 #[derive(Resource, Clone, Debug, Default)]
 pub struct DepartmentSupplies {
@@ -84,6 +90,9 @@ pub struct DepartmentSupplies {
     /// Departments whose terminal the rogue AI holds, 0 to 1. Session state,
     /// rewritten every tick by `rogue_ai`; never saved.
     interference: HashMap<Department, f32>,
+    /// Departments whose maintenance air duct is shut. Session state,
+    /// rewritten every tick by `rogue_ai::ducts` from the saved valve list.
+    stale_air: HashSet<Department>,
 }
 
 impl DepartmentSupplies {
@@ -105,6 +114,7 @@ impl DepartmentSupplies {
         (1.0 + EMPTY_PACE_COST * self.shortage(department))
             * (1.0 + INFESTED_PACE_COST * self.infestation(department))
             * (1.0 + INTERFERED_PACE_COST * self.interference(department))
+            * (1.0 + STALE_AIR_PACE_COST * self.stale(department))
     }
 
     /// Multiplier on a job's authored accident risk.
@@ -112,6 +122,7 @@ impl DepartmentSupplies {
         (1.0 + EMPTY_RISK_BONUS * self.shortage(department))
             * (1.0 + INFESTED_RISK_BONUS * self.infestation(department))
             * (1.0 + INTERFERED_RISK_BONUS * self.interference(department))
+            * (1.0 + STALE_AIR_RISK_BONUS * self.stale(department))
     }
 
     /// Relative chance this department's crew is the next to place an order.
@@ -161,6 +172,22 @@ impl DepartmentSupplies {
             .collect();
         if self.interference != held {
             self.interference = held;
+        }
+    }
+
+    /// `1` while this department breathes stale air, else `0`.
+    fn stale(&self, department: Department) -> f32 {
+        if self.stale_air.contains(&department) {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Replaces the set of departments with a shut air duct.
+    pub fn set_stale_air(&mut self, shut: HashSet<Department>) {
+        if self.stale_air != shut {
+            self.stale_air = shut;
         }
     }
 
@@ -420,5 +447,24 @@ mod tests {
         );
         assert_eq!(supplies.order_weight(Department::Service), 1.0 + NEED_BOOST);
         assert_eq!(supplies.order_weight(Department::Botany), 1.0);
+    }
+
+    #[test]
+    fn stale_air_costs_only_a_department_whose_duct_is_shut() {
+        let mut supplies = DepartmentSupplies::default();
+        supplies.set_stale_air(HashSet::from([Department::Medical]));
+        assert_eq!(
+            supplies.pace_scale(Department::Medical),
+            1.0 + STALE_AIR_PACE_COST
+        );
+        assert_eq!(
+            supplies.risk_scale(Department::Medical),
+            1.0 + STALE_AIR_RISK_BONUS
+        );
+        assert_eq!(supplies.pace_scale(Department::Botany), 1.0);
+        assert_eq!(supplies.risk_scale(Department::Botany), 1.0);
+        supplies.set_stale_air(HashSet::new());
+        assert_eq!(supplies.pace_scale(Department::Medical), 1.0);
+        assert_eq!(supplies.risk_scale(Department::Medical), 1.0);
     }
 }

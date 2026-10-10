@@ -1333,7 +1333,7 @@ fn station_v2_keeps_its_department_and_route_footprints() {
         "the five-metre northern gallery is missing"
     );
 
-    let maintenance = named_bounds("Maintenance V2");
+    let maintenance = named_bounds("Maintenance");
     assert_eq!(
         maintenance.len(),
         4,
@@ -1347,7 +1347,7 @@ fn station_v2_keeps_its_department_and_route_footprints() {
         );
     }
 
-    let branches = named_bounds("Maintenance Lower");
+    let branches = named_bounds("Lower Maintenance");
     assert_eq!(
         branches.len(),
         2,
@@ -1377,7 +1377,7 @@ fn station_v2_keeps_its_department_and_route_footprints() {
 
     for entity in map
         .iter()
-        .filter(|entity| property(entity, "room").as_deref() == Some("Maintenance Lower"))
+        .filter(|entity| property(entity, "room").as_deref() == Some("Lower Maintenance"))
     {
         for brush in &entity.brushes {
             let (min_y, max_y) = vertical_span(brush);
@@ -1790,7 +1790,7 @@ fn station_v2_lighting_stays_inside_the_shell_and_reaches_every_room() {
         "Botany",
         "Botany Nursery",
         "Public Loop",
-        "Maintenance V2",
+        "Maintenance",
     ] {
         let bounds = named_bounds(room);
         assert!(!bounds.is_empty(), "{room} has no walkable floor");
@@ -7093,7 +7093,7 @@ fn maintenance_opens_only_onto_public_hallways() {
             if room.is_empty() {
                 let id = property(entity, "bridge_id").unwrap_or_default();
                 bridges.push((footprint(brush), id));
-            } else if top >= -0.01 && room != "Maintenance Lower" {
+            } else if top >= -0.01 && room != "Lower Maintenance" {
                 rooms.push((footprint(brush), room.clone()));
             }
         }

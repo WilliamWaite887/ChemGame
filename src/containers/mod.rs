@@ -35,6 +35,16 @@ fn emit_world_sfx(sounds: &mut Option<ResMut<Messages<EmitWorldSfx>>>, sound: Sf
     }
 }
 
+fn hand_sound(container: Option<&Container>) -> Sfx {
+    if container
+        .is_some_and(|container| is_glassware(container.kind) && !container.solution.is_empty())
+    {
+        Sfx::LiquidSlosh
+    } else {
+        Sfx::BackpackTake
+    }
+}
+
 pub struct ContainerPlugin;
 
 impl Plugin for ContainerPlugin {
@@ -1064,6 +1074,9 @@ fn handle_pickup(
     chemists: Query<(Entity, &Chemist)>,
     bodies: Query<(&Body, &Bloodstream)>,
     active: Query<&ActiveHand>,
+    transforms: Query<&Transform>,
+    contents: Query<&Container>,
+    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     let mut reserved = Vec::new();
     for request in requests.read() {
@@ -1109,6 +1122,17 @@ fn handle_pickup(
             });
         if slot.is_hand() {
             item.insert(HeldBy(player));
+        }
+        if let Ok(at) = transforms
+            .get(request.target)
+            .or_else(|_| transforms.get(player))
+        {
+            let sound = if !slot.is_hand() {
+                Sfx::BackpackStore
+            } else {
+                hand_sound(contents.get(request.target).ok())
+            };
+            emit_world_sfx(&mut sounds, sound, at.translation);
         }
     }
 }
@@ -1196,6 +1220,10 @@ fn handle_switch_hand(
     chemists: Query<(Entity, &Chemist)>,
     bodies: Query<(&Body, &Bloodstream)>,
     mut active: Query<&mut ActiveHand>,
+    inventory: Query<&InventorySlot>,
+    contents: Query<(&Container, &InventorySlot)>,
+    transforms: Query<&Transform>,
+    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     for request in requests.read() {
         let Some(player) = chemist_entity(&chemists, request.client_id) else {
@@ -1209,6 +1237,18 @@ fn handle_switch_hand(
         }
         if let Ok(mut active) = active.get_mut(player) {
             active.0 = active.0.other();
+            if inventory
+                .iter()
+                .any(|entry| entry.owner == player && entry.slot == CarrySlot::Hand(active.0))
+            {
+                if let Ok(at) = transforms.get(player) {
+                    let sound = hand_sound(contents.iter().find_map(|(container, entry)| {
+                        (entry.owner == player && entry.slot == CarrySlot::Hand(active.0))
+                            .then_some(container)
+                    }));
+                    emit_world_sfx(&mut sounds, sound, at.translation);
+                }
+            }
         }
     }
 }
@@ -1235,6 +1275,9 @@ fn handle_move_item(
     chemists: Query<(Entity, &Chemist)>,
     bodies: Query<(&Body, &Bloodstream)>,
     inventory: Query<(Entity, &InventorySlot)>,
+    transforms: Query<&Transform>,
+    contents: Query<&Container>,
+    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     for request in requests.read() {
         let MoveItemRequested { from, to } = request.message;
@@ -1264,6 +1307,16 @@ fn handle_move_item(
             let Some(item) = item else {
                 continue;
             };
+            if let Ok(at) = transforms.get(player) {
+                let sound = if !slot.is_hand() {
+                    Sfx::BackpackStore
+                } else if from.is_hand() != to.is_hand() {
+                    Sfx::BackpackTake
+                } else {
+                    hand_sound(contents.get(item).ok())
+                };
+                emit_world_sfx(&mut sounds, sound, at.translation);
+            }
             let mut item = commands.entity(item);
             item.insert(InventorySlot {
                 owner: player,
@@ -1619,6 +1672,7 @@ mod tests {
     fn move_app() -> App {
         let mut app = App::new();
         app.add_message::<FromClient<MoveItemRequested>>()
+            .add_message::<EmitWorldSfx>()
             .add_systems(Update, handle_move_item);
         app
     }
@@ -1635,6 +1689,9 @@ mod tests {
                 client: ClientId::Server,
             })
             .id();
+        app.world_mut()
+            .entity_mut(owner)
+            .insert(Transform::from_xyz(1.0, 1.7, 2.0));
         let item = app
             .world_mut()
             .spawn((
@@ -1662,6 +1719,14 @@ mod tests {
             app.world().get::<InventorySlot>(item).unwrap().slot,
             CarrySlot::Pack(2)
         );
+        let sounds: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<EmitWorldSfx>>()
+            .drain()
+            .collect();
+        assert_eq!(sounds.len(), 1);
+        assert_eq!(sounds[0].sound, Sfx::BackpackStore);
+        assert_eq!(sounds[0].position, Vec3::new(1.0, 1.7, 2.0));
 
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
@@ -1678,6 +1743,31 @@ mod tests {
         assert_eq!(
             app.world().get::<InventorySlot>(item).unwrap().slot,
             CarrySlot::Hand(Hand::Left)
+        );
+        assert_eq!(
+            app.world_mut()
+                .resource_mut::<Messages<EmitWorldSfx>>()
+                .drain()
+                .next()
+                .unwrap()
+                .sound,
+            Sfx::BackpackTake
+        );
+        app.world_mut().write_message(FromClient {
+            client_id: ClientId::Server,
+            message: MoveItemRequested {
+                from: CarrySlot::Pack(0),
+                to: CarrySlot::Pack(1),
+            },
+        });
+        app.update();
+        assert!(
+            app.world_mut()
+                .resource_mut::<Messages<EmitWorldSfx>>()
+                .drain()
+                .next()
+                .is_none(),
+            "empty slots do not rummage"
         );
     }
 

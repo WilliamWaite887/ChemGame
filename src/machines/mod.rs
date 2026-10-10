@@ -785,16 +785,18 @@ fn handle_machine_interact(
     chemists: Query<(Entity, &Chemist)>,
     active: Query<&ActiveHand>,
     inventory: Query<(Entity, &InventorySlot)>,
-    // One query for both questions, not two: this system is at Bevy's
-    // sixteen-parameter limit.
-    carried: Query<(Option<&Produce>, Has<Container>)>,
+    // Combine related queries/feedback to stay within Bevy's parameter limit.
+    carried: Query<(Option<&Produce>, Option<&Container>)>,
     slotted: Query<(Entity, &InSlot)>,
     slotted_b: Query<(Entity, &InSlotB)>,
     slotted_c: Query<(Entity, &InSlotC)>,
     stored: Query<(Entity, &Stored)>,
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
-    mut opened: MessageWriter<ToClients<MachineOpened>>,
+    (mut opened, mut sounds): (
+        MessageWriter<ToClients<MachineOpened>>,
+        Option<ResMut<Messages<EmitWorldSfx>>>,
+    ),
 ) {
     let mut reserved_slots = HashSet::new();
     for request in requests.read() {
@@ -843,6 +845,7 @@ fn handle_machine_interact(
                         // so this only matters for the frame it comes back out
                         // on and for anything that reads a position regardless.
                         .insert(Transform::from_translation(transform.translation));
+                    emit_world_sfx(&mut sounds, Sfx::BackpackStore, transform.translation);
                     continue;
                 }
                 // Full. Falls through to open the panel, which says so — a
@@ -858,6 +861,7 @@ fn handle_machine_interact(
                 if let Ok(mut hopper) = hoppers.get_mut(request.target) {
                     hopper.0.push(kind.0);
                     commands.entity(item).despawn();
+                    emit_world_sfx(&mut sounds, Sfx::BackpackStore, transform.translation);
                     continue;
                 }
             }
@@ -865,7 +869,8 @@ fn handle_machine_interact(
 
         // Only a vessel goes in a vessel slot. A wrench, a coil or a report
         // in hand falls through to opening the panel instead.
-        let loading = carrying.filter(|item| carried.get(*item).is_ok_and(|(_, vessel)| vessel));
+        let loading =
+            carrying.filter(|item| carried.get(*item).is_ok_and(|(_, vessel)| vessel.is_some()));
 
         // Reserve immediately as the command buffer is deferred: simultaneous
         // interactions must see A, B, then C rather than all choosing A.
@@ -904,6 +909,25 @@ fn handle_machine_interact(
                     MachineSlot::B => item.insert(InSlotB(request.target)),
                     MachineSlot::C => item.insert(InSlotC(request.target)),
                 };
+                let glass = carried.get(container).is_ok_and(|(_, vessel)| {
+                    vessel.is_some_and(|vessel| {
+                        matches!(
+                            vessel.kind,
+                            ContainerKind::Beaker
+                                | ContainerKind::LargeBeaker
+                                | ContainerKind::Bottle
+                        )
+                    })
+                });
+                emit_world_sfx(
+                    &mut sounds,
+                    if glass {
+                        Sfx::BeakerPlace
+                    } else {
+                        Sfx::BackpackStore
+                    },
+                    transform.translation + offset,
+                );
                 crate::stagecraft::action(
                     &mut commands,
                     crate::stagecraft::ActionCue {
@@ -2682,6 +2706,7 @@ fn handle_take(
     hands: Query<&ActiveHand>,
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
+    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     let mut reserved = Vec::new();
     for request in requests.read() {
@@ -2724,6 +2749,7 @@ fn handle_take(
             facing,
             set_down_lift(containers.get(request.item).ok()),
         );
+        emit_world_sfx(&mut sounds, Sfx::BackpackTake, transform.translation);
     }
 }
 

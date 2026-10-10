@@ -382,20 +382,26 @@ pub struct SmokePayload(pub Solution);
 #[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct SmokeOwner(#[entities] pub Option<Entity>);
 
+/// How far a released payload of `volume` units spreads.
+pub(crate) fn projected_radius(volume: f32) -> f32 {
+    (2.2 + (volume / 10.0).sqrt() * 0.55).clamp(2.2, 4.0)
+}
+
 /// Releases a prepared portable projector payload without pretending another
 /// chemical reaction fired. Composition, purity and owner are carried by the
-/// same replicated cloud components as reaction-generated smoke.
+/// same replicated cloud components as reaction-generated smoke. `owner` is
+/// `None` when nobody can be blamed for it, such as a dose vented through an
+/// unwatched air duct.
 pub(crate) fn spawn_projected_smoke(
     commands: &mut Commands,
     payload: Solution,
-    owner: Entity,
+    owner: Option<Entity>,
     origin: Vec3,
 ) -> Option<Entity> {
     if payload.is_empty() {
         return None;
     }
-    let volume = payload.total_volume().as_f32();
-    let radius = (2.2 + (volume / 10.0).sqrt() * 0.55).clamp(2.2, 4.0);
+    let radius = projected_radius(payload.total_volume().as_f32());
     Some(
         commands
             .spawn((
@@ -404,7 +410,7 @@ pub(crate) fn spawn_projected_smoke(
                     remaining: 16.0,
                 },
                 SmokePayload(payload),
-                SmokeOwner(Some(owner)),
+                SmokeOwner(owner),
                 Transform::from_translation(origin),
                 Visibility::default(),
                 Replicated,
@@ -991,7 +997,7 @@ fn spawn_hazards(
                 arc_power,
             });
             if let Some(sounds) = &mut sounds {
-                sounds.write(EmitWorldSfx::new(Sfx::HazardExplosion, origin));
+                sounds.write(EmitWorldSfx::new(Sfx::ElectricalArc, origin));
             }
             radio.push(
                 RadioEntry::new(
