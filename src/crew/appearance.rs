@@ -1,5 +1,5 @@
 //! NPC identity and local scene selection. Nothing here changes the actor root.
-use super::{crew_visual_ancestor, CrewAppearance, CrewBody};
+use super::{crew_visual_ancestor, CrewAppearance, CrewBody, CrewMember, CrewSurface};
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -58,6 +58,37 @@ fn marker_index(name: &str, prefix: &str) -> Option<u8> {
     value.split('.').next()?.parse().ok()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CultOutfit {
+    Civilian = 0,
+    Watching = 1,
+    Silent = 2,
+    Blooded = 3,
+}
+
+/// Only public Cult vestments affect clothing. The authority's hidden ledger
+/// never enters presentation; the same replicated inputs dress every peer.
+pub(crate) fn cult_outfit(
+    cultist: Option<&crate::cult::Cultist>,
+    vested: Option<&crate::allegiance::Vested>,
+) -> CultOutfit {
+    if let Some(cultist) = cultist {
+        return match cultist.tier {
+            crate::cult::CultistTier::Watching => CultOutfit::Watching,
+            crate::cult::CultistTier::Silent => CultOutfit::Silent,
+            crate::cult::CultistTier::Blooded => CultOutfit::Blooded,
+        };
+    }
+    match vested.filter(|vested| vested.faction == crate::arc::AntagId::Cult) {
+        Some(vested) => match vested.rung {
+            crate::allegiance::Rung::Hidden => CultOutfit::Civilian,
+            crate::allegiance::Rung::Open => CultOutfit::Silent,
+            crate::allegiance::Rung::Bound => CultOutfit::Blooded,
+        },
+        None => CultOutfit::Civilian,
+    }
+}
+
 pub(crate) fn configure_models(
     mut nodes: Query<(Entity, &Name, &mut Visibility), Without<CrewBody>>,
     mut roots: Query<&mut Visibility, With<CrewBody>>,
@@ -66,13 +97,20 @@ pub(crate) fn configure_models(
     actors: Query<(
         Option<&crate::body::Bloodstream>,
         Option<&crate::changeling::ChangelingForm>,
+        Option<&crate::cult::Cultist>,
+        Option<&crate::allegiance::Vested>,
     )>,
 ) {
     for (entity, name, mut visibility) in &mut nodes {
         let form_marker = marker_index(name.as_str(), "NpcForm");
         let hair_marker = marker_index(name.as_str(), "NpcHair");
         let revealed_hair = marker_index(name.as_str(), "NpcRevealHair");
-        if form_marker.is_none() && hair_marker.is_none() && revealed_hair.is_none() {
+        let outfit_marker = marker_index(name.as_str(), "NpcCult");
+        if form_marker.is_none()
+            && hair_marker.is_none()
+            && revealed_hair.is_none()
+            && outfit_marker.is_none()
+        {
             continue;
         }
         let Some(root) = crew_visual_ancestor(entity, &parents, &visuals) else {
@@ -84,14 +122,17 @@ pub(crate) fn configure_models(
         if !visual.prototype {
             continue;
         }
-        let (blood, form) = actors.get(visual.crew).unwrap_or((None, None));
+        let (blood, form, cultist, vested) =
+            actors.get(visual.crew).unwrap_or((None, None, None, None));
         let current = visual_form(
             form,
             blood.map_or(0.0, |blood| {
                 blood.0.status(chem_sim::StatusKind::Mutating).intensity
             }),
         );
-        let selected = if let Some(index) = form_marker {
+        let selected = if let Some(index) = outfit_marker {
+            index == cult_outfit(cultist, vested) as u8
+        } else if let Some(index) = form_marker {
             index == current
         } else if let Some(index) = hair_marker {
             current != 1 && index == visual.appearance.hair_style.min(3)
@@ -116,13 +157,53 @@ pub(crate) fn configure_models(
     }
 }
 
+/// Recolor the existing uniform when a convert turns or is freed. The private
+/// surface is retained, so chemistry tinting and active animations keep working.
+pub(crate) fn refresh_uniforms(
+    mut surfaces: Query<(&Name, &mut CrewSurface)>,
+    actors: Query<(
+        &CrewMember,
+        &CrewAppearance,
+        Option<&crate::cult::Cultist>,
+        Option<&crate::allegiance::Vested>,
+    )>,
+) {
+    for (name, mut surface) in &mut surfaces {
+        if !surface.prototype || !name.as_str().starts_with("NpcUniform__") {
+            continue;
+        }
+        let Ok((member, appearance, cultist, vested)) = actors.get(surface.crew) else {
+            continue;
+        };
+        let wanted = part_color(
+            name.as_str(),
+            &member.role,
+            appearance,
+            cult_outfit(cultist, vested),
+            surface.base_color,
+        );
+        if surface.base_color != wanted {
+            surface.base_color = wanted;
+        }
+    }
+}
+
 pub(crate) fn part_color(
     name: &str,
     role: &str,
     appearance: &CrewAppearance,
+    outfit: CultOutfit,
     fallback: Color,
 ) -> Color {
     if name.starts_with("NpcUniform__") {
+        if outfit != CultOutfit::Civilian {
+            return match outfit {
+                CultOutfit::Watching => Color::srgb(0.22, 0.18, 0.20),
+                CultOutfit::Silent => Color::srgb(0.11, 0.10, 0.14),
+                CultOutfit::Blooded => Color::srgb(0.18, 0.055, 0.085),
+                CultOutfit::Civilian => unreachable!(),
+            };
+        }
         let rgb = match role {
             "Bridge" => [0.67, 0.58, 0.86],
             "Service" => [0.86, 0.48, 0.72],
@@ -167,6 +248,10 @@ pub(crate) fn part_color(
     }
     fallback
 }
+
+#[cfg(test)]
+#[path = "appearance_cult_tests.rs"]
+mod cult_tests;
 
 #[cfg(test)]
 mod tests {
@@ -215,7 +300,7 @@ mod tests {
                         ..default()
                     },
                     prototype: true,
-                    theme: 9,
+                    theme: 1,
                 },
                 Visibility::Hidden,
                 ChildOf(actor),
@@ -347,11 +432,23 @@ mod tests {
     #[test]
     fn bridge_and_service_clothes_match_the_door_palette() {
         assert_eq!(
-            part_color("NpcUniform__shirt", "Bridge", &default(), Color::WHITE),
+            part_color(
+                "NpcUniform__shirt",
+                "Bridge",
+                &default(),
+                CultOutfit::Civilian,
+                Color::WHITE
+            ),
             Color::srgb(0.67, 0.58, 0.86)
         );
         assert_eq!(
-            part_color("NpcUniform__shirt", "Service", &default(), Color::WHITE),
+            part_color(
+                "NpcUniform__shirt",
+                "Service",
+                &default(),
+                CultOutfit::Civilian,
+                Color::WHITE
+            ),
             Color::srgb(0.86, 0.48, 0.72)
         );
         assert_eq!(marker_index("NpcHairMesh__scalp", "NpcHair"), None);

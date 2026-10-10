@@ -1537,6 +1537,220 @@ mod tests {
         ChemDb(ChemData::from_defs(reagents.0, reactions.0).unwrap())
     }
 
+    fn utility_station() -> App {
+        let mut app = App::new();
+        let areas = crate::lab::WalkableAreas::from_floor_plan();
+        app.add_plugins((
+            MinimalPlugins.build().disable::<bevy::time::TimePlugin>(),
+            bevy::state::app::StatesPlugin,
+            RepliconSharedPlugin::default(),
+        ))
+        .init_resource::<Time>()
+        .init_state::<AppState>()
+        .add_plugins(crate::utility_ai::UtilityAiPlugin)
+        .init_resource::<crate::crew::CrewPosts>()
+        .init_resource::<crate::instability::StationStability>()
+        .init_resource::<crate::orders::Shift>()
+        .init_resource::<crate::antagonist::UnderworldStanding>()
+        .init_resource::<crate::radio::RadioLog>()
+        .add_message::<crate::crew::ErrandResolved>()
+        .add_message::<crate::instability::StabilityEvent>()
+        .add_message::<crate::orders::FulfillmentApplied>()
+        .insert_resource(db())
+        .insert_resource(crate::nav::NavGraph::build(&areas, crate::nav::NAV_RADIUS))
+        .insert_resource(areas)
+        .add_systems(
+            Update,
+            crate::crew::run_errands.in_set(crate::utility_ai::UtilityAiSet::Navigate),
+        );
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::Playing);
+        app.update();
+        for (index, id) in [
+            "cargo.manifest",
+            "cargo.weigh",
+            "cargo.sort",
+            "cargo.dispatch",
+            "cargo.requisition",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.world_mut()
+                .resource_mut::<crate::utility_ai::UtilitySpots>()
+                .insert(id, Vec3::new(-4.0 + index as f32 * 2.0, 0.0, 0.0), 1);
+        }
+        app
+    }
+
+    #[test]
+    fn reloaded_station_residents_resume_utility_work_without_saved_routes() {
+        let mut roster: Vec<crate::crew::CrewDef> =
+            ron::from_str(include_str!("../assets/data/station.crew.ron")).unwrap();
+        roster.extend(
+            crate::crew::fluff::support_crew()
+                .iter()
+                .map(|(name, role)| crate::crew::CrewDef {
+                    name: (*name).into(),
+                    role: (*role).into(),
+                    color: [0.5; 3],
+                }),
+        );
+        // Matches the reported save: 25 residents had no route because utility
+        // work owns an Errand or is stationary; only these six retained one.
+        let routed = [
+            "Steward Amari",
+            "Dr. Vance",
+            "Orderly Imani",
+            "Paramedic Hale",
+            "Chief Engineer Morrow",
+            "Nurse Okonkwo",
+        ];
+        let mut source = World::new();
+        source.insert_resource(db());
+        source.init_resource::<PendingWorldState>();
+        source.init_resource::<CachedWorldState>();
+        let start = Vec3::new(0.0, crate::crew::BODY_OFFSET, -2.0);
+        for member in &roster {
+            let mut actor = source.spawn((
+                crate::crew::CrewMember {
+                    name: member.name.clone(),
+                    role: member.role.clone(),
+                },
+                Transform::from_translation(start),
+                crate::body::Body::default(),
+                crate::body::Bloodstream::default(),
+            ));
+            if routed.contains(&member.name.as_str()) {
+                actor.insert(crate::crew::CrewRoute::standing());
+            }
+        }
+        source.run_system_once(capture_world_cache).unwrap();
+        let mut saved = source.resource::<CachedWorldState>().0.clone().unwrap();
+        assert_eq!(saved.crew.len(), 31);
+        assert_eq!(
+            saved
+                .crew
+                .iter()
+                .filter(|crew| crew.route.is_none())
+                .count(),
+            25
+        );
+
+        // A second round trip must also reconstruct controllers from physical
+        // facts, rather than depending on frame-level actions being serialized.
+        for reload in 1..=2 {
+            let decoded: WorldSave = ron::from_str(&ron::ser::to_string(&saved).unwrap()).unwrap();
+            let mut app = utility_station();
+            app.insert_resource(PendingWorldState {
+                crew: decoded.crew,
+                ..default()
+            });
+            app.init_resource::<CachedWorldState>();
+            let actors: Vec<_> = roster
+                .iter()
+                .map(|member| {
+                    app.world_mut()
+                        .spawn((
+                            crate::crew::CrewMember {
+                                name: member.name.clone(),
+                                role: member.role.clone(),
+                            },
+                            Transform::default(),
+                            crate::crew::StationResident,
+                            crate::crew::Ambient::new(0.0),
+                            crate::crew::CrewRoute::standing(),
+                            crate::crew::NeedsDepartmentPlacement,
+                        ))
+                        .id()
+                })
+                .collect();
+            // Map population and physical restoration run in Update; utility
+            // activation first sees their restored bodies in the next PreUpdate.
+            app.world_mut()
+                .run_system_once(restore_physical_world)
+                .unwrap();
+            app.update();
+            let skipped: Vec<_> = actors
+                .iter()
+                .filter(|actor| {
+                    app.world()
+                        .get::<crate::utility_ai::UtilityAgent>(**actor)
+                        .is_none()
+                })
+                .map(|actor| {
+                    app.world()
+                        .get::<crate::crew::CrewMember>(*actor)
+                        .unwrap()
+                        .name
+                        .clone()
+                })
+                .collect();
+            assert!(
+                skipped.is_empty(),
+                "reload {reload} skipped AI activation for {skipped:?}"
+            );
+            let cargo: Vec<_> = actors
+                .iter()
+                .filter(|actor| {
+                    app.world()
+                        .get::<crate::crew::CrewMember>(**actor)
+                        .unwrap()
+                        .role
+                        == "Cargo"
+                })
+                .map(|actor| {
+                    (
+                        *actor,
+                        app.world().get::<Transform>(*actor).unwrap().translation,
+                    )
+                })
+                .collect();
+            let mut moved = false;
+            for _ in 0..500 {
+                app.world_mut()
+                    .resource_mut::<Time>()
+                    .advance_by(std::time::Duration::from_secs_f32(0.1));
+                app.update();
+                moved |= cargo.iter().any(|(actor, position)| {
+                    app.world()
+                        .get::<Transform>(*actor)
+                        .unwrap()
+                        .translation
+                        .distance(*position)
+                        > 0.5
+                });
+                if moved
+                    && app
+                        .world()
+                        .resource::<crate::utility_ai::CargoWorkState>()
+                        .processed
+                        > 0
+                {
+                    break;
+                }
+            }
+            assert!(moved, "reload {reload}: restored Cargo crew never walked");
+            assert!(
+                app.world()
+                    .resource::<crate::utility_ai::CargoWorkState>()
+                    .processed
+                    > 0,
+                "reload {reload}: restored crew never completed real freight work"
+            );
+            app.world_mut()
+                .run_system_once(capture_world_cache)
+                .unwrap();
+            saved = app
+                .world()
+                .resource::<CachedWorldState>()
+                .0
+                .clone()
+                .unwrap();
+        }
+    }
+
     #[test]
     fn physical_world_round_trip_keeps_injuries_doses_positions_and_machine_contents() {
         let db = db();

@@ -52,7 +52,7 @@ impl Plugin for FxPlugin {
                     update_status_readout,
                     update_hallucination_cue,
                     animate_chemist_body,
-                    animate_crew_body,
+                    animate_crew_body.after(crate::crew::appearance::refresh_uniforms),
                     animate_test_subject,
                 )
                     .run_if(in_state(AppState::Playing)),

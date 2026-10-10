@@ -171,7 +171,7 @@ pub fn assistant_profile(name: &str) -> Option<NpcJobProfile> {
 /// derives its profile from a roster this character is deliberately absent from.
 pub fn control_for_scripted_resident(
     name: &str,
-    route: &CrewRoute,
+    route: Option<&CrewRoute>,
     owner: Option<&ControlOwner>,
 ) -> Option<(UtilityControlBundle, NpcJobProfile)> {
     let profile = assistant_profile(name)?;
@@ -180,7 +180,7 @@ pub fn control_for_scripted_resident(
     }
     let seed = stable_text_key(name);
     let mut control = UtilityControlBundle::new(UtilityAgent::new(seed, (seed % 500) as u16));
-    if route.is_moving() {
+    if route.is_some_and(CrewRoute::is_moving) {
         control.locomotion = LocomotionOwner::CrewRoute;
         control.activity = NpcActivity::Traveling;
     }
@@ -213,13 +213,15 @@ fn activate_scripted_residents(
         (
             Entity,
             &CrewMember,
-            &crate::crew::CrewRoute,
+            Option<&crate::crew::CrewRoute>,
             Option<&ControlOwner>,
         ),
         (
             With<Ambient>,
             Without<UtilityAgent>,
             Without<crate::social::NpcCommitment>,
+            Without<crate::crew::Errand>,
+            Without<crate::combat::Pursuit>,
         ),
     >,
 ) {
@@ -340,7 +342,7 @@ mod tests {
     #[test]
     fn activation_never_takes_a_body_another_controller_is_driving() {
         let route = CrewRoute::to(Vec3::X);
-        let (control, _) = control_for_scripted_resident("Tech Boyle", &route, None)
+        let (control, _) = control_for_scripted_resident("Tech Boyle", Some(&route), None)
             .expect("an unowned body can be adopted");
         assert_eq!(control.locomotion, LocomotionOwner::CrewRoute);
         assert_eq!(control.activity, NpcActivity::Traveling);
@@ -352,9 +354,25 @@ mod tests {
             ControlOwner::Incapacitated,
         ] {
             assert!(
-                control_for_scripted_resident("Tech Boyle", &route, Some(&owner)).is_none(),
+                control_for_scripted_resident("Tech Boyle", Some(&route), Some(&owner)).is_none(),
                 "{owner:?} still owns the body",
             );
+        }
+    }
+
+    #[test]
+    fn scripted_residents_reconstruct_stationary_control_without_a_route() {
+        for name in ["Tech Boyle", "Grower Aleksy"] {
+            let (control, _) = control_for_scripted_resident(name, None, None).unwrap();
+            assert_eq!(control.control, ControlOwner::UtilityAction);
+            assert_eq!(control.locomotion, LocomotionOwner::None);
+            assert_eq!(control.activity, NpcActivity::Idle);
+            assert!(control_for_scripted_resident(
+                name,
+                None,
+                Some(&ControlOwner::MedicalTransport),
+            )
+            .is_none());
         }
     }
 }

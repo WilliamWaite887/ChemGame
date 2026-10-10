@@ -85,7 +85,7 @@ fn sample(
     }
     item
 }
-fn reset_shot(world: &mut World) {
+pub(super) fn reset_shot(world: &mut World) {
     if !world.resource::<TrailerSession>().reset {
         return;
     }

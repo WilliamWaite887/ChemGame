@@ -8,6 +8,8 @@ use std::collections::HashMap;
 #[cfg(debug_assertions)]
 pub(crate) mod asset_tour;
 #[cfg(debug_assertions)]
+mod cult_outfits;
+#[cfg(debug_assertions)]
 mod cult_polish;
 #[cfg(debug_assertions)]
 mod cult_tour;

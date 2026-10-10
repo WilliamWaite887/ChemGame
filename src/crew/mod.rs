@@ -136,10 +136,14 @@ impl Plugin for CrewPlugin {
                     // spawned locally.
                     (
                         dress_crew,
-                        redress_vested.after(dress_crew),
                         configure_crew_faces.after(dress_crew),
-                        appearance::configure_models.after(dress_crew),
+                        appearance::configure_models
+                            .after(dress_crew)
+                            .after(crate::allegiance::sync_vestments),
                         tag_crew_surfaces.after(dress_crew),
+                        appearance::refresh_uniforms
+                            .after(tag_crew_surfaces)
+                            .after(crate::allegiance::sync_vestments),
                         attach_crew_animation.after(dress_crew),
                         drive_crew_animation
                             .after(attach_crew_animation)
@@ -742,39 +746,18 @@ fn spawn_z() -> f32 {
     crate::lab::ROOMS[crate::lab::LOBBY].max_z + 2.5
 }
 
-/// NPC species and the existing Cult outfits share the animation contract.
+/// Each NPC keeps its species rig; cult clothing is selected inside that scene.
 #[derive(Resource)]
 pub struct CrewAssets {
     models: Vec<CrewModelAsset>,
 }
 
 impl CrewAssets {
-    fn model_for(
-        &self,
-        _role: &str,
-        herald: bool,
-        cultist: Option<&crate::cult::Cultist>,
-        vested: Option<&crate::allegiance::Vested>,
-        appearance: &CrewAppearance,
-    ) -> (usize, &CrewModelAsset) {
-        use crate::allegiance::Rung;
+    fn model_for(&self, herald: bool, appearance: &CrewAppearance) -> (usize, &CrewModelAsset) {
         let theme = if herald {
-            5
-        } else if let Some(cultist) = cultist {
-            match cultist.tier {
-                crate::cult::CultistTier::Watching => 6,
-                crate::cult::CultistTier::Silent => 7,
-                crate::cult::CultistTier::Blooded => 8,
-            }
-        } else if let Some(vested) = vested {
-            // A resident who has turned wears the acolyte look for their
-            // rung. Hidden members never carry `Vested` at all.
-            match vested.rung {
-                Rung::Hidden | Rung::Open => 7,
-                Rung::Bound => 8,
-            }
+            0
         } else {
-            9 + appearance.species as usize
+            1 + appearance.species as usize
         };
         (theme, &self.models[theme])
     }
@@ -809,55 +792,7 @@ fn load_crew_assets(
         models: vec![
             load_crew_model(
                 &mut commands,
-                "3dassets/glb/first_char_medical.glb",
-                &asset_server,
-                &mut animation_graphs,
-            ),
-            load_crew_model(
-                &mut commands,
-                "3dassets/glb/first_char_security.glb",
-                &asset_server,
-                &mut animation_graphs,
-            ),
-            load_crew_model(
-                &mut commands,
-                "3dassets/glb/first_char_engineering.glb",
-                &asset_server,
-                &mut animation_graphs,
-            ),
-            load_crew_model(
-                &mut commands,
-                "3dassets/glb/first_char_cargo.glb",
-                &asset_server,
-                &mut animation_graphs,
-            ),
-            load_crew_model(
-                &mut commands,
-                "3dassets/glb/first_char_service.glb",
-                &asset_server,
-                &mut animation_graphs,
-            ),
-            load_crew_model(
-                &mut commands,
                 "3dassets/glb/first_char_corwin.glb",
-                &asset_server,
-                &mut animation_graphs,
-            ),
-            load_crew_model(
-                &mut commands,
-                "3dassets/glb/first_char_cult_watching.glb",
-                &asset_server,
-                &mut animation_graphs,
-            ),
-            load_crew_model(
-                &mut commands,
-                "3dassets/glb/first_char_cult_silent.glb",
-                &asset_server,
-                &mut animation_graphs,
-            ),
-            load_crew_model(
-                &mut commands,
-                "3dassets/glb/first_char_cult_blooded.glb",
                 &asset_server,
                 &mut animation_graphs,
             ),
@@ -1018,8 +953,6 @@ fn dress_crew(
             &CrewMember,
             &CrewAppearance,
             Has<crate::cult::CultHerald>,
-            Option<&crate::cult::Cultist>,
-            Option<&crate::allegiance::Vested>,
         ),
         Changed<CrewAppearance>,
     >,
@@ -1030,7 +963,7 @@ fn dress_crew(
         return;
     };
 
-    for (entity, member, appearance, herald, cultist, vested) in &crew {
+    for (entity, member, appearance, herald) in &crew {
         if let Ok(children) = children.get(entity) {
             for child in children.iter().filter(|child| visuals.contains(*child)) {
                 commands.entity(child).despawn();
@@ -1041,7 +974,7 @@ fn dress_crew(
         // the children below. Mirrors `player::dress_chemists`'s identical fix.
         commands.entity(entity).insert_if_new(Visibility::default());
 
-        let (theme, model) = assets.model_for(&member.role, herald, cultist, vested, appearance);
+        let (theme, model) = assets.model_for(herald, appearance);
         spawn_crew_body(&mut commands, entity, member, appearance, theme, model);
     }
 }
@@ -1059,7 +992,7 @@ fn spawn_crew_body(
         Name::new(format!("{} department character", member.role)),
         WorldAssetRoot(model.scene.clone()),
         Transform::from_translation(body_rest),
-        if theme >= 9 {
+        if theme != 0 {
             Visibility::Hidden
         } else {
             Visibility::Inherited
@@ -1070,54 +1003,11 @@ fn spawn_crew_body(
             rest_rotation: Quat::IDENTITY,
             face_variant: appearance.face_variant.min(2),
             appearance: *appearance,
-            prototype: theme >= 9,
+            prototype: theme != 0,
             theme,
         },
         ChildOf(entity),
     ));
-}
-
-/// Swaps a resident's body when they turn, or are freed, mid-session.
-///
-/// `dress_crew` dresses once, on arrival. This only ever *replaces* a body
-/// that already exists with the wrong theme — never adds one — so a crew
-/// member whose `Vested` arrives on the same frame as its appearance is left
-/// to `dress_crew`, which already reads `Vested`. Runs on every peer: the
-/// input is the replicated component, not the authority's ledger.
-#[allow(clippy::type_complexity)]
-fn redress_vested(
-    mut commands: Commands,
-    assets: Option<Res<CrewAssets>>,
-    mut removed: RemovedComponents<crate::allegiance::Vested>,
-    changed: Query<Entity, Changed<crate::allegiance::Vested>>,
-    crew: Query<(
-        &CrewMember,
-        &CrewAppearance,
-        Has<crate::cult::CultHerald>,
-        Option<&crate::cult::Cultist>,
-        Option<&crate::allegiance::Vested>,
-        &Children,
-    )>,
-    bodies: Query<&CrewBody>,
-) {
-    let Some(assets) = assets else {
-        removed.clear();
-        return;
-    };
-    for entity in removed.read().chain(changed.iter()) {
-        let Ok((member, appearance, herald, cultist, vested, children)) = crew.get(entity) else {
-            continue;
-        };
-        let (theme, model) = assets.model_for(&member.role, herald, cultist, vested, appearance);
-        let Some(old) = children
-            .iter()
-            .find(|child| bodies.get(*child).is_ok_and(|body| body.theme != theme))
-        else {
-            continue;
-        };
-        commands.entity(old).despawn();
-        spawn_crew_body(&mut commands, entity, member, appearance, theme, model);
-    }
 }
 
 fn attach_crew_animation(
@@ -1429,7 +1319,11 @@ fn tag_crew_surfaces(
     >,
     parents: Query<&ChildOf>,
     visuals: Query<&CrewBody>,
-    members: Query<&CrewMember>,
+    members: Query<(
+        &CrewMember,
+        Option<&crate::cult::Cultist>,
+        Option<&crate::allegiance::Vested>,
+    )>,
 ) {
     for (entity, material, name) in &meshes {
         let Some(visual_entity) = crew_visual_ancestor(entity, &parents, &visuals) else {
@@ -1442,13 +1336,20 @@ fn tag_crew_surfaces(
             continue;
         };
         if visual.prototype {
-            let role = members
-                .get(visual.crew)
-                .map_or("Service", |member| member.role.as_str());
+            let (role, outfit) = members.get(visual.crew).map_or(
+                ("Service", appearance::CultOutfit::Civilian),
+                |(member, cultist, vested)| {
+                    (
+                        member.role.as_str(),
+                        appearance::cult_outfit(cultist, vested),
+                    )
+                },
+            );
             source.base_color = appearance::part_color(
                 name.map_or("", |name| name.as_str()),
                 role,
                 &visual.appearance,
+                outfit,
                 source.base_color,
             );
         }

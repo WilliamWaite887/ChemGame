@@ -108,9 +108,11 @@ impl DepartmentRoster {
 /// Builds the shared controller state for a resident still owned by the legacy
 /// ambient controller. The caller owns component insertion so department-local
 /// markers and state never leak into this shared boundary.
+/// A resident restored during work may have no route: locomotion is temporary
+/// state, not an eligibility requirement for reconstructing their controller.
 pub fn control_for_resident(
     name: &str,
-    route: &CrewRoute,
+    route: Option<&CrewRoute>,
     owner: Option<&ControlOwner>,
     roster: DepartmentRoster,
 ) -> Option<(UtilityControlBundle, NpcJobProfile)> {
@@ -120,7 +122,7 @@ pub fn control_for_resident(
     }
     let seed = stable_text_key(name);
     let mut control = UtilityControlBundle::new(UtilityAgent::new(seed, (seed % 500) as u16));
-    if route.is_moving() {
+    if route.is_some_and(CrewRoute::is_moving) {
         control.locomotion = LocomotionOwner::CrewRoute;
         control.activity = NpcActivity::Traveling;
     }
@@ -189,12 +191,27 @@ mod tests {
     #[test]
     fn migration_preserves_motion_and_rejects_a_competing_owner() {
         let route = CrewRoute::to(Vec3::X);
-        let (control, _) = control_for_resident("Core One", &route, None, ROSTER).unwrap();
+        let (control, _) = control_for_resident("Core One", Some(&route), None, ROSTER).unwrap();
         assert_eq!(control.locomotion, LocomotionOwner::CrewRoute);
         assert_eq!(control.activity, NpcActivity::Traveling);
         assert!(control_for_resident(
             "Core One",
-            &route,
+            Some(&route),
+            Some(&ControlOwner::MedicalTransport),
+            ROSTER,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn migration_reconstructs_stationary_control_without_a_route() {
+        let (control, _) = control_for_resident("Core One", None, None, ROSTER).unwrap();
+        assert_eq!(control.control, ControlOwner::UtilityAction);
+        assert_eq!(control.locomotion, LocomotionOwner::None);
+        assert_eq!(control.activity, NpcActivity::Idle);
+        assert!(control_for_resident(
+            "Core One",
+            None,
             Some(&ControlOwner::MedicalTransport),
             ROSTER,
         )

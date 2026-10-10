@@ -274,13 +274,15 @@ fn activate_cargo_pilot(
         (
             Entity,
             &CrewMember,
-            &crate::crew::CrewRoute,
+            Option<&crate::crew::CrewRoute>,
             Option<&ControlOwner>,
         ),
         (
             With<Ambient>,
             Without<UtilityAgent>,
             Without<crate::social::NpcCommitment>,
+            Without<crate::crew::Errand>,
+            Without<crate::combat::Pursuit>,
         ),
     >,
 ) {

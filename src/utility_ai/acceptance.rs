@@ -487,6 +487,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn route_less_activation_preserves_existing_errands_and_pursuits() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        for (name, role) in [
+            ("Miner Sato", "Cargo"),
+            ("Dr. Vance", "Medical"),
+            ("Officer Reyes", "Security"),
+            ("Chief Engineer Morrow", "Engineering"),
+            ("Chef Dubois", "Service"),
+            ("Janitor Malik", "Service"),
+            ("Botanist Ivy", "Botany"),
+            ("Helmsman Odera", "Bridge"),
+            ("Tech Boyle", "Engineering"),
+            ("Grower Aleksy", "Botany"),
+        ] {
+            let mut app = station();
+            let mut actors = Vec::new();
+            for pursuing in [false, true] {
+                let actor = app
+                    .world_mut()
+                    .spawn((
+                        CrewMember {
+                            name: name.into(),
+                            role: role.into(),
+                        },
+                        StationResident,
+                        crate::crew::Ambient::new(0.0),
+                        Transform::from_translation(in_the_bay()),
+                        crate::body::Body::default(),
+                        crate::body::Bloodstream::default(),
+                    ))
+                    .id();
+                if pursuing {
+                    app.world_mut()
+                        .entity_mut(actor)
+                        .insert(crate::combat::Pursuit::new(2.0, 1.0, 1));
+                } else {
+                    app.world_mut()
+                        .run_system_once(move |mut commands: Commands| {
+                            crate::crew::send_on_errand(
+                                &mut commands,
+                                actor,
+                                crate::crew::ErrandGoal::Point(in_the_bay() + Vec3::X),
+                            );
+                        })
+                        .unwrap();
+                }
+                actors.push(actor);
+            }
+            tick(&mut app, 0.1);
+            for actor in actors {
+                assert!(
+                    app.world().get::<UtilityAgent>(actor).is_none(),
+                    "activation took {name}'s existing locomotion"
+                );
+            }
+        }
+    }
+
     /// The covert providers are actually reached by the real schedule.
     ///
     /// This is the test the whole module exists for. Everything the per-packet

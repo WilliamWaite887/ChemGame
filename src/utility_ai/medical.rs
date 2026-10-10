@@ -364,11 +364,18 @@ fn activate_medical_response(
     mut commands: Commands,
     social: Option<Res<crate::social::SocialState>>,
     residents: Query<
-        (Entity, &CrewMember, &CrewRoute, Option<&ControlOwner>),
+        (
+            Entity,
+            &CrewMember,
+            Option<&CrewRoute>,
+            Option<&ControlOwner>,
+        ),
         (
             With<Ambient>,
             Without<UtilityAgent>,
             Without<crate::social::NpcCommitment>,
+            Without<crate::crew::Errand>,
+            Without<crate::combat::Pursuit>,
         ),
     >,
 ) {

@@ -190,10 +190,15 @@ fn activate_bridge_workers(
         (
             Entity,
             &CrewMember,
-            &CrewRoute,
+            Option<&CrewRoute>,
             Option<&super::ControlOwner>,
         ),
-        (With<crate::crew::Ambient>, Without<super::UtilityAgent>),
+        (
+            With<crate::crew::Ambient>,
+            Without<super::UtilityAgent>,
+            Without<crate::crew::Errand>,
+            Without<crate::combat::Pursuit>,
+        ),
     >,
 ) {
     for (entity, member, route, owner) in &residents {
@@ -509,10 +514,10 @@ mod tests {
     #[test]
     fn migration_respects_a_competing_controller() {
         let route = CrewRoute::standing();
-        assert!(control_for_resident(BRIDGE_CORE[0], &route, None, BRIDGE_ROSTER).is_some());
+        assert!(control_for_resident(BRIDGE_CORE[0], Some(&route), None, BRIDGE_ROSTER).is_some());
         assert!(control_for_resident(
             BRIDGE_CORE[0],
-            &route,
+            Some(&route),
             Some(&ControlOwner::MedicalTransport),
             BRIDGE_ROSTER,
         )

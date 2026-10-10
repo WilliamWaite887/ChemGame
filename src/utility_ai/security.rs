@@ -280,10 +280,15 @@ fn activate_security_workers(
         (
             Entity,
             &CrewMember,
-            &CrewRoute,
+            Option<&CrewRoute>,
             Option<&super::ControlOwner>,
         ),
-        (With<crate::crew::Ambient>, Without<super::UtilityAgent>),
+        (
+            With<crate::crew::Ambient>,
+            Without<super::UtilityAgent>,
+            Without<crate::crew::Errand>,
+            Without<crate::combat::Pursuit>,
+        ),
     >,
 ) {
     for (entity, member, route, owner) in &residents {
@@ -801,13 +806,13 @@ mod tests {
     fn migration_respects_a_competing_controller() {
         let route = CrewRoute::standing();
         assert!(
-            control_for_resident(SECURITY_CORE[0], &route, None, SECURITY_ROSTER).is_some(),
+            control_for_resident(SECURITY_CORE[0], Some(&route), None, SECURITY_ROSTER).is_some(),
             "an ambient officer migrates"
         );
         assert!(
             control_for_resident(
                 SECURITY_CORE[0],
-                &route,
+                Some(&route),
                 Some(&ControlOwner::MedicalTransport),
                 SECURITY_ROSTER,
             )

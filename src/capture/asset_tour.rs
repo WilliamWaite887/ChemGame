@@ -39,6 +39,7 @@ pub(super) fn register(app: &mut App) {
     std::fs::create_dir_all(&output).expect("create asset-tour output directory");
     super::cult_tour::register(app);
     super::cult_polish::register(app);
+    super::cult_outfits::register(app);
     super::effect_tour::register(app);
     app.insert_resource(AssetTour {
         output,
@@ -53,6 +54,7 @@ pub(super) fn register(app: &mut App) {
         tour.after(super::fly_camera)
             .after(super::cult_tour::ReviewUpdate)
             .after(super::effect_tour::ReviewUpdate)
+            .after(super::cult_outfits::ReviewUpdate)
             .run_if(in_state(AppState::Playing))
             .run_if(resource_exists::<MapReady>)
             .run_if(resource_exists::<AssetTour>)
@@ -71,6 +73,7 @@ fn stop_tour(mut commands: Commands) {
     commands.remove_resource::<AssetTour>();
     commands.remove_resource::<super::cult_tour::CultReview>();
     commands.remove_resource::<super::effect_tour::EffectReview>();
+    commands.remove_resource::<super::cult_outfits::OutfitReview>();
     commands.remove_resource::<crate::blob::visual_review::BlobReview>();
     commands.remove_resource::<crate::rogue_ai::visual_review::AiReview>();
     commands.remove_resource::<crate::changeling::presentation::review::ChangelingReview>();
@@ -170,6 +173,7 @@ fn tour(
     ai: Option<Res<crate::rogue_ai::visual_review::AiReview>>,
     changeling: Option<Res<crate::changeling::presentation::review::ChangelingReview>>,
     spy: Option<Res<crate::spy::visual_review::SpyReview>>,
+    outfits: Option<Res<super::cult_outfits::OutfitReview>>,
 ) {
     if cult.as_ref().is_some_and(|review| !review.ready)
         || blob.as_ref().is_some_and(|review| !review.ready)
@@ -179,7 +183,9 @@ fn tour(
     {
         return;
     }
-    let views = if std::env::args().any(|arg| arg == "--cult-polish-tour") {
+    let views = if outfits.is_some() {
+        super::cult_outfits::VIEWS
+    } else if std::env::args().any(|arg| arg == "--cult-polish-tour") {
         super::cult_polish::VIEWS
     } else if spy.is_some() {
         crate::spy::visual_review::VIEWS
