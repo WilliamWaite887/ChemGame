@@ -4011,6 +4011,14 @@
 }
 {
 "classname" "utility_spot"
+"origin" "-660 2410 0"
+"id" "engineering.atmos.air_handler"
+"capacity" "1"
+"face_work" "true"
+"angles" "0 180 0"
+}
+{
+"classname" "utility_spot"
 "origin" "-656 3000 0"
 "id" "engineering.power.monitor"
 "capacity" "1"
@@ -7143,6 +7151,51 @@
 "kind" "eng.gas_canister_rack"
 "angles" "0 -90 0"
 }
+// Atmos: the gas store runs the length of the south strip with its transfer
+// pump at the west end, the air handler is plumbed in along the east wall
+// either side of its hub, and service gear hangs either side of the door.
+{
+"classname" "decoration_spot"
+"origin" "-848 2128 0"
+"kind" "eng.gas_canister_rack"
+"angles" "0 -90 0"
+}
+{
+"classname" "decoration_spot"
+"origin" "-928 2128 0"
+"kind" "eng.gas_canister_rack"
+"angles" "0 -90 0"
+}
+{
+"classname" "decoration_spot"
+"origin" "-1024 2132 0"
+"kind" "eng.pump_assembly"
+"angles" "0 -90 0"
+}
+{
+"classname" "decoration_spot"
+"origin" "-605 2330 0"
+"kind" "eng.pipe_manifold"
+"angles" "0 0 0"
+}
+{
+"classname" "decoration_spot"
+"origin" "-605 2490 0"
+"kind" "eng.pipe_manifold"
+"angles" "0 0 0"
+}
+{
+"classname" "decoration_spot"
+"origin" "-1000 2635 0"
+"kind" "eng.cable_junction"
+"angles" "0 90 0"
+}
+{
+"classname" "decoration_spot"
+"origin" "-700 2635 0"
+"kind" "eng.parts_shelf"
+"angles" "0 90 0"
+}
 // entity 272
 {
 "classname" "decoration_spot"
@@ -9429,6 +9482,65 @@
 "origin" "-1256 1040 -96"
 "angles" "0 180 0"
 "id" "duct.service"
+}
+// Air Net scrubbers (src/air): intakes that draw room air in and filter the
+// smoke out, one per department across the room from its supply vent so the
+// air sweeps the room. The suffix names the department, so a shut duct turns
+// its scrubber off too. Chemistry has no duct: its fume hood and a Mixing Hall
+// intake are always on. Facing is into the room, like the vents.
+{
+"classname" "crisis_spot"
+"origin" "116 740 20"
+"angles" "0 0 0"
+"id" "air.scrubber.medical"
+}
+{
+"classname" "crisis_spot"
+"origin" "76 3440 20"
+"angles" "0 0 0"
+"id" "air.scrubber.security"
+}
+{
+"classname" "crisis_spot"
+"origin" "-604 3600 20"
+"angles" "0 0 0"
+"id" "air.scrubber.engineering"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1680 2104 20"
+"angles" "0 -90 0"
+"id" "air.scrubber.cargo"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1080 1896 20"
+"angles" "0 90 0"
+"id" "air.scrubber.service"
+}
+{
+"classname" "crisis_spot"
+"origin" "-1120 -536 20"
+"angles" "0 -90 0"
+"id" "air.scrubber.botany"
+}
+{
+"classname" "crisis_spot"
+"origin" "-200 1664 20"
+"angles" "0 -90 0"
+"id" "air.scrubber.bridge"
+}
+{
+"classname" "crisis_spot"
+"origin" "180 416 40"
+"angles" "0 0 0"
+"id" "air.scrubber.chemistry_hood"
+}
+{
+"classname" "crisis_spot"
+"origin" "216 -160 20"
+"angles" "0 0 0"
+"id" "air.scrubber.chemistry_mixing"
 }
 {
 "classname" "crisis_spot"

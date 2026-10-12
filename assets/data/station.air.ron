@@ -1,0 +1,91 @@
+// Air and smoke tuning.
+//
+// `sim` is `air_sim::Params` and is read by the crate's own tests as well as
+// the game, so what the tests prove is what ships. `smoke` is the game's side:
+// how releases enter the air and how breathing it doses a body.
+(
+    sim: (
+        // Metres per cell and fixed steps per second. One lattice unit of air
+        // speed is cell * step_hz = 10 m/s.
+        cell: 0.5,
+        step_hz: 20.0,
+        // Lattice-Boltzmann relaxation time (Cleanup-crew used 0.55, which sat
+        // near the stability limit) and the air speed limit, in cells/step.
+        tau: 0.7,
+        max_speed: 0.15,
+        // How fast smoke spreads by itself (m²/s), and how long normal air
+        // takes to halve it.
+        diffusion: 0.3,
+        dilution_half_life: 60.0,
+        // Air is only simulated this far around the smoke.
+        active_margin: 8.0,
+        source_push: 0.004,
+        vent_push: 0.003,
+        vent_flow: 0.03,
+        vent_radius: 1.5,
+        // A scrubber draws smoke toward its grille at scrubber_draw m/s,
+        // fading out at scrubber_reach metres of walking distance, and
+        // filters scrubber_filter of what is within scrubber_radius per second.
+        scrubber_draw: 0.75,
+        scrubber_reach: 16.0,
+        scrubber_radius: 1.5,
+        scrubber_filter: 1.0,
+        blast_push: 0.02,
+        blast_shove: 0.5,
+        stair_exchange: 0.15,
+    ),
+    smoke: (
+        // Units inhaled per beat per unit/m² of smoke at the body.
+        breath: 2.0,
+        // Doses below this are not taken at all, so trace smoke never writes
+        // an exposure record.
+        min_dose: 0.25,
+        // A plume that has finished emitting is gone below this many units.
+        spent_below: 0.3,
+        // How long each kind of release takes to come out. A spill uses its
+        // reagent's own ReleaseSmoke seconds instead. (The share of the batch
+        // a smoking reaction vents is `hazards::SMOKE_SHARE`.)
+        reaction_seconds: 3.0,
+        projector_seconds: 1.5,
+        duct_seconds: 4.0,
+        siege_seconds: 3.0,
+        // A spy smoke charge carries no chemistry, only this much smoke, let
+        // out in a burst.
+        obscurant_units: 20.0,
+        obscurant_seconds: 1.0,
+        // Units/m² at which the volume renders fully thick.
+        full_density: 1.5,
+        // Units/m² of harmful smoke crew walk around, notice and report. At
+        // 0.3 it hangs down to head height (see smoke_volume.wgsl).
+        avoid_density: 0.3,
+    ),
+    filters: (
+        // Units a scrubber filter catches before it fouls and stops drawing,
+        // and units of a working wash that clean one. A smoky reaction near a
+        // grille puts a few units in; a big spill or a duct dose, a lot.
+        capacity: 40.0,
+        wash_units: 10,
+        // How long a tech waits at the counter, and how long before a tech who
+        // was turned away or gave up asks again, seconds.
+        patience: 300.0,
+        retry_seconds: 120.0,
+        // What a department's own work puts into its filter, units/minute.
+        // At 0.5 a quiet department's filter lasts about 80 minutes; Botany's
+        // soil and spores and Cargo's grit wear theirs out several times faster.
+        default_per_minute: 0.5,
+        departments: [
+            (department: "botany", per_minute: 3.0, residue: Organic),
+            (department: "cargo", per_minute: 2.5, residue: Grime),
+            (department: "service", per_minute: 1.0, residue: Organic),
+        ],
+    ),
+    // A faulted air handler in Atmos bleeds this into one department's vent
+    // line, a puff every few seconds, until Engineering repairs it. Ammonia:
+    // it stings, it drives crew out, and it cakes scrubber filters caustic.
+    atmos: (
+        reagent: "ammonia",
+        units: 5,
+        every_seconds: 10.0,
+        footprint: 0.75,
+    ),
+)

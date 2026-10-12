@@ -40,6 +40,8 @@ use crate::chem_data::ChemDb;
 use crate::combat::Pursuit;
 use crate::containers::{active_hand_item, ActiveHand, Container, InventorySlot};
 use crate::crew::{spawn_crew_member, CrewDef, CrewPhase, CrewRoute};
+use crate::hazards::SmokeKind;
+#[cfg(test)]
 use crate::hazards::{SmokeCloud, SmokePayload};
 use crate::interaction::{InteractRequested, Interactable};
 use crate::lab::{CrisisSpots, MapReady};
@@ -49,9 +51,8 @@ use crate::player::Chemist;
 use crate::radio::{RadioEntry, RadioLog};
 use crate::AppState;
 
-/// How long a smoke cloud a breach vents lasts, relative to a reaction's own.
+/// Radius of the disc a breach vents its gas into, metres.
 const BREACH_SMOKE_RADIUS: f32 = 2.6;
-const BREACH_SMOKE_LIFETIME: f32 = 8.0;
 
 pub struct ShowdownPlugin;
 
@@ -532,17 +533,14 @@ fn run_siege(
     let _ = payload.add(gas, Units::whole(units));
 
     crate::cult::emit_sound(&mut sounds, crate::audio::Sfx::HazardSmoke, origin);
-    commands.spawn((
-        SmokeCloud {
-            radius: BREACH_SMOKE_RADIUS,
-            remaining: BREACH_SMOKE_LIFETIME,
-        },
-        SmokePayload(payload),
-        Transform::from_translation(origin),
-        Visibility::default(),
-        Replicated,
-        crate::until_we_leave_the_lab(),
-    ));
+    crate::hazards::spawn_smoke(
+        &mut commands,
+        SmokeKind::Siege,
+        BREACH_SMOKE_RADIUS,
+        payload,
+        None,
+        origin,
+    );
 }
 
 // The plan for this milestone also had a siege periodically claiming a machine

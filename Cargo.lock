@@ -155,6 +155,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "air_sim"
+version = "0.1.0"
+dependencies = [
+ "ron 0.11.0",
+ "serde",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2312,6 +2320,7 @@ version = "0.1.0"
 dependencies = [
  "accesskit",
  "aes-gcm-siv",
+ "air_sim",
  "bevy",
  "bevy-steamworks",
  "bevy_common_assets",

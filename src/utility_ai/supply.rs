@@ -23,6 +23,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
+use rand::prelude::*;
 
 use super::aid::StockLevel;
 use super::jobs::JobDomain;
@@ -37,12 +38,19 @@ const GRACE_SECONDS: f32 = 180.0;
 /// saved levels, and therefore `progress.ron`, change at most this often.
 const TICK_SECONDS: f32 = 10.0;
 /// How long a full store lasts with nothing delivered.
-const FULL_TO_EMPTY_SECONDS: f32 = 15.0 * 60.0;
+const FULL_TO_EMPTY_SECONDS: f32 = 40.0 * 60.0;
 /// What one good delivery from a department's own crew puts back.
 const REFILL_PER_ORDER: f32 = 0.4;
 /// Below this a department reads "low" and starts working slower and less
 /// safely. Both effects grow linearly to their worst at empty.
 const LOW: f32 = 0.35;
+/// A department sends someone to the counter only below this, counting the
+/// refill its open orders will bring. No more than [`REFILL_PER_ORDER`], so a
+/// department never has more than one order open for the same shortage.
+const ASK_BELOW: f32 = 0.4;
+const _: () = assert!(ASK_BELOW <= REFILL_PER_ORDER);
+/// Where a fresh career's departments start: see [`DepartmentSupplies::fresh`].
+const FRESH_LEVELS: (f32, f32) = (0.45, 0.9);
 /// How much longer a job takes at empty: 0.6 is 60% longer.
 const EMPTY_PACE_COST: f32 = 0.6;
 /// How much likelier an accident is at empty: 1.5 is two and a half times.
@@ -76,7 +84,8 @@ const STALE_AIR_RISK_BONUS: f32 = 0.5;
 
 #[derive(Resource, Clone, Debug, Default)]
 pub struct DepartmentSupplies {
-    /// Missing means full: a fresh career, or a save from before supplies.
+    /// Missing means full: a save from before supplies. A fresh career is
+    /// seeded part stocked by `reset_supplies`.
     levels: HashMap<Department, f32>,
     /// Session scratch, never saved. Reloading gives a fresh grace period for
     /// the reason `shift::impatience` gives one.
@@ -96,6 +105,19 @@ pub struct DepartmentSupplies {
 }
 
 impl DepartmentSupplies {
+    /// A fresh career's: part stocked, each department at its own level, so
+    /// the first asks come soon and not all at once.
+    pub fn fresh(rng: &mut impl Rng) -> Self {
+        let mut supplies = Self::default();
+        for department in Department::ALL {
+            supplies.set(
+                department,
+                rng.random_range(FRESH_LEVELS.0..=FRESH_LEVELS.1),
+            );
+        }
+        supplies
+    }
+
     pub fn level(&self, department: Department) -> f32 {
         self.levels.get(&department).copied().unwrap_or(1.0)
     }
@@ -128,6 +150,12 @@ impl DepartmentSupplies {
     /// Relative chance this department's crew is the next to place an order.
     pub fn order_weight(&self, department: Department) -> f32 {
         1.0 + NEED_BOOST * (1.0 - self.level(department))
+    }
+
+    /// Whether this department needs to send someone, given `open` orders of
+    /// its own already on their way.
+    pub fn asking(&self, department: Department, open: usize) -> bool {
+        self.level(department) + REFILL_PER_ORDER * (open as f32) < ASK_BELOW
     }
 
     pub fn reading(&self, department: Department) -> StockLevel {
@@ -202,12 +230,14 @@ impl DepartmentSupplies {
     }
 }
 
+/// A save's own levels replace these: `shift::load_progress` restores after
+/// `UtilityResetSet`.
 fn reset_supplies(mut supplies: ResMut<DepartmentSupplies>) {
-    *supplies = DepartmentSupplies::default();
+    *supplies = DepartmentSupplies::fresh(&mut rand::rng());
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_supplies(
+pub(crate) fn run_supplies(
     time: Res<Time>,
     mut resolved: MessageReader<OrderResolved>,
     mut supplies: ResMut<DepartmentSupplies>,
@@ -406,7 +436,8 @@ mod tests {
         );
     }
 
-    /// Falsified by refilling every department, or by counting illicit work.
+    /// Falsified by refilling every department, or by counting illicit or
+    /// personal work.
     #[test]
     fn a_completed_order_refills_only_the_department_whose_crew_placed_it() {
         let mut app = app();
@@ -418,11 +449,14 @@ mod tests {
             .write_message(delivered("Engineering", OrderKind::Normal));
         app.world_mut()
             .write_message(delivered("Cargo", OrderKind::Illicit));
+        app.world_mut()
+            .write_message(delivered("Bridge", OrderKind::Personal));
         app.update();
 
         let supplies = app.world().resource::<DepartmentSupplies>();
         assert!((supplies.level(Department::Engineering) - 0.5).abs() < 1e-5);
         assert!((supplies.level(Department::Cargo) - 0.1).abs() < 1e-5);
+        assert!((supplies.level(Department::Bridge) - 0.1).abs() < 1e-5);
         assert!((supplies.level(Department::Botany) - 0.1).abs() < 1e-5);
     }
 
@@ -447,6 +481,42 @@ mod tests {
         );
         assert_eq!(supplies.order_weight(Department::Service), 1.0 + NEED_BOOST);
         assert_eq!(supplies.order_weight(Department::Botany), 1.0);
+    }
+
+    /// Falsified by counting no refill for an open order: a department would
+    /// then keep sending people for one shortage, past the HUD's rows.
+    /// (`ASK_BELOW <= REFILL_PER_ORDER` is checked where they are declared.)
+    #[test]
+    fn a_department_asks_once_per_shortage() {
+        let mut supplies = DepartmentSupplies::default();
+        supplies.restore(&HashMap::from([(Department::Cargo, 0.0)]));
+        assert!(supplies.asking(Department::Cargo, 0));
+        assert!(!supplies.asking(Department::Cargo, 1));
+        assert!(!supplies.asking(Department::Botany, 0), "full never asks");
+    }
+
+    /// Falsified by starting full again, or by seeding over a restored save.
+    #[test]
+    fn a_fresh_career_starts_part_stocked_and_a_save_keeps_its_own_levels() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.init_resource::<DepartmentSupplies>();
+        world.run_system_once(reset_supplies).unwrap();
+        let supplies = world.resource::<DepartmentSupplies>();
+        for department in Department::ALL {
+            let level = supplies.level(department);
+            assert!((FRESH_LEVELS.0..=FRESH_LEVELS.1).contains(&level));
+        }
+
+        world
+            .resource_mut::<DepartmentSupplies>()
+            .restore(&HashMap::from([(Department::Medical, 0.95)]));
+        assert_eq!(
+            world
+                .resource::<DepartmentSupplies>()
+                .level(Department::Medical),
+            0.95
+        );
     }
 
     #[test]

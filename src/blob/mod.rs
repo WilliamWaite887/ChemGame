@@ -1783,6 +1783,7 @@ fn report_sightings(
     crew: Query<(&crate::crew::CrewMember, &Transform, Option<&Body>)>,
     solids: Query<(&Transform, &Solid)>,
     mut clock: Local<f32>,
+    smoke: crate::air::SmokeSight,
 ) {
     use crate::arc::discovery::{crew_sighting, report, where_seen, SIGHT_METRES};
     *clock += time.delta_secs();
@@ -1807,8 +1808,9 @@ fn report_sightings(
             .map(|(member, transform, _)| (member, transform.translation))
     };
     let seen = |index: usize| {
-        spot(index)
-            .and_then(|at| crew_sighting(at, SIGHT_METRES, standing(), &solids).map(|w| (w, at)))
+        spot(index).and_then(|at| {
+            crew_sighting(at, SIGHT_METRES, standing(), &solids, smoke.get()).map(|w| (w, at))
+        })
     };
 
     // First sighting of any living growth.

@@ -66,11 +66,11 @@ use tooltip::{accessibility_label, TooltipSource, TooltipState};
 
 /// How many orders the queue can show at once.
 ///
-/// Must be at least the highest `max_active` the difficulty ramp can reach, not
-/// the base value in `station.orders.ron` - a queue shorter than the ramp hides
-/// the order that is about to expire, which is the one the player most needs.
-/// `the_order_queue_has_a_slot_for_every_concurrent_order` holds the two together.
-pub(crate) const ORDER_SLOTS: usize = 5;
+/// One row per department: each sends one person per shortage, and a queue
+/// shorter than that hides the order that is about to expire, which is the
+/// one the player most needs. `the_order_queue_has_a_slot_for_every_concurrent_order`
+/// holds the two together.
+pub(crate) const ORDER_SLOTS: usize = 7;
 /// Feed lines allowed to wait for a slot before the oldest is counted missed.
 const RADIO_PENDING_CAPACITY: usize = 6;
 /// Routine and ambient radio lines on screen at once, bottom-left. More than
@@ -283,9 +283,13 @@ impl Plugin for UiPlugin {
                 // the same ordering `settings::sync_sliders` uses and for the
                 // same reason.
                 sync_thermostat_slider,
-                (animate_beaker_previews, mixing::update_live_readouts),
+                (
+                    animate_beaker_previews,
+                    mixing::update_live_readouts,
+                    update_reward_bars,
+                ),
                 update_phase_banner,
-                update_order_queue,
+                (update_order_queue, update_ai_request_slot),
                 (update_vitals_panel, update_hotbar, update_room_label),
                 (
                     toggle_radio_log,
@@ -421,7 +425,9 @@ enum PanelAction {
     TogglePower,
     BuyHint(ReactionId),
     UpgradeDispenser,
-    ShowCategory(Option<Category>),
+    ShowCategory(BookSection),
+    /// Focus an accepted order in the manual, or unfocus it if it already is.
+    FocusOrder(Entity),
     ShowBookTab(BookTab),
     /// Click a carry slot: picks it up if nothing is picked up, otherwise
     /// moves what is picked up into it. Clicking the picked-up slot again puts
@@ -648,6 +654,305 @@ impl RecipeState {
     }
 }
 
+/// A sidebar heading: one of the treatment categories, or one of the two that
+/// file by pH instead, so a chemist after "something acidic" need not search
+/// headings that say nothing about acidity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BookSection {
+    #[default]
+    All,
+    Heading(Category),
+    Acids,
+    Bases,
+}
+
+impl From<Option<Category>> for BookSection {
+    fn from(category: Option<Category>) -> Self {
+        category.map_or(Self::All, Self::Heading)
+    }
+}
+
+impl BookSection {
+    /// "All" first, and it is what a fresh book opens on.
+    fn sidebar() -> impl Iterator<Item = Self> {
+        std::iter::once(Self::All)
+            .chain(Category::ALL.map(Self::Heading))
+            .chain([Self::Acids, Self::Bases])
+    }
+
+    fn category(self) -> Option<Category> {
+        match self {
+            Self::Heading(category) => Some(category),
+            Self::All | Self::Acids | Self::Bases => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::All => "All recipes",
+            Self::Heading(category) => category.label(),
+            Self::Acids => "Acids",
+            Self::Bases => "Bases",
+        }
+    }
+
+    fn blurb(self) -> &'static str {
+        match self {
+            Self::All => "Every recorded and discoverable method in the manual.",
+            Self::Heading(category) => category.blurb(),
+            Self::Acids => "Methods whose product sits at pH 4 or below.",
+            Self::Bases => "Methods whose product sits at pH 10 or above.",
+        }
+    }
+
+    /// Whether a method is filed here. Acids and Bases go by the product's
+    /// own pH, the same lines a filter wash is judged against.
+    fn holds(self, db: &ChemDb, reaction: &chem_sim::Reaction) -> bool {
+        let ph = || {
+            reaction
+                .products
+                .first()
+                .map_or(7.0, |(id, _)| db.reagents.get(*id).ph)
+        };
+        match self {
+            Self::All => true,
+            Self::Heading(category) => reaction_categories(db, reaction.id).contains(&category),
+            Self::Acids => ph() <= chem_sim::ACID_PH,
+            Self::Bases => ph() >= chem_sim::BASE_PH,
+        }
+    }
+
+    fn color(self) -> Color {
+        match self {
+            Self::Acids => Color::srgb(1.00, 0.36, 0.20),
+            Self::Bases => Color::srgb(0.40, 0.46, 1.00),
+            Self::All | Self::Heading(_) => category_color(self.category()),
+        }
+    }
+
+    fn muted(self) -> Color {
+        self.color().mix(&TEXT_DIM, 0.45)
+    }
+
+    fn icon(self) -> BookIcon {
+        match self {
+            Self::Acids | Self::Bases => BookIcon::Ph,
+            Self::All | Self::Heading(_) => BookIcon::category(self.category()),
+        }
+    }
+}
+
+/// An accepted order, as the manual's order strip shows it.
+struct BookOrder {
+    entity: Entity,
+    label: String,
+    wanted: crate::orders::Wanted,
+    /// What a clean delivery of a potency-1 medicine would move standing by
+    /// right now. Falls as the requester waits, so it is in the panel
+    /// signature: the glow recolours when a tier is lost.
+    success_base: i32,
+}
+
+impl BookOrder {
+    /// The tier a clean, full batch of `product` would earn for this order
+    /// now, or `None` if the order would not take it. The same standing
+    /// `orders::predict` gives a perfect beaker, so the glow and the bar
+    /// under the beaker agree.
+    fn tier_for(&self, db: &ChemDb, product: ReagentId) -> Option<Medal> {
+        self.wanted.accepts(db, product).then(|| {
+            let potency = db.reagents.get(product).potency;
+            Medal::of(&crate::orders::Prediction {
+                outcome: crate::orders::Outcome::Success,
+                standing: self.success_base + potency.saturating_sub(1) as i32,
+                credits: 0,
+            })
+        })
+    }
+
+    /// [`Self::tier_for`] a method's product.
+    fn tier_of(&self, db: &ChemDb, reaction: &chem_sim::Reaction) -> Option<Medal> {
+        reaction
+            .products
+            .first()
+            .and_then(|(product, _)| self.tier_for(db, *product))
+    }
+}
+
+/// The colour of a method that would satisfy the focused order.
+const ORDER_GLOW: Color = Color::srgb(1.00, 0.80, 0.30);
+
+/// The bar under a beaker preview: what handing this beaker in right now
+/// would earn, for the focused order or else the first one it suits, in the
+/// tier's colour with the reward written on it. Plain red with nothing on it
+/// when the counter would refuse it. A feel, not a rule - the tier is only
+/// the colour of `orders::predict`'s standing.
+#[derive(Component)]
+struct RewardBar(Entity);
+
+#[derive(Component)]
+struct RewardBarText;
+
+/// Ordered worst to best, so the book can sort the best rewards first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Medal {
+    Refused,
+    Bronze,
+    Silver,
+    Gold,
+}
+
+impl Medal {
+    fn of(prediction: &crate::orders::Prediction) -> Self {
+        if !prediction.outcome.is_good() {
+            return Self::Refused;
+        }
+        match prediction.standing {
+            ..=1 => Self::Bronze,
+            2..=3 => Self::Silver,
+            _ => Self::Gold,
+        }
+    }
+
+    fn color(self) -> Color {
+        match self {
+            Self::Refused => Color::srgb(0.78, 0.22, 0.20),
+            Self::Bronze => Color::srgb(0.80, 0.50, 0.25),
+            Self::Silver => Color::srgb(0.80, 0.83, 0.88),
+            Self::Gold => ORDER_GLOW,
+        }
+    }
+
+    /// The chip behind it: the book's inset, tinted. A refusal is tinted
+    /// hard enough to read as red with nothing written on it.
+    fn fill(self) -> Color {
+        let tint = if self == Self::Refused { 0.45 } else { 0.14 };
+        BOOK_INSET.mix(&self.color(), tint)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Refused => "Not accepted",
+            Self::Bronze => "Bronze",
+            Self::Silver => "Silver",
+            Self::Gold => "Gold",
+        }
+    }
+}
+
+/// The bar's hover text: the reward, or what stands in the way of one.
+fn medal_reason(
+    order: &Order,
+    prediction: &crate::orders::Prediction,
+    solution: &chem_sim::Solution,
+) -> String {
+    use crate::orders::Outcome;
+    let ph = solution.ph();
+    match prediction.outcome {
+        Outcome::Success => format!(
+            "{:+} standing, {} cr owed.",
+            prediction.standing, prediction.credits
+        ),
+        Outcome::Wrong => match order.remedy {
+            Some(crate::orders::Remedy::Wash(residue)) if !residue.ph_ok(ph) => {
+                format!("Wants {}. This is at pH {ph:.1}.", residue.wants())
+            }
+            _ => "Nothing in it is what this order wants.".into(),
+        },
+        Outcome::Short => format!("Not enough of it: the order is for {}.", order.amount),
+        Outcome::Impure => "Something else is mixed in with it.".into(),
+        Outcome::Overdose => "Too strong for a single dose.".into(),
+        Outcome::Expired => "The order has run out.".into(),
+    }
+}
+
+/// Repaints every [`RewardBar`] from its beaker (or the Mixing Chamber's own
+/// vessel) and the accepted orders.
+#[allow(clippy::too_many_arguments)]
+fn update_reward_bars(
+    db: Res<ChemDb>,
+    book: Res<BookView>,
+    containers: Query<&Container>,
+    buffers: Query<&Buffer>,
+    orders: Query<(Entity, &CrewMember, &Order), With<crate::order_intake::AcceptedOrder>>,
+    mut bars: Query<(
+        &RewardBar,
+        &Children,
+        &mut Visibility,
+        &mut BackgroundColor,
+        &mut BorderColor,
+        &mut TooltipSource,
+    )>,
+    mut texts: Query<(&mut Text, &mut TextColor), With<RewardBarText>>,
+    // ponytail: built once per session; a hot-reloaded reaction table keeps
+    // the old step counts until restart. Only credits read it.
+    mut steps: Local<Option<std::collections::HashMap<ReagentId, u32>>>,
+) {
+    if bars.is_empty() {
+        return;
+    }
+    let steps = steps.get_or_insert_with(|| db.synthesis_steps());
+    let mut accepted: Vec<_> = orders.iter().collect();
+    accepted.sort_by_key(|(entity, ..)| *entity);
+    for (bar, children, mut visibility, mut fill, mut edge, mut tip) in &mut bars {
+        // The chamber's vessel is graded as the beaker it will be poured into.
+        let vessel = containers
+            .get(bar.0)
+            .map(|container| (&container.solution, container.kind))
+            .or_else(|_| {
+                buffers
+                    .get(bar.0)
+                    .map(|buffer| (&buffer.0, crate::containers::ContainerKind::Beaker))
+            });
+        let reading = vessel
+            .ok()
+            .filter(|(solution, _)| !solution.is_empty())
+            .and_then(|(solution, kind)| {
+                let predict =
+                    |order: &Order| crate::orders::predict(order, solution, kind, &db, steps);
+                let focused = book
+                    .focused_order
+                    .and_then(|focus| accepted.iter().find(|(entity, ..)| *entity == focus));
+                let (_, member, order) = focused
+                    .or_else(|| {
+                        accepted.iter().find(|(_, _, order)| {
+                            predict(order).outcome != crate::orders::Outcome::Wrong
+                        })
+                    })
+                    .or(accepted.first())?;
+                Some((member, order, predict(order), solution))
+            });
+        let Some((member, order, prediction, solution)) = reading else {
+            *visibility = Visibility::Hidden;
+            continue;
+        };
+        *visibility = Visibility::Inherited;
+        let tier = Medal::of(&prediction);
+        fill.0 = tier.fill();
+        *edge = BorderColor::all(tier.color());
+        let words = if tier == Medal::Refused {
+            String::new()
+        } else {
+            format!(
+                "{:+} standing
+{} cr",
+                prediction.standing, prediction.credits
+            )
+        };
+        for child in children.iter() {
+            if let Ok((mut text, mut color)) = texts.get_mut(child) {
+                if text.0 != words {
+                    text.0.clone_from(&words);
+                }
+                color.0 = tier.color();
+            }
+        }
+        *tip = TooltipSource::new(
+            format!("{} for {}", tier.label(), member.name),
+            medal_reason(order, &prediction, solution),
+        );
+    }
+}
+
 #[derive(Resource, Default)]
 struct BookView {
     tab: BookTab,
@@ -655,7 +960,11 @@ struct BookView {
     /// Click-to-select then click-to-place rather than drag-and-drop: it is
     /// less code, and it works on a controller without a cursor.
     held_slot: Option<CarrySlot>,
-    category: Option<Category>,
+    category: BookSection,
+    /// The accepted order the chemist is working toward, by the crew member
+    /// carrying it. Every method that would satisfy it glows. Stale once that
+    /// order is gone, which reads as nothing focused.
+    focused_order: Option<Entity>,
     filter: BookFilter,
     page: usize,
     /// The recipe whose tree screen is open, if any. `None` is the list.
@@ -735,6 +1044,12 @@ struct PanelViews<'w, 's> {
     /// the side tabs advertise the wheels instead.
     settings: Option<Res<'w, crate::settings::Settings>>,
     instructions: Option<Res<'w, crate::local_input::presentation::InstructionBindings>>,
+    accepted: Query<
+        'w,
+        's,
+        (Entity, &'static CrewMember, &'static Order),
+        With<crate::order_intake::AcceptedOrder>,
+    >,
 }
 
 /// Scroll offsets of the panel `sync_panel` just tore down, depth-first, for
@@ -848,7 +1163,11 @@ struct PanelSignature {
     /// The book's open heading. Here rather than tracked separately because
     /// switching tab is exactly the same kind of change as any other: it
     /// alters what the panel shows, so it rebuilds the panel.
-    book_category: Option<Category>,
+    book_category: BookSection,
+    /// The order strip and which order is focused: an order arriving or
+    /// leaving changes the strip, and focusing changes what glows.
+    book_orders: Vec<(Entity, String, i32)>,
+    book_focus: Option<Entity>,
     /// Which half of the manual is open, and which slot is picked up inside
     /// the backpack half. Same rationale as `book_category`.
     book_tab: BookTab,
@@ -973,7 +1292,9 @@ impl Default for PanelSignature {
             disabled_seconds: u16::MAX,
             known_recipes: usize::MAX,
             career_stage: CareerStage::Mastery,
-            book_category: None,
+            book_category: BookSection::All,
+            book_orders: Vec::new(),
+            book_focus: None,
             book_tab: BookTab::Recipes,
             book_held_slot: None,
             carried: Vec::new(),
@@ -1777,6 +2098,34 @@ fn sync_panel(
         _ => Vec::new(),
     };
 
+    // Only while the manual is open, like `carried` above.
+    let book_orders: Vec<BookOrder> = match mode {
+        InteractionMode::ReadingBook(_) | InteractionMode::UsingMachine(_) => {
+            let mut orders: Vec<_> = views
+                .accepted
+                .iter()
+                .map(|(entity, member, order)| BookOrder {
+                    entity,
+                    label: format!(
+                        "{}: {}",
+                        member.name,
+                        crate::order_intake::requirements(order, &db)
+                    ),
+                    wanted: crate::orders::wanted_for(order, crate::orders::OrderKind::Normal, &db),
+                    success_base: crate::orders::reputation_delta(
+                        crate::orders::Outcome::Success,
+                        order.waited,
+                        order.patience,
+                        1,
+                    ),
+                })
+                .collect();
+            orders.sort_by_key(|order| order.entity);
+            orders
+        }
+        _ => Vec::new(),
+    };
+
     let signature = PanelSignature {
         packaging: views.packaging.clone(),
         amount_draft: views.amount.clone(),
@@ -1849,6 +2198,11 @@ fn sync_panel(
         known_recipes: knowledge.known_count(),
         career_stage,
         book_category: views.book.category,
+        book_orders: book_orders
+            .iter()
+            .map(|order| (order.entity, order.label.clone(), order.success_base))
+            .collect(),
+        book_focus: views.book.focused_order,
         book_tab: views.book.tab,
         book_held_slot: views.book.held_slot,
         carried: carried.clone(),
@@ -1951,6 +2305,7 @@ fn sync_panel(
             &views.icons,
             entrance,
             &carried,
+            &book_orders,
         );
         return;
     }
@@ -2286,6 +2641,7 @@ fn sync_panel(
                             &views.book,
                             &views.icons,
                             &book_key,
+                            &book_orders,
                         );
                     }
                 });
@@ -6204,7 +6560,11 @@ fn spawn_reference_book(
     entrance: bookmarks::PanelEntrance,
     // Empty unless the backpack tab is open - `sync_panel` only reads it then.
     carried: &[(CarrySlot, StoredItem)],
+    orders: &[BookOrder],
 ) {
+    let focused = view
+        .focused_order
+        .and_then(|entity| orders.iter().find(|order| order.entity == entity));
     commands
         .spawn((
             Node {
@@ -6236,7 +6596,7 @@ fn spawn_reference_book(
                         ..default()
                     },
                     BackgroundColor(PANEL_BG),
-                    shell_chrome(category_color(view.category)),
+                    shell_chrome(view.category.color()),
                     crate::tutorial::GuidePanelHost,
                 ))
                 .with_children(|book| {
@@ -6383,6 +6743,9 @@ fn spawn_reference_book(
                         12.0,
                         Color::srgb(0.70, 0.81, 0.96),
                     ));
+                    if view.tab == BookTab::Recipes && !orders.is_empty() {
+                        order_strip(book, orders, focused.map(|order| order.entity));
+                    }
 
                     let progress = RecipeProgress::new(db, knowledge);
                     book.spawn(Node {
@@ -6405,7 +6768,9 @@ fn spawn_reference_book(
                             ),
                             (BookTab::Recipes, None) => {
                                 book_sidebar(columns, db, knowledge, view.category, icons);
-                                book_entries(columns, db, knowledge, &progress, view, icons);
+                                book_entries(
+                                    columns, db, knowledge, &progress, view, icons, focused,
+                                );
                             }
                         }
                     });
@@ -6413,12 +6778,38 @@ fn spawn_reference_book(
         });
 }
 
+/// The accepted orders, one button each: pick one and everything that would
+/// satisfy it glows. Picking it again lets go.
+fn order_strip(book: &mut ChildSpawnerCommands, orders: &[BookOrder], focused: Option<Entity>) {
+    book.spawn(wrap_row()).with_children(|strip| {
+        strip.spawn(label("ORDERS", 12.0, ORDER_GLOW));
+        for order in orders {
+            let mut entity = strip.spawn(button(
+                order.label.clone(),
+                PanelAction::FocusOrder(order.entity),
+            ));
+            if focused == Some(order.entity) {
+                entity.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
+            }
+        }
+        strip.spawn(label(
+            if focused.is_some() {
+                "Methods that would satisfy it glow in the colour of what a clean batch earns now, best first."
+            } else {
+                "Pick one to light up every method that would satisfy it."
+            },
+            12.0,
+            TEXT_DIM,
+        ));
+    });
+}
+
 /// The column of headings, each with how much of it the chemist has recorded.
 fn book_sidebar(
     columns: &mut ChildSpawnerCommands,
     db: &ChemDb,
     knowledge: &Knowledge,
-    selected: Option<Category>,
+    selected: BookSection,
     icons: &BookIconAssets,
 ) {
     columns
@@ -6438,21 +6829,12 @@ fn book_sidebar(
             BackgroundColor(BOOK_INSET),
         ))
         .with_children(|sidebar| {
-            // "All" first, and it is what a fresh book opens on.
-            let tabs = std::iter::once(None).chain(Category::ALL.map(Some));
-            for (index, tab) in tabs.enumerate() {
+            for (index, tab) in BookSection::sidebar().enumerate() {
                 let (known, total) = category_counts(db, knowledge, tab);
-                let name = match tab {
-                    Some(category) => category.label(),
-                    None => "All recipes",
-                };
-                let description = tab
-                    .map(Category::blurb)
-                    .unwrap_or("Every recorded and discoverable method in the manual.");
                 let mut entity = sidebar.spawn(icon_control(
                     PanelAction::ShowCategory(tab),
-                    name,
-                    description,
+                    tab.name(),
+                    tab.blurb(),
                     72.0,
                     52.0,
                 ));
@@ -6460,12 +6842,12 @@ fn book_sidebar(
                 entity.with_children(|control| {
                     control.spawn(icon_image(
                         icons,
-                        BookIcon::category(tab),
+                        tab.icon(),
                         25.0,
                         if tab == selected {
-                            category_color(tab)
+                            tab.color()
                         } else {
-                            category_color_muted(tab)
+                            tab.muted()
                         },
                     ));
                     control.spawn(label(format!("{known}/{total}"), 12.0, TEXT));
@@ -6491,7 +6873,7 @@ fn book_sidebar(
                                 border_radius: BorderRadius::all(px(1)),
                                 ..default()
                             },
-                            BackgroundColor(category_color(tab)),
+                            BackgroundColor(tab.color()),
                             Pickable::IGNORE,
                         ));
                 });
@@ -6795,14 +7177,18 @@ fn book_entries(
     progress: &RecipeProgress,
     view: &BookView,
     icons: &BookIconAssets,
+    // The focused order, if one is.
+    focused: Option<&BookOrder>,
 ) {
-    let (title, blurb) = view
-        .category
-        .map(|category| (category.label(), category.blurb()))
-        .unwrap_or((
+    let (title, blurb) = match view.category {
+        BookSection::All => (
             "All chemistry",
             "Browse every recorded and discoverable method.",
-        ));
+        ),
+        section => (section.name(), section.blurb()),
+    };
+    let tier =
+        |reaction: &chem_sim::Reaction| focused.and_then(|order| order.tier_of(db, reaction));
     let all = recipes_in(db, knowledge, view.category);
     let state_count = |wanted| {
         all.iter()
@@ -6819,6 +7205,8 @@ fn book_entries(
         .collect();
     visible.sort_by_key(|reaction| {
         (
+            // Best reward first; what the order would not take last.
+            std::cmp::Reverse(tier(reaction)),
             progress.state(knowledge, reaction),
             crate::knowledge::product_name(db, reaction.id),
         )
@@ -6846,14 +7234,14 @@ fn book_entries(
                     .with_children(|badge| {
                         badge.spawn(icon_image(
                             icons,
-                            BookIcon::category(view.category),
+                            view.category.icon(),
                             23.0,
-                            category_color(view.category),
+                            view.category.color(),
                         ));
                     });
-                heading_row.spawn(label(title, 20.0, category_color(view.category)));
+                heading_row.spawn(label(title, 20.0, view.category.color()));
             });
-            pane.spawn(accent_rule(category_color(view.category)));
+            pane.spawn(accent_rule(view.category.color()));
             pane.spawn(label(blurb, 14.0, TEXT_DIM));
 
             if let Some((state, reaction)) = progress.recommendation(db, knowledge) {
@@ -6938,7 +7326,15 @@ fn book_entries(
             })
             .with_children(|cards| {
                 for reaction in &visible[first..last] {
-                    book_entry(cards, db, knowledge, progress, reaction, icons);
+                    book_entry(
+                        cards,
+                        db,
+                        knowledge,
+                        progress,
+                        reaction,
+                        icons,
+                        tier(reaction),
+                    );
                 }
             });
 
@@ -6985,6 +7381,10 @@ fn book_entry(
     progress: &RecipeProgress,
     reaction: &chem_sim::Reaction,
     icons: &BookIconAssets,
+    // Would satisfy the focused order, and what a clean batch would earn.
+    // Locked or not, it looks the same otherwise: the glow only says "this
+    // is an option", in the colour of what it is worth.
+    glowing: Option<Medal>,
 ) {
     let state = progress.state(knowledge, reaction);
     let title = product_name(db, reaction.id);
@@ -7001,7 +7401,7 @@ fn book_entry(
     card.border = UiRect::all(px(1));
     card.padding.left = px(14);
 
-    pane.spawn((
+    let mut entry = pane.spawn((
         Button,
         card,
         BackgroundColor(SECTION_BG),
@@ -7014,8 +7414,18 @@ fn book_entry(
         ])),
         accessibility_label(format!("Open {title}"), Role::Button),
         PanelAction::OpenRecipe(reaction.id),
-    ))
-    .with_children(|entry| {
+    ));
+    // A shadow, not the border: `button_feedback` repaints the border on hover.
+    if let Some(tier) = glowing {
+        entry.insert(BoxShadow(vec![ShadowStyle {
+            color: tier.color().with_alpha(0.7),
+            x_offset: px(0),
+            y_offset: px(0),
+            spread_radius: px(2),
+            blur_radius: px(14),
+        }]));
+    }
+    entry.with_children(|entry| {
         entry.spawn((
             Node {
                 position_type: PositionType::Absolute,
@@ -7310,7 +7720,7 @@ fn rail_recipes<'a>(
     knowledge: &Knowledge,
     category: Option<Category>,
 ) -> Vec<&'a chem_sim::Reaction> {
-    recipes_in(db, knowledge, category)
+    recipes_in(db, knowledge, category.into())
         .into_iter()
         .filter(|reaction| knowledge.is_known(reaction.id))
         .collect()
@@ -7343,8 +7753,15 @@ fn machine_reference_rail(
     view: &BookView,
     icons: &BookIconAssets,
     book_key: &str,
+    orders: &[BookOrder],
 ) {
     let subject = rail_subject(view);
+    // The same focus the manual has: what satisfies it glows and comes first.
+    let focused = view
+        .focused_order
+        .and_then(|entity| orders.iter().find(|order| order.entity == entity));
+    let tier =
+        |reaction: &chem_sim::Reaction| focused.and_then(|order| order.tier_of(db, reaction));
 
     parent
         .spawn((
@@ -7404,6 +7821,9 @@ fn machine_reference_rail(
                     PanelAction::OpenBook,
                 ));
             });
+            if !orders.is_empty() {
+                order_strip(rail, orders, focused.map(|order| order.entity));
+            }
 
             // Headings, as the book has them, in one wrapped strip across the
             // top of the column.
@@ -7454,7 +7874,9 @@ fn machine_reference_rail(
                 }
             });
 
-            let listed = rail_recipes(db, knowledge, view.rail_category);
+            let mut listed = rail_recipes(db, knowledge, view.rail_category);
+            // Stable, so the alphabetical order holds within each half.
+            listed.sort_by_key(|reaction| std::cmp::Reverse(tier(reaction)));
             rail.spawn(label(
                 match view.rail_category {
                     Some(category) => category.label().to_string(),
@@ -7527,6 +7949,15 @@ fn machine_reference_rail(
                     // `button_feedback` highlights the open one for free.
                     if picked {
                         option.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
+                    }
+                    if let Some(tier) = tier(reaction) {
+                        option.insert(BoxShadow(vec![ShadowStyle {
+                            color: tier.color().with_alpha(0.7),
+                            x_offset: px(0),
+                            y_offset: px(0),
+                            spread_radius: px(1),
+                            blur_radius: px(8),
+                        }]));
                     }
                 }
             });
@@ -8537,16 +8968,13 @@ fn recipe_detail(
 fn recipes_in<'a>(
     db: &'a ChemDb,
     knowledge: &Knowledge,
-    category: Option<Category>,
+    section: BookSection,
 ) -> Vec<&'a chem_sim::Reaction> {
     let mut recipes: Vec<&chem_sim::Reaction> = db
         .reactions
         .iter()
         .filter(|reaction| !reaction.residue)
-        .filter(|reaction| match category {
-            Some(category) => reaction_categories(db, reaction.id).contains(&category),
-            None => true,
-        })
+        .filter(|reaction| section.holds(db, reaction))
         .collect();
     recipes.sort_by_key(|reaction| {
         (
@@ -8558,12 +8986,8 @@ fn recipes_in<'a>(
 }
 
 /// How much of a heading the chemist has written up, for the sidebar.
-fn category_counts(
-    db: &ChemDb,
-    knowledge: &Knowledge,
-    category: Option<Category>,
-) -> (usize, usize) {
-    let recipes = recipes_in(db, knowledge, category);
+fn category_counts(db: &ChemDb, knowledge: &Knowledge, section: BookSection) -> (usize, usize) {
+    let recipes = recipes_in(db, knowledge, section);
     let known = recipes
         .iter()
         .filter(|reaction| knowledge.is_known(reaction.id))
@@ -8995,6 +9419,11 @@ fn recipe_line(db: &ChemDb, reaction: &chem_sim::Reaction) -> String {
 #[derive(Component)]
 struct OrderSlot(usize);
 
+/// JOYEUSE's open request. Its own row, outside the department slots: it is
+/// not a crew order and does not take one of their places.
+#[derive(Component)]
+struct AiRequestSlot;
+
 #[derive(Component)]
 struct ShiftReadout;
 
@@ -9098,6 +9527,21 @@ fn spawn_order_queue(mut commands: Commands, icons: Res<BookIconAssets>) {
                     OrderSlot(index),
                 ));
             }
+            queue.spawn((
+                Node {
+                    display: Display::None,
+                    padding: UiRect::all(px(10)),
+                    border: UiRect::left(px(2)),
+                    border_radius: BorderRadius::all(px(4)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(0.08, 0.115, 0.14)),
+                BorderColor::all(radio_channel_color(RadioChannel::Bridge)),
+                Text::new(""),
+                TextFont::from_font_size(14.0),
+                TextColor(TEXT),
+                AiRequestSlot,
+            ));
             queue.spawn((
                 Text::new(""),
                 TextFont::from_font_size(13.0),
@@ -9278,6 +9722,43 @@ fn update_order_queue(
     let mut readout = readout.into_inner();
     if readout.0 != summary {
         readout.0 = summary;
+    }
+}
+
+fn update_ai_request_slot(
+    cards: Query<&crate::rogue_ai::AiRequestCard>,
+    slot: Single<(&mut Text, &mut TextColor, &mut Node), With<AiRequestSlot>>,
+) {
+    let (mut text, mut color, mut node) = slot.into_inner();
+    let card = cards.iter().next();
+    let display = if card.is_some() {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    if node.display != display {
+        node.display = display;
+    }
+    let Some(card) = card else {
+        return;
+    };
+    let next = format!(
+        "JOYEUSE · Bridge core intake    {}:{:02}\n{}u {}",
+        card.seconds / 60,
+        card.seconds % 60,
+        card.units,
+        card.reagent
+    );
+    if text.0 != next {
+        text.0 = next;
+    }
+    let wanted = if card.seconds < 30 {
+        ERROR_TEXT
+    } else {
+        Color::srgb(0.90, 0.94, 0.96)
+    };
+    if color.0 != wanted {
+        color.0 = wanted;
     }
 }
 
@@ -10786,107 +11267,145 @@ fn beaker_preview_sized(
     let inner_height = (height - BEAKER_BORDER_WIDTH * 2.0).max(0.0);
     let inner_top_radius = (top_radius - BEAKER_BORDER_WIDTH).max(0.0);
     let inner_bottom_radius = (bottom_radius - BEAKER_BORDER_WIDTH).max(0.0);
-    let mut glass = panel.spawn((
-        Node {
-            position_type: PositionType::Relative,
-            width: px(width),
-            height: px(height),
-            flex_shrink: 0.0,
-            border: UiRect::all(px(BEAKER_BORDER_WIDTH)),
-            border_radius: BorderRadius {
-                top_left: px(top_radius),
-                top_right: px(top_radius),
-                bottom_left: px(bottom_radius),
-                bottom_right: px(bottom_radius),
-            },
-            overflow: Overflow::clip(),
-            ..default()
-        },
-        BackgroundColor(Color::srgba(0.09, 0.10, 0.13, 0.65)),
-        BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.16)),
-    ));
-    let Some(entity) = container else {
-        return; // Dim static glass outline; nothing to animate.
-    };
-    glass.insert((BeakerOf(entity), BeakerGlow, BoxShadow::default()));
-    glass.with_children(|glass| {
-        glass
-            .spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: px(0),
-                    right: px(0),
-                    bottom: px(0),
-                    height: px(0),
-                    overflow: Overflow::clip(),
-                    ..default()
+    // The glass over its reward bar, as one column in the caller's layout.
+    let mut stack = panel.spawn(Node {
+        flex_direction: FlexDirection::Column,
+        align_items: AlignItems::Center,
+        row_gap: px(4),
+        flex_shrink: 0.0,
+        ..default()
+    });
+    stack.with_children(|panel| {
+        let mut glass = panel.spawn((
+            Node {
+                position_type: PositionType::Relative,
+                width: px(width),
+                height: px(height),
+                flex_shrink: 0.0,
+                border: UiRect::all(px(BEAKER_BORDER_WIDTH)),
+                border_radius: BorderRadius {
+                    top_left: px(top_radius),
+                    top_right: px(top_radius),
+                    bottom_left: px(bottom_radius),
+                    bottom_right: px(bottom_radius),
                 },
-                BeakerOf(entity),
-                BeakerFillMask { inner_height },
-            ))
-            .with_children(|mask| {
-                mask.spawn((
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.09, 0.10, 0.13, 0.65)),
+            BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.16)),
+        ));
+        let Some(entity) = container else {
+            return; // Dim static glass outline; nothing to animate.
+        };
+        glass.insert((BeakerOf(entity), BeakerGlow, BoxShadow::default()));
+        glass.with_children(|glass| {
+            glass
+                .spawn((
                     Node {
                         position_type: PositionType::Absolute,
                         left: px(0),
                         right: px(0),
                         bottom: px(0),
-                        height: px(inner_height),
-                        border_radius: BorderRadius {
-                            top_left: px(inner_top_radius),
-                            top_right: px(inner_top_radius),
-                            bottom_left: px(inner_bottom_radius),
-                            bottom_right: px(inner_bottom_radius),
+                        height: px(0),
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                    BeakerOf(entity),
+                    BeakerFillMask { inner_height },
+                ))
+                .with_children(|mask| {
+                    mask.spawn((
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(0),
+                            right: px(0),
+                            bottom: px(0),
+                            height: px(inner_height),
+                            border_radius: BorderRadius {
+                                top_left: px(inner_top_radius),
+                                top_right: px(inner_top_radius),
+                                bottom_left: px(inner_bottom_radius),
+                                bottom_right: px(inner_bottom_radius),
+                            },
+                            ..default()
                         },
+                        BackgroundColor(Color::NONE),
+                        BeakerOf(entity),
+                        BeakerFill,
+                    ));
+                });
+            for i in 0..BEAKER_BUBBLE_COUNT {
+                glass.spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        width: px(bubble_size),
+                        height: px(bubble_size),
+                        left: percent(50.0),
+                        bottom: px(0),
+                        border_radius: BorderRadius::MAX,
                         ..default()
                     },
                     BackgroundColor(Color::NONE),
                     BeakerOf(entity),
-                    BeakerFill,
+                    BeakerBubble {
+                        seed: i as f32 / BEAKER_BUBBLE_COUNT as f32,
+                        inner_width,
+                        inner_height,
+                        bottom_radius: inner_bottom_radius,
+                        size: bubble_size,
+                    },
                 ));
-            });
-        for i in 0..BEAKER_BUBBLE_COUNT {
+            }
+            // Spawned last so it paints on top of the fill and bubbles, matching
+            // the z-order convention `ph_gauge` already relies on for its needle.
             glass.spawn((
                 Node {
                     position_type: PositionType::Absolute,
-                    width: px(bubble_size),
-                    height: px(bubble_size),
-                    left: percent(50.0),
+                    left: px(0),
+                    right: px(0),
+                    top: px(0),
                     bottom: px(0),
-                    border_radius: BorderRadius::MAX,
+                    border_radius: BorderRadius {
+                        top_left: px(inner_top_radius),
+                        top_right: px(inner_top_radius),
+                        bottom_left: px(inner_bottom_radius),
+                        bottom_right: px(inner_bottom_radius),
+                    },
                     ..default()
                 },
-                BackgroundColor(Color::NONE),
+                BackgroundColor(ERROR_TEXT.with_alpha(0.0)),
                 BeakerOf(entity),
-                BeakerBubble {
-                    seed: i as f32 / BEAKER_BUBBLE_COUNT as f32,
-                    inner_width,
-                    inner_height,
-                    bottom_radius: inner_bottom_radius,
-                    size: bubble_size,
-                },
+                BeakerHazardFlash,
             ));
-        }
-        // Spawned last so it paints on top of the fill and bubbles, matching
-        // the z-order convention `ph_gauge` already relies on for its needle.
-        glass.spawn((
+        });
+        // Hidden, not removed, until there is an order to read it against, so
+        // the panel does not jump when one arrives.
+        panel.spawn((
+            // The book's chip, outlined and lettered in the tier's colour.
             Node {
-                position_type: PositionType::Absolute,
-                left: px(0),
-                right: px(0),
-                top: px(0),
-                bottom: px(0),
-                border_radius: BorderRadius {
-                    top_left: px(inner_top_radius),
-                    top_right: px(inner_top_radius),
-                    bottom_left: px(inner_bottom_radius),
-                    bottom_right: px(inner_bottom_radius),
-                },
+                min_width: px(width),
+                min_height: px(20),
+                padding: UiRect::axes(px(6), px(3)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(5)),
                 ..default()
             },
-            BackgroundColor(ERROR_TEXT.with_alpha(0.0)),
-            BeakerOf(entity),
-            BeakerHazardFlash,
+            BackgroundColor(Medal::Refused.fill()),
+            BorderColor::all(Medal::Refused.color()),
+            Visibility::Hidden,
+            Interaction::default(),
+            TooltipSource::new("", ""),
+            RewardBar(entity),
+            children![(
+                Text::new(""),
+                TextFont::from_font_size(11.0),
+                TextLayout::justify(Justify::Center),
+                TextColor(Medal::Refused.color()),
+                RewardBarText,
+            )],
         ));
     });
 }
@@ -11732,6 +12251,20 @@ fn handle_panel_clicks(
                 book.open_recipe = None;
                 continue;
             }
+            PanelAction::FocusOrder(order) => {
+                // Focusing opens the whole manual, where what glows is sorted
+                // first; it is rarely all under one heading.
+                if book.focused_order == Some(*order) {
+                    book.focused_order = None;
+                } else {
+                    book.focused_order = Some(*order);
+                    book.category = BookSection::All;
+                    book.rail_category = None;
+                    book.page = 0;
+                    book.open_recipe = None;
+                }
+                continue;
+            }
             PanelAction::ShowBookTab(tab) => {
                 book.tab = *tab;
                 // A selection is meaningless once the backpack is off screen,
@@ -12015,6 +12548,7 @@ fn handle_panel_clicks(
             | PanelAction::UpgradeDispenser
             | PanelAction::UnlockAll
             | PanelAction::ShowCategory(_)
+            | PanelAction::FocusOrder(_)
             | PanelAction::ShowBookTab(_)
             | PanelAction::CarrySlotClicked(_, _)
             | PanelAction::ShowBookFilter(_)
@@ -12043,6 +12577,25 @@ fn handle_panel_clicks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Falsified by a medal on a delivery the counter would refuse, or by
+    /// tiers that do not climb with standing.
+    #[test]
+    fn the_medal_climbs_with_what_the_delivery_earns() {
+        use crate::orders::{Outcome, Prediction};
+        let medal = |outcome, standing| {
+            Medal::of(&Prediction {
+                outcome,
+                standing,
+                credits: 0,
+            })
+        };
+        assert_eq!(medal(Outcome::Impure, 5), Medal::Refused);
+        assert_eq!(medal(Outcome::Success, 1), Medal::Bronze);
+        assert_eq!(medal(Outcome::Success, 2), Medal::Silver);
+        assert_eq!(medal(Outcome::Success, 3), Medal::Silver);
+        assert_eq!(medal(Outcome::Success, 4), Medal::Gold);
+    }
 
     #[test]
     fn pressed_slider_tracks_keep_their_authored_dark_background() {
@@ -13164,7 +13717,7 @@ mod tests {
             "and every recorded method is reachable from some heading"
         );
         assert!(
-            listed.len() < recipes_in(&db, &knowledge, None).len(),
+            listed.len() < recipes_in(&db, &knowledge, BookSection::All).len(),
             "the whole point is that this is shorter than the book"
         );
     }
@@ -13259,7 +13812,7 @@ mod tests {
         // the chemist is working from.
         let mut view = BookView {
             open_recipe: Some(ReactionId(3)),
-            category: Some(Category::Trauma),
+            category: BookSection::Heading(Category::Trauma),
             ..default()
         };
 
@@ -13267,14 +13820,14 @@ mod tests {
         view.rail_recipe = Some(ReactionId(5));
 
         assert_eq!(view.open_recipe, Some(ReactionId(3)));
-        assert_eq!(view.category, Some(Category::Trauma));
+        assert_eq!(view.category, BookSection::Heading(Category::Trauma));
         assert_eq!(rail_subject(&view), Some(ReactionId(5)));
     }
 
     #[test]
     fn sb16_residue_reactions_do_not_occupy_cards_or_research_progress() {
         let (db, knowledge) = book_fixture();
-        let cards = recipes_in(&db, &knowledge, None);
+        let cards = recipes_in(&db, &knowledge, BookSection::All);
         assert!(cards.iter().all(|r| !r.residue));
         assert_eq!(db.reactions.len() - cards.len(), 17);
         assert_eq!(
@@ -13294,6 +13847,66 @@ mod tests {
             .any(|r| !r.residue && r.reactants.iter().any(|(id, _)| *id == ash)));
     }
 
+    /// Falsified by filing Acids or Bases by heading rather than by the
+    /// product's pH, or by leaving either empty.
+    #[test]
+    fn acids_and_bases_are_filed_by_the_product_s_ph() {
+        let (db, knowledge) = book_fixture();
+        let ph = |reaction: &chem_sim::Reaction| db.reagents.get(reaction.products[0].0).ph;
+        let acids = recipes_in(&db, &knowledge, BookSection::Acids);
+        let bases = recipes_in(&db, &knowledge, BookSection::Bases);
+        assert!(!acids.is_empty() && !bases.is_empty());
+        assert!(acids.iter().all(|r| ph(r) <= chem_sim::ACID_PH));
+        assert!(bases.iter().all(|r| ph(r) >= chem_sim::BASE_PH));
+    }
+
+    /// Falsified by glowing on shelf heading rather than what the order
+    /// accepts: a poisoning would light up helbital.
+    /// Falsified by one glow colour for every method (a gold glow on a
+    /// silver reward), or by a tier that ignores how long they have waited.
+    #[test]
+    fn the_glow_is_the_tier_a_clean_batch_would_earn() {
+        let (db, _) = book_fixture();
+        use crate::orders::{Need, Remedy, Wanted};
+        let order = |success_base| BookOrder {
+            entity: Entity::PLACEHOLDER,
+            label: String::new(),
+            wanted: Wanted::Remedy(Remedy::Treat(Need::Poisoning)),
+            success_base,
+        };
+        let tier = |base, key| order(base).tier_for(&db, db.reagent(key));
+        // Dylovene is potency 2, calomel 3: a fresh order tells them apart.
+        assert_eq!(tier(2, "dylovene"), Some(Medal::Silver));
+        assert_eq!(tier(2, "calomel"), Some(Medal::Gold));
+        assert_eq!(tier(1, "calomel"), Some(Medal::Silver), "it has waited");
+        assert_eq!(tier(2, "helbital"), None, "not taken at all");
+    }
+
+    #[test]
+    fn what_glows_is_what_the_order_would_accept() {
+        let (db, _) = book_fixture();
+        let glowing = |wanted: crate::orders::Wanted| -> Vec<String> {
+            db.reactions
+                .iter()
+                .filter(|r| !r.residue)
+                .filter(|r| wanted.accepts(&db, r.products[0].0))
+                .map(|r| r.key.clone())
+                .collect()
+        };
+        use crate::orders::{Need, Remedy, Wanted};
+        let poisoning = glowing(Wanted::Remedy(Remedy::Treat(Need::Poisoning)));
+        assert!(
+            poisoning.iter().any(|key| key == "dylovene"),
+            "{poisoning:?}"
+        );
+        assert!(
+            !poisoning.iter().any(|key| key == "helbital"),
+            "{poisoning:?}"
+        );
+        let named = glowing(Wanted::Exact(db.reagent("calomel")));
+        assert!(named.iter().all(|key| key == "calomel"), "{named:?}");
+    }
+
     #[test]
     fn every_recipe_is_reachable_from_some_tab() {
         // The "All" tab is a convenience, not the only way in. A recipe that
@@ -13302,7 +13915,7 @@ mod tests {
         let (db, knowledge) = book_fixture();
         let mut filed: Vec<&str> = Vec::new();
         for category in Category::ALL {
-            for reaction in recipes_in(&db, &knowledge, Some(category)) {
+            for reaction in recipes_in(&db, &knowledge, BookSection::Heading(category)) {
                 filed.push(&reaction.key);
             }
         }
@@ -13321,7 +13934,7 @@ mod tests {
         // Recorded first, then alphabetical. A fresh chemist knows kelotane and
         // not dermaline, so Burns must open on kelotane.
         let (db, knowledge) = book_fixture();
-        let burns = recipes_in(&db, &knowledge, Some(Category::Burns));
+        let burns = recipes_in(&db, &knowledge, BookSection::Heading(Category::Burns));
         let keys: Vec<&str> = burns.iter().map(|r| r.key.as_str()).collect();
 
         assert_eq!(keys.first(), Some(&"kelotane"), "{keys:?}");
@@ -13330,7 +13943,8 @@ mod tests {
         // under trauma - the count columns deliberately overlap.
         assert!(keys.contains(&"tricordrazine"), "{keys:?}");
 
-        let (known, total) = category_counts(&db, &knowledge, Some(Category::Burns));
+        let (known, total) =
+            category_counts(&db, &knowledge, BookSection::Heading(Category::Burns));
         assert_eq!(known, 1, "only kelotane is known at the start");
         assert_eq!(total, keys.len());
     }
@@ -13340,7 +13954,7 @@ mod tests {
         // The header line reads "N of M recorded" off `Knowledge`, and the All
         // tab has to agree with it or one of the two is lying.
         let (db, knowledge) = book_fixture();
-        let (known, total) = category_counts(&db, &knowledge, None);
+        let (known, total) = category_counts(&db, &knowledge, BookSection::All);
 
         assert_eq!(total, db.reactions.recipe_count());
         assert_eq!(known, knowledge.known_count());

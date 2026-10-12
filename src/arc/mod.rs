@@ -1199,7 +1199,7 @@ fn advance_plot(
                     support.write(applied);
                 }
             }
-            OrderKind::Normal | OrderKind::Crisis | OrderKind::Hostile => {}
+            OrderKind::Normal | OrderKind::Crisis | OrderKind::Hostile | OrderKind::Personal => {}
         }
     }
 
@@ -1483,6 +1483,7 @@ fn generate_counter_orders(
                 plea: step.plea.clone(),
                 patience,
                 waited: 0.0,
+                remedy: None,
             },
             context,
         ),

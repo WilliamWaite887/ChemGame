@@ -51,6 +51,9 @@ pub(crate) const SPRAY_DOSE: Units = Units::whole(3);
 /// the cheap sibling of the Pressure Sprayer. First-pass constant, not tuned.
 pub(crate) const WATER_GUN_DOSE: Units = Units::whole(2);
 
+/// Radius of the jet a Smoke Projector empties into, metres.
+const PROJECTOR_FOOTPRINT: f32 = 0.75;
+
 /// Ticks to run at most in one frame.
 ///
 /// A frame that stalled — an asset load, a window drag, a client joining — must
@@ -881,8 +884,15 @@ fn handle_consume(
                 .get(player)
                 .map(|transform| transform.translation + transform.forward() * 0.8)
                 .unwrap_or(Vec3::ZERO);
-            if crate::hazards::spawn_projected_smoke(&mut commands, payload, Some(player), position)
-                .is_some()
+            if crate::hazards::spawn_smoke(
+                &mut commands,
+                crate::hazards::SmokeKind::Projector,
+                PROJECTOR_FOOTPRINT,
+                payload,
+                Some(player),
+                position,
+            )
+            .is_some()
             {
                 emit_world_sfx(&mut sounds, Sfx::HazardSmoke, position);
             }
@@ -2095,6 +2105,7 @@ mod tests {
                     plea: String::new(),
                     patience: 30.0,
                     waited: 0.0,
+                    remedy: None,
                 },
             ))
             .id();
@@ -2107,7 +2118,9 @@ mod tests {
             .drain()
             .collect();
         assert_eq!(records.len(), 1);
-        assert!(records[0].harmful, "arithrazine carries a brute cost");
+        // Its brute cost is a side effect of a medicine under its limit:
+        // treatment, not harm. See `chem_world::assess_exposure`.
+        assert!(!records[0].harmful, "a medicine's side effect is not harm");
         assert!(records[0].authorized, "the patient explicitly requested it");
     }
 

@@ -31,17 +31,18 @@ use crate::machines::{Machine, ReactionsFired};
 use crate::radio::{RadioEntry, RadioLog};
 use crate::AppState;
 
-/// How much of the batch a smoke cloud carries off with it.
+/// Share of the batch a smoking reaction vents into the room.
 ///
 /// Smoke that costs nothing is a light show. Taking a share of the beaker means
-/// a reaction that smokes is a reaction you have to plan around.
-const SMOKE_PAYLOAD: Units = Units::whole(10);
+/// a reaction that smokes is a reaction you have to plan around, and a bigger
+/// batch makes thicker, more potent smoke. A 40u batch vents 10u, what the old
+/// flat payload was.
+const SMOKE_SHARE: f64 = 0.25;
 
-/// Seconds a cloud hangs around.
-const SMOKE_LIFETIME: f32 = 12.0;
-
-/// How much of its payload a cloud presses onto each body in it, per tick.
-const SMOKE_DOSE: Units = Units::whole(3);
+/// The share of `solution` a smoking reaction takes with it.
+fn smoke_share(solution: &Solution) -> Units {
+    Units::from_f64(solution.total_volume().as_f32() as f64 * SMOKE_SHARE)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReactionSource {
@@ -93,7 +94,6 @@ impl Plugin for HazardPlugin {
                             .after(crate::utility_ai::UtilityAiSet::Navigate)
                             .before(crate::utility_ai::UtilityAiSet::Attach),
                         expose_to_smoke,
-                        fade_smoke,
                     )
                         .chain()
                         .run_if(is_authority),
@@ -106,9 +106,10 @@ impl Plugin for HazardPlugin {
                         .run_if(crate::session::career_session)
                         .run_if(is_authority)
                         .run_if(resource_exists::<MapReady>),
-                    // Both presentation, so neither is authority-gated: a
-                    // joining client builds its own from the replicated data.
-                    (build_smoke_visuals, build_hazard_visuals),
+                    // Presentation, so not authority-gated: a joining client
+                    // builds its own from the replicated data. Smoke is drawn
+                    // by `air::volume`.
+                    build_hazard_visuals,
                 )
                     .run_if(in_state(AppState::Playing)),
             );
@@ -363,16 +364,39 @@ fn run_incidents(
     }
 }
 
-/// A cloud hanging in the room.
+/// A release of smoke: where it came from and how it enters the air.
 ///
-/// `remaining` is a plain `f32` rather than a `Timer`, the same reason
-/// `Order.patience`/`waited` are: `Timer` is not `Serialize`, and this crosses
-/// the wire.
+/// Immutable once spawned, so it crosses the wire once. Every peer feeds it to
+/// its own `air::AirSim`, which spreads, carries and thins it; how long it
+/// takes to emit comes from `station.air.ron` by `kind`.
 #[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct SmokeCloud {
-    pub radius: f32,
-    pub remaining: f32,
+    pub kind: SmokeKind,
+    /// Radius of the disc it is released into, metres.
+    pub footprint: f32,
 }
+
+/// What let the smoke out, which sets how long the release lasts.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SmokeKind {
+    /// A smoking reaction venting part of its batch.
+    Reaction,
+    /// A spilled reagent that releases smoke, for as long as it keeps going.
+    Spill { seconds: f32 },
+    /// A Smoke Projector emptied in one go.
+    Projector,
+    /// A dose poured into a duct, coming out of a supply vent.
+    Duct,
+    /// The showdown breach, on its beat.
+    Siege,
+    /// Smoke with no chemistry in it: something to hide behind.
+    Obscurant,
+}
+
+/// Smoke nobody let out: an equipment fault. It hurts like any other, but
+/// the people it reaches do not count it against anyone. Host only.
+#[derive(Component)]
+pub struct Accidental;
 
 /// What is in a cloud. A cloud is a solution with a position.
 #[derive(Component, Clone, Debug, Serialize, Deserialize)]
@@ -382,33 +406,24 @@ pub struct SmokePayload(pub Solution);
 #[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct SmokeOwner(#[entities] pub Option<Entity>);
 
-/// How far a released payload of `volume` units spreads.
-pub(crate) fn projected_radius(volume: f32) -> f32 {
-    (2.2 + (volume / 10.0).sqrt() * 0.55).clamp(2.2, 4.0)
-}
-
-/// Releases a prepared portable projector payload without pretending another
-/// chemical reaction fired. Composition, purity and owner are carried by the
-/// same replicated cloud components as reaction-generated smoke. `owner` is
+/// Releases smoke at `origin`. Every source goes through here. `owner` is
 /// `None` when nobody can be blamed for it, such as a dose vented through an
-/// unwatched air duct.
-pub(crate) fn spawn_projected_smoke(
+/// unwatched air duct. An empty payload only makes sense for an obscurant.
+pub(crate) fn spawn_smoke(
     commands: &mut Commands,
+    kind: SmokeKind,
+    footprint: f32,
     payload: Solution,
     owner: Option<Entity>,
     origin: Vec3,
 ) -> Option<Entity> {
-    if payload.is_empty() {
+    if payload.is_empty() && kind != SmokeKind::Obscurant {
         return None;
     }
-    let radius = projected_radius(payload.total_volume().as_f32());
     Some(
         commands
             .spawn((
-                SmokeCloud {
-                    radius,
-                    remaining: 16.0,
-                },
+                SmokeCloud { kind, footprint },
                 SmokePayload(payload),
                 SmokeOwner(owner),
                 Transform::from_translation(origin),
@@ -420,10 +435,10 @@ pub(crate) fn spawn_projected_smoke(
     )
 }
 
-/// Marks the rendered sphere so the interaction raycast can ignore it.
+/// Marks the rendered smoke volume so the interaction raycast can ignore it.
 ///
 /// Without this the whole lab becomes unusable the first time anything smokes:
-/// the sphere has a mesh, so it sits between the crosshair and every machine in
+/// the volume has a mesh, so it sits between the crosshair and every machine in
 /// the room.
 #[derive(Component)]
 pub struct SmokeVisual;
@@ -749,33 +764,38 @@ fn spawn_hazards(
             // The cloud takes a share of the batch with it.
             let payload = if let Ok(mut container) = solutions.containers.get_mut(report.container)
             {
-                container.mutate(&db, |s| s.split(SMOKE_PAYLOAD)).0
+                container.mutate(&db, |s| s.split(smoke_share(s))).0
             } else if let Ok(mut buffer) = solutions.buffers.get_mut(report.container) {
-                buffer.0.split(SMOKE_PAYLOAD)
+                let share = smoke_share(&buffer.0);
+                buffer.0.split(share)
             } else if let Ok((_, mut puddle)) = solutions.puddles.get_mut(report.container) {
-                puddle.solution.split(SMOKE_PAYLOAD)
+                let share = smoke_share(&puddle.solution);
+                puddle.solution.split(share)
             } else if let Ok((_, _, Some(mut blood), _)) = bodies.get_mut(report.container) {
+                let blood = &mut blood.0;
                 match kind {
-                    ReactionSource::Stomach => blood.0.stomach.split(SMOKE_PAYLOAD),
-                    ReactionSource::Blood => blood.0.blood.split(SMOKE_PAYLOAD),
+                    ReactionSource::Stomach => {
+                        let share = smoke_share(&blood.stomach);
+                        blood.stomach.split(share)
+                    }
+                    ReactionSource::Blood => {
+                        let share = smoke_share(&blood.blood);
+                        blood.blood.split(share)
+                    }
                     _ => Solution::unbounded(),
                 }
             } else {
                 Solution::unbounded()
             };
 
-            commands.spawn((
-                SmokeCloud {
-                    radius,
-                    remaining: SMOKE_LIFETIME,
-                },
-                SmokePayload(payload),
-                SmokeOwner(operator),
-                Transform::from_translation(origin),
-                Visibility::default(),
-                Replicated,
-                crate::until_we_leave_the_lab(),
-            ));
+            spawn_smoke(
+                &mut commands,
+                SmokeKind::Reaction,
+                radius,
+                payload,
+                operator,
+                origin,
+            );
             radio.push(
                 RadioEntry::new(
                     crate::radio::RadioChannel::Lab,
@@ -846,13 +866,15 @@ fn spawn_hazards(
                     blood
                         .0
                         .reconcile_collapse(&mut body.0, previously_collapsed);
-                    // The inner part of a blast puts you on the floor.
+                    // The inner part of a blast puts you on the floor, and
+                    // your head into it.
                     if distance < reach * BLAST_KNOCKDOWN_SHARE && power >= 0.5 {
                         blood.0.add_status(
                             chem_sim::StatusKind::KnockedDown,
                             (0.8 + power * 0.5).min(3.0),
                             1.0,
                         );
+                        blood.0.concuss();
                     }
                 }
                 // ...and throws you away from it. Point blank (a beaker
@@ -964,6 +986,9 @@ fn spawn_hazards(
                             2.0 + concussion * 3.0,
                             0.5 + concussion,
                         );
+                        if concussion >= 0.5 {
+                            blood.0.concuss();
+                        }
                     }
                 }
                 if let Some(chemist) = chemist {
@@ -1109,29 +1134,38 @@ fn apply_chemical_impulses(
     }
 }
 
-/// Presses a cloud's contents onto anyone standing in it.
+/// Breathes every cloud on the metabolism beat.
 ///
-/// Runs on the metabolism clock rather than every frame, so a chemist who walks
-/// through a cloud takes a dose rather than one per frame at whatever rate their
-/// machine happens to render.
+/// A body inhales from the air where it stands: the dose is the local
+/// concentration times a breath (`station.air.ron`), so it is strongest at the
+/// source, thin at the edges, and gone once the smoke has spread out. What a
+/// body inhales is taken out of the air and out of the payload alike, so the
+/// cloud runs down the way it always has. Doses too small to matter are not
+/// taken at all, which keeps trace smoke from writing exposure records.
+///
+/// Also where a cloud's chemistry follows the air: whatever diluted or was
+/// scrubbed since the last beat leaves the payload, and a cloud that has
+/// finished emitting and thinned out is despawned. The payload is marked
+/// changed at most once per beat, so it crosses the wire at most every 2 s.
 ///
 /// Crew are dosed too, since M12 gave them a `Body`/`Bloodstream` of their
 /// own — a second, disjoint query rather than folding them into the chemist
 /// one, because there is no `HazardFelt` to send them: they have no
 /// `ClientId` to target, and their side of "the screen reacting" is the
-/// `fx::animate_crew_body` wobble/tint watching their `Bloodstream` directly,
-/// which arguably reads clearer for a bystander than a shake would anyway.
+/// `fx::animate_crew_body` wobble/tint watching their `Bloodstream` directly.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn expose_to_smoke(
-    time: Res<Time>,
+    mut commands: Commands,
     db: Res<ChemDb>,
     clock: Res<MetabolismClock>,
+    tuning: Option<Res<crate::air::AirTuning>>,
+    sim: Option<ResMut<crate::air::AirSim>>,
     mut felt: MessageWriter<ToClients<HazardFelt>>,
     mut clouds: Query<(
-        &SmokeCloud,
-        &Transform,
+        Entity,
         &mut SmokePayload,
         Option<&SmokeOwner>,
+        Has<Accidental>,
     )>,
     mut bodies: Query<(
         Entity,
@@ -1156,149 +1190,146 @@ fn expose_to_smoke(
     crisis_targets: Query<(), With<crate::crisis::CrisisResponse>>,
     mut exposures: MessageWriter<ChemicalExposure>,
 ) {
-    // The clock is ticked by `run_metabolism`, which is chained after this;
-    // reading `just_finished` here means exposure lands on the same beat.
-    let _ = time;
+    // The clock is ticked by `run_metabolism`; reading `just_finished` here
+    // means exposure lands on the same beat.
     if !clock.0.just_finished() {
         return;
     }
-
-    for (cloud, cloud_transform, mut payload, owner) in &mut clouds {
-        let owner = owner.and_then(|owner| owner.0);
-        if payload.0.is_empty() {
-            continue;
-        }
-        for (target, body_transform, mut body, mut blood, chemist) in &mut bodies {
-            let distance = body_transform
-                .translation
-                .distance(cloud_transform.translation);
-            if distance > cloud.radius {
-                continue;
-            }
-
-            let mut dose = payload.0.split(SMOKE_DOSE);
-            if dose.total_volume().is_zero() {
-                continue;
-            }
-            // Inhalation reaches blood more efficiently than a splash, but
-            // cannot trigger skin contact or topical repair.
-            let snapshot = dose.clone();
-            let assessment = assess_exposure(&snapshot, Route::Inhaled, &body, &blood, &db);
-            blood.0.receive(&mut dose, Route::Inhaled, &mut body.0, &db);
-            exposures.write(ChemicalExposure {
-                actor: owner,
-                target,
-                route: Route::Inhaled,
-                source: ExposureSource::Smoke,
-                solution: snapshot,
-                // A cloud attributable to a chemist is consensual for either
-                // member of that chemist's team. Crew authorization is
-                // evaluated separately against their own request below.
-                authorized: owner.is_some(),
-                helpful: assessment.helpful,
-                harmful: assessment.harmful,
-                illicit: assessment.illicit,
-                overdose: assessment.overdose,
-            });
-            felt.write(ToClients {
-                targets: SendTargets::Single(chemist.client),
-                message: HazardFelt {
-                    kind: HazardKind::Smoke,
-                    strength: 0.5,
-                    from: None,
-                },
-            });
-        }
-        for (target, body_transform, mut body, mut blood) in &mut crew_bodies {
-            let distance = body_transform
-                .translation
-                .distance(cloud_transform.translation);
-            if distance > cloud.radius {
-                continue;
-            }
-            let mut dose = payload.0.split(SMOKE_DOSE);
-            if dose.total_volume().is_zero() {
-                continue;
-            }
-            let snapshot = dose.clone();
-            let assessment = assess_exposure(&snapshot, Route::Inhaled, &body, &blood, &db);
-            let requested = orders
-                .get(target)
-                .is_ok_and(|(order, illicit, crisis, counter)| {
-                    !assessment.overdose
-                        && order_authorizes_dose(
-                            &snapshot,
-                            order,
-                            crate::orders::OrderKind::of(illicit, crisis, counter),
-                            &db,
-                        )
-                });
-            let crisis_care = crisis_targets.contains(target)
-                && assessment.helpful
-                && !assessment.illicit
-                && !assessment.overdose;
-            blood.0.receive(&mut dose, Route::Inhaled, &mut body.0, &db);
-            exposures.write(ChemicalExposure {
-                actor: owner,
-                target,
-                route: Route::Inhaled,
-                source: ExposureSource::Smoke,
-                solution: snapshot,
-                authorized: owner == Some(target) || requested || crisis_care,
-                helpful: assessment.helpful,
-                harmful: assessment.harmful,
-                illicit: assessment.illicit,
-                overdose: assessment.overdose,
-            });
-        }
-    }
-}
-
-fn fade_smoke(
-    mut commands: Commands,
-    time: Res<Time>,
-    mut clouds: Query<(Entity, &mut SmokeCloud)>,
-) {
-    for (entity, mut cloud) in &mut clouds {
-        cloud.remaining -= time.delta_secs();
-        if cloud.remaining <= 0.0 {
-            commands.entity(entity).despawn();
-        }
-    }
-}
-
-/// Builds the sphere for a cloud, locally on each client.
-///
-/// The same split every other visual in this game uses: replication carries the
-/// data, each end builds its own meshes and materials.
-fn build_smoke_visuals(
-    mut commands: Commands,
-    db: Option<Res<ChemDb>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    new_clouds: Query<(Entity, &SmokeCloud, &SmokePayload), Added<SmokeCloud>>,
-) {
-    let Some(db) = db else {
+    let (Some(tuning), Some(mut sim)) = (tuning, sim) else {
         return;
     };
-    for (entity, cloud, payload) in &new_clouds {
-        let [r, g, b] = payload.0.color(&db.reagents);
-        let material = materials.add(StandardMaterial {
-            // Only a faint hint of the cloud's extent; the drifting puffs
-            // (`fx::chem_particles`) are what make it read as smoke.
-            base_color: Color::srgba(r, g, b, 0.10),
-            alpha_mode: AlphaMode::Blend,
-            unlit: true,
-            ..default()
-        });
-        commands.spawn((
-            Mesh3d(meshes.add(Sphere::new(cloud.radius))),
-            MeshMaterial3d(material),
-            Transform::default(),
-            SmokeVisual,
-            ChildOf(entity),
-        ));
+    let smoke = &tuning.smoke;
+
+    for (cloud, mut payload_ref, owner, accidental) in &mut clouds {
+        let Some(id) = sim.plume_of(cloud) else {
+            continue;
+        };
+        let air = &mut sim.air;
+        let owner = owner.and_then(|owner| owner.0);
+        let payload = &mut payload_ref.bypass_change_detection().0;
+        let mut changed = false;
+
+        // Units of chemistry per unit of smoke: 1 for a release, 0 for an
+        // obscurant, which is smoke with nothing in it.
+        let removed = air.take_removed(id);
+        let smoke_units = air.pending(id) + air.airborne(id) + removed;
+        let chemistry = payload.total_volume().as_f32();
+        let ratio = if smoke_units > 0.0 {
+            chemistry / smoke_units
+        } else {
+            0.0
+        };
+        let gone = Units::from_f64((removed * ratio) as f64);
+        if gone.is_positive() {
+            let _ = payload.split(gone);
+            changed = true;
+        }
+
+        if ratio > 0.0 {
+            for (target, at, mut body, mut blood, chemist) in &mut bodies {
+                let Some(mut dose) = breathe(air, id, at.translation, ratio, smoke, payload) else {
+                    continue;
+                };
+                changed = true;
+                // Inhalation reaches blood more efficiently than a splash, but
+                // cannot trigger skin contact or topical repair.
+                let snapshot = dose.clone();
+                let assessment = assess_exposure(&snapshot, Route::Inhaled, &body, &blood, &db);
+                blood.0.receive(&mut dose, Route::Inhaled, &mut body.0, &db);
+                let strength = (snapshot.total_volume().as_f32() / 3.0).clamp(0.2, 1.0);
+                exposures.write(ChemicalExposure {
+                    actor: owner,
+                    target,
+                    route: Route::Inhaled,
+                    source: ExposureSource::Smoke,
+                    solution: snapshot,
+                    // A cloud attributable to a chemist is consensual for either
+                    // member of that chemist's team. Crew authorization is
+                    // evaluated separately against their own request below.
+                    authorized: owner.is_some(),
+                    helpful: assessment.helpful,
+                    harmful: assessment.harmful,
+                    illicit: assessment.illicit,
+                    overdose: assessment.overdose,
+                });
+                felt.write(ToClients {
+                    targets: SendTargets::Single(chemist.client),
+                    message: HazardFelt {
+                        kind: HazardKind::Smoke,
+                        strength,
+                        from: None,
+                    },
+                });
+            }
+            for (target, at, mut body, mut blood) in &mut crew_bodies {
+                let Some(mut dose) = breathe(air, id, at.translation, ratio, smoke, payload) else {
+                    continue;
+                };
+                changed = true;
+                let snapshot = dose.clone();
+                let assessment = assess_exposure(&snapshot, Route::Inhaled, &body, &blood, &db);
+                let requested =
+                    orders
+                        .get(target)
+                        .is_ok_and(|(order, illicit, crisis, counter)| {
+                            !assessment.overdose
+                                && order_authorizes_dose(
+                                    &snapshot,
+                                    order,
+                                    crate::orders::OrderKind::of(illicit, crisis, counter),
+                                    &db,
+                                )
+                        });
+                let crisis_care = crisis_targets.contains(target)
+                    && assessment.helpful
+                    && !assessment.illicit
+                    && !assessment.overdose;
+                blood.0.receive(&mut dose, Route::Inhaled, &mut body.0, &db);
+                exposures.write(ChemicalExposure {
+                    actor: owner,
+                    target,
+                    route: Route::Inhaled,
+                    source: ExposureSource::Smoke,
+                    solution: snapshot,
+                    // An equipment fault did this to them, not anyone they
+                    // could hold to account: it hurts, and Medical answers it,
+                    // but it is nobody's assault.
+                    authorized: owner == Some(target) || requested || crisis_care || accidental,
+                    helpful: assessment.helpful,
+                    harmful: assessment.harmful,
+                    illicit: assessment.illicit,
+                    overdose: assessment.overdose,
+                });
+            }
+        }
+
+        if changed {
+            payload_ref.set_changed();
+        }
+        if air.pending(id) <= 0.0 && air.airborne(id) < smoke.spent_below {
+            commands.entity(cloud).despawn();
+        }
     }
+}
+
+/// One breath of plume `id` at `at`: the dose, already taken out of the air
+/// and out of `payload`, or `None` if there is too little there to matter.
+fn breathe(
+    air: &mut air_sim::Air,
+    id: air_sim::PlumeId,
+    at: Vec3,
+    ratio: f32,
+    tuning: &crate::air::SmokeTuning,
+    payload: &mut Solution,
+) -> Option<Solution> {
+    let at = at.to_array();
+    let wanted = air.concentration(id, at) * tuning.breath;
+    if wanted * ratio < tuning.min_dose {
+        return None;
+    }
+    let taken = air.take(id, at, wanted);
+    let dose = payload.split(Units::from_f64((taken * ratio) as f64));
+    (!dose.is_empty()).then_some(dose)
 }
 
 /// Marks the sphere drawn for an [`ActiveHazard`].
@@ -1312,7 +1343,7 @@ pub struct HazardVisual;
 
 /// Builds the sphere for a scripted incident, locally on each client.
 ///
-/// The counterpart to [`build_smoke_visuals`], and missing until now: an
+/// The counterpart to the smoke volume (`air::volume`), and missing until now: an
 /// `ActiveHazard` was spawned with a `Transform` and a `Visibility` but no mesh
 /// at all, so the radiation leak and the coolant vent were unmarked volumes.
 /// The player got a radio warning naming a rough location in prose and then a
@@ -1385,11 +1416,12 @@ mod tests {
                     spawn_hazards,
                     apply_electrical_pulses,
                     apply_chemical_impulses,
+                    crate::air::track_plumes,
                     expose_to_smoke,
-                    fade_smoke,
                 )
                     .chain(),
             );
+        crate::air::open_floor(&mut app);
         app
     }
 
@@ -1462,7 +1494,7 @@ mod tests {
             .iter(app.world())
             .map(|s| s.0.total_volume())
             .sum();
-        assert_eq!(left, Units::whole(10));
+        assert_eq!(left, Units::whole(15), "a quarter of the puddle vents");
         assert_eq!(left + carried, Units::whole(20));
     }
 
@@ -1557,7 +1589,8 @@ mod tests {
         assert_eq!(clouds(&mut app), 1);
         let mut query = app.world_mut().query::<(&SmokeCloud, &Transform)>();
         let (cloud, transform) = query.iter(app.world()).next().unwrap();
-        assert_eq!(cloud.radius, 2.5);
+        assert_eq!(cloud.footprint, 2.5);
+        assert_eq!(cloud.kind, SmokeKind::Reaction);
         assert_eq!(transform.translation, Vec3::new(2.0, 1.0, -1.0));
     }
 
@@ -1587,6 +1620,7 @@ mod tests {
         assert_eq!(owner.0, Some(operator));
         assert_eq!(transform.translation, Vec3::new(4.0, 0.8, -2.0));
 
+        crate::air::run_for(app.world_mut(), 3.0);
         one_tick(&mut app);
         let records: Vec<_> = app
             .world_mut()
@@ -1630,7 +1664,7 @@ mod tests {
         assert_eq!(clouds(&mut app), 1, "one resolve, one cloud");
         let mut query = app.world_mut().query::<&SmokeCloud>();
         assert_eq!(
-            query.iter(app.world()).next().unwrap().radius,
+            query.iter(app.world()).next().unwrap().footprint,
             3.0,
             "at the widest radius reported"
         );
@@ -1644,6 +1678,7 @@ mod tests {
         let outside = chemist_at(&mut app, Vec3::new(6.0, 0.0, 0.0));
 
         report(&mut app, beaker, vec![ReactionEffect::Smoke(2.5)]);
+        crate::air::run_for(app.world_mut(), 3.0);
         one_tick(&mut app);
 
         let plasma = app.world().resource::<ChemDb>().reagent("plasma");
@@ -1677,6 +1712,7 @@ mod tests {
         let bystander = crew_at(&mut app, Vec3::new(1.0, 0.0, 0.0));
 
         report(&mut app, beaker, vec![ReactionEffect::Smoke(2.5)]);
+        crate::air::run_for(app.world_mut(), 3.0);
         one_tick(&mut app);
 
         let plasma = app.world().resource::<ChemDb>().reagent("plasma");
@@ -1693,18 +1729,136 @@ mod tests {
     }
 
     #[test]
+    fn an_equipment_leak_hurts_but_is_nobodys_assault() {
+        let mut app = test_app();
+        let bystander = crew_at(&mut app, Vec3::new(0.5, 0.0, 0.0));
+        let ammonia = app.world().resource::<ChemDb>().reagent("ammonia");
+        let mut payload = Solution::unbounded();
+        let _ = payload.add(ammonia, Units::whole(20));
+        let mut commands = app.world_mut().commands();
+        let cloud = spawn_smoke(
+            &mut commands,
+            SmokeKind::Duct,
+            0.75,
+            payload,
+            None,
+            Vec3::ZERO,
+        )
+        .unwrap();
+        commands.entity(cloud).insert(Accidental);
+        app.world_mut().flush();
+        app.update();
+        crate::air::run_for(app.world_mut(), 3.0);
+        one_tick(&mut app);
+
+        let records: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<ChemicalExposure>>()
+            .drain()
+            .filter(|record| record.target == bystander)
+            .collect();
+        assert!(!records.is_empty(), "the leak reaches them");
+        assert!(records.iter().all(|r| r.harmful && r.authorized));
+    }
+
+    #[test]
+    fn trace_smoke_writes_no_exposure_records() {
+        let mut app = test_app();
+        let beaker = beaker_at(&mut app, Vec3::ZERO, &[("plasma", 2)]);
+        let chemist = chemist_at(&mut app, Vec3::new(1.0, 0.0, 0.0));
+
+        report(&mut app, beaker, vec![ReactionEffect::Smoke(2.5)]);
+        crate::air::run_for(app.world_mut(), 3.0);
+        one_tick(&mut app);
+
+        let records = app
+            .world_mut()
+            .resource_mut::<Messages<ChemicalExposure>>()
+            .drain()
+            .count();
+        assert_eq!(records, 0, "half a unit spread over a room is not a dose");
+        assert!(app
+            .world()
+            .get::<Bloodstream>(chemist)
+            .unwrap()
+            .0
+            .is_empty());
+    }
+
+    #[test]
+    fn the_dose_is_strongest_nearest_the_source() {
+        let mut app = test_app();
+        let beaker = beaker_at(&mut app, Vec3::ZERO, &[("plasma", 80)]);
+        let near = chemist_at(&mut app, Vec3::new(0.5, 0.0, 0.0));
+        let farther = chemist_at(&mut app, Vec3::new(2.5, 0.0, 0.0));
+
+        report(&mut app, beaker, vec![ReactionEffect::Smoke(2.5)]);
+        crate::air::run_for(app.world_mut(), 3.0);
+        one_tick(&mut app);
+
+        let plasma = app.world().resource::<ChemDb>().reagent("plasma");
+        let blood = |who| {
+            app.world()
+                .get::<Bloodstream>(who)
+                .unwrap()
+                .0
+                .blood
+                .volume_of(plasma)
+        };
+        assert!(
+            blood(near) > blood(farther),
+            "{:?} vs {:?}",
+            blood(near),
+            blood(farther)
+        );
+        assert!(blood(farther).is_positive());
+    }
+
+    #[test]
+    fn an_obscurant_hides_you_but_never_doses() {
+        let mut app = test_app();
+        let chemist = chemist_at(&mut app, Vec3::new(0.5, 0.0, 0.0));
+        app.world_mut().spawn((
+            SmokeCloud {
+                kind: SmokeKind::Obscurant,
+                footprint: 2.4,
+            },
+            SmokePayload(Solution::unbounded()),
+            SmokeOwner(None),
+            Transform::default(),
+        ));
+        app.update();
+        crate::air::run_for(app.world_mut(), 2.0);
+        one_tick(&mut app);
+
+        assert_eq!(clouds(&mut app), 1, "it is still hanging there");
+        assert!(app
+            .world()
+            .get::<Bloodstream>(chemist)
+            .unwrap()
+            .0
+            .is_empty());
+        let cloud = app
+            .world_mut()
+            .query_filtered::<Entity, With<SmokeCloud>>()
+            .single(app.world())
+            .unwrap();
+        let sim = app.world().resource::<crate::air::AirSim>();
+        let id = sim.plume_of(cloud).unwrap();
+        assert!(sim.air.concentration(id, [0.5, 1.0, 0.0]) > 0.5);
+    }
+
+    #[test]
     fn a_cloud_clears() {
         let mut app = test_app();
         let beaker = beaker_at(&mut app, Vec3::ZERO, &[("radium", 40)]);
         report(&mut app, beaker, vec![ReactionEffect::Smoke(2.0)]);
         assert_eq!(clouds(&mut app), 1);
 
-        for _ in 0..((SMOKE_LIFETIME / 0.5).ceil() as u32 + 1) {
-            app.world_mut()
-                .resource_mut::<Time>()
-                .advance_by(Duration::from_secs_f32(0.5));
-            app.update();
-        }
+        // It spreads out and normal air dilutes it until there is nothing
+        // left worth keeping.
+        crate::air::run_for(app.world_mut(), 600.0);
+        one_tick(&mut app);
 
         assert_eq!(clouds(&mut app), 0, "smoke clears");
     }
@@ -1732,7 +1886,11 @@ mod tests {
             .query::<(&SmokePayload, &SmokeOwner, &Transform)>()
             .single(app.world())
             .unwrap();
-        assert_eq!(payload.0.total_volume(), SMOKE_PAYLOAD);
+        assert_eq!(
+            payload.0.total_volume(),
+            Units::whole(10),
+            "a quarter of the batch"
+        );
         assert_eq!(owner.0, Some(player));
         assert_eq!(transform.translation, Vec3::new(4.0, 0.0, 4.0));
         assert_eq!(
@@ -1741,7 +1899,7 @@ mod tests {
                 .unwrap()
                 .0
                 .total_volume(),
-            Units::whole(40) - SMOKE_PAYLOAD
+            Units::whole(30)
         );
     }
 

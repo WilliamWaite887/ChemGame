@@ -331,6 +331,7 @@ pub(crate) fn clear_session(world: &mut World) {
         crate::body::ConsumeRequested,
         crate::order_intake::OpenOrderConversation,
         crate::order_intake::AcceptOrder,
+        crate::order_intake::RejectOrder,
         crate::analysis_reports::PrintReportRequested,
         crate::containers::DropRequested,
         crate::containers::MoveItemRequested,
@@ -462,6 +463,7 @@ fn spawn_customer(world: &mut World, runner: &Runner, amount: i32, accepted: boo
         },
         patience: 600.0,
         waited: 0.0,
+        remedy: None,
     };
     let context = crate::order_intake::RequestContext {
         id: runner.epoch,

@@ -525,6 +525,7 @@ fn generate_antagonist_orders(
                 plea: request.pretext.clone(),
                 patience,
                 waited: 0.0,
+                remedy: None,
             },
             context,
         ),

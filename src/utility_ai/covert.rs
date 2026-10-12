@@ -476,6 +476,8 @@ pub(crate) struct CovertSight<'w, 's> {
         Or<(With<CrewMember>, With<crate::player::Chemist>)>,
     >,
     concealment: Query<'w, 's, &'static crate::body::Bloodstream>,
+    /// Smoke thick enough to hide in counts as cover, both ways.
+    smoke: crate::air::SmokeSight<'w>,
 }
 
 impl CovertSight<'_, '_> {
@@ -508,7 +510,7 @@ impl CovertSight<'_, '_> {
             areas,
             boxes,
             super::perception::concealed_sight_range(0.0, 1.0),
-        )
+        ) && !self.smoke.hides(from, point)
     }
 
     /// Whether anyone the actor can perceive has a view of `handling`.
@@ -561,6 +563,7 @@ impl CovertSight<'_, '_> {
             let them = at.translation;
             self.can_see(&boxes, from, them)
                 && super::perception::can_see(them, handling, areas, &boxes, watched_range)
+                && !self.smoke.hides(them, handling)
         })
     }
 }

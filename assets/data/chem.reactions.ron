@@ -273,9 +273,9 @@
 
     // ---- Drink ------------------------------------------------------------
     (
-        // Smokes when it comes together, which is the only reaction in the game
-        // that vents into the room. A cheap way to learn what a cloud does
-        // before phlogiston teaches you what a blast does.
+        // Smokes when it comes together, venting part of the batch into the
+        // room. A cheap way to learn what a cloud does before phlogiston
+        // teaches you what a blast does.
         id: "hooch",
         reactants: [("ethanol", 3), ("sugar", 1), ("water", 1)],
         products: [("hooch", 5)],

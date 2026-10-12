@@ -905,6 +905,7 @@ fn restore_accepted_orders(
             plea: saved.plea.clone(),
             patience: saved.patience,
             waited: saved.waited,
+            remedy: None,
         };
         if let Some(intake) = intake.as_mut() {
             intake.resume_after(saved.context.id, saved.sequence);
@@ -2394,6 +2395,7 @@ mod tests {
                 plea: "Please.".into(),
                 patience: 140.0,
                 waited: 0.0,
+                remedy: None,
             },
             context,
             crate::order_intake::AcceptedOrder { sequence: 1 },
@@ -2471,6 +2473,7 @@ mod tests {
             plea: "Please, my crops.".into(),
             patience: 140.0,
             waited: 31.0,
+            remedy: None,
         };
         let context = crate::order_intake::RequestContext {
             id: 9,

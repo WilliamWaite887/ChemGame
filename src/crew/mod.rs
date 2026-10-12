@@ -1409,6 +1409,7 @@ pub(crate) fn handle_crew_collapse(
             Or<(With<CrewRoute>, With<crate::utility_ai::UtilityAgent>)>,
         ),
     >,
+    smoke: crate::air::SmokeSight,
 ) {
     for (
         entity,
@@ -1474,6 +1475,7 @@ pub(crate) fn handle_crew_collapse(
                     .iter()
                     .filter(|(_, _, body)| !body.0.collapsed)
                     .map(|(witness, transform, _)| (witness, transform.translation)),
+                smoke.get(),
             )
         };
         if let Some(reported) = reported {
@@ -1522,6 +1524,8 @@ pub(crate) fn handle_crew_collapse(
                     crate::utility_ai::IncidentKind::Burn
                         | crate::utility_ai::IncidentKind::BruteInjury
                         | crate::utility_ai::IncidentKind::Poisoning
+                        | crate::utility_ai::IncidentKind::HeadInjury
+                        | crate::utility_ai::IncidentKind::Suffocation
                 )
             });
             if !already_tracked {
@@ -1676,6 +1680,7 @@ pub(crate) fn seen_by_crew(
     subject: Entity,
     at: Vec3,
     crew: impl IntoIterator<Item = (Entity, Vec3)>,
+    smoke: Option<(&crate::air::AirSim, &crate::air::AirTuning)>,
 ) -> bool {
     let Some((areas, room)) = areas.and_then(|areas| Some((areas, areas.room_at(at)?))) else {
         return false;
@@ -1684,6 +1689,7 @@ pub(crate) fn seen_by_crew(
         witness != subject
             && Vec2::new(position.x - at.x, position.z - at.z).length() <= WITNESS_RANGE
             && areas.room_at(position) == Some(room)
+            && !crate::air::smoke_hides(smoke, position, at)
     })
 }
 
@@ -1706,7 +1712,7 @@ pub(crate) fn in_room(room: Option<&str>) -> String {
 /// itself across those three is how the standing-casualty hole stayed open.
 pub(crate) fn wants_medical_attention(body: &Body, blood: Option<&Bloodstream>) -> bool {
     body.0.collapsed
-        || blood.is_some_and(|blood| blood.0.incapacitated())
+        || blood.is_some_and(|blood| blood.0.incapacitated() || blood.0.concussed())
         || body.0.total() >= NEEDS_TREATMENT
 }
 
@@ -1729,7 +1735,7 @@ const RECOVERED_ENOUGH: chem_sim::body::Health = chem_sim::units::Units::whole(1
 /// True once a previously hurt resident has healed past the recovery band.
 pub(crate) fn recovered_from_injury(body: &Body, blood: Option<&Bloodstream>) -> bool {
     !body.0.collapsed
-        && !blood.is_some_and(|blood| blood.0.incapacitated())
+        && !blood.is_some_and(|blood| blood.0.incapacitated() || blood.0.concussed())
         && body.0.total() < RECOVERED_ENOUGH
 }
 
@@ -1741,13 +1747,19 @@ pub(crate) fn utility_casualty_kind(
     if !body.0.collapsed && blood.is_some_and(|blood| blood.0.incapacitated()) {
         return crate::utility_ai::IncidentKind::Poisoning;
     }
+    // A knock to the head with little else wrong is the head that needs
+    // treating; a concussed patient who is also badly hurt is treated for
+    // the wound first.
+    if blood.is_some_and(|blood| blood.0.concussed()) && body.0.total() < NEEDS_TREATMENT {
+        return crate::utility_ai::IncidentKind::HeadInjury;
+    }
     if damage.burn >= damage.brute && damage.burn >= damage.toxin && damage.burn >= damage.oxygen {
         crate::utility_ai::IncidentKind::Burn
     } else if damage.toxin >= damage.brute && damage.toxin >= damage.oxygen {
         crate::utility_ai::IncidentKind::Poisoning
+    } else if damage.oxygen > damage.brute {
+        crate::utility_ai::IncidentKind::Suffocation
     } else {
-        // Brute is also the safe medical fallback for oxygen collapse until a
-        // dedicated oxygen-debt incident/treatment contract exists.
         crate::utility_ai::IncidentKind::BruteInjury
     }
 }
@@ -1801,7 +1813,7 @@ impl Ambient {
 ///
 /// Every gate that counts how busy the counter is has to use this. Counting
 /// bare [`CrewMember`]s instead includes the residents — already more than
-/// `orders::max_active_cap` on its own — and orders stop arriving entirely,
+/// the counter's old cap on its own — and orders stop arriving entirely,
 /// with no error and nothing in the log. That is exactly how it broke the first
 /// time.
 pub type NotResident = Without<StationResident>;
@@ -3243,6 +3255,34 @@ mod tests {
     use super::*;
     use chem_sim::{Damage, DamageKind, Units};
 
+    /// Falsified by diagnosing an oxygen casualty as trauma (the case then
+    /// watches brute, which never moves), or by missing a concussion.
+    #[test]
+    fn the_diagnosis_reads_what_is_actually_wrong() {
+        use crate::utility_ai::IncidentKind;
+        let mut choking = Body::default();
+        choking.0.damage.oxygen = Units::whole(40);
+        assert_eq!(
+            utility_casualty_kind(&choking, None),
+            IncidentKind::Suffocation
+        );
+
+        let mut knocked = Bloodstream::default();
+        knocked.0.concuss();
+        assert!(wants_medical_attention(&Body::default(), Some(&knocked)));
+        assert_eq!(
+            utility_casualty_kind(&Body::default(), Some(&knocked)),
+            IncidentKind::HeadInjury
+        );
+        let mut bleeding = Body::default();
+        bleeding.0.damage.brute = Units::whole(50);
+        assert_eq!(
+            utility_casualty_kind(&bleeding, Some(&knocked)),
+            IncidentKind::BruteInjury,
+            "the wound comes first"
+        );
+    }
+
     /// A collapse somebody sees: a bystander stands beside the origin, where
     /// every subject below falls.
     fn collapse_app() -> App {
@@ -4158,6 +4198,7 @@ mod tests {
                 plea: "Regression test order".to_string(),
                 patience: 60.0,
                 waited: 0.0,
+                remedy: None,
             },
             Interactable::new("Tester — hand over 5u medicine"),
         ));
@@ -5221,8 +5262,8 @@ mod tests {
     #[test]
     fn residents_never_count_towards_how_busy_the_counter_is() {
         // The regression this exists to stop happening twice: `generate_orders`
-        // counts crew to decide whether there is room for another customer, and
-        // `max_active_cap` is 5. Eight residents living on the station is
+        // counted crew to decide whether there was room for another customer,
+        // and the cap was 5. Eight residents living on the station is
         // already over it, so every order-spawning gate in the game closed
         // permanently — no error, nothing in the log, orders simply stopped.
         let mut app = App::new();

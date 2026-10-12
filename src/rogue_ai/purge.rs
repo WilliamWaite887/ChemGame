@@ -521,6 +521,7 @@ pub(super) fn request_authorization(
                 plea: step.plea.clone(),
                 patience: 300.0,
                 waited: 0.0,
+                remedy: None,
             },
             context,
         ),

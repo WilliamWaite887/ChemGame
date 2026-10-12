@@ -170,6 +170,7 @@ pub(super) fn update_case(
     crew: Witnesses,
     solids: Query<(&Transform, &Solid)>,
     mut clock: Local<f32>,
+    smoke: crate::air::SmokeSight,
 ) {
     let (Some(script), Some(op)) = (script, state.0.as_mut()) else {
         return;
@@ -194,7 +195,7 @@ pub(super) fn update_case(
         if !op.tamper_reported && matches!(op.tamper, TamperState::Installing | TamperState::Armed)
         {
             let seen = device_at(|d| matches!(d, SpyDevice::Tamper(_))).and_then(|at| {
-                crew_sighting(at, SIGHT_METRES, standing(), &solids).map(|w| (w, at))
+                crew_sighting(at, SIGHT_METRES, standing(), &solids, smoke.get()).map(|w| (w, at))
             });
             if let Some((witness, at)) = seen {
                 op.tamper_reported = true;
@@ -213,7 +214,7 @@ pub(super) fn update_case(
         if !op.exposed && op.custody == OperativeCustody::Free && caught_carrying {
             let seen = operatives.single().ok().and_then(|transform| {
                 let at = transform.translation;
-                crew_sighting(at, SIGHT_METRES, standing(), &solids).map(|w| (w, at))
+                crew_sighting(at, SIGHT_METRES, standing(), &solids, smoke.get()).map(|w| (w, at))
             });
             if let Some((witness, at)) = seen {
                 op.exposed = true;
@@ -228,8 +229,9 @@ pub(super) fn update_case(
         // ought to be on the manifest: a place, not a person.
         if !op.crate_noticed && op.freight == CrateState::Loaded {
             let cargo = standing().filter(|(member, _)| member.role == "Cargo");
-            let heard = device_at(|d| matches!(d, SpyDevice::Crate(_)))
-                .and_then(|at| crew_sighting(at, SIGHT_METRES, cargo, &solids).map(|w| (w, at)));
+            let heard = device_at(|d| matches!(d, SpyDevice::Crate(_))).and_then(|at| {
+                crew_sighting(at, SIGHT_METRES, cargo, &solids, smoke.get()).map(|w| (w, at))
+            });
             if let Some((witness, at)) = heard {
                 op.crate_noticed = true;
                 radio.push(

@@ -1101,7 +1101,7 @@ fn drive_operation(
     victims: VictimQuery,
     (chemists, hunters): Fighters,
     crew: CrewWitnesses,
-    solids: Query<(&Transform, &Solid)>,
+    (solids, smoke): (Query<(&Transform, &Solid)>, crate::air::SmokeSight),
     (mut reports, cases): (
         MessageReader<CasualtyReported>,
         Option<Res<crate::utility_ai::MedicalCaseLedger>>,
@@ -1403,7 +1403,7 @@ fn drive_operation(
                 .map(|(_, member, transform, _)| (member, transform.translation));
             let sight = crate::arc::discovery::SIGHT_METRES;
             if let Some(witness) =
-                crate::arc::discovery::crew_sighting(at, sight, standing, &solids)
+                crate::arc::discovery::crew_sighting(at, sight, standing, &solids, smoke.get())
             {
                 op.departure_seen = true;
                 radio.push(
@@ -1443,6 +1443,7 @@ fn drive_operation(
             chemist.translation.distance(at) <= script.witness_metres
                 && (chemist.translation.y - at.y).abs() < SAME_DECK_BAND
                 && clear_line(chemist.translation, at, &solids)
+                && !smoke.hides(chemist.translation, at)
         });
         if seen {
             op.reveal_left = Some(script.reveal_seconds);

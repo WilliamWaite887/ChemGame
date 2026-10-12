@@ -463,6 +463,26 @@ fn queue_reports(
         if report.kind == crate::orders::OrderKind::Counter && report.outcome.is_good() {
             continue;
         }
+        // Likewise a delivered cleaner: a filter wash answers from the grille
+        // itself (`air::filters`), and "patient's stable" after Space Cleaner,
+        // or "medicine-shaped nonsense" after the wrong wash, misleads.
+        let medicine = match report.reagent {
+            Some(id) => db
+                .reagents
+                .get(id)
+                .categories
+                .iter()
+                .any(|c| c.is_legitimately_orderable()),
+            None => report
+                .category
+                .is_none_or(|c| c.is_legitimately_orderable()),
+        };
+        if report.kind == crate::orders::OrderKind::Normal
+            && report.outcome != Outcome::Expired
+            && !medicine
+        {
+            continue;
+        }
         // A matched reagent (every antagonist order, and any legitimate order
         // that resolved as Success/Short/Impure/Overdose) reads from the
         // ordinary `{reagent}` pool. A legitimate order with nothing matching

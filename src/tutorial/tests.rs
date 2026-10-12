@@ -282,6 +282,7 @@ fn actual_preparation_analysis_packaging_and_delivery_complete_only_after_verifi
                 plea: "practice".into(),
                 patience: 600.0,
                 waited: 0.0,
+                remedy: None,
             },
             crate::crew::CrewRoute::standing(),
             crate::body::Body::default(),

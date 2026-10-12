@@ -95,7 +95,6 @@ impl Plugin for ShiftPlugin {
 pub struct ShiftRules {
     pub gap_seconds: (f32, f32),
     pub patience_seconds: (f32, f32),
-    pub max_active: usize,
     pub stretch_chance: f64,
     pub forecast_boost: f64,
 }
@@ -169,9 +168,8 @@ impl CareerStage {
 impl Default for ShiftRules {
     fn default() -> Self {
         ShiftRules {
-            gap_seconds: (32.0, 58.0),
-            patience_seconds: (135.0, 230.0),
-            max_active: 3,
+            gap_seconds: (60.0, 100.0),
+            patience_seconds: (210.0, 330.0),
             stretch_chance: 0.25,
             forecast_boost: 2.0,
         }
@@ -197,17 +195,12 @@ impl ShiftRules {
             (base.patience_seconds.1 * patience_decay).max(ramp.patience_floor),
         );
 
-        // A zero interval is a content bug, not a reason to divide by zero.
-        let extra = tier.checked_div(ramp.max_active_every).unwrap_or(0) as usize;
-        let max_active = (base.max_active + extra).min(ramp.max_active_cap);
-
         let stretch_chance =
             (ramp.stretch_base + ramp.stretch_step * tier as f64).min(ramp.stretch_cap);
 
         ShiftRules {
             gap_seconds,
             patience_seconds,
-            max_active,
             stretch_chance,
             forecast_boost: ramp.forecast_boost,
         }
@@ -220,8 +213,9 @@ impl ShiftRules {
 pub const EXTRA_ARC_GAP: f32 = 0.25;
 
 /// Live order pressure: capped station age supplies the baseline tier, co-op
-/// scales shared capacity, and the qualitative stability band compresses gaps
-/// and widens the queue. Stability never shortens patience on its own.
+/// scales shared capacity, and the qualitative stability band compresses gaps.
+/// Stability never shortens patience on its own. How many are at the counter
+/// is the departments' need, not a rule: see `orders::Demand`.
 pub fn current_rules(config: &OrderConfig, shift: &Shift, chemist_count: usize) -> ShiftRules {
     const AGE_TIER_SECONDS: u32 = 10 * 60;
     const MAX_AGE_TIER: u32 = 6;
@@ -237,7 +231,6 @@ pub fn current_rules(config: &OrderConfig, shift: &Shift, chemist_count: usize) 
             (scaled.gap_seconds.0 * multiplier).max(team_floor),
             (scaled.gap_seconds.1 * multiplier).max(team_floor),
         ),
-        max_active: scaled.max_active + shift.stability_band.active_order_bonus(),
         ..scaled
     };
     rush_patience(rules)
@@ -298,7 +291,7 @@ fn scale_for_defeated(
     }
 }
 
-/// Widens the counter and shortens arrival gaps for however many chemists
+/// Shortens arrival gaps for however many chemists
 /// are actually in the lab right now, independent of the difficulty tier
 /// above.
 ///
@@ -308,8 +301,8 @@ fn scale_for_defeated(
 /// against a shift boundary.
 ///
 /// Solo (`chemist_count <= 1`) reproduces the input unchanged: `extra` is
-/// `0`, `chemist_gap_scale.powi(0)` is `1.0`, and the `max_active` bonus is
-/// `0`. Nothing about today's tuning moves for a chemist working alone.
+/// `0` and `chemist_gap_scale.powi(0)` is `1.0`. Nothing about today's tuning
+/// moves for a chemist working alone.
 fn scale_for_chemists(rules: ShiftRules, chemist_count: usize, ramp: &RampDef) -> ShiftRules {
     let extra = chemist_count.saturating_sub(1);
     let decay = ramp.chemist_gap_scale.powi(extra as i32);
@@ -322,10 +315,8 @@ fn scale_for_chemists(rules: ShiftRules, chemist_count: usize, ramp: &RampDef) -
         (rules.gap_seconds.0 * decay).max(team_floor),
         (rules.gap_seconds.1 * decay).max(team_floor),
     );
-    let bonus = (extra * ramp.max_active_per_chemist).min(ramp.max_active_chemist_cap);
     ShiftRules {
         gap_seconds,
-        max_active: rules.max_active + bonus,
         ..rules
     }
 }
@@ -2325,6 +2316,7 @@ mod tests {
             minimum_purity: 0.0,
             patience_scale: 1.0,
             self_dose: false,
+            personal: false,
         }
     }
 
@@ -2339,7 +2331,6 @@ mod tests {
 
         assert_eq!(rules.gap_seconds, base.gap_seconds);
         assert_eq!(rules.patience_seconds, base.patience_seconds);
-        assert_eq!(rules.max_active, base.max_active);
         assert_eq!(rules.stretch_chance, base.ramp.stretch_base);
     }
 
@@ -2397,10 +2388,6 @@ mod tests {
                 "the crew got more patient at tier {tier}"
             );
             assert!(
-                rules.max_active >= previous.max_active,
-                "the counter got quieter at tier {tier}"
-            );
-            assert!(
                 rules.stretch_chance >= previous.stretch_chance,
                 "stretch orders got rarer at tier {tier}"
             );
@@ -2416,7 +2403,6 @@ mod tests {
         let ramp = &base.ramp;
         let rules = ShiftRules::for_tier(&base, ramp, 50);
 
-        assert_eq!(rules.max_active, ramp.max_active_cap);
         assert!((rules.stretch_chance - ramp.stretch_cap).abs() < f64::EPSILON);
         assert!(rules.gap_seconds.0 >= ramp.gap_floor);
         assert!(rules.patience_seconds.0 >= ramp.patience_floor);
@@ -2467,7 +2453,6 @@ mod tests {
         );
         assert!(critical.gap_seconds.0 < stable.gap_seconds.0);
         assert!(critical.gap_seconds.1 < stable.gap_seconds.1);
-        assert_eq!(critical.max_active, stable.max_active + 3);
         assert_eq!(critical.patience_seconds, stable.patience_seconds);
     }
 
@@ -2569,7 +2554,7 @@ mod tests {
     }
 
     #[test]
-    fn more_chemists_shorten_the_gap_and_widen_the_counter() {
+    fn more_chemists_shorten_the_gap() {
         let base = config();
         let shift = Shift::default();
 
@@ -2584,28 +2569,6 @@ mod tests {
         assert!(
             quad.gap_seconds.0 < duo.gap_seconds.0,
             "each additional chemist should keep shortening the gap"
-        );
-        assert!(
-            quad.max_active > duo.max_active && duo.max_active > solo.max_active,
-            "the counter should widen as more chemists join"
-        );
-    }
-
-    #[test]
-    fn the_player_driven_bonus_stops_at_its_own_cap() {
-        let base = config();
-        let shift = Shift::default();
-
-        let quad = current_rules(&base, &shift, 4);
-        let ridiculous = current_rules(&base, &shift, 40);
-
-        assert_eq!(
-            quad.max_active, ridiculous.max_active,
-            "the player-count bonus must not grow without bound"
-        );
-        assert_eq!(
-            quad.max_active,
-            base.max_active + base.ramp.max_active_chemist_cap
         );
     }
 
@@ -2632,7 +2595,9 @@ mod tests {
         // A representative advanced order occupies one pair of hands for
         // about thirty seconds including fetching, precursor work, agitation
         // and packaging. Arrival gaps should turn that into the design's
-        // target utilization without changing recipes by player count.
+        // target utilization without changing recipes by player count. Kept
+        // well under half: a learning chemist takes several times longer, and
+        // a solo one also has antagonists to deal with.
         let base = config();
         let shift = Shift::default();
         let mean_gap = |rules: ShiftRules| (rules.gap_seconds.0 + rules.gap_seconds.1) * 0.5;
@@ -2641,12 +2606,12 @@ mod tests {
         let quad_per_player = work / mean_gap(current_rules(&base, &shift, 4)) / 4.0;
 
         assert!(
-            (0.55..=0.70).contains(&solo),
+            (0.30..=0.45).contains(&solo),
             "solo utilization was {solo:.1}%",
             solo = solo * 100.0
         );
         assert!(
-            (0.70..=0.85).contains(&quad_per_player),
+            (0.35..=0.55).contains(&quad_per_player),
             "four-player utilization was {quad_per_player:.1}% per player",
             quad_per_player = quad_per_player * 100.0
         );
@@ -2659,9 +2624,12 @@ mod tests {
         // only a real casualty asks for it. So the pool is both halves.
         let base = config();
         let grounded = crate::utility_ai::grounded_treatments();
+        // Personal asks are someone's own want, not a casualty, so they may
+        // reuse a treatment reagent (a headache's mannitol).
         let ordered: std::collections::BTreeSet<&str> = base
             .requests
             .iter()
+            .filter(|request| !request.personal)
             .map(|request| request.reagent.as_str())
             .collect();
         let treated: std::collections::BTreeSet<&str> =
@@ -2685,19 +2653,14 @@ mod tests {
             "potassium_iodide",
             "mannitol",
             "saline_glucose",
-            "firefighting_foam",
             "chemical_foam",
-            "metal_foam",
-            "carbon_dioxide",
             "pax",
-            "pyrosium",
             "sonic_powder",
             "sorium",
             "liquid_dark_matter",
             "gunpowder",
             "nitroglycerin",
             "rdx",
-            "teslium",
             "tatp",
             "libital",
             "lenturi",
@@ -2720,14 +2683,17 @@ mod tests {
             "helbital",
             "calomel",
             "space_cleaner",
+            "salbutamol",
         ]
         .into_iter()
         .collect();
 
         assert_eq!(actual, expected);
+        // Personal asks reuse department reagents on purpose (see the comment
+        // above them in `station.orders.ron`), so only department work counts.
         assert_eq!(
-            base.requests.len() + treated.len(),
-            47,
+            base.requests.iter().filter(|r| !r.personal).count() + treated.len(),
+            43,
             "order-facing medicines must be unique"
         );
     }
@@ -3469,6 +3435,7 @@ mod tests {
                 plea: String::new(),
                 patience: 120.0,
                 waited: 0.0,
+                remedy: None,
             })
             .id()
     }
@@ -4347,11 +4314,11 @@ mod tests {
 
     #[test]
     fn the_order_queue_has_a_slot_for_every_concurrent_order() {
-        // The HUD queue is fixed-size. If the ramp can put more crew at the
+        // The HUD queue is fixed-size. If need can put more crew at the
         // counter than there are rows, the one about to expire is the one that
-        // gets hidden.
-        let base = config();
-        let busiest = ShiftRules::for_tier(&base, &base.ramp, 99).max_active;
+        // gets hidden. Each department sends one person per shortage
+        // (`utility_ai::supply`'s `a_department_asks_once_per_shortage`).
+        let busiest = crate::orders::Department::ALL.len();
         assert!(
             crate::ui::ORDER_SLOTS >= busiest,
             "the ramp reaches {busiest} concurrent orders but the queue shows {}",

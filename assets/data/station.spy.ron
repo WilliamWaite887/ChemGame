@@ -94,7 +94,6 @@
     disruption_charges: 1,
     disruption_trigger_metres: 3.0,
     disruption_radius: 2.4,
-    disruption_seconds: 7.0,
 
     // Only once exposed. At least one full second of warning is enforced in
     // code whatever this says.

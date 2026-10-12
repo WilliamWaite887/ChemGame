@@ -21,7 +21,7 @@ use crate::body::{Bloodstream, Body, MetabolismClock};
 use crate::chem_data::ChemDb;
 use crate::crew::{CrewMember, CrewRoute};
 use crate::net::is_authority;
-use crate::orders::{Department, Order, OrderKind, Shift, Wanted};
+use crate::orders::{Department, Order, OrderKind, Shift};
 use crate::player::Chemist;
 use crate::radio::{RadioEntry, RadioLog};
 use crate::AppState;
@@ -291,7 +291,12 @@ pub fn assess_exposure(
         assessment.overdose |= reagent
             .overdose
             .is_some_and(|limit| already_present + incoming > limit);
-        assessment.harmful |= reagent.effects.iter().any(|effect| effect.is_harmful())
+        // A medicine's side effect (helbital's breathlessness, libital's
+        // toxin) is the price of the treatment, not harm: under its overdose
+        // limit it is still clean help. Counting it made every such tier
+        // fail at the bedside and escalate.
+        assessment.harmful |= (!legitimately_medical
+            && reagent.effects.iter().any(|effect| effect.is_harmful()))
             || reagent.categories.contains(&Category::Poisons)
             || reagent.categories.contains(&Category::Pyrotechnics);
     }
@@ -327,10 +332,7 @@ pub fn order_authorizes_dose(
     if !amount.is_positive() {
         return false;
     }
-    match crate::orders::wanted_for(order, kind, db) {
-        Wanted::Exact(wanted) => reagent == wanted,
-        Wanted::Category(category) => db.reagents.get(reagent).categories.contains(&category),
-    }
+    crate::orders::wanted_for(order, kind, db).accepts(db, reagent)
 }
 
 /// Marks a prop that chemistry is allowed to corrode. Doors are intrinsically
@@ -529,19 +531,17 @@ fn initialize_puddle_profile(
         }
 
         if smoke_radius > 0.0 {
-            let payload = puddle.solution.clone();
-            commands.spawn((
-                crate::hazards::SmokeCloud {
-                    radius: smoke_radius,
-                    remaining: smoke_seconds,
+            // The spill keeps releasing for as long as its reagent says.
+            crate::hazards::spawn_smoke(
+                &mut commands,
+                crate::hazards::SmokeKind::Spill {
+                    seconds: smoke_seconds,
                 },
-                crate::hazards::SmokePayload(payload),
-                crate::hazards::SmokeOwner(puddle.owner),
-                *transform,
-                Visibility::default(),
-                Replicated,
-                crate::until_we_leave_the_lab(),
-            ));
+                smoke_radius,
+                puddle.solution.clone(),
+                puddle.owner,
+                transform.translation,
+            );
             // Smoke Powder is transportable in glass and vents when released;
             // it does not also leave a duplicate dose on the floor.
             puddle.solution.clear();
@@ -1481,15 +1481,17 @@ fn respond_to_unwanted_exposure(
         Option<&crate::combat::InterventionGrounds>,
     )>,
     witnesses: Query<(Entity, &Transform, Option<&Body>), With<CrewMember>>,
+    smoke: crate::air::SmokeSight,
 ) {
     let doses = exposures
         .read()
         .filter(|exposure| {
-            !exposure.authorized
-                && !(exposure.helpful
-                    && !exposure.harmful
-                    && !exposure.illicit
-                    && !exposure.overdose)
+            let hurtful = exposure.harmful || exposure.illicit || exposure.overdose;
+            // Air or a puddle that does a body no harm is just the station's
+            // weather: oxygen drifting through Botany wrongs nobody. Only a
+            // deliberate, unasked splash is an offence in itself.
+            let ambient = exposure.source != ExposureSource::Direct;
+            !exposure.authorized && (hurtful || !ambient && !exposure.helpful)
         })
         .map(|exposure| {
             let composition = db
@@ -1575,6 +1577,7 @@ fn respond_to_unwanted_exposure(
                 .iter()
                 .filter(|(_, _, body)| !body.is_some_and(|body| body.0.collapsed))
                 .map(|(entity, transform, _)| (entity, transform.translation)),
+            smoke.get(),
         );
         // Knocked out by the very blow: nobody is calling this in themselves.
         let muted =
@@ -2058,6 +2061,7 @@ mod tests {
             plea: String::new(),
             patience: 30.0,
             waited: 0.0,
+            remedy: None,
         };
         let clean = solution(&db, "bicaridine", 5);
         assert!(order_authorizes_dose(
@@ -2104,6 +2108,23 @@ mod tests {
             &db,
         );
         assert!(matching_treatment.helpful);
+    }
+
+    /// Falsified by counting a medicine's side effect as harm: every tier
+    /// with one (helbital, libital, hercuri...) failed at the bedside.
+    #[test]
+    fn a_medicine_with_a_side_effect_is_still_clean_help() {
+        let db = chemistry();
+        let mut body = Body::default();
+        body.0.damage.brute = Units::whole(20);
+        let dose = assess_exposure(
+            &solution(&db, "helbital", 10),
+            Route::Injected,
+            &body,
+            &Bloodstream::default(),
+            &db,
+        );
+        assert!(dose.helpful && !dose.harmful && !dose.overdose);
     }
 
     #[test]
@@ -3329,6 +3350,40 @@ mod tests {
                 .unwrap()
                 .text
                 .contains(wording));
+        }
+    }
+
+    #[test]
+    fn harmless_air_or_puddles_wrong_nobody() {
+        // Oxygen vented through Botany: unasked, attributed, and harmless.
+        for (source, offence) in [
+            (ExposureSource::Smoke, false),
+            (ExposureSource::Puddle, false),
+            (ExposureSource::Direct, true),
+        ] {
+            let (mut app, actor, victim) = abuse_app(false);
+            let dose = {
+                let db = app.world().resource::<ChemDb>();
+                solution(db, "oxygen", 10)
+            };
+            app.world_mut().write_message(ChemicalExposure {
+                actor: Some(actor),
+                target: victim,
+                route: Route::Inhaled,
+                source,
+                solution: dose,
+                authorized: false,
+                helpful: false,
+                harmful: false,
+                illicit: false,
+                overdose: false,
+            });
+            app.update();
+            let standing = app
+                .world()
+                .resource::<Shift>()
+                .standing(Department::Engineering);
+            assert_eq!(standing < 0, offence, "{source:?}: standing {standing}");
         }
     }
 

@@ -30,8 +30,10 @@ const MAINTAIN_CAPABILITY: &str = "engineering.maintain";
 const COOLANT_CAPABILITY: &str = "engineering.coolant";
 const POWER_CAPABILITY: &str = "engineering.power";
 const REPAIR_CAPABILITY: &str = "engineering.repair";
-const ENGINEERING_CAPABILITIES: [&str; 6] = [
+const ATMOS_CAPABILITY: &str = "engineering.atmos";
+const ENGINEERING_CAPABILITIES: [&str; 7] = [
     INSPECT_CAPABILITY,
+    ATMOS_CAPABILITY,
     MAINTAIN_CAPABILITY,
     COOLANT_CAPABILITY,
     POWER_CAPABILITY,
@@ -51,11 +53,16 @@ const GENERATOR_INSPECTION_SPOT: &str = "engineering.generator.inspect";
 const BREAKER_MAINTENANCE_SPOT: &str = "engineering.breaker.maintenance";
 const COOLANT_MANIFOLD_SPOT: &str = "engineering.coolant.manifold";
 const POWER_MONITOR_SPOT: &str = "engineering.power.monitor";
-const ENGINEERING_SPOTS: [&str; 4] = [
+/// The air handler in Atmos that feeds every department vent. A fault here is
+/// felt station-wide: see `air::atmos`.
+const AIR_HANDLER_SPOT: &str = "engineering.atmos.air_handler";
+pub const AIR_HANDLER: &str = "engineering.asset.air_handler";
+const ENGINEERING_SPOTS: [&str; 5] = [
     GENERATOR_INSPECTION_SPOT,
     BREAKER_MAINTENANCE_SPOT,
     COOLANT_MANIFOLD_SPOT,
     POWER_MONITOR_SPOT,
+    AIR_HANDLER_SPOT,
 ];
 
 /// How often one Engineering asset falls due for service again.
@@ -69,6 +76,24 @@ const ENGINEERING_SPOTS: [&str; 4] = [
 const MAINTENANCE_INTERVAL_SECONDS: f32 = 160.0;
 
 const ENGINEERING_EQUIPMENT_FAULT: &str = "engineering.equipment_fault";
+
+/// How long a fault waits on Chemistry before Engineering jury-rigs it.
+pub const JURY_RIG_SECONDS: f32 = 300.0;
+
+/// What a fault on the equipment at `spot` needs from Chemistry before it can
+/// be fixed. The generator fails two ways, picked by the incident so a reload
+/// keeps the same story.
+fn remedy_for(spot: &str, incident: IncidentId) -> crate::orders::Remedy {
+    use crate::orders::Remedy;
+    match spot {
+        GENERATOR_INSPECTION_SPOT if incident.0 % 2 == 0 => Remedy::Suppressant,
+        GENERATOR_INSPECTION_SPOT => Remedy::Heat,
+        BREAKER_MAINTENANCE_SPOT => Remedy::Charge,
+        COOLANT_MANIFOLD_SPOT => Remedy::Coolant,
+        AIR_HANDLER_SPOT => Remedy::Sealant,
+        _ => Remedy::Wash(crate::air::Residue::Grime),
+    }
+}
 const ENGINEERING_PROBLEM_POLICY: DepartmentProblemPolicy = DepartmentProblemPolicy {
     domain: JobDomain::Engineering,
     opening_grace: 60.0,
@@ -85,18 +110,34 @@ pub enum EngineeringAssetState {
     MaintenanceDue,
     CoolantCheckDue,
     PowerCheckDue,
+    /// The Atmos air handler wants its mix valves and filters serviced.
+    AirHandlerDue,
     Operational,
     Faulted {
         incident: IncidentId,
         severity: Normalized,
     },
+    /// Broken, and the fix needs something from Chemistry first: a tech goes
+    /// to the counter describing it. Unanswered for [`JURY_RIG_SECONDS`], it
+    /// is jury-rigged and repaired the slow way anyway.
+    AwaitingRemedy {
+        incident: IncidentId,
+        severity: Normalized,
+        remedy: crate::orders::Remedy,
+        /// When it broke, in station seconds.
+        since: f32,
+    },
+    /// Broken, and nothing to fix it with until Chemistry supplies it. Nobody
+    /// is sent, and no incident is open yet, so waiting on Chemistry never
+    /// holds the department's fault cap.
+    AwaitingSupply,
 }
 
 /// One stable Engineering target and the exact map affordance used to service it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineeringAsset {
     pub id: String,
-    pub spot: &'static str,
+    pub spot: String,
     pub state: EngineeringAssetState,
 }
 
@@ -123,23 +164,28 @@ impl Default for EngineeringWorkState {
             assets: vec![
                 EngineeringAsset {
                     id: "engineering.asset.generator".into(),
-                    spot: GENERATOR_INSPECTION_SPOT,
+                    spot: GENERATOR_INSPECTION_SPOT.into(),
                     state: EngineeringAssetState::InspectionDue,
                 },
                 EngineeringAsset {
                     id: "engineering.asset.breaker".into(),
-                    spot: BREAKER_MAINTENANCE_SPOT,
+                    spot: BREAKER_MAINTENANCE_SPOT.into(),
                     state: EngineeringAssetState::MaintenanceDue,
                 },
                 EngineeringAsset {
                     id: "engineering.asset.coolant".into(),
-                    spot: COOLANT_MANIFOLD_SPOT,
+                    spot: COOLANT_MANIFOLD_SPOT.into(),
                     state: EngineeringAssetState::CoolantCheckDue,
                 },
                 EngineeringAsset {
                     id: "engineering.asset.power".into(),
-                    spot: POWER_MONITOR_SPOT,
+                    spot: POWER_MONITOR_SPOT.into(),
                     state: EngineeringAssetState::PowerCheckDue,
+                },
+                EngineeringAsset {
+                    id: AIR_HANDLER.into(),
+                    spot: AIR_HANDLER_SPOT.into(),
+                    state: EngineeringAssetState::AirHandlerDue,
                 },
             ],
             completed_jobs: 0,
@@ -166,10 +212,11 @@ impl EngineeringWorkState {
     /// `Operational` deliberately erases *which* work an asset last had, so
     /// something has to say what it returns to.
     fn due_state(asset: &EngineeringAsset) -> EngineeringAssetState {
-        match asset.spot {
+        match asset.spot.as_str() {
             GENERATOR_INSPECTION_SPOT => EngineeringAssetState::InspectionDue,
             BREAKER_MAINTENANCE_SPOT => EngineeringAssetState::MaintenanceDue,
             COOLANT_MANIFOLD_SPOT => EngineeringAssetState::CoolantCheckDue,
+            AIR_HANDLER_SPOT => EngineeringAssetState::AirHandlerDue,
             _ => EngineeringAssetState::PowerCheckDue,
         }
     }
@@ -180,8 +227,11 @@ impl EngineeringWorkState {
             EngineeringAssetState::MaintenanceDue => Some(EngineeringJobKind::MaintainBreaker),
             EngineeringAssetState::CoolantCheckDue => Some(EngineeringJobKind::CheckCoolant),
             EngineeringAssetState::PowerCheckDue => Some(EngineeringJobKind::CheckPower),
+            EngineeringAssetState::AirHandlerDue => Some(EngineeringJobKind::ServiceAirHandler),
             EngineeringAssetState::Faulted { .. } => Some(EngineeringJobKind::RepairFault),
-            EngineeringAssetState::Operational => None,
+            EngineeringAssetState::Operational
+            | EngineeringAssetState::AwaitingSupply
+            | EngineeringAssetState::AwaitingRemedy { .. } => None,
         }
     }
 
@@ -198,15 +248,17 @@ enum EngineeringJobKind {
     MaintainBreaker,
     CheckCoolant,
     CheckPower,
+    ServiceAirHandler,
     RepairFault,
 }
 
 impl EngineeringJobKind {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::InspectMachinery,
         Self::MaintainBreaker,
         Self::CheckCoolant,
         Self::CheckPower,
+        Self::ServiceAirHandler,
         Self::RepairFault,
     ];
 
@@ -216,6 +268,7 @@ impl EngineeringJobKind {
             Self::MaintainBreaker => "engineering.maintain",
             Self::CheckCoolant => "engineering.coolant",
             Self::CheckPower => "engineering.power",
+            Self::ServiceAirHandler => "engineering.atmos",
             Self::RepairFault => "engineering.repair",
         }
     }
@@ -230,6 +283,7 @@ impl EngineeringJobKind {
             Self::MaintainBreaker => MAINTAIN_CAPABILITY,
             Self::CheckCoolant => COOLANT_CAPABILITY,
             Self::CheckPower => POWER_CAPABILITY,
+            Self::ServiceAirHandler => ATMOS_CAPABILITY,
             Self::RepairFault => REPAIR_CAPABILITY,
         }
     }
@@ -240,6 +294,7 @@ impl EngineeringJobKind {
             Self::MaintainBreaker => 0.98,
             Self::CheckPower => 0.96,
             Self::CheckCoolant => 0.95,
+            Self::ServiceAirHandler => 0.94,
             Self::InspectMachinery => 0.93,
         }
     }
@@ -249,6 +304,7 @@ impl EngineeringJobKind {
             Self::InspectMachinery => 4.0,
             Self::CheckPower => 4.5,
             Self::CheckCoolant => 5.0,
+            Self::ServiceAirHandler => 5.5,
             Self::MaintainBreaker => 6.0,
             Self::RepairFault => 7.0,
         }
@@ -260,6 +316,8 @@ impl EngineeringJobKind {
             Self::MaintainBreaker => 0.11,
             Self::CheckCoolant => 0.12,
             Self::CheckPower => 0.10,
+            // Mixing gases under pressure: the riskiest routine job here.
+            Self::ServiceAirHandler => 0.14,
             Self::RepairFault => 0.0,
         };
         Normalized::new(risk).expect("Engineering risk is normalized")
@@ -345,8 +403,8 @@ fn engineering_profile(name: &str) -> Option<NpcJobProfile> {
     let capabilities: &[&str] = match name {
         "Tech Lindqvist" => &[INSPECT_CAPABILITY, REPAIR_CAPABILITY],
         ENGINEERING_SECOND_CORE => &[POWER_CAPABILITY],
-        "Mechanic Torres" => &[MAINTAIN_CAPABILITY, REPAIR_CAPABILITY],
-        "Systems Tech Adeyemi" => &[COOLANT_CAPABILITY],
+        "Mechanic Torres" => &[MAINTAIN_CAPABILITY, REPAIR_CAPABILITY, ATMOS_CAPABILITY],
+        "Systems Tech Adeyemi" => &[COOLANT_CAPABILITY, ATMOS_CAPABILITY],
         _ => return None,
     };
     Some(NpcJobProfile::new(
@@ -414,15 +472,30 @@ fn asset_ticket_id(asset_id: &str) -> JobTicketId {
 /// A faulted asset is never chosen — a fault is already work, and quietly
 /// converting it into routine maintenance would lose the incident behind it.
 fn tick_engineering_maintenance(time: Res<Time>, mut state: ResMut<EngineeringWorkState>) {
+    // Chemistry never came through: patch it up the slow way.
+    let now = time.elapsed_secs();
+    for asset in &mut state.assets {
+        if let EngineeringAssetState::AwaitingRemedy {
+            incident,
+            severity,
+            since,
+            ..
+        } = asset.state
+        {
+            if now - since >= JURY_RIG_SECONDS {
+                asset.state = EngineeringAssetState::Faulted { incident, severity };
+            }
+        }
+    }
     state.maintenance_in -= time.delta_secs();
     if state.maintenance_in > 0.0 {
         return;
     }
     state.maintenance_in += MAINTENANCE_INTERVAL_SECONDS;
-    let next = state
-        .assets
-        .iter()
-        .position(|asset| asset.state == EngineeringAssetState::Operational);
+    // Scrubbers have no service round: they foul, and are washed.
+    let next = state.assets.iter().position(|asset| {
+        asset.state == EngineeringAssetState::Operational && !asset.spot.starts_with("air.service.")
+    });
     if let Some(index) = next {
         state.assets[index].state = EngineeringWorkState::due_state(&state.assets[index]);
     }
@@ -442,7 +515,7 @@ fn publish_engineering_tickets(
         if board.ticket(id).is_some() {
             continue;
         }
-        let Some(spot) = spots.get(asset.spot) else {
+        let Some(spot) = spots.get(&asset.spot) else {
             continue;
         };
         board
@@ -597,7 +670,7 @@ fn apply_engineering_workplace_risk(
         if asset.state != EngineeringAssetState::Operational {
             continue;
         }
-        let Some(spot) = spots.get(asset.spot) else {
+        let Some(spot) = spots.get(&asset.spot) else {
             continue;
         };
         let Ok(member) = workers.get(completion.worker) else {
@@ -664,9 +737,11 @@ fn apply_engineering_workplace_risk(
             problems.abort(permit);
             continue;
         }
-        asset.state = EngineeringAssetState::Faulted {
+        asset.state = EngineeringAssetState::AwaitingRemedy {
             incident: id,
             severity,
+            remedy: remedy_for(&asset.spot, id),
+            since: time.elapsed_secs(),
         };
         problems.commit(permit);
         // A fault is loud and visible where it happens, so whoever is nearby
@@ -868,6 +943,50 @@ mod tests {
     /// strand the incident open for ever, which is the immortal-incident
     /// failure this codebase has already paid for once.
     #[test]
+    fn a_fault_chemistry_never_answers_is_jury_rigged() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<EngineeringWorkState>()
+            .add_systems(Update, tick_engineering_maintenance);
+        let severity = Normalized::new(0.5).expect("in range");
+        let incident = super::super::IncidentId(9);
+        app.world_mut()
+            .resource_mut::<EngineeringWorkState>()
+            .asset_mut("engineering.asset.breaker")
+            .unwrap()
+            .state = EngineeringAssetState::AwaitingRemedy {
+            incident,
+            severity,
+            remedy: crate::orders::Remedy::Charge,
+            since: 0.0,
+        };
+        let breaker = |app: &App| {
+            app.world()
+                .resource::<EngineeringWorkState>()
+                .asset("engineering.asset.breaker")
+                .unwrap()
+                .state
+        };
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(JURY_RIG_SECONDS - 1.0));
+        app.update();
+        assert!(matches!(
+            breaker(&app),
+            EngineeringAssetState::AwaitingRemedy { .. }
+        ));
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(2.0));
+        app.update();
+        assert_eq!(
+            breaker(&app),
+            EngineeringAssetState::Faulted { incident, severity },
+            "the same incident, now repaired the slow way"
+        );
+    }
+
+    #[test]
     fn scheduled_maintenance_never_overwrites_a_fault() {
         let mut app = App::new();
         app.init_resource::<Time>()
@@ -1004,7 +1123,7 @@ mod tests {
         assert_eq!(ids.len(), state.assets.len());
         for asset in &state.assets {
             let ticket = board.ticket(asset_ticket_id(&asset.id)).unwrap();
-            let spot = spots.get(asset.spot).unwrap();
+            let spot = spots.get(&asset.spot).unwrap();
             assert_eq!(ticket.domain, JobDomain::Engineering);
             assert_eq!(ticket.target, ActionTarget::Point(spot.at));
             assert_eq!(
@@ -1414,7 +1533,9 @@ mod tests {
             .unwrap()
             .state
         {
-            EngineeringAssetState::Faulted { incident, severity } => (incident, severity),
+            EngineeringAssetState::AwaitingRemedy {
+                incident, severity, ..
+            } => (incident, severity),
             other => panic!("forced fault did not change the exact power fact: {other:?}"),
         };
         let incident = app
@@ -1458,6 +1579,23 @@ mod tests {
 
         app.update();
         let ticket_id = asset_ticket_id(power_asset);
+        assert!(
+            app.world()
+                .resource::<JobBoard>()
+                .ticket(ticket_id)
+                .is_none(),
+            "nobody is sent to a fault before Chemistry supplies the fix"
+        );
+        // Chemistry delivers: Engineering can go and fix it.
+        app.world_mut()
+            .resource_mut::<EngineeringWorkState>()
+            .asset_mut(power_asset)
+            .unwrap()
+            .state = EngineeringAssetState::Faulted {
+            incident: incident_id,
+            severity,
+        };
+        app.update();
         let owner = ReservationOwner {
             agent: worker,
             action_instance: 44,

@@ -1,6 +1,7 @@
 //! ChemGame — a focused recreation of the Space Station 13/14 chemist.
 
 mod addiction;
+mod air;
 mod allegiance;
 mod analysis_reports;
 mod antagonist;
@@ -303,6 +304,8 @@ fn main() {
             // release builds.
             character_lab::CharacterLabPlugin,
             hazards::HazardPlugin,
+            // Spreads, carries and thins the smoke hazards release, and draws it.
+            air::AirPlugin,
             // What the chemistry above does to the camera and the
             // models — reads `Bloodstream`, never mutates it.
             fx::FxPlugin,

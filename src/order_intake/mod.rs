@@ -43,6 +43,11 @@ pub enum RequestSource {
     BentGuard,
     Security,
     MedicalCase,
+    /// A tech after a wash for a fouled scrubber filter.
+    Engineering,
+    /// Someone wanting something for themselves (`RequestDef::personal`).
+    /// Last on purpose: saves store the variant index.
+    Personal,
 }
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,6 +295,14 @@ pub struct AcceptOrder {
     pub target: Entity,
     pub id: u64,
 }
+/// The chemist heard the request and said no: the visitor leaves, costing
+/// what ignoring them would have.
+#[derive(Message, Clone, Serialize, Deserialize, MapEntities)]
+pub struct RejectOrder {
+    #[entities]
+    pub target: Entity,
+    pub id: u64,
+}
 #[derive(Message, Clone, Serialize, Deserialize, MapEntities)]
 pub struct OrderConversationOpened {
     #[entities]
@@ -319,6 +332,7 @@ impl Plugin for OrderIntakePlugin {
             ))
             .add_mapped_client_message::<OpenOrderConversation>(Channel::Ordered)
             .add_mapped_client_message::<AcceptOrder>(Channel::Ordered)
+            .add_mapped_client_message::<RejectOrder>(Channel::Ordered)
             .add_mapped_server_message::<OrderConversationOpened>(Channel::Ordered)
             .add_systems(
                 PreUpdate,
@@ -326,7 +340,12 @@ impl Plugin for OrderIntakePlugin {
             )
             .add_systems(
                 Update,
-                (update_pending, open_conversations, accept_orders)
+                (
+                    update_pending,
+                    open_conversations,
+                    accept_orders,
+                    reject_orders,
+                )
                     .chain()
                     .run_if(crate::net::is_authority)
                     .run_if(in_state(AppState::Playing)),
@@ -335,7 +354,7 @@ impl Plugin for OrderIntakePlugin {
     }
 }
 
-fn clear_frame_reservations(mut state: ResMut<IntakeState>) {
+pub(crate) fn clear_frame_reservations(mut state: ResMut<IntakeState>) {
     state.reserved.clear();
 }
 
@@ -448,9 +467,7 @@ fn update_pending(
             }
         }
         if request.waited >= GREETING_SECONDS {
-            if request.context.source != RequestSource::Security {
-                shift.adjust_npc(&member.name, -1);
-            }
+            turned_away(&mut shift, member, request.context.source);
             radio.push(
                 crate::radio::RadioEntry::new(
                     crate::radio::channel_for(&member.role),
@@ -461,6 +478,63 @@ fn update_pending(
             release_script(&request.context, &mut cult);
             withdraw(&mut commands, entity, &mut route);
         }
+    }
+}
+
+/// What sending a visitor off unserved costs, whether they were ignored or
+/// refused: a little of that person's goodwill. A personal ask is optional,
+/// and Security's approach is its own business, so neither costs anything.
+fn turned_away(shift: &mut Shift, member: &CrewMember, source: RequestSource) {
+    if !matches!(source, RequestSource::Security | RequestSource::Personal) {
+        shift.adjust_npc(&member.name, -1);
+    }
+}
+
+/// Sends a heard visitor away unserved. A department still short of supplies
+/// will send someone again; the request is refused, not the need.
+pub(crate) fn reject_orders(
+    mut commands: Commands,
+    mut requests: MessageReader<FromClient<RejectOrder>>,
+    access: ConversationAccess,
+    mut heard: Query<&mut HeardRequests>,
+    mut pending: Query<(
+        &CrewMember,
+        &PendingOrder,
+        &AwaitingConversation,
+        &mut CrewRoute,
+    )>,
+    mut shift: ResMut<Shift>,
+    mut cult: Option<ResMut<crate::cult::CultProgress>>,
+) {
+    let mut rejected = HashSet::new();
+    for request in requests.read() {
+        let Some(player) = access.player(request.client_id, request.target) else {
+            continue;
+        };
+        let Ok(mut history) = heard.get_mut(player) else {
+            continue;
+        };
+        let key = (request.target, request.id);
+        if !history.0.contains(&key) || rejected.contains(&request.target) {
+            continue;
+        }
+        let Ok((member, pending, visible, mut route)) = pending.get_mut(request.target) else {
+            continue;
+        };
+        // The practice customer is the tutorial's only request: refusing it
+        // would leave training with nothing to deliver.
+        if pending.context.source == RequestSource::Security
+            || pending.context.id != request.id
+            || pending.context.id & crate::tutorial::TRAINING_REQUEST_BIT != 0
+            || !visible.arrived
+        {
+            continue;
+        }
+        rejected.insert(request.target);
+        history.0.remove(&key);
+        turned_away(&mut shift, member, pending.context.source);
+        release_script(&pending.context, &mut cult);
+        withdraw(&mut commands, request.target, &mut route);
     }
 }
 
@@ -493,6 +567,9 @@ fn withdraw(commands: &mut Commands, entity: Entity, route: &mut CrewRoute) {
 }
 
 pub fn requirements(order: &Order, db: &crate::chem_data::ChemDb) -> String {
+    if let Some(remedy) = order.remedy {
+        return format!("{} {}", order.amount, remedy.need());
+    }
     let want = if order.specific {
         db.reagents.get(order.reagent).name.clone()
     } else {

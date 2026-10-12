@@ -58,7 +58,7 @@ pub use resolver::{
     is_reacting, is_reacting_with_activation, resolve, resolve_step, resolve_step_with_activation,
     resolve_with_activation, ReactionEvent, ResolveReport, MAX_ITERATIONS,
 };
-pub use solution::Solution;
+pub use solution::{Solution, ACID_PH, BASE_PH};
 pub use thermal::{approach, boil_off, Overheat};
 pub use units::{Kelvin, Units};
 

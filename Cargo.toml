@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/chem_sim", "crates/bevy_replicon_renet2_patched"]
+members = ["crates/chem_sim", "crates/air_sim", "crates/bevy_replicon_renet2_patched"]
 
 [package]
 name = "chemgame"
@@ -9,6 +9,7 @@ default-run = "chemgame"
 
 [dependencies]
 chem_sim = { path = "crates/chem_sim" }
+air_sim = { path = "crates/air_sim" }
 bevy = { version = "0.19", features = ["serialize"] }
 # Microphone capture for proximity voice chat. This is deliberately the exact
 # `rodio` Bevy's own audio backend already links (0.22), with only the additive
@@ -89,6 +90,11 @@ packed-assets = []
 # Bevy is unusably slow to iterate on without this: dependencies get optimised
 # even in debug builds, while our own crates stay fast to recompile.
 [profile.dev.package."*"]
+opt-level = 3
+
+# `"*"` only matches dependencies, never workspace members. The air solver is
+# hot inner loops that run 3-5x slower at the dev default, so it opts in.
+[profile.dev.package.air_sim]
 opt-level = 3
 
 [dev-dependencies]

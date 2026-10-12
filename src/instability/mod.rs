@@ -89,6 +89,7 @@ fn order_kind(report: &OrderResolved) -> StabilityOrderKind {
         OrderKind::Crisis => StabilityOrderKind::Crisis,
         OrderKind::Counter => StabilityOrderKind::Counter,
         OrderKind::Hostile => StabilityOrderKind::Hostile,
+        OrderKind::Personal => StabilityOrderKind::Personal,
     }
 }
 
@@ -147,15 +148,6 @@ impl StabilityBand {
             Self::Critical | Self::Evacuating => 0.55,
         }
     }
-
-    pub fn active_order_bonus(self) -> usize {
-        match self {
-            Self::Stable => 0,
-            Self::Strained => 1,
-            Self::Unstable => 2,
-            Self::Critical | Self::Evacuating => 3,
-        }
-    }
 }
 
 /// Persistent station health. `value` is deliberately authority-only.
@@ -195,6 +187,8 @@ pub enum StabilityOrderKind {
     Counter,
     Illicit,
     Hostile,
+    /// One person's own want: nothing to do with how the station runs.
+    Personal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +249,14 @@ pub fn event_delta(event: &StabilityEvent) -> f32 {
             kind: StabilityOrderKind::Hostile,
             ..
         } => -4.0,
+        StabilityEvent::OrderSucceeded {
+            kind: StabilityOrderKind::Personal,
+            ..
+        }
+        | StabilityEvent::OrderFailed {
+            kind: StabilityOrderKind::Personal,
+            ..
+        } => 0.0,
         StabilityEvent::OrderSucceeded {
             kind,
             purity,
@@ -625,6 +627,23 @@ mod tests {
                 failure: StabilityFailure::Expired,
             }),
             -1.0
+        );
+        // One person's own want is not station business either way.
+        assert_eq!(
+            event_delta(&StabilityEvent::OrderFailed {
+                kind: StabilityOrderKind::Personal,
+                failure: StabilityFailure::Expired,
+            }),
+            0.0
+        );
+        assert_eq!(
+            event_delta(&StabilityEvent::OrderSucceeded {
+                kind: StabilityOrderKind::Personal,
+                purity: 1.0,
+                potency: 5,
+                remaining_fraction: 1.0,
+            }),
+            0.0
         );
         assert_eq!(
             event_delta(&StabilityEvent::OrderSucceeded {

@@ -1,4 +1,4 @@
-use super::{AcceptOrder, AwaitingConversation, OrderConversationOpened};
+use super::{AcceptOrder, AwaitingConversation, OrderConversationOpened, RejectOrder};
 use crate::{interaction::InteractionMode, orders::Order, player::LocalPlayer, AppState};
 use bevy::prelude::*;
 
@@ -9,6 +9,7 @@ struct RequestPanel;
 #[derive(Component, Clone, Copy)]
 enum Action {
     Accept(Entity, u64),
+    Reject(Entity, u64),
     Close,
 }
 /// A live preparation clock for one accepted order, drawn by the crew
@@ -54,6 +55,7 @@ fn buttons(
     buttons: Query<(&Interaction, &Action), (Changed<Interaction>, With<Button>)>,
     mut modes: Query<&mut InteractionMode, With<LocalPlayer>>,
     mut accepts: MessageWriter<AcceptOrder>,
+    mut rejects: MessageWriter<RejectOrder>,
 ) {
     for (interaction, action) in &buttons {
         if *interaction != Interaction::Pressed {
@@ -65,6 +67,15 @@ fn buttons(
                     if *mode == InteractionMode::OrderConversation(*target, *id) =>
                 {
                     accepts.write(AcceptOrder {
+                        target: *target,
+                        id: *id,
+                    });
+                    *mode = InteractionMode::Roaming;
+                }
+                Action::Reject(target, id)
+                    if *mode == InteractionMode::OrderConversation(*target, *id) =>
+                {
+                    rejects.write(RejectOrder {
                         target: *target,
                         id: *id,
                     });
@@ -207,6 +218,10 @@ fn draw(
                     })
                     .with_children(|row| {
                         row.spawn(button("I'll handle it", Action::Accept(target, id)));
+                        // The server refuses to turn the practice customer away.
+                        if id & crate::tutorial::TRAINING_REQUEST_BIT == 0 {
+                            row.spawn(button("Reject", Action::Reject(target, id)));
+                        }
                         row.spawn(button("Not now  (Esc)", Action::Close));
                     });
             });

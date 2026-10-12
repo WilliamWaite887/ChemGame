@@ -107,6 +107,10 @@ pub enum IncidentKind {
     Tampering,
     Theft,
     Contamination,
+    /// A concussion with little else wrong: see `crew::utility_casualty_kind`.
+    HeadInjury,
+    /// Mostly oxygen damage.
+    Suffocation,
 }
 
 /// How far back [`DepartmentProblemPolicy::window_cap`] looks.

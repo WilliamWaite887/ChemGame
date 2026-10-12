@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 use crate::reagent::{ReagentId, ReagentRegistry};
 use crate::units::{Kelvin, Units};
 
+/// At or below this pH a mixture counts as acidic, for filter washes and the
+/// reference book's Acids heading.
+pub const ACID_PH: f32 = 4.0;
+/// At or above this pH, basic.
+pub const BASE_PH: f32 = 10.0;
+
 /// Contents of a beaker, machine buffer, pill or bottle.
 ///
 /// Contents are kept sorted by `ReagentId` with no zero entries, so iteration

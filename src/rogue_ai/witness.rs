@@ -32,6 +32,7 @@ pub(super) fn report(
     solids: Query<(&Transform, &Solid)>,
     mut radio: ResMut<RadioLog>,
     mut clock: Local<f32>,
+    smoke: crate::air::SmokeSight,
 ) {
     let Some(campaign) = campaign else { return };
     if !running(&campaign, &progress) || progress.isolated {
@@ -62,7 +63,7 @@ pub(super) fn report(
                 let Some(at) = spots.get(&fixture.id).map(attacks::emitter) else {
                     continue;
                 };
-                let Some(witness) = crew_sighting(at, 4.0, standing(), &solids) else {
+                let Some(witness) = crew_sighting(at, 4.0, standing(), &solids, smoke.get()) else {
                     continue;
                 };
                 let Some(line) = lines.drift.choose(&mut rand::rng()) else {
@@ -82,7 +83,9 @@ pub(super) fn report(
                     let face = at.rotation * Vec3::Z * (presentation::CORE_HALF_EXTENTS.z + 0.2);
                     let witness = [at.translation + face, at.translation - face]
                         .into_iter()
-                        .find_map(|point| crew_sighting(point, SIGHT_METRES, standing(), &solids));
+                        .find_map(|point| {
+                            crew_sighting(point, SIGHT_METRES, standing(), &solids, smoke.get())
+                        });
                     if let Some(witness) = witness {
                         radio.push(witness_report(&witness, lines.core.clone()).urgent());
                         progress.reported.push(CORE.into());
@@ -103,9 +106,13 @@ pub(super) fn report(
                 let (Some(role), Some(at)) = (DeviceRole::of_spot(&spot), spots.get(&spot)) else {
                     continue;
                 };
-                let Some(witness) =
-                    crew_sighting(attacks::emitter(at), SIGHT_METRES, standing(), &solids)
-                else {
+                let Some(witness) = crew_sighting(
+                    attacks::emitter(at),
+                    SIGHT_METRES,
+                    standing(),
+                    &solids,
+                    smoke.get(),
+                ) else {
                     continue;
                 };
                 let line = match role {

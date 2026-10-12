@@ -233,6 +233,7 @@ fn generate_bent_guard_visit(
                 plea: visit.plea.clone(),
                 patience,
                 waited: 0.0,
+                remedy: None,
             },
             context,
         ),

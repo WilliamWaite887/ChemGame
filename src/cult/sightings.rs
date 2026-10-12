@@ -58,6 +58,7 @@ pub(super) fn report_cult_sightings(
     crew: Witnesses,
     solids: Query<(&Transform, &Solid)>,
     mut clock: Local<f32>,
+    smoke: crate::air::SmokeSight,
 ) {
     *clock += time.delta_secs();
     if *clock < SIGHTING_SECONDS {
@@ -84,9 +85,13 @@ pub(super) fn report_cult_sightings(
         if progress.reported.contains(&anchor.index) {
             continue;
         }
-        if let Some(witness) =
-            crew_sighting(transform.translation, SIGHT_METRES, witnesses(), &solids)
-        {
+        if let Some(witness) = crew_sighting(
+            transform.translation,
+            SIGHT_METRES,
+            witnesses(),
+            &solids,
+            smoke.get(),
+        ) {
             radio.push(report(&witness, spoken(&anchor.clue)).negative());
             seen.push(anchor.index);
         }
@@ -103,9 +108,13 @@ pub(super) fn report_cult_sightings(
         else {
             continue;
         };
-        if let Some(witness) =
-            crew_sighting(transform.translation, SIGHT_METRES, witnesses(), &solids)
-        {
+        if let Some(witness) = crew_sighting(
+            transform.translation,
+            SIGHT_METRES,
+            witnesses(),
+            &solids,
+            smoke.get(),
+        ) {
             radio.push(report(&witness, spoken(&script.0.stages[stage].guard.clue)).negative());
             seen.push(index);
         }

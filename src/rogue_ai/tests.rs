@@ -2416,9 +2416,10 @@ fn a_poured_dose_comes_out_of_its_own_vent_after_the_run() {
         at.distance(vent.translation) < 5.0,
         "{at} is not at the vent"
     );
+    // Out of the grille, on the room side; the air's walls keep it there.
     assert!(
-        (at - vent.translation).dot(facing(vent)) > 1.0,
-        "the cloud must sit in the room, not behind the vent's wall"
+        (at - vent.translation).dot(facing(vent)) > 0.2,
+        "the release must start in the room, not behind the vent's wall"
     );
     assert!(at.distance(spots.get("ai.vent.security").unwrap().translation) > 20.0);
     assert!(!app.world().get::<DuctValve>(valve).unwrap().flowing);
@@ -2631,4 +2632,35 @@ fn saves_without_ducts_load_with_every_duct_open() {
     };
     let back: AiStation = ron::from_str(&ron::to_string(&station).unwrap()).unwrap();
     assert_eq!(back, station);
+}
+
+#[test]
+fn the_open_request_shows_on_the_core_and_clears_with_it() {
+    let mut app = phase_app(AiProgress::default());
+    app.add_systems(Update, super::sync_request_card);
+    let core = app
+        .world_mut()
+        .spawn(AiDevice::idle(CORE, DeviceRole::Core))
+        .id();
+    app.world_mut().resource_mut::<AiStation>().request = Some(station::StationRequest {
+        reagent: "water".into(),
+        units: 20.0,
+        delivered: 5.0,
+        reason: "coolant top-up".into(),
+        left: 61.2,
+        odd: true,
+    });
+    app.update();
+    let card = app.world().get::<AiRequestCard>(core).cloned();
+    assert_eq!(
+        card,
+        Some(AiRequestCard {
+            reagent: "water".into(),
+            units: 15,
+            seconds: 62,
+        })
+    );
+    app.world_mut().resource_mut::<AiStation>().request = None;
+    app.update();
+    assert!(app.world().get::<AiRequestCard>(core).is_none());
 }

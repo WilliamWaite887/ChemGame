@@ -416,6 +416,7 @@
         effects: [
             Counter(kind: Blurred, seconds: 4.0, intensity: 2.0),
             Counter(kind: Unsteady, seconds: 4.0, intensity: 2.0),
+            Counter(kind: Concussed, seconds: 20.0, intensity: 0.15),
         ],
         overdose_effects: [Harm(Toxin, 2)],
     ),
@@ -1092,7 +1093,7 @@
         id: "neurine", name: "Neurine", color: (0.76, 0.76, 0.76), ph: 7.0,
         treats: Some("Reforms damaged neural connections, clearing sensory and motor impairment."),
         categories: [Stimulants, Antitoxins], potency: 3, metabolism: Some(0.2),
-        effects: [Counter(kind: Blurred, seconds: 6.0, intensity: 3.0), Counter(kind: Unsteady, seconds: 5.0, intensity: 2.0), Status(kind: Focused, seconds: 6.0, intensity: 1.5)],
+        effects: [Counter(kind: Blurred, seconds: 6.0, intensity: 3.0), Counter(kind: Unsteady, seconds: 5.0, intensity: 2.0), Counter(kind: Concussed, seconds: 30.0, intensity: 0.25), Status(kind: Focused, seconds: 6.0, intensity: 1.5)],
     ),
     (
         id: "diphenhydramine", name: "Diphenhydramine", color: (0.39, 1.00, 0.90),
@@ -1999,9 +2000,9 @@
         categories: [Utility, Pyrotechnics], intentionally_inert: true,
     ),
     (
-        // A full atmospheric gas simulation is outside scope. Released CO2
-        // instead performs its defining station job directly: suppressing
-        // nearby chemical fires and Burning status.
+        // The station air (crates/air_sim) carries smoke, not gases by
+        // species. Released CO2 instead performs its defining station job
+        // directly: suppressing nearby chemical fires and Burning status.
         id: "carbon_dioxide", name: "Carbon Dioxide", color: (0.69, 0.69, 0.69), ph: 6.1,
         treats: Some("A hot-synthesized atmospheric utility that extinguishes nearby chemical fires when released but causes choking in the bloodstream."),
         categories: [Utility], metabolism: Some(0.4),

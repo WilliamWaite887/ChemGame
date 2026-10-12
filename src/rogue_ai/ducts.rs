@@ -35,8 +35,10 @@ const DUCTS: &str = "duct.";
 /// Seconds a dose takes from the valve to the department's vent: long enough
 /// for whoever poured it to be somewhere else when it arrives.
 pub(super) const TRAVEL_SECONDS: f32 = 6.0;
-/// The cloud's centre above the vent grille, at breathing height.
-const CLOUD_UP: f32 = 0.5;
+/// How far in front of the grille a pour comes out, metres.
+const OUT_OF_GRILLE: f32 = 0.4;
+/// Radius of the jet a pour comes out of the grille as, metres.
+const DUCT_FOOTPRINT: f32 = 0.75;
 /// Suspicion when crew watch a chemist pour something harmful into a duct,
 /// the same as the worst illicit dose.
 pub(super) const WITNESSED_SUSPICION: i32 = 3;
@@ -69,8 +71,17 @@ pub(super) struct Duct(Option<InFlight>);
 
 /// A vent cloud nobody has reported yet. Host only.
 #[derive(Component)]
-pub(super) struct VentSmoke {
+pub(crate) struct VentSmoke {
     vent: String,
+}
+
+impl VentSmoke {
+    /// A cloud out of the `ai.vent.*` grille `vent`, for crew to report.
+    pub(crate) fn from(vent: &str) -> Self {
+        Self {
+            vent: vent.to_string(),
+        }
+    }
 }
 
 /// The vents the Atmos air handler feeds. The Bridge's two vents hang off the
@@ -228,6 +239,7 @@ pub(super) fn inject(
     crew: Query<(&CrewMember, &Transform, &Body)>,
     mut suspicion: Option<ResMut<crate::antagonist::SecuritySuspicion>>,
     mut radio: ResMut<RadioLog>,
+    smoke: crate::air::SmokeSight,
 ) {
     let Some(db) = db.as_deref() else {
         requests.clear();
@@ -298,6 +310,7 @@ pub(super) fn inject(
             crate::utility_ai::concealed_sight_range(concealment, 1.0),
             standing,
             &walls,
+            smoke.get(),
         );
         let owner = witness.as_ref().map(|_| player);
         if let Some(witness) = &witness {
@@ -364,16 +377,17 @@ pub(super) fn flow(
         let Some(vent) = spots.get(&valve.vent) else {
             continue;
         };
-        // Smoke reaches anyone within its radius, walls or not, so the cloud
-        // sits a full radius out into the room: it never leaks through the
-        // vent's own wall into whatever is behind it.
-        // ponytail: one cloud per duct; several along the vent's facing if a
-        // whole room ever needs covering.
-        let radius = crate::hazards::projected_radius(flight.dose.total_volume().as_f32());
-        let origin = attacks::emitter(vent) + vent.rotation * Vec3::Z * radius + Vec3::Y * CLOUD_UP;
-        let Some(cloud) =
-            crate::hazards::spawn_projected_smoke(&mut commands, flight.dose, flight.owner, origin)
-        else {
+        // Out of the grille itself: the air knows where the walls are, and the
+        // vent's own draught blows the dose into the room.
+        let origin = attacks::emitter(vent) + vent.rotation * Vec3::Z * OUT_OF_GRILLE;
+        let Some(cloud) = crate::hazards::spawn_smoke(
+            &mut commands,
+            crate::hazards::SmokeKind::Duct,
+            DUCT_FOOTPRINT,
+            flight.dose,
+            flight.owner,
+            origin,
+        ) else {
             continue;
         };
         commands.entity(cloud).insert(VentSmoke {
@@ -408,7 +422,8 @@ pub(super) fn report(
             .iter()
             .filter(|(_, _, body)| !body.0.collapsed)
             .map(|(member, at, _)| (member, at.translation));
-        let Some(witness) = crew_sighting(at.translation, SIGHT_METRES, standing, &solids) else {
+        let Some(witness) = crew_sighting(at.translation, SIGHT_METRES, standing, &solids, None)
+        else {
             continue;
         };
         let text = fill(

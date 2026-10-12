@@ -193,7 +193,12 @@ impl DepartmentData<'_, '_> {
                     EngineeringAssetState::MaintenanceDue => "maintenance due".into(),
                     EngineeringAssetState::CoolantCheckDue => "coolant check due".into(),
                     EngineeringAssetState::PowerCheckDue => "power check due".into(),
+                    EngineeringAssetState::AirHandlerDue => "service due".into(),
                     EngineeringAssetState::Operational => "operational".into(),
+                    EngineeringAssetState::AwaitingSupply => "FOULED, waiting on Chemistry".into(),
+                    EngineeringAssetState::AwaitingRemedy { .. } => {
+                        "FAULT, waiting on Chemistry".into()
+                    }
                     EngineeringAssetState::Faulted { severity, .. } => {
                         format!("FAULT, severity {}", percent(severity.get()))
                     }

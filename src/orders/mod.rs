@@ -3,6 +3,11 @@
 //! Grading lives in [`grade`], a pure function with no ECS involvement, so the
 //! rules that decide whether a shift went well can be tested exhaustively.
 
+mod remedy;
+pub use remedy::{Need, Remedy};
+#[cfg(test)]
+mod soak;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bevy::prelude::*;
@@ -46,6 +51,9 @@ use crate::AppState;
 /// two down. Kept nonzero on purpose: it stays a nice surprise, just not the
 /// primary route to a free recipe anymore.
 const SAMPLE_VIAL_CHANCE: f64 = 0.15;
+/// How often a quiet tick of the order clock, with no department asking,
+/// brings someone with a personal ask rather than nobody.
+const PERSONAL_ASK_CHANCE: f64 = 0.35;
 
 pub struct OrderPlugin;
 
@@ -60,7 +68,9 @@ impl Plugin for OrderPlugin {
         .add_message::<FulfillmentApplied>()
         .add_message::<ChemicalExposure>()
         .add_server_message::<ShiftSync>(Channel::Ordered)
+        .add_mapped_server_message::<RewardPopup>(Channel::Ordered)
         .init_resource::<Shift>()
+        .init_resource::<OrderRng>()
         .add_systems(Startup, start_loading)
         .add_systems(OnEnter(AppState::Playing), rearm_arrival_clocks)
         .add_systems(
@@ -113,7 +123,6 @@ pub struct OrderConfig {
     pub first_order_delay: f32,
     pub gap_seconds: (f32, f32),
     pub patience_seconds: (f32, f32),
-    pub max_active: usize,
     /// Chance that a request which offers both ordinary and bulk quantities
     /// draws from its above-30u pool. Most requests have no bulk pool at all,
     /// so the overall rate stays well below this value.
@@ -253,6 +262,11 @@ pub struct RequestDef {
     /// the batch leaves with the requester instead (see [`RetainsDelivery`]).
     #[serde(default)]
     pub self_dose: bool,
+    /// Something a crew member wants for themselves, not their department.
+    /// Drawn only while no department needs supplying, and optional: see
+    /// [`OrderKind::Personal`].
+    #[serde(default)]
+    pub personal: bool,
 }
 
 fn default_request_patience_scale() -> f32 {
@@ -274,9 +288,6 @@ pub struct RampDef {
     pub gap_floor: f32,
     pub patience_scale: f32,
     pub patience_floor: f32,
-    /// One more crew member at the counter every this many shifts.
-    pub max_active_every: u32,
-    pub max_active_cap: usize,
     /// How often the crew ask for something just past what the chemist knows.
     ///
     /// Every order being makeable is a treadmill; every order being impossible
@@ -305,16 +316,6 @@ pub struct RampDef {
     /// unless someone else is actually in the lab.
     #[serde(default = "default_chemist_gap_scale")]
     pub chemist_gap_scale: f32,
-    /// How many more crew the counter can support per chemist beyond the
-    /// first, on top of whatever the tier ramp already grants.
-    #[serde(default = "default_max_active_per_chemist")]
-    pub max_active_per_chemist: usize,
-    /// Ceiling on the *player-driven* `max_active` bonus alone — independent
-    /// of `max_active_cap`, which still governs the tier-driven ceiling a
-    /// solo chemist eventually hits. Keeps a full table from ballooning the
-    /// queue into something nobody can read.
-    #[serde(default = "default_max_active_chemist_cap")]
-    pub max_active_chemist_cap: usize,
     /// Multiplied into the gap between orders once per antagonist the career
     /// has already thwarted (`Shift::defeated_count`), same shape as
     /// `gap_scale`'s tier decay and `chemist_gap_scale`'s headcount decay —
@@ -328,18 +329,6 @@ pub struct RampDef {
 /// `RampDef::chemist_gap_scale`.
 fn default_chemist_gap_scale() -> f32 {
     0.60
-}
-
-/// Matches `station.orders.ron`'s own default — see
-/// `RampDef::max_active_per_chemist`.
-fn default_max_active_per_chemist() -> usize {
-    1
-}
-
-/// Matches `station.orders.ron`'s own default — see
-/// `RampDef::max_active_chemist_cap`.
-fn default_max_active_chemist_cap() -> usize {
-    3
 }
 
 /// Matches `station.orders.ron`'s own default — see
@@ -370,8 +359,6 @@ impl Default for RampDef {
             gap_floor: 18.0,
             patience_scale: 0.95,
             patience_floor: 80.0,
-            max_active_every: 2,
-            max_active_cap: 5,
             stretch_base: 0.12,
             stretch_step: 0.01,
             stretch_cap: 0.22,
@@ -380,8 +367,6 @@ impl Default for RampDef {
             stretch_expiry_standing: default_stretch_expiry_standing(),
             forecast_boost: 2.0,
             chemist_gap_scale: default_chemist_gap_scale(),
-            max_active_per_chemist: default_max_active_per_chemist(),
-            max_active_chemist_cap: default_max_active_chemist_cap(),
             defeated_gap_scale: default_defeated_gap_scale(),
         }
     }
@@ -478,11 +463,23 @@ pub struct StationData {
 /// The clock between arrivals.
 ///
 /// Visible to `shift` because it has to be re-armed when service opens: this
-/// timer is re-rolled *before* `generate_orders` checks `max_active`, so it is
-/// always left holding a partial random remainder when generation stops.
+/// timer is re-rolled *before* `generate_orders` decides whether anyone comes,
+/// so it is always left holding a partial random remainder when generation
+/// stops.
 #[derive(Resource)]
 pub struct OrderSpawner {
     pub timer: Timer,
+}
+
+/// Every roll the arrival clocks make. Seeded from entropy in play; the
+/// `order_soak` report seeds it so two runs can be compared.
+#[derive(Resource)]
+pub struct OrderRng(pub rand::rngs::StdRng);
+
+impl Default for OrderRng {
+    fn default() -> Self {
+        OrderRng(rand::make_rng())
+    }
 }
 
 /// The clock between "asks for it by name" orders — separate from
@@ -508,6 +505,7 @@ fn promote_station_data(
     mut crew_lists: ResMut<Assets<CrewList>>,
     mut configs: ResMut<Assets<OrderConfig>>,
     shift: Res<Shift>,
+    mut rng: ResMut<OrderRng>,
 ) {
     let Some(pending) = pending else {
         return;
@@ -519,7 +517,7 @@ fn promote_station_data(
         return;
     };
 
-    arm_arrival_clocks(&mut commands, &config, &shift);
+    arm_arrival_clocks(&mut commands, &config, &shift, &mut rng.0);
     commands.insert_resource(StationData {
         crew: crew.0,
         config,
@@ -532,7 +530,12 @@ fn promote_station_data(
 /// Shared by the first session's asset-promotion path and every later
 /// session's [`rearm_arrival_clocks`], so the two can never disagree about how
 /// long the lab waits for its first customer.
-fn arm_arrival_clocks(commands: &mut Commands, config: &OrderConfig, shift: &Shift) {
+fn arm_arrival_clocks(
+    commands: &mut Commands,
+    config: &OrderConfig,
+    shift: &Shift,
+    rng: &mut impl Rng,
+) {
     commands.insert_resource(OrderSpawner {
         timer: Timer::from_seconds(config.first_order_delay, TimerMode::Once),
     });
@@ -546,7 +549,6 @@ fn arm_arrival_clocks(commands: &mut Commands, config: &OrderConfig, shift: &Shi
     // re-arms it for real against however many chemists have actually
     // joined by then.
     let rules = current_rules(config, shift, 1);
-    let mut rng = rand::rng();
     let first_specific_gap = rng.random_range(rules.gap_seconds.0..=rules.gap_seconds.1)
         * rng.random_range(config.specific_gap_multiplier.0..=config.specific_gap_multiplier.1);
     commands.insert_resource(SpecificOrderSpawner {
@@ -568,11 +570,12 @@ fn rearm_arrival_clocks(
     mut commands: Commands,
     station: Option<Res<StationData>>,
     shift: Res<Shift>,
+    mut rng: ResMut<OrderRng>,
 ) {
     let Some(station) = station else {
         return;
     };
-    arm_arrival_clocks(&mut commands, &station.config, &shift);
+    arm_arrival_clocks(&mut commands, &station.config, &shift, &mut rng.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -617,6 +620,11 @@ pub struct Order {
     /// Seconds actually waited so far. Drives [`reputation_delta`] — how much
     /// a resolution is worth, not whether one happens.
     pub waited: f32,
+    /// Something broken on the station that needs a job done, not a named
+    /// reagent: anything that does the job counts, whatever its category.
+    /// See [`Remedy`].
+    #[serde(default)]
+    pub remedy: Option<Remedy>,
 }
 
 /// Explicit destination-use context for an order whose requester is carrying
@@ -824,9 +832,26 @@ pub enum OrderKind {
     Crisis,
     Counter,
     Hostile,
+    /// Something one crew member wants for themselves. Optional: it moves
+    /// only that person's standing, and neither refills their department's
+    /// supply nor touches station stability.
+    Personal,
 }
 
 impl OrderKind {
+    /// `self` as read off the markers, made [`OrderKind::Personal`] when the
+    /// request was a personal one. Kept on the context rather than a marker
+    /// because the context is already saved with every accepted order.
+    pub fn for_request(self, context: Option<&crate::order_intake::RequestContext>) -> OrderKind {
+        let personal = context
+            .is_some_and(|context| context.source == crate::order_intake::RequestSource::Personal);
+        if self == OrderKind::Normal && personal {
+            OrderKind::Personal
+        } else {
+            self
+        }
+    }
+
     /// Reads the kind off the marker components an order entity carries.
     ///
     /// The markers are mutually exclusive by construction — each is inserted
@@ -863,6 +888,18 @@ impl OrderKind {
     pub fn is_crisis(self) -> bool {
         matches!(self, OrderKind::Crisis)
     }
+}
+
+/// What a delivery earned, sent to every peer so it can float over the
+/// requester's head (`speech::spawn_reward_popups`). An illicit delivery shows
+/// the standing an honest one would have, so the popup is never the tell.
+#[derive(Message, Clone, Copy, Debug, Serialize, Deserialize, bevy::ecs::entity::MapEntities)]
+pub struct RewardPopup {
+    #[entities]
+    pub target: Entity,
+    pub good: bool,
+    pub standing: i32,
+    pub credits: u32,
 }
 
 /// How a delivery went.
@@ -1491,6 +1528,28 @@ fn apply_shift(mut shift: ResMut<Shift>, mut incoming: MessageReader<ShiftSync>)
 pub enum Wanted {
     Exact(ReagentId),
     Category(Category),
+    /// Anything that does this job.
+    Remedy(Remedy),
+}
+
+impl Wanted {
+    /// Whether this one reagent is what is wanted.
+    pub fn accepts(self, db: &ChemDb, reagent: ReagentId) -> bool {
+        match self {
+            Wanted::Exact(id) => reagent == id,
+            Wanted::Category(cat) => db.reagents.get(reagent).categories.contains(&cat),
+            Wanted::Remedy(remedy) => remedy.accepts(db.reagents.get(reagent)),
+        }
+    }
+
+    /// Whether the mixture as a whole can be what is wanted, beyond holding
+    /// an accepted reagent: a crust wash also needs the right pH.
+    pub fn mixture_ok(self, solution: &Solution) -> bool {
+        match self {
+            Wanted::Remedy(remedy) => remedy.ph_ok(solution.ph()),
+            Wanted::Exact(_) | Wanted::Category(_) => true,
+        }
+    }
 }
 
 /// The category a legitimate request's reference reagent actually requires —
@@ -1554,6 +1613,9 @@ pub fn consume_category_units(
 /// reagent belongs to — falling back to exact only if that reagent somehow
 /// names no category at all, a content bug, not a reason to panic.
 pub fn wanted_for(order: &Order, kind: OrderKind, db: &ChemDb) -> Wanted {
+    if let Some(remedy) = order.remedy {
+        return Wanted::Remedy(remedy);
+    }
     if kind.names_its_reagent() || order.specific {
         return Wanted::Exact(order.reagent);
     }
@@ -1680,15 +1742,15 @@ pub fn grade(
             let supplied = delivered.volume_of(id);
             supplied.is_positive().then_some((id, supplied))
         }
-        // The dominant category member present, by volume — a beaker holding
+        // The dominant accepted reagent present, by volume — a beaker holding
         // more than one is still Impure below, exactly as a beaker holding
         // the exact reagent plus something unrelated always has been.
-        Wanted::Category(cat) => delivered
+        Wanted::Category(_) | Wanted::Remedy(_) => delivered
             .iter()
-            .filter(|(id, _)| db.reagents.get(*id).categories.contains(&cat))
+            .filter(|(id, _)| wanted.accepts(db, *id))
             .max_by_key(|(_, amount)| *amount),
     };
-    let Some((reagent, supplied)) = matched else {
+    let Some((reagent, supplied)) = matched.filter(|_| wanted.mixture_ok(delivered)) else {
         return (Outcome::Wrong, None);
     };
 
@@ -1712,6 +1774,48 @@ pub fn grade(
     (Outcome::Success, Some(reagent))
 }
 
+/// What handing `solution` over for `order` would earn right now, worked out
+/// as `complete_delivery` works it, minus what a client cannot see: the
+/// misdelivery roll on an unstable station, a believed label, and a medic's
+/// stopgap call. The medal on a beaker in every machine panel reads this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Prediction {
+    pub outcome: Outcome,
+    pub standing: i32,
+    pub credits: u32,
+}
+
+pub fn predict(
+    order: &Order,
+    solution: &Solution,
+    container: ContainerKind,
+    db: &ChemDb,
+    steps: &HashMap<ReagentId, u32>,
+) -> Prediction {
+    let (outcome, matched) = grade(
+        wanted_for(order, OrderKind::Normal, db),
+        order.amount,
+        solution,
+        container,
+        db,
+    );
+    let outcome = enforce_minimum_purity(outcome, matched, order.minimum_purity, solution);
+    let potency = matched.map_or(0, |id| db.reagents.get(id).potency);
+    let credits = match matched.filter(|_| outcome.is_good()) {
+        Some(id) => delivery_pay(
+            steps.get(&id).copied().unwrap_or(0),
+            potency,
+            solution.purity_of(id),
+        ),
+        None => 0,
+    };
+    Prediction {
+        outcome,
+        standing: reputation_delta(outcome, order.waited, order.patience, potency),
+        credits,
+    }
+}
+
 fn enforce_minimum_purity(
     outcome: Outcome,
     matched: Option<ReagentId>,
@@ -1729,6 +1833,75 @@ fn enforce_minimum_purity(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// What the station needs from Chemistry right now, and the dice every
+/// arrival clock rolls.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct Demand<'w, 's> {
+    rng: ResMut<'w, OrderRng>,
+    supplies: Option<Res<'w, crate::utility_ai::DepartmentSupplies>>,
+    /// Requests already made: waiting to be heard, or accepted. Other
+    /// threads' visits are not their department's supply.
+    #[allow(clippy::type_complexity)]
+    open: Query<
+        'w,
+        's,
+        (
+            &'static CrewMember,
+            Option<&'static crate::order_intake::PendingOrder>,
+            Option<&'static crate::order_intake::RequestContext>,
+        ),
+        (
+            Or<(With<Order>, With<crate::order_intake::PendingOrder>)>,
+            Without<IllicitOrder>,
+            Without<CrisisOrder>,
+            Without<CounterOrder>,
+            Without<HostileOrder>,
+        ),
+    >,
+}
+
+impl Demand<'_, '_> {
+    /// The departments that need to send someone, counting the refills their
+    /// open requests will bring. `None` with no supply model running, which
+    /// only an isolated test does: everyone may ask, as before.
+    fn asking(&self) -> Option<Vec<Department>> {
+        let supplies = self.supplies.as_deref()?;
+        let mut open: HashMap<Department, usize> = HashMap::new();
+        for (member, pending, context) in &self.open {
+            let source = pending
+                .map(|pending| pending.context.source)
+                .or(context.map(|context| context.source));
+            if source == Some(crate::order_intake::RequestSource::Personal) {
+                continue;
+            }
+            if let Some(department) = Department::from_role(&member.role) {
+                *open.entry(department).or_default() += 1;
+            }
+        }
+        Some(
+            Department::ALL
+                .into_iter()
+                .filter(|department| {
+                    supplies.asking(*department, open.get(department).copied().unwrap_or(0))
+                })
+                .collect(),
+        )
+    }
+
+    /// Relative chance this role is the one asking: the emptier its
+    /// department, the likelier.
+    fn weight(&self, role: &str) -> f32 {
+        match (self.supplies.as_deref(), Department::from_role(role)) {
+            (Some(supplies), Some(department)) => supplies.order_weight(department),
+            _ => 1.0,
+        }
+    }
+}
+
+/// One clock, two kinds of visit. While any department is running low it
+/// sends someone for supplies, and only it does. While none is, the clock
+/// brings a [`RequestDef::personal`] ask instead: someone wanting something
+/// for themselves, which the chemist is free to leave.
 fn generate_orders(
     mut commands: Commands,
     time: Res<Time>,
@@ -1745,7 +1918,7 @@ fn generate_orders(
     containers: Query<&Container>,
     produce: Query<&Produce>,
     produce_catalog: Option<Res<ProduceCatalog>>,
-    supplies: Option<Res<crate::utility_ai::DepartmentSupplies>>,
+    mut demand: Demand,
 ) {
     let Some(knowledge) = knowledge else {
         return;
@@ -1772,23 +1945,38 @@ fn generate_orders(
     }
 
     let waiting = 0usize;
-    let mut rng = rand::rng();
-    let gap = rng.random_range(rules.gap_seconds.0..=rules.gap_seconds.1);
+    let gap = demand
+        .rng
+        .0
+        .random_range(rules.gap_seconds.0..=rules.gap_seconds.1);
     spawner.timer = Timer::from_seconds(gap, TimerMode::Once);
 
+    let asking = demand.asking();
+    let personal = asking.as_ref().is_some_and(Vec::is_empty);
+    // Personal asks are a quiet-stretch extra, not a second queue: most quiet
+    // ticks bring nobody, so a stocked station is actually quiet.
+    if personal && !demand.rng.0.random_bool(PERSONAL_ASK_CHANCE) {
+        return;
+    }
     let eligible: Vec<_> = station
         .crew
         .iter()
         .filter(|p| intake.available(&p.name))
+        .filter(|p| {
+            personal
+                || asking.as_ref().is_none_or(|asking| {
+                    Department::from_role(&p.role).is_some_and(|d| asking.contains(&d))
+                })
+        })
         .collect();
     // A department running short of what Chemistry supplies it is the one
     // most likely to be asking.
-    let Ok(&crew_def) = eligible.choose_weighted(&mut rng, |crew| {
-        match (supplies.as_deref(), Department::from_role(&crew.role)) {
-            (Some(supplies), Some(department)) => supplies.order_weight(department),
-            _ => 1.0,
-        }
-    }) else {
+    let weighted: Vec<_> = eligible
+        .iter()
+        .map(|crew| (*crew, demand.weight(&crew.role)))
+        .collect();
+    let rng = &mut demand.rng.0;
+    let Ok(&(crew_def, _)) = weighted.choose_weighted(rng, |(_, weight)| *weight) else {
         return;
     };
 
@@ -1807,6 +1995,7 @@ fn generate_orders(
         .config
         .requests
         .iter()
+        .filter(|request| request.personal == personal)
         .filter(|request| request.minimum_successes <= shift.succeeded)
         .filter(|request| request.minimum_recipes_known <= knowledge.known_count())
         .filter(|request| request_reagent(request).is_some_and(|id| makeable.contains(&id)))
@@ -1815,12 +2004,14 @@ fn generate_orders(
         .config
         .requests
         .iter()
+        .filter(|request| !request.personal)
         .filter(|request| request.minimum_successes <= shift.succeeded)
         .filter(|request| request.minimum_recipes_known <= knowledge.known_count())
         .filter(|request| request_reagent(request).is_some_and(|id| development.contains(&id)))
         .collect();
 
-    let offer_development = shift.succeeded >= station.config.ramp.stretch_after_successes
+    let offer_development = !personal
+        && shift.succeeded >= station.config.ramp.stretch_after_successes
         && development_orders.is_empty()
         && !just_beyond.is_empty()
         && rng.random_bool(rules.stretch_chance);
@@ -1855,11 +2046,9 @@ fn generate_orders(
         warn!("order requests unknown reagent '{}'", request.reagent);
         return;
     };
-    let Some(asked) = choose_requested_amount(
-        &request.amounts,
-        station.config.bulk_amount_chance,
-        &mut rng,
-    ) else {
+    let Some(asked) =
+        choose_requested_amount(&request.amounts, station.config.bulk_amount_chance, rng)
+    else {
         return;
     };
     let amount = deliverable_amount(&db, reagent, Units::whole(asked as i32));
@@ -1873,12 +2062,12 @@ fn generate_orders(
     // patience — only this ordinary stream, never `generate_specific_orders`
     // or any minor-thread visit, each of which has its own authored identity
     // that "comped by the kitchen" doesn't fit.
-    let Some(context) = intake.admit(
-        crate::order_intake::RequestSource::Ordinary,
-        &crew_def.name,
-        &mut spawner.timer,
-        false,
-    ) else {
+    let source = if personal {
+        crate::order_intake::RequestSource::Personal
+    } else {
+        crate::order_intake::RequestSource::Ordinary
+    };
+    let Some(context) = intake.admit(source, &crew_def.name, &mut spawner.timer, false) else {
         return;
     };
     let lane_offset = waiting as f32 * 0.95;
@@ -1918,6 +2107,7 @@ fn generate_orders(
                 },
                 patience,
                 waited: 0.0,
+                remedy: None,
             },
             context,
         ),
@@ -1964,6 +2154,7 @@ fn generate_specific_orders(
     containers: Query<&Container>,
     produce: Query<&Produce>,
     produce_catalog: Option<Res<ProduceCatalog>>,
+    mut demand: Demand,
 ) {
     let Some(knowledge) = knowledge else {
         return;
@@ -1983,7 +2174,8 @@ fn generate_specific_orders(
     }
 
     let waiting = 0usize;
-    let mut rng = rand::rng();
+    let asking = demand.asking();
+    let rng = &mut demand.rng.0;
     // Scaled off the *current* legitimate gap, exactly like
     // `antagonist::generate_antagonist_orders`'s own re-arm — the two rates
     // match by construction, not by coincidence.
@@ -1997,12 +2189,19 @@ fn generate_specific_orders(
     // this is still fundamentally an ordinary order, just a picky one, not a
     // second antagonist-style thread that ignores the queue's capacity.
 
+    // Naming the chemical is just how some of a department's crew ask: only
+    // a department that needs supplying sends one.
     let eligible: Vec<_> = station
         .crew
         .iter()
         .filter(|p| intake.available(&p.name))
+        .filter(|p| {
+            asking.as_ref().is_none_or(|asking| {
+                Department::from_role(&p.role).is_some_and(|d| asking.contains(&d))
+            })
+        })
         .collect();
-    let Some(&crew_def) = eligible.choose(&mut rng) else {
+    let Some(&crew_def) = eligible.choose(rng) else {
         return;
     };
 
@@ -2012,6 +2211,7 @@ fn generate_specific_orders(
         .config
         .requests
         .iter()
+        .filter(|request| !request.personal)
         .filter(|request| request.minimum_successes <= shift.succeeded)
         .filter(|request| request.minimum_recipes_known <= knowledge.known_count())
         .filter(|request| {
@@ -2044,11 +2244,9 @@ fn generate_specific_orders(
         warn!("order requests unknown reagent '{}'", request.reagent);
         return;
     };
-    let Some(asked) = choose_requested_amount(
-        &request.amounts,
-        station.config.bulk_amount_chance,
-        &mut rng,
-    ) else {
+    let Some(asked) =
+        choose_requested_amount(&request.amounts, station.config.bulk_amount_chance, rng)
+    else {
         return;
     };
     let amount = deliverable_amount(&db, reagent, Units::whole(asked as i32));
@@ -2082,6 +2280,7 @@ fn generate_specific_orders(
                 plea: request.specific_plea.clone(),
                 patience,
                 waited: 0.0,
+                remedy: None,
             },
             context,
         ),
@@ -2140,10 +2339,14 @@ pub(crate) fn expire_orders(
         &mut Order,
         &CrewMember,
         &mut CrewRoute,
-        Has<IllicitOrder>,
-        Has<CrisisOrder>,
-        Option<&CounterOrder>,
-        Has<HostileOrder>,
+        // Nested: the flat tuple was already at Bevy's fifteen.
+        (
+            Has<IllicitOrder>,
+            Has<CrisisOrder>,
+            Option<&CounterOrder>,
+            Has<HostileOrder>,
+            Option<&crate::order_intake::RequestContext>,
+        ),
         Option<&DevelopmentOrder>,
         Has<crate::order_intake::AcceptedOrder>,
         Has<crate::security_case::OrderHold>,
@@ -2164,10 +2367,7 @@ pub(crate) fn expire_orders(
         mut order,
         crew,
         mut route,
-        illicit,
-        crisis,
-        counter,
-        hostile,
+        (illicit, crisis, counter, hostile, context),
         development,
         accepted,
         security_hold,
@@ -2180,7 +2380,8 @@ pub(crate) fn expire_orders(
         if !order_visit_can_act(body, blood, utility_agent, owner) {
             continue;
         }
-        let kind = OrderKind::of_with_hostile(illicit, crisis, counter.is_some(), hostile);
+        let kind = OrderKind::of_with_hostile(illicit, crisis, counter.is_some(), hostile)
+            .for_request(context);
         // Patience only runs down once they have actually arrived, so a slow
         // walk in never counts against the player.
         if security_hold || (!accepted && route.phase != CrewPhase::Waiting) {
@@ -2243,7 +2444,8 @@ pub(crate) fn expire_orders(
         } else {
             adjust_for_role(
                 &mut shift,
-                &crew.role,
+                crew,
+                kind,
                 Outcome::Expired,
                 order.waited,
                 order.patience,
@@ -2283,31 +2485,39 @@ fn order_visit_can_act(
 /// never carry `Outcome::Success` in the first place — [`misdelivered`]
 /// would be a guaranteed no-op there regardless, so there is nothing to
 /// thread through for it.
+///
+/// A [`OrderKind::Personal`] order was only ever between the chemist and
+/// `member`, so only `member` remembers it.
+#[allow(clippy::too_many_arguments)]
 fn adjust_for_role(
     shift: &mut Shift,
-    role: &str,
+    member: &CrewMember,
+    kind: OrderKind,
     outcome: Outcome,
     waited: f32,
     patience: f32,
     potency: u32,
     instability: Option<&crate::instability::Instability>,
-) {
-    let Some(department) = Department::from_role(role) else {
-        if role == "Training" {
-            return;
-        }
-        warn!("order resolved for unrecognised department role '{role}'");
-        return;
-    };
-    shift.adjust(
-        department,
-        reputation_delta(
-            misdelivered(outcome, instability),
-            waited,
-            patience,
-            potency,
-        ),
+) -> i32 {
+    let delta = reputation_delta(
+        misdelivered(outcome, instability),
+        waited,
+        patience,
+        potency,
     );
+    if kind == OrderKind::Personal {
+        shift.adjust_npc(&member.name, delta);
+        return delta;
+    }
+    let role = member.role.as_str();
+    let Some(department) = Department::from_role(role) else {
+        if role != "Training" {
+            warn!("order resolved for unrecognised department role '{role}'");
+        }
+        return 0;
+    };
+    shift.adjust(department, delta);
+    delta
 }
 
 /// A fraying crew occasionally does not notice a delivery went right — for
@@ -2364,6 +2574,7 @@ pub(crate) fn handle_delivery(
         Has<UtilityAgent>,
         Option<&ControlOwner>,
         Option<&RetainsDelivery>,
+        Option<&crate::order_intake::RequestContext>,
     )>,
     mut bodies: Query<(&mut Body, &mut Bloodstream)>,
     containers: Query<(Entity, &Container, &InventorySlot)>,
@@ -2395,6 +2606,7 @@ pub(crate) fn handle_delivery(
             utility_agent,
             owner,
             retains,
+            context,
         )) = crew.get_mut(request.target)
         else {
             continue;
@@ -2418,7 +2630,8 @@ pub(crate) fn handle_delivery(
             continue;
         };
 
-        let kind = OrderKind::of_with_hostile(illicit, crisis, counter.is_some(), hostile);
+        let kind = OrderKind::of_with_hostile(illicit, crisis, counter.is_some(), hostile)
+            .for_request(context);
         let label = labels.get(container_entity).ok();
         let is_estranged = estranged
             .as_ref()
@@ -2716,16 +2929,22 @@ fn complete_delivery(
     } else {
         Department::from_role(&member.role).map(Department::label)
     };
+    let mut credits = 0;
     if let (true, Some(payer), Some(reagent)) = (outcome.is_good(), payer, matched) {
         let steps = db.synthesis_steps().get(&reagent).copied().unwrap_or(0);
         let purity = if believed.is_some() { 1.0 } else { delivered_purity };
         let paid_potency = if stopgap { 1 } else { potency };
-        shift.bank_pay(payer, delivery_pay(steps, paid_potency, purity));
+        credits = delivery_pay(steps, paid_potency, purity);
+        shift.bank_pay(payer, credits);
     }
+    // The honest figure an illicit delivery never actually moves; see
+    // `RewardPopup`.
+    let mut standing = reputation_delta(outcome, order.waited, order.patience, potency);
     if !(kind.is_illicit() && outcome.is_good()) {
-        adjust_for_role(
+        standing = adjust_for_role(
             shift,
-            &member.role,
+            member,
+            kind,
             outcome,
             order.waited,
             order.patience,
@@ -2735,6 +2954,7 @@ fn complete_delivery(
         if stopgap {
             if let Some(department) = Department::from_role(&member.role) {
                 shift.adjust(department, STOPGAP_STANDING);
+                standing += STOPGAP_STANDING;
             }
             let line = format!(
                 "It'll hold them, but a case this bad needed something stronger than {}.",
@@ -2750,6 +2970,19 @@ fn complete_delivery(
             });
         }
     }
+
+    let popup = RewardPopup {
+        target: crew,
+        good: outcome.is_good(),
+        standing,
+        credits,
+    };
+    commands.queue(move |world: &mut World| {
+        world.write_message(ToClients {
+            targets: SendTargets::All,
+            message: popup,
+        });
+    });
 
     info!(
         "{} took {} — {:?}",
@@ -3201,6 +3434,13 @@ fn apply_carried_fulfillments(
 /// whether the dose is safe are [`grade`]'s business — this only decides
 /// whether the window should offer the beaker to this order at all.
 fn container_matches(contents: &Solution, order: &Order, kind: OrderKind, db: &ChemDb) -> bool {
+    if order.remedy.is_some() {
+        let wanted = wanted_for(order, kind, db);
+        return wanted.mixture_ok(contents)
+            && contents
+                .iter()
+                .any(|(id, amount)| amount.is_positive() && wanted.accepts(db, id));
+    }
     if is_named(order, kind) {
         return contents.volume_of(order.reagent).is_positive();
     }
@@ -3252,10 +3492,7 @@ pub fn claimed_reagent(db: &ChemDb, label: Option<&crate::labels::Label>) -> Opt
 
 /// Whether a chemical of that name would have satisfied this order.
 pub fn claim_satisfies(db: &ChemDb, claimed: ReagentId, wanted: Wanted) -> bool {
-    match wanted {
-        Wanted::Exact(id) => claimed == id,
-        Wanted::Category(cat) => db.reagents.get(claimed).categories.contains(&cat),
-    }
+    wanted.accepts(db, claimed)
 }
 
 /// How readily this crew member takes a label at its word, `0.0` to `1.0`.
@@ -3389,6 +3626,7 @@ fn handle_window_delivery(
         Has<UtilityAgent>,
         Option<&ControlOwner>,
         Option<&RetainsDelivery>,
+        Option<&crate::order_intake::RequestContext>,
     )>,
     mut bodies: Query<(Entity, &mut Body, &mut Bloodstream)>,
     instability: Option<Res<crate::instability::Instability>>,
@@ -3444,6 +3682,7 @@ fn handle_window_delivery(
                     utility_agent,
                     owner,
                     _,
+                    _,
                 )| {
                     (!unavailable_bodies.contains(&entity)
                         && (!utility_agent || owner == Some(&ControlOwner::OrderVisit)))
@@ -3481,6 +3720,7 @@ fn handle_window_delivery(
                 utility_agent,
                 owner,
                 retains,
+                context,
             )) = crew.get_mut(recipient)
             else {
                 continue;
@@ -3514,7 +3754,8 @@ fn handle_window_delivery(
                     route: &mut route,
                     container_entity,
                     container,
-                    kind: OrderKind::of_with_hostile(illicit, crisis, counter.is_some(), hostile),
+                    kind: OrderKind::of_with_hostile(illicit, crisis, counter.is_some(), hostile)
+                        .for_request(context),
                     counter: counter.copied(),
                     development,
                     body,
@@ -4104,6 +4345,7 @@ mod tests {
             plea: "A different request after the replacement was delivered.".into(),
             patience: 180.0,
             waited: 0.0,
+            remedy: None,
         });
         assert!(app
             .world()
@@ -4213,6 +4455,7 @@ mod tests {
                     plea: String::new(),
                     patience,
                     waited: 0.0,
+                    remedy: None,
                 },
                 route,
             ))
@@ -4565,6 +4808,7 @@ mod tests {
             plea: String::new(),
             patience: 60.0,
             waited: 0.0,
+            remedy: None,
         };
         let mut route = CrewRoute::arrival_for(DeliveryLane::Public, 0.0);
         route.phase = CrewPhase::Waiting;
@@ -5069,6 +5313,7 @@ mod tests {
             plea: String::new(),
             patience: 60.0,
             waited: 0.0,
+            remedy: None,
         }
     }
 
@@ -5183,6 +5428,46 @@ mod tests {
         shift.adjust(Department::Cargo, STANDING_FLOOR * 4);
         shift.adjust(Department::Cargo, 5);
         assert_eq!(shift.standing(Department::Cargo), STANDING_FLOOR + 5);
+    }
+
+    /// Falsified by the beaker's medal disagreeing with the counter: a
+    /// prediction that pays for the wrong chemical, or charges the right one.
+    #[test]
+    fn a_prediction_reads_the_beaker_the_way_the_counter_will() {
+        let db = db();
+        let order = Order {
+            reagent: db.reagent("calomel"),
+            specific: true,
+            minimum_purity: 0.0,
+            amount: Units::whole(10),
+            plea: String::new(),
+            patience: 100.0,
+            waited: 0.0,
+            remedy: None,
+        };
+        let steps = db.synthesis_steps();
+        let predict = |pour: &[(&str, i32)]| {
+            predict(
+                &order,
+                &solution_of(&db, pour),
+                ContainerKind::Beaker,
+                &db,
+                &steps,
+            )
+        };
+        let right = predict(&[("calomel", 10)]);
+        assert_eq!(right.outcome, Outcome::Success);
+        let potency = db.reagents.get(db.reagent("calomel")).potency;
+        assert_eq!(
+            right.standing,
+            reputation_delta(Outcome::Success, 0.0, 100.0, potency)
+        );
+        assert!(right.credits > 0);
+        let wrong = predict(&[("water", 10)]);
+        assert_eq!(wrong.outcome, Outcome::Wrong);
+        assert_eq!(wrong.credits, 0);
+        assert!(wrong.standing < 0);
+        assert_eq!(predict(&[("calomel", 4)]).outcome, Outcome::Short);
     }
 
     #[test]
@@ -5447,6 +5732,7 @@ mod tests {
             })
             .init_resource::<Time>()
             .init_resource::<RadioLog>()
+            .init_resource::<OrderRng>()
             .add_systems(Update, generate_orders);
         app
     }
@@ -5526,6 +5812,66 @@ mod tests {
         let orders: Vec<&Order> = query.iter(app.world()).map(|p| &p.order).collect();
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].patience, PINNED_PATIENCE);
+    }
+
+    /// The visitor, if any, one tick of the clock brings, as (role, source).
+    fn next_visit(
+        levels: &[(Department, f32)],
+    ) -> Option<(String, crate::order_intake::RequestSource)> {
+        let mut app = generate_orders_app();
+        let mut supplies = crate::utility_ai::DepartmentSupplies::default();
+        supplies.restore(&levels.iter().copied().collect());
+        app.insert_resource(supplies);
+        advance(&mut app, 1.0);
+        let mut query = app
+            .world_mut()
+            .query::<(&CrewMember, &crate::order_intake::PendingOrder)>();
+        let visits: Vec<_> = query
+            .iter(app.world())
+            .map(|(member, pending)| (member.role.clone(), pending.context.source))
+            .collect();
+        assert!(visits.len() <= 1, "one tick, one visitor at most");
+        visits.into_iter().next()
+    }
+
+    /// Falsified by drawing from any department while one is short.
+    #[test]
+    fn only_a_department_running_short_sends_anyone() {
+        use crate::order_intake::RequestSource;
+        for _ in 0..20 {
+            let (role, source) = next_visit(&[(Department::Cargo, 0.0)]).expect("one visitor");
+            assert_eq!(role, "Cargo");
+            assert_ne!(source, RequestSource::Personal);
+        }
+    }
+
+    /// Falsified by a stocked station sending department work, never sending
+    /// anyone, or sending someone on every tick.
+    #[test]
+    fn a_stocked_station_brings_occasional_personal_asks_instead() {
+        let visits: Vec<_> = (0..40).filter_map(|_| next_visit(&[])).collect();
+        assert!(!visits.is_empty() && visits.len() < 40);
+        assert!(visits
+            .iter()
+            .all(|(_, source)| *source == crate::order_intake::RequestSource::Personal));
+    }
+
+    /// Falsified by a personal order moving the whole department.
+    #[test]
+    fn a_personal_order_moves_only_the_person_who_asked() {
+        let mut shift = Shift::default();
+        let vance = CrewMember {
+            name: "Dr. Vance".into(),
+            role: "Medical".into(),
+        };
+        let expire = |shift: &mut Shift, kind| {
+            adjust_for_role(shift, &vance, kind, Outcome::Expired, 1.0, 1.0, 0, None)
+        };
+        expire(&mut shift, OrderKind::Personal);
+        assert_eq!(shift.npc_standing("Dr. Vance"), -4);
+        assert_eq!(shift.npc_standing("Nurse Okonkwo"), 0);
+        expire(&mut shift, OrderKind::Normal);
+        assert_eq!(shift.npc_standing("Nurse Okonkwo"), -4);
     }
 
     #[test]
@@ -5686,6 +6032,7 @@ mod tests {
             plea: "Something for the pain".to_string(),
             patience: 60.0,
             waited: 0.0,
+            remedy: None,
         }
     }
 

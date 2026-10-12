@@ -52,6 +52,7 @@ pub(crate) fn security_responds(
             Without<AggroCooldown>,
         ),
     >,
+    smoke: crate::air::SmokeSight,
 ) {
     for assault in assaults.read() {
         let Ok(victim_at) = victims.get(assault.target).map(|at| at.translation) else {
@@ -73,6 +74,7 @@ pub(crate) fn security_responds(
                     assault.target,
                     victim_at,
                     [(officer, at.translation)],
+                    smoke.get(),
                 )
             {
                 continue;

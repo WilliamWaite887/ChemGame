@@ -38,6 +38,13 @@ Playtest builds (Space Chem Playtest, app 5226590, depot 5226591)
 - Passing -Platform Both or Linux with -Target playtest is refused: no Linux
   playtest depot exists.
 
+Live + playtest together (one build, both stores)
+- .\tools\release-steam-all.ps1            (add -PackageOnly to only build/audit)
+- Builds once, uploads Windows + Linux to app 5103230, then the same Windows
+  content to playtest app 5226590. Both land on candidate; -Branch applies to both.
+- If the live upload fails the playtest upload never starts; if the playtest
+  upload fails the live one has already happened. Read the printed build IDs.
+
 
 # The asset key now lives in DPAPI-encrypted per-user storage at
 # %LOCALAPPDATA%/ChemGameBuild/asset-key.dpapi and is loaded automatically by

@@ -35,6 +35,9 @@ pub(crate) struct Swing {
     pub reach: f32,
 }
 
+/// A blow at least this heavy (the wrench, the axe) also concusses.
+const CONCUSSING_BLOW: i32 = 8;
+
 /// Bare hands. Tuned so fists alone narrowly lose a straight fight with the
 /// showdown's Assailant (12 brute every 3s, `station.arc.ron`): about 26s to
 /// put it down against 24s to be put down. A weapon, or a chemical that keeps
@@ -167,7 +170,7 @@ pub(crate) fn handle_melee(
     mut object_hits: ObjectHitTargets,
     mut bodies: Query<(
         &mut Body,
-        Option<&Bloodstream>,
+        Option<&mut Bloodstream>,
         Has<super::Pursuit>,
         Has<crate::showdown::Assailant>,
         Has<crate::cult::Cultist>,
@@ -315,9 +318,12 @@ pub(crate) fn handle_melee(
         next_swing.insert(player, now + swing.every / tempo);
         body.0
             .apply(Damage::of(DamageKind::Brute, Units::whole(swing.brute)));
-        if let Some(blood) = blood {
+        if let Some(mut blood) = blood {
             // Standing, checked above; stabilizers still raise the bar.
             blood.0.reconcile_collapse(&mut body.0, false);
+            if swing.brute >= CONCUSSING_BLOW {
+                blood.0.concuss();
+            }
         }
 
         if held.is_some_and(|item| {

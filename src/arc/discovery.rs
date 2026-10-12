@@ -28,11 +28,13 @@ pub fn crew_sighting<'a>(
     range: f32,
     crew: impl IntoIterator<Item = (&'a crate::crew::CrewMember, Vec3)>,
     solids: &Query<(&Transform, &Solid)>,
+    smoke: Option<(&crate::air::AirSim, &crate::air::AirTuning)>,
 ) -> Option<Witness> {
     crew.into_iter()
         .filter(|(_, from)| {
             from.distance(at) <= range
                 && (from.y - at.y).abs() < SAME_DECK_BAND
+                && !crate::air::smoke_hides(smoke, *from, at)
                 && !solids.iter().any(|(transform, solid)| {
                     crate::interaction::authority_segment_blocked(
                         *from,

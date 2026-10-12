@@ -39,6 +39,7 @@ pub use console::{
 };
 pub(crate) use console_ui::{visible_terminal, TerminalButton};
 pub use ducts::DuctValve;
+pub(crate) use ducts::VentSmoke;
 pub use station::{AiEnding, AiStation};
 pub use witness::AiLead;
 
@@ -101,6 +102,7 @@ impl Plugin for RogueAiPlugin {
                 witness::report,
                 network::interference,
                 sync_world,
+                sync_request_card,
                 attacks::sync_warnings,
                 witness::lead,
             )
@@ -1154,6 +1156,42 @@ fn sync_world(
             Replicated,
             crate::until_we_leave_the_lab(),
         ));
+    }
+}
+
+/// JOYEUSE's open request as the order desk shows it, on the core so it
+/// replicates. Never says whether the request is odd: spotting that is the
+/// player's job.
+#[derive(Component, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiRequestCard {
+    pub reagent: String,
+    pub units: u32,
+    /// Whole seconds, so it replicates once a second rather than every frame.
+    pub seconds: u32,
+}
+
+fn sync_request_card(
+    mut commands: Commands,
+    station: Res<AiStation>,
+    db: Option<Res<crate::chem_data::ChemDb>>,
+    cores: Query<(Entity, &AiDevice, Option<&AiRequestCard>)>,
+) {
+    let Some((core, _, shown)) = cores.iter().find(|(_, d, _)| d.role == DeviceRole::Core) else {
+        return;
+    };
+    let wanted = station.request.as_ref().map(|request| AiRequestCard {
+        reagent: station::reagent_name(db.as_deref(), &request.reagent),
+        units: (request.units - request.delivered).max(0.0).ceil() as u32,
+        seconds: request.left.max(0.0).ceil() as u32,
+    });
+    match wanted {
+        Some(card) if shown != Some(&card) => {
+            commands.entity(core).insert(card);
+        }
+        None if shown.is_some() => {
+            commands.entity(core).remove::<AiRequestCard>();
+        }
+        _ => {}
     }
 }
 

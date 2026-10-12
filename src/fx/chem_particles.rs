@@ -425,8 +425,9 @@ fn placeholder_materials(materials: &mut Assets<StandardMaterial>) -> StageMater
     [(); 3].map(|_| materials.add(StandardMaterial::default()))
 }
 
-/// A vented cloud fills with drifting puffs instead of reading as one
-/// translucent ball.
+/// A release puffs out of its source while it is still emitting. The cloud
+/// itself is the volume `air::volume` draws; these are the column rising from
+/// the beaker, vent or charge that is making it.
 fn ensure_cloud_emitters(
     mut commands: Commands,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -456,8 +457,17 @@ fn ensure_cloud_emitters(
     }
 }
 
-fn cloud_profile(cloud: &SmokeCloud, payload: &SmokePayload, db: &ChemDb) -> ParticleProfile {
-    let [red, green, blue] = payload.0.color(&db.reagents);
+fn cloud_profile(
+    cloud: &SmokeCloud,
+    payload: &SmokePayload,
+    emitting: bool,
+    db: &ChemDb,
+) -> ParticleProfile {
+    let [red, green, blue] = if payload.0.is_empty() {
+        [0.62, 0.62, 0.64]
+    } else {
+        payload.0.color(&db.reagents)
+    };
     let color = blend(
         Color::srgb(red, green, blue),
         Color::srgb(0.62, 0.62, 0.64),
@@ -467,14 +477,18 @@ fn cloud_profile(cloud: &SmokeCloud, payload: &SmokePayload, db: &ChemDb) -> Par
         motion: ParticleMotion::Wisp,
         color,
         end_color: brighten(color, 0.3),
-        // Thins out over the cloud's last few seconds instead of popping.
-        rate: 9.0 * cloud.radius * (cloud.remaining / 3.0).clamp(0.0, 1.0),
+        rate: if emitting {
+            6.0 + 6.0 * cloud.footprint
+        } else {
+            0.0
+        },
         lifetime: 3.2,
         size: 0.32,
-        speed: 0.07,
-        spawn_radius: cloud.radius * 0.8,
+        // Rising toward the ceiling, where the volume banks down from.
+        speed: 0.35,
+        spawn_radius: cloud.footprint * 0.5,
         min_y: -0.2,
-        max_y: 1.6,
+        max_y: 0.6,
         emissive: 0.0,
     }
 }
@@ -966,6 +980,7 @@ fn status_priority(kind: StatusKind) -> u8 {
         StatusKind::Sedated => 78,
         StatusKind::Drunk => 76,
         StatusKind::Unsteady => 74,
+        StatusKind::Concussed => 73,
         StatusKind::Hastened => 72,
         StatusKind::Focused => 70,
         StatusKind::Stabilized => 68,
@@ -1001,6 +1016,7 @@ fn status_motion(kind: StatusKind) -> ParticleMotion {
         StatusKind::Blurred
         | StatusKind::Unsteady
         | StatusKind::KnockedDown
+        | StatusKind::Concussed
         | StatusKind::Drunk
         | StatusKind::Euphoric
         | StatusKind::Happiness => ParticleMotion::Bubble,
@@ -1112,6 +1128,7 @@ fn source_profile(
     puddles: &Query<&ChemicalPuddle>,
     bodies: &Query<&Bloodstream>,
     clouds: &Query<(&SmokeCloud, &SmokePayload)>,
+    air: Option<&crate::air::AirSim>,
 ) -> Option<ParticleProfile> {
     match source {
         ParticleSource::Puddle(entity) => puddles
@@ -1122,10 +1139,13 @@ fn source_profile(
             .get(entity)
             .ok()
             .and_then(|blood| body_profile(&blood.0, db)),
-        ParticleSource::Cloud(entity) => clouds
-            .get(entity)
-            .ok()
-            .map(|(cloud, payload)| cloud_profile(cloud, payload, db)),
+        ParticleSource::Cloud(entity) => clouds.get(entity).ok().map(|(cloud, payload)| {
+            let emitting = air.is_some_and(|sim| {
+                sim.plume_of(entity)
+                    .is_some_and(|id| sim.air.is_emitting(id))
+            });
+            cloud_profile(cloud, payload, emitting, db)
+        }),
     }
 }
 
@@ -1236,6 +1256,7 @@ fn emit_particles(
     puddles: Query<&ChemicalPuddle>,
     bodies: Query<&Bloodstream>,
     clouds: Query<(&SmokeCloud, &SmokePayload)>,
+    air: Option<Res<crate::air::AirSim>>,
     cameras: Query<&GlobalTransform, With<crate::player::PlayerCamera>>,
     live_particles: Query<(), With<ChemicalParticle>>,
     mut emitters: Query<(Entity, &mut ChemicalParticleEmitter, &GlobalTransform)>,
@@ -1256,6 +1277,7 @@ fn emit_particles(
             &puddles,
             &bodies,
             &clouds,
+            air.as_deref(),
         ) else {
             emitter.carry = 0.0;
             continue;

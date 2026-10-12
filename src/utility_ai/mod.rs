@@ -41,12 +41,13 @@ mod jobs;
 mod medical;
 mod perception;
 pub(crate) mod public;
+pub(crate) mod remedies;
 pub(crate) mod reports;
 mod scripted_residents;
 mod security;
 mod service;
 mod social;
-mod supply;
+pub(crate) mod supply;
 mod tuning;
 
 pub use aid::{
@@ -78,7 +79,7 @@ pub use deals::{
 };
 pub use engineering::{
     EngineeringAsset, EngineeringAssetState, EngineeringJobCompleted, EngineeringWorkState,
-    ENGINEERING_SECOND_CORE,
+    AIR_HANDLER, ENGINEERING_SECOND_CORE,
 };
 pub use incidents::{
     DepartmentProblemCandidate, DepartmentProblemDirector, DepartmentProblemPermit,
@@ -247,6 +248,7 @@ impl Plugin for UtilityAiPlugin {
         botany::register(app);
         cargo_pilot::register(app);
         engineering::register(app);
+        remedies::register(app);
         medical::register(app);
         service::register(app);
         janitor::register(app);

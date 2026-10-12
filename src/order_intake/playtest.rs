@@ -249,7 +249,7 @@ fn seed(world: &mut World) {
         .unwrap();
     for (index, (entity, _)) in residents.iter().take(11).enumerate() {
         let order=Order{reagent,specific:true,minimum_purity:0.0,amount:chem_sim::Units::whole(20),
-            plea:"The department's emergency cupboard needs a fresh supply. Please prepare this batch for us.".into(),patience:600.0,waited:index as f32};
+            plea:"The department's emergency cupboard needs a fresh supply. Please prepare this batch for us.".into(),patience:600.0,waited:index as f32, remedy: None};
         let pending = index == 10;
         let at = if pending {
             // Exercise the actual approach past the pickup line. Starting at

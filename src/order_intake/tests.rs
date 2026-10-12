@@ -14,6 +14,7 @@ pub(crate) fn sample_order() -> Order {
         plea: "The scrubbers failed. We need to get the ward breathing again.".into(),
         patience: 150.0,
         waited: 0.0,
+        remedy: None,
     }
 }
 
@@ -38,10 +39,17 @@ fn app() -> App {
         ))
         .add_message::<FromClient<OpenOrderConversation>>()
         .add_message::<FromClient<AcceptOrder>>()
+        .add_message::<FromClient<RejectOrder>>()
         .add_message::<ToClients<OrderConversationOpened>>()
         .add_systems(
             Update,
-            (update_pending, open_conversations, accept_orders).chain(),
+            (
+                update_pending,
+                open_conversations,
+                accept_orders,
+                reject_orders,
+            )
+                .chain(),
         );
     app
 }
@@ -108,6 +116,59 @@ fn accept(app: &mut App, client: ClientId, target: Entity, id: u64) {
     tick(app, 0.01);
 }
 
+fn reject(app: &mut App, client: ClientId, target: Entity, id: u64) {
+    app.world_mut().write_message(FromClient {
+        client_id: client,
+        message: RejectOrder { target, id },
+    });
+    tick(app, 0.01);
+}
+
+/// Falsified by a refusal that is free, botches, or needs no conversation.
+#[test]
+fn a_rejected_request_leaves_and_costs_what_ignoring_it_would() {
+    let mut app = app();
+    actor(&mut app, ClientId::Server);
+    let npc = visitor(&mut app, 3);
+    tick(&mut app, 1.0);
+    reject(&mut app, ClientId::Server, npc, 3);
+    assert!(
+        app.world().get::<PendingOrder>(npc).is_some(),
+        "unheard requests cannot be refused"
+    );
+
+    talk(&mut app, ClientId::Server, npc, 3);
+    reject(&mut app, ClientId::Server, npc, 3);
+    assert!(app.world().get::<PendingOrder>(npc).is_none());
+    assert!(app.world().get::<Order>(npc).is_none());
+    let shift = app.world().resource::<Shift>();
+    assert_eq!(shift.npc_standing("Visitor 3"), -1);
+    assert_eq!(shift.botched, 0);
+}
+
+/// Falsified by charging for an optional ask, or turning away practice.
+#[test]
+fn rejecting_a_personal_ask_is_free_and_practice_cannot_be_rejected() {
+    let mut app = app();
+    actor(&mut app, ClientId::Server);
+    let personal = visitor(&mut app, 4);
+    app.world_mut()
+        .get_mut::<PendingOrder>(personal)
+        .unwrap()
+        .context
+        .source = RequestSource::Personal;
+    let practice_id = 5 | crate::tutorial::TRAINING_REQUEST_BIT;
+    let practice = visitor(&mut app, practice_id);
+    tick(&mut app, 1.0);
+    for (npc, id) in [(personal, 4), (practice, practice_id)] {
+        talk(&mut app, ClientId::Server, npc, id);
+        reject(&mut app, ClientId::Server, npc, id);
+    }
+    assert!(app.world().get::<PendingOrder>(personal).is_none());
+    assert_eq!(app.world().resource::<Shift>().npc_standing("Visitor 4"), 0);
+    assert!(app.world().get::<PendingOrder>(practice).is_some());
+}
+
 #[test]
 fn talking_preserves_held_beaker_and_does_not_accept_or_reset_time() {
     let mut app = app();
@@ -154,6 +215,24 @@ fn ignored_greeting_penalizes_once_without_botching_an_order() {
         -1
     );
     assert_eq!(app.world().resource::<Shift>().botched, 0);
+}
+
+/// A personal ask is optional. Falsified by charging an unheard one.
+#[test]
+fn an_unheard_personal_ask_costs_nothing() {
+    let mut app = app();
+    let npc = visitor(&mut app, 1);
+    app.world_mut()
+        .get_mut::<PendingOrder>(npc)
+        .unwrap()
+        .context
+        .source = RequestSource::Personal;
+    tick(&mut app, 119.0);
+    tick(&mut app, 1.0);
+    tick(&mut app, 60.0);
+    tick(&mut app, 180.0);
+    assert!(app.world().get::<PendingOrder>(npc).is_none());
+    assert_eq!(app.world().resource::<Shift>().npc_standing("Visitor 1"), 0);
 }
 
 #[test]

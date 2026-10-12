@@ -176,8 +176,9 @@ impl MedicalCaseLedger {
 
 fn medical_kind_priority(kind: IncidentKind) -> u8 {
     match kind {
-        IncidentKind::Poisoning => 3,
+        IncidentKind::Poisoning | IncidentKind::Suffocation => 3,
         IncidentKind::BruteInjury => 2,
+        IncidentKind::HeadInjury => 1,
         IncidentKind::Burn => 1,
         _ => 0,
     }
@@ -402,7 +403,11 @@ fn activate_medical_response(
 fn medical_incident(kind: IncidentKind) -> bool {
     matches!(
         kind,
-        IncidentKind::Burn | IncidentKind::BruteInjury | IncidentKind::Poisoning
+        IncidentKind::Burn
+            | IncidentKind::BruteInjury
+            | IncidentKind::Poisoning
+            | IncidentKind::HeadInjury
+            | IncidentKind::Suffocation
     )
 }
 
@@ -1339,27 +1344,39 @@ enum TreatedInjury {
     Burn,
     Trauma,
     Poison,
+    Breathing,
+    Concussion,
 }
 
 impl TreatedInjury {
-    const ALL: [Self; 3] = [Self::Burn, Self::Trauma, Self::Poison];
+    const ALL: [Self; 5] = [
+        Self::Burn,
+        Self::Trauma,
+        Self::Poison,
+        Self::Breathing,
+        Self::Concussion,
+    ];
 
     fn of(kind: IncidentKind) -> Option<Self> {
         match kind {
             IncidentKind::Burn => Some(Self::Burn),
             IncidentKind::BruteInjury => Some(Self::Trauma),
             IncidentKind::Poisoning => Some(Self::Poison),
+            IncidentKind::Suffocation => Some(Self::Breathing),
+            IncidentKind::HeadInjury => Some(Self::Concussion),
             _ => None,
         }
     }
 
-    /// The damage a treatment for this injury has to heal.
-    #[cfg(test)]
-    fn damage(self) -> chem_sim::DamageKind {
+    /// What a treatment for this injury has to do for the body.
+    fn need(self) -> crate::orders::Need {
+        use crate::orders::Need;
         match self {
-            Self::Burn => chem_sim::DamageKind::Burn,
-            Self::Trauma => chem_sim::DamageKind::Brute,
-            Self::Poison => chem_sim::DamageKind::Toxin,
+            Self::Burn => Need::Burns,
+            Self::Trauma => Need::Bleeding,
+            Self::Poison => Need::Poisoning,
+            Self::Breathing => Need::Breathing,
+            Self::Concussion => Need::Concussion,
         }
     }
 }
@@ -1423,6 +1440,8 @@ pub(crate) fn grounded_treatments() -> Vec<GroundedTreatment> {
                 TreatedInjury::Burn => "burns",
                 TreatedInjury::Trauma => "trauma",
                 TreatedInjury::Poison => "poison",
+                TreatedInjury::Breathing => "asphyxiation",
+                TreatedInjury::Concussion => "concussion",
             };
             entry.tiers.iter().map(move |tier| GroundedTreatment {
                 theme,
@@ -1601,11 +1620,21 @@ fn treatment_reagent(kind: IncidentKind) -> (&'static str, Route) {
         .unwrap_or(("inaprovaline", Route::Injected))
 }
 
-fn treatment_damage(kind: IncidentKind, body: &crate::body::Body) -> Units {
+/// How much is still wrong, on the measure treatment should bring down. A
+/// concussion has no damage channel, so its measure is the seconds left on it.
+fn treatment_damage(
+    kind: IncidentKind,
+    body: &crate::body::Body,
+    blood: Option<&crate::body::Bloodstream>,
+) -> Units {
     match kind {
         IncidentKind::Burn => body.0.damage.burn,
         IncidentKind::BruteInjury => body.0.damage.brute,
         IncidentKind::Poisoning => body.0.damage.toxin,
+        IncidentKind::Suffocation => body.0.damage.oxygen,
+        IncidentKind::HeadInjury => Units::from_f64(blood.map_or(0.0, |blood| {
+            blood.0.status(chem_sim::StatusKind::Concussed).remaining as f64
+        })),
         _ => body.0.damage.total(),
     }
 }
@@ -1619,17 +1648,15 @@ fn treatment_damage(kind: IncidentKind, body: &crate::body::Body) -> Units {
 /// the reference treatment qualifies, the same leniency a counter order grades
 /// with.
 pub(super) fn label_treats(db: &crate::chem_data::ChemDb, label: &str, kind: IncidentKind) -> bool {
-    let Some(reference) = db.reagents.id_of(treatment_reagent(kind).0) else {
+    let Some(injury) = TreatedInjury::of(kind) else {
         return false;
     };
-    let Some(category) = crate::orders::reference_category(db, reference) else {
-        return false;
-    };
+    let treats = crate::orders::Remedy::Treat(injury.need());
     let label = label.to_lowercase();
     db.reagents.iter().any(|reagent| {
         (label.contains(&reagent.name.to_lowercase())
             || label.contains(&reagent.key.to_lowercase()))
-            && reagent.categories.contains(&category)
+            && treats.accepts(reagent)
     })
 }
 
@@ -1658,10 +1685,12 @@ fn shelf_dose_for(
 /// The injuries Medical treats from its shelf, with the name the Crew menu
 /// shows. Only kinds a real accident can produce belong here — the page must
 /// never offer readiness for an injury the station cannot cause.
-const SHELF_INJURIES: [(IncidentKind, &str); 3] = [
+const SHELF_INJURIES: [(IncidentKind, &str); 5] = [
     (IncidentKind::Burn, "Burns"),
     (IncidentKind::BruteInjury, "Trauma"),
     (IncidentKind::Poisoning, "Poison"),
+    (IncidentKind::Suffocation, "Breathing"),
+    (IncidentKind::HeadInjury, "Concussion"),
 ];
 
 /// How ready the shelf is for each injury, counted the way a medic reaches for
@@ -1920,7 +1949,7 @@ fn treat_from_stock(
             // Already `Used` if that was the last of it, which is fine.
             let _ = intakes.advance(batch, super::aid::AidState::Disposed);
         }
-        let baseline = Some(treatment_damage(case.kind, &body));
+        let baseline = Some(treatment_damage(case.kind, &body, Some(&blood)));
         let active_case = cases
             .cases
             .get_mut(&case.id)
@@ -2089,6 +2118,11 @@ fn start_pending_medical_requests(
                     plea: tier.plea_for(&patient_member.name),
                     patience: TREATMENT_PATIENCE_SECONDS * tier.patience_scale.max(0.25),
                     waited: 0.0,
+                    // Judged by what the patient's body needs, not by shelf
+                    // heading: anything that treats it is right.
+                    remedy: TreatedInjury::of(case.kind)
+                        .filter(|_| !tier.exact)
+                        .map(|injury| crate::orders::Remedy::Treat(injury.need())),
                 }
             }
             // Only reachable for an injury kind the table does not cover,
@@ -2104,6 +2138,7 @@ fn start_pending_medical_requests(
                 ),
                 patience: 180.0,
                 waited: 0.0,
+                remedy: None,
             },
         };
         commands.entity(selected_requester).insert((
@@ -2142,7 +2177,7 @@ fn observe_treatment_fulfillments(
     time: Res<Time>,
     mut applied: MessageReader<FulfillmentApplied>,
     mut cases: ResMut<MedicalCaseLedger>,
-    patients: Query<&crate::body::Body, With<MedicalPatient>>,
+    patients: Query<(&crate::body::Body, Option<&crate::body::Bloodstream>), With<MedicalPatient>>,
 ) {
     for report in applied.read() {
         let Some(source) = report.source else {
@@ -2180,7 +2215,7 @@ fn observe_treatment_fulfillments(
         let baseline = patients
             .get(snapshot.patient)
             .ok()
-            .map(|body| treatment_damage(snapshot.kind, body));
+            .map(|(body, blood)| treatment_damage(snapshot.kind, body, blood));
         let active_case = cases
             .cases
             .get_mut(&case_id)
@@ -2265,7 +2300,7 @@ fn recover_linked_treatments(
         ) {
             continue;
         }
-        let current_damage = treatment_damage(snapshot.kind, body);
+        let current_damage = treatment_damage(snapshot.kind, body, blood);
         let improved = snapshot
             .treatment_baseline_damage
             .is_some_and(|baseline| current_damage < baseline);
@@ -4477,20 +4512,17 @@ mod tests {
     fn every_tier_heals_the_injury_it_is_listed_under() {
         let chemistry = chemistry();
         for entry in &MedicalTreatments::authored().injuries {
-            let damage = entry.injury.damage();
+            let need = crate::orders::Remedy::Treat(entry.injury.need());
             for tier in &entry.tiers {
                 let id = chemistry
                     .reagents
                     .id_of(&tier.reagent)
                     .unwrap_or_else(|| panic!("{} is not a reagent", tier.reagent));
-                let heals = chemistry.reagents.get(id).effects.iter().any(|effect| {
-                    matches!(effect, chem_sim::ReagentEffect::Heal(kind, amount)
-                        if *kind == damage && amount.is_positive())
-                });
                 assert!(
-                    heals,
-                    "{} is a {:?} tier but does not heal {damage:?}",
-                    tier.reagent, entry.injury
+                    need.accepts(chemistry.reagents.get(id)),
+                    "{} is a {:?} tier but does not treat it",
+                    tier.reagent,
+                    entry.injury
                 );
             }
         }
@@ -4961,6 +4993,8 @@ mod tests {
                 ("Burns".to_string(), StockLevel::Stocked),
                 ("Trauma".to_string(), StockLevel::Out),
                 ("Poison".to_string(), StockLevel::Out),
+                ("Breathing".to_string(), StockLevel::Out),
+                ("Concussion".to_string(), StockLevel::Out),
             ],
         );
     }

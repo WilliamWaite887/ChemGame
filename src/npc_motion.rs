@@ -54,6 +54,9 @@ pub struct NpcMotion {
     /// frame. Walkers steer around them like a stationary body, but never
     /// so hard that a spill across the only doorway strands anyone.
     hazards: Vec<(Vec3, f32)>,
+    /// Thick harmful smoke, published by `air::threat`. Avoided the same way,
+    /// but nobody is stepped out of it: a gassed room is left on foot.
+    smoke: Vec<(Vec3, f32)>,
 }
 
 struct Detour {
@@ -242,10 +245,14 @@ impl NpcMotion {
         &self.hazards
     }
 
+    pub fn set_smoke(&mut self, smoke: Vec<(Vec3, f32)>) {
+        self.smoke = smoke;
+    }
+
     /// Whether stepping `from` to `to` goes into, or deeper into, a hazard.
     /// Stepping *out* of one is always allowed, so nobody is pinned in a fire.
     fn enters_hazard(&self, from: Vec3, to: Vec3) -> bool {
-        self.hazards.iter().any(|&(at, radius)| {
+        self.hazards.iter().chain(&self.smoke).any(|&(at, radius)| {
             (to.y - at.y).abs() < 1.5 && {
                 let next = flat(to - at).length();
                 next < radius + HAZARD_MARGIN && next <= flat(from - at).length()

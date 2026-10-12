@@ -10,9 +10,8 @@
 // guarantees the ramp is a no-op here.
 (
     first_order_delay: 8.0,
-    gap_seconds: (32.0, 58.0),
-    patience_seconds: (135.0, 230.0),
-    max_active: 3,
+    gap_seconds: (60.0, 100.0),
+    patience_seconds: (210.0, 330.0),
     // Only requests which explicitly offer an amount above 30u consult this;
     // all other amount rolls are unchanged.
     bulk_amount_chance: 0.05,
@@ -36,8 +35,6 @@
         gap_floor: 18.0,
         patience_scale: 0.95,
         patience_floor: 80.0,
-        max_active_every: 2,
-        max_active_cap: 5,
         // Optional development requests preview at most one equipment tier
         // and one unknown reaction ahead. They start only after the opening
         // tutorial run, never stack, wait longer, and cost just one standing
@@ -52,12 +49,9 @@
 
         // Team-size scaling, layered on top of the tier ramp above rather
         // than replacing it — see `shift::scale_for_chemists`. Solo
-        // (one chemist) is a mathematical no-op by construction: these three
-        // are tuned around a 30-second advanced batch: roughly 67% useful
+        // (one chemist) is a mathematical no-op by construction. Tuned around a 30-second advanced batch: roughly 67% useful
         // load solo and 77% per player at a four-person table.
         chemist_gap_scale: 0.60,
-        max_active_per_chemist: 1,
-        max_active_chemist_cap: 3,
         // Tightens the pace once the career starts beating antagonists —
         // see `RampDef::defeated_gap_scale`. Gentler than `chemist_gap_scale`:
         // a first win should sharpen things, not double the whole pace.
@@ -212,19 +206,18 @@
     // `no_request_asks_for_more_than_can_be_safely_handed_over`, and clamped
     // at spawn by `orders::deliverable_amount` for anything that slips
     // through anyway.
+    // Engineering's equipment requests (fire suppressant, a heat source, a
+    // charge, coolant, sealant) are no longer authored here: a real fault on
+    // the generator, breaker, coolant manifold, power monitor or Atmos air
+    // handler sends a tech to the counter for what it needs
+    // (`utility_ai::remedies`). Every order should come from something that
+    // happened on the station.
     requests: [
         (
             reagent: "space_cleaner", amounts: [15, 20],
             plea: "Service need cleaner for spill stains and the janitor's mop bucket.",
             specific_plea: "Janitor Malik needs Space Cleaner for the next cleanup round.",
             themes: ["service", "cleaning"], exact: true,
-        ),
-        (
-            reagent: "firefighting_foam",
-            amounts: [12, 18],
-            plea: "Engineering need a non-slip cooling blanket for a live plasma-fire exercise.",
-            specific_plea: "Engineering specifically require Firefighting Foam kept below its 310K synthesis ceiling.",
-            themes: ["engineering", "fire"], minimum_successes: 20, exact: true, minimum_purity: 0.75, patience_scale: 1.5,
         ),
         (
             reagent: "chemical_foam",
@@ -234,32 +227,11 @@
             themes: ["service", "cleaning"], minimum_successes: 25, exact: true, minimum_purity: 0.80, patience_scale: 1.6,
         ),
         (
-            reagent: "metal_foam",
-            amounts: [8, 12],
-            plea: "Engineering need a temporary lightweight barrier to isolate a damaged service conduit.",
-            specific_plea: "Engineering specifically require Metal Foam for a thirty-six-second containment test.",
-            themes: ["engineering", "containment"], minimum_successes: 40, exact: true, minimum_purity: 0.85, patience_scale: 1.8,
-        ),
-        (
-            reagent: "carbon_dioxide",
-            amounts: [12, 18],
-            plea: "Atmospherics need a liquid fire-suppression charge for a fuel-line isolation drill.",
-            specific_plea: "Atmospherics specifically require clean Carbon Dioxide synthesized above 777K.",
-            themes: ["engineering", "fire"], minimum_successes: 45, exact: true, minimum_purity: 0.85, patience_scale: 1.9,
-        ),
-        (
             reagent: "pax",
             amounts: [5, 10],
             plea: "Security medical need a controlled non-sedating pacifier for a hostile-subject response exercise.",
             specific_plea: "Security medical specifically require Pax that can stop hostile pursuit without incapacitating the subject.",
             themes: ["security", "containment"], minimum_successes: 55, exact: true, minimum_purity: 0.90, patience_scale: 2.0,
-        ),
-        (
-            reagent: "pyrosium",
-            amounts: [15, 21],
-            plea: "Engineering need a reusable thermal catalyst for an emergency cold-start test.",
-            specific_plea: "Engineering specifically require Pyrosium for a controlled liquid-Oxygen heating test.",
-            themes: ["engineering", "temperature"], minimum_successes: 20, exact: true, minimum_purity: 0.75, patience_scale: 1.4,
         ),
         (
             reagent: "sonic_powder",
@@ -302,13 +274,6 @@
             plea: "Command authorized a precision breach. They need the strongest compact explosive you can make.",
             specific_plea: "Command authorized a precision breach and specifically require RDX.",
             themes: ["demolition", "breach"], minimum_successes: 45, exact: true, minimum_purity: 0.90, patience_scale: 2.0,
-        ),
-        (
-            reagent: "teslium",
-            amounts: [9, 12],
-            plea: "Engineering need a clean conductive charge for a remote breaker and insulation trial.",
-            specific_plea: "Engineering specifically require Teslium kept dry and below its 474K arc threshold.",
-            themes: ["engineering", "electrical"], minimum_successes: 40, exact: true, minimum_purity: 0.85, patience_scale: 1.8,
         ),
         (
             reagent: "tatp",
@@ -417,14 +382,6 @@
             specific_plea: "This one's crashing. Inaprovaline to hold them steady.",
         ),
         (
-            reagent: "dexalin",
-            themes: ["asphyxiation"],
-            // Overdoses at 20u.
-            amounts: [12, 16, 20],
-            plea: "Hull breach on deck two, we have asphyxiation cases. Anything that helps them breathe.",
-            specific_plea: "Hull breach on deck two, we have asphyxiation cases. Dexalin, by name — we're not taking chances.",
-        ),
-        (
             reagent: "hyronalin",
             themes: ["radiation"],
             // The requester is the one exposed, so they take it at the window.
@@ -449,13 +406,60 @@
             plea: "Atmos are going into the containment bay. Something for it, before they do.",
             specific_plea: "Atmos are going into the containment bay. Potassium iodide, before they do.",
         ),
+
+        // Personal asks: one crew member wanting something for themselves.
+        // Drawn only while no department needs supplying, and optional —
+        // ignoring one costs nothing, botching one costs only that person's
+        // opinion of you. Each takes the dose at the window. They reuse
+        // reagents already in the pool above, so a personal ask is never the
+        // only reason a recipe matters.
         (
-            reagent: "mannitol",
-            themes: ["concussion"],
-            // Overdoses at 15u.
-            amounts: [10, 12, 15],
-            plea: "Took a baton to the head and can't hold a thought. Something should clear it.",
-            specific_plea: "Took a baton to the head and can't hold a thought. Mannitol should clear it — synaptizine makes him worse.",
+            reagent: "mannitol", personal: true, self_dose: true,
+            themes: ["concussion"], amounts: [8, 10], patience_scale: 1.3,
+            plea: "Double shift and my head's pounding. Anything to clear it?",
+            specific_plea: "Double shift and my head's pounding. A little mannitol would clear it.",
+        ),
+        (
+            reagent: "inaprovaline", personal: true, self_dose: true,
+            themes: ["asphyxiation"], amounts: [10, 15], patience_scale: 1.3,
+            plea: "Ran the length of the station when the tram stalled. Still can't get my breath back.",
+            specific_plea: "Ran the length of the station when the tram stalled. Some inaprovaline would help.",
+        ),
+        (
+            reagent: "potassium_iodide", personal: true, self_dose: true,
+            themes: ["radiation"], amounts: [10, 15], patience_scale: 1.3,
+            plea: "Spent all morning working beside the reactor shielding. Something to put my mind at rest?",
+            specific_plea: "Spent all morning beside the reactor shielding. Potassium iodide, to put my mind at rest.",
+        ),
+        (
+            reagent: "helbital", personal: true, self_dose: true,
+            themes: ["trauma"], amounts: [8, 10], patience_scale: 1.3,
+            plea: "Pulled something in my back hauling crates. Anything for the ache?",
+            specific_plea: "Pulled something in my back hauling crates. A bit of helbital for the ache?",
+        ),
+        (
+            reagent: "antihol", personal: true, self_dose: true, exact: true,
+            themes: ["poison"], amounts: [10, 12], minimum_successes: 5, patience_scale: 1.3,
+            plea: "Bit too much at the bar last night. Antihol, if you've got any.",
+            specific_plea: "Bit too much at the bar last night. Antihol, if you've got any.",
+        ),
+        (
+            reagent: "diphenhydramine", personal: true, self_dose: true, exact: true,
+            themes: ["poison"], amounts: [8, 12], minimum_successes: 10, patience_scale: 1.3,
+            plea: "Botany's pollen has my eyes streaming. Diphenhydramine would sort me out.",
+            specific_plea: "Botany's pollen has my eyes streaming. Diphenhydramine would sort me out.",
+        ),
+        (
+            reagent: "oculine", personal: true, self_dose: true, exact: true,
+            themes: ["concussion"], amounts: [8, 10], minimum_successes: 10, patience_scale: 1.3,
+            plea: "Twelve hours on the monitors and my eyes are shot. Any oculine?",
+            specific_plea: "Twelve hours on the monitors and my eyes are shot. Any oculine?",
+        ),
+        (
+            reagent: "modafinil", personal: true, self_dose: true, exact: true,
+            themes: ["concussion"], amounts: [10, 12], minimum_successes: 15, patience_scale: 1.3,
+            plea: "Third shift in a row. Modafinil would keep me upright.",
+            specific_plea: "Third shift in a row. Modafinil would keep me upright.",
         ),
     ],
 )

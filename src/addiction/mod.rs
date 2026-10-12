@@ -434,6 +434,7 @@ fn generate_addict_visits(
                 plea: plea.clone(),
                 patience,
                 waited: 0.0,
+                remedy: None,
             },
             context,
         ),

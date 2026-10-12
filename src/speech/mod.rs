@@ -206,13 +206,16 @@ impl Plugin for SpeechPlugin {
                 // which is what makes that true by construction rather than
                 // by inspection.
                 (announce_speech, spawn_bubbles, despawn_bubbles).chain(),
+                (spawn_reward_popups, expire_reward_popups).chain(),
             )
                 .run_if(in_state(AppState::Playing)),
         )
         .add_systems(
             PostUpdate,
-            place_bubbles
-                .in_set(BubblePlacement)
+            (
+                place_bubbles.in_set(BubblePlacement),
+                place_reward_popups.after(BubblePlacement),
+            )
                 .after(bevy::ui::UiSystems::Layout)
                 .after(bevy::transform::TransformSystems::Propagate)
                 .run_if(in_state(AppState::Playing)),
@@ -499,6 +502,8 @@ pub enum Predicament {
     Patient,
     OnFire,
     Choking,
+    /// Breathing harmful smoke.
+    Coughing,
     /// Hurt enough that Medical would want them, and not in a fight.
     Injured,
     Hallucinating,
@@ -529,7 +534,7 @@ impl Predicament {
     }
 
     #[cfg(test)]
-    pub const ALL: [Predicament; 16] = [
+    pub const ALL: [Predicament; 17] = [
         Self::Attacking,
         Self::Fleeing,
         Self::Hurt,
@@ -537,6 +542,7 @@ impl Predicament {
         Self::Patient,
         Self::OnFire,
         Self::Choking,
+        Self::Coughing,
         Self::Injured,
         Self::Hallucinating,
         Self::Paranoid,
@@ -1607,16 +1613,29 @@ fn track_predicaments(
             Option<&crate::body::Body>,
             Option<&crate::body::Bloodstream>,
             Option<&crate::utility_ai::ControlOwner>,
+            Has<crate::air::Coughing>,
         ),
         // The changeling speaks for itself (see `notice_arrivals`).
         (With<CrewMember>, Without<crate::changeling::Impostor>),
     >,
 ) {
     predicaments.0.clear();
-    for (entity, pursuing, fighting, grounds, body, blood, owner) in &crew {
-        if let Some(state) = predicament_of(pursuing, fighting, grounds, body, blood, owner) {
+    for (entity, pursuing, fighting, grounds, body, blood, owner, coughing) in &crew {
+        let state = predicament_of(pursuing, fighting, grounds, body, blood, owner);
+        if let Some(state) = with_cough(state, coughing) {
             predicaments.0.insert(entity, state);
         }
+    }
+}
+
+/// Smoke in the lungs outranks every calm ailment and nothing urgent.
+fn with_cough(state: Option<Option<Predicament>>, coughing: bool) -> Option<Option<Predicament>> {
+    match state {
+        None if coughing => Some(Some(Predicament::Coughing)),
+        Some(Some(p)) if coughing && !p.urgent() && p != Predicament::Patient => {
+            Some(Some(Predicament::Coughing))
+        }
+        other => other,
     }
 }
 
@@ -2012,6 +2031,128 @@ fn place_bubbles(
             if let Ok(mut color) = texts.get_mut(child) {
                 let base = color.0.with_alpha(1.0);
                 color.0 = base.with_alpha(alpha);
+            }
+        }
+    }
+}
+
+/// What a delivery earned, floating up off the requester's head.
+#[derive(Component)]
+struct RewardFloat {
+    target: Entity,
+    elapsed: f32,
+}
+
+#[derive(Component)]
+struct RewardText;
+
+const REWARD_SECONDS: f32 = 3.0;
+/// How far it rises over its life, in metres above the head.
+const REWARD_RISE: f32 = 0.45;
+
+fn spawn_reward_popups(
+    mut commands: Commands,
+    mut popups: MessageReader<crate::orders::RewardPopup>,
+) {
+    for popup in popups.read() {
+        let (text, color) = if popup.good {
+            (
+                format!("{:+} standing   +{} cr", popup.standing, popup.credits),
+                Color::srgb(1.00, 0.82, 0.36),
+            )
+        } else {
+            (
+                format!("{:+} standing", popup.standing),
+                Color::srgb(0.96, 0.42, 0.38),
+            )
+        };
+        commands.spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                padding: UiRect::axes(px(8), px(4)),
+                border_radius: BorderRadius::all(px(5)),
+                ..default()
+            },
+            Visibility::Hidden,
+            BackgroundColor(Color::srgba(0.05, 0.06, 0.08, 0.80)),
+            GlobalZIndex(31),
+            RewardFloat {
+                target: popup.target,
+                elapsed: 0.0,
+            },
+            crate::until_we_leave_the_lab(),
+            children![(
+                Text::new(text),
+                TextFont::from_font_size(16.0),
+                TextColor(color),
+                RewardText,
+            )],
+        ));
+    }
+}
+
+/// Ages every popup, and takes it away when it has had its say or the person
+/// it was over has left the station.
+fn expire_reward_popups(
+    mut commands: Commands,
+    time: Res<Time>,
+    alive: Query<(), With<Transform>>,
+    mut popups: Query<(Entity, &mut RewardFloat)>,
+) {
+    for (entity, mut popup) in &mut popups {
+        popup.elapsed += time.delta_secs();
+        if popup.elapsed >= REWARD_SECONDS || !alive.contains(popup.target) {
+            commands.entity(entity).despawn();
+        }
+    }
+}
+
+fn place_reward_popups(
+    camera: Query<(&Camera, &GlobalTransform), With<PlayerCamera>>,
+    targets: Query<&Transform>,
+    scale: Option<Res<UiScale>>,
+    players: Query<&crate::interaction::InteractionMode, With<crate::player::LocalPlayer>>,
+    mut popups: Query<(
+        &RewardFloat,
+        &mut Node,
+        &mut Visibility,
+        &Children,
+        &ComputedNode,
+    )>,
+    mut texts: Query<&mut TextColor, With<RewardText>>,
+) {
+    let Ok((camera, camera_transform)) = camera.single() else {
+        return;
+    };
+    let Some(viewport) = camera.logical_viewport_rect() else {
+        return;
+    };
+    let roaming = players.iter().all(|mode| mode.is_roaming());
+    for (popup, mut node, mut visibility, children, measured) in &mut popups {
+        let life = (popup.elapsed / REWARD_SECONDS).clamp(0.0, 1.0);
+        let projected = targets
+            .get(popup.target)
+            .ok()
+            .filter(|_| roaming)
+            .and_then(|target| {
+                let above = HEAD_HEIGHT + 0.35 + REWARD_RISE * life;
+                camera
+                    .world_to_viewport(camera_transform, target.translation + Vec3::Y * above)
+                    .ok()
+            });
+        let Some(at) = projected else {
+            *visibility = Visibility::Hidden;
+            continue;
+        };
+        let anchor = crate::ui::projected::to_ui(at, viewport, scale.as_ref().map_or(1.0, |s| s.0));
+        let extent = measured.size() * measured.inverse_scale_factor();
+        node.left = px(anchor.x - extent.x * 0.5);
+        node.top = px(anchor.y - extent.y);
+        *visibility = Visibility::Visible;
+        let alpha = ((REWARD_SECONDS - popup.elapsed) / FADE_OUT).clamp(0.0, 1.0);
+        for child in children.iter() {
+            if let Ok(mut color) = texts.get_mut(child) {
+                color.0 = color.0.with_alpha(alpha);
             }
         }
     }
@@ -2934,6 +3075,28 @@ fn deliver_remarks(
 mod tests {
     use super::*;
 
+    /// Falsified by a popup outliving the crew member it floats over, who is
+    /// despawned the moment they walk out of the station.
+    #[test]
+    fn a_reward_popup_goes_with_the_person_it_was_over() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_systems(Update, expire_reward_popups);
+        let crew = app.world_mut().spawn(Transform::default()).id();
+        let popup = app
+            .world_mut()
+            .spawn(RewardFloat {
+                target: crew,
+                elapsed: 0.0,
+            })
+            .id();
+        app.update();
+        assert!(app.world().get_entity(popup).is_ok(), "still over them");
+        app.world_mut().despawn(crew);
+        app.update();
+        assert!(app.world().get_entity(popup).is_err());
+    }
+
     fn script() -> SpeechScript {
         ron::from_str(include_str!("../../assets/data/station.speech.ron")).unwrap()
     }
@@ -3216,6 +3379,7 @@ mod tests {
             plea: "Test order".to_string(),
             patience: 60.0,
             waited: 0.0,
+            remedy: None,
         }
     }
 
@@ -4634,6 +4798,21 @@ mod tests {
                 Some(&crate::utility_ai::ControlOwner::MedicalTransport)
             ),
             Some(Some(Predicament::Patient))
+        );
+        assert_eq!(with_cough(None, true), Some(Some(Predicament::Coughing)));
+        assert_eq!(
+            with_cough(Some(Some(Predicament::Drunk)), true),
+            Some(Some(Predicament::Coughing))
+        );
+        assert_eq!(
+            with_cough(Some(Some(Predicament::OnFire)), true),
+            Some(Some(Predicament::OnFire)),
+            "smoke never talks over a fire"
+        );
+        assert_eq!(
+            with_cough(Some(None), true),
+            Some(None),
+            "silent stays silent"
         );
     }
 

@@ -43,7 +43,6 @@ use crate::arc::{ArcOutcome, Campaign, CampaignId};
 use crate::body::{Bloodstream, Body};
 use crate::combat::{CommittedStrike, InterventionGrounds};
 use crate::crew::{CrewDef, CrewRoute, StationResident};
-use crate::hazards::{SmokeCloud, SmokePayload};
 use crate::interaction::{InteractRequested, Interactable};
 use crate::lab::{CrisisSpots, MapReady, Solid};
 use crate::machines::chemist_entity;
@@ -146,8 +145,8 @@ pub struct SpyScript {
     pub lie_low_seconds: f32,
     pub disruption_charges: u32,
     pub disruption_trigger_metres: f32,
+    /// Radius the smoke charge bursts into; the air takes it from there.
     pub disruption_radius: f32,
-    pub disruption_seconds: f32,
     pub strike: StrikeDef,
     pub surrender_damage: f32,
     pub stranded_surrender_seconds: f32,
@@ -1253,17 +1252,15 @@ fn drive_operation(
             // Committed the moment it leaves the hand: spent even if it misses
             // or the game is saved a frame later.
             op.disruption_stock -= 1;
-            commands.spawn((
-                SmokeCloud {
-                    radius: script.disruption_radius,
-                    remaining: script.disruption_seconds,
-                },
-                SmokePayload(Solution::unbounded()),
-                Transform::from_translation(at),
-                Visibility::default(),
-                Replicated,
-                crate::until_we_leave_the_lab(),
-            ));
+            // Smoke with no chemistry in it: something to hide behind.
+            crate::hazards::spawn_smoke(
+                &mut commands,
+                crate::hazards::SmokeKind::Obscurant,
+                script.disruption_radius,
+                Solution::unbounded(),
+                None,
+                at,
+            );
             crate::stagecraft::action(
                 &mut commands,
                 crate::stagecraft::ActionCue {

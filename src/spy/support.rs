@@ -241,6 +241,7 @@ pub(super) fn request_support(
                 plea: def.plea.clone(),
                 patience: def.patience_seconds,
                 waited: 0.0,
+                remedy: None,
             },
             context,
         ),

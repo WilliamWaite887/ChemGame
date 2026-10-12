@@ -292,6 +292,16 @@ impl Bloodstream {
         self.status(StatusKind::Sedated).intensity >= 2.0
     }
 
+    /// Takes a blow to the head: two minutes of concussion that sheds only a
+    /// tenth of a second per second, so it outlasts the shift's next errand.
+    pub fn concuss(&mut self) {
+        self.add_status(StatusKind::Concussed, 120.0, 1.0);
+    }
+
+    pub fn concussed(&self) -> bool {
+        self.status(StatusKind::Concussed).intensity > 0.0
+    }
+
     /// Briefly on the floor from a slip or a jolt. Poses like a collapse but
     /// is deliberately not [`Self::incapacitated`]: nobody calls Medical.
     pub fn knocked_down(&self) -> bool {

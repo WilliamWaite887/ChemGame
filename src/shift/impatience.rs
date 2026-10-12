@@ -408,6 +408,7 @@ mod tests {
             plea: "Still waiting".to_string(),
             patience: 600.0,
             waited: 0.0,
+            remedy: None,
         });
 
         wait(&mut app, GRACE_SECONDS + INTERVAL_SECONDS * 5.0);

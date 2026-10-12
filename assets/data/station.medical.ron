@@ -163,5 +163,39 @@
                 ),
             ],
         ),
+        (
+            // Oxygen damage, mostly: smoke, a leak, a gas. Inaprovaline only
+            // buys headroom and repairs nothing, so it is not a tier.
+            injury: Breathing,
+            route: Injected,
+            tiers: [
+                (
+                    reagent: "dexalin",
+                    amount: 12,
+                    plea: "{patient} can't get a breath in. Anything that helps them breathe.",
+                ),
+                (
+                    reagent: "salbutamol",
+                    amount: 10,
+                    patience_scale: 1.25,
+                    min_severity: 0.45,
+                    minimum_successes: 20,
+                    plea: "{patient} is choking and going blue. Something fast for the airway.",
+                ),
+            ],
+        ),
+        (
+            // `Concussed` with little else wrong: a blast, a reaction's
+            // concussive pulse, or a heavy blow.
+            injury: Concussion,
+            route: Injected,
+            tiers: [
+                (
+                    reagent: "mannitol",
+                    amount: 10,
+                    plea: "{patient} took a knock to the head and can't hold a thought. Something to clear it.",
+                ),
+            ],
+        ),
     ],
 )

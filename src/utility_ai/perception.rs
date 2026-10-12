@@ -349,6 +349,7 @@ pub(super) fn witness_stimuli(
         (Entity, &Transform, &mut NpcMemory, Option<&Bloodstream>),
         With<UtilityAgent>,
     >,
+    smoke: crate::air::SmokeSight,
 ) {
     let events: Vec<Stimulus> = stimuli.read().copied().collect();
     if events.is_empty() {
@@ -395,7 +396,11 @@ pub(super) fn witness_stimuli(
             }
             let sight_range = concealed_sight_range(*hidden, event.strength);
 
-            let (modality, confidence) = if can_see(here, event.at, &areas, &boxes, sight_range) {
+            // Smoke hides what happens behind it, but a hazard (smoke among
+            // them) is seen for what it is.
+            let seen = can_see(here, event.at, &areas, &boxes, sight_range)
+                && (event.kind == StimulusKind::Hazard || !smoke.hides(here, event.at));
+            let (modality, confidence) = if seen {
                 (Modality::Seen, event.strength)
             } else if event.kind.audible()
                 && here.distance_squared(event.at)

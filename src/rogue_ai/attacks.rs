@@ -89,6 +89,7 @@ pub(super) fn watched(
     progress: &AiProgress,
     spots: &CrisisSpots,
     blockers: &[(Vec3, Vec3)],
+    smoke: &crate::air::SmokeSight,
 ) -> bool {
     progress
         .fixtures
@@ -99,6 +100,8 @@ pub(super) fn watched(
         .any(|eye| {
             eye.distance(point) <= CAMERA_METRES
                 && clear_segment(eye, point, blockers.iter().copied())
+                // A camera is as blind in smoke as anyone.
+                && !smoke.hides(point, eye)
         })
 }
 
@@ -113,6 +116,7 @@ pub(super) fn attacks(
     solids: Query<(&Transform, &Solid)>,
     mut radio: ResMut<RadioLog>,
     mut felt: MessageWriter<ToClients<HazardFelt>>,
+    smoke: crate::air::SmokeSight,
 ) {
     let Some(campaign) = campaign else { return };
     let Some(id) = ai_arc(&campaign).map(|arc| arc.id) else {
@@ -143,7 +147,7 @@ pub(super) fn attacks(
         .iter()
         .filter(|(_, body, _)| !body.0.collapsed)
         .map(|(at, _, _)| at.translation)
-        .filter(|point| watched(*point, progress, &spots, &blockers))
+        .filter(|point| watched(*point, progress, &spots, &blockers, &smoke))
         .collect();
     if let Some(point) = seen.first() {
         progress.last_seen = Some(point.to_array());

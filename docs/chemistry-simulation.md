@@ -149,7 +149,13 @@ Run `cargo test -p chem_sim --test material`, the game tests containing `sb`,
 then the workspace suite and clippy. Record actual results below or in the
 tutorial verification ledger when completing a change.
 
-This release does not simulate mixing smoke clouds, coatings on objects,
-atmospheric depletion, spatial heating of nearby containers, pressure,
-permanent death, or gibbing. Tests verify mechanics; player comprehension,
+Smoke is simulated in the station air (`crates/air_sim`, wired in by
+`src/air`): a smoking reaction vents a quarter of its batch, which spreads
+from the source, drifts with supply vents, scrubbers and blasts, is stopped by
+walls and shut doors, and thins as normal air dilutes it. A body inhales in
+proportion to the concentration where it stands. Clouds overlap but do not
+react with each other.
+
+This release does not simulate coatings on objects, atmospheric depletion,
+spatial heating of nearby containers, permanent death, or gibbing. Tests verify mechanics; player comprehension,
 sound quality and tutorial pacing require rendered/manual inspection.

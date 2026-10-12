@@ -2795,6 +2795,71 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
             width: 1.60,
             depth: 0.80,
         },
+        // The rest of the gas store, its transfer pump, the air handler's
+        // plumbing either side of its hub, and service gear by the door.
+        Placement {
+            kind: "eng.gas_canister_rack",
+            origin: "-848 2128 0",
+            angles: "0 -90 0",
+            mount: Mount::Floor,
+            room: ATMOS_UTILITY,
+            width: 1.60,
+            depth: 0.80,
+        },
+        Placement {
+            kind: "eng.gas_canister_rack",
+            origin: "-928 2128 0",
+            angles: "0 -90 0",
+            mount: Mount::Floor,
+            room: ATMOS_UTILITY,
+            width: 1.60,
+            depth: 0.80,
+        },
+        Placement {
+            kind: "eng.pump_assembly",
+            origin: "-1024 2132 0",
+            angles: "0 -90 0",
+            mount: Mount::Floor,
+            room: ATMOS_UTILITY,
+            width: 1.55,
+            depth: 0.90,
+        },
+        Placement {
+            kind: "eng.pipe_manifold",
+            origin: "-605 2330 0",
+            angles: "0 0 0",
+            mount: Mount::Wall,
+            room: ATMOS_UTILITY,
+            width: 1.45,
+            depth: 0.35,
+        },
+        Placement {
+            kind: "eng.pipe_manifold",
+            origin: "-605 2490 0",
+            angles: "0 0 0",
+            mount: Mount::Wall,
+            room: ATMOS_UTILITY,
+            width: 1.45,
+            depth: 0.35,
+        },
+        Placement {
+            kind: "eng.cable_junction",
+            origin: "-1000 2635 0",
+            angles: "0 90 0",
+            mount: Mount::Wall,
+            room: ATMOS_UTILITY,
+            width: 1.20,
+            depth: 0.24,
+        },
+        Placement {
+            kind: "eng.parts_shelf",
+            origin: "-700 2635 0",
+            angles: "0 90 0",
+            mount: Mount::Wall,
+            room: ATMOS_UTILITY,
+            width: 1.55,
+            depth: 0.38,
+        },
         // ------------------------------------------------------------------
         // Bridge, dressed as mission control.
         //
@@ -6542,6 +6607,7 @@ fn utility_spots_are_unique_walkable_and_routable() {
         "engineering.breaker.maintenance",
         "engineering.coolant.manifold",
         "engineering.power.monitor",
+        "engineering.atmos.air_handler",
         "service.kitchen.prep",
         "service.meal.pass",
         "service.table.host",
@@ -6642,6 +6708,8 @@ fn engineering_work_approaches_face_reachable_equipment_and_clear_the_service_ai
         ("engineering.breaker.maintenance", "eng.breaker_panel"),
         ("engineering.coolant.manifold", "eng.pipe_manifold"),
         ("engineering.power.monitor", "eng.power_monitor_console"),
+        // The air handler is the AI's air hub fixture, found by its id.
+        ("engineering.atmos.air_handler", "ai.hub.air"),
     ] {
         let spot = map
             .iter()
@@ -6649,7 +6717,10 @@ fn engineering_work_approaches_face_reachable_equipment_and_clear_the_service_ai
             .unwrap();
         let fixture = map
             .iter()
-            .find(|e| property(e, "kind").as_deref() == Some(kind))
+            .find(|e| {
+                property(e, "kind").as_deref() == Some(kind)
+                    || property(e, "id").as_deref() == Some(kind)
+            })
             .unwrap();
         let at = position(spot);
         let offset = at - position(fixture);

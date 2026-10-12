@@ -200,6 +200,7 @@ fn seed(world: &mut World) -> Option<Fixture> {
             .into(),
         patience: 360.0,
         waited: 0.0,
+        remedy: None,
     };
     world.entity_mut(customer).remove::<Ambient>().insert((
         order,

@@ -320,6 +320,7 @@ pub fn dispatch_scripted_visit(
                 plea: visit.plea,
                 patience,
                 waited: 0.0,
+                remedy: None,
             },
             visit.context,
         ),
@@ -583,7 +584,6 @@ mod tests {
         let rules = ShiftRules {
             gap_seconds: (40.0, 40.0),
             patience_seconds: (100.0, 100.0),
-            max_active: 3,
             stretch_chance: 0.0,
             forecast_boost: 1.0,
         };

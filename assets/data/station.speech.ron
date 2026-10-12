@@ -819,6 +819,14 @@
         (predicament: Choking, tone: Urgent, text: "Something's in my lungs."),
         (predicament: Choking, tone: Urgent, text: "Get me out of here - can't breathe."),
 
+        // ---- Coughing (in harmful smoke) -----------------------------------
+        (predicament: Coughing, tone: Wary, text: "*cough* What is that?"),
+        (predicament: Coughing, tone: Wary, text: "My eyes are streaming."),
+        (predicament: Coughing, tone: Wary, text: "Who's making that smell?"),
+        (predicament: Coughing, tone: Wary, text: "Something in the air - *cough* - bad."),
+        (predicament: Coughing, role: Some("Engineering"), tone: Wary, text: "Scrubbers should be pulling this. *cough*"),
+        (predicament: Coughing, role: Some("Medical"), tone: Wary, text: "Don't breathe this. Out, everyone."),
+
         // ---- Injured (hurt, not fighting) ---------------------------------
         (predicament: Injured, tone: Wary, text: "I need Medical."),
         (predicament: Injured, tone: Wary, text: "Don't mind the blood."),

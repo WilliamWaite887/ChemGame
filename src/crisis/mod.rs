@@ -39,7 +39,7 @@ use serde::Deserialize;
 use crate::antagonist::UnderworldStanding;
 use crate::body::{Bloodstream, Body};
 use crate::chem_data::ChemDb;
-use crate::crew::{spawn_crew_member, CrewDef};
+use crate::crew::{recall_or_spawn_crew_member, AvailableResidents, CrewDef};
 use crate::interaction::Interactable;
 use crate::lab::LabLight;
 use crate::net::is_authority;
@@ -201,6 +201,7 @@ fn schedule_crisis(
     shift: Res<Shift>,
     mut radio: ResMut<RadioLog>,
     mut broadcasts: ResMut<PendingBroadcasts>,
+    mut residents: AvailableResidents,
     active: Query<(), With<CrisisOrder>>,
 ) {
     let (Some(station), Some(script)) = (station, script) else {
@@ -216,14 +217,21 @@ fn schedule_crisis(
             let Some(case) = script.cases.get(case_index) else {
                 return;
             };
-            afflict_victim(
+            if !afflict_victim(
                 &mut commands,
                 &db,
                 &station,
+                &mut residents,
                 case,
                 script.deadline_seconds,
                 &mut radio,
-            );
+            ) {
+                // The one real body is busy elsewhere. Keep the announced case
+                // pending rather than dropping it — a dropped case leaves the
+                // clock idle, and a forced threshold would immediately announce
+                // a brand new one, every frame.
+                schedule.clock.arm(CASUALTY_RETRY_SECONDS, case_index);
+            }
             return;
         }
         threat::Ticked::Idle => {}
@@ -287,36 +295,46 @@ fn schedule_crisis(
     }
 }
 
-/// Spawns the victim, doses them with the case's harmful reagent directly —
-/// bypassing a beaker, the way an injection would — and attaches the
-/// [`CrisisOrder`] the ordinary delivery pipeline grades.
+/// How long to wait before trying again when the chosen casualty's one real
+/// body is busy (already recalled, committed, or down).
+const CASUALTY_RETRY_SECONDS: f32 = 5.0;
+
+/// Recalls the victim (or spawns them if that identity does not exist), doses
+/// them with the case's harmful reagent directly — bypassing a beaker, the way
+/// an injection would — and attaches the [`CrisisOrder`] the ordinary delivery
+/// pipeline grades.
+///
+/// Returns `false` only when the chosen resident exists but is busy, so the
+/// caller can retry the same announced case. A content error also returns
+/// `true`: retrying cannot fix it.
 fn afflict_victim(
     commands: &mut Commands,
     db: &ChemDb,
     station: &StationData,
+    residents: &mut AvailableResidents,
     case: &CrisisCaseDef,
     deadline_seconds: (f32, f32),
     radio: &mut RadioLog,
-) {
+) -> bool {
     // Defensive as well as selection-time: an already-armed countdown can
     // survive a hot-reloaded script. Never let that stale selection create a
     // competing Cargo or Medical body after those departments migrated.
     if !legacy_crisis_owns_role(&case.afflicted_role) {
-        return;
+        return true;
     }
     let Some(harm) = db.reagents.id_of(&case.harm_reagent) else {
         warn!(
             "crisis case names unknown harm reagent '{}'",
             case.harm_reagent
         );
-        return;
+        return true;
     };
     let Some(cure) = db.reagents.id_of(&case.cure_reagent) else {
         warn!(
             "crisis case names unknown cure reagent '{}'",
             case.cure_reagent
         );
-        return;
+        return true;
     };
 
     let candidates: Vec<&CrewDef> = station
@@ -329,22 +347,31 @@ fn afflict_victim(
             "no crew member with role '{}' for a crisis",
             case.afflicted_role
         );
-        return;
+        return true;
+    };
+
+    // The real resident, never a same-name clone. A clone used to start at
+    // the resident's post (so "looks drugged in Security" was true while
+    // Medical said "chem lab waiting area"), and as a non-utility visitor the
+    // drug's own Paranoid/Sedated sent it out of the door and despawned it —
+    // the casualty vanished and the next crisis was announced seconds later.
+    let Some(victim) = recall_or_spawn_crew_member(commands, residents, crew_def, 0.0) else {
+        return false;
     };
 
     let mut rng = rand::rng();
     let deadline = rng.random_range(deadline_seconds.0..=deadline_seconds.1);
 
-    // The affliction itself: an injected dose, computed in plain Rust before
-    // the entity even exists — `Bloodstream::receive` needs no ECS access at
-    // all, so there is no need to spawn first and mutate after. `receive`
-    // alone only ever applies `Contact` damage (the same reason a delivered
-    // medicine does not visibly heal the instant it lands, M12E) — a few
-    // ticks of `metabolise` on top is what turns "dosed" into "already
-    // hurting" by the time anyone sees them, and it means the harm keeps
-    // building for real if the deadline runs out, not just once.
-    let mut body = chem_sim::Vitals::default();
-    let mut blood = chem_sim::Bloodstream::default();
+    // The affliction itself: an injected dose on top of whatever the resident
+    // was already carrying. `receive` alone only ever applies `Contact` damage
+    // (the same reason a delivered medicine does not visibly heal the instant
+    // it lands, M12E) — a few ticks of `metabolise` on top is what turns
+    // "dosed" into "already hurting" by the time anyone sees them, and it
+    // means the harm keeps building for real if the deadline runs out.
+    let (mut body, mut blood) = residents
+        .get(victim)
+        .map(|(_, _, body, blood, ..)| (body.0, blood.0.clone()))
+        .unwrap_or_default();
     let mut dose = Solution::unbounded();
     let _ = dose.add(harm, Units::whole(case.harm_amount as i32));
     blood.receive(&mut dose, Route::Injected, &mut body, &db.0);
@@ -352,7 +379,6 @@ fn afflict_victim(
         chem_sim::metabolise(&mut body, &mut blood, &db.0);
     }
 
-    let victim = spawn_crew_member(commands, crew_def, 0.0);
     commands.entity(victim).insert((
         crate::crew::CrewRoute::arrival_for(crate::lab::DeliveryLane::Medical, 0.0),
         Body(body),
@@ -368,6 +394,7 @@ fn afflict_victim(
             plea: case.plea.clone(),
             patience: deadline,
             waited: 0.0,
+            remedy: None,
         },
         CrisisOrder,
         // Carried on the casualty rather than held in a "current crisis"
@@ -380,15 +407,21 @@ fn afflict_victim(
         Interactable::new(format!("{} — {}", crew_def.name, case.name)),
     ));
 
+    // They start wherever they actually are, so say where they are headed —
+    // "down in the waiting area" was false for the whole walk there.
     radio.push(
         RadioEntry::new(
             crate::radio::RadioChannel::Medical,
-            format!("{} is down in the chem lab waiting area.", crew_def.name),
+            format!(
+                "Sending {} to the chem lab waiting area. Meet them at the counter.",
+                crew_def.name
+            ),
         )
         .speaker("Nurse Okonkwo")
         .negative()
         .urgent(),
     );
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -641,11 +674,13 @@ mod tests {
                 move |mut commands: Commands,
                       db: Res<ChemDb>,
                       station: Res<StationData>,
+                      mut residents: AvailableResidents,
                       mut radio: ResMut<RadioLog>| {
                     afflict_victim(
                         &mut commands,
                         &db,
                         &station,
+                        &mut residents,
                         &cargo_case,
                         (60.0, 90.0),
                         &mut radio,
@@ -670,6 +705,89 @@ mod tests {
             .iter(app.world())
             .next()
             .is_none());
+    }
+
+    /// The playtest bug: a Security crisis cloned the resident officer. The
+    /// clone fled on its own Paranoid status and despawned, so the casualty was
+    /// never findable and the alarm re-fired seconds later.
+    #[test]
+    fn a_crisis_doses_the_real_resident_instead_of_cloning_them() {
+        let crew: Vec<CrewDef> =
+            ron::from_str(include_str!("../../assets/data/station.crew.ron")).unwrap();
+        let officers: Vec<CrewDef> = crew
+            .iter()
+            .filter(|def| def.role == "Security")
+            .cloned()
+            .collect();
+        let config: OrderConfig =
+            ron::from_str(include_str!("../../assets/data/station.orders.ron")).unwrap();
+        let mut app = App::new();
+        app.insert_resource(ChemDb(data()))
+            .insert_resource(StationData {
+                crew: officers.clone(),
+                config,
+            })
+            .init_resource::<RadioLog>();
+        let residents: Vec<Entity> = officers
+            .iter()
+            .map(|def| {
+                app.world_mut()
+                    .spawn((
+                        crate::crew::CrewMember {
+                            name: def.name.clone(),
+                            role: def.role.clone(),
+                        },
+                        crate::crew::StationResident,
+                        crate::crew::Ambient::new(5.0),
+                        Body::default(),
+                        Bloodstream::default(),
+                    ))
+                    .id()
+            })
+            .collect();
+        let case = script()
+            .cases
+            .into_iter()
+            .find(|case| case.afflicted_role == "Security")
+            .unwrap();
+
+        let afflicted = app
+            .world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      db: Res<ChemDb>,
+                      station: Res<StationData>,
+                      mut residents: AvailableResidents,
+                      mut radio: ResMut<RadioLog>| {
+                    afflict_victim(
+                        &mut commands,
+                        &db,
+                        &station,
+                        &mut residents,
+                        &case,
+                        (60.0, 90.0),
+                        &mut radio,
+                    )
+                },
+            )
+            .unwrap();
+
+        assert!(afflicted);
+        assert_eq!(
+            app.world_mut()
+                .query::<&crate::crew::CrewMember>()
+                .iter(app.world())
+                .count(),
+            residents.len(),
+            "no same-name clone may be spawned"
+        );
+        let (victim, body) = app
+            .world_mut()
+            .query_filtered::<(Entity, &Body), With<CrisisOrder>>()
+            .single(app.world())
+            .unwrap();
+        assert!(residents.contains(&victim));
+        assert!(body.0.is_hurt());
     }
 
     /// Just enough world to drive `schedule_crisis` and `afflict_victim`: no

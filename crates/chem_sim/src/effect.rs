@@ -113,6 +113,9 @@ pub enum StatusKind {
     /// unlike sedation this is never a casualty, so it stays out of
     /// `Bloodstream::incapacitated` and Medical is never called for it.
     KnockedDown,
+    /// A blow to the head. Wears off very slowly on its own and makes Medical
+    /// want to see you; mannitol and neurine are what clear it.
+    Concussed,
 }
 
 impl StatusKind {
@@ -121,12 +124,12 @@ impl StatusKind {
     /// The network compatibility fingerprint includes this literal. Keep it
     /// in the same append-only order as [`Self::ALL`] so a status addition or
     /// reorder cannot silently connect peers that disagree about enum tags.
-    pub const NETWORK_SCHEMA: &'static str = "Sluggish|Hastened|Blurred|Unsteady|Drunk|Irradiated|Stabilized|Sedated|Euphoric|Hallucinating|Paranoid|Analgesic|Burning|Chilled|RadiationShield|Choking|Mutating|Focused|Happiness|Sadness|Obscured|Muted|Pacified|KnockedDown";
+    pub const NETWORK_SCHEMA: &'static str = "Sluggish|Hastened|Blurred|Unsteady|Drunk|Irradiated|Stabilized|Sedated|Euphoric|Hallucinating|Paranoid|Analgesic|Burning|Chilled|RadiationShield|Choking|Mutating|Focused|Happiness|Sadness|Obscured|Muted|Pacified|KnockedDown|Concussed";
 
     /// Stable iteration order for audits, replication registration and UI.
     /// New variants are appended so existing binary enum discriminants remain
     /// stable for old statuses.
-    pub const ALL: [StatusKind; 24] = [
+    pub const ALL: [StatusKind; 25] = [
         StatusKind::Sluggish,
         StatusKind::Hastened,
         StatusKind::Blurred,
@@ -151,6 +154,7 @@ impl StatusKind {
         StatusKind::Muted,
         StatusKind::Pacified,
         StatusKind::KnockedDown,
+        StatusKind::Concussed,
     ];
 
     /// Damage this status deals per metabolism tick at the given intensity.
@@ -191,6 +195,7 @@ impl StatusKind {
             StatusKind::Burning => 0.6,
             StatusKind::Chilled => 0.7,
             StatusKind::Mutating => 0.5,
+            StatusKind::Concussed => 0.1,
             _ => 1.0,
         }
     }
@@ -221,6 +226,7 @@ impl StatusKind {
             StatusKind::Muted => "Muted",
             StatusKind::Pacified => "Pacified",
             StatusKind::KnockedDown => "Knocked down",
+            StatusKind::Concussed => "Concussed",
         }
     }
 
@@ -232,7 +238,7 @@ impl StatusKind {
         match self {
             StatusKind::Sluggish => (1.0 - 0.20 * intensity).max(0.35),
             StatusKind::Hastened => (1.0 + 0.20 * intensity).min(1.65),
-            StatusKind::Unsteady => (1.0 - 0.05 * intensity).max(0.75),
+            StatusKind::Unsteady | StatusKind::Concussed => (1.0 - 0.05 * intensity).max(0.75),
             StatusKind::Drunk => (1.0 - 0.08 * intensity).max(0.65),
             StatusKind::Sedated => (1.0 - 0.30 * intensity).max(0.0),
             StatusKind::Paranoid => (1.0 + 0.08 * intensity).min(1.35),
@@ -324,6 +330,7 @@ impl StatusKind {
                 | StatusKind::Muted
                 | StatusKind::Pacified
                 | StatusKind::KnockedDown
+                | StatusKind::Concussed
         )
     }
 }

@@ -19,6 +19,7 @@ pub(super) fn order(db: &ChemDb) -> Order {
         plea: "A patient needs treatment for burns.".into(),
         patience: 180.0,
         waited: 0.0,
+        remedy: None,
     }
 }
 pub(super) fn chemical(db: &ChemDb, key: &str) -> Container {

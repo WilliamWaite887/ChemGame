@@ -352,6 +352,7 @@ fn status_color(kind: StatusKind) -> Color {
         StatusKind::Muted => Color::srgb(0.72, 0.78, 0.82),
         StatusKind::Pacified => Color::srgb(0.58, 0.78, 0.72),
         StatusKind::KnockedDown => Color::srgb(0.86, 0.86, 0.90),
+        StatusKind::Concussed => Color::srgb(0.80, 0.74, 0.52),
     }
 }
 

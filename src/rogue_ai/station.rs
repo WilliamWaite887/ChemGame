@@ -210,10 +210,9 @@ pub(super) fn tick(
         left: script.requests.patience_seconds,
         odd: drifting,
     };
-    radio.push(ops_line(
-        &script,
-        posted_line(&script, &request, db.as_deref()),
-    ));
+    // Urgent: the top banner, not the feed. A request lost in routine
+    // traffic is one the chemists never knew they missed.
+    radio.push(ops_line(&script, posted_line(&script, &request, db.as_deref())).urgent());
     station.request = Some(request);
 }
 
