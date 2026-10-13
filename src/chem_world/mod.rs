@@ -515,7 +515,8 @@ fn initialize_puddle_profile(
                     | WorldEffect::Aura { .. }
                     | WorldEffect::Glow { .. }
                     | WorldEffect::Electrify { .. }
-                    | WorldEffect::Sticky { .. } => {}
+                    | WorldEffect::Sticky { .. }
+                    | WorldEffect::Nourish { .. } => {}
                 }
             }
         }

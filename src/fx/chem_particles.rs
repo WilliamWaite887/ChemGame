@@ -567,7 +567,8 @@ fn ground_traits(solution: &Solution, db: &ChemDb) -> GroundTraits {
                 | WorldEffect::Aura { .. }
                 | WorldEffect::Glow { .. }
                 | WorldEffect::Electrify { .. }
-                | WorldEffect::Sticky { .. } => {}
+                | WorldEffect::Sticky { .. }
+                | WorldEffect::Nourish { .. } => {}
             }
         }
     }

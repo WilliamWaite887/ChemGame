@@ -274,19 +274,29 @@ impl DepartmentData<'_, '_> {
             .plots
             .iter()
             .map(|plot| {
-                let crop = self.produce.as_deref().map_or_else(
-                    || "Crop".to_string(),
-                    |catalog| catalog.get(plot.produce).name.clone(),
-                );
-                let reading = match plot.state {
-                    BotanyPlotState::Dry => "dry, needs water",
-                    BotanyPlotState::Growing => "growing",
-                    BotanyPlotState::Stressed => "stressed",
-                    BotanyPlotState::Ripe => "ripe for harvest",
-                    BotanyPlotState::Harvested => "harvested, resting",
-                    BotanyPlotState::Quarantined => "QUARANTINED",
+                let kind = self
+                    .produce
+                    .as_deref()
+                    .and_then(|catalog| catalog.iter().find(|kind| kind.id == plot.crop));
+                let crop = kind.map_or("Crop", |kind| kind.name.as_str());
+                let mut reading = match plot.state {
+                    BotanyPlotState::Growing => {
+                        format!("growing {:.0}%", plot.growth * 100.0)
+                    }
+                    BotanyPlotState::Ripe => "ripe for harvest".into(),
+                    BotanyPlotState::Harvested => "harvested, awaiting processing".into(),
+                    BotanyPlotState::Fallow => "resting".into(),
+                    BotanyPlotState::Quarantined => "QUARANTINED".into(),
                 };
-                let hazard = if plot.hazardous {
+                if plot.state == BotanyPlotState::Growing {
+                    if plot.dry() {
+                        reading.push_str(", dry");
+                    }
+                    if plot.starved() {
+                        reading.push_str(", starved");
+                    }
+                }
+                let hazard = if kind.is_some_and(|kind| kind.hazardous) {
                     " (handle with care)"
                 } else {
                     ""

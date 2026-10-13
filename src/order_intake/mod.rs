@@ -43,7 +43,9 @@ pub enum RequestSource {
     BentGuard,
     Security,
     MedicalCase,
-    /// A tech after a wash for a fouled scrubber filter.
+    /// A worker sent for a remedy: an Engineering tech for a fault or a
+    /// fouled scrubber filter, or a botanist for a troubled bed. Named for
+    /// its first user; saves store the variant index, so it is not renamed.
     Engineering,
     /// Someone wanting something for themselves (`RequestDef::personal`).
     /// Last on purpose: saves store the variant index.

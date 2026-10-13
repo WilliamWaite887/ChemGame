@@ -63,11 +63,8 @@ pub struct BotanistScript {
     /// can never double-book them.
     pub name: String,
     pub role: String,
-    /// Uniform tint and visit cadence, read by the spawner when this thread
-    /// gains one. Parsed now so the authored data is validated from the start.
-    #[allow(dead_code)]
+    /// Uniform tint and visit cadence, read by the spawner.
     pub color: [f32; 3],
-    #[allow(dead_code)]
     pub gap_multiplier: (f32, f32),
     pub visits: Vec<BotanistVisitDef>,
     /// Standing cost to Botany each time an ask goes unanswered.
@@ -418,19 +415,6 @@ fn handle_botanist_resolution(
         if order.name != script.name {
             continue;
         }
-        // Both terminal states are terminal *here* too, not only in the
-        // spawner. The spawner stops asking at `supplied || closed`
-        // (see `generate_botanist_visit`), but this handler used to keep
-        // grading anything that arrived under his name afterwards — so a
-        // resolution landing after the branch closed charged another refusal,
-        // cost Botany standing again, and aired another withheld line for an
-        // ask that had already been answered. `OrderResolved` has several
-        // emitters (expiry, window delivery, counter handover) in different
-        // systems, so "the last one already arrived" is not something this
-        // reader can assume.
-        //
-        // `supplied` is handled below rather than here: that path still has a
-        // receipt to reconcile.
         // Both terminal states are terminal *here* too, not only in the
         // spawner. The spawner stops asking at `supplied || closed`
         // (see `generate_botanist_visit`), but this handler used to keep

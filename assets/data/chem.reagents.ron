@@ -582,7 +582,7 @@
             Harm(Toxin, 0.5),
             Status(kind: Choking, seconds: 5.0, intensity: 1.5),
         ],
-        world_effects: [Aura(status: Choking, radius: 1.8, intensity: 0.4)],
+        world_effects: [Aura(status: Choking, radius: 1.8, intensity: 0.4), Nourish(strength: 1.0)],
     ),
     (
         id: "sodium_chloride",
@@ -940,7 +940,7 @@
     // ---- Dangerous chemistry backbone ----------------------------------
     (id: "corn_oil", material: (fuel: Some((product: "ash", activation_temp: 500.0, rate: Some(4.0), energy: 2.0))), name: "Corn Oil", color: (0.86, 0.72, 0.24), from_produce: true, world_effects: [Slippery(seconds: 24.0), Flammable(intensity: 0.8, seconds: 20.0)]),
     (id: "ash", material: (residue: true), name: "Ash", color: (0.28, 0.28, 0.28), ph: 10.5, treats: Some("A basic industrial precursor left by extreme heat."), categories: [Precursors], intentionally_inert: true),
-    (id: "saltpetre", name: "Saltpetre", color: (0.90, 0.90, 0.84), treats: Some("An oxidizing precursor used in propellants."), categories: [Precursors], intentionally_inert: true),
+    (id: "saltpetre", name: "Saltpetre", color: (0.90, 0.90, 0.84), treats: Some("An oxidizing precursor used in propellants, and a clean fertiliser."), categories: [Precursors], world_effects: [Nourish(strength: 1.0)]),
     (
         id: "multiver", name: "Multiver", color: (0.42, 0.78, 0.62), ph: 9.0,
         overdose: Some(20), treats: Some("A powerful purge that trades a little breath for rapid detoxification."),

@@ -560,12 +560,17 @@ fn service_profile(name: &str) -> Option<NpcJobProfile> {
         ],
         _ => return None,
     };
+    // Core staff also judge what the player leaves at the department's intake.
+    let assess = (tier == super::jobs::NarrativeTier::Core)
+        .then_some(super::aid::assessment_capability(JobDomain::Service));
     Some(NpcJobProfile::new(
         JobDomain::Service,
         tier,
         capabilities
             .iter()
-            .map(|capability| JobCapability::new(*capability)),
+            .copied()
+            .chain(assess)
+            .map(JobCapability::new),
     ))
 }
 
@@ -787,12 +792,19 @@ fn publish_service_tickets(
     }
 }
 
-fn solution_from_produce(kind: &crate::produce::ProduceKind) -> chem_sim::Solution {
-    let mut solution = chem_sim::Solution::new(kind.total_yield());
+/// The crop's own chemistry, plus whatever its bed's soil put into it.
+fn solution_from_produce(
+    kind: &crate::produce::ProduceKind,
+    contaminant: &chem_sim::Solution,
+) -> chem_sim::Solution {
+    let mut solution = chem_sim::Solution::new(kind.total_yield() + contaminant.total_volume());
     for (reagent, amount) in &kind.yields {
         let overflow = solution.add(*reagent, *amount);
         debug_assert!(overflow.is_zero(), "produce yield capacity was precomputed");
     }
+    let _ = contaminant
+        .clone()
+        .transfer_to(&mut solution, contaminant.total_volume());
     solution
 }
 
@@ -876,7 +888,7 @@ fn apply_service_job_results(
                 state.next_lot_id = state.next_lot_id.saturating_add(1);
                 state.pantry.push_back(ServiceIngredientLot {
                     id: lot_id,
-                    solution: solution_from_produce(produce_kind),
+                    solution: solution_from_produce(produce_kind, &provenance.contaminant),
                     provenance: MealIngredientProvenance {
                         source_entity: source,
                         produce: item.0,
@@ -1283,6 +1295,7 @@ mod tests {
                 super::super::BotanyProduceProvenance {
                     source_plot: format!("test.plot.{}", produce.0),
                     hazardous,
+                    contaminant: chem_sim::Solution::unbounded(),
                 },
                 Transform::from_translation(position),
             ))
@@ -1312,6 +1325,12 @@ mod tests {
         assert!(amari.can_do(&JobCapability::new(HOST_CAPABILITY)));
         assert!(navarro.can_do(&JobCapability::new(INTAKE_CAPABILITY)));
         assert!(mensah.can_do(&JobCapability::new(SERVE_CAPABILITY)));
+        // The roster listing the capability is not enough: the profile is what
+        // the aid ticket is matched against.
+        let assess =
+            JobCapability::new(super::super::aid::assessment_capability(JobDomain::Service));
+        assert!(dubois.can_do(&assess) && amari.can_do(&assess));
+        assert!(!navarro.can_do(&assess));
     }
 
     #[test]
@@ -1810,6 +1829,29 @@ mod tests {
             at.distance(meal_at.with_y(crate::crew::BODY_OFFSET)) <= 1.0,
             "the diner ate from {at:?} without reaching the meal at {meal_at:?}"
         );
+    }
+
+    /// Whatever the bed put into the crop goes into the pot with it, and the
+    /// pot is what the diner eats (see the test below for that half).
+    #[test]
+    fn a_contaminated_ingredient_carries_into_the_meal() {
+        let data = chemistry();
+        let config: crate::produce::ProduceConfig =
+            ron::from_str(include_str!("../../assets/data/station.produce.ron")).unwrap();
+        let catalog = crate::produce::ProduceCatalog::from_config(&config, &data.reagents);
+        let corn = catalog.get(ProduceId(3));
+        let amanitin = data.reagent("amanitin");
+        let mut contaminant = chem_sim::Solution::unbounded();
+        let _ = contaminant.add(amanitin, chem_sim::Units::whole(4));
+
+        let meal = solution_from_produce(corn, &contaminant);
+        assert_eq!(meal.volume_of(amanitin), chem_sim::Units::whole(4));
+        assert_eq!(
+            meal.total_volume(),
+            corn.total_yield() + chem_sim::Units::whole(4)
+        );
+        let clean = solution_from_produce(corn, &chem_sim::Solution::unbounded());
+        assert_eq!(clean.volume_of(amanitin), chem_sim::Units::ZERO);
     }
 
     #[test]

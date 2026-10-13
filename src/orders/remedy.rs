@@ -28,6 +28,13 @@ pub enum Remedy {
     /// A patient, and what their body actually needs. Appended last: orders
     /// are postcard-saved.
     Treat(Need),
+    /// A bed crawling with pests: anything that poisons them. Botany's three
+    /// are appended after `Treat` for the same reason.
+    Pesticide,
+    /// A bed gone to rot and mould: the organic filter wash, sterilizine.
+    Sterilant,
+    /// Botany's nutrient tank has run dry: a fertiliser.
+    Fertiliser,
 }
 
 /// What a casualty's body needs treated, read off the body itself (see
@@ -119,6 +126,16 @@ impl Remedy {
             Remedy::Charge => has(|e| matches!(e, WorldEffect::Electrify { .. })),
             Remedy::Coolant => has(|e| matches!(e, WorldEffect::Chill { .. })),
             Remedy::Sealant => has(|e| matches!(e, WorldEffect::ExpandFoam { solid: true, .. })),
+            // Whatever poisons a body poisons a beetle: a toxin, or anything
+            // filed as a poison, whose harm may come late (amanitin).
+            Remedy::Pesticide => {
+                reagent.categories.contains(&Category::Poisons)
+                    || reagent.effects.iter().any(|effect| {
+                        matches!(effect, ReagentEffect::Harm(DamageKind::Toxin, amount) if amount.is_positive())
+                    })
+            }
+            Remedy::Sterilant => Residue::Organic.washed_by(reagent),
+            Remedy::Fertiliser => has(|e| matches!(e, WorldEffect::Nourish { .. })),
             Remedy::Treat(_) => unreachable!("handled above"),
         }
     }
@@ -133,6 +150,9 @@ impl Remedy {
             Remedy::Coolant => "for a cooling loop that is boiling dry".into(),
             Remedy::Sealant => "to close a split line".into(),
             Remedy::Treat(need) => format!("to treat {}", need.label()),
+            Remedy::Pesticide => "for a bed crawling with pests".into(),
+            Remedy::Sterilant => "for a bed gone to rot".into(),
+            Remedy::Fertiliser => "for an empty nutrient tank".into(),
         }
     }
 
@@ -160,6 +180,9 @@ impl Remedy {
             Remedy::Treat(Need::Poisoning) => "dylovene",
             Remedy::Treat(Need::Breathing) => "dexalin",
             Remedy::Treat(Need::Concussion) => "mannitol",
+            Remedy::Pesticide => "sulfur",
+            Remedy::Sterilant => "sterilizine",
+            Remedy::Fertiliser => "ammonia",
         }
     }
 }
@@ -225,6 +248,19 @@ mod tests {
             "it has to set solid"
         );
         assert!(!fixes(Remedy::Sealant, "firefighting_foam"));
+        assert!(fixes(Remedy::Pesticide, "sulfur"));
+        assert!(fixes(Remedy::Pesticide, "amanitin"), "any poison will do");
+        assert!(!fixes(Remedy::Pesticide, "water"));
+        assert!(!fixes(Remedy::Pesticide, "dylovene"), "medicine never");
+        assert!(fixes(Remedy::Sterilant, "sterilizine"));
+        assert!(
+            !fixes(Remedy::Sterilant, "space_cleaner"),
+            "too weak for rot"
+        );
+        assert!(fixes(Remedy::Fertiliser, "ammonia"));
+        assert!(fixes(Remedy::Fertiliser, "saltpetre"));
+        assert!(!fixes(Remedy::Fertiliser, "sulfur"));
+        assert!(!fixes(Remedy::Fertiliser, "water"));
     }
 
     #[test]
@@ -236,6 +272,9 @@ mod tests {
             Remedy::Charge,
             Remedy::Coolant,
             Remedy::Sealant,
+            Remedy::Pesticide,
+            Remedy::Sterilant,
+            Remedy::Fertiliser,
         ]
         .into_iter()
         .chain(Residue::ALL.into_iter().map(Remedy::Wash))

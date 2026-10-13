@@ -535,6 +535,9 @@ pub enum WorldEffect {
     Electrify { intensity: f32 },
     /// Drags at the feet of whoever wades through it.
     Sticky { strength: f32 },
+    /// Feeds whatever is growing in it: a fertiliser. Only Botany's beds
+    /// read it, through the nutrient tank.
+    Nourish { strength: f32 },
 }
 
 impl WorldEffect {
@@ -558,7 +561,7 @@ impl WorldEffect {
             }
             | WorldEffect::Glow { radius, intensity } => radius.min(intensity),
             WorldEffect::Electrify { intensity } => intensity,
-            WorldEffect::Sticky { strength } => strength,
+            WorldEffect::Sticky { strength } | WorldEffect::Nourish { strength } => strength,
         }
     }
 
@@ -571,6 +574,7 @@ impl WorldEffect {
                     | WorldEffect::Extinguish { .. }
                     | WorldEffect::ExpandFoam { solid: false, .. }
                     | WorldEffect::Glow { .. }
+                    | WorldEffect::Nourish { .. }
             ),
         }
     }

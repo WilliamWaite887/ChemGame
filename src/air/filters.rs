@@ -403,6 +403,7 @@ fn ask_for_washes(
             &mut intake,
             &mut residents,
             &techs,
+            "Engineering",
             order,
             format!("{REQUEST}{}", scrubber.id),
             "filter wash",

@@ -54,9 +54,11 @@ pub use aid::{
     AidBatch, AidBatchId, AidError, AidIntakes, AidProvenance, AidRecord, AidRefusal, AidState,
     PublicAidStatus, StockLevel, StockReading,
 };
+#[cfg(test)]
+pub(crate) use botany::BEDS;
 pub use botany::{
     BotanyJobCompleted, BotanyPlot, BotanyPlotState, BotanyProduceProvenance, BotanyWorkState,
-    BOTANY_SECOND_CORE,
+    BOTANY_SECOND_CORE, CROP_REQUEST_YIELD, MAX_CROP_REQUESTS,
 };
 pub use capacity::{work_capacity, work_risk};
 pub use cargo_pilot::{

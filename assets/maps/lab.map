@@ -3950,31 +3950,43 @@
 "capacity" "1"
 }
 // Botany production affordances. These are worker positions in the carved
-// aisles, not the decoration origins inside the grow beds. Inspection,
-// irrigation, tending, harvest processing, and shelf placement therefore all
-// use the same routable utility contract as Cargo and Medical.
+// aisles, not the decoration origins inside the grow beds. Each bed is a real
+// plot (see `utility_ai::botany::BEDS`): its spot stands in the aisle beside
+// one `bot.grow_plot`, and the spot id is the plot id.
 {
 "classname" "utility_spot"
-"origin" "-800 400 0"
-"id" "botany.plot.inspect"
+"origin" "-760 400 0"
+"id" "botany.bed.1"
 "capacity" "1"
 }
 {
 "classname" "utility_spot"
-"origin" "-800 -200 0"
-"id" "botany.irrigation"
+"origin" "-920 400 0"
+"id" "botany.bed.2"
 "capacity" "1"
 }
 {
 "classname" "utility_spot"
-"origin" "-800 -420 0"
-"id" "botany.plot.tend"
+"origin" "-760 -400 0"
+"id" "botany.bed.3"
 "capacity" "1"
 }
 {
 "classname" "utility_spot"
-"origin" "-1460 100 0"
-"id" "botany.harvest.process"
+"origin" "-920 -400 0"
+"id" "botany.bed.4"
+"capacity" "1"
+}
+{
+"classname" "utility_spot"
+"origin" "-1460 480 0"
+"id" "botany.bed.5"
+"capacity" "1"
+}
+{
+"classname" "utility_spot"
+"origin" "-1460 320 0"
+"id" "botany.bed.6"
 "capacity" "1"
 }
 {
@@ -4728,15 +4740,17 @@
 "id" "bridge.briefing"
 "capacity" "2"
 }
-// crew_post: Service work posts. Verified against "Service" brush 1
-// (X -1560..-600, Y 945..1548) — the department_spot itself sits only 60
-// units off the east wall, so Ivy's post is offset south instead of east.
+// Botanist Ivy works in Botany, beside the harvest bench. Her role is still
+// Service for the radio and the roster, so without this post her idle
+// fallback walked her back to the Service floor.
 {
 "classname" "crew_post"
-"origin" "-700 1300 0"
+"origin" "-1240 100 0"
 "occupant" "Botanist Ivy"
 "kind" "work"
 }
+// crew_post: Service work posts. Verified against "Service" brush 1
+// (X -1560..-600, Y 945..1548).
 {
 "classname" "crew_post"
 "origin" "-740 1400 0"

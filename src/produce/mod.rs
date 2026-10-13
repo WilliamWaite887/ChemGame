@@ -24,7 +24,7 @@ use rand::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::chem_data::ChemDb;
-use crate::crew::{spawn_crew_member, CrewMember, CrewPhase, CrewRoute};
+use crate::crew::{CrewMember, CrewPhase, CrewRoute};
 use crate::lab::{DeliveryLane, DeliveryStations, COUNTER_TOP};
 use crate::net::is_authority;
 use crate::orders::StationData;
@@ -130,6 +130,12 @@ pub struct ProduceKind {
     pub name: String,
     pub color: [f32; 3],
     pub yields: Vec<(ReagentId, Units)>,
+    /// Whether any of what it grinds to is a poison. Read off the chemistry,
+    /// so a new toxic crop needs no flag of its own. Service never cooks one.
+    pub hazardous: bool,
+    /// Whether Botany can grow it: it grinds to plant fibre. A venom sac or
+    /// a geode comes in by crate, not out of a bed.
+    pub plantable: bool,
 }
 
 impl ProduceKind {
@@ -187,11 +193,8 @@ impl ProduceCatalog {
             .kinds
             .iter()
             .enumerate()
-            .map(|(index, def)| ProduceKind {
-                id: ProduceId(index as u32),
-                name: def.name.clone(),
-                color: def.color,
-                yields: def
+            .map(|(index, def)| {
+                let yields: Vec<(ReagentId, Units)> = def
                     .yields
                     .iter()
                     .filter_map(|(key, amount)| match reagents.id_of(key) {
@@ -201,7 +204,23 @@ impl ProduceCatalog {
                             None
                         }
                     })
-                    .collect(),
+                    .collect();
+                let fibre = reagents.id_of("plant_fibre");
+                let plantable = yields.iter().any(|(id, _)| Some(*id) == fibre);
+                let hazardous = yields.iter().any(|(id, _)| {
+                    reagents
+                        .get(*id)
+                        .categories
+                        .contains(&chem_sim::Category::Poisons)
+                });
+                ProduceKind {
+                    id: ProduceId(index as u32),
+                    name: def.name.clone(),
+                    color: def.color,
+                    yields,
+                    hazardous,
+                    plantable,
+                }
             })
             .collect();
 
@@ -380,7 +399,7 @@ fn dress_produce(
 
 /// A courier walking in with an armful of produce.
 #[derive(Component)]
-struct ProduceDelivery {
+pub(crate) struct ProduceDelivery {
     items: Vec<ProduceId>,
 }
 
@@ -432,12 +451,14 @@ pub fn courier_present(
 /// mechanics a scheduled haul used to drive off its own timer, now driven by
 /// a purchase instead.
 ///
-/// Returns whether it actually spawned: a name not found on the roster is a
-/// content bug, but the caller must still be able to tell, since standing
-/// has typically already been spent by the time this runs and a silent
-/// failure would eat it for nothing delivered.
+/// Ivy also lives in Botany, so the resident walks over when she can, and a
+/// second Ivy is spawned only when the station has none.
+///
+/// Returns whether anyone is bringing it: a name not found on the roster, or
+/// a resident who is down or busy, and the caller refunds the purchase.
 pub fn spawn_named_delivery(
     commands: &mut Commands,
+    residents: &mut crate::crew::AvailableResidents,
     station: &StationData,
     name: &str,
     items: Vec<ProduceId>,
@@ -449,7 +470,10 @@ pub fn spawn_named_delivery(
         warn!("no crew member named '{name}' to deliver produce");
         return false;
     };
-    let courier = spawn_crew_member(commands, def, -1.1);
+    let Some(courier) = crate::crew::recall_or_spawn_crew_member(commands, residents, def, -1.1)
+    else {
+        return false;
+    };
     commands.entity(courier).insert(ProduceDelivery { items });
     true
 }

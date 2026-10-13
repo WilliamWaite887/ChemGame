@@ -7,6 +7,8 @@
 //! lifecycle confirms the exact ticket owner completed it.
 
 use bevy::prelude::*;
+use chem_sim::{Solution, Units};
+use serde::{Deserialize, Serialize};
 
 use super::department::{control_for_resident, DepartmentRoster};
 use super::jobs::{
@@ -19,9 +21,13 @@ use super::{
     IncidentLedger, Normalized, ProblemPermitDecision, ProblemStabilitySnapshot, ReservationKey,
     UtilityActionId, UtilityActionResolved, UtilityAgent, UtilityBucket,
 };
-use crate::containers::HeldBy;
+use crate::chem_data::ChemDb;
+use crate::containers::{HeldBy, Stored};
 use crate::crew::{Ambient, CrewMember, StationResident};
-use crate::produce::{ProduceCatalog, ProduceId};
+use crate::lab::MachineSpotId;
+use crate::orders::{DeliveryReceipt, Department, Order, Remedy};
+use crate::produce::{Produce, ProduceCatalog, ProduceId};
+use crate::radio::{channel_for, RadioEntry, RadioLog};
 
 pub const BOTANY_SECOND_CORE: &str = "Agronomist Vale";
 pub const BOTANY_SUPPORT: [&str; 2] = crate::crew::fluff::BOTANY_SUPPORT_NAMES;
@@ -49,27 +55,78 @@ pub(super) const BOTANY_ROSTER: DepartmentRoster = DepartmentRoster {
     capabilities: &BOTANY_CAPABILITIES,
 };
 
-const INSPECTION_SPOT: &str = "botany.plot.inspect";
-const IRRIGATION_SPOT: &str = "botany.irrigation";
-const TENDING_SPOT: &str = "botany.plot.tend";
-const HARVEST_SPOT: &str = "botany.harvest.process";
+/// The six real beds. Each id is a floor `utility_spot` in the aisle beside
+/// one `bot.grow_plot` in `lab.map`, which is where a worker stands to work
+/// it, and each grows this crop (an index into `station.produce.ron`) for
+/// Service.
+pub(crate) const BEDS: [(&str, ProduceId); 6] = [
+    ("botany.bed.1", ProduceId(0)),  // ambrosia
+    ("botany.bed.2", ProduceId(3)),  // corn
+    ("botany.bed.3", ProduceId(1)),  // aloe
+    ("botany.bed.4", ProduceId(8)),  // coffee cherries
+    ("botany.bed.5", ProduceId(10)), // fermentation culture
+    ("botany.bed.6", ProduceId(2)),  // poppy
+];
 const OUTPUT_SHELF_SPOT: &str = "botany.output.shelf";
-const BOTANY_SPOTS: [&str; 5] = [
-    INSPECTION_SPOT,
-    IRRIGATION_SPOT,
-    TENDING_SPOT,
-    HARVEST_SPOT,
+const BOTANY_SPOTS: [&str; 7] = [
+    BEDS[0].0,
+    BEDS[1].0,
+    BEDS[2].0,
+    BEDS[3].0,
+    BEDS[4].0,
+    BEDS[5].0,
     OUTPUT_SHELF_SPOT,
 ];
 
-/// How long a processed plot rests before it is replanted.
+/// How long a processed bed rests before it is replanted.
 ///
-/// Long enough that a plot visibly lies fallow rather than the greenhouse
-/// reading as a conveyor belt, short enough that four plots keep the department
+/// Long enough that a bed visibly lies fallow rather than the greenhouse
+/// reading as a conveyor belt, short enough that six beds keep the department
 /// — and Service downstream of it — in continuous work.
 const REGROW_SECONDS: f32 = 90.0;
+/// The beds change in steps, not every frame, so the saved state (and
+/// `progress.ron`) changes at most this often.
+const STEP_SECONDS: f32 = 10.0;
+// ponytail: first-guess drift rates, tune them from the ailog after a playtest.
+/// A watered bed dries out in four minutes.
+const WATER_PER_SECOND: f32 = 1.0 / 240.0;
+/// A fed bed's nutrients last ten minutes of growing.
+const NUTRIENT_PER_SECOND: f32 = 1.0 / 600.0;
+/// A watered, fed crop ripens in five minutes.
+const GROWTH_PER_SECOND: f32 = 1.0 / 300.0;
+/// Below this a bed is watered, or fed.
+const TOP_UP_BELOW: f32 = 0.35;
+/// What one feed takes from the nutrient tank, which is Botany's supply level.
+pub(super) const FEED_DRAW: f32 = 0.05;
+/// What a unit of fertiliser puts back: ten units refill as much as one
+/// ordinary department order used to.
+const TANK_PER_UNIT: f32 = 0.04;
+/// Chance per step that a bed picks up pests or blight.
+const OUTBREAK_CHANCE: f64 = 1.0 / 360.0;
+/// A dry or starved bed, or a crop left sitting ripe, is this much likelier to.
+const STRESSED_OUTBREAK_SCALE: f64 = 5.0;
+/// At most this many beds in trouble at once.
+const MAX_OUTBREAKS: usize = 2;
+/// How fast an outbreak spreads: from nothing to a lost crop in ten minutes.
+const TROUBLE_PER_SECOND: f32 = 1.0 / 600.0;
+/// From here a worker can see it, and the crop stops growing. What is left,
+/// six minutes, is longer than a botanist waits at the counter.
+const TROUBLE_NOTICED: f32 = 0.4;
+/// Request names that settle a bed: `botany:<bed id>`, or the tank.
+const REQUEST: &str = "botany:";
+const TANK: &str = "tank";
+/// Most of a bed's leftover chemistry one harvest carries out of the soil.
+const RESIDUE_PER_HARVEST: i32 = 10;
+/// Crops Chemistry may have asked for at once, waiting or growing. Six beds
+/// less this many always grow for Service.
+pub const MAX_CROP_REQUESTS: usize = 2;
+/// What a bed grown for Chemistry puts in the locker when it is harvested.
+pub const CROP_REQUEST_YIELD: usize = 3;
 const MAX_PHYSICAL_OUTPUT: usize = 4;
 const OUTPUT_SHELF_RADIUS_SQUARED: f32 = 1.0;
+/// How many of the shared locker's slots Botany may fill with produce, so a
+/// busy greenhouse never crowds the player out of their own storage.
+const BOTANY_LOCKER_SHARE: usize = 6;
 const BOTANY_TOXIC_EXPOSURE: &str = "botany.processing.toxic_exposure";
 const BOTANY_PROBLEM_POLICY: DepartmentProblemPolicy = DepartmentProblemPolicy {
     domain: JobDomain::Botany,
@@ -80,98 +137,225 @@ const BOTANY_PROBLEM_POLICY: DepartmentProblemPolicy = DepartmentProblemPolicy {
     window_cap: 3,
 };
 
-/// The lifecycle states that can create Botany work. These are deliberately
-/// world facts instead of animation phases in `CurrentAction`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Where a bed is in its crop's life. Water and nutrients are levels on the
+/// bed, not states: a dry bed is still growing, just not getting anywhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BotanyPlotState {
-    Dry,
     Growing,
-    Stressed,
     Ripe,
     Harvested,
+    /// Spent, and resting before it is replanted.
+    Fallow,
     Quarantined,
 }
 
-/// One stable authored crop plot. `produce` is the same interned identity used
-/// by the grinder, inventory, replication, and save system.
-#[derive(Clone, Debug, PartialEq)]
+/// One real bed. `crop` is the same interned identity used by the grinder,
+/// inventory, replication, and save system.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BotanyPlot {
     pub id: String,
+    pub crop: ProduceId,
     pub state: BotanyPlotState,
-    pub produce: ProduceId,
-    pub hazardous: bool,
+    /// 0 when planted, ripe at 1.
+    pub growth: f32,
+    pub water: f32,
+    pub nutrient: f32,
+    /// Seconds a fallow bed has left before it is replanted.
+    pub rest: f32,
     pub harvests_completed: u32,
-    /// Seconds of rest left before a processed plot is replanted, or `None`
-    /// when the plot is already in the working cycle.
-    ///
-    /// A plot that has just given up its crop should look spent for a while —
-    /// this is what stops the department reading as a conveyor belt — but it
-    /// must eventually come back, which the old one-harvest cap never did.
-    pub regrow_in: Option<f32>,
+    /// How far a pest outbreak has got, 0 (none) to 1 (the crop is lost).
+    #[serde(default)]
+    pub pests: f32,
+    /// The same, for rot and mould.
+    #[serde(default)]
+    pub blight: f32,
+    /// What the bed waits on from Chemistry, once a worker has looked at it
+    /// and seen what is wrong.
+    #[serde(default)]
+    pub awaiting: Option<Remedy>,
+    /// Chemistry left in the soil: whatever came with a treatment and was not
+    /// spent on the trouble, and whatever the tank fed it. Each harvest for
+    /// Service carries some of it into the kitchen.
+    #[serde(default = "Solution::unbounded")]
+    pub residue: Solution,
+    /// Planted because Chemistry asked: the harvest goes to the locker, and
+    /// the bed goes back to its own crop afterwards.
+    #[serde(default)]
+    pub for_chemistry: bool,
+}
+
+impl BotanyPlot {
+    fn planted(id: &str, crop: ProduceId, growth: f32, water: f32, nutrient: f32) -> Self {
+        Self {
+            id: id.into(),
+            crop,
+            state: BotanyPlotState::Growing,
+            growth,
+            water,
+            nutrient,
+            rest: 0.0,
+            harvests_completed: 0,
+            pests: 0.0,
+            blight: 0.0,
+            awaiting: None,
+            residue: Solution::unbounded(),
+            for_chemistry: false,
+        }
+    }
+
+    /// The worse of pests and blight.
+    pub fn trouble(&self) -> f32 {
+        self.pests.max(self.blight)
+    }
+
+    /// What would put it right, if anything is wrong with it.
+    fn remedy_needed(&self) -> Option<Remedy> {
+        if self.pests > 0.0 && self.pests >= self.blight {
+            Some(Remedy::Pesticide)
+        } else if self.blight > 0.0 {
+            Some(Remedy::Sterilant)
+        } else {
+            None
+        }
+    }
+
+    /// What one harvest carries out of the soil.
+    fn harvest_residue(&mut self) -> Solution {
+        self.residue.split(Units::whole(RESIDUE_PER_HARVEST))
+    }
+
+    fn go_fallow(&mut self) {
+        self.state = BotanyPlotState::Fallow;
+        self.rest = REGROW_SECONDS;
+        self.growth = 0.0;
+        self.pests = 0.0;
+        self.blight = 0.0;
+        self.awaiting = None;
+    }
+
+    pub fn dry(&self) -> bool {
+        self.water < TOP_UP_BELOW
+    }
+
+    pub fn starved(&self) -> bool {
+        self.nutrient < TOP_UP_BELOW
+    }
+
+    /// Advances the bed by `dt` seconds. A crop grows only while it has both
+    /// water and nutrients and nothing visibly eating it; a fallow bed counts
+    /// down its rest, then replants. Returns true if an outbreak has just
+    /// taken the crop.
+    fn step(&mut self, dt: f32) -> bool {
+        if self.state != BotanyPlotState::Fallow && self.trouble() > 0.0 {
+            for trouble in [&mut self.pests, &mut self.blight] {
+                if *trouble > 0.0 {
+                    *trouble = (*trouble + TROUBLE_PER_SECOND * dt).min(1.0);
+                }
+            }
+            if self.trouble() >= 1.0 {
+                self.go_fallow();
+                return true;
+            }
+        }
+        match self.state {
+            BotanyPlotState::Growing => {
+                let thriving =
+                    self.water > 0.0 && self.nutrient > 0.0 && self.trouble() < TROUBLE_NOTICED;
+                self.water = (self.water - WATER_PER_SECOND * dt).max(0.0);
+                if thriving {
+                    self.nutrient = (self.nutrient - NUTRIENT_PER_SECOND * dt).max(0.0);
+                    self.growth = (self.growth + GROWTH_PER_SECOND * dt).min(1.0);
+                    if self.growth >= 1.0 {
+                        self.state = BotanyPlotState::Ripe;
+                    }
+                }
+            }
+            BotanyPlotState::Fallow => {
+                self.rest -= dt;
+                if self.rest <= 0.0 {
+                    self.rest = 0.0;
+                    self.growth = 0.0;
+                    self.state = BotanyPlotState::Growing;
+                }
+            }
+            BotanyPlotState::Ripe | BotanyPlotState::Harvested | BotanyPlotState::Quarantined => {}
+        }
+        false
+    }
+
+    /// Whether the bed is open to an outbreak, and how exposed it is.
+    fn exposure(&self) -> Option<bool> {
+        if self.trouble() > 0.0 {
+            return None;
+        }
+        match self.state {
+            BotanyPlotState::Growing => Some(self.dry() || self.starved()),
+            // A crop left standing ripe starts to rot.
+            BotanyPlotState::Ripe | BotanyPlotState::Harvested => Some(true),
+            BotanyPlotState::Fallow | BotanyPlotState::Quarantined => None,
+        }
+    }
+}
+
+/// Whether a bed picks up pests or blight this step, given whether it is
+/// stressed and a uniform roll in `0..1`.
+fn outbreak(stressed: bool, roll: f64) -> bool {
+    let scale = if stressed {
+        STRESSED_OUTBREAK_SCALE
+    } else {
+        1.0
+    };
+    roll < OUTBREAK_CHANCE * scale
 }
 
 /// A running Botany shift.
 ///
-/// Was bounded to one harvest per plot, which measured as thirteen completions
-/// with the last at 25.5 seconds — and took Service down with it, since Service
-/// is entirely downstream of Botany produce. A plot now *rests* after a harvest
-/// instead of retiring: `regrow_in` counts it back to `Dry` and the cycle runs
-/// again.
-///
-/// Unbounded harvests are safe because the entity count was never bounded by
-/// the harvest cap in the first place. `MAX_PHYSICAL_OUTPUT` and the shelf
-/// occupancy gate in `publish_botany_tickets` already refuse to publish a
-/// `ProcessHarvest` while the shelf is full, so backpressure comes from the
-/// shelf — a world fact the player can see and empty — rather than from a
-/// counter that silently ends the department's day.
-#[derive(Resource, Clone, Debug, PartialEq)]
+/// Backpressure comes from the shelf and the locker — world facts the player
+/// can see and empty — rather than from a counter that silently ends the
+/// department's day: `publish_botany_tickets` refuses to publish a
+/// `ProcessHarvest` while neither has room.
+#[derive(Resource, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BotanyWorkState {
     pub plots: Vec<BotanyPlot>,
     pub completed_batches: u32,
+    /// What came into the nutrient tank with the fertiliser and is not
+    /// fertiliser. Every feed carries its share into the bed it feeds.
+    #[serde(default = "Solution::unbounded")]
+    pub tank_residue: Solution,
+    /// Crops Chemistry has paid for, oldest first, waiting for a bed to come
+    /// free. See [`Self::request_crop`].
+    #[serde(default)]
+    pub requests: Vec<ProduceId>,
 }
 
 impl Default for BotanyWorkState {
+    /// Staggered, so the beds do not all want the same thing at once.
     fn default() -> Self {
+        let growth = [0.9, 0.6, 0.3, 0.75, 0.45, 0.15];
+        let water = [0.8, 0.5, 1.0, 0.3, 0.9, 0.6];
+        let nutrient = [0.9, 0.7, 0.5, 1.0, 0.4, 0.8];
         Self {
-            plots: vec![
-                BotanyPlot {
-                    id: "botany.plot.greenhouse.alpha".into(),
-                    state: BotanyPlotState::Dry,
-                    produce: ProduceId(0),
-                    hazardous: false,
-                    harvests_completed: 0,
-                    regrow_in: None,
-                },
-                BotanyPlot {
-                    id: "botany.plot.greenhouse.beta".into(),
-                    state: BotanyPlotState::Growing,
-                    produce: ProduceId(3),
-                    hazardous: false,
-                    harvests_completed: 0,
-                    regrow_in: None,
-                },
-                BotanyPlot {
-                    id: "botany.plot.workroom.toxin".into(),
-                    state: BotanyPlotState::Ripe,
-                    // Destroying Angel in station.produce.ron. Its physical
-                    // Produce identity carries real amanitin into the grinder.
-                    produce: ProduceId(12),
-                    hazardous: true,
-                    harvests_completed: 0,
-                    regrow_in: None,
-                },
-                BotanyPlot {
-                    id: "botany.plot.nursery.aloe".into(),
-                    state: BotanyPlotState::Stressed,
-                    produce: ProduceId(1),
-                    hazardous: false,
-                    harvests_completed: 0,
-                    regrow_in: None,
-                },
-            ],
+            plots: BEDS
+                .iter()
+                .enumerate()
+                .map(|(index, (id, crop))| {
+                    BotanyPlot::planted(id, *crop, growth[index], water[index], nutrient[index])
+                })
+                .collect(),
             completed_batches: 0,
+            tank_residue: Solution::unbounded(),
+            requests: Vec::new(),
         }
     }
+}
+
+/// Something a bed did on its own that the station hears about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BedEvent {
+    /// An outbreak took the crop.
+    Lost(usize),
+    /// Replanted with a crop Chemistry asked for.
+    Planted(usize),
 }
 
 impl BotanyWorkState {
@@ -183,31 +367,116 @@ impl BotanyWorkState {
         self.plots.iter_mut().find(|plot| plot.id == id)
     }
 
+    /// Takes a saved shift's beds, matched by id, so a bed added or removed
+    /// since the save keeps its fresh default instead of breaking the load.
+    pub fn restore(&mut self, saved: &BotanyWorkState) {
+        for plot in &mut self.plots {
+            if let Some(saved) = saved.plot(&plot.id) {
+                *plot = saved.clone();
+            }
+        }
+        self.completed_batches = saved.completed_batches;
+        self.tank_residue = saved.tank_residue.clone();
+        self.requests = saved.requests.clone();
+    }
+
+    /// Whether Botany can take another crop for Chemistry.
+    pub fn can_take_request(&self) -> bool {
+        self.requests.len() + self.plots.iter().filter(|plot| plot.for_chemistry).count()
+            < MAX_CROP_REQUESTS
+    }
+
+    /// Queues `crop` for the next bed that comes free. False, and nothing
+    /// queued, if Botany already has as many as it will take.
+    pub fn request_crop(&mut self, crop: ProduceId) -> bool {
+        if !self.can_take_request() {
+            return false;
+        }
+        self.requests.push(crop);
+        true
+    }
+
+    /// Feeds a bed its share of whatever else is in the tank, at `level`
+    /// before this feed is drawn.
+    fn feed_from_tank(&mut self, plot_index: usize, level: f32) {
+        let share = self.tank_residue.total_volume().as_f64() * f64::from(FEED_DRAW)
+            / f64::from(level.max(FEED_DRAW));
+        let mut carried = self.tank_residue.split(Units::from_f64(share));
+        let soil = &mut self.plots[plot_index].residue;
+        let _ = carried.transfer_to(soil, carried.total_volume());
+    }
+
+    /// Advances every bed by `dt`, drawing `roll` (uniform in `0..1`) for
+    /// outbreaks. A bed that comes out of rest takes the oldest crop
+    /// Chemistry asked for, or goes back to its own.
+    fn step(&mut self, dt: f32, roll: &mut impl FnMut() -> f64) -> Vec<BedEvent> {
+        let mut troubled = self
+            .plots
+            .iter()
+            .filter(|plot| plot.trouble() > 0.0)
+            .count();
+        let mut events = Vec::new();
+        for (index, plot) in self.plots.iter_mut().enumerate() {
+            let resting = plot.state == BotanyPlotState::Fallow;
+            if let Some(stressed) = plot.exposure() {
+                if troubled < MAX_OUTBREAKS && outbreak(stressed, roll()) {
+                    troubled += 1;
+                    // Rot takes a standing crop; pests prefer it growing.
+                    let rot = plot.state != BotanyPlotState::Growing || roll() < 1.0 / 3.0;
+                    *(if rot {
+                        &mut plot.blight
+                    } else {
+                        &mut plot.pests
+                    }) = f32::EPSILON;
+                }
+            }
+            if plot.step(dt) {
+                events.push(BedEvent::Lost(index));
+            }
+            if resting && plot.state == BotanyPlotState::Growing {
+                plot.for_chemistry = !self.requests.is_empty();
+                plot.crop = if plot.for_chemistry {
+                    events.push(BedEvent::Planted(index));
+                    self.requests.remove(0)
+                } else {
+                    BEDS.iter()
+                        .find(|(id, _)| *id == plot.id)
+                        .map_or(plot.crop, |(_, crop)| *crop)
+                };
+            }
+        }
+        events
+    }
+
+    /// The most pressing thing this bed needs done, if anything.
     fn work_for(&self, plot: &BotanyPlot) -> Option<BotanyJobKind> {
-        if plot.state == BotanyPlotState::Quarantined {
-            return Some(BotanyJobKind::CleanQuarantine);
+        BotanyJobKind::ALL
+            .into_iter()
+            .find(|kind| Self::needs(plot, *kind))
+    }
+
+    /// Whether this bed needs this work. Checked again when the work is
+    /// finished, since the bed has kept growing meanwhile.
+    fn needs(plot: &BotanyPlot, kind: BotanyJobKind) -> bool {
+        match kind {
+            BotanyJobKind::CleanQuarantine => plot.state == BotanyPlotState::Quarantined,
+            BotanyJobKind::ProcessHarvest => plot.state == BotanyPlotState::Harvested,
+            BotanyJobKind::HarvestPlot => plot.state == BotanyPlotState::Ripe,
+            BotanyJobKind::InspectPlot => {
+                plot.state != BotanyPlotState::Fallow
+                    && plot.state != BotanyPlotState::Quarantined
+                    && plot.trouble() >= TROUBLE_NOTICED
+                    && plot.awaiting.is_none()
+            }
+            BotanyJobKind::IrrigatePlot => plot.state == BotanyPlotState::Growing && plot.dry(),
+            BotanyJobKind::FeedPlot => plot.state == BotanyPlotState::Growing && plot.starved(),
         }
-        // Resting, not retired. This used to be a hard harvest cap, which meant
-        // a plot that had given its crop was finished for the shift and Botany
-        // simply ran out of work — and Service, which is entirely downstream of
-        // Botany produce, ran out with it.
-        if plot.regrow_in.is_some() {
-            return None;
-        }
-        Some(match plot.state {
-            BotanyPlotState::Dry => BotanyJobKind::IrrigatePlot,
-            BotanyPlotState::Growing => BotanyJobKind::InspectPlot,
-            BotanyPlotState::Stressed => BotanyJobKind::TendPlot,
-            BotanyPlotState::Ripe => BotanyJobKind::HarvestPlot,
-            BotanyPlotState::Harvested => BotanyJobKind::ProcessHarvest,
-            BotanyPlotState::Quarantined => unreachable!("handled above"),
-        })
     }
 
     fn can_complete(&self, plot_index: usize, kind: BotanyJobKind) -> bool {
         self.plots
             .get(plot_index)
-            .is_some_and(|plot| self.work_for(plot).is_some_and(|current| current == kind))
+            .is_some_and(|plot| Self::needs(plot, kind))
     }
 
     fn complete(&mut self, plot_index: usize, kind: BotanyJobKind) -> bool {
@@ -215,19 +484,20 @@ impl BotanyWorkState {
             return false;
         }
         let plot = &mut self.plots[plot_index];
-        plot.state = match kind {
-            BotanyJobKind::IrrigatePlot | BotanyJobKind::TendPlot => BotanyPlotState::Growing,
-            BotanyJobKind::InspectPlot => BotanyPlotState::Ripe,
-            BotanyJobKind::HarvestPlot => BotanyPlotState::Harvested,
+        match kind {
+            BotanyJobKind::IrrigatePlot => plot.water = 1.0,
+            BotanyJobKind::FeedPlot => plot.nutrient = 1.0,
+            BotanyJobKind::HarvestPlot => plot.state = BotanyPlotState::Harvested,
+            // Seeing what is wrong is what sends someone to Chemistry.
+            BotanyJobKind::InspectPlot => plot.awaiting = plot.remedy_needed(),
             BotanyJobKind::ProcessHarvest => {
                 plot.harvests_completed = plot.harvests_completed.saturating_add(1);
                 self.completed_batches = self.completed_batches.saturating_add(1);
-                // Spent, and replanted after a rest rather than retired.
-                plot.regrow_in = Some(REGROW_SECONDS);
-                BotanyPlotState::Dry
+                plot.go_fallow();
+                plot.for_chemistry = false;
             }
-            BotanyJobKind::CleanQuarantine => BotanyPlotState::Dry,
-        };
+            BotanyJobKind::CleanQuarantine => plot.go_fallow(),
+        }
         true
     }
 }
@@ -235,37 +505,41 @@ impl BotanyWorkState {
 /// Provenance retained on the actual output item for later Service, Chemistry,
 /// investigation, and save integration. It is authority-only because merely
 /// inspecting replicated components must not reveal hidden crop hazards.
-#[derive(Component, Clone, Debug, PartialEq, Eq)]
+#[derive(Component, Clone, Debug, PartialEq)]
 pub struct BotanyProduceProvenance {
     pub source_plot: String,
     pub hazardous: bool,
+    /// What the bed's soil put into it besides the crop's own chemistry:
+    /// leftover pesticide, a tainted fertiliser. Service cooks it in.
+    pub contaminant: Solution,
 }
 
+/// In priority order: `work_for` takes the first a bed needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BotanyJobKind {
+    CleanQuarantine,
+    ProcessHarvest,
+    HarvestPlot,
     InspectPlot,
     IrrigatePlot,
-    TendPlot,
-    HarvestPlot,
-    ProcessHarvest,
-    CleanQuarantine,
+    FeedPlot,
 }
 
 impl BotanyJobKind {
     const ALL: [Self; 6] = [
+        Self::CleanQuarantine,
+        Self::ProcessHarvest,
+        Self::HarvestPlot,
         Self::InspectPlot,
         Self::IrrigatePlot,
-        Self::TendPlot,
-        Self::HarvestPlot,
-        Self::ProcessHarvest,
-        Self::CleanQuarantine,
+        Self::FeedPlot,
     ];
 
     fn id(self) -> &'static str {
         match self {
             Self::InspectPlot => "botany.inspect",
             Self::IrrigatePlot => "botany.irrigate",
-            Self::TendPlot => "botany.tend",
+            Self::FeedPlot => "botany.feed",
             Self::HarvestPlot => "botany.harvest",
             Self::ProcessHarvest => "botany.process",
             Self::CleanQuarantine => "botany.clean_quarantine",
@@ -280,19 +554,18 @@ impl BotanyJobKind {
         match self {
             Self::InspectPlot => INSPECT_CAPABILITY,
             Self::IrrigatePlot => IRRIGATE_CAPABILITY,
-            Self::TendPlot | Self::CleanQuarantine => TEND_CAPABILITY,
+            Self::FeedPlot | Self::CleanQuarantine => TEND_CAPABILITY,
             Self::HarvestPlot => HARVEST_CAPABILITY,
             Self::ProcessHarvest => PROCESS_CAPABILITY,
         }
     }
 
-    fn spot(self) -> &'static str {
+    /// Where the worker stands: at the bed itself, except to put the
+    /// processed harvest out.
+    fn spot(self, plot: &BotanyPlot) -> &str {
         match self {
-            Self::InspectPlot => INSPECTION_SPOT,
-            Self::IrrigatePlot => IRRIGATION_SPOT,
-            Self::TendPlot | Self::CleanQuarantine => TENDING_SPOT,
-            Self::HarvestPlot => HARVEST_SPOT,
             Self::ProcessHarvest => OUTPUT_SHELF_SPOT,
+            _ => &plot.id,
         }
     }
 
@@ -301,9 +574,9 @@ impl BotanyJobKind {
             Self::ProcessHarvest => 1.0,
             Self::HarvestPlot => 0.99,
             Self::CleanQuarantine => 0.98,
-            Self::TendPlot => 0.97,
+            Self::InspectPlot => 0.975,
+            Self::FeedPlot => 0.97,
             Self::IrrigatePlot => 0.95,
-            Self::InspectPlot => 0.93,
         }
     }
 
@@ -311,7 +584,7 @@ impl BotanyJobKind {
         match self {
             Self::InspectPlot => 4.0,
             Self::IrrigatePlot => 5.0,
-            Self::TendPlot => 6.0,
+            Self::FeedPlot => 6.0,
             Self::HarvestPlot => 6.5,
             Self::ProcessHarvest => 7.0,
             Self::CleanQuarantine => 7.5,
@@ -337,6 +610,8 @@ pub struct BotanyJobCompleted {
     pub kind: String,
     pub risk: Normalized,
     pub output: Option<Entity>,
+    /// Whether the crop worked was a poisonous one.
+    pub hazardous: bool,
 }
 
 impl DepartmentProblemDirector {
@@ -345,9 +620,14 @@ impl DepartmentProblemDirector {
     }
 }
 
+#[derive(Resource, Default)]
+struct BotanyAsks(super::remedies::Asks);
+
 pub(super) fn register(app: &mut App) {
     app.init_resource::<BotanyWorkState>()
+        .init_resource::<BotanyAsks>()
         .add_message::<BotanyJobCompleted>()
+        .add_message::<DeliveryReceipt>()
         .add_systems(
             OnEnter(crate::AppState::Playing),
             reset_botany_production
@@ -363,9 +643,17 @@ pub(super) fn register(app: &mut App) {
         )
         .add_systems(
             Update,
-            (tick_botany_regrowth, publish_botany_tickets)
+            (tick_botany_beds, publish_botany_tickets)
                 .chain()
                 .in_set(super::UtilityAiSet::BuildContext)
+                .run_if(crate::net::is_authority)
+                .run_if(in_state(crate::AppState::Playing))
+                .run_if(crate::session::career_session),
+        )
+        .add_systems(
+            Update,
+            (ask_for_botany_remedies, receive_botany_remedies)
+                .chain()
                 .run_if(crate::net::is_authority)
                 .run_if(in_state(crate::AppState::Playing))
                 .run_if(crate::session::career_session),
@@ -382,6 +670,7 @@ pub(super) fn register(app: &mut App) {
         );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reset_botany_production(
     mut commands: Commands,
     mut state: ResMut<BotanyWorkState>,
@@ -389,12 +678,14 @@ fn reset_botany_production(
     mut board: ResMut<JobBoard>,
     mut reservations: ResMut<super::ReservationBook>,
     mut incidents: ResMut<IncidentLedger>,
+    mut asks: ResMut<BotanyAsks>,
     outputs: Query<Entity, With<BotanyProduceProvenance>>,
 ) {
     BOTANY_ROSTER
         .validate()
         .expect("the Botany utility roster must be valid");
     *state = BotanyWorkState::default();
+    *asks = BotanyAsks::default();
     problems.reset_domain(BOTANY_PROBLEM_POLICY);
     board.remove_domain(JobDomain::Botany);
     incidents.remove_domain(JobDomain::Botany);
@@ -416,16 +707,27 @@ fn botany_profile(name: &str) -> Option<NpcJobProfile> {
             HARVEST_CAPABILITY,
             PROCESS_CAPABILITY,
         ],
-        "Grower Chen" => &[INSPECT_CAPABILITY, TEND_CAPABILITY, HARVEST_CAPABILITY],
+        // Six beds dry out every few minutes; one waterer is not enough.
+        "Grower Chen" => &[
+            INSPECT_CAPABILITY,
+            IRRIGATE_CAPABILITY,
+            TEND_CAPABILITY,
+            HARVEST_CAPABILITY,
+        ],
         "Technician Mbatha" => &[IRRIGATE_CAPABILITY, TEND_CAPABILITY, PROCESS_CAPABILITY],
         _ => return None,
     };
+    // Core staff also judge what the player leaves at the department's intake.
+    let assess = (tier == NarrativeTier::Core)
+        .then_some(super::aid::assessment_capability(JobDomain::Botany));
     Some(NpcJobProfile::new(
         JobDomain::Botany,
         tier,
         capabilities
             .iter()
-            .map(|capability| JobCapability::new(*capability)),
+            .copied()
+            .chain(assess)
+            .map(JobCapability::new),
     ))
 }
 
@@ -487,53 +789,345 @@ fn output_shelf_count(
         .count()
 }
 
-/// Counts resting plots back into the working cycle.
+/// Where a processed harvest goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Destination {
+    /// Botany's output shelf, which Service takes its ingredients from.
+    Shelf,
+    /// The locker in Shared Storage, for Chemistry.
+    Locker,
+}
+
+/// Picks where a harvest goes, or `None` to hold it until there is room.
 ///
-/// Follows `cargo_pilot::tick_cargo_arrivals`, including the subtract-then-take
-/// shape rather than assigning a fresh interval, so the cadence does not drift
-/// with frame time.
-fn tick_botany_regrowth(time: Res<Time>, mut state: ResMut<BotanyWorkState>) {
-    let delta = time.delta_secs();
-    for plot in &mut state.plots {
-        let Some(remaining) = plot.regrow_in.as_mut() else {
-            continue;
-        };
-        *remaining -= delta;
-        if *remaining <= 0.0 {
-            plot.regrow_in = None;
+/// A crop meant for Chemistry (today: anything Service won't cook) goes to the
+/// locker or waits. Anything else goes on the shelf, and a full shelf means
+/// Service's pantry is full too, so the surplus goes to Chemistry. That used to
+/// be a deadlock: Destroying Angel sat on the shelf forever, Service never took
+/// it, and four of them stopped Botany and Service with it.
+fn destination(to_chemistry: bool, shelf_free: bool, locker_free: bool) -> Option<Destination> {
+    if to_chemistry {
+        return locker_free.then_some(Destination::Locker);
+    }
+    if shelf_free {
+        Some(Destination::Shelf)
+    } else {
+        locker_free.then_some(Destination::Locker)
+    }
+}
+
+type LockerQuery<'w, 's> = Query<'w, 's, (Entity, &'static MachineSpotId, &'static Transform)>;
+type StoredQuery<'w, 's> = Query<'w, 's, (&'static Stored, Has<Produce>)>;
+
+/// The shared locker, where it stands, and how many more items Botany may put
+/// in it, if any. `pending` is produce already dropped this frame, not yet
+/// spawned.
+fn locker_with_room(
+    lockers: &LockerQuery,
+    stored: &StoredQuery,
+    pending: usize,
+) -> Option<(Entity, Vec3, usize)> {
+    let (locker, _, transform) = lockers
+        .iter()
+        .find(|(_, id, _)| id.0 == super::aid::SHARED_LOCKER_ID)?;
+    let (mut items, mut produce) = (pending, pending);
+    for (inside, is_produce) in stored {
+        if inside.0 == locker {
+            items += 1;
+            produce += usize::from(is_produce);
+        }
+    }
+    let free = crate::machines::LOCKER_CAPACITY
+        .saturating_sub(items)
+        .min(BOTANY_LOCKER_SHARE.saturating_sub(produce));
+    (free > 0).then_some((locker, transform.translation, free))
+}
+
+/// Grows, dries, and starves the beds, in [`STEP_SECONDS`] steps.
+///
+/// Touches the resource only when a step lands, so the save (which is
+/// rewritten whenever it changes) is not rewritten every frame.
+fn tick_botany_beds(
+    time: Res<Time>,
+    mut since: Local<f32>,
+    mut state: ResMut<BotanyWorkState>,
+    catalog: Option<Res<ProduceCatalog>>,
+    mut radio: Option<ResMut<RadioLog>>,
+) {
+    use rand::prelude::*;
+    *since += time.delta_secs();
+    let mut rng = rand::rng();
+    while *since >= STEP_SECONDS {
+        *since -= STEP_SECONDS;
+        for event in state.step(STEP_SECONDS, &mut || rng.random()) {
+            let Some(radio) = radio.as_deref_mut() else {
+                continue;
+            };
+            let (BedEvent::Lost(index) | BedEvent::Planted(index)) = event;
+            let plot = &state.plots[index];
+            let (crop, bed) = (crop_name(catalog.as_deref(), plot.crop), bed_name(&plot.id));
+            let entry = match event {
+                BedEvent::Lost(_) => RadioEntry::new(
+                    channel_for("Botany"),
+                    format!("We lost the {crop} in {bed}. Whatever was in it got there first."),
+                )
+                .negative(),
+                BedEvent::Planted(_) => RadioEntry::new(
+                    channel_for("Botany"),
+                    format!("Planted {crop} in {bed} for Chemistry. It'll be a few minutes."),
+                )
+                .positive(),
+            };
+            radio.push(entry.speaker("Botany Desk"));
         }
     }
 }
 
+/// "bed 3", for `botany.bed.3`.
+fn bed_name(id: &str) -> String {
+    format!("bed {}", id.rsplit('.').next().unwrap_or(id))
+}
+
+fn crop_name(catalog: Option<&ProduceCatalog>, crop: ProduceId) -> String {
+    catalog
+        .and_then(|catalog| catalog.iter().find(|kind| kind.id == crop))
+        .map_or_else(|| "crop".into(), |kind| kind.name.to_lowercase())
+}
+
+/// What the botanist sees, never the fix.
+fn symptom(remedy: Remedy, crop: &str, bed: &str) -> String {
+    match remedy {
+        Remedy::Pesticide => format!(
+            "Something's eating the {crop} in {bed}. The leaves are lace and it's spreading."
+        ),
+        Remedy::Sterilant => {
+            format!("The {crop} in {bed} has gone grey and soft, and the soil smells of it.")
+        }
+        Remedy::Fertiliser => {
+            "The nutrient tank's nearly dry and the beds are going yellow.".into()
+        }
+        other => other.need(),
+    }
+}
+
+/// Sends a botanist to the counter for each bed waiting on Chemistry, and for
+/// the nutrient tank when it runs low.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn ask_for_botany_remedies(
+    mut commands: Commands,
+    time: Res<Time>,
+    db: Option<Res<ChemDb>>,
+    catalog: Option<Res<ProduceCatalog>>,
+    state: Res<BotanyWorkState>,
+    supplies: Option<Res<super::supply::DepartmentSupplies>>,
+    asking: Query<(), Or<(With<crate::order_intake::PendingOrder>, With<Order>)>>,
+    crew: Query<&CrewMember>,
+    mut asks: ResMut<BotanyAsks>,
+    mut intake: crate::order_intake::Intake,
+    mut residents: crate::crew::AvailableResidents,
+) {
+    use super::remedies::{send_tech, PATIENCE, REMEDY_UNITS, RETRY_SECONDS};
+    let Some(db) = db else {
+        return;
+    };
+    let now = time.elapsed_secs();
+    let tank_low = supplies
+        .as_deref()
+        .is_some_and(|supplies| supplies.asking(Department::Botany, 0));
+    let wants = state
+        .plots
+        .iter()
+        .map(|plot| {
+            let crop = crop_name(catalog.as_deref(), plot.crop);
+            (plot.id.as_str(), plot.awaiting, crop, bed_name(&plot.id))
+        })
+        .chain(std::iter::once((
+            TANK,
+            tank_low.then_some(Remedy::Fertiliser),
+            String::new(),
+            String::new(),
+        )));
+    for (key, remedy, crop, bed) in wants {
+        let Some(remedy) = remedy else {
+            asks.0.forget(key);
+            continue;
+        };
+        if !asks
+            .0
+            .ready(key, now, RETRY_SECONDS, |tech| asking.contains(tech))
+        {
+            continue;
+        }
+        let reagent = db.reagent(remedy.reference());
+        let order = Order {
+            reagent,
+            specific: false,
+            minimum_purity: 0.0,
+            amount: crate::orders::deliverable_amount(
+                &db,
+                reagent,
+                chem_sim::Units::whole(REMEDY_UNITS),
+            ),
+            plea: format!(
+                "{} Whatever you've got that'll deal with that, I'll take it straight back.",
+                symptom(remedy, &crop, &bed)
+            ),
+            patience: PATIENCE,
+            waited: 0.0,
+            remedy: Some(remedy),
+        };
+        match send_tech(
+            &mut commands,
+            &mut intake,
+            &mut residents,
+            &crew,
+            "Botany",
+            order,
+            format!("{REQUEST}{key}"),
+            "greenhouse request",
+        ) {
+            Some(tech) => asks.0.sent(key, tech, now, RETRY_SECONDS),
+            None => asks.0.later(key, now + 2.0),
+        }
+    }
+}
+
+/// Uses up to `budget` of what does `remedy`'s job, leaving everything else.
+/// A poison is never used up: amanitin kills the pests and stays in the soil
+/// all the same, which is the cost of treating a food crop with it.
+fn spend(solution: &mut Solution, remedy: Remedy, db: &ChemDb, mut budget: Units) {
+    let working: Vec<(chem_sim::ReagentId, Units)> = solution
+        .iter()
+        .filter(|(id, _)| {
+            let reagent = db.reagents.get(*id);
+            remedy.accepts(reagent) && !reagent.categories.contains(&chem_sim::Category::Poisons)
+        })
+        .collect();
+    for (id, amount) in working {
+        if !budget.is_positive() {
+            break;
+        }
+        budget -= solution.remove(id, amount.min(budget));
+    }
+}
+
+/// Whatever does the job puts the bed right, or refills the tank.
+fn receive_botany_remedies(
+    time: Res<Time>,
+    db: Option<Res<ChemDb>>,
+    mut receipts: MessageReader<DeliveryReceipt>,
+    mut state: ResMut<BotanyWorkState>,
+    mut supplies: Option<ResMut<super::supply::DepartmentSupplies>>,
+    mut asks: ResMut<BotanyAsks>,
+    mut radio: Option<ResMut<RadioLog>>,
+) {
+    use super::remedies::{units_that_work, REMEDY_UNITS, RETRY_SECONDS};
+    let Some(db) = db else {
+        receipts.clear();
+        return;
+    };
+    for receipt in receipts.read() {
+        let Some(key) = receipt.request.strip_prefix(REQUEST) else {
+            continue;
+        };
+        let remedy = if key == TANK {
+            Remedy::Fertiliser
+        } else {
+            match state.plot(key).and_then(|plot| plot.awaiting) {
+                Some(remedy) => remedy,
+                None => continue,
+            }
+        };
+        let working = units_that_work(&receipt.accepted, remedy, &db);
+        let line = if working >= Units::whole(REMEDY_UNITS) {
+            let mut leftover = receipt.accepted.clone();
+            if remedy == Remedy::Fertiliser {
+                if let Some(supplies) = supplies.as_deref_mut() {
+                    supplies.refill(Department::Botany, working.as_f32() * TANK_PER_UNIT);
+                }
+                spend(&mut leftover, remedy, &db, working);
+                let _ = leftover.transfer_to(&mut state.tank_residue, leftover.total_volume());
+                "That'll feed them. Topping the tank up now.".to_string()
+            } else {
+                spend(&mut leftover, remedy, &db, Units::whole(REMEDY_UNITS));
+                let plot = state.plot_mut(key).expect("checked above");
+                plot.pests = 0.0;
+                plot.blight = 0.0;
+                plot.awaiting = None;
+                let _ = leftover.transfer_to(&mut plot.residue, leftover.total_volume());
+                format!("That'll do it. Treating {} now.", bed_name(key))
+            }
+        } else {
+            asks.0.later(key, time.elapsed_secs() + RETRY_SECONDS);
+            "That won't touch it. I'll be back.".to_string()
+        };
+        if let Some(radio) = radio.as_deref_mut() {
+            radio.push(RadioEntry::new(channel_for("Botany"), line).speaker(&receipt.recipient));
+        }
+    }
+}
+
+/// Whether this crop is one of the poisonous ones, which Service never cooks.
+fn crop_hazardous(catalog: Option<&ProduceCatalog>, crop: ProduceId) -> bool {
+    catalog
+        .and_then(|catalog| catalog.iter().find(|kind| kind.id == crop))
+        .is_some_and(|kind| kind.hazardous)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn publish_botany_tickets(
     time: Res<Time>,
     state: Res<BotanyWorkState>,
     spots: Res<UtilitySpots>,
     catalog: Option<Res<ProduceCatalog>>,
+    supplies: Option<Res<super::supply::DepartmentSupplies>>,
     outputs: Query<(&Transform, Option<&HeldBy>), With<BotanyProduceProvenance>>,
+    lockers: LockerQuery,
+    stored: StoredQuery,
     mut board: ResMut<JobBoard>,
 ) {
     let shelf = spots.get(OUTPUT_SHELF_SPOT);
     let shelf_has_capacity =
         shelf.is_some_and(|shelf| output_shelf_count(&outputs, shelf.at) < MAX_PHYSICAL_OUTPUT);
+    let locker_free = locker_with_room(&lockers, &stored, 0).is_some();
+    let tank = supplies
+        .as_deref()
+        .map_or(1.0, |supplies| supplies.level(Department::Botany));
 
     for plot in &state.plots {
-        let Some(kind) = state.work_for(plot) else {
+        let kind = state.work_for(plot).filter(|kind| match kind {
+            BotanyJobKind::ProcessHarvest => {
+                catalog
+                    .as_deref()
+                    .is_some_and(|catalog| catalog.iter().any(|produce| produce.id == plot.crop))
+                    && destination(
+                        plot.for_chemistry || crop_hazardous(catalog.as_deref(), plot.crop),
+                        shelf_has_capacity,
+                        locker_free,
+                    )
+                    .is_some()
+            }
+            // An empty nutrient tank feeds nobody; the bed starves until
+            // Chemistry refills it.
+            BotanyJobKind::FeedPlot => tank >= FEED_DRAW,
+            _ => true,
+        });
+        let id = plot_ticket_id(&plot.id);
+        if let Some(existing) = board.ticket(id) {
+            // A bed keeps growing while its ticket waits. An unclaimed ticket
+            // for work it no longer needs is replaced; a claimed one is left
+            // to finish, and checked again then.
+            if existing.state != JobTicketState::Available
+                || kind.is_some_and(|kind| existing.kind == kind.id())
+            {
+                continue;
+            }
+            board.cancel(id);
+        }
+        let Some(kind) = kind else {
             continue;
         };
-        if kind == BotanyJobKind::ProcessHarvest
-            && (!shelf_has_capacity
-                || !catalog.as_deref().is_some_and(|catalog| {
-                    catalog.iter().any(|produce| produce.id == plot.produce)
-                }))
-        {
-            continue;
-        }
-        let id = plot_ticket_id(&plot.id);
-        if board.ticket(id).is_some() {
-            continue;
-        }
-        let Some(spot) = spots.get(kind.spot()) else {
+        let Some(spot) = spots.get(kind.spot(plot)) else {
             continue;
         };
         board
@@ -543,22 +1137,13 @@ fn publish_botany_tickets(
                 kind: kind.id().into(),
                 target: ActionTarget::Point(spot.at),
                 subject: None,
-                // Keyed per *plot*, not per job kind, and this is the whole
-                // Botany contention fix. The spots are shared and authored at
-                // capacity 1, so keying on `kind.spot()` meant four plots that
-                // had converged on the same stage collided on one key: the
-                // board advertised four jobs when the occupancy filter would
-                // permit exactly one, and three of four workers were locked out
-                // every tick. Measured as 171 `ReservationUnavailable` failures
-                // in ninety seconds.
-                //
-                // `target` still points at the shared workstation, which is
-                // legal and precedented — `JobTicket::subject` documents that
-                // "target is only where the worker walks" — so this changes who
-                // may start, not where they go. Physical crowding at the shared
-                // point is a separate question, answered by the arrival-reach
-                // widening in the kernel and, if the log ever shows bodies
-                // stacking, by authoring per-plot spots.
+                // Keyed per *plot*, not per job kind or spot. Keying on a
+                // shared capacity-1 spot once meant four plots at the same
+                // stage collided on one key: the board advertised four jobs
+                // when the occupancy filter permitted one, measured as 171
+                // `ReservationUnavailable` failures in ninety seconds. Each
+                // bed now has its own spot too, but the output shelf is still
+                // shared by every bed's processing.
                 reservation: ReservationKey(format!("botany.plot.{}", plot.id)),
                 reservation_capacity: 1,
                 bucket: UtilityBucket::Routine,
@@ -595,7 +1180,15 @@ fn apply_botany_job_results(
     spots: Res<UtilitySpots>,
     catalog: Option<Res<ProduceCatalog>>,
     outputs: Query<(&Transform, Option<&HeldBy>), With<BotanyProduceProvenance>>,
+    lockers: LockerQuery,
+    stored: StoredQuery,
+    members: Query<&CrewMember>,
+    mut radio: Option<ResMut<RadioLog>>,
+    mut supplies: Option<ResMut<super::supply::DepartmentSupplies>>,
 ) {
+    // Spawns land next frame, so count this frame's own drops against the room.
+    let mut placed_on_shelf = 0;
+    let mut placed_in_locker = 0;
     for result in results.read() {
         if result.key.action != UtilityActionId::PerformJob
             || result.result != ActionResult::Completed
@@ -627,27 +1220,59 @@ fn apply_botany_job_results(
             board.cancel(id);
             continue;
         }
+        let crop = state.plots[plot_index].crop;
+        let hazardous = crop_hazardous(catalog.as_deref(), crop);
+        // The tank may have run dry while the worker walked over.
+        if kind == BotanyJobKind::FeedPlot
+            && supplies
+                .as_deref()
+                .is_some_and(|supplies| supplies.level(Department::Botany) < FEED_DRAW)
+        {
+            board.cancel(id);
+            continue;
+        }
 
         let prepared_output = if kind == BotanyJobKind::ProcessHarvest {
             let Some(shelf) = spots.get(OUTPUT_SHELF_SPOT) else {
                 board.cancel(id);
                 continue;
             };
-            let occupied = output_shelf_count(&outputs, shelf.at);
-            if occupied >= MAX_PHYSICAL_OUTPUT {
-                board.cancel(id);
-                continue;
-            }
+            let occupied = output_shelf_count(&outputs, shelf.at) + placed_on_shelf;
+            let locker = locker_with_room(&lockers, &stored, placed_in_locker);
             let Some(catalog) = catalog.as_deref() else {
                 board.cancel(id);
                 continue;
             };
-            let produce = state.plots[plot_index].produce;
+            let produce = crop;
             if !catalog.iter().any(|kind| kind.id == produce) {
                 board.cancel(id);
                 continue;
             }
-            Some((produce, output_position(shelf.at, occupied)))
+            let for_chemistry = state.plots[plot_index].for_chemistry;
+            match destination(
+                for_chemistry || hazardous,
+                occupied < MAX_PHYSICAL_OUTPUT,
+                locker.is_some(),
+            ) {
+                Some(Destination::Shelf) => {
+                    placed_on_shelf += 1;
+                    Some((produce, output_position(shelf.at, occupied), None, 1))
+                }
+                Some(Destination::Locker) => {
+                    let (locker, at, free) = locker.expect("the locker had room");
+                    let count = if for_chemistry {
+                        CROP_REQUEST_YIELD.min(free)
+                    } else {
+                        1
+                    };
+                    placed_in_locker += count;
+                    Some((produce, at, Some(locker), count))
+                }
+                None => {
+                    board.cancel(id);
+                    continue;
+                }
+            }
         } else {
             None
         };
@@ -656,16 +1281,49 @@ fn apply_botany_job_results(
             continue;
         }
         let plot_id = state.plots[plot_index].id.clone();
-        let hazardous = state.plots[plot_index].hazardous;
+        if kind == BotanyJobKind::FeedPlot {
+            if let Some(supplies) = supplies.as_deref_mut() {
+                state.feed_from_tank(plot_index, supplies.level(Department::Botany));
+                supplies.draw(Department::Botany, FEED_DRAW);
+            }
+        }
+        // Only a harvest for Service carries the soil's chemistry out.
+        // ponytail: produce sent to the locker leaves it in the soil, since a
+        // grinder hopper holds only a `ProduceId`; give the hopper solutions
+        // if a tainted crop for Chemistry is ever wanted.
+        let contaminant = match prepared_output {
+            Some((_, _, None, _)) => state.plots[plot_index].harvest_residue(),
+            _ => Solution::unbounded(),
+        };
         let changed = state.complete(plot_index, kind);
         debug_assert!(changed, "the Botany plot was validated before commit");
 
-        let output = prepared_output.map(|(produce, position)| {
+        let output = prepared_output.map(|(produce, position, locker, count)| {
             let entity = crate::produce::spawn_produce(&mut commands, produce, position);
-            commands.entity(entity).insert(BotanyProduceProvenance {
-                source_plot: plot_id.clone(),
-                hazardous,
-            });
+            match locker {
+                // No provenance: Service takes anything that carries it.
+                Some(locker) => {
+                    commands.entity(entity).insert(Stored(locker));
+                    for _ in 1..count {
+                        let more = crate::produce::spawn_produce(&mut commands, produce, position);
+                        commands.entity(more).insert(Stored(locker));
+                    }
+                    announce_locker_drop(
+                        radio.as_deref_mut(),
+                        members.get(result.agent).ok(),
+                        catalog.as_deref(),
+                        produce,
+                        count,
+                    );
+                }
+                None => {
+                    commands.entity(entity).insert(BotanyProduceProvenance {
+                        source_plot: plot_id.clone(),
+                        hazardous,
+                        contaminant: contaminant.clone(),
+                    });
+                }
+            }
             entity
         });
         completed.write(BotanyJobCompleted {
@@ -674,8 +1332,34 @@ fn apply_botany_job_results(
             kind: kind.id().into(),
             risk: ticket.risk,
             output,
+            hazardous,
         });
     }
+}
+
+/// Tells Chemistry there is produce waiting in the shared locker.
+fn announce_locker_drop(
+    radio: Option<&mut RadioLog>,
+    worker: Option<&CrewMember>,
+    catalog: Option<&ProduceCatalog>,
+    produce: ProduceId,
+    count: usize,
+) {
+    let (Some(radio), Some(worker), Some(kind)) = (
+        radio,
+        worker,
+        catalog.and_then(|catalog| catalog.iter().find(|kind| kind.id == produce)),
+    ) else {
+        return;
+    };
+    radio.push(
+        RadioEntry::new(
+            channel_for(&worker.role),
+            format!("Left {count} {} in the Shared Storage locker.", kind.name),
+        )
+        .speaker(&worker.name)
+        .positive(),
+    );
 }
 
 fn apply_botany_workplace_risk(
@@ -712,7 +1396,8 @@ fn apply_botany_workplace_risk(
             let Some(plot) = state.plot(&completion.plot_id) else {
                 continue;
             };
-            if !plot.hazardous || plot.state != BotanyPlotState::Dry {
+            // Processing a poisonous crop, which has just left the bed fallow.
+            if !completion.hazardous || plot.state != BotanyPlotState::Fallow {
                 continue;
             }
             let Ok((member, transform)) = workers.get(completion.worker) else {
@@ -739,7 +1424,7 @@ fn apply_botany_workplace_risk(
         let subject = prepared.candidate.subject;
         if !state
             .plot(&prepared.plot_id)
-            .is_some_and(|plot| plot.hazardous && plot.state == BotanyPlotState::Dry)
+            .is_some_and(|plot| plot.state == BotanyPlotState::Fallow)
         {
             continue;
         }
@@ -841,10 +1526,20 @@ mod tests {
         for (index, id) in BOTANY_SPOTS.into_iter().enumerate() {
             app.world_mut().resource_mut::<UtilitySpots>().insert(
                 id,
-                Vec3::new(-4.0 + index as f32 * 2.0, 0.0, 0.0),
+                // Kept inside the same few metres of real floor as ever.
+                Vec3::new(-4.0 + index as f32 * 1.3, 0.0, 0.0),
                 1,
             );
         }
+    }
+
+    fn spawn_shared_locker(app: &mut App) -> Entity {
+        app.world_mut()
+            .spawn((
+                MachineSpotId(super::super::aid::SHARED_LOCKER_ID.into()),
+                Transform::from_xyz(6.0, 0.0, 6.0),
+            ))
+            .id()
     }
 
     fn produce_catalog() -> ProduceCatalog {
@@ -877,6 +1572,12 @@ mod tests {
         assert!(!chen.can_do(&JobCapability::new(PROCESS_CAPABILITY)));
         assert!(mbatha.can_do(&JobCapability::new(IRRIGATE_CAPABILITY)));
         assert!(mbatha.can_do(&JobCapability::new(PROCESS_CAPABILITY)));
+        // The roster listing the capability is not enough: the profile is what
+        // the aid ticket is matched against, and it used to drop it.
+        let assess =
+            JobCapability::new(super::super::aid::assessment_capability(JobDomain::Botany));
+        assert!(ivy.can_do(&assess) && vale.can_do(&assess));
+        assert!(!chen.can_do(&assess));
     }
 
     #[test]
@@ -914,8 +1615,7 @@ mod tests {
         assert!(BOTANY_SUPPORT.into_iter().all(|name| names.contains(name)));
     }
 
-    #[test]
-    fn ticket_generation_is_bounded_to_one_ticket_per_named_plot() {
+    fn publishing_app() -> App {
         let mut app = App::new();
         app.init_resource::<Time>()
             .init_resource::<BotanyWorkState>()
@@ -924,12 +1624,26 @@ mod tests {
             .insert_resource(produce_catalog())
             .add_systems(Update, publish_botany_tickets);
         insert_test_spots(&mut app);
+        app
+    }
+
+    fn set_every_bed(app: &mut App, change: impl Fn(&mut BotanyPlot)) {
+        let mut state = app.world_mut().resource_mut::<BotanyWorkState>();
+        for plot in &mut state.plots {
+            change(plot);
+        }
+    }
+
+    #[test]
+    fn ticket_generation_is_bounded_to_one_ticket_per_named_plot() {
+        let mut app = publishing_app();
+        set_every_bed(&mut app, |plot| plot.water = 0.0);
 
         for _ in 0..20 {
             app.update();
         }
 
-        assert_eq!(app.world().resource::<JobBoard>().len(), 4);
+        assert_eq!(app.world().resource::<JobBoard>().len(), BEDS.len());
         assert!(app
             .world()
             .resource::<JobBoard>()
@@ -943,60 +1657,79 @@ mod tests {
         let target = state
             .plots
             .iter()
-            .position(|plot| plot.id == "botany.plot.greenhouse.alpha")
+            .position(|plot| plot.id == BEDS[0].0)
             .unwrap();
-        let untouched = state.plot("botany.plot.greenhouse.beta").unwrap().clone();
+        let untouched = state.plot(BEDS[1].0).unwrap().clone();
+        state.plots[target].water = 0.1;
 
         assert!(state.complete(target, BotanyJobKind::IrrigatePlot));
-        assert_eq!(state.plots[target].state, BotanyPlotState::Growing);
+        assert_eq!(state.plots[target].water, 1.0);
         assert_eq!(state.plot(&untouched.id), Some(&untouched));
-        assert!(!state.complete(target, BotanyJobKind::HarvestPlot));
-        assert_eq!(state.plots[target].state, BotanyPlotState::Growing);
+        assert!(
+            !state.complete(target, BotanyJobKind::HarvestPlot),
+            "not ripe"
+        );
 
-        for kind in [
-            BotanyJobKind::InspectPlot,
-            BotanyJobKind::HarvestPlot,
-            BotanyJobKind::ProcessHarvest,
-        ] {
+        state.plots[target].state = BotanyPlotState::Ripe;
+        for kind in [BotanyJobKind::HarvestPlot, BotanyJobKind::ProcessHarvest] {
             assert!(state.complete(target, kind));
         }
-        assert_eq!(state.plots[target].state, BotanyPlotState::Dry);
+        assert_eq!(state.plots[target].state, BotanyPlotState::Fallow);
         assert_eq!(state.plots[target].harvests_completed, 1);
         assert_eq!(state.completed_batches, 1);
-        assert!(state.work_for(&state.plots[target]).is_none());
+        assert!(state.work_for(&state.plots[target]).is_none(), "resting");
     }
 
-    /// Four plots in the same state must be four claimable jobs.
-    ///
-    /// The reservation key used to be `utility.spot.{kind.spot()}`, and the
-    /// spots are authored at capacity 1, so four plots that had converged on the
-    /// same stage collided on one key. The board advertised four jobs when the
-    /// occupancy filter would permit exactly one, and three of four workers were
-    /// locked out on every tick — 171 `ReservationUnavailable` failures in
-    /// ninety seconds of live play.
-    ///
-    /// Falsifies the per-plot key: restore `kind.spot()` in
-    /// `publish_botany_tickets` and only one of the four tickets is claimable.
     #[test]
-    fn four_plots_in_the_same_state_are_all_claimable() {
-        let mut app = App::new();
-        app.init_resource::<Time>()
-            .init_resource::<JobBoard>()
-            .init_resource::<UtilitySpots>()
-            .init_resource::<ReservationBook>()
-            .init_resource::<BotanyWorkState>()
-            .insert_resource(produce_catalog())
-            .add_systems(Update, publish_botany_tickets);
-        insert_test_spots(&mut app);
-
-        // Every plot wanting the same service is the case that collided.
-        {
-            let mut state = app.world_mut().resource_mut::<BotanyWorkState>();
-            for plot in &mut state.plots {
-                plot.state = BotanyPlotState::Stressed;
-                plot.regrow_in = None;
+    fn a_watered_bed_ripens_on_its_own_and_a_dry_one_stalls() {
+        let mut watered = BotanyPlot::planted("a", ProduceId(0), 0.0, 1.0, 1.0);
+        let mut dry = BotanyPlot::planted("b", ProduceId(0), 0.0, 0.0, 1.0);
+        let mut starved = BotanyPlot::planted("c", ProduceId(0), 0.0, 1.0, 0.0);
+        let ripen = 1.0 / GROWTH_PER_SECOND;
+        for _ in 0..(ripen / STEP_SECONDS) as usize + 1 {
+            // Topped up, as a worker would, so only growth is under test.
+            watered.water = 1.0;
+            for plot in [&mut watered, &mut dry, &mut starved] {
+                plot.step(STEP_SECONDS);
             }
         }
+        assert_eq!(watered.state, BotanyPlotState::Ripe);
+        assert_eq!(dry.growth, 0.0, "a dry bed does not grow");
+        assert_eq!(starved.growth, 0.0, "a starved bed does not grow");
+        assert!(watered.nutrient < 1.0, "growing uses nutrients up");
+    }
+
+    #[test]
+    fn a_harvested_bed_rests_then_replants_its_crop() {
+        let mut state = BotanyWorkState::default();
+        state.plots[0].state = BotanyPlotState::Harvested;
+        assert!(state.complete(0, BotanyJobKind::ProcessHarvest));
+        let crop = state.plots[0].crop;
+        let mut elapsed = 0.0;
+        while state.plots[0].state == BotanyPlotState::Fallow {
+            state.step(STEP_SECONDS, &mut || 1.0);
+            elapsed += STEP_SECONDS;
+            assert!(elapsed <= REGROW_SECONDS, "a resting bed never came back");
+        }
+        assert_eq!(state.plots[0].state, BotanyPlotState::Growing);
+        assert!(state.plots[0].growth < 0.1, "replanted, not resumed");
+        assert_eq!(state.plots[0].crop, crop);
+    }
+
+    /// Six beds in the same state must be six claimable jobs.
+    ///
+    /// The reservation key used to be `utility.spot.{kind.spot()}`, and the
+    /// spots are authored at capacity 1, so plots that had converged on the
+    /// same stage collided on one key — 171 `ReservationUnavailable` failures
+    /// in ninety seconds of live play.
+    ///
+    /// Falsifies the per-plot key: key it on the shared shelf spot and only
+    /// one processing ticket is claimable.
+    #[test]
+    fn six_beds_in_the_same_state_are_all_claimable() {
+        let mut app = publishing_app();
+        app.init_resource::<ReservationBook>();
+        set_every_bed(&mut app, |plot| plot.water = 0.0);
         app.update();
 
         let tickets: Vec<_> = app
@@ -1006,10 +1739,10 @@ mod tests {
             .filter(|ticket| ticket.domain == JobDomain::Botany)
             .map(|ticket| (ticket.reservation.clone(), ticket.reservation_capacity))
             .collect();
-        assert_eq!(tickets.len(), 4, "one ticket per plot: {tickets:?}");
+        assert_eq!(tickets.len(), BEDS.len(), "one ticket per bed: {tickets:?}");
 
         // The kernel's occupancy filter is `claims_on(key) < capacity`, so what
-        // matters is that holding one claim never blocks the other three.
+        // matters is that holding one claim never blocks the others.
         let mut book = ReservationBook::default();
         let mut startable = 0;
         for (index, (key, capacity)) in tickets.iter().enumerate() {
@@ -1023,66 +1756,73 @@ mod tests {
             }
         }
         assert_eq!(
-            startable, 4,
-            "all four plots must be workable at once; only {startable} were, so \
-             the rest of Botany is locked out every tick",
+            startable,
+            BEDS.len(),
+            "only {startable} beds were workable at once"
         );
     }
 
-    /// A plot that has given its crop must come back.
-    ///
-    /// `MAX_HARVESTS_PER_PLOT = 1` retired each plot after one harvest, so
-    /// Botany produced thirteen completions and stopped at 25.5 seconds — and
-    /// Service, which is entirely downstream of Botany produce, stopped with it.
-    ///
-    /// Falsifies regrowth: remove `tick_botany_regrowth` and the rested plot
-    /// never returns to the working cycle.
+    /// A bed keeps growing while its ticket waits, so an unclaimed ticket for
+    /// work it no longer needs must give way. Otherwise a stale "water it"
+    /// sits on the board and a ripe bed is never harvested.
     #[test]
-    fn a_rested_plot_returns_to_work() {
-        let mut app = App::new();
-        app.init_resource::<Time>()
-            .init_resource::<JobBoard>()
-            .init_resource::<UtilitySpots>()
-            .init_resource::<BotanyWorkState>()
-            .insert_resource(produce_catalog())
-            .add_systems(
-                Update,
-                (tick_botany_regrowth, publish_botany_tickets).chain(),
-            );
-        insert_test_spots(&mut app);
-
-        {
-            let mut state = app.world_mut().resource_mut::<BotanyWorkState>();
-            for plot in &mut state.plots {
-                plot.state = BotanyPlotState::Dry;
-                plot.harvests_completed = 1;
-                plot.regrow_in = Some(REGROW_SECONDS);
-            }
-        }
+    fn an_unclaimed_ticket_for_outgrown_work_is_replaced() {
+        let mut app = publishing_app();
+        set_every_bed(&mut app, |plot| plot.water = 0.0);
         app.update();
-        assert!(
-            app.world().resource::<JobBoard>().is_empty(),
-            "a resting plot must not advertise work"
-        );
+        app.world_mut().resource_mut::<BotanyWorkState>().plots[0].state = BotanyPlotState::Ripe;
+        app.update();
+        let ticket = app
+            .world()
+            .resource::<JobBoard>()
+            .ticket(plot_ticket_id(BEDS[0].0))
+            .cloned()
+            .unwrap();
+        assert_eq!(ticket.kind, BotanyJobKind::HarvestPlot.id());
+    }
 
-        // Step in small frames rather than jumping the interval: a single large
-        // advance can sail past the transition under test.
-        let mut back = false;
-        for _ in 0..((REGROW_SECONDS / 0.5) as usize + 20) {
-            app.world_mut()
-                .resource_mut::<Time>()
-                .advance_by(std::time::Duration::from_secs_f32(0.5));
-            app.update();
-            if !app.world().resource::<JobBoard>().is_empty() {
-                back = true;
-                break;
-            }
+    #[test]
+    fn hazard_is_read_off_the_crop_chemistry() {
+        let catalog = produce_catalog();
+        assert!(catalog.get(ProduceId(12)).hazardous, "Destroying Angel");
+        assert!(!catalog.get(ProduceId(3)).hazardous, "corn");
+        for (bed, crop) in BEDS {
+            assert!(!catalog.get(crop).hazardous, "{bed} grows food for Service");
         }
-        assert!(
-            back,
-            "a rested plot never came back, so Botany ends its shift after one \
-             pass and starves Service downstream",
+    }
+
+    /// Botany's supply level is its nutrient tank: feeding a bed takes from
+    /// it, and an empty tank feeds nobody.
+    fn feeding_app(tank: f32) -> App {
+        let mut app = publishing_app();
+        let mut supplies = super::super::supply::DepartmentSupplies::default();
+        supplies.draw(Department::Botany, 1.0 - tank);
+        app.insert_resource(supplies);
+        set_every_bed(&mut app, |plot| {
+            plot.water = 1.0;
+            plot.nutrient = 1.0;
+        });
+        app.world_mut().resource_mut::<BotanyWorkState>().plots[0].nutrient = 0.0;
+        app.update();
+        app
+    }
+
+    #[test]
+    fn a_starved_bed_is_fed_from_the_botany_tank() {
+        let app = feeding_app(1.0);
+        let board = app.world().resource::<JobBoard>();
+        assert_eq!(
+            board
+                .ticket(plot_ticket_id(BEDS[0].0))
+                .map(|t| t.kind.as_str()),
+            Some(BotanyJobKind::FeedPlot.id())
         );
+    }
+
+    #[test]
+    fn an_empty_tank_feeds_nobody() {
+        let app = feeding_app(FEED_DRAW / 2.0);
+        assert!(app.world().resource::<JobBoard>().is_empty());
     }
 
     #[test]
@@ -1124,6 +1864,17 @@ mod tests {
                     .chain(),
             );
         insert_test_spots(&mut app);
+        let locker = spawn_shared_locker(&mut app);
+        {
+            let mut state = app.world_mut().resource_mut::<BotanyWorkState>();
+            for plot in &mut state.plots {
+                plot.state = BotanyPlotState::Ripe;
+                plot.water = 1.0;
+                plot.nutrient = 1.0;
+            }
+            // Destroying Angel: poisonous, so it goes to Chemistry.
+            state.plots[0].crop = ProduceId(12);
+        }
 
         let mut worker_entities = Vec::new();
         for (index, name) in BOTANY_CORE.into_iter().chain(BOTANY_SUPPORT).enumerate() {
@@ -1169,8 +1920,11 @@ mod tests {
         // which the `largest_board` and emptiness assertions below still check.
         assert!(state.plots.iter().all(|plot| plot.harvests_completed >= 1));
         assert!(
-            state.plots.iter().all(|plot| plot.regrow_in.is_some()),
-            "a processed plot must be resting, so it can come back"
+            state
+                .plots
+                .iter()
+                .all(|plot| plot.state == BotanyPlotState::Fallow),
+            "a processed bed must be resting, so it can come back"
         );
         assert!(largest_board <= state.plots.len());
         assert!(app.world().resource::<JobBoard>().is_empty());
@@ -1185,19 +1939,40 @@ mod tests {
         let completed_batches = state.completed_batches;
         assert_eq!(completed_batches, plot_count as u32);
         let world = app.world_mut();
-        let mut output_query =
-            world.query::<(&crate::produce::Produce, &BotanyProduceProvenance)>();
+        let mut output_query = world.query::<(
+            &crate::produce::Produce,
+            Option<&BotanyProduceProvenance>,
+            Option<&Stored>,
+        )>();
         let outputs: Vec<_> = output_query
             .iter(world)
-            .map(|(produce, provenance)| (produce.0, provenance.clone()))
+            .map(|(produce, provenance, stored)| {
+                (
+                    produce.0,
+                    provenance.cloned(),
+                    stored.map(|stored| stored.0),
+                )
+            })
             .collect();
         assert_eq!(outputs.len(), plot_count);
-        assert!(outputs.len() <= MAX_PHYSICAL_OUTPUT);
-        assert!(outputs.iter().any(|(produce, provenance)| {
-            *produce == ProduceId(12)
-                && provenance.source_plot == "botany.plot.workroom.toxin"
-                && provenance.hazardous
+        // Destroying Angel goes to Chemistry, never onto Service's shelf.
+        assert!(outputs.iter().any(|(produce, provenance, stored)| {
+            *produce == ProduceId(12) && provenance.is_none() && *stored == Some(locker)
         }));
+        let on_shelf = outputs
+            .iter()
+            .filter(|(_, provenance, _)| provenance.is_some())
+            .count();
+        // Five food crops for a four-item shelf: the surplus went to the locker.
+        assert_eq!(on_shelf, MAX_PHYSICAL_OUTPUT.min(plot_count - 1));
+        let in_locker = outputs
+            .iter()
+            .filter(|(_, _, stored)| *stored == Some(locker))
+            .count();
+        assert_eq!(on_shelf + in_locker, plot_count);
+        assert!(outputs
+            .iter()
+            .all(|(_, provenance, _)| provenance.as_ref().is_none_or(|p| !p.hazardous)));
 
         let completions = &world.resource::<CompletionLog>().0;
         let workers: HashSet<_> = completions.iter().map(|event| event.worker).collect();
@@ -1223,6 +1998,511 @@ mod tests {
     }
 
     #[test]
+    fn a_harvest_goes_where_there_is_room() {
+        use Destination::{Locker, Shelf};
+        // (to_chemistry, shelf_free, locker_free) -> where it goes
+        for (case, expected) in [
+            ((false, true, true), Some(Shelf)),
+            ((false, true, false), Some(Shelf)),
+            ((false, false, true), Some(Locker)),
+            ((false, false, false), None),
+            ((true, true, true), Some(Locker)),
+            ((true, true, false), None),
+            ((true, false, true), Some(Locker)),
+        ] {
+            assert_eq!(destination(case.0, case.1, case.2), expected, "{case:?}");
+        }
+    }
+
+    /// One plot waiting to be processed, a full shelf, and a locker holding
+    /// `in_locker` produce. Returns whether a process ticket went up.
+    fn process_ticket_with(in_locker: usize) -> bool {
+        let mut app = publishing_app();
+        set_every_bed(&mut app, |plot| plot.state = BotanyPlotState::Fallow);
+        app.world_mut().resource_mut::<BotanyWorkState>().plots[0].state =
+            BotanyPlotState::Harvested;
+        let shelf = app
+            .world()
+            .resource::<UtilitySpots>()
+            .get(OUTPUT_SHELF_SPOT)
+            .unwrap()
+            .at;
+        for _ in 0..MAX_PHYSICAL_OUTPUT {
+            app.world_mut().spawn((
+                Transform::from_translation(shelf),
+                BotanyProduceProvenance {
+                    source_plot: BEDS[1].0.into(),
+                    hazardous: false,
+                    contaminant: Solution::unbounded(),
+                },
+            ));
+        }
+        let locker = spawn_shared_locker(&mut app);
+        for _ in 0..in_locker {
+            app.world_mut()
+                .spawn((Produce(ProduceId(0)), Stored(locker)));
+        }
+        app.update();
+        let published = app
+            .world()
+            .resource::<JobBoard>()
+            .iter()
+            .any(|ticket| ticket.kind == BotanyJobKind::ProcessHarvest.id());
+        published
+    }
+
+    /// The deadlock: four items Service won't or can't take used to stop
+    /// processing for good.
+    #[test]
+    fn a_full_shelf_sends_surplus_to_the_locker() {
+        assert!(process_ticket_with(0));
+    }
+
+    #[test]
+    fn a_full_shelf_and_locker_hold_the_harvest() {
+        assert!(!process_ticket_with(BOTANY_LOCKER_SHARE));
+    }
+
+    fn db() -> ChemDb {
+        ChemDb(
+            chem_sim::ChemData::from_ron(
+                include_str!("../../assets/data/chem.reagents.ron"),
+                include_str!("../../assets/data/chem.reactions.ron"),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn quiet() -> impl FnMut() -> f64 {
+        || 1.0
+    }
+
+    #[test]
+    fn a_bed_falls_ill_more_often_when_stressed() {
+        assert!(outbreak(false, 0.0));
+        assert!(!outbreak(false, OUTBREAK_CHANCE));
+        assert!(outbreak(true, OUTBREAK_CHANCE));
+        assert!(!outbreak(true, OUTBREAK_CHANCE * STRESSED_OUTBREAK_SCALE));
+    }
+
+    #[test]
+    fn no_more_than_two_beds_are_in_trouble_at_once() {
+        let mut state = BotanyWorkState::default();
+        state.step(STEP_SECONDS, &mut || 0.0);
+        let troubled = state
+            .plots
+            .iter()
+            .filter(|plot| plot.trouble() > 0.0)
+            .count();
+        assert_eq!(troubled, MAX_OUTBREAKS);
+    }
+
+    /// The real event is a worker noticing. Nobody asks Chemistry for
+    /// anything until someone has looked at the bed.
+    #[test]
+    fn an_outbreak_waits_for_inspection_before_anyone_asks() {
+        let mut state = BotanyWorkState::default();
+        state.plots[0].pests = TROUBLE_NOTICED / 2.0;
+        assert_ne!(
+            state.work_for(&state.plots[0]),
+            Some(BotanyJobKind::InspectPlot)
+        );
+        state.plots[0].pests = TROUBLE_NOTICED;
+        assert_eq!(
+            state.work_for(&state.plots[0]),
+            Some(BotanyJobKind::InspectPlot)
+        );
+        assert_eq!(state.plots[0].awaiting, None);
+
+        assert!(state.complete(0, BotanyJobKind::InspectPlot));
+        assert_eq!(state.plots[0].awaiting, Some(Remedy::Pesticide));
+        assert_ne!(
+            state.work_for(&state.plots[0]),
+            Some(BotanyJobKind::InspectPlot)
+        );
+
+        state.plots[1].blight = TROUBLE_NOTICED;
+        assert!(state.complete(1, BotanyJobKind::InspectPlot));
+        assert_eq!(state.plots[1].awaiting, Some(Remedy::Sterilant));
+    }
+
+    #[test]
+    fn a_noticed_outbreak_stops_the_crop_growing() {
+        let mut plot = BotanyPlot::planted("a", ProduceId(0), 0.5, 1.0, 1.0);
+        plot.pests = TROUBLE_NOTICED;
+        plot.step(STEP_SECONDS);
+        assert_eq!(plot.growth, 0.5);
+    }
+
+    /// Engineering jury-rigs a fault nobody answers; a bed nobody treats is
+    /// lost. Either way the station moves on without the chemist.
+    #[test]
+    fn an_unanswered_outbreak_ruins_the_crop() {
+        let mut state = BotanyWorkState::default();
+        state.plots[2].pests = TROUBLE_NOTICED;
+        state.plots[2].awaiting = Some(Remedy::Pesticide);
+        let mut lost = Vec::new();
+        let mut elapsed = 0.0;
+        while lost.is_empty() {
+            lost = state.step(STEP_SECONDS, &mut quiet());
+            lost.retain(|event| matches!(event, BedEvent::Lost(_)));
+            elapsed += STEP_SECONDS;
+            assert!(elapsed < 1.0 / TROUBLE_PER_SECOND, "never lost");
+        }
+        assert!(
+            elapsed > super::super::remedies::PATIENCE,
+            "lost before the botanist could have been answered"
+        );
+        assert_eq!(lost, vec![BedEvent::Lost(2)]);
+        let plot = &state.plots[2];
+        assert_eq!(plot.state, BotanyPlotState::Fallow);
+        assert_eq!((plot.trouble(), plot.awaiting), (0.0, None));
+    }
+
+    fn receiving_app() -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(db())
+            .init_resource::<BotanyWorkState>()
+            .init_resource::<BotanyAsks>()
+            .add_message::<DeliveryReceipt>()
+            .add_systems(Update, receive_botany_remedies);
+        let mut supplies = super::super::supply::DepartmentSupplies::default();
+        supplies.draw(Department::Botany, 0.9);
+        app.insert_resource(supplies);
+        let mut state = app.world_mut().resource_mut::<BotanyWorkState>();
+        state.plots[0].pests = 0.5;
+        state.plots[0].awaiting = Some(Remedy::Pesticide);
+        app
+    }
+
+    fn hand_over(app: &mut App, key: &str, reagent: &str, units: i32) {
+        let accepted = {
+            let db = app.world().resource::<ChemDb>();
+            let mut solution = chem_sim::Solution::unbounded();
+            let _ = solution.add(
+                db.reagents.id_of(reagent).unwrap(),
+                chem_sim::Units::whole(units),
+            );
+            solution
+        };
+        app.world_mut().write_message(DeliveryReceipt {
+            id: 1,
+            recipient: "Agronomist Vale".into(),
+            supplier: None,
+            accepted,
+            claimed_label: String::new(),
+            request: format!("{REQUEST}{key}"),
+        });
+        app.update();
+    }
+
+    fn tank(app: &App) -> f32 {
+        app.world()
+            .resource::<super::super::supply::DepartmentSupplies>()
+            .level(Department::Botany)
+    }
+
+    #[test]
+    fn only_a_poison_clears_pests() {
+        let mut app = receiving_app();
+        hand_over(&mut app, BEDS[0].0, "water", 10);
+        assert_eq!(
+            app.world().resource::<BotanyWorkState>().plots[0].awaiting,
+            Some(Remedy::Pesticide)
+        );
+        hand_over(&mut app, BEDS[0].0, "sulfur", 10);
+        let plot = &app.world().resource::<BotanyWorkState>().plots[0];
+        assert_eq!((plot.pests, plot.awaiting), (0.0, None));
+    }
+
+    #[test]
+    fn fertiliser_refills_the_tank_and_water_does_not() {
+        let mut app = receiving_app();
+        let before = tank(&app);
+        hand_over(&mut app, TANK, "water", 20);
+        assert_eq!(tank(&app), before);
+        hand_over(&mut app, TANK, "ammonia", 10);
+        assert!((tank(&app) - (before + 10.0 * TANK_PER_UNIT)).abs() < 1e-4);
+    }
+
+    /// The counter grades a delivery by the same rule the bed is treated by,
+    /// or a botanist could thank the chemist and then refuse it.
+    fn residue_of(app: &App, plot: usize, key: &str) -> Units {
+        let db = app.world().resource::<ChemDb>();
+        app.world().resource::<BotanyWorkState>().plots[plot]
+            .residue
+            .volume_of(db.reagents.id_of(key).unwrap())
+    }
+
+    /// What a treatment does not spend on the trouble stays in the soil, and
+    /// the next harvest for Service carries some of it into the kitchen.
+    #[test]
+    fn excess_pesticide_lingers_and_rides_the_next_harvest() {
+        let mut app = receiving_app();
+        hand_over(&mut app, BEDS[0].0, "sulfur", 30);
+        assert_eq!(residue_of(&app, 0, "sulfur"), Units::whole(20));
+        let carried = app.world_mut().resource_mut::<BotanyWorkState>().plots[0].harvest_residue();
+        assert_eq!(carried.total_volume(), Units::whole(RESIDUE_PER_HARVEST));
+        assert_eq!(
+            residue_of(&app, 0, "sulfur"),
+            Units::whole(10),
+            "the rest waits"
+        );
+    }
+
+    #[test]
+    fn a_systemic_poison_is_never_spent_on_the_pests() {
+        let mut app = receiving_app();
+        hand_over(&mut app, BEDS[0].0, "amanitin", 10);
+        assert_eq!(
+            app.world().resource::<BotanyWorkState>().plots[0].awaiting,
+            None,
+            "it killed them"
+        );
+        assert_eq!(
+            residue_of(&app, 0, "amanitin"),
+            Units::whole(10),
+            "and stayed"
+        );
+    }
+
+    #[test]
+    fn a_tainted_fertiliser_spreads_to_the_beds_it_feeds() {
+        let mut app = receiving_app();
+        let accepted = {
+            let db = app.world().resource::<ChemDb>();
+            let mut solution = Solution::unbounded();
+            let _ = solution.add(db.reagents.id_of("ammonia").unwrap(), Units::whole(10));
+            let _ = solution.add(db.reagents.id_of("amanitin").unwrap(), Units::whole(5));
+            solution
+        };
+        app.world_mut().write_message(DeliveryReceipt {
+            id: 2,
+            recipient: "Agronomist Vale".into(),
+            supplier: None,
+            accepted,
+            claimed_label: String::new(),
+            request: format!("{REQUEST}{TANK}"),
+        });
+        app.update();
+        let level = tank(&app);
+        let mut state = app.world_mut().resource_mut::<BotanyWorkState>();
+        assert_eq!(state.tank_residue.total_volume(), Units::whole(5));
+        state.feed_from_tank(3, level);
+        let fed = state.plots[3].residue.total_volume();
+        assert!(fed.is_positive(), "the feed carried none of it");
+        assert_eq!(fed + state.tank_residue.total_volume(), Units::whole(5));
+    }
+
+    #[test]
+    fn a_clean_bed_harvests_clean() {
+        let mut state = BotanyWorkState::default();
+        assert!(state.plots[0].harvest_residue().is_empty());
+    }
+
+    #[test]
+    fn a_crop_request_takes_the_next_replant_and_returns_to_its_own_crop_after() {
+        let mut state = BotanyWorkState::default();
+        assert!(state.request_crop(ProduceId(12)));
+        state.plots[4].state = BotanyPlotState::Harvested;
+        assert!(state.complete(4, BotanyJobKind::ProcessHarvest));
+        let mut events = Vec::new();
+        while state.plots[4].state == BotanyPlotState::Fallow {
+            events.extend(state.step(STEP_SECONDS, &mut quiet()));
+        }
+        assert_eq!(events, vec![BedEvent::Planted(4)]);
+        assert_eq!(state.plots[4].crop, ProduceId(12));
+        assert!(state.plots[4].for_chemistry);
+        assert!(state.requests.is_empty());
+
+        // Harvested for Chemistry, it goes back to growing for Service.
+        state.plots[4].state = BotanyPlotState::Harvested;
+        assert!(state.complete(4, BotanyJobKind::ProcessHarvest));
+        while state.plots[4].state == BotanyPlotState::Fallow {
+            state.step(STEP_SECONDS, &mut quiet());
+        }
+        assert_eq!(state.plots[4].crop, BEDS[4].1);
+        assert!(!state.plots[4].for_chemistry);
+    }
+
+    #[test]
+    fn crop_requests_are_capped_so_service_keeps_most_beds() {
+        let mut state = BotanyWorkState::default();
+        for _ in 0..MAX_CROP_REQUESTS {
+            assert!(state.request_crop(ProduceId(1)));
+        }
+        assert!(!state.request_crop(ProduceId(1)));
+        // One planted still counts against the cap.
+        state.requests.remove(0);
+        state.plots[0].for_chemistry = true;
+        assert!(!state.can_take_request());
+    }
+
+    /// A Chemistry bed's whole harvest lands in the locker, never on the
+    /// Service shelf, even with the shelf empty.
+    #[test]
+    fn a_chemistry_bed_harvests_into_the_locker() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<JobBoard>()
+            .init_resource::<UtilitySpots>()
+            .init_resource::<BotanyWorkState>()
+            .insert_resource(produce_catalog())
+            .add_message::<UtilityActionResolved>()
+            .add_message::<BotanyJobCompleted>()
+            .add_systems(Update, (apply_botany_job_results, ApplyDeferred).chain());
+        insert_test_spots(&mut app);
+        let locker = spawn_shared_locker(&mut app);
+        {
+            let mut state = app.world_mut().resource_mut::<BotanyWorkState>();
+            state.plots[0].state = BotanyPlotState::Harvested;
+            state.plots[0].for_chemistry = true;
+        }
+        let worker = app.world_mut().spawn_empty().id();
+        let id = plot_ticket_id(BEDS[0].0);
+        let claim = super::super::ReservationOwner {
+            agent: worker,
+            action_instance: 1,
+        };
+        {
+            let mut board = app.world_mut().resource_mut::<JobBoard>();
+            board
+                .publish(JobTicket {
+                    id,
+                    domain: JobDomain::Botany,
+                    kind: BotanyJobKind::ProcessHarvest.id().into(),
+                    target: ActionTarget::Point(Vec3::ZERO),
+                    subject: None,
+                    reservation: ReservationKey("test".into()),
+                    reservation_capacity: 1,
+                    bucket: UtilityBucket::Routine,
+                    urgency: Normalized::new(1.0).unwrap(),
+                    required_capability: JobCapability::new(PROCESS_CAPABILITY),
+                    created_at: 0.0,
+                    deadline: None,
+                    risk: Normalized::new(0.0).unwrap(),
+                    perform_seconds: 1.0,
+                    state: JobTicketState::Completed(claim),
+                })
+                .unwrap();
+        }
+        app.world_mut().write_message(UtilityActionResolved {
+            agent: worker,
+            key: super::super::ActionKey {
+                action: UtilityActionId::PerformJob,
+                target_key: id.0,
+            },
+            claim,
+            result: ActionResult::Completed,
+        });
+        app.update();
+
+        let world = app.world_mut();
+        let mut stored = world.query::<(&Produce, &Stored)>();
+        let in_locker = stored
+            .iter(world)
+            .filter(|(produce, inside)| produce.0 == BEDS[0].1 && inside.0 == locker)
+            .count();
+        assert_eq!(in_locker, CROP_REQUEST_YIELD);
+        let mut shelf = world.query::<&BotanyProduceProvenance>();
+        assert_eq!(shelf.iter(world).count(), 0);
+    }
+
+    #[test]
+    fn only_plants_are_requestable() {
+        let catalog = produce_catalog();
+        let plantable: Vec<_> = catalog.iter().filter(|kind| kind.plantable).collect();
+        assert_eq!(plantable.len(), 18);
+        for kind in catalog.iter().filter(|kind| !kind.plantable) {
+            assert!(
+                ["Venom", "Pufferfish", "Geode"]
+                    .iter()
+                    .any(|word| kind.name.contains(word)),
+                "{} is not a plant",
+                kind.name
+            );
+        }
+    }
+
+    #[test]
+    fn the_counter_and_the_bed_agree_on_what_clears_pests() {
+        let db = db();
+        for (remedy, key) in [
+            (Remedy::Pesticide, "sulfur"),
+            (Remedy::Pesticide, "water"),
+            (Remedy::Sterilant, "sterilizine"),
+            (Remedy::Sterilant, "sulfur"),
+            (Remedy::Fertiliser, "saltpetre"),
+            (Remedy::Fertiliser, "dylovene"),
+        ] {
+            let id = db.reagents.id_of(key).unwrap();
+            let mut solution = chem_sim::Solution::unbounded();
+            let _ =
+                solution.add_profiled(id, chem_sim::Units::whole(10), 1.0, db.reagents.get(id).ph);
+            let (outcome, _) = crate::orders::grade(
+                crate::orders::Wanted::Remedy(remedy),
+                chem_sim::Units::whole(10),
+                &solution,
+                crate::containers::ContainerKind::Beaker,
+                &db,
+            );
+            assert_eq!(
+                outcome == crate::orders::Outcome::Success,
+                super::super::remedies::units_that_work(&solution, remedy, &db)
+                    >= chem_sim::Units::whole(10),
+                "the counter and the bed disagree on {key} for {remedy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_botanist_describes_the_trouble_and_never_the_fix() {
+        let db = db();
+        for remedy in [Remedy::Pesticide, Remedy::Sterilant, Remedy::Fertiliser] {
+            let plea = symptom(remedy, "corn", "bed 2").to_lowercase();
+            let fix = db
+                .reagents
+                .get(db.reagent(remedy.reference()))
+                .name
+                .to_lowercase();
+            for word in [fix.as_str(), "pesticide", "fertiliser", "sterili"] {
+                assert!(
+                    !plea.contains(word),
+                    "{remedy:?}'s plea names the fix: {plea}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_botany_schedule_builds_without_query_conflicts() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(db())
+            .init_resource::<BotanyWorkState>()
+            .init_resource::<BotanyAsks>()
+            .init_resource::<UtilitySpots>()
+            .init_resource::<JobBoard>()
+            .init_resource::<super::super::supply::DepartmentSupplies>()
+            .add_message::<DeliveryReceipt>()
+            .add_message::<UtilityActionResolved>()
+            .add_message::<BotanyJobCompleted>()
+            .add_systems(
+                Update,
+                (
+                    tick_botany_beds,
+                    publish_botany_tickets,
+                    ask_for_botany_remedies,
+                    receive_botany_remedies,
+                    apply_botany_job_results,
+                )
+                    .chain(),
+            );
+        app.update();
+    }
+
+    #[test]
     fn forced_toxic_processing_targets_the_exact_worker_and_quarantines_the_plot() {
         let mut app = App::new();
         app.init_resource::<Time>()
@@ -1244,12 +2524,13 @@ mod tests {
                 )
                     .chain(),
             );
-        let toxin_plot = "botany.plot.workroom.toxin";
-        app.world_mut()
-            .resource_mut::<BotanyWorkState>()
-            .plot_mut(toxin_plot)
-            .unwrap()
-            .state = BotanyPlotState::Dry;
+        let toxin_plot = BEDS[0].0;
+        {
+            let mut state = app.world_mut().resource_mut::<BotanyWorkState>();
+            let plot = state.plot_mut(toxin_plot).unwrap();
+            plot.crop = ProduceId(12);
+            plot.state = BotanyPlotState::Fallow;
+        }
         let worker = app
             .world_mut()
             .spawn((
@@ -1287,6 +2568,7 @@ mod tests {
             kind: BotanyJobKind::ProcessHarvest.id().into(),
             risk: Normalized::new(0.12).unwrap(),
             output: None,
+            hazardous: true,
         });
 
         app.update();
@@ -1342,7 +2624,7 @@ mod tests {
             .resource_mut::<BotanyWorkState>()
             .plot_mut(toxin_plot)
             .unwrap()
-            .state = BotanyPlotState::Dry;
+            .state = BotanyPlotState::Fallow;
         app.world_mut()
             .resource_mut::<DepartmentProblemDirector>()
             .force_next_botany_exposure();
@@ -1352,6 +2634,7 @@ mod tests {
             kind: BotanyJobKind::ProcessHarvest.id().into(),
             risk: Normalized::new(0.12).unwrap(),
             output: None,
+            hazardous: true,
         });
         app.update();
         assert_eq!(
@@ -1375,6 +2658,7 @@ mod tests {
             kind: BotanyJobKind::ProcessHarvest.id().into(),
             risk: Normalized::new(0.12).unwrap(),
             output: None,
+            hazardous: true,
         });
         app.update();
         assert_eq!(

@@ -122,6 +122,23 @@ impl DepartmentSupplies {
         self.levels.get(&department).copied().unwrap_or(1.0)
     }
 
+    /// Puts `amount` back into this department's store.
+    pub(super) fn refill(&mut self, department: Department, amount: f32) {
+        let level = self.level(department);
+        self.set(department, level + amount);
+        self.out_for.remove(&department);
+    }
+
+    /// Takes `amount` from this department's store, if it has that much.
+    pub(super) fn draw(&mut self, department: Department, amount: f32) -> bool {
+        let level = self.level(department);
+        if level < amount {
+            return false;
+        }
+        self.set(department, level - amount);
+        true
+    }
+
     fn set(&mut self, department: Department, level: f32) {
         self.levels.insert(department, level.clamp(0.0, 1.0));
     }
@@ -257,6 +274,11 @@ pub(crate) fn run_supplies(
         let Some(department) = Department::from_role(&report.role) else {
             continue;
         };
+        // Botany's tank is refilled by fertiliser it asked for, not by any
+        // order its crew happens to place (`botany::receive_botany_remedies`).
+        if department == Department::Botany {
+            continue;
+        }
         let level = supplies.level(department);
         supplies.set(department, level + REFILL_PER_ORDER);
         supplies.out_for.remove(&department);
@@ -275,8 +297,12 @@ pub(crate) fn run_supplies(
                 elapsed
             };
             for department in Department::ALL {
-                let level = supplies.level(department);
-                supplies.set(department, level - elapsed / FULL_TO_EMPTY_SECONDS);
+                // Botany's store is its nutrient tank, drawn down by feeding
+                // real beds (`botany::FEED_DRAW`), not by the clock.
+                if department != Department::Botany {
+                    let level = supplies.level(department);
+                    supplies.set(department, level - elapsed / FULL_TO_EMPTY_SECONDS);
+                }
                 if supplies.level(department) > 0.0 {
                     supplies.out_for.remove(&department);
                     continue;
@@ -301,12 +327,20 @@ pub(crate) fn run_supplies(
         if now >= was {
             continue;
         }
-        let text = match now {
-            StockLevel::Low => "we're running low on what Chemistry sends us. Work's slowing down.",
-            StockLevel::Out => {
+        let text = match (now, department) {
+            (StockLevel::Low, Department::Botany) => {
+                "the nutrient tank's running low. The beds won't keep growing on water alone."
+            }
+            (StockLevel::Out, Department::Botany) => {
+                "the nutrient tank's empty. The beds are starving and everything's going slow."
+            }
+            (StockLevel::Low, _) => {
+                "we're running low on what Chemistry sends us. Work's slowing down."
+            }
+            (StockLevel::Out, _) => {
                 "we're out of Chemistry supplies. Everything's taking longer and people are getting careless."
             }
-            StockLevel::Stocked => continue,
+            (StockLevel::Stocked, _) => continue,
         };
         if let Some(radio) = radio.as_mut() {
             radio.push(
@@ -416,7 +450,9 @@ mod tests {
         run_for(&mut app, 10 + FULL_TO_EMPTY_SECONDS as u32 + 10);
         let supplies = app.world().resource::<DepartmentSupplies>();
         for department in Department::ALL {
-            assert_eq!(supplies.reading(department), StockLevel::Out);
+            if department != Department::Botany {
+                assert_eq!(supplies.reading(department), StockLevel::Out);
+            }
         }
         assert_eq!(
             app.world().resource::<Charged>().0,
@@ -431,8 +467,37 @@ mod tests {
         );
         assert_eq!(
             app.world().resource::<Charged>().0,
-            2 * Department::ALL.len(),
+            2 * (Department::ALL.len() - 1),
             "each department out of supplies costs the station",
+        );
+    }
+
+    /// Botany's store is its nutrient tank: only feeding beds draws it down,
+    /// but running it dry still costs. Falsified by draining Botany on the
+    /// clock again, or by skipping it in the penalty loop.
+    #[test]
+    fn the_botany_tank_does_not_drain_on_the_clock_but_still_costs_when_empty() {
+        let mut app = app();
+        let standing = app.world().resource::<Shift>().standing(Department::Botany);
+        run_for(
+            &mut app,
+            GRACE_SECONDS as u32 + FULL_TO_EMPTY_SECONDS as u32 + 10,
+        );
+        assert_eq!(
+            app.world()
+                .resource::<DepartmentSupplies>()
+                .level(Department::Botany),
+            1.0
+        );
+
+        assert!(app
+            .world_mut()
+            .resource_mut::<DepartmentSupplies>()
+            .draw(Department::Botany, 1.0));
+        run_for(&mut app, OUT_PENALTY_SECONDS as u32 + 10);
+        assert_eq!(
+            app.world().resource::<Shift>().standing(Department::Botany),
+            standing - 1,
         );
     }
 

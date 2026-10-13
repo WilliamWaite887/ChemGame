@@ -3744,24 +3744,34 @@ fn draw_department_sellers(
     match department {
         Department::Botany => {
             if let Some(catalog) = catalog {
-                let items: Vec<_> = catalog
-                    .packs()
-                    .iter()
-                    .map(|pack| {
-                        (
-                            pack.label.clone(),
-                            pack.blurb.clone(),
-                            pack.cost,
-                            PanelAction::NpcPack(NpcRequisitionKind::IvyPack(pack.id)),
-                        )
-                    })
-                    .collect();
+                let packs = catalog.packs().iter().map(|pack| {
+                    (
+                        pack.label.clone(),
+                        pack.blurb.clone(),
+                        pack.cost,
+                        PanelAction::NpcPack(NpcRequisitionKind::IvyPack(pack.id)),
+                    )
+                });
+                let crops = catalog.iter().filter(|kind| kind.plantable).map(|kind| {
+                    (
+                        format!("Grow {}", kind.name),
+                        format!(
+                            "Ivy plants a bed of {} for Chemistry. When it is ripe, {} go to the Shared Storage locker. That bed is not feeding Service meanwhile, and Botany takes {} at most.",
+                            kind.name,
+                            crate::utility_ai::CROP_REQUEST_YIELD,
+                            crate::utility_ai::MAX_CROP_REQUESTS,
+                        ),
+                        crate::shift::CROP_REQUEST_COST,
+                        PanelAction::NpcPack(NpcRequisitionKind::IvyCrop(kind.id)),
+                    )
+                });
+                let items: Vec<_> = packs.chain(crops).collect();
                 draw_seller_section(
                     panel,
                     "Botanist Ivy",
                     shift.npc_standing("Botanist Ivy"),
                     shift.credits,
-                    "Sells themed packs off her own trust, not the department's.",
+                    "Sells themed packs, or grows you a crop, off her own trust.",
                     &items,
                 );
             }
@@ -8486,6 +8496,9 @@ fn world_effect_icon(effect: &chem_sim::WorldEffect) -> (BookIcon, &'static str,
         chem_sim::WorldEffect::Sticky { .. } => {
             (BookIcon::Slippery, "Sticky", Color::srgb(0.78, 0.60, 0.30))
         }
+        chem_sim::WorldEffect::Nourish { .. } => {
+            (BookIcon::Heal, "Fertiliser", Color::srgb(0.52, 0.78, 0.36))
+        }
     }
 }
 
@@ -9357,6 +9370,7 @@ fn world_effect_text(effect: &chem_sim::WorldEffect) -> String {
         chem_sim::WorldEffect::Sticky { .. } => {
             "drags at the feet of anyone wading through".to_string()
         }
+        chem_sim::WorldEffect::Nourish { .. } => "feeds whatever is growing in it".to_string(),
         chem_sim::WorldEffect::Slippery { seconds, .. } => {
             format!("slippery enough to floor anyone who walks through it, for {seconds:.0}s")
         }

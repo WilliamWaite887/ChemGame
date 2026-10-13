@@ -17,7 +17,8 @@ use super::{
 ///
 /// This is deliberately independent from `CrewMember.role`. A named character
 /// can retain old dialogue, standing, and save identity while their job profile
-/// moves to a more precise domain, as Botanist Ivy eventually will.
+/// moves to a more precise domain, as Botanist Ivy's has: her role is still
+/// Service, her work is Botany.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum JobDomain {
     Medical,

@@ -1881,6 +1881,9 @@ impl Demand<'_, '_> {
         Some(
             Department::ALL
                 .into_iter()
+                // Botany asks for what its beds actually need, as remedies
+                // (`utility_ai::botany`), never from the generic pool.
+                .filter(|department| *department != Department::Botany)
                 .filter(|department| {
                     supplies.asking(*department, open.get(department).copied().unwrap_or(0))
                 })
@@ -5842,6 +5845,21 @@ mod tests {
             let (role, source) = next_visit(&[(Department::Cargo, 0.0)]).expect("one visitor");
             assert_eq!(role, "Cargo");
             assert_ne!(source, RequestSource::Personal);
+        }
+    }
+
+    /// Botany asks for what its beds need as remedies. An empty nutrient tank
+    /// must not also pull a generic medicine order out of the pool. Falsified
+    /// by dropping the Botany filter in `Demand::asking`.
+    #[test]
+    fn botany_never_draws_a_generic_supply_order() {
+        for _ in 0..20 {
+            if let Some((role, source)) = next_visit(&[(Department::Botany, 0.0)]) {
+                assert!(
+                    role != "Botany" || source == crate::order_intake::RequestSource::Personal,
+                    "Botany sent someone for a generic order"
+                );
+            }
         }
     }
 

@@ -8,7 +8,8 @@
 //! enough, Engineering jury-rigs it (`engineering::JURY_RIG_SECONDS`).
 //!
 //! [`send_tech`] and [`Asks`] are shared with `air::filters`, whose fouled
-//! scrubbers ask for a wash the same way.
+//! scrubbers ask for a wash the same way, and with `botany`, whose troubled
+//! beds and empty nutrient tank ask for what would put them right.
 
 use std::collections::HashMap;
 
@@ -25,11 +26,11 @@ use crate::radio::{RadioChannel, RadioEntry, RadioLog};
 /// Request names that settle an Engineering fault: `engineering:<asset id>`.
 const REQUEST: &str = "engineering:";
 /// Units a fix takes.
-const REMEDY_UNITS: i32 = 10;
+pub(crate) const REMEDY_UNITS: i32 = 10;
 /// How long a tech waits at the counter, seconds.
-const PATIENCE: f32 = 300.0;
+pub(crate) const PATIENCE: f32 = 300.0;
 /// How long before a turned-away or unanswered tech asks again, seconds.
-const RETRY_SECONDS: f32 = 120.0;
+pub(crate) const RETRY_SECONDS: f32 = 120.0;
 /// A fault this severe wants a clean batch.
 const SEVERE: f32 = 0.7;
 const SEVERE_PURITY: f32 = 0.75;
@@ -73,21 +74,28 @@ impl Asks {
     }
 }
 
-/// Sends a free Engineering tech to the counter with `order`, to keep what
+/// Sends a free worker of `role` to the counter with `order`, to keep what
 /// they are handed (`request` names it on the receipt). `None` if nobody can
 /// go right now.
+///
+/// Never a scripted resident: Tech Boyle and Grower Aleksy keep their own
+/// threads, and a covert grower carrying the department's fertiliser home is
+/// not a request the department made.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn send_tech(
     commands: &mut Commands,
     intake: &mut crate::order_intake::Intake,
     residents: &mut crate::crew::AvailableResidents,
     crew: &Query<&CrewMember>,
+    role: &str,
     order: Order,
     request: String,
     label: &str,
 ) -> Option<Entity> {
     let (name, role) = crew
         .iter()
-        .filter(|member| member.role == "Engineering")
+        .filter(|member| member.role == role)
+        .filter(|member| super::scripted_residents::scripted_resident(&member.name).is_none())
         .find(|member| intake.available(&member.name))
         .map(|member| (member.name.clone(), member.role.clone()))?;
     let mut retry = Timer::from_seconds(0.0, TimerMode::Once);
@@ -136,6 +144,9 @@ fn describe(asset: &str, remedy: Remedy) -> (&'static str, String) {
         Remedy::Sealant => "split along the mixing line and bleeding into the vents".into(),
         Remedy::Wash(residue) => residue.look().into(),
         Remedy::Treat(need) => format!("hurt: {}", need.label()),
+        Remedy::Pesticide => "crawling with pests".into(),
+        Remedy::Sterilant => "gone to rot".into(),
+        Remedy::Fertiliser => "starving".into(),
     };
     (name, trouble)
 }
@@ -214,6 +225,7 @@ fn ask_for_remedies(
             &mut intake,
             &mut residents,
             &crew,
+            "Engineering",
             order,
             format!("{REQUEST}{}", asset.id),
             "repair request",

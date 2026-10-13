@@ -407,12 +407,17 @@ fn engineering_profile(name: &str) -> Option<NpcJobProfile> {
         "Systems Tech Adeyemi" => &[COOLANT_CAPABILITY, ATMOS_CAPABILITY],
         _ => return None,
     };
+    // Core staff also judge what the player leaves at the department's intake.
+    let assess = (tier == NarrativeTier::Core)
+        .then_some(super::aid::assessment_capability(JobDomain::Engineering));
     Some(NpcJobProfile::new(
         JobDomain::Engineering,
         tier,
         capabilities
             .iter()
-            .map(|capability| JobCapability::new(*capability)),
+            .copied()
+            .chain(assess)
+            .map(JobCapability::new),
     ))
 }
 
@@ -1037,6 +1042,12 @@ mod tests {
         assert!(torres.can_do(&JobCapability::new(MAINTAIN_CAPABILITY)));
         assert!(torres.can_do(&JobCapability::new(REPAIR_CAPABILITY)));
         assert!(adeyemi.can_do(&JobCapability::new(COOLANT_CAPABILITY)));
+        // The roster listing the capability is not enough: the profile is what
+        // the aid ticket is matched against.
+        let assess = JobCapability::new(super::super::aid::assessment_capability(
+            JobDomain::Engineering,
+        ));
+        assert!(lindqvist.can_do(&assess) && morrow.can_do(&assess));
         assert_eq!(
             [&lindqvist, &morrow, &torres, &adeyemi]
                 .into_iter()

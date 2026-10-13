@@ -2032,6 +2032,80 @@ fn every_named_crew_member_has_a_work_post() {
     }
 }
 
+/// A Botany bed is a plot a worker tends from the aisle, so each bed spot has
+/// to stand beside exactly one grow plot, inside Botany.
+#[test]
+fn every_bed_is_a_walkable_spot_beside_its_own_grow_plot() {
+    let map = parse();
+    let botany: Vec<Bounds> = map
+        .iter()
+        .filter(|entity| classname(entity).as_deref() == Some("func_walkable"))
+        .filter(|entity| property(entity, "room").as_deref() == Some("Botany"))
+        .flat_map(|entity| entity.brushes.iter().map(|brush| footprint(brush)))
+        .collect();
+    let plots: Vec<(f32, f32)> = map
+        .iter()
+        .filter(|entity| property(entity, "kind").as_deref() == Some("bot.grow_plot"))
+        .filter_map(origin_xz)
+        .collect();
+    assert_eq!(plots.len(), crate::utility_ai::BEDS.len());
+    for (bed, _) in crate::utility_ai::BEDS {
+        let spot = map
+            .iter()
+            .filter(|entity| classname(entity).as_deref() == Some("utility_spot"))
+            .find(|entity| property(entity, "id").as_deref() == Some(bed))
+            .unwrap_or_else(|| panic!("{bed} has no utility_spot in {MAP}"));
+        let (x, z) = origin_xz(spot).unwrap();
+        assert!(
+            botany.iter().any(|room| room.holds(Vec3::new(x, 0.0, z))),
+            "{bed} at ({x}, {z}) is outside Botany",
+        );
+        let beside = plots
+            .iter()
+            .filter(|(px, pz)| (px - x).hypot(pz - z) <= 2.5)
+            .count();
+        assert_eq!(beside, 1, "{bed} should stand beside exactly one grow plot");
+    }
+}
+
+/// Ivy's role is Service for the radio, but she works in Botany. Her post
+/// used to sit on the Service floor, so every idle moment walked her out of
+/// the greenhouse.
+#[test]
+fn botany_named_posts_stand_in_botany() {
+    let map = parse();
+    let botany: Vec<Bounds> = map
+        .iter()
+        .filter(|entity| classname(entity).as_deref() == Some("func_walkable"))
+        .filter(|entity| property(entity, "room").as_deref() == Some("Botany"))
+        .flat_map(|entity| entity.brushes.iter().map(|brush| footprint(brush)))
+        .collect();
+    let mut checked = 0;
+    for post in map
+        .iter()
+        .filter(|entity| classname(entity).as_deref() == Some("crew_post"))
+    {
+        let occupant = property(post, "occupant").unwrap_or_default();
+        if ![
+            "Botanist Ivy",
+            "Agronomist Vale",
+            "Grower Chen",
+            "Technician Mbatha",
+        ]
+        .contains(&occupant.as_str())
+        {
+            continue;
+        }
+        let (x, z) = origin_xz(post).expect("a valid crew_post origin");
+        assert!(
+            botany.iter().any(|room| room.holds(Vec3::new(x, 0.0, z))),
+            "{occupant}'s post at ({x}, {z}) is outside Botany",
+        );
+        checked += 1;
+    }
+    assert!(checked >= 1, "no Botany worker has a named post to check");
+}
+
 #[test]
 fn department_dressing_markers_fit_their_authored_rooms() {
     // Each shell-free set keeps the starter bay's 4.6 x 3.6 m authoring
@@ -6598,10 +6672,12 @@ fn utility_spots_are_unique_walkable_and_routable() {
         "cargo.requisition",
         "medical.bed.1",
         "medical.bed.2",
-        "botany.plot.inspect",
-        "botany.irrigation",
-        "botany.plot.tend",
-        "botany.harvest.process",
+        "botany.bed.1",
+        "botany.bed.2",
+        "botany.bed.3",
+        "botany.bed.4",
+        "botany.bed.5",
+        "botany.bed.6",
         "botany.output.shelf",
         "engineering.generator.inspect",
         "engineering.breaker.maintenance",

@@ -636,6 +636,7 @@ pub(crate) const COMPED_PATIENCE_BONUS_SECONDS: f32 = 30.0;
 #[allow(clippy::too_many_arguments)]
 pub fn apply_requisition(
     commands: &mut Commands,
+    residents: &mut crate::crew::AvailableResidents,
     shift: &mut Shift,
     knowledge: &mut Knowledge,
     station: &StationData,
@@ -652,7 +653,8 @@ pub fn apply_requisition(
     if kind == RequisitionKind::ProduceCrate && (catalog.is_none() || already_present) {
         return false;
     }
-    if !shift.try_spend(kind.price(shift)) {
+    let price = kind.price(shift);
+    if !shift.try_spend(price) {
         return false;
     }
 
@@ -668,7 +670,17 @@ pub fn apply_requisition(
             // already in the room.
             if let Some(catalog) = catalog {
                 let items = produce::balanced_crate(catalog, present_produce, rng);
-                produce::spawn_named_delivery(commands, station, catalog.courier_name(), items);
+                if !produce::spawn_named_delivery(
+                    commands,
+                    residents,
+                    station,
+                    catalog.courier_name(),
+                    items,
+                ) {
+                    // Nobody free to bring it: the crate is not bought.
+                    shift.credits += price;
+                    return false;
+                }
             }
         }
         RequisitionKind::ResearchGrant => {
@@ -771,6 +783,9 @@ pub enum NpcRequisitionKind {
     BexStaff,
     LindqvistAxe,
     LindqvistChemicalJet,
+    /// A bed of one crop, grown for Chemistry and left in the Shared Storage
+    /// locker. Appended: client messages carry the variant index.
+    IvyCrop(produce::ProduceId),
 }
 
 impl NpcRequisitionKind {
@@ -778,7 +793,7 @@ impl NpcRequisitionKind {
     /// [`Shift::npc_standing`]/[`Shift::adjust_npc`] key on.
     pub fn owner(self) -> &'static str {
         match self {
-            NpcRequisitionKind::IvyPack(_) => "Botanist Ivy",
+            NpcRequisitionKind::IvyPack(_) | NpcRequisitionKind::IvyCrop(_) => "Botanist Ivy",
             NpcRequisitionKind::SatoPack(_) | NpcRequisitionKind::SatoWaterGun => "Miner Sato",
             NpcRequisitionKind::LindqvistOverclock
             | NpcRequisitionKind::LindqvistSyringeGun
@@ -810,6 +825,9 @@ pub(crate) const BATON_COST: i32 = 6;
 pub(crate) const STAFF_COST: i32 = 8;
 pub(crate) const AXE_COST: i32 = 8;
 pub(crate) const CHEMICAL_JET_COST: i32 = 8;
+/// One bed grown for Chemistry. Cheaper than a pack, since it takes a bed's
+/// whole cycle to arrive. First pass, not playtested.
+pub(crate) const CROP_REQUEST_COST: i32 = 2;
 
 /// Every `*_COST`, `RequisitionKind::cost` and authored pack `cost` is on the
 /// old 2-10 standing scale; this turns it into credits, so the relative
@@ -839,6 +857,12 @@ impl NpcRequisitionKind {
     pub fn cost(self, station: &StationData, catalog: Option<&ProduceCatalog>) -> Option<i32> {
         Some(match self {
             NpcRequisitionKind::IvyPack(id) => catalog?.pack(id)?.cost,
+            NpcRequisitionKind::IvyCrop(id) => {
+                catalog?
+                    .iter()
+                    .find(|kind| kind.id == id && kind.plantable)?;
+                CROP_REQUEST_COST
+            }
             NpcRequisitionKind::SatoPack(id) => station.config.supply.pack(id)?.cost,
             NpcRequisitionKind::SatoWaterGun => WATER_GUN_COST,
             NpcRequisitionKind::LindqvistOverclock => OVERCLOCK_COST,
@@ -878,6 +902,7 @@ impl NpcRequisitionKind {
 #[allow(clippy::too_many_arguments)]
 pub fn apply_npc_requisition(
     commands: &mut Commands,
+    residents: &mut crate::crew::AvailableResidents,
     shift: &mut Shift,
     station: &StationData,
     catalog: Option<&ProduceCatalog>,
@@ -886,6 +911,7 @@ pub fn apply_npc_requisition(
     delivery_station: DeliveryStation,
     estranged: &crate::estrangement::Estranged,
     already_present: bool,
+    botany: Option<&mut crate::utility_ai::BotanyWorkState>,
     kind: NpcRequisitionKind,
 ) -> bool {
     let owner = kind.owner();
@@ -904,10 +930,20 @@ pub fn apply_npc_requisition(
     let Some(price) = kind.price(shift, station, catalog) else {
         return false;
     };
+    // Botany takes only so many crops at once; a request it cannot plant is
+    // not sold.
+    if matches!(kind, NpcRequisitionKind::IvyCrop(_))
+        && !botany
+            .as_deref()
+            .is_some_and(|beds| beds.can_take_request())
+    {
+        return false;
+    }
     if !shift.try_spend(price) {
         return false;
     }
     match kind {
+        NpcRequisitionKind::IvyCrop(crop) => botany.is_some_and(|beds| beds.request_crop(crop)),
         NpcRequisitionKind::IvyPack(pack_id) => {
             let Some(catalog) = catalog else {
                 return false;
@@ -915,7 +951,17 @@ pub fn apply_npc_requisition(
             let Some(pack) = catalog.pack(pack_id) else {
                 return false;
             };
-            produce::spawn_named_delivery(commands, station, owner, pack.expand_items());
+            if !produce::spawn_named_delivery(
+                commands,
+                residents,
+                station,
+                owner,
+                pack.expand_items(),
+            ) {
+                // Ivy is down or busy: the pack is not bought.
+                shift.credits += price;
+                return false;
+            }
             true
         }
         NpcRequisitionKind::SatoPack(pack_id) => {
@@ -1038,6 +1084,7 @@ fn handle_requisition(
     mut knowledge: ResMut<Knowledge>,
     catalog: Option<Res<ProduceCatalog>>,
     present_crew: Query<&CrewMember, NotResident>,
+    mut residents: crate::crew::AvailableResidents,
     present_produce: Query<&Produce>,
     db: Res<ChemDb>,
     mut suspicion: Option<ResMut<SecuritySuspicion>>,
@@ -1071,6 +1118,7 @@ fn handle_requisition(
         }
         if !apply_requisition(
             &mut commands,
+            &mut residents,
             &mut shift,
             &mut knowledge,
             &station,
@@ -1112,6 +1160,8 @@ fn handle_npc_requisition(
     delivery_stations: Option<Res<DeliveryStations>>,
     estranged: Option<Res<crate::estrangement::Estranged>>,
     present_crew: Query<&CrewMember, NotResident>,
+    mut residents: crate::crew::AvailableResidents,
+    mut botany: Option<ResMut<crate::utility_ai::BotanyWorkState>>,
     mut radio: ResMut<RadioLog>,
 ) {
     // Only `StationData` is unconditionally required — `catalog` is Ivy-only
@@ -1135,6 +1185,7 @@ fn handle_npc_requisition(
         let already_present = produce::courier_present(request.kind.owner(), &present_crew);
         if !apply_npc_requisition(
             &mut commands,
+            &mut residents,
             &mut shift,
             &station,
             catalog.as_deref(),
@@ -1143,6 +1194,7 @@ fn handle_npc_requisition(
             delivery_station,
             estranged,
             already_present,
+            botany.as_deref_mut(),
             request.kind,
         ) {
             continue;
@@ -1644,6 +1696,11 @@ struct ProgressSave {
     /// `utility_ai::supply`.
     #[serde(default)]
     department_supply: HashMap<Department, f32>,
+    /// Botany's beds: what each grows and how far along, dry or starved.
+    /// `None` in a save from before the beds were real, which starts fresh.
+    /// See `utility_ai::botany`.
+    #[serde(default)]
+    botany_beds: Option<crate::utility_ai::BotanyWorkState>,
     /// See `orders::Shift::evacuated`.
     #[serde(default)]
     evacuated: bool,
@@ -2000,6 +2057,9 @@ fn load_progress(
     if let Some(supplies) = covert.supplies.as_mut() {
         supplies.restore(&save.department_supply);
     }
+    if let (Some(beds), Some(saved)) = (covert.botany.as_mut(), save.botany_beds.as_ref()) {
+        beds.restore(saved);
+    }
     info!(
         "resuming with {} delivered, {} botched",
         shift.succeeded, shift.botched
@@ -2064,6 +2124,8 @@ pub struct CovertPersistence<'w> {
     /// Each department's Chemistry supplies. Here for the same ceiling, and
     /// because a reload that refilled them would be a free restock.
     pub supplies: Option<ResMut<'w, crate::utility_ai::DepartmentSupplies>>,
+    /// Botany's beds. Same ceiling; a reload must not ripen or water them.
+    pub botany: Option<ResMut<'w, crate::utility_ai::BotanyWorkState>>,
     /// Who has secretly turned. Same ceiling; a reload must not free them.
     pub allegiance: Option<ResMut<'w, crate::allegiance::AllegianceLedger>>,
     /// The Spy's private operation. Same ceiling; a reload must not refill it.
@@ -2231,6 +2293,7 @@ fn persist_progress(
             .as_ref()
             .map(|supplies| supplies.snapshot())
             .unwrap_or_default(),
+        botany_beds: covert.botany.as_deref().cloned(),
     };
     if written.0.as_ref() == Some(&save) {
         return;
@@ -3087,6 +3150,114 @@ mod tests {
         app.update();
     }
 
+    /// A shift app with the produce catalog loaded, a resident Ivy, and money.
+    fn ivy_app(collapsed: bool) -> (App, Entity) {
+        let mut app = shift_app();
+        let config: produce::ProduceConfig =
+            ron::from_str(include_str!("../../assets/data/station.produce.ron")).unwrap();
+        let catalog = ProduceCatalog::from_config(&config, &chemistry().reagents);
+        app.insert_resource(catalog);
+        app.world_mut().resource_mut::<Shift>().credits = 10_000;
+        let mut body = crate::body::Body::default();
+        body.0.collapsed = collapsed;
+        app.world_mut().spawn((
+            CrewMember {
+                name: "Botanist Ivy".into(),
+                role: "Service".into(),
+            },
+            body,
+            crate::body::Bloodstream::default(),
+            crate::crew::StationResident,
+            crate::crew::Ambient::new(5.0),
+            Transform::default(),
+        ));
+        let board = board(&mut app);
+        (app, board)
+    }
+
+    fn ivies(app: &mut App) -> (usize, usize) {
+        let world = app.world_mut();
+        let mut crew = world.query::<(&CrewMember, Has<produce::ProduceDelivery>)>();
+        let ivies: Vec<bool> = crew
+            .iter(world)
+            .filter(|(member, _)| member.name == "Botanist Ivy")
+            .map(|(_, carrying)| carrying)
+            .collect();
+        (
+            ivies.len(),
+            ivies.iter().filter(|carrying| **carrying).count(),
+        )
+    }
+
+    /// Ivy lives in Botany. Buying a pack used to spawn a second Ivy at the
+    /// door while the first kept working.
+    #[test]
+    fn buying_a_pack_recalls_resident_ivy_instead_of_spawning_a_second() {
+        let (mut app, board) = ivy_app(false);
+        npc_requisition(
+            &mut app,
+            board,
+            NpcRequisitionKind::IvyPack(produce::ProducePackId(0)),
+        );
+        assert_eq!(ivies(&mut app), (1, 1), "one Ivy, and she is carrying it");
+        assert!(app.world().resource::<Shift>().credits < 10_000);
+    }
+
+    #[test]
+    fn a_pack_ivy_cannot_bring_costs_nothing() {
+        let (mut app, board) = ivy_app(true);
+        npc_requisition(
+            &mut app,
+            board,
+            NpcRequisitionKind::IvyPack(produce::ProducePackId(0)),
+        );
+        assert_eq!(ivies(&mut app), (1, 0), "no second Ivy, nothing carried");
+        assert_eq!(app.world().resource::<Shift>().credits, 10_000);
+    }
+
+    fn crop_purchase(full: bool) -> App {
+        let (mut app, board) = ivy_app(false);
+        let mut beds = crate::utility_ai::BotanyWorkState::default();
+        if full {
+            for _ in 0..crate::utility_ai::MAX_CROP_REQUESTS {
+                assert!(beds.request_crop(produce::ProduceId(1)));
+            }
+        }
+        app.insert_resource(beds);
+        npc_requisition(
+            &mut app,
+            board,
+            NpcRequisitionKind::IvyCrop(produce::ProduceId(3)),
+        );
+        app
+    }
+
+    #[test]
+    fn a_crop_request_is_queued_for_the_next_free_bed() {
+        let app = crop_purchase(false);
+        assert!(app.world().resource::<Shift>().credits < 10_000);
+        assert_eq!(
+            app.world()
+                .resource::<crate::utility_ai::BotanyWorkState>()
+                .requests,
+            vec![produce::ProduceId(3)]
+        );
+    }
+
+    /// Falsified by charging before asking Botany whether it has room.
+    #[test]
+    fn a_refused_crop_request_costs_nothing() {
+        let app = crop_purchase(true);
+        assert_eq!(app.world().resource::<Shift>().credits, 10_000);
+        assert_eq!(
+            app.world()
+                .resource::<crate::utility_ai::BotanyWorkState>()
+                .requests
+                .len(),
+            crate::utility_ai::MAX_CROP_REQUESTS
+        );
+    }
+
     #[test]
     fn each_confrontation_item_is_bought_from_the_right_seller_at_the_right_price() {
         let cases = [
@@ -3934,6 +4105,28 @@ mod tests {
             supplies.reading(Department::Cargo),
             crate::utility_ai::StockLevel::Stocked
         );
+    }
+
+    /// A reload must not water or ripen the beds, and a save from before the
+    /// beds were real loads into a fresh greenhouse.
+    #[test]
+    fn botany_beds_round_trip_through_progress_and_an_old_save_loads_fresh() {
+        let mut beds = crate::utility_ai::BotanyWorkState::default();
+        beds.plots[0].water = 0.05;
+        beds.plots[0].state = crate::utility_ai::BotanyPlotState::Ripe;
+        beds.completed_batches = 7;
+        let save = ProgressSave {
+            botany_beds: Some(beds.clone()),
+            ..default()
+        };
+        let text = ron::ser::to_string(&save).unwrap();
+        let restored: ProgressSave = ron::from_str(&text).unwrap();
+        let mut fresh = crate::utility_ai::BotanyWorkState::default();
+        fresh.restore(restored.botany_beds.as_ref().unwrap());
+        assert_eq!(fresh, beds);
+
+        let old: ProgressSave = ron::from_str("()").unwrap();
+        assert!(old.botany_beds.is_none());
     }
 
     #[test]
