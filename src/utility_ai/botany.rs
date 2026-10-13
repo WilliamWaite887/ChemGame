@@ -152,6 +152,15 @@ const OUTPUT_SHELF_RADIUS_SQUARED: f32 = 1.0;
 /// busy greenhouse never crowds the player out of their own storage.
 const BOTANY_LOCKER_SHARE: usize = 6;
 const BOTANY_TOXIC_EXPOSURE: &str = "botany.processing.toxic_exposure";
+const BOTANY_TASTE_TEST: &str = "botany.feeding.taste_test";
+const BOTANY_SNACK: &str = "botany.harvest.snack";
+/// What the tank holds when nobody has delivered anything yet.
+const DEFAULT_FERTILISER: &str = "ammonia";
+/// One swig from the nutrient tank, and how much tank junk comes with it.
+const SWIG_UNITS: i32 = 5;
+const SWIG_RESIDUE_UNITS: i32 = 2;
+/// The soil a crop eaten off the plant brings with it.
+const SNACK_RESIDUE_UNITS: i32 = 3;
 const BOTANY_PROBLEM_POLICY: DepartmentProblemPolicy = DepartmentProblemPolicy {
     domain: JobDomain::Botany,
     opening_grace: 60.0,
@@ -350,6 +359,10 @@ pub struct BotanyWorkState {
     /// free. See [`Self::request_crop`].
     #[serde(default)]
     pub requests: Vec<ProduceId>,
+    /// The reagent key of the fertiliser last poured in, which is what a
+    /// botanist swallows if they drink from the tank.
+    #[serde(default)]
+    pub fertiliser: Option<String>,
 }
 
 impl Default for BotanyWorkState {
@@ -369,6 +382,7 @@ impl Default for BotanyWorkState {
             completed_batches: 0,
             tank_residue: Solution::unbounded(),
             requests: Vec::new(),
+            fertiliser: None,
         }
     }
 }
@@ -402,6 +416,7 @@ impl BotanyWorkState {
         self.completed_batches = saved.completed_batches;
         self.tank_residue = saved.tank_residue.clone();
         self.requests = saved.requests.clone();
+        self.fertiliser = saved.fertiliser.clone();
     }
 
     /// Whether Botany can take another crop for Chemistry.
@@ -616,6 +631,10 @@ impl BotanyJobKind {
         let risk = match self {
             Self::ProcessHarvest => 0.12,
             Self::CleanQuarantine => 0.08,
+            // Someone always wants to know what the fertiliser tastes like.
+            Self::FeedPlot => 0.06,
+            // Or the crops.
+            Self::HarvestPlot => 0.05,
             _ => 0.0,
         };
         Normalized::new(risk).expect("Botany job risk is normalized")
@@ -638,6 +657,10 @@ pub struct BotanyJobCompleted {
 impl DepartmentProblemDirector {
     pub fn force_next_botany_exposure(&mut self) {
         self.force_next(JobDomain::Botany, BOTANY_TOXIC_EXPOSURE);
+    }
+
+    pub fn force_next_botany_taste_test(&mut self) {
+        self.force_next(JobDomain::Botany, BOTANY_TASTE_TEST);
     }
 }
 
@@ -1211,6 +1234,12 @@ fn receive_botany_remedies(
                 if let Some(supplies) = supplies.as_deref_mut() {
                     supplies.refill(Department::Botany, working.as_f32() * TANK_PER_UNIT);
                 }
+                state.fertiliser = receipt
+                    .accepted
+                    .iter()
+                    .filter(|(id, _)| remedy.accepts(db.reagents.get(*id)))
+                    .max_by_key(|(_, amount)| amount.raw())
+                    .map(|(id, _)| db.reagents.get(id).key.clone());
                 spend(&mut leftover, remedy, &db, working);
                 let _ = leftover.transfer_to(&mut state.tank_residue, leftover.total_volume());
                 "That'll feed them. Topping the tank up now.".to_string()
@@ -1536,9 +1565,107 @@ fn announce_locker_drop(
     );
 }
 
+/// What went wrong at work. Two of the three are a botanist doing something
+/// daft with the real chemistry in front of them, so what they swallow is
+/// what Chemistry actually supplied: clean fertiliser is a funny story,
+/// ammonia is a Medical case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BotanyAccident {
+    /// Processing a poisonous crop bare-handed.
+    ToxicHandling,
+    /// A swig from the nutrient tank, "to see what the plants see".
+    TasteTest,
+    /// A crop eaten straight off the plant, soil and all.
+    Snack,
+}
+
+impl BotanyAccident {
+    fn for_completion(kind: BotanyJobKind, hazardous: bool) -> Option<Self> {
+        match kind {
+            BotanyJobKind::ProcessHarvest if hazardous => Some(Self::ToxicHandling),
+            BotanyJobKind::FeedPlot => Some(Self::TasteTest),
+            BotanyJobKind::HarvestPlot => Some(Self::Snack),
+            _ => None,
+        }
+    }
+
+    fn problem(self) -> &'static str {
+        match self {
+            Self::ToxicHandling => BOTANY_TOXIC_EXPOSURE,
+            Self::TasteTest => BOTANY_TASTE_TEST,
+            Self::Snack => BOTANY_SNACK,
+        }
+    }
+}
+
+/// What the worker swallows, taken out of the real tank or bed. Empty for
+/// handling a toxic crop, which is skin, not mouth.
+fn accident_dose(
+    accident: BotanyAccident,
+    state: &mut BotanyWorkState,
+    plot_id: &str,
+    catalog: Option<&ProduceCatalog>,
+    db: &ChemDb,
+) -> Solution {
+    let mut dose = Solution::unbounded();
+    match accident {
+        BotanyAccident::ToxicHandling => {}
+        BotanyAccident::TasteTest => {
+            let fertiliser = state.fertiliser.as_deref().unwrap_or(DEFAULT_FERTILISER);
+            if let Some(id) = db.reagents.id_of(fertiliser) {
+                let _ = dose.add(id, Units::whole(SWIG_UNITS));
+            }
+            let mut junk = state.tank_residue.split(Units::whole(SWIG_RESIDUE_UNITS));
+            let _ = junk.transfer_to(&mut dose, junk.total_volume());
+        }
+        BotanyAccident::Snack => {
+            let Some(plot) = state.plot_mut(plot_id) else {
+                return dose;
+            };
+            if let Some(kind) =
+                catalog.and_then(|catalog| catalog.iter().find(|k| k.id == plot.crop))
+            {
+                for (reagent, amount) in &kind.yields {
+                    let _ = dose.add(*reagent, *amount);
+                }
+            }
+            let mut soil = plot.residue.split(Units::whole(SNACK_RESIDUE_UNITS));
+            let _ = soil.transfer_to(&mut dose, soil.total_volume());
+        }
+    }
+    dose
+}
+
+/// What the station hears. `None` for a harmless swallow nobody needs to
+/// know about.
+fn accident_line(
+    accident: BotanyAccident,
+    harmful: bool,
+    name: &str,
+    crop: &str,
+) -> Option<String> {
+    Some(match (accident, harmful) {
+        (BotanyAccident::ToxicHandling, _) => return None,
+        (BotanyAccident::TasteTest, true) => format!(
+            "{name} drank from the nutrient tank to see what the plants see. Medical's been called. Nobody else is to drink the fertiliser."
+        ),
+        (BotanyAccident::TasteTest, false) => format!(
+            "{name} tried the fertiliser. Reports it's fine, actually. Nobody else is to try the fertiliser."
+        ),
+        (BotanyAccident::Snack, true) => format!(
+            "{name} ate a {crop} straight off the plant. Medical's on the way. Please stop eating the crops."
+        ),
+        (BotanyAccident::Snack, false) => return None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_botany_workplace_risk(
     time: Res<Time>,
     stability: Res<crate::instability::StationStability>,
+    db: Option<Res<ChemDb>>,
+    catalog: Option<Res<ProduceCatalog>>,
+    mut radio: Option<ResMut<RadioLog>>,
     mut completions: MessageReader<BotanyJobCompleted>,
     mut created: MessageWriter<IncidentCreated>,
     mut state: ResMut<BotanyWorkState>,
@@ -1556,22 +1683,26 @@ fn apply_botany_workplace_risk(
 
     struct PreparedBotanyProblem {
         candidate: DepartmentProblemCandidate,
+        accident: BotanyAccident,
         location: Vec3,
         plot_id: String,
+        name: String,
     }
 
     let mut candidates = Vec::new();
     {
         let workers = workers.p0();
         for completion in completions.read() {
-            if BotanyJobKind::from_id(&completion.kind) != Some(BotanyJobKind::ProcessHarvest) {
+            let Some(accident) = BotanyJobKind::from_id(&completion.kind)
+                .and_then(|kind| BotanyAccident::for_completion(kind, completion.hazardous))
+            else {
                 continue;
-            }
+            };
             let Some(plot) = state.plot(&completion.plot_id) else {
                 continue;
             };
             // Processing a poisonous crop, which has just left the bed fallow.
-            if !completion.hazardous || plot.state != BotanyPlotState::Fallow {
+            if accident == BotanyAccident::ToxicHandling && plot.state != BotanyPlotState::Fallow {
                 continue;
             }
             let Ok((member, transform)) = workers.get(completion.worker) else {
@@ -1579,15 +1710,17 @@ fn apply_botany_workplace_risk(
             };
             candidates.push(PreparedBotanyProblem {
                 candidate: DepartmentProblemCandidate::new(
-                    BOTANY_TOXIC_EXPOSURE,
+                    accident.problem(),
                     JobDomain::Botany,
                     IncidentKind::Poisoning,
                     completion.worker,
                     completion.risk,
                     stable_text_key(&format!("{}:{}", member.name, completion.plot_id)),
                 ),
+                accident,
                 location: transform.translation,
                 plot_id: completion.plot_id.clone(),
+                name: member.name.clone(),
             });
         }
     }
@@ -1596,13 +1729,18 @@ fn apply_botany_workplace_risk(
     let mut workers = workers.p1();
     for prepared in candidates {
         let subject = prepared.candidate.subject;
-        if !state
-            .plot(&prepared.plot_id)
-            .is_some_and(|plot| plot.state == BotanyPlotState::Fallow)
+        let accident = prepared.accident;
+        if accident == BotanyAccident::ToxicHandling
+            && !state
+                .plot(&prepared.plot_id)
+                .is_some_and(|plot| plot.state == BotanyPlotState::Fallow)
         {
             continue;
         }
-        let Ok((mut body, blood)) = workers.get_mut(subject) else {
+        if accident != BotanyAccident::ToxicHandling && db.is_none() {
+            continue;
+        }
+        let Ok((mut body, mut blood)) = workers.get_mut(subject) else {
             continue;
         };
         let ProblemPermitDecision::Permit(permit) = problems.request_permit(
@@ -1613,6 +1751,51 @@ fn apply_botany_workplace_risk(
         ) else {
             continue;
         };
+
+        // Swallowed whatever it was, and only now do we find out what it does.
+        let harmful = match db.as_deref() {
+            Some(db) if accident != BotanyAccident::ToxicHandling => {
+                let mut dose = accident_dose(
+                    accident,
+                    &mut state,
+                    &prepared.plot_id,
+                    catalog.as_deref(),
+                    db,
+                );
+                let harmful = crate::chem_world::assess_exposure(
+                    &dose,
+                    chem_sim::Route::Ingested,
+                    &body,
+                    &blood.as_deref().cloned().unwrap_or_default(),
+                    db,
+                )
+                .harmful;
+                if let Some(blood) = blood.as_deref_mut() {
+                    let _ = blood
+                        .0
+                        .receive(&mut dose, chem_sim::Route::Ingested, &mut body.0, db);
+                }
+                harmful
+            }
+            _ => true,
+        };
+        let crop = state
+            .plot(&prepared.plot_id)
+            .map(|plot| crop_name(catalog.as_deref(), plot.crop))
+            .unwrap_or_else(|| "crop".into());
+        if let (Some(line), Some(radio)) = (
+            accident_line(accident, harmful, &prepared.name, &crop),
+            radio.as_deref_mut(),
+        ) {
+            let entry = RadioEntry::new(channel_for("Botany"), line).speaker("Botany Desk");
+            radio.push(if harmful { entry.negative() } else { entry });
+        }
+        if !harmful {
+            // A funny story, not a casualty: nothing for Medical to do.
+            problems.abort(permit);
+            continue;
+        }
+
         let snapshot = permit.stability();
         let severity = botany_exposure_severity_from_snapshot(snapshot);
         let Ok(id) = incidents.create(
@@ -1638,10 +1821,12 @@ fn apply_botany_workplace_risk(
                 .0
                 .reconcile_collapse(&mut body.0, previously_collapsed);
         }
-        state
-            .plot_mut(&prepared.plot_id)
-            .expect("the Botany plot was rechecked above")
-            .state = BotanyPlotState::Quarantined;
+        if accident == BotanyAccident::ToxicHandling {
+            state
+                .plot_mut(&prepared.plot_id)
+                .expect("the Botany plot was rechecked above")
+                .state = BotanyPlotState::Quarantined;
+        }
         problems.commit(permit);
         created.write(IncidentCreated {
             id,
@@ -3013,6 +3198,123 @@ mod tests {
             0
         );
         assert_eq!(app.world().resource::<IncidentLedger>().active().count(), 1);
+    }
+
+    /// One forced accident of `kind` on bed 0, returning the worker's toxin
+    /// damage, whether an incident opened, and what the radio said.
+    fn goofy_accident(
+        kind: BotanyJobKind,
+        setup: impl FnOnce(&mut BotanyWorkState),
+    ) -> (chem_sim::Units, bool, Vec<String>) {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<crate::instability::StationStability>()
+            .init_resource::<DepartmentProblemDirector>()
+            .init_resource::<IncidentLedger>()
+            .init_resource::<RadioLog>()
+            .init_resource::<BotanyWorkState>()
+            .insert_resource(db())
+            .insert_resource(produce_catalog())
+            .add_message::<BotanyJobCompleted>()
+            .add_message::<IncidentCreated>()
+            .add_systems(Update, apply_botany_workplace_risk);
+        setup(&mut app.world_mut().resource_mut::<BotanyWorkState>());
+        let worker = app
+            .world_mut()
+            .spawn((
+                CrewMember {
+                    name: "Grower Chen".into(),
+                    role: "Botany".into(),
+                },
+                Transform::default(),
+                crate::body::Body::default(),
+                crate::body::Bloodstream::default(),
+            ))
+            .id();
+        let problem = match kind {
+            BotanyJobKind::FeedPlot => BOTANY_TASTE_TEST,
+            _ => BOTANY_SNACK,
+        };
+        app.world_mut()
+            .resource_mut::<DepartmentProblemDirector>()
+            .force_next(JobDomain::Botany, problem);
+        app.world_mut().write_message(BotanyJobCompleted {
+            worker,
+            plot_id: BEDS[0].0.into(),
+            kind: kind.id().into(),
+            risk: kind.risk(),
+            output: None,
+            hazardous: false,
+        });
+        app.update();
+        let toxin = app
+            .world()
+            .get::<crate::body::Body>(worker)
+            .unwrap()
+            .0
+            .damage
+            .toxin;
+        let opened = app
+            .world()
+            .resource::<IncidentLedger>()
+            .active()
+            .next()
+            .is_some();
+        let lines = app
+            .world()
+            .resource::<RadioLog>()
+            .entries
+            .iter()
+            .map(|entry| entry.text.clone())
+            .collect();
+        (toxin, opened, lines)
+    }
+
+    /// A botanist drinks from the tank. What the tank holds decides whether
+    /// that is a Medical case or a funny story.
+    #[test]
+    fn a_swig_of_ammonia_is_a_medical_case_and_saltpetre_is_a_story() {
+        let (toxin, opened, lines) = goofy_accident(BotanyJobKind::FeedPlot, |state| {
+            state.fertiliser = Some("ammonia".into());
+        });
+        assert!(opened && toxin.is_positive(), "ammonia is a poisoning");
+        assert!(lines.iter().any(|line| line.contains("nutrient tank")));
+
+        let (toxin, opened, lines) = goofy_accident(BotanyJobKind::FeedPlot, |state| {
+            state.fertiliser = Some("saltpetre".into());
+        });
+        assert!(!opened && toxin.is_zero(), "clean fertiliser hurts nobody");
+        assert!(lines.iter().any(|line| line.contains("fine, actually")));
+    }
+
+    #[test]
+    fn eating_a_destroying_angel_off_the_plant_is_a_poisoning_and_corn_is_lunch() {
+        let (_, opened, lines) = goofy_accident(BotanyJobKind::HarvestPlot, |state| {
+            state.plots[0].crop = ProduceId(12);
+        });
+        assert!(opened, "Destroying Angel");
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("straight off the plant")));
+
+        let (toxin, opened, lines) = goofy_accident(BotanyJobKind::HarvestPlot, |state| {
+            state.plots[0].crop = ProduceId(3);
+        });
+        assert!(
+            !opened && toxin.is_zero() && lines.is_empty(),
+            "corn is lunch"
+        );
+    }
+
+    /// The soil decides too: corn grown in pesticide residue is not lunch.
+    #[test]
+    fn a_crop_from_poisoned_soil_poisons_the_snacker() {
+        let amanitin = db().reagents.id_of("amanitin").unwrap();
+        let (_, opened, _) = goofy_accident(BotanyJobKind::HarvestPlot, |state| {
+            state.plots[0].crop = ProduceId(3);
+            let _ = state.plots[0].residue.add(amanitin, Units::whole(10));
+        });
+        assert!(opened);
     }
 
     #[test]

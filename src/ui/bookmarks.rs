@@ -152,8 +152,8 @@ impl Bookmark {
     /// screen. The pair straddles centre rather than hanging below it.
     fn offset(self) -> f32 {
         match self {
-            Self::Menus => -(TAB_HEIGHT + 4.0),
-            Self::Backpack => 4.0,
+            Self::Backpack => -(TAB_HEIGHT + 4.0),
+            Self::Menus => 4.0,
         }
     }
 
@@ -1166,10 +1166,10 @@ mod tests {
     fn the_two_tabs_straddle_the_centre_without_overlapping() {
         let menus = Bookmark::Menus.offset();
         let backpack = Bookmark::Backpack.offset();
-        assert!(menus < 0.0, "the menus tab sits above centre");
-        assert!(backpack > 0.0, "the backpack tab sits below centre");
+        assert!(backpack < 0.0, "the backpack tab sits above centre");
+        assert!(menus > 0.0, "the menus tab sits below centre");
         assert!(
-            backpack - (menus + TAB_HEIGHT) >= 0.0,
+            menus - (backpack + TAB_HEIGHT) >= 0.0,
             "the tabs must not overlap"
         );
     }

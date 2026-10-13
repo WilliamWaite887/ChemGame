@@ -1,0 +1,779 @@
+//! Opt-in screenshots of production UI builders, using disposable presentation fixtures.
+//! Run: cargo test --bin chemgame render_ui_design_previews -- --ignored --nocapture
+use super::*;
+use bevy::{
+    asset::RenderAssetUsages,
+    camera::RenderTarget,
+    render::{
+        render_resource::{Extent3d, PollType, TextureDimension, TextureFormat, TextureUsages},
+        renderer::RenderDevice,
+        view::screenshot::{save_to_disk, Screenshot},
+        RenderPlugin,
+    },
+    window::ExitCondition,
+    winit::WinitPlugin,
+};
+use std::path::PathBuf;
+
+#[derive(Component)]
+struct Fixture;
+
+fn resources(app: &mut App) {
+    if !app.world().contains_resource::<AssetServer>() {
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            ImagePlugin::default(),
+        ));
+    }
+    let data = chem_sim::ChemData::from_ron(
+        include_str!("../../assets/data/chem.reagents.ron"),
+        include_str!("../../assets/data/chem.reactions.ron"),
+    )
+    .unwrap();
+    let mut knowledge = Knowledge::new(&data);
+    knowledge.unlock_all(&data);
+    let produce: crate::produce::ProduceConfig =
+        ron::from_str(include_str!("../../assets/data/station.produce.ron")).unwrap();
+    app.insert_resource(ProduceCatalog::from_config(&produce, &data.reagents))
+        .insert_resource(ChemDb(data))
+        .insert_resource(knowledge)
+        .insert_resource(StationData {
+            crew: Vec::new(),
+            config: ron::from_str(include_str!("../../assets/data/station.orders.ron")).unwrap(),
+        })
+        .init_resource::<BookView>()
+        .init_resource::<BookIconAssets>()
+        .init_resource::<HplcView>()
+        .init_resource::<ShopView>()
+        .init_resource::<SocialView>()
+        .init_resource::<LastPanel>()
+        .init_resource::<CarriedScroll>()
+        .init_resource::<Shift>()
+        .init_resource::<RadioLog>()
+        .init_resource::<mixing::PackagingDraft>()
+        .init_resource::<mixing::AmountDraft>()
+        .init_resource::<mixing::TransferTargets>()
+        .add_systems(Update, (sync_panel, restore_panel_scroll).chain());
+}
+
+fn request(world: &mut World, name: &str, role: &str, seconds: f32) -> Entity {
+    let reagent = world.resource::<ChemDb>().reagent("dylovene");
+    world
+        .spawn((
+            Fixture,
+            CrewMember {
+                name: name.into(),
+                role: role.into(),
+            },
+            Order {
+                reagent,
+                specific: false,
+                minimum_purity: 0.0,
+                amount: Units::whole(20),
+                plea: String::new(),
+                patience: 240.0,
+                waited: 240.0 - seconds,
+                remedy: Some(crate::orders::Remedy::Treat(crate::orders::Need::Poisoning)),
+            },
+            crate::order_intake::AcceptedOrder { sequence: 1 },
+        ))
+        .id()
+}
+
+fn prepare(app: &mut App, case: &str) {
+    let world = app.world_mut();
+    let old: Vec<_> = world
+        .query_filtered::<Entity, With<Fixture>>()
+        .iter(world)
+        .collect();
+    for entity in old {
+        world.despawn(entity);
+    }
+    *world.resource_mut::<LastPanel>() = default();
+    *world.resource_mut::<BookView>() = default();
+    *world.resource_mut::<ShopView>() = default();
+    *world.resource_mut::<Shift>() = default();
+    world.remove_resource::<Campaign>();
+    world.remove_resource::<crate::security_case::SecurityCaseSummary>();
+    if world.contains_resource::<crate::local_input::ActionWheelState>() {
+        crate::local_input::set_design_preview(world, None);
+    }
+    let player = world
+        .spawn((Fixture, LocalPlayer, InteractionMode::Roaming))
+        .id();
+    match case {
+        "menus" | "backpack" => {
+            if case == "backpack" {
+                for (slot, title) in [
+                    (0, "Emergency medical supplies"),
+                    (1, "Calomel sample"),
+                    (3, "Pressure Sprayer"),
+                ] {
+                    world.spawn((
+                        Fixture,
+                        InventorySlot {
+                            owner: player,
+                            slot: CarrySlot::Pack(slot),
+                        },
+                        Interactable::new(title),
+                    ));
+                }
+            }
+            crate::local_input::set_design_preview(world, Some(case == "backpack"));
+        }
+        "standing-board" | "botany-shop" | "engineering-shop" => {
+            let board = world
+                .spawn((Fixture, Machine::new(MachineKind::StandingBoard)))
+                .id();
+            world
+                .entity_mut(player)
+                .insert(InteractionMode::UsingMachine(board));
+            let mut campaign =
+                Campaign::new(crate::arc::AntagId::Spy, crate::arc::Mode::Chemist, 1);
+            let arc = campaign
+                .active_by_antag_mut(crate::arc::AntagId::Spy)
+                .unwrap();
+            arc.reveal = Reveal::Suspected;
+            arc.lifecycle = crate::arc::ArcLifecycle::Module;
+            world.insert_resource(campaign);
+            world.insert_resource(crate::security_case::SecurityCaseSummary {
+                text: "EVIDENCE / CARGO RECEIVING\nA seal discrepancy needs investigation. Compare the sample at the HPLC, then bring the printed report to Security.\n\nKeep the sample labelled until the chain of custody is verified.".into(),
+                ..default()
+            });
+            if case != "standing-board" {
+                world.resource_mut::<ShopView>().tab =
+                    ShopTab::Department(if case == "botany-shop" {
+                        Department::Botany
+                    } else {
+                        Department::Engineering
+                    });
+            }
+        }
+        "locker" | "locker-full" | "locker-empty" => {
+            let locker = world
+                .spawn((Fixture, Machine::new(MachineKind::Locker)))
+                .id();
+            world
+                .entity_mut(player)
+                .insert(InteractionMode::UsingMachine(locker));
+            let count = match case {
+                "locker-empty" => 0,
+                "locker-full" => LOCKER_CAPACITY,
+                _ => 4,
+            };
+            for index in 0..count {
+                let names = [
+                    "Antitoxin sample",
+                    "Pressure Sprayer",
+                    "Aloe harvest for Medical",
+                    "Reserved glassware for Cargo Receiving",
+                ];
+                let entity = world
+                    .spawn((
+                        Fixture,
+                        Stored(locker),
+                        Interactable::new(names[index % names.len()]),
+                    ))
+                    .id();
+                if index % 4 == 0 {
+                    world
+                        .entity_mut(entity)
+                        .insert(Container::new(ContainerKind::Beaker));
+                }
+            }
+        }
+        "reaction-chamber" => {
+            let chamber = world
+                .spawn((
+                    Fixture,
+                    Machine::new(MachineKind::ReactionChamber),
+                    Thermostat::default(),
+                ))
+                .id();
+            world
+                .entity_mut(player)
+                .insert(InteractionMode::UsingMachine(chamber));
+            let mut sample = Container::new(ContainerKind::Beaker);
+            let db = world.resource::<ChemDb>();
+            assert_eq!(
+                sample.solution.add(db.reagent("mercury"), Units::whole(10)),
+                Units::ZERO
+            );
+            assert_eq!(
+                sample
+                    .solution
+                    .add(db.reagent("chlorine"), Units::whole(10)),
+                Units::ZERO
+            );
+            let recipe = db
+                .reactions
+                .iter()
+                .find(|r| {
+                    r.products
+                        .iter()
+                        .any(|(id, _)| *id == db.reagent("calomel"))
+                })
+                .unwrap()
+                .id;
+            world.spawn((Fixture, sample, InSlot(chamber)));
+            world.resource_mut::<BookView>().rail_recipe = Some(recipe);
+        }
+        "recipe-book" | "recipe-book-fertiliser" | "recipe-book-fertiliser-late" => {
+            let fertiliser = case.starts_with("recipe-book-fertiliser");
+            let order = if fertiliser {
+                let remaining = if case == "recipe-book-fertiliser-late" {
+                    12.0
+                } else {
+                    220.0
+                };
+                let order = request(world, "Grower Chen", "Botany", remaining);
+                let ammonia = world.resource::<ChemDb>().reagent("ammonia");
+                let mut request = world.get_mut::<Order>(order).unwrap();
+                request.reagent = ammonia;
+                request.amount = Units::whole(10);
+                request.remedy = Some(crate::orders::Remedy::Fertiliser);
+                order
+            } else {
+                request(world, "Dr. Lin", "Medical", 200.0)
+            };
+            world.resource_mut::<BookView>().focused_order = Some(order);
+            world
+                .entity_mut(player)
+                .insert(InteractionMode::ReadingBook(None));
+        }
+        "order-hud" | "order-hud-busy" => {
+            let count = if case == "order-hud-busy" {
+                ORDER_SLOTS
+            } else {
+                2
+            };
+            let names = [
+                "Dr. Lin",
+                "Warden Bex",
+                "Tech Lindqvist",
+                "Miner Sato",
+                "Cook Mira",
+                "Agronomist Vale",
+                "Command Liaison",
+            ];
+            for index in 0..count {
+                request(
+                    world,
+                    names[index],
+                    Department::ALL[index].label(),
+                    24.0 + index as f32 * 41.0,
+                );
+            }
+            world.spawn((
+                Fixture,
+                crate::rogue_ai::AiRequestCard {
+                    seconds: 191,
+                    units: 20,
+                    reagent: "Space Cleaner".into(),
+                },
+            ));
+        }
+        _ => panic!("unknown preview case"),
+    }
+}
+
+#[test]
+fn department_tabs_draw_only_the_selected_catalogue_and_reset_scroll() {
+    let mut app = App::new();
+    resources(&mut app);
+    prepare(&mut app, "engineering-shop");
+    app.update();
+    let texts = |world: &mut World| {
+        world
+            .query::<&Text>()
+            .iter(world)
+            .map(|t| t.0.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(texts(app.world_mut()).contains("Syringe Gun"));
+    assert!(!texts(app.world_mut()).contains("Grow Aloe"));
+    app.world_mut().resource_mut::<CarriedScroll>().0 = vec![90.0];
+    app.world_mut().resource_mut::<ShopView>().tab = ShopTab::Department(Department::Botany);
+    app.update();
+    assert!(texts(app.world_mut()).contains("Grow Aloe"));
+    assert!(!texts(app.world_mut()).contains("Syringe Gun"));
+    assert!(app.world().resource::<CarriedScroll>().0.is_empty());
+    assert!(!texts(app.world_mut()).contains("Underworld"));
+    app.world_mut().resource_mut::<Shift>().credits = 7;
+    app.update();
+    assert!(
+        texts(app.world_mut()).contains("7 cr available"),
+        "a replicated wallet change must redraw affordability"
+    );
+    app.world_mut()
+        .resource_mut::<Shift>()
+        .underworld_menu
+        .push(crate::orders::UnderworldItem {
+            offer: 0,
+            label: "Private parcel".into(),
+            amounts: (10, 10),
+            price: 40,
+            available: true,
+        });
+    app.update();
+    assert!(
+        texts(app.world_mut()).contains("Underworld"),
+        "a newly unlocked catalogue must appear without reopening the board"
+    );
+}
+
+#[test]
+fn recipe_matches_keep_their_inset_marker_through_hover() {
+    let mut app = App::new();
+    resources(&mut app);
+    app.add_systems(Update, button_feedback.after(sync_panel));
+    prepare(&mut app, "recipe-book");
+    app.update();
+    let marked: Vec<_> = app
+        .world_mut()
+        .query_filtered::<&ChildOf, With<OrderMatchOutline>>()
+        .iter(app.world())
+        .map(|parent| parent.parent())
+        .collect();
+    assert!(
+        marked.len() >= 2,
+        "the production page must show several matching recipes"
+    );
+    for parent in &marked {
+        assert!(app.world().get::<BoxShadow>(*parent).is_none());
+        app.world_mut()
+            .entity_mut(*parent)
+            .insert(Interaction::Hovered);
+    }
+    app.update();
+    assert_eq!(
+        app.world_mut()
+            .query_filtered::<Entity, With<OrderMatchOutline>>()
+            .iter(app.world())
+            .count(),
+        marked.len()
+    );
+}
+
+#[test]
+fn focused_orders_keep_bronze_silver_and_gold_reward_colors_through_hover() {
+    for (case, expected_tier, exact_count) in [
+        ("recipe-book", Medal::Gold, None),
+        ("recipe-book-fertiliser", Medal::Silver, Some(2)),
+        ("recipe-book-fertiliser-late", Medal::Bronze, Some(2)),
+    ] {
+        let mut app = App::new();
+        resources(&mut app);
+        app.add_systems(Update, button_feedback.after(sync_panel));
+        prepare(&mut app, case);
+        app.update();
+        let world = app.world_mut();
+        let shown = world
+            .query::<&Text>()
+            .iter(world)
+            .map(|text| text.0.clone())
+            .collect::<Vec<_>>();
+        assert!(!shown.iter().any(|text| text.contains("MATCH")), "{case}");
+        if case.starts_with("recipe-book-fertiliser") {
+            assert!(shown.iter().any(|text| text.contains("Ammonia")), "{case}");
+            assert!(
+                shown.iter().any(|text| text.contains("Saltpetre")),
+                "{case}"
+            );
+        }
+        let badges: Vec<_> = world
+            .query::<(&Text, &ChildOf)>()
+            .iter(world)
+            .filter_map(|(text, parent)| {
+                let tier = match text.0.as_str() {
+                    "BRONZE" => Medal::Bronze,
+                    "SILVER" => Medal::Silver,
+                    "GOLD" => Medal::Gold,
+                    _ => return None,
+                };
+                let badge = parent.parent();
+                let row = world.get::<ChildOf>(badge).unwrap().parent();
+                let card = world.get::<ChildOf>(row).unwrap().parent();
+                Some((badge, card, tier))
+            })
+            .collect();
+        let expected_badges = badges
+            .iter()
+            .filter(|(_, _, tier)| *tier == expected_tier)
+            .count();
+        if let Some(count) = exact_count {
+            assert_eq!(
+                expected_badges, count,
+                "{case}: both fertilisers must earn {expected_tier:?}"
+            );
+            assert_eq!(
+                badges.len(),
+                count,
+                "{case}: no other recipes should be rewarded"
+            );
+        } else {
+            assert!(
+                expected_badges > 0,
+                "{case}: a clean Calomel batch must earn Gold"
+            );
+        }
+        let frames: Vec<_> = world
+            .query_filtered::<(Entity, &ChildOf), With<OrderMatchOutline>>()
+            .iter(world)
+            .map(|(entity, parent)| (entity, parent.parent()))
+            .collect();
+        assert_eq!(
+            frames.len(),
+            badges.len(),
+            "{case}: every rewarded method needs one contained frame"
+        );
+        let assert_reward_colors = |world: &World| {
+            for (badge, _, tier) in &badges {
+                assert_eq!(
+                    world.get::<BackgroundColor>(*badge).unwrap().0,
+                    tier.color(),
+                    "{case}: the {tier:?} reward badge must use its own palette"
+                );
+            }
+            for (frame, card) in &frames {
+                let tier = badges
+                    .iter()
+                    .find(|(_, parent, _)| parent == card)
+                    .unwrap()
+                    .2;
+                assert_eq!(
+                    world.get::<BorderColor>(*frame).unwrap(),
+                    &BorderColor::all(tier.color()),
+                    "{case}: the {tier:?} recipe frame must match its reward badge"
+                );
+                assert!(world.get::<BoxShadow>(*frame).is_none(), "{case}");
+                assert!(world.get::<BoxShadow>(*card).is_none(), "{case}");
+            }
+        };
+        assert_reward_colors(world);
+        for (_, card) in &frames {
+            world.entity_mut(*card).insert(Interaction::Hovered);
+        }
+        app.update();
+        assert_reward_colors(app.world());
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<Entity, With<OrderMatchOutline>>()
+                .iter(app.world())
+                .count(),
+            frames.len(),
+            "{case}: hover must preserve the contained reward frames"
+        );
+        let world = app.world_mut();
+        assert!(
+            !world
+                .query::<&Text>()
+                .iter(world)
+                .any(|text| text.0.contains("MATCH")),
+            "{case}: hover must not introduce MATCH copy"
+        );
+    }
+}
+
+#[test]
+fn completed_antagonists_do_not_leave_a_stood_down_notice() {
+    let mut app = App::new();
+    resources(&mut app);
+    prepare(&mut app, "standing-board");
+    app.update();
+    let text = |world: &mut World| {
+        world
+            .query::<&Text>()
+            .iter(world)
+            .map(|t| t.0.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(text(app.world_mut()).contains("SOMETHING IS ABOARD"));
+    app.world_mut()
+        .resource_mut::<Campaign>()
+        .active_by_antag_mut(crate::arc::AntagId::Spy)
+        .unwrap()
+        .outcome = Some(crate::arc::ArcOutcome::StoppedDirectly);
+    app.update();
+    let shown = text(app.world_mut());
+    assert!(!shown.contains("STOOD DOWN"));
+    assert!(!shown.contains("SOMETHING IS ABOARD"));
+    assert!(shown.contains("Compare the sample"));
+}
+
+#[test]
+fn every_order_slot_updates_and_security_holds_keep_the_requirement() {
+    let mut app = App::new();
+    resources(&mut app);
+    app.add_systems(Startup, spawn_order_queue).add_systems(
+        Update,
+        (
+            update_phase_banner,
+            update_order_queue,
+            update_ai_request_slot,
+            fit_order_queue,
+        )
+            .chain(),
+    );
+    prepare(&mut app, "order-hud-busy");
+    app.update();
+    let world = app.world_mut();
+    assert_eq!(
+        world
+            .query::<(&OrderSlot, &Node)>()
+            .iter(world)
+            .filter(|(_, node)| node.display == Display::Flex)
+            .count(),
+        ORDER_SLOTS
+    );
+    let order = world
+        .query_filtered::<Entity, With<Order>>()
+        .iter(world)
+        .next()
+        .unwrap();
+    world
+        .entity_mut(order)
+        .insert(crate::security_case::OrderHold(1));
+    app.update();
+    let world = app.world_mut();
+    let texts: Vec<_> = world
+        .query::<&Text>()
+        .iter(world)
+        .map(|t| t.0.as_str())
+        .collect();
+    assert!(texts.iter().any(|t| t.contains("HOLD")));
+    assert!(texts.iter().any(|t| t.contains("Command Liaison")));
+    assert!(texts.iter().any(|t| t.contains("20u")));
+}
+
+#[test]
+#[ignore = "requires a GPU; writes production UI screenshots under target/ui-design-preview"]
+fn render_ui_design_previews() {
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(WindowPlugin {
+                primary_window: None,
+                exit_condition: ExitCondition::DontExit,
+                ..default()
+            })
+            .set(RenderPlugin {
+                synchronous_pipeline_compilation: true,
+                ..default()
+            })
+            .set(AssetPlugin {
+                file_path: format!("{}/assets", env!("CARGO_MANIFEST_DIR")),
+                ..default()
+            })
+            .disable::<WinitPlugin>()
+            .disable::<bevy::audio::AudioPlugin>()
+            .disable::<bevy::log::LogPlugin>(),
+    )
+    .insert_resource(ClearColor(Color::srgb(0.13, 0.17, 0.21)))
+    .init_state::<AppState>();
+    resources(&mut app);
+    crate::local_input::install_design_preview(&mut app);
+    app.add_systems(Startup, (spawn_order_queue, bookmarks::spawn_bookmarks))
+        .add_systems(
+            Update,
+            (
+                button_feedback,
+                bookmarks::update_bookmark_keys,
+                bookmarks::animate_bookmarks,
+                bookmarks::animate_panel_entrance,
+                update_phase_banner,
+                update_order_queue,
+                update_ai_request_slot,
+                fit_order_queue,
+                animate_beaker_previews,
+            )
+                .chain(),
+        )
+        .add_systems(Last, normalize_changed_ui_text);
+    app.finish();
+    app.cleanup();
+    let mut target = Image::new_uninit(
+        Extent3d {
+            width: 1366,
+            height: 768,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    target.texture_descriptor.usage |= TextureUsages::RENDER_ATTACHMENT;
+    let image = app.world_mut().resource_mut::<Assets<Image>>().add(target);
+    let camera = app
+        .world_mut()
+        .spawn((
+            Camera2d,
+            IsDefaultUiCamera,
+            RenderTarget::Image(image.clone().into()),
+        ))
+        .id();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let output = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/ui-design-preview")
+        .join(stamp.to_string());
+    std::fs::create_dir_all(&output).unwrap();
+    fn frame(app: &mut App) {
+        app.update();
+        app.world()
+            .resource::<RenderDevice>()
+            .wgpu_device()
+            .poll(PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    fn layout(app: &mut App, case: &str, viewport: Vec2) {
+        let world = app.world_mut();
+        let visible_text = world
+            .query::<(&Text, &ComputedNode)>()
+            .iter(world)
+            .filter(|(text, node)| !text.0.is_empty() && node.size().min_element() > 0.0)
+            .count();
+        assert!(
+            visible_text >= 10,
+            "{case}: the production UI has no measured content"
+        );
+        if case == "reaction-chamber" {
+            let guidance = world
+                .query::<(&Text, &ComputedNode)>()
+                .iter(world)
+                .find(|(text, _)| text.0.starts_with("Temperature low:"))
+                .expect("the real chamber forecast must explain its blocked reaction");
+            assert!(
+                guidance.1.size().min_element() > 0.0,
+                "reaction guidance has no measured space and would render blank"
+            );
+        }
+        if case.starts_with("order-hud") {
+            let phase = world
+                .query_filtered::<&ChildOf, With<PhaseBanner>>()
+                .single(world)
+                .unwrap()
+                .parent();
+            let node = world.get::<ComputedNode>(phase).unwrap();
+            let transform = world.get::<UiGlobalTransform>(phase).unwrap();
+            let bounds = Rect::from_center_size(transform.translation, node.size());
+            assert!(
+                bounds.min.x >= 0.0
+                    && bounds.min.y >= 0.0
+                    && bounds.max.x <= viewport.x + 1.0
+                    && bounds.max.y <= viewport.y + 1.0,
+                "{case}: full order HUD is outside the viewport: {bounds:?}, viewport {viewport:?}"
+            );
+        }
+    }
+    for case in [
+        "menus",
+        "backpack",
+        "standing-board",
+        "engineering-shop",
+        "botany-shop",
+        "locker",
+        "locker-empty",
+        "locker-full",
+        "order-hud",
+        "order-hud-busy",
+        "reaction-chamber",
+        "recipe-book",
+        "recipe-book-fertiliser",
+        "recipe-book-fertiliser-late",
+    ] {
+        prepare(&mut app, case);
+        for _ in 0..25 {
+            frame(&mut app);
+        }
+        layout(&mut app, case, Vec2::new(1366.0, 768.0));
+        let path = output.join(format!("{case}-1366x768.png"));
+        app.world_mut()
+            .spawn(Screenshot::image(image.clone().into()))
+            .observe(save_to_disk(path.clone()));
+        for _ in 0..6 {
+            frame(&mut app);
+        }
+        assert!(
+            path.exists(),
+            "screenshot did not finish: {}",
+            path.display()
+        );
+    }
+    let mut deck = Image::new_uninit(
+        Extent3d {
+            width: 1280,
+            height: 800,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    deck.texture_descriptor.usage |= TextureUsages::RENDER_ATTACHMENT;
+    let deck = app.world_mut().resource_mut::<Assets<Image>>().add(deck);
+    app.world_mut()
+        .entity_mut(camera)
+        .insert(RenderTarget::Image(deck.clone().into()));
+    for case in [
+        "backpack",
+        "botany-shop",
+        "locker-full",
+        "reaction-chamber",
+        "recipe-book",
+        "recipe-book-fertiliser",
+        "recipe-book-fertiliser-late",
+        "order-hud-busy",
+    ] {
+        prepare(&mut app, case);
+        for _ in 0..12 {
+            frame(&mut app);
+        }
+        layout(&mut app, case, Vec2::new(1280.0, 800.0));
+        let path = output.join(format!("{case}-1280x800.png"));
+        app.world_mut()
+            .spawn(Screenshot::image(deck.clone().into()))
+            .observe(save_to_disk(path.clone()));
+        for _ in 0..6 {
+            frame(&mut app);
+        }
+        assert!(path.exists());
+    }
+    for scale in [1.25, 1.5] {
+        app.world_mut().resource_mut::<UiScale>().0 = scale;
+        for case in [
+            "backpack",
+            "menus",
+            "standing-board",
+            "locker-full",
+            "reaction-chamber",
+            "recipe-book-fertiliser",
+            "recipe-book-fertiliser-late",
+            "order-hud-busy",
+        ] {
+            prepare(&mut app, case);
+            for _ in 0..25 {
+                frame(&mut app);
+            }
+            layout(&mut app, case, Vec2::new(1280.0, 800.0));
+            let path = output.join(format!("{case}-1280x800-scale{scale}.png"));
+            app.world_mut()
+                .spawn(Screenshot::image(deck.clone().into()))
+                .observe(save_to_disk(path.clone()));
+            for _ in 0..6 {
+                frame(&mut app);
+            }
+            assert!(path.exists());
+        }
+    }
+    println!("UI previews: {}", output.display());
+}

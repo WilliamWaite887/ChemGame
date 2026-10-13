@@ -225,11 +225,11 @@
         (channel: Cargo, speaker: "Miner Sato", text: "The mail chute is sorting letters by emotional tone. Please write neutrally."),
 
         (channel: Service, speaker: "Chef Dubois", text: "Today's soup has been downgraded from sentient to merely judgmental."),
-        (channel: Service, speaker: "Botanist Ivy", text: "Botany requests the return of a vine answering to Assistant Manager."),
+        (channel: Botany, speaker: "Botanist Ivy", text: "Botany requests the return of a vine answering to Assistant Manager."),
         (channel: Service, speaker: "Chef Dubois", text: "The kitchen fire is under control and has accepted a smaller table."),
-        (channel: Service, speaker: "Botanist Ivy", text: "Whoever fertilized the tomatoes with energy drink: they can now see us."),
+        (channel: Botany, speaker: "Botanist Ivy", text: "Whoever fertilized the tomatoes with energy drink: they can now see us."),
         (channel: Service, speaker: "Chef Dubois", text: "Dinner service begins at nineteen hundred, assuming dinner remains containable."),
-        (channel: Service, speaker: "Botanist Ivy", text: "The ficus in the lobby has been promoted. Address complaints to the ficus."),
+        (channel: Botany, speaker: "Botanist Ivy", text: "The ficus in the lobby has been promoted. Address complaints to the ficus."),
 
         // Second pass of department chatter. Kept comfortably larger than the
         // PA pool below so the fanfare stays an event rather than the station's
@@ -259,9 +259,13 @@
         (channel: Cargo, speaker: "Miner Sato", text: "We have located the missing pallet. It has been rebranded as furniture and is doing well."),
 
         (channel: Service, speaker: "Chef Dubois", text: "The special today is the special from yesterday, rested and much angrier."),
-        (channel: Service, speaker: "Botanist Ivy", text: "Botany has grown something the manual describes only as 'do not'."),
+        (channel: Botany, speaker: "Botanist Ivy", text: "Botany has grown something the manual describes only as 'do not'."),
         (channel: Service, speaker: "Chef Dubois", text: "Please return the good knife. The kitchen is currently working with the honest knife."),
-        (channel: Service, speaker: "Botanist Ivy", text: "The hydroponics tray has started keeping a schedule. It is a better one than mine."),
+        (channel: Botany, speaker: "Botanist Ivy", text: "The hydroponics tray has started keeping a schedule. It is a better one than mine."),
+        (channel: Botany, speaker: "Agronomist Vale", text: "Reminder: the nutrient tank is not a beverage. This reminder exists for a reason."),
+        (channel: Botany, speaker: "Grower Chen", text: "If a tomato asks you for a favour, say no and walk away."),
+        (channel: Botany, speaker: "Technician Mbatha", text: "Irrigation is running. Please stop drinking from the irrigation."),
+        (channel: Botany, speaker: "Agronomist Vale", text: "The corn is listening. We do not know to what."),
         (channel: Service, speaker: "Chef Dubois", text: "Service reminds the crew that the bar is self-service, not self-supervising."),
 
         // ---- Over the PA ---------------------------------------------------
@@ -336,7 +340,7 @@
             (channel: Engineering, speaker: "Tech Lindqvist", text: "Then stop building rapport with it."),
         ]),
         (lines: [
-            (channel: Service, speaker: "Botanist Ivy", text: "Medical, can plants experience anxiety?"),
+            (channel: Botany, speaker: "Botanist Ivy", text: "Medical, can plants experience anxiety?"),
             (channel: Medical, speaker: "Dr. Vance", text: "Only after speaking to Medical."),
         ]),
         (lines: [
@@ -353,7 +357,7 @@
         ]),
         (lines: [
             (channel: Cargo, speaker: "Miner Sato", text: "Service, your produce requisition lists one hostile melon."),
-            (channel: Service, speaker: "Botanist Ivy", text: "That is an assessment, not a quantity."),
+            (channel: Botany, speaker: "Botanist Ivy", text: "That is an assessment, not a quantity."),
         ]),
         (lines: [
             (channel: Bridge, speaker: "Captain Halloran", text: "Engineering, the bridge lights are flickering in a pattern."),

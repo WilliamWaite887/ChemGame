@@ -1386,7 +1386,8 @@ fn radio_channel_sfx(channel: RadioChannel) -> Sfx {
         RadioChannel::Security => Sfx::RadioSecurity,
         RadioChannel::Engineering => Sfx::RadioEngineering,
         RadioChannel::Cargo => Sfx::RadioCargo,
-        RadioChannel::Service => Sfx::RadioService,
+        // The greenhouse shares the kitchen's tone: they are neighbours.
+        RadioChannel::Service | RadioChannel::Botany => Sfx::RadioService,
         RadioChannel::Lab | RadioChannel::Common => Sfx::RadioBlip,
     }
 }

@@ -97,6 +97,8 @@ fn wheel_input(
     mut frame: ResMut<LocalInputFrame>,
     mut wheel: ResMut<ActionWheelState>,
     time: Res<Time<Real>>,
+    circles: Query<(&ComputedNode, &UiGlobalTransform), With<WheelCircle>>,
+    cards: Query<(&WheelEntry, &ComputedNode, &UiGlobalTransform)>,
 ) {
     if !wheel.open {
         if frame.context != Context::Roaming {
@@ -136,19 +138,27 @@ fn wheel_input(
             wheel.selected =
                 (wheel.selected as i32 + step).rem_euclid(entries.len() as i32) as usize;
             wheel.aimed = true;
+            if wheel.hold.is_some() {
+                wheel.pointer = card_direction(wheel.selected, entries.len()) * POINTER_RADIUS;
+            }
         }
         if frame.navigation.length() > 0.6 {
-            wheel.selected = sector(frame.navigation, entries.len());
-            wheel.aimed = true;
+            if wheel.hold.is_some() {
+                wheel.pointer = frame.navigation.normalize() * POINTER_RADIUS;
+            } else {
+                wheel.selected = sector(frame.navigation, entries.len());
+                wheel.aimed = true;
+            }
         }
         if let Some(hold) = wheel.hold {
             if frame.mouse_displacement != Vec2::ZERO {
                 wheel.pointer =
                     (wheel.pointer + frame.mouse_displacement).clamp_length_max(POINTER_RADIUS);
-                wheel.aimed = wheel.pointer.length() > DEAD_ZONE;
-                if wheel.aimed {
-                    wheel.selected = sector(wheel.pointer, entries.len());
-                }
+            }
+            let target = aimed_card(wheel.pointer, wheel.kind, &circles, &cards);
+            wheel.aimed = target.is_some();
+            if let Some(target) = target {
+                wheel.selected = target;
             }
             if !frame.held(hold) {
                 let action = wheel.aimed.then(|| entries[wheel.selected].0);
@@ -158,8 +168,8 @@ fn wheel_input(
         }
         wheel.repeat += time.delta_secs();
         if wheel.confirmed || frame.take(Action::Confirm) {
-            let action = entries[wheel.selected].0;
-            finish(&mut frame, &mut wheel, Some(action));
+            let action = (wheel.hold.is_none() || wheel.aimed).then(|| entries[wheel.selected].0);
+            finish(&mut frame, &mut wheel, action);
             return;
         }
     }
@@ -175,12 +185,23 @@ fn wheel_input(
     frame.look_rate = Vec2::ZERO;
 }
 
+#[derive(Clone, PartialEq)]
+struct WheelItem {
+    name: String,
+    detail: &'static str,
+    occupied: bool,
+}
+
 #[derive(Component)]
-struct WheelRoot(WheelKind);
+struct WheelRoot(WheelKind, Vec<WheelItem>);
 #[derive(Component)]
 struct WheelEntry(usize);
 #[derive(Component)]
+struct WheelCircle;
+#[derive(Component)]
 struct WheelPointer;
+#[derive(Component)]
+struct WheelSelection;
 fn wheel_clicks(
     mut wheel: ResMut<ActionWheelState>,
     buttons: Query<(&Interaction, &WheelEntry), Changed<Interaction>>,
@@ -191,22 +212,112 @@ fn wheel_clicks(
     for (interaction, entry) in &buttons {
         if *interaction == Interaction::Pressed {
             wheel.selected = entry.0;
+            wheel.pointer = card_direction(entry.0, wheel.kind.entries().len()) * POINTER_RADIUS;
+            wheel.aimed = true;
             wheel.confirmed = true;
         }
     }
 }
 
-/// The circle the wedges sit on, in px.
-const CIRCLE: Vec2 = Vec2::new(420.0, 320.0);
-const POINTER_DOT: f32 = 10.0;
+/// Cards sit outside the central readout, with enough room for item names.
+const CIRCLE: Vec2 = Vec2::new(640.0, 520.0);
+const CARD_SIZE: Vec2 = Vec2::new(172.0, 86.0);
+const POINTER_DOT: f32 = 8.0;
+/// A little forgiveness around a card, while the space between cards stays inert.
+const AIM_MARGIN: f32 = 8.0;
+const DOT_RADIUS: f32 = 144.0;
+
+fn card_direction(index: usize, count: usize) -> Vec2 {
+    (entry_center(index, count) - CIRCLE / 2.0).normalize()
+}
+
+/// Normalized offset shared by the rendered dot and hit testing.
+fn dot_offset(pointer: Vec2) -> Vec2 {
+    pointer.normalize_or_zero() * DOT_RADIUS / CIRCLE
+}
+
+fn distance_to_card(point: Vec2, center: Vec2, size: Vec2) -> f32 {
+    ((point - center).abs() - size / 2.0)
+        .max(Vec2::ZERO)
+        .length()
+}
+
+fn aimed_card(
+    pointer: Vec2,
+    kind: WheelKind,
+    circles: &Query<(&ComputedNode, &UiGlobalTransform), With<WheelCircle>>,
+    cards: &Query<(&WheelEntry, &ComputedNode, &UiGlobalTransform)>,
+) -> Option<usize> {
+    if pointer.length() <= DEAD_ZONE {
+        return None;
+    }
+    if let Some((circle, transform)) = circles
+        .single()
+        .ok()
+        .filter(|(circle, _)| circle.size().cmpgt(Vec2::ZERO).all())
+    {
+        // Use the actual laid-out boxes: UI scaling and wrapped item names can
+        // change their size. This is the very same position draw_wheel renders.
+        let point = transform.transform_point2(dot_offset(pointer) * circle.size());
+        return cards
+            .iter()
+            .filter_map(|(entry, node, transform)| {
+                let local = node.normalize_point(*transform, point)? * node.size();
+                let distance = distance_to_card(local, Vec2::ZERO, node.size());
+                (distance <= AIM_MARGIN / node.inverse_scale_factor())
+                    .then_some((entry.0, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(index, _)| index);
+    }
+    // Layout is not available on the opening frame or in input-only fixtures.
+    // Fall back to the authored rectangles rather than choosing an angular sector.
+    let point = CIRCLE / 2.0 + dot_offset(pointer) * CIRCLE;
+    (0..kind.entries().len())
+        .map(|index| {
+            (
+                index,
+                distance_to_card(point, entry_center(index, kind.entries().len()), CARD_SIZE),
+            )
+        })
+        .filter(|(_, distance)| *distance <= AIM_MARGIN)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(index, _)| index)
+}
+
+fn wheel_accent(kind: WheelKind) -> Color {
+    if kind == WheelKind::Pack {
+        crate::ui::LABEL_INK
+    } else {
+        crate::ui::BOOK_ACCENT
+    }
+}
+
+fn entry_center(index: usize, count: usize) -> Vec2 {
+    let angle = index as f32 / count as f32 * std::f32::consts::TAU;
+    // The seven-action wheel needs slightly wider spacing than the hold wheels.
+    let radius = if count > 4 {
+        Vec2::new(230.0, 196.0)
+    } else {
+        Vec2::new(216.0, 180.0)
+    };
+    CIRCLE / 2.0 + Vec2::new(angle.sin() * radius.x, -angle.cos() * radius.y)
+}
 
 #[allow(clippy::type_complexity)]
 fn draw_wheel(
     mut commands: Commands,
     wheel: Res<ActionWheelState>,
     roots: Query<(Entity, &WheelRoot)>,
-    mut entries: Query<(&WheelEntry, &mut BorderColor)>,
+    mut entries: Query<(
+        &WheelEntry,
+        &Interaction,
+        &mut BorderColor,
+        &mut BackgroundColor,
+    )>,
     mut pointer: Query<&mut Node, With<WheelPointer>>,
+    mut selection: Query<&mut Text, With<WheelSelection>>,
+    icons: Option<Res<crate::ui::BookIconAssets>>,
     local: Query<Entity, With<LocalPlayer>>,
     carried: Query<(
         &crate::containers::InventorySlot,
@@ -215,65 +326,112 @@ fn draw_wheel(
         Option<&crate::labels::Label>,
     )>,
 ) {
-    let mut drawn = false;
-    for (root, drawn_kind) in &roots {
-        if wheel.open && drawn_kind.0 == wheel.kind {
-            drawn = true;
-        } else {
+    if !wheel.open {
+        for (root, _) in &roots {
             commands.entity(root).try_despawn();
         }
-    }
-    if !wheel.open {
-        return;
-    }
-    let hold = wheel.hold.is_some();
-    for (entry, mut border) in &mut entries {
-        let lit = entry.0 == wheel.selected && (!hold || wheel.aimed);
-        *border = BorderColor::all(if lit {
-            crate::ui::BOOK_ACCENT
-        } else {
-            crate::ui::TEXT_DIM
-        });
-    }
-    let dot = CIRCLE / 2.0 + wheel.pointer * 0.9 - POINTER_DOT / 2.0;
-    for mut node in &mut pointer {
-        node.left = px(dot.x);
-        node.top = px(dot.y);
-    }
-    if drawn {
         return;
     }
     let kind = wheel.kind;
-    let names: Vec<String> = match kind {
+    let items: Vec<WheelItem> = match kind {
         WheelKind::Pack => {
             let owner = local.single().ok();
             (0..PACK.len() as u8)
                 .map(|cell| {
-                    let name = carried
-                        .iter()
-                        .find(|(slot, ..)| {
-                            Some(slot.owner) == owner
-                                && slot.slot == crate::containers::CarrySlot::Pack(cell)
-                        })
-                        .map_or(
-                            "empty".to_string(),
+                    let item = carried.iter().find(|(slot, ..)| {
+                        Some(slot.owner) == owner
+                            && slot.slot == crate::containers::CarrySlot::Pack(cell)
+                    });
+                    WheelItem {
+                        name: item.map_or_else(
+                            || "Empty slot".to_string(),
                             |(_, container, interactable, label)| {
                                 crate::ui::carried_item_name(container, interactable, label)
                             },
-                        );
-                    format!("{}  {name}", cell + 1)
+                        ),
+                        detail: if item.is_some() {
+                            "Swap with hand"
+                        } else {
+                            "Store held item"
+                        },
+                        occupied: item.is_some(),
+                    }
                 })
                 .collect()
         }
         _ => kind
             .entries()
             .iter()
-            .map(|(_, name)| name.to_string())
+            .map(|(action, name)| WheelItem {
+                name: name.to_string(),
+                detail: match action {
+                    Action::Book => "Recipes & backpack",
+                    Action::Crew => "Standing & orders",
+                    Action::RadioLog => "Recent messages",
+                    _ => "Confirm to use",
+                },
+                occupied: true,
+            })
             .collect(),
     };
+    let mut drawn = false;
+    for (root, drawn_kind) in &roots {
+        if wheel.open && drawn_kind.0 == kind && drawn_kind.1 == items {
+            drawn = true;
+        } else {
+            commands.entity(root).try_despawn();
+        }
+    }
+    let hold = wheel.hold.is_some();
+    let accent = wheel_accent(kind);
+    let has_selection = !hold || wheel.aimed;
+    let has_pointer = hold && (wheel.aimed || wheel.pointer.length() > DEAD_ZONE);
+    let selected_name = crate::ui::font_safe_text(if has_selection {
+        items[wheel.selected].name.as_str()
+    } else {
+        if has_pointer {
+            "No selection"
+        } else {
+            "Aim to select"
+        }
+    });
+    for mut text in &mut selection {
+        if text.0 != selected_name {
+            text.0.clone_from(&selected_name);
+        }
+    }
+    for (entry, interaction, mut border, mut background) in &mut entries {
+        let lit = entry.0 == wheel.selected && has_selection;
+        *border = BorderColor::all(if lit { accent } else { accent.with_alpha(0.28) });
+        background.0 = if lit {
+            Color::srgb(0.10, 0.19, 0.25)
+        } else if *interaction == Interaction::Hovered {
+            Color::srgb(0.14, 0.18, 0.23)
+        } else {
+            crate::ui::INSET_BG
+        };
+    }
+    let direction = if wheel.pointer.length() > DEAD_ZONE {
+        wheel.pointer.normalize()
+    } else {
+        card_direction(wheel.selected, items.len())
+    };
+    let dot = Vec2::splat(50.0) + dot_offset(direction) * 100.0;
+    for mut node in &mut pointer {
+        node.left = percent(dot.x);
+        node.top = percent(dot.y);
+        node.display = if has_pointer {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    if drawn {
+        return;
+    }
     commands
         .spawn((
-            WheelRoot(kind),
+            WheelRoot(kind, items.clone()),
             crate::menu::NavigationScope(900),
             GlobalZIndex(900),
             Node {
@@ -289,42 +447,154 @@ fn draw_wheel(
                 0.01,
                 0.02,
                 0.03,
-                if hold { 0.35 } else { 0.85 },
+                if hold { 0.25 } else { 0.72 },
             )),
         ))
         .with_children(|root| {
-            root.spawn(Node {
-                width: px(CIRCLE.x),
-                height: px(CIRCLE.y),
-                max_width: percent(95),
-                max_height: percent(85),
-                ..default()
-            })
+            root.spawn((
+                WheelCircle,
+                Node {
+                    width: px(CIRCLE.x),
+                    height: px(CIRCLE.y),
+                    max_width: percent(95),
+                    max_height: percent(85),
+                    ..default()
+                },
+            ))
             .with_children(|circle| {
-                circle.spawn((
-                    crate::ui::label(kind.hint(), 16.0, crate::ui::TEXT),
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: percent(32),
-                        top: percent(40),
-                        ..default()
-                    },
-                ));
-                for (i, label) in names.iter().enumerate() {
-                    let angle = i as f32 / names.len() as f32 * std::f32::consts::TAU;
-                    circle
-                        .spawn(crate::ui::button(label.clone(), WheelEntry(i)))
-                        .insert(Node {
+                for diameter in [304.0, 272.0] {
+                    circle.spawn((
+                        Node {
                             position_type: PositionType::Absolute,
-                            left: percent(38.0 + angle.sin() * 33.0),
-                            top: percent(42.0 - angle.cos() * 37.0),
-                            width: percent(24),
-                            height: px(40),
-                            justify_content: JustifyContent::Center,
-                            align_items: AlignItems::Center,
-                            border: UiRect::all(px(2)),
-                            overflow: Overflow::clip(),
+                            left: percent(50),
+                            top: percent(50),
+                            width: px(diameter),
+                            height: px(diameter),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(percent(50)),
                             ..default()
+                        },
+                        BorderColor::all(accent.with_alpha(0.22)),
+                        UiTransform::from_translation(Val2::percent(-50.0, -50.0)),
+                        Pickable::IGNORE,
+                    ));
+                }
+                circle
+                    .spawn((
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: percent(50),
+                            top: percent(50),
+                            width: px(204),
+                            min_height: px(134),
+                            padding: UiRect::all(px(14)),
+                            flex_direction: FlexDirection::Column,
+                            align_items: AlignItems::Center,
+                            justify_content: JustifyContent::Center,
+                            row_gap: px(9),
+                            border_radius: BorderRadius::all(px(12)),
+                            ..default()
+                        },
+                        BackgroundColor(crate::ui::INSET_BG),
+                        UiTransform::from_translation(Val2::percent(-50.0, -50.0)),
+                        Pickable::IGNORE,
+                    ))
+                    .with_children(|hub| {
+                        hub.spawn(crate::ui::label(
+                            match kind {
+                                WheelKind::Pack => "BACKPACK",
+                                WheelKind::Menus => "MENUS",
+                                WheelKind::Actions => "ACTIONS",
+                            },
+                            12.0,
+                            accent,
+                        ));
+                        hub.spawn((
+                            crate::ui::label(selected_name, 17.0, crate::ui::TEXT),
+                            TextLayout::justify(Justify::Center),
+                            WheelSelection,
+                        ));
+                        hub.spawn((
+                            crate::ui::label(kind.hint(), 12.0, crate::ui::TEXT_SECONDARY),
+                            TextLayout::justify(Justify::Center),
+                        ));
+                    });
+                for (i, item) in items.iter().enumerate() {
+                    let position = entry_center(i, items.len()) / CIRCLE * 100.0;
+                    let lit = i == wheel.selected && has_selection;
+                    circle
+                        .spawn((
+                            Button,
+                            WheelEntry(i),
+                            crate::ui::PreserveButtonBackground,
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: percent(position.x),
+                                top: percent(position.y),
+                                width: px(CARD_SIZE.x),
+                                min_height: px(CARD_SIZE.y),
+                                padding: UiRect::all(px(11)),
+                                flex_direction: FlexDirection::Column,
+                                row_gap: px(5),
+                                justify_content: JustifyContent::Center,
+                                border: UiRect::all(px(2)),
+                                border_radius: BorderRadius::all(px(8)),
+                                ..default()
+                            },
+                            BackgroundColor(if lit {
+                                Color::srgb(0.10, 0.19, 0.25)
+                            } else {
+                                crate::ui::INSET_BG
+                            }),
+                            BorderColor::all(if lit { accent } else { accent.with_alpha(0.28) }),
+                            UiTransform::from_translation(Val2::percent(-50.0, -50.0)),
+                        ))
+                        .with_children(|card| {
+                            card.spawn(Node {
+                                align_items: AlignItems::Center,
+                                column_gap: px(7),
+                                ..default()
+                            })
+                            .with_children(|title| {
+                                if kind == WheelKind::Pack {
+                                    title.spawn(crate::ui::label(
+                                        format!("SLOT {}", i + 1),
+                                        11.0,
+                                        accent,
+                                    ));
+                                } else if let Some(icons) = icons.as_deref() {
+                                    let icon = match kind.entries()[i].0 {
+                                        Action::Book => crate::ui::BookIcon::Book,
+                                        Action::Crew => crate::ui::BookIcon::Orders,
+                                        Action::RadioLog => crate::ui::BookIcon::Status,
+                                        _ => crate::ui::BookIcon::Key,
+                                    };
+                                    title.spawn(crate::ui::icon_image(icons, icon, 16.0, accent));
+                                }
+                                if kind != WheelKind::Pack {
+                                    title.spawn(crate::ui::label(
+                                        &item.name,
+                                        16.0,
+                                        crate::ui::TEXT,
+                                    ));
+                                }
+                            });
+                            if kind == WheelKind::Pack {
+                                card.spawn(crate::ui::label(
+                                    &item.name,
+                                    15.0,
+                                    if item.occupied {
+                                        crate::ui::TEXT
+                                    } else {
+                                        crate::ui::TEXT_SECONDARY
+                                    },
+                                ));
+                            }
+                            card.spawn(crate::ui::label(
+                                item.detail,
+                                11.0,
+                                crate::ui::TEXT_SECONDARY,
+                            ));
                         });
                 }
                 if hold {
@@ -332,18 +602,56 @@ fn draw_wheel(
                         WheelPointer,
                         Node {
                             position_type: PositionType::Absolute,
-                            left: px(dot.x),
-                            top: px(dot.y),
+                            left: percent(dot.x),
+                            top: percent(dot.y),
+                            display: if has_pointer {
+                                Display::Flex
+                            } else {
+                                Display::None
+                            },
                             width: px(POINTER_DOT),
                             height: px(POINTER_DOT),
                             border_radius: BorderRadius::all(percent(50)),
                             ..default()
                         },
-                        BackgroundColor(crate::ui::BOOK_ACCENT),
+                        BackgroundColor(accent),
+                        UiTransform::from_translation(Val2::percent(-50.0, -50.0)),
+                        Pickable::IGNORE,
                     ));
                 }
             });
         });
+}
+
+#[cfg(test)]
+pub(crate) fn install_design_preview(app: &mut App) {
+    app.init_resource::<ActionWheelState>()
+        .add_systems(Update, draw_wheel);
+}
+
+#[cfg(test)]
+pub(crate) fn set_design_preview(world: &mut World, pack: Option<bool>) {
+    *world.resource_mut::<ActionWheelState>() = match pack {
+        Some(pack) => ActionWheelState {
+            open: true,
+            kind: if pack {
+                WheelKind::Pack
+            } else {
+                WheelKind::Menus
+            },
+            hold: Some(if pack {
+                Action::PackWheel
+            } else {
+                Action::MenuWheel
+            }),
+            selected: 1,
+            aimed: true,
+            pointer: card_direction(1, if pack { PACK.len() } else { MENUS.len() })
+                * POINTER_RADIUS,
+            ..default()
+        },
+        None => default(),
+    };
 }
 
 #[cfg(test)]
@@ -462,6 +770,128 @@ mod tests {
         aim_and_release(&mut app, Action::PackWheel, Vec2::new(10.0, 5.0));
         let mut frame = app.world_mut().resource_mut::<LocalInputFrame>();
         assert!(Action::ALL.iter().all(|a| !frame.take(*a)));
+    }
+
+    #[test]
+    fn releasing_between_cards_does_nothing_for_either_hold_wheel() {
+        for (hold, gap) in [
+            (Action::PackWheel, Vec2::new(80.0, -80.0)),
+            (Action::MenuWheel, Vec2::new(80.0, 0.0)),
+        ] {
+            let mut app = hold_app(hold);
+            aim_and_release(&mut app, hold, gap);
+            let mut frame = app.world_mut().resource_mut::<LocalInputFrame>();
+            assert!(
+                Action::ALL.iter().all(|a| !frame.take(*a)),
+                "a gap must never release the nearest angular sector"
+            );
+        }
+    }
+
+    #[test]
+    fn leaving_a_card_clears_its_highlight_but_keeps_the_dot_visible() {
+        let mut app = hold_app(Action::PackWheel);
+        {
+            let mut frame = app.world_mut().resource_mut::<LocalInputFrame>();
+            frame.update_digital(Action::PackWheel.bit());
+            frame.mouse_displacement = Vec2::new(80.0, 0.0);
+        }
+        app.update();
+        assert!(app.world().resource::<ActionWheelState>().aimed);
+        {
+            let mut frame = app.world_mut().resource_mut::<LocalInputFrame>();
+            frame.update_digital(Action::PackWheel.bit());
+            frame.mouse_displacement = Vec2::new(-20.0, -60.0);
+        }
+        app.update();
+        assert!(!app.world().resource::<ActionWheelState>().aimed);
+        let world = app.world_mut();
+        assert!(world
+            .query_filtered::<&Node, With<WheelPointer>>()
+            .iter(world)
+            .all(|node| node.display == Display::Flex));
+        assert!(world
+            .query_filtered::<&BorderColor, With<WheelEntry>>()
+            .iter(world)
+            .all(|border| *border
+                == BorderColor::all(wheel_accent(WheelKind::Pack).with_alpha(0.28))));
+        aim_and_release(&mut app, Action::PackWheel, Vec2::ZERO);
+        assert!(!app
+            .world_mut()
+            .resource_mut::<LocalInputFrame>()
+            .take(Action::PackSlot2));
+    }
+
+    #[test]
+    fn analogue_aim_in_a_gap_cannot_confirm_or_release_a_menu() {
+        let mut app = hold_app(Action::MenuWheel);
+        {
+            let mut frame = app.world_mut().resource_mut::<LocalInputFrame>();
+            frame.update_digital(Action::MenuWheel.bit());
+            frame.navigation = Vec2::X;
+        }
+        app.update();
+        assert!(!app.world().resource::<ActionWheelState>().aimed);
+        {
+            let mut frame = app.world_mut().resource_mut::<LocalInputFrame>();
+            frame.update_digital(Action::MenuWheel.bit() | Action::Confirm.bit());
+        }
+        app.update();
+        assert!(!app.world().resource::<ActionWheelState>().open);
+        let mut frame = app.world_mut().resource_mut::<LocalInputFrame>();
+        assert!(Action::ALL.iter().all(|a| !frame.take(*a)));
+    }
+
+    #[test]
+    fn hit_testing_uses_the_scaled_rendered_card_bounds() {
+        let mut app = hold_app(Action::PackWheel);
+        let center = Vec2::new(640.0, 400.0);
+        let scale = 1.5;
+        let world = app.world_mut();
+        for (mut node, mut transform) in world
+            .query_filtered::<(&mut ComputedNode, &mut UiGlobalTransform), With<WheelCircle>>()
+            .iter_mut(world)
+        {
+            node.size = CIRCLE * scale;
+            node.inverse_scale_factor = scale.recip();
+            *transform = UiGlobalTransform::from_translation(center);
+        }
+        let entries: Vec<_> = world
+            .query::<(Entity, &WheelEntry)>()
+            .iter(world)
+            .map(|(entity, entry)| (entity, entry.0))
+            .collect();
+        let right = entries.iter().find(|(_, index)| *index == 1).unwrap().0;
+        for (entity, index) in entries {
+            let mut node = world.get_mut::<ComputedNode>(entity).unwrap();
+            node.size = CARD_SIZE * scale;
+            node.inverse_scale_factor = scale.recip();
+            world
+                .entity_mut(entity)
+                .insert(UiGlobalTransform::from_translation(
+                    center + (entry_center(index, PACK.len()) - CIRCLE / 2.0) * scale,
+                ));
+        }
+        world
+            .resource_mut::<LocalInputFrame>()
+            .update_digital(Action::PackWheel.bit());
+        world.resource_mut::<LocalInputFrame>().mouse_displacement = Vec2::new(80.0, 0.0);
+        app.update();
+        assert!(app.world().resource::<ActionWheelState>().aimed);
+
+        // The dot has not moved, but the rendered box no longer contains it.
+        // A sector-based selector or one using stale authored bounds would fire.
+        let transform = *app.world().get::<UiGlobalTransform>(right).unwrap();
+        app.world_mut()
+            .entity_mut(right)
+            .insert(UiGlobalTransform::from_translation(
+                transform.translation + Vec2::new(0.0, 100.0),
+            ));
+        aim_and_release(&mut app, Action::PackWheel, Vec2::ZERO);
+        assert!(!app
+            .world_mut()
+            .resource_mut::<LocalInputFrame>()
+            .take(Action::PackSlot2));
     }
     #[test]
     fn menu_wheel_released_toward_the_top_opens_the_book() {

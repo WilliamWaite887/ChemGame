@@ -13,6 +13,8 @@ pub(crate) mod presentation;
 mod steam;
 pub(crate) mod text_entry;
 mod wheel;
+#[cfg(test)]
+pub(crate) use wheel::{install_design_preview, set_design_preview};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
@@ -243,8 +245,8 @@ pub(crate) struct ActionWheelState {
     hold: Option<Action>,
     /// Accumulated mouse travel from the wheel's centre.
     pointer: Vec2,
-    /// Something is under the pointer. Off in the centre dead zone, so
-    /// releasing without aiming closes the wheel having done nothing.
+    /// The dot is on or close to a card. Off in the centre dead zone and in
+    /// gaps between cards, so release without a target does nothing.
     aimed: bool,
 }
 

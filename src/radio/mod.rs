@@ -130,6 +130,8 @@ pub enum RadioChannel {
     Lab,
     #[default]
     Common,
+    /// The greenhouse. Appended: entries cross the wire by variant index.
+    Botany,
 }
 
 impl RadioChannel {
@@ -143,6 +145,7 @@ impl RadioChannel {
             Self::Service => "SRV",
             Self::Lab => "LAB",
             Self::Common => "COM",
+            Self::Botany => "BOT",
         }
     }
 
@@ -156,6 +159,7 @@ impl RadioChannel {
             Self::Service => "Service",
             Self::Lab => "Chemistry Lab",
             Self::Common => "Station Common",
+            Self::Botany => "Botany",
         }
     }
 
@@ -169,6 +173,7 @@ impl RadioChannel {
             Self::Service => "Service Desk",
             Self::Lab => "Lab Annunciator",
             Self::Common => "Station Relay",
+            Self::Botany => "Botany Desk",
         }
     }
 }
@@ -385,6 +390,7 @@ pub fn channel_for(role: &str) -> RadioChannel {
         "Engineering" => RadioChannel::Engineering,
         "Cargo" => RadioChannel::Cargo,
         "Service" => RadioChannel::Service,
+        "Botany" => RadioChannel::Botany,
         _ => RadioChannel::Common,
     }
 }
@@ -782,6 +788,7 @@ mod tests {
             RadioChannel::Engineering,
             RadioChannel::Cargo,
             RadioChannel::Service,
+            RadioChannel::Botany,
         ] {
             assert!(
                 script

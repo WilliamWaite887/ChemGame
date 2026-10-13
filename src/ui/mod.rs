@@ -54,14 +54,18 @@ use crate::AppState;
 mod book;
 mod bookmarks;
 pub(crate) mod cult;
+#[cfg(test)]
+mod design_preview;
 pub(crate) mod icons;
 pub(crate) mod mixing;
 pub(crate) mod projected;
+mod shop;
 mod tooltip;
 
 use accesskit::Role;
 use book::{ProfileCoverage, RecipePresentation};
 pub(crate) use icons::{icon_image, BookIcon, BookIconAssets};
+use shop::{ShopTab, ShopView};
 use tooltip::{accessibility_label, TooltipSource, TooltipState};
 
 /// How many orders the queue can show at once.
@@ -83,6 +87,9 @@ pub(crate) const PANEL_BG: Color = Color::srgba(0.07, 0.08, 0.10, 0.97);
 pub(crate) const SECTION_BG: Color = Color::srgba(0.12, 0.13, 0.16, 0.9);
 pub(crate) const TEXT: Color = Color::srgb(0.88, 0.90, 0.94);
 pub(crate) const TEXT_DIM: Color = Color::srgb(0.55, 0.59, 0.66);
+/// Body copy on inset cards, brighter than secondary instrument captions.
+pub(crate) const TEXT_SECONDARY: Color = Color::srgb(0.74, 0.79, 0.86);
+pub(crate) const INSET_BG: Color = Color::srgb(0.055, 0.07, 0.095);
 /// A failed connection attempt, shown on the mode screen after a bounce back
 /// from `AppState::Connecting` - the one place in the menu that needs to say
 /// something went wrong out loud rather than staying silent.
@@ -289,7 +296,7 @@ impl Plugin for UiPlugin {
                     update_reward_bars,
                 ),
                 update_phase_banner,
-                (update_order_queue, update_ai_request_slot),
+                (update_order_queue, update_ai_request_slot, fit_order_queue).chain(),
                 (update_vitals_panel, update_hotbar, update_room_label),
                 (
                     toggle_radio_log,
@@ -338,6 +345,7 @@ impl Plugin for UiPlugin {
         )
         .init_resource::<HplcView>()
         .init_resource::<SocialView>()
+        .init_resource::<ShopView>()
         .init_resource::<LastPanel>()
         .init_resource::<CarriedScroll>()
         .init_resource::<LastSignState>()
@@ -464,6 +472,7 @@ enum PanelAction {
     NpcPack(NpcRequisitionKind),
     /// Buy one authored underworld offer, by index.
     Underworld(u32),
+    ShowShopTab(ShopTab),
     ShowSocialDepartment(Department),
     SelectSocialResident(String),
     /// Answer a live illicit approach from this crew member.
@@ -778,8 +787,8 @@ impl BookOrder {
     }
 }
 
-/// The colour of a method that would satisfy the focused order.
-const ORDER_GLOW: Color = Color::srgb(1.00, 0.80, 0.30);
+/// The accent for focused orders and gold reward matches.
+const ORDER_ACCENT: Color = Color::srgb(1.00, 0.80, 0.30);
 
 /// The bar under a beaker preview: what handing this beaker in right now
 /// would earn, for the focused order or else the first one it suits, in the
@@ -818,7 +827,7 @@ impl Medal {
             Self::Refused => Color::srgb(0.78, 0.22, 0.20),
             Self::Bronze => Color::srgb(0.80, 0.50, 0.25),
             Self::Silver => Color::srgb(0.80, 0.83, 0.88),
-            Self::Gold => ORDER_GLOW,
+            Self::Gold => ORDER_ACCENT,
         }
     }
 
@@ -1030,6 +1039,7 @@ struct HplcView {
 #[derive(SystemParam)]
 struct PanelViews<'w, 's> {
     book: Res<'w, BookView>,
+    shop: Res<'w, ShopView>,
     hplc: Res<'w, HplcView>,
     icons: Res<'w, BookIconAssets>,
     packaging: Res<'w, mixing::PackagingDraft>,
@@ -1200,6 +1210,8 @@ struct PanelSignature {
     /// relying on that correlation, the same way `arc` is tracked separately
     /// from the plot number it is derived from.
     ivy_standing: i32,
+    shop_tab: ShopTab,
+    shop: shop::ShopSnapshot,
     accepting_orders: bool,
     /// Which of the board's two tabs is open - same rationale as
     /// `book_category`: switching tab changes what the panel shows, so it
@@ -1306,6 +1318,8 @@ impl Default for PanelSignature {
             rail_category: None,
             department_standing: Vec::new(),
             ivy_standing: i32::MIN,
+            shop_tab: ShopTab::default(),
+            shop: default(),
             // Neither `true` nor `false` alone is guaranteed to differ from
             // the first real frame's value, so the vector above carries the
             // "never compared yet" signal on its own - this field just needs
@@ -2217,6 +2231,8 @@ fn sync_panel(
             .map(|dept| (dept, shift.standing(dept)))
             .collect(),
         ivy_standing: shift.npc_standing("Botanist Ivy"),
+        shop_tab: views.shop.visible_tab(shift),
+        shop: shop::ShopSnapshot::new(shift),
         accepting_orders: shift.accepting_orders,
         social_view: board.social_view.clone(),
         social_residents: social_residents.clone(),
@@ -2267,6 +2283,7 @@ fn sync_panel(
         && previous.0.rail_recipe == signature.rail_recipe
         && previous.0.rail_category == signature.rail_category
         && previous.0.social_view == signature.social_view
+        && previous.0.shop_tab == signature.shop_tab
         && previous.0.hplc_selection == signature.hplc_selection;
     previous.into_inner().0 = signature;
 
@@ -2587,13 +2604,6 @@ fn sync_panel(
                                             );
                                         }
                                         MachineKind::StandingBoard => {
-                                            if let Some(case) = board
-                                                .security
-                                                .as_deref()
-                                                .filter(|s| !s.text.is_empty())
-                                            {
-                                                body.spawn(label(&case.text, 14.0, TEXT));
-                                            }
                                             let radio_scroll = board.radio_scroll_state();
                                             standing_board_body(
                                                 body,
@@ -2605,6 +2615,13 @@ fn sync_panel(
                                                 board.station.as_deref(),
                                                 catalog.as_deref(),
                                                 knowledge.known_count(),
+                                                &views.shop,
+                                                &views.icons,
+                                                board
+                                                    .security
+                                                    .as_deref()
+                                                    .map(|case| case.text.as_str())
+                                                    .unwrap_or(""),
                                             );
                                         }
                                         MachineKind::ReactionChamber => {
@@ -2619,7 +2636,18 @@ fn sync_panel(
                                             );
                                         }
                                         MachineKind::Locker => {
-                                            locker_body(body, &stored);
+                                            let store_key =
+                                                crate::local_input::presentation::binding_label(
+                                                    "{interact}",
+                                                    views
+                                                        .settings
+                                                        .as_deref()
+                                                        .map_or(KeyCode::KeyE, |s| {
+                                                            s.bindings.interact
+                                                        }),
+                                                    views.instructions.as_deref(),
+                                                );
+                                            locker_body(body, &stored, &store_key);
                                         }
                                     }
                                 });
@@ -2665,27 +2693,38 @@ fn standing_board_body(
     station: Option<&StationData>,
     catalog: Option<&ProduceCatalog>,
     recipes_known: usize,
+    shop_view: &ShopView,
+    icons: &BookIconAssets,
+    security_text: &str,
 ) {
     panel
         .spawn(Node {
+            width: percent(100),
             flex_wrap: FlexWrap::Wrap,
             column_gap: px(20),
             row_gap: px(16),
-            width: percent(100),
             ..default()
         })
         .with_children(|columns| {
             columns
                 .spawn(Node {
                     flex_direction: FlexDirection::Column,
-                    row_gap: px(10),
+                    row_gap: px(12),
                     flex_grow: 1.0,
                     flex_basis: px(330),
-                    min_width: px(280),
+                    min_width: px(260),
                     ..default()
                 })
                 .with_children(|service| {
                     service.spawn(heading("LAB SERVICE"));
+                    service.spawn(label(
+                        format!("SHIFT {}", shift.shift_number),
+                        14.0,
+                        TEXT_SECONDARY,
+                    ));
+                    for arc in arcs {
+                        draw_arc_warning(service, arc);
+                    }
                     match stage {
                         BoardStage::Debrief(report) => {
                             draw_debrief(service, report);
@@ -2693,63 +2732,83 @@ fn standing_board_body(
                         }
                         _ => draw_sign_controls(service, shift, stage),
                     }
-                    service.spawn(label("Crew relationships: Social (Tab).", 12.0, TEXT_DIM));
-                    for arc in arcs {
-                        draw_arc_notice(service, arc);
-                    }
-                });
-            columns
-                .spawn((
-                    Node {
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(8),
-                        flex_grow: 1.2,
-                        flex_basis: px(380),
-                        min_width: px(280),
-                        max_height: vh(70),
-                        overflow: Overflow::scroll_y(),
-                        ..default()
-                    },
-                    ScrollPane,
-                ))
-                .with_children(|shop| {
-                    shop.spawn(heading("SHOP"));
-                    draw_wallet(shop, shift);
-                    for department in Department::ALL {
-                        draw_department_shop(shop, shift, department, station, recipes_known);
-                        draw_department_sellers(shop, shift, department, catalog, station);
-                    }
-                    draw_underworld(shop, shift);
+                    service
+                        .spawn((
+                            Node {
+                                width: percent(100),
+                                flex_direction: FlexDirection::Column,
+                                row_gap: px(10),
+                                padding: UiRect::all(px(14)),
+                                min_height: px(180),
+                                border: UiRect::top(px(2)),
+                                border_radius: BorderRadius::all(px(6)),
+                                ..default()
+                            },
+                            BackgroundColor(INSET_BG),
+                            BorderColor::all(BOOK_ACCENT.with_alpha(0.45)),
+                        ))
+                        .with_children(|evidence| {
+                            evidence.spawn(label("STATION INTELLIGENCE", 13.0, BOOK_ACCENT));
+                            if !security_text.trim().is_empty() {
+                                evidence.spawn(label(security_text, 14.0, TEXT));
+                            }
+                            for arc in arcs {
+                                draw_arc_evidence(evidence, arc);
+                            }
+                            if security_text.trim().is_empty()
+                                && !arcs
+                                    .iter()
+                                    .any(|arc| arc.resolved.is_none() || arc.cult_pending > 0)
+                            {
+                                evidence.spawn(label(
+                                    "No investigation reports filed.",
+                                    14.0,
+                                    TEXT_SECONDARY,
+                                ));
+                            }
+                        });
                 });
             columns
                 .spawn(Node {
                     flex_direction: FlexDirection::Column,
                     row_gap: px(10),
-                    flex_grow: 1.4,
-                    flex_basis: px(460),
+                    flex_grow: 1.3,
+                    flex_basis: px(430),
                     min_width: px(280),
                     ..default()
                 })
-                .with_children(|radio_column| {
-                    radio_column.spawn(heading("STATION RADIO"));
-                    let mut pane = radio_column.spawn((
-                        Node {
-                            flex_direction: FlexDirection::Column,
-                            row_gap: px(6),
-                            max_height: vh(57),
-                            overflow: Overflow::scroll_y(),
-                            ..default()
-                        },
-                        ScrollPosition(Vec2::new(0.0, radio_scroll.offset)),
-                        ScrollPane,
-                        RadioHistoryPane,
-                    ));
-                    if radio_scroll.at_bottom {
-                        pane.insert(ScrollToRadioBottom);
-                    }
-                    pane.with_children(|scroll| draw_radio_history(scroll, radio));
+                .with_children(|shop_panel| {
+                    shop::draw(
+                        shop_panel,
+                        shop_view,
+                        shift,
+                        icons,
+                        station,
+                        catalog,
+                        recipes_known,
+                    );
                 });
         });
+    panel.spawn(accent_rule(
+        machine_accent(MachineKind::StandingBoard).with_alpha(0.45),
+    ));
+    panel.spawn(label("STATION RADIO", 13.0, TEXT_SECONDARY));
+    let mut pane = panel.spawn((
+        Node {
+            flex_direction: FlexDirection::Column,
+            row_gap: px(6),
+            max_height: vh(16),
+            overflow: Overflow::scroll_y(),
+            ..default()
+        },
+        ScrollPosition(Vec2::new(0.0, radio_scroll.offset)),
+        ScrollPane,
+        RadioHistoryPane,
+    ));
+    if radio_scroll.at_bottom {
+        pane.insert(ScrollToRadioBottom);
+    }
+    pane.with_children(|scroll| draw_radio_history(scroll, radio));
 }
 
 fn department_icon(department: Department) -> BookIcon {
@@ -3615,15 +3674,29 @@ fn draw_radio_row(panel: &mut ChildSpawnerCommands, entry: &RadioEntry) {
 /// The wallet line at the top of the shop: what can be spent now, and what
 /// this shift has earned that only lands once it's called.
 fn draw_wallet(panel: &mut ChildSpawnerCommands, shift: &Shift) {
-    panel.spawn(label(format!("Credits  ¢{}", shift.credits), 16.0, TEXT));
-    let owed: u32 = shift.paycheck.values().sum();
-    if !shift.called {
-        panel.spawn(label(
-            format!("This shift  ¢{owed} owed  ·  paid when you call it a shift"),
-            12.0,
-            TEXT_DIM,
-        ));
-    }
+    panel
+        .spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(4),
+                padding: UiRect::all(px(12)),
+                border_radius: BorderRadius::all(px(6)),
+                ..default()
+            },
+            BackgroundColor(INSET_BG),
+        ))
+        .with_children(|wallet| {
+            wallet.spawn(label(format!("{} cr available", shift.credits), 21.0, TEXT));
+            if !shift.called {
+                let owed: u32 = shift.paycheck.values().sum();
+                wallet.spawn(label(
+                    format!("{owed} cr pending  |  paid at shift end"),
+                    12.0,
+                    TEXT_SECONDARY,
+                ));
+            }
+        });
 }
 
 /// The debrief's paycheck: what was paid in, by department.
@@ -3635,52 +3708,39 @@ fn draw_paycheck(panel: &mut ChildSpawnerCommands, shift: &Shift) {
     }
 }
 
-/// A shop button: the price, dead when the wallet can't cover it. The
-/// server refuses an unaffordable purchase regardless; this only says so.
-fn price_button(caption: &str, price: u32, credits: u32, action: PanelAction) -> impl Bundle {
-    styled_button(
-        format!("{caption}  ¢{price}"),
-        action,
-        if price <= credits {
-            ButtonTone::Choice
-        } else {
-            ButtonTone::Disabled
-        },
-    )
-}
-
 /// The underworld's menu. Absent until the first illicit delivery opens it
 /// (`Shift::underworld_open`); a purchase arrives by courier, in person.
 fn draw_underworld(panel: &mut ChildSpawnerCommands, shift: &Shift) {
     if shift.underworld_menu.is_empty() {
         return;
     }
-    panel.spawn(label("Underworld", 14.0, TEXT));
     panel.spawn(label(
-        "Paid here, handed over at the window by whoever brings it.",
-        12.0,
-        TEXT_DIM,
+        "COURIER OFFERS",
+        13.0,
+        category_color(Some(Category::Illicit)),
     ));
-    panel.spawn(wrap_row()).with_children(|row| {
-        for item in &shift.underworld_menu {
-            let (low, high) = item.amounts;
-            let caption = if low == high {
-                format!("{} {low}u", item.label)
-            } else {
-                format!("{} {low}–{high}u", item.label)
-            };
-            if item.available {
-                row.spawn(price_button(
-                    &caption,
-                    item.price,
-                    shift.credits,
-                    PanelAction::Underworld(item.offer),
-                ));
-            } else {
-                row.spawn(label(format!("{caption}  ·  not yet"), 12.0, TEXT_DIM));
-            }
-        }
-    });
+    panel.spawn(label(
+        "Paid here; delivered in person at the window.",
+        13.0,
+        TEXT_SECONDARY,
+    ));
+    for item in &shift.underworld_menu {
+        let (low, high) = item.amounts;
+        let caption = if low == high {
+            format!("{} {low}u", item.label)
+        } else {
+            format!("{} {low}-{high}u", item.label)
+        };
+        shop::offer(
+            panel,
+            &caption,
+            "Courier delivery",
+            item.price,
+            shift.credits,
+            PanelAction::Underworld(item.offer),
+            (!item.available).then(|| "Not yet available".to_string()),
+        );
+    }
 }
 
 /// One department's requisitions, priced by its standing.
@@ -3691,7 +3751,7 @@ fn draw_department_shop(
     station: Option<&StationData>,
     recipes_known: usize,
 ) {
-    let kinds: Vec<RequisitionKind> = RequisitionKind::ALL
+    let kinds: Vec<_> = RequisitionKind::ALL
         .into_iter()
         .filter(|kind| kind.department() == department)
         .collect();
@@ -3700,38 +3760,28 @@ fn draw_department_shop(
     }
     panel.spawn(label(
         format!(
-            "{}  ·  standing {}",
+            "{}  |  standing {}",
             department.label(),
             signed_standing(shift.standing(department))
         ),
         14.0,
-        TEXT,
+        shop::accent(department),
     ));
-    panel.spawn(wrap_row()).with_children(|row| {
-        for &kind in &kinds {
-            // A favor still waiting on the recipe book is shown, not hidden:
-            // seeing what the next discoveries buy is the point of the gate.
-            let locked_until = station
-                .and_then(|station| station.config.requisition_unlocks_at(kind))
-                .filter(|&at| recipes_known < at);
-            if let Some(at) = locked_until {
-                row.spawn(label(
-                    format!("{}  ·  unlocks at {at} recipes", kind.label()),
-                    12.0,
-                    TEXT_DIM,
-                ))
-                .insert(TooltipSource::new(kind.label(), kind.blurb()));
-                continue;
-            }
-            row.spawn(price_button(
-                kind.label(),
-                kind.price(shift),
-                shift.credits,
-                PanelAction::Requisition(kind),
-            ))
-            .insert(TooltipSource::new(kind.label(), kind.blurb()));
-        }
-    });
+    for kind in kinds {
+        let locked = station
+            .and_then(|station| station.config.requisition_unlocks_at(kind))
+            .filter(|&at| recipes_known < at)
+            .map(|at| format!("Unlocks at {at} recorded recipes"));
+        shop::offer(
+            panel,
+            kind.label(),
+            kind.blurb(),
+            kind.price(shift),
+            shift.credits,
+            PanelAction::Requisition(kind),
+            locked,
+        );
+    }
 }
 
 fn draw_department_sellers(
@@ -3916,25 +3966,22 @@ fn draw_seller_section(
         14.0,
         TEXT,
     ));
-    panel.spawn(wrap_row()).with_children(|row| {
-        for (item_label, blurb, cost, action) in items {
-            row.spawn(price_button(
-                item_label,
-                crate::shift::price_at(*cost, seller_standing),
-                credits,
-                action.clone(),
-            ))
-            .insert(TooltipSource::new(
-                item_label.clone(),
-                format!("{blurb} {seller_blurb}"),
-            ));
-        }
-    });
+    for (item_label, blurb, cost, action) in items {
+        shop::offer(
+            panel,
+            item_label,
+            blurb,
+            crate::shift::price_at(*cost, seller_standing),
+            credits,
+            action.clone(),
+            None,
+        );
+    }
+    panel.spawn(label(seller_blurb, 12.0, TEXT_SECONDARY));
 }
 
 /// The sign, and the second stage that ends the shift.
 fn draw_sign_controls(panel: &mut ChildSpawnerCommands, shift: &Shift, stage: &BoardStage) {
-    panel.spawn(label(format!("Shift {}", shift.shift_number), 16.0, TEXT));
     panel.spawn(label(
         match stage {
             BoardStage::Open => "Taking requests.",
@@ -3951,7 +3998,7 @@ fn draw_sign_controls(panel: &mut ChildSpawnerCommands, shift: &Shift, stage: &B
         13.0,
         TEXT_DIM,
     ));
-    panel.spawn(row()).with_children(|row| {
+    panel.spawn(wrap_row()).with_children(|row| {
         let caption = if shift.accepting_orders {
             "Stop taking requests"
         } else {
@@ -4097,52 +4144,74 @@ fn draw_debrief(panel: &mut ChildSpawnerCommands, report: &ShiftReport) {
 /// Says as little as the station actually knows. At [`Reveal::Suspected`] that
 /// is only "something is wrong" - [`ArcHeadline::name`] is `None` and there is
 /// nothing here that could give the answer away early.
-fn draw_arc_notice(panel: &mut ChildSpawnerCommands, arc: &ArcHeadline) {
-    if arc.cleanup_only {
-        panel.spawn(label("STATION CLEANUP", 16.0, TEXT));
-        draw_cult_cleanup(panel, arc);
+/// Only current threats get a headline. Resolved arcs remain in campaign history.
+fn draw_arc_warning(panel: &mut ChildSpawnerCommands, arc: &ArcHeadline) {
+    if arc.cleanup_only || arc.resolved == Some(true) {
         return;
     }
-    let (heading, tone) = match (arc.resolved, &arc.name) {
-        (Some(true), Some(name)) => (format!("STOOD DOWN - {name}"), GOOD_TEXT),
-        (Some(false), Some(name)) => (format!("STATION LOST - {name}"), ERROR_TEXT),
-        (Some(true), None) => ("STOOD DOWN".to_string(), GOOD_TEXT),
-        (Some(false), None) => ("STATION LOST".to_string(), ERROR_TEXT),
-        (None, Some(name)) => (format!("ALERT - {name}"), ERROR_TEXT),
-        (None, None) => ("ALERT - SOMETHING IS ABOARD".to_string(), ERROR_TEXT),
+    let title = if arc.resolved == Some(false) {
+        "STATION LOST".to_string()
+    } else if let Some(name) = &arc.name {
+        format!("ALERT - {name}")
+    } else {
+        "ALERT - SOMETHING IS ABOARD".to_string()
     };
-    panel.spawn(label(heading, 16.0, tone));
+    let accent = Color::srgb(1.0, 0.68, 0.54);
+    panel
+        .spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(6),
+                padding: UiRect::all(px(12)),
+                border: UiRect::left(px(3)),
+                border_radius: BorderRadius::all(px(5)),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.17, 0.10, 0.09)),
+            BorderColor::all(accent),
+        ))
+        .with_children(|notice| {
+            notice.spawn(label(title, 15.0, accent));
+            notice.spawn(label(
+                if arc.resolved == Some(false) {
+                    "Command has stopped answering."
+                } else {
+                    "A current threat has been reported on the station. Review the leads below."
+                },
+                13.0,
+                TEXT,
+            ));
+        });
+}
 
-    let detail = match arc.resolved {
-        Some(true) => {
-            "Whatever they were building, it isn't happening. Command sends thanks.".to_string()
-        }
-        Some(false) => "Command has stopped answering. There is nothing left to fill.".to_string(),
-        None if arc.module => {
-            "Command won't say what. Whatever it is, it's out on the station, not at the counter."
+fn draw_arc_evidence(panel: &mut ChildSpawnerCommands, arc: &ArcHeadline) {
+    if arc.resolved.is_some() && arc.cult_pending == 0 {
+        return;
+    }
+    if !arc.cleanup_only && arc.resolved.is_none() {
+        let detail = if arc.module {
+            "Reported out on the station. Investigate the physical evidence.".to_string()
+        } else if arc.name.is_none() {
+            "Command has not identified the threat. Departments are filing unexplained requests."
                 .to_string()
-        }
-        None if arc.name.is_none() => {
-            "Command won't say what. Departments are filing requests they won't explain."
-                .to_string()
-        }
-        None if arc.total > 0 && arc.support_only => format!(
-            "Departments have filed {} of {} support reports. Their findings point toward direct intervention.",
-            arc.countered, arc.total
-        ),
-        None if arc.total > 0 => format!(
-            "Departments have {} of {} countermeasures in hand. They are asking you for the rest.",
-            arc.countered, arc.total
-        ),
-        None => "Departments are working on it.".to_string(),
-    };
-    panel.spawn(label(detail, 12.0, TEXT_DIM));
-    if arc.incidents > 0 {
-        let status = if arc.resolved.is_some() && arc.cult_pending == 0 {
-            "Ritual concluded - all known contamination cleared."
-        } else if arc.resolved.is_some() {
-            "Ritual concluded - remaining contamination needs physical cleanup."
-        } else if arc.finale_active {
+        } else if arc.total > 0 && arc.support_only {
+            format!(
+                "Support reports: {} / {}. Findings point toward direct intervention.",
+                arc.countered, arc.total
+            )
+        } else if arc.total > 0 {
+            format!(
+                "Countermeasures: {} / {}. Departments are requesting the rest.",
+                arc.countered, arc.total
+            )
+        } else {
+            "Departments are investigating.".to_string()
+        };
+        panel.spawn(label(detail, 14.0, TEXT_SECONDARY));
+    }
+    if arc.incidents > 0 && arc.resolved.is_none() {
+        let status = if arc.finale_active {
             "Chapel rite active - sealing required before the countdown ends."
         } else if arc.treated_incidents >= crate::cult::FINALE_WARDS {
             "Source exposed - the Chapel focus can be confronted."
@@ -4153,18 +4222,16 @@ fn draw_arc_notice(panel: &mut ChildSpawnerCommands, arc: &ArcHeadline) {
         } else {
             "Ritual signs documented - none neutralised yet."
         };
-        panel.spawn(label(format!("Case file: {status}"), 12.0, TEXT_DIM));
+        panel.spawn(label(format!("Case file: {status}"), 14.0, TEXT));
     }
     if let (Some(case), None) = (&arc.case_line, arc.resolved) {
-        panel.spawn(label(format!("Case file: {case}"), 12.0, TEXT_DIM));
+        panel.spawn(label(format!("Case file: {case}"), 14.0, TEXT));
     }
     if !arc.exposed.is_empty() && arc.resolved.is_none() {
-        // Named, and not yet freed. The board says who; the chemist decides
-        // what to do about it.
         panel.spawn(label(
             format!("Persons of interest: {}.", arc.exposed.join(", ")),
-            12.0,
-            TEXT_DIM,
+            14.0,
+            TEXT,
         ));
     }
     draw_cult_cleanup(panel, arc);
@@ -5233,102 +5300,165 @@ fn heater_body(
 
     panel.spawn(label(
         "REACTION MONITOR",
-        12.0,
+        13.0,
         section_title_color(MachineKind::ReactionChamber),
     ));
     panel
-        .spawn((section(), BackgroundColor(SECTION_BG)))
-        .with_children(|monitor| {
-            monitor
-                .spawn(Node {
-                    width: percent(100),
-                    padding: UiRect::horizontal(px(5)),
-                    ..default()
-                })
-                .with_children(|header| {
-                    header.spawn(hplc_cell("METHOD", 220.0, 12.0, TEXT_DIM));
-                    header.spawn(hplc_cell("STATUS", 100.0, 12.0, TEXT_DIM));
-                    header.spawn(hplc_cell("TARGET", 330.0, 12.0, TEXT_DIM));
-                });
-            match loaded {
-                Some(container) => {
-                    let represented =
-                        represented_chamber_reactions(db, knowledge, &container.solution);
-                    if represented.is_empty() {
-                        monitor.spawn(label(
-                            "No known ambient method is represented by this sample.",
-                            12.0,
-                            TEXT_DIM,
+        .spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(px(14)),
+                row_gap: px(12),
+                border_radius: BorderRadius::all(px(6)),
+                ..default()
+            },
+            BackgroundColor(INSET_BG),
+        ))
+        .with_children(|monitor| match loaded {
+            Some(container) => {
+                let represented = represented_chamber_reactions(db, knowledge, &container.solution);
+                if represented.is_empty() {
+                    monitor.spawn(label(
+                        "No known ambient method is represented by this sample.",
+                        14.0,
+                        TEXT_SECONDARY,
+                    ));
+                }
+                for reaction in represented.into_iter().take(3) {
+                    let ready = reaction.max_scale(&container.solution).is_some();
+                    let hazardous = reaction_is_hazardous(reaction, container.solution.temperature);
+                    let tone = if hazardous {
+                        Color::srgb(1.0, 0.68, 0.54)
+                    } else if ready {
+                        GOOD_TEXT
+                    } else {
+                        Color::srgb(1.0, 0.78, 0.42)
+                    };
+                    monitor
+                        .spawn(Node {
+                            width: percent(100),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(7),
+                            ..default()
+                        })
+                        .with_children(|method| {
+                            method
+                                .spawn(Node {
+                                    width: percent(100),
+                                    flex_wrap: FlexWrap::Wrap,
+                                    align_items: AlignItems::Center,
+                                    column_gap: px(12),
+                                    row_gap: px(6),
+                                    ..default()
+                                })
+                                .with_children(|header| {
+                                    header.spawn(label(product_name(db, reaction.id), 17.0, TEXT));
+                                    header
+                                        .spawn((
+                                            Node {
+                                                padding: UiRect::axes(px(8), px(4)),
+                                                border_radius: BorderRadius::all(px(4)),
+                                                ..default()
+                                            },
+                                            BackgroundColor(tone.with_alpha(0.10)),
+                                        ))
+                                        .with_children(|status| {
+                                            status.spawn(label(
+                                                if hazardous {
+                                                    "HAZARD"
+                                                } else if ready {
+                                                    "READY"
+                                                } else {
+                                                    "BLOCKED"
+                                                },
+                                                12.0,
+                                                tone,
+                                            ));
+                                        });
+                                });
+                            method.spawn(label(chamber_target(reaction), 14.0, TEXT_SECONDARY));
+                        });
+                }
+                if let Some(forecast) = &forecast {
+                    monitor.spawn(accent_rule(
+                        machine_accent(MachineKind::ReactionChamber).with_alpha(0.35),
+                    ));
+                    monitor
+                        .spawn(label(
+                            format!("NEXT STEP  /  {}", forecast.product),
+                            13.0,
+                            section_title_color(MachineKind::ReactionChamber),
+                        ))
+                        .insert(TooltipSource::new(
+                            &forecast.product,
+                            format!(
+                                "{}  |  {}",
+                                if forecast.hazardous {
+                                    "Hazardous method"
+                                } else if forecast.ready {
+                                    "Conditions ready"
+                                } else {
+                                    "Conditions blocked"
+                                },
+                                forecast.target,
+                            ),
                         ));
-                    }
-                    for reaction in represented.into_iter().take(3) {
-                        let ready = reaction.max_scale(&container.solution).is_some();
-                        let hazardous =
-                            reaction_is_hazardous(reaction, container.solution.temperature);
+                    for line in forecast.lines.iter().take(3) {
+                        let danger = line.starts_with("DANGER:");
                         monitor
-                            .spawn(Node {
-                                width: percent(100),
-                                min_height: px(26),
-                                padding: UiRect::axes(px(5), px(3)),
-                                ..default()
-                            })
-                            .with_children(|row| {
-                                row.spawn(hplc_cell(
-                                    product_name(db, reaction.id),
-                                    220.0,
-                                    12.0,
-                                    TEXT,
-                                ));
-                                row.spawn(hplc_cell(
-                                    if ready { "READY" } else { "BLOCKED" },
-                                    100.0,
-                                    11.0,
-                                    if ready { GOOD_TEXT } else { HPLC_IMPURITY },
-                                ));
-                                row.spawn(hplc_cell(
-                                    if hazardous {
-                                        format!("⚠  {}", chamber_target(reaction))
-                                    } else {
-                                        chamber_target(reaction)
+                            .spawn((
+                                Node {
+                                    width: percent(100),
+                                    align_items: AlignItems::Start,
+                                    column_gap: px(9),
+                                    ..default()
+                                },
+                                BackgroundColor(Color::NONE),
+                            ))
+                            .with_children(|guidance| {
+                                guidance.spawn((
+                                    Node {
+                                        width: px(4),
+                                        height: px(4),
+                                        margin: UiRect::top(px(7)),
+                                        flex_shrink: 0.0,
+                                        ..default()
                                     },
-                                    330.0,
-                                    11.0,
-                                    if hazardous { ERROR_TEXT } else { TEXT_DIM },
+                                    BackgroundColor(if danger {
+                                        Color::srgb(1.0, 0.68, 0.54)
+                                    } else {
+                                        machine_accent(MachineKind::ReactionChamber)
+                                    }),
+                                ));
+                                guidance.spawn((
+                                    label(
+                                        line,
+                                        14.0,
+                                        if danger {
+                                            Color::srgb(1.0, 0.68, 0.54)
+                                        } else {
+                                            TEXT
+                                        },
+                                    ),
+                                    Node {
+                                        flex_grow: 1.0,
+                                        flex_basis: px(0),
+                                        flex_shrink: 1.0,
+                                        min_width: px(0),
+                                        ..default()
+                                    },
                                 ));
                             });
                     }
-                    if let Some(forecast) = &forecast {
-                        monitor.spawn(label(
-                            format!("PRIMARY   {}   •   {}", forecast.product, forecast.target),
-                            12.0,
-                            if forecast.hazardous {
-                                ERROR_TEXT
-                            } else if forecast.ready {
-                                GOOD_TEXT
-                            } else {
-                                HPLC_IMPURITY
-                            },
-                        ));
-                        for line in forecast.lines.iter().take(3) {
-                            monitor.spawn(label(
-                                line,
-                                11.0,
-                                if line.starts_with("DANGER:") {
-                                    ERROR_TEXT
-                                } else {
-                                    TEXT_DIM
-                                },
-                            ));
-                        }
-                    }
                 }
-                None => {
-                    monitor.spawn(label(
-                        "Load a sample to forecast known methods.",
-                        12.0,
-                        TEXT_DIM,
-                    ));
-                }
+            }
+            None => {
+                monitor.spawn(label(
+                    "Load a sample to forecast known methods.",
+                    14.0,
+                    TEXT_SECONDARY,
+                ));
             }
         });
 
@@ -6120,54 +6250,123 @@ fn grinder_body(
 /// "put in" button on purpose: things go in the way everything else in the lab
 /// goes in, by carrying them over and pressing E, and a panel button for it
 /// would be a second way to do the thing the walk-up already does.
-fn locker_body(panel: &mut ChildSpawnerCommands, stored: &[StoredItem]) {
-    panel.spawn(label(
-        "Shelf space. Carry anything over and press E to put it away; it comes \
-         back out into your hand.",
-        13.0,
-        TEXT_DIM,
-    ));
-
-    panel.spawn(label(
-        format!("Contents   {} / {LOCKER_CAPACITY}", stored.len()),
-        13.0,
-        TEXT_DIM,
-    ));
+fn locker_body(panel: &mut ChildSpawnerCommands, stored: &[StoredItem], store_key: &str) {
+    let occupied = stored.len();
+    let free = LOCKER_CAPACITY.saturating_sub(occupied);
+    let accent = machine_accent(MachineKind::Locker);
     panel
-        .spawn((section(), BackgroundColor(SECTION_BG)))
-        .with_children(|section| {
-            if stored.is_empty() {
-                section.spawn(label("Empty.", 14.0, TEXT_DIM));
-                return;
-            }
-
-            for item in stored {
-                section.spawn(row()).with_children(|row| {
-                    row.spawn(styled_button(
-                        "Take",
-                        PanelAction::Take(item.item),
-                        ButtonTone::Primary,
+        .spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(10),
+                padding: UiRect::all(px(14)),
+                border_radius: BorderRadius::all(px(6)),
+                ..default()
+            },
+            BackgroundColor(INSET_BG),
+        ))
+        .with_children(|capacity| {
+            capacity
+                .spawn(Node {
+                    width: percent(100),
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    flex_wrap: FlexWrap::Wrap,
+                    row_gap: px(5),
+                    ..default()
+                })
+                .with_children(|header| {
+                    header.spawn(label(
+                        "SHELF CAPACITY",
+                        13.0,
+                        section_title_color(MachineKind::Locker),
                     ));
-                    row.spawn(label(
-                        if item.detail.is_empty() {
-                            item.name.clone()
-                        } else {
-                            format!("{}   -   {}", item.name, item.detail)
-                        },
-                        14.0,
+                    header.spawn(label(
+                        format!("{occupied} / {LOCKER_CAPACITY} stored"),
+                        17.0,
                         TEXT,
                     ));
                 });
-            }
+            capacity
+                .spawn(Node {
+                    width: percent(100),
+                    column_gap: px(4),
+                    ..default()
+                })
+                .with_children(|bar| {
+                    for slot in 0..LOCKER_CAPACITY {
+                        bar.spawn((
+                            Node {
+                                flex_grow: 1.0,
+                                height: px(7),
+                                border_radius: BorderRadius::all(px(2)),
+                                ..default()
+                            },
+                            BackgroundColor(if slot < occupied { accent } else { SECTION_BG }),
+                        ));
+                    }
+                });
+            capacity.spawn(label(if free == 0 {
+            "Shelf full. Take an item to make room.".to_string()
+        } else {
+            format!("{free} spaces free  |  Store your held item with {store_key} at the locker.")
+        }, 13.0, if free == 0 { Color::srgb(1.0, 0.68, 0.54) } else { TEXT_SECONDARY }));
         });
-
-    if stored.len() >= LOCKER_CAPACITY {
-        panel.spawn(label(
-            "Full. Take something out before putting anything else away.",
-            13.0,
-            ERROR_TEXT,
-        ));
+    panel.spawn(label(
+        "STORED ITEMS",
+        13.0,
+        section_title_color(MachineKind::Locker),
+    ));
+    if stored.is_empty() {
+        panel
+            .spawn((
+                Node {
+                    width: percent(100),
+                    min_height: px(124),
+                    flex_direction: FlexDirection::Column,
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    row_gap: px(10),
+                    padding: UiRect::all(px(18)),
+                    border_radius: BorderRadius::all(px(6)),
+                    ..default()
+                },
+                BackgroundColor(INSET_BG),
+            ))
+            .with_children(|empty| {
+                empty.spawn(label("Ready for your supplies", 18.0, TEXT));
+                empty.spawn(label(
+                    "Glassware, tools and produce share this shelf.",
+                    14.0,
+                    TEXT_SECONDARY,
+                ));
+            });
     }
+    for (index, item) in stored.iter().enumerate() {
+        panel.spawn((Node {
+            width: percent(100), flex_shrink: 0.0, align_items: AlignItems::Center,
+            padding: UiRect::all(px(12)), column_gap: px(14),
+            border: UiRect::left(px(3)), border_radius: BorderRadius::all(px(6)), ..default()
+        }, BackgroundColor(INSET_BG), BorderColor::all(accent.with_alpha(0.4))))
+        .with_children(|row| {
+            row.spawn((label(format!("{:02}", index + 1), 14.0, accent), Node { width: px(24), flex_shrink: 0.0, ..default() }));
+            row.spawn(Node {
+                flex_direction: FlexDirection::Column, flex_grow: 1.0, flex_basis: px(0),
+                min_width: px(0), row_gap: px(6), ..default()
+            }).with_children(|copy| {
+                copy.spawn(label(&item.name, 17.0, TEXT));
+                if !item.detail.is_empty() { copy.spawn(label(&item.detail, 14.0, TEXT_SECONDARY)); }
+            });
+            row.spawn(styled_button("Take", PanelAction::Take(item.item), ButtonTone::Primary))
+                .insert(TooltipSource::new(format!("Take {}", item.name), "Moves this item into a free carry slot, or sets it beside the locker if you are full."));
+        });
+    }
+    panel.spawn(label(
+        "Take returns items to a free hand or backpack slot.",
+        13.0,
+        TEXT_SECONDARY,
+    ));
 }
 
 /// The counter tray.
@@ -6789,10 +6988,10 @@ fn spawn_reference_book(
 }
 
 /// The accepted orders, one button each: pick one and everything that would
-/// satisfy it glows. Picking it again lets go.
+/// satisfy it receives an inset frame. Picking it again lets go.
 fn order_strip(book: &mut ChildSpawnerCommands, orders: &[BookOrder], focused: Option<Entity>) {
     book.spawn(wrap_row()).with_children(|strip| {
-        strip.spawn(label("ORDERS", 12.0, ORDER_GLOW));
+        strip.spawn(label("ORDERS", 12.0, ORDER_ACCENT));
         for order in orders {
             let mut entity = strip.spawn(button(
                 order.label.clone(),
@@ -6804,9 +7003,9 @@ fn order_strip(book: &mut ChildSpawnerCommands, orders: &[BookOrder], focused: O
         }
         strip.spawn(label(
             if focused.is_some() {
-                "Methods that would satisfy it glow in the colour of what a clean batch earns now, best first."
+                "Frames match the reward tier: bronze, silver, or gold; best rewards first."
             } else {
-                "Pick one to light up every method that would satisfy it."
+                "Pick an order to mark the methods that can fill it."
             },
             12.0,
             TEXT_DIM,
@@ -7384,6 +7583,28 @@ fn book_page_window(total: usize, requested_page: usize) -> (usize, usize, usize
 
 /// One method card. It carries only the information needed to choose a recipe;
 /// the exact formula and full effect audit belong on the detail screen.
+#[derive(Component)]
+struct OrderMatchOutline;
+
+/// The thick reward-coloured frame stays inside the card during hover feedback.
+fn order_match_outline(parent: &mut ChildSpawnerCommands, tier: Medal) {
+    parent.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(6),
+            right: px(2),
+            top: px(2),
+            bottom: px(2),
+            border: UiRect::all(px(3)),
+            border_radius: BorderRadius::all(px(5)),
+            ..default()
+        },
+        BorderColor::all(tier.color()),
+        Pickable::IGNORE,
+        OrderMatchOutline,
+    ));
+}
+
 fn book_entry(
     pane: &mut ChildSpawnerCommands,
     db: &ChemDb,
@@ -7392,9 +7613,8 @@ fn book_entry(
     reaction: &chem_sim::Reaction,
     icons: &BookIconAssets,
     // Would satisfy the focused order, and what a clean batch would earn.
-    // Locked or not, it looks the same otherwise: the glow only says "this
-    // is an option", in the colour of what it is worth.
-    glowing: Option<Medal>,
+    // The frame and badge share the reward tier's colour.
+    matched: Option<Medal>,
 ) {
     let state = progress.state(knowledge, reaction);
     let title = product_name(db, reaction.id);
@@ -7425,17 +7645,10 @@ fn book_entry(
         accessibility_label(format!("Open {title}"), Role::Button),
         PanelAction::OpenRecipe(reaction.id),
     ));
-    // A shadow, not the border: `button_feedback` repaints the border on hover.
-    if let Some(tier) = glowing {
-        entry.insert(BoxShadow(vec![ShadowStyle {
-            color: tier.color().with_alpha(0.7),
-            x_offset: px(0),
-            y_offset: px(0),
-            spread_radius: px(2),
-            blur_radius: px(14),
-        }]));
-    }
     entry.with_children(|entry| {
+        if let Some(tier) = matched {
+            order_match_outline(entry, tier);
+        }
         entry.spawn((
             Node {
                 position_type: PositionType::Absolute,
@@ -7463,6 +7676,20 @@ fn book_entry(
         });
 
         entry.spawn(wrap_row()).with_children(|badges| {
+            if let Some(tier) = matched {
+                badges
+                    .spawn((
+                        Node {
+                            padding: UiRect::axes(px(8), px(5)),
+                            border_radius: BorderRadius::all(px(4)),
+                            ..default()
+                        },
+                        BackgroundColor(tier.color()),
+                    ))
+                    .with_children(|badge| {
+                        badge.spawn(label(tier.label().to_uppercase(), 12.0, INSET_BG));
+                    });
+            }
             for category in categories {
                 badges
                     .spawn(icon_badge(category.label(), category.blurb(), 30.0))
@@ -7478,7 +7705,7 @@ fn book_entry(
         });
 
         if let Some(treats) = product.and_then(|p| p.treats.as_ref()) {
-            entry.spawn(label(treats.clone(), 13.0, TEXT_DIM));
+            entry.spawn(label(treats.clone(), 13.0, TEXT_SECONDARY));
         }
 
         entry.spawn(wrap_row()).with_children(|facts| {
@@ -7960,14 +8187,19 @@ fn machine_reference_rail(
                     if picked {
                         option.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
                     }
-                    if let Some(tier) = tier(reaction) {
-                        option.insert(BoxShadow(vec![ShadowStyle {
-                            color: tier.color().with_alpha(0.7),
-                            x_offset: px(0),
-                            y_offset: px(0),
-                            spread_radius: px(1),
-                            blur_radius: px(8),
-                        }]));
+                    if let Some(reward) = tier(reaction) {
+                        option.insert(Node {
+                            width: percent(100),
+                            align_items: AlignItems::Center,
+                            flex_wrap: FlexWrap::Wrap,
+                            column_gap: px(6),
+                            padding: UiRect::axes(px(9), px(7)),
+                            border_radius: BorderRadius::all(px(4)),
+                            ..default()
+                        });
+                        option.with_children(|row| {
+                            order_match_outline(row, reward);
+                        });
                     }
                 }
             });
@@ -9449,6 +9681,12 @@ struct PleaLine;
 #[derive(Component)]
 struct PhaseBanner;
 
+#[derive(Component)]
+struct OrderQueue;
+
+#[derive(Component)]
+struct HudCardHeader;
+
 // The disjointness filters are noisy inline; naming them keeps the queue
 // system's signature readable.
 type ShiftText<'w, 's> = Single<
@@ -9465,7 +9703,7 @@ type ShiftText<'w, 's> = Single<
 type PleaText<'w, 's> = Single<
     'w,
     's,
-    &'static mut Text,
+    (&'static mut Text, &'static mut Node),
     (
         With<PleaLine>,
         Without<OrderSlot>,
@@ -9498,23 +9736,21 @@ fn spawn_order_queue(mut commands: Commands, icons: Res<BookIconAssets>) {
                 top: px(16),
                 right: px(16),
                 width: px(350),
+                max_width: percent(36),
                 flex_direction: FlexDirection::Column,
                 padding: UiRect::all(px(12)),
-                row_gap: px(8),
-                border_radius: BorderRadius::all(px(6)),
+                row_gap: px(6),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(8)),
                 ..default()
             },
-            BackgroundColor(Color::srgba(0.035, 0.055, 0.07, 0.94)),
+            BackgroundColor(Color::srgba(0.035, 0.05, 0.07, 0.97)),
+            BorderColor::all(Color::srgb(0.21, 0.31, 0.40)),
+            OrderQueue,
             crate::until_we_leave_the_lab(),
             projected::AvoidProjected,
         ))
         .with_children(|queue| {
-            queue.spawn((
-                Text::new(""),
-                TextFont::from_font_size(13.0),
-                TextColor(Color::srgb(0.95, 0.88, 0.45)),
-                PhaseBanner,
-            ));
             queue
                 .spawn(Node {
                     column_gap: px(9),
@@ -9522,53 +9758,289 @@ fn spawn_order_queue(mut commands: Commands, icons: Res<BookIconAssets>) {
                     ..default()
                 })
                 .with_children(|header| {
-                    header.spawn(icon_image(&icons, BookIcon::Orders, 22.0, BOOK_ACCENT));
-                    header.spawn(label("ORDER DESK", 16.0, Color::srgb(0.90, 0.94, 0.96)));
+                    header.spawn(icon_image(&icons, BookIcon::Orders, 20.0, BOOK_ACCENT));
+                    header.spawn(label("ORDER DESK", 16.0, TEXT));
                 });
+            queue.spawn((label("", 12.0, LABEL_INK), PhaseBanner));
+            queue.spawn(accent_rule(BOOK_ACCENT.with_alpha(0.5)));
             for index in 0..ORDER_SLOTS {
-                queue.spawn((
-                    Node {
-                        padding: UiRect::all(px(10)),
-                        border: UiRect::left(px(2)),
-                        border_radius: BorderRadius::all(px(4)),
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgb(0.08, 0.115, 0.14)),
-                    BorderColor::all(BOOK_ACCENT),
-                    Text::new(""),
-                    TextFont::from_font_size(14.0),
-                    TextColor(TEXT),
-                    OrderSlot(index),
-                ));
+                queue
+                    .spawn((
+                        hud_card_node(),
+                        BackgroundColor(INSET_BG),
+                        BorderColor::all(BOOK_ACCENT),
+                        OrderSlot(index),
+                    ))
+                    .with_children(|card| {
+                        spawn_hud_card_text(card, |field| (OrderCardText(index, field),))
+                    });
             }
+            queue
+                .spawn((
+                    hud_card_node(),
+                    BackgroundColor(INSET_BG),
+                    BorderColor::all(LABEL_INK),
+                    AiRequestSlot,
+                ))
+                .with_children(|card| spawn_hud_card_text(card, |field| (AiRequestText(field),)));
             queue.spawn((
+                label("", 13.0, TEXT_SECONDARY),
+                PleaLine,
                 Node {
                     display: Display::None,
                     padding: UiRect::all(px(10)),
-                    border: UiRect::left(px(2)),
-                    border_radius: BorderRadius::all(px(4)),
+                    border_radius: BorderRadius::all(px(5)),
                     ..default()
                 },
-                BackgroundColor(Color::srgb(0.08, 0.115, 0.14)),
-                BorderColor::all(radio_channel_color(RadioChannel::Bridge)),
-                Text::new(""),
-                TextFont::from_font_size(14.0),
-                TextColor(TEXT),
-                AiRequestSlot,
+                BackgroundColor(Color::srgb(0.085, 0.12, 0.13)),
             ));
-            queue.spawn((
-                Text::new(""),
-                TextFont::from_font_size(13.0),
-                TextColor(Color::srgb(0.72, 0.78, 0.70)),
-                PleaLine,
-            ));
-            queue.spawn((
-                Text::new(""),
-                TextFont::from_font_size(13.0),
-                TextColor(TEXT_DIM),
-                ShiftReadout,
-            ));
+            queue.spawn((label("", 12.0, TEXT_SECONDARY), ShiftReadout));
         });
+}
+
+#[derive(Clone, Copy)]
+enum HudField {
+    Name,
+    Timer,
+    Requirement,
+    Detail,
+}
+#[derive(Component)]
+struct OrderCardText(usize, HudField);
+#[derive(Component)]
+struct AiRequestText(HudField);
+
+#[derive(Component)]
+struct HudCardField(HudField);
+
+struct HudOrderLine {
+    name: String,
+    timer: String,
+    requirement: String,
+    detail: String,
+    accent: Color,
+}
+impl HudOrderLine {
+    fn text(&self, field: HudField) -> &str {
+        match field {
+            HudField::Name => &self.name,
+            HudField::Timer => &self.timer,
+            HudField::Requirement => &self.requirement,
+            HudField::Detail => &self.detail,
+        }
+    }
+}
+
+fn hud_card_node() -> Node {
+    Node {
+        display: Display::None,
+        width: percent(100),
+        flex_direction: FlexDirection::Column,
+        row_gap: px(3),
+        padding: UiRect::axes(px(9), px(6)),
+        border: UiRect {
+            left: px(3),
+            right: px(1),
+            top: px(1),
+            bottom: px(1),
+        },
+        border_radius: BorderRadius::all(px(5)),
+        ..default()
+    }
+}
+
+fn spawn_hud_card_text<B: Bundle>(card: &mut ChildSpawnerCommands, marker: impl Fn(HudField) -> B) {
+    card.spawn((
+        Node {
+            width: percent(100),
+            column_gap: px(8),
+            align_items: AlignItems::Start,
+            ..default()
+        },
+        HudCardHeader,
+    ))
+    .with_children(|header| {
+        header.spawn((
+            label("", 13.0, TEXT_SECONDARY),
+            marker(HudField::Name),
+            HudCardField(HudField::Name),
+            Node {
+                min_width: px(0),
+                flex_grow: 1.0,
+                flex_shrink: 1.0,
+                ..default()
+            },
+        ));
+        header.spawn((
+            label("", 14.0, BOOK_ACCENT),
+            marker(HudField::Timer),
+            HudCardField(HudField::Timer),
+            Node {
+                flex_shrink: 0.0,
+                padding: UiRect::axes(px(6), px(2)),
+                border_radius: BorderRadius::all(px(3)),
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.10, 0.15, 0.20)),
+        ));
+    });
+    card.spawn((
+        label("", 16.0, TEXT),
+        marker(HudField::Requirement),
+        HudCardField(HudField::Requirement),
+    ));
+    card.spawn((
+        label("", 11.0, TEXT_SECONDARY),
+        marker(HudField::Detail),
+        HudCardField(HudField::Detail),
+    ));
+}
+
+/// Crowded queues use two lines per card so every department and JOYEUSE
+/// remain on screen, including with a larger UI scale. Holds and practice
+/// remain in the timer chip; R&D also carries its qualifier there.
+fn fit_order_queue(
+    scale: Option<Res<UiScale>>,
+    cameras: Query<&Camera>,
+    mut nodes: Query<
+        (
+            &mut Node,
+            Option<&OrderSlot>,
+            Has<AiRequestSlot>,
+            Has<HudCardHeader>,
+            Option<&HudCardField>,
+            Has<OrderQueue>,
+        ),
+        Or<(
+            With<OrderSlot>,
+            With<AiRequestSlot>,
+            With<HudCardHeader>,
+            With<HudCardField>,
+            With<OrderQueue>,
+        )>,
+    >,
+    mut fonts: Query<(&HudCardField, &mut TextFont)>,
+) {
+    let count = nodes
+        .iter()
+        .filter(|(node, slot, ai, _, _, _)| {
+            (slot.is_some() || *ai) && node.display != Display::None
+        })
+        .count();
+    let height = cameras
+        .iter()
+        .filter(|camera| camera.is_active)
+        .find_map(Camera::logical_viewport_size)
+        .map_or(768.0, |size| size.y)
+        / scale.as_deref().map_or(1.0, |scale| scale.0.max(0.1));
+    let dense = count > 4 || 100.0 + count as f32 * 82.0 > height - 32.0;
+    for (mut node, slot, ai, header, field, queue) in &mut nodes {
+        let mut wanted = (*node).clone();
+        if queue {
+            wanted.padding = UiRect::all(px(if dense { 8 } else { 12 }));
+            wanted.row_gap = px(if dense { 3 } else { 6 });
+            wanted.max_width = percent(if dense { 43 } else { 36 });
+        } else if slot.is_some() || ai {
+            wanted.padding =
+                UiRect::axes(px(if dense { 7 } else { 9 }), px(if dense { 2 } else { 6 }));
+            wanted.row_gap = px(if dense { 0 } else { 3 });
+        } else if header {
+            wanted.column_gap = px(if dense { 6 } else { 8 });
+        } else if let Some(field) = field {
+            match field.0 {
+                HudField::Detail => {
+                    wanted.display = if dense { Display::None } else { Display::Flex };
+                }
+                HudField::Timer => {
+                    wanted.padding =
+                        UiRect::axes(px(if dense { 5 } else { 6 }), px(if dense { 1 } else { 2 }));
+                }
+                _ => {}
+            }
+        }
+        if *node != wanted {
+            *node = wanted;
+        }
+    }
+    for (field, mut font) in &mut fonts {
+        let wanted = match field.0 {
+            HudField::Name => {
+                if dense {
+                    12.0
+                } else {
+                    13.0
+                }
+            }
+            HudField::Timer => {
+                if dense {
+                    12.0
+                } else {
+                    14.0
+                }
+            }
+            HudField::Requirement => {
+                if dense {
+                    14.0
+                } else {
+                    16.0
+                }
+            }
+            HudField::Detail => 11.0,
+        };
+        if font.font_size != bevy::text::FontSize::Px(wanted) {
+            font.font_size = bevy::text::FontSize::Px(wanted);
+        }
+    }
+}
+
+fn hud_order_line(
+    member: &CrewMember,
+    order: &Order,
+    development: bool,
+    held: bool,
+    db: &ChemDb,
+) -> HudOrderLine {
+    let practice = member.name == "Practice Customer";
+    let remaining = order.remaining().ceil() as u32;
+    let department = Department::from_role(&member.role);
+    let accent = if held {
+        LABEL_INK
+    } else if !development && !practice && order.remaining() < 30.0 {
+        Color::srgb(1.0, 0.66, 0.52)
+    } else {
+        department.map_or(BOOK_ACCENT, shop::accent)
+    };
+    HudOrderLine {
+        name: member.name.clone(),
+        timer: if held {
+            "HOLD".into()
+        } else if practice {
+            "PRACTICE".into()
+        } else if development {
+            format!("{}:{:02} R&D", remaining / 60, remaining % 60)
+        } else {
+            format!("{}:{:02}", remaining / 60, remaining % 60)
+        },
+        requirement: crate::order_intake::requirements(order, db),
+        detail: if held {
+            "SECURITY HOLD - delivery paused".into()
+        } else if practice {
+            "UNTIMED PRACTICE".into()
+        } else {
+            format!(
+                "{}  |  {}",
+                department.map_or(member.role.as_str(), |d| d.label()),
+                if development {
+                    "OPTIONAL R&D"
+                } else if remaining < 30 {
+                    "DUE SOON"
+                } else {
+                    "ACCEPTED"
+                }
+            )
+        },
+        accent,
+    }
 }
 
 /// The one line that tells the player which shift this is and whether the lab
@@ -9628,7 +10100,11 @@ fn update_order_queue(
         Has<crate::security_case::OrderHold>,
     )>,
     waiting: Query<(&CrewMember, &crate::order_intake::AwaitingConversation)>,
-    mut slots: Query<(&OrderSlot, &mut Text, &mut TextColor, &mut Node), Without<ShiftReadout>>,
+    mut slots: Query<(&OrderSlot, &mut Node, &mut BorderColor)>,
+    mut labels: Query<
+        (&OrderCardText, &mut Text, &mut TextColor),
+        (Without<ShiftReadout>, Without<PleaLine>),
+    >,
     readout: ShiftText,
     plea_line: PleaText,
 ) {
@@ -9638,8 +10114,14 @@ fn update_order_queue(
             .total_cmp(&b.1.remaining())
             .then(a.0.name.cmp(&b.0.name))
     });
-    for (slot, mut text, mut color, mut node) in &mut slots {
-        let entry = accepted.get(slot.0);
+    let lines: Vec<_> = accepted
+        .iter()
+        .map(|(member, order, development, held)| {
+            hud_order_line(member, order, *development, *held, &db)
+        })
+        .collect();
+    for (slot, mut node, mut border) in &mut slots {
+        let entry = lines.get(slot.0);
         let display = if entry.is_some() {
             Display::Flex
         } else {
@@ -9648,41 +10130,25 @@ fn update_order_queue(
         if node.display != display {
             node.display = display;
         }
-        let next = entry
-            .map(|(member, order, development, held)| {
-                if *held {
-                    return format!(
-                        "{}  |  SECURITY HOLD\n{}",
-                        member.name,
-                        crate::order_intake::requirements(order, &db)
-                    );
-                }
-                if member.name == "Practice Customer" {
-                    return format!(
-                        "{} | UNTIMED PRACTICE\n{}",
-                        member.name,
-                        crate::order_intake::requirements(order, &db)
-                    );
-                }
-                let remaining = order.remaining().ceil() as u32;
-                let kind = if *development { " · OPTIONAL R&D" } else { "" };
-                format!(
-                    "{}{}    {}:{:02}\n{}",
-                    member.name,
-                    kind,
-                    remaining / 60,
-                    remaining % 60,
-                    crate::order_intake::requirements(order, &db)
-                )
-            })
-            .unwrap_or_default();
+        if let Some(entry) = entry {
+            let wanted = BorderColor::all(entry.accent.with_alpha(0.65));
+            if *border != wanted {
+                *border = wanted;
+            }
+        }
+    }
+    for (label, mut text, mut color) in &mut labels {
+        let Some(line) = lines.get(label.0) else {
+            continue;
+        };
+        let next = font_safe_text(line.text(label.1));
         if text.0 != next {
             text.0 = next;
         }
-        let wanted = if entry.is_some_and(|(_, o, d, held)| !d && !held && o.remaining() < 30.0) {
-            ERROR_TEXT
-        } else {
-            Color::srgb(0.90, 0.94, 0.96)
+        let wanted = match label.1 {
+            HudField::Timer => line.accent,
+            HudField::Requirement => TEXT,
+            _ => TEXT_SECONDARY,
         };
         if color.0 != wanted {
             color.0 = wanted;
@@ -9694,7 +10160,7 @@ fn update_order_queue(
         .iter()
         .map(|(member, p)| {
             format!(
-                "{} · {} window\n{}",
+                "{} / {} window\n{}",
                 member.name,
                 if member.role == "Medical" {
                     "Medical"
@@ -9702,21 +10168,26 @@ fn update_order_queue(
                     "Public"
                 },
                 if p.arrived {
-                    "Waiting to speak"
+                    "WAITING TO SPEAK"
                 } else {
-                    "Coming to the window"
+                    "ON THE WAY"
                 }
             )
         })
         .collect::<Vec<_>>()
         .join("\n\n");
-    let mut plea_line = plea_line.into_inner();
-    if plea_line.0 != calls {
-        plea_line.0 = calls;
+    let (mut plea_text, mut plea_node) = plea_line.into_inner();
+    plea_node.display = if calls.is_empty() {
+        Display::None
+    } else {
+        Display::Flex
+    };
+    if plea_text.0 != calls {
+        plea_text.0 = calls;
     }
     let extra = accepted.len().saturating_sub(ORDER_SLOTS);
     let summary = format!(
-        "{} accepted{}  |  {}: Orders\nDelivered {}   /   Botched {}",
+        "{} active{}  |  {}: Crew & orders\n{} delivered  /  {} botched",
         accepted.len(),
         if extra > 0 {
             format!(" (+{extra} more)")
@@ -9727,7 +10198,7 @@ fn update_order_queue(
             "{social}",
             settings
                 .as_deref()
-                .map_or(KeyCode::KeyN, |settings| settings.bindings.social),
+                .map_or(KeyCode::KeyN, |s| s.bindings.social),
             instructions.as_deref()
         ),
         shift.succeeded,
@@ -9741,9 +10212,10 @@ fn update_order_queue(
 
 fn update_ai_request_slot(
     cards: Query<&crate::rogue_ai::AiRequestCard>,
-    slot: Single<(&mut Text, &mut TextColor, &mut Node), With<AiRequestSlot>>,
+    slot: Single<(&mut Node, &mut BorderColor), With<AiRequestSlot>>,
+    mut labels: Query<(&AiRequestText, &mut Text, &mut TextColor)>,
 ) {
-    let (mut text, mut color, mut node) = slot.into_inner();
+    let (mut node, mut border) = slot.into_inner();
     let card = cards.iter().next();
     let display = if card.is_some() {
         Display::Flex
@@ -9756,23 +10228,34 @@ fn update_ai_request_slot(
     let Some(card) = card else {
         return;
     };
-    let next = format!(
-        "JOYEUSE · Bridge core intake    {}:{:02}\n{}u {}",
-        card.seconds / 60,
-        card.seconds % 60,
-        card.units,
-        card.reagent
-    );
-    if text.0 != next {
-        text.0 = next;
-    }
-    let wanted = if card.seconds < 30 {
-        ERROR_TEXT
-    } else {
-        Color::srgb(0.90, 0.94, 0.96)
+    let line = HudOrderLine {
+        name: "JOYEUSE".into(),
+        timer: format!("{}:{:02}", card.seconds / 60, card.seconds % 60),
+        requirement: format!("{}u {}", card.units, card.reagent),
+        detail: "BRIDGE CORE INTAKE".into(),
+        accent: if card.seconds < 30 {
+            Color::srgb(1.0, 0.66, 0.52)
+        } else {
+            LABEL_INK
+        },
     };
-    if color.0 != wanted {
-        color.0 = wanted;
+    let wanted = BorderColor::all(line.accent.with_alpha(0.65));
+    if *border != wanted {
+        *border = wanted;
+    }
+    for (label, mut text, mut color) in &mut labels {
+        let next = font_safe_text(line.text(label.0));
+        if text.0 != next {
+            text.0 = next;
+        }
+        let wanted = match label.0 {
+            HudField::Timer => line.accent,
+            HudField::Requirement => TEXT,
+            _ => TEXT_SECONDARY,
+        };
+        if color.0 != wanted {
+            color.0 = wanted;
+        }
     }
 }
 
@@ -11149,6 +11632,7 @@ fn radio_channel_color(channel: RadioChannel) -> Color {
         RadioChannel::Service => Color::srgb(0.48, 0.82, 0.43),
         RadioChannel::Lab => Color::srgb(0.65, 0.50, 0.90),
         RadioChannel::Common => Color::srgb(0.70, 0.73, 0.80),
+        RadioChannel::Botany => Color::srgb(0.62, 0.86, 0.36),
     }
 }
 
@@ -11644,6 +12128,7 @@ pub(crate) fn font_safe_text(text: impl AsRef<str>) -> String {
             '\u{25cb}' | '\u{25cc}' => "o",
             '\u{2248}' => "~",
             '\u{00d7}' => "x",
+            '\u{00a2}' => "cr ",
             _ => {
                 safe.push(character);
                 continue;
@@ -12213,12 +12698,13 @@ fn handle_panel_clicks(
     // that merely reads the notebook.
     mut book: ResMut<BookView>,
     mut hplc_view: ResMut<HplcView>,
-    mut social_view: ResMut<SocialView>,
+    directories: (ResMut<SocialView>, ResMut<ShopView>),
     mut packaging: ResMut<mixing::PackagingDraft>,
     mut amount_draft: ResMut<mixing::AmountDraft>,
     mut targets: ResMut<mixing::TransferTargets>,
     activation: crate::menu::ControlActivation,
 ) {
+    let (mut social_view, mut shop_view) = directories;
     let Some((player, mut mode)) = modes.iter_mut().next() else {
         return;
     };
@@ -12243,6 +12729,10 @@ fn handle_panel_clicks(
         // Actions available without a machine panel open: the book's own
         // controls, and closing whatever is up.
         match action {
+            PanelAction::ShowShopTab(tab) => {
+                shop_view.tab = *tab;
+                continue;
+            }
             PanelAction::BuyHint(reaction) => {
                 out.buy_hint.write(BuyHintRequested {
                     reaction: *reaction,
@@ -12576,6 +13066,7 @@ fn handle_panel_clicks(
             | PanelAction::OpenBook
             | PanelAction::CloseBook
             | PanelAction::ShowSocialDepartment(_)
+            | PanelAction::ShowShopTab(_)
             | PanelAction::SelectSocialResident(_)
             | PanelAction::CloseSocial
             // Handled above, where it writes its request and `continue`s.
@@ -13056,6 +13547,7 @@ mod tests {
             .init_resource::<mixing::TransferTargets>()
             .init_resource::<HplcView>()
             .init_resource::<SocialView>()
+            .init_resource::<ShopView>()
             .add_message::<DispenseRequested>()
             .add_message::<AdjustPhRequested>()
             .add_message::<AgitateRequested>()
@@ -13619,6 +14111,7 @@ mod tests {
         assert_eq!(font_safe_text("400.0K–473.0K"), "400.0K-473.0K");
         assert_eq!(font_safe_text("pH 4.0–10.0  ◇7.2"), "pH 4.0-10.0  OPT 7.2");
         assert_eq!(font_safe_text("≥60%"), ">=60%");
+        assert_eq!(font_safe_text("Balance: ¢50"), "Balance: cr 50");
         assert_eq!(
             font_safe_text("SHIFT 4  ·  CLOSED - not accepting requests"),
             "SHIFT 4  |  CLOSED - not accepting requests"
@@ -13627,7 +14120,7 @@ mod tests {
 
     #[test]
     fn font_safe_text_covers_every_typographic_symbol_authored_in_the_ui() {
-        let authored = "-·–→…•≥‹°■≤−⚠▸⁻¹←○“”‘’›◇▯±●≈◌×";
+        let authored = "-·–→…•≥‹°■≤−⚠▸⁻¹←○“”‘’›◇▯±●≈◌×¢";
         let safe = font_safe_text(authored);
         assert!(
             safe.is_ascii(),
