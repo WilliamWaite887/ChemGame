@@ -3989,6 +3989,32 @@
 "id" "botany.bed.6"
 "capacity" "1"
 }
+// The Nursery racks are beds too. Each spot stands in the central promenade
+// beside one `bot.hydro_rack` in the carved propagation rows.
+{
+"classname" "utility_spot"
+"origin" "-1800 272 0"
+"id" "botany.nursery.1"
+"capacity" "1"
+}
+{
+"classname" "utility_spot"
+"origin" "-1920 272 0"
+"id" "botany.nursery.2"
+"capacity" "1"
+}
+{
+"classname" "utility_spot"
+"origin" "-1800 -272 0"
+"id" "botany.nursery.3"
+"capacity" "1"
+}
+{
+"classname" "utility_spot"
+"origin" "-1920 -272 0"
+"id" "botany.nursery.4"
+"capacity" "1"
+}
 {
 "classname" "utility_spot"
 "origin" "-1460 600 0"

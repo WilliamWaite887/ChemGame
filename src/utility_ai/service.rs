@@ -832,7 +832,12 @@ fn apply_service_job_results(
     mut state: ResMut<ServiceWorkState>,
     mut board: ResMut<JobBoard>,
     mut witnessed: MessageWriter<super::Stimulus>,
-    produce: Query<(&Produce, &super::BotanyProduceProvenance, Option<&HeldBy>)>,
+    produce: Query<(
+        &Produce,
+        &super::BotanyProduceProvenance,
+        Option<&HeldBy>,
+        Option<&crate::produce::ProduceResidue>,
+    )>,
     mut meals: Query<(Entity, &mut MealBatch, &mut MealChemistry, &mut Transform)>,
 ) {
     for result in results.read() {
@@ -866,7 +871,7 @@ fn apply_service_job_results(
                     board.cancel(id);
                     continue;
                 };
-                let Ok((item, provenance, held)) = produce.get(source) else {
+                let Ok((item, provenance, held, dirt)) = produce.get(source) else {
                     board.cancel(id);
                     continue;
                 };
@@ -888,7 +893,10 @@ fn apply_service_job_results(
                 state.next_lot_id = state.next_lot_id.saturating_add(1);
                 state.pantry.push_back(ServiceIngredientLot {
                     id: lot_id,
-                    solution: solution_from_produce(produce_kind, &provenance.contaminant),
+                    solution: solution_from_produce(
+                        produce_kind,
+                        &dirt.map_or_else(chem_sim::Solution::unbounded, |dirt| dirt.0.clone()),
+                    ),
                     provenance: MealIngredientProvenance {
                         source_entity: source,
                         produce: item.0,
@@ -1295,7 +1303,6 @@ mod tests {
                 super::super::BotanyProduceProvenance {
                     source_plot: format!("test.plot.{}", produce.0),
                     hazardous,
-                    contaminant: chem_sim::Solution::unbounded(),
                 },
                 Transform::from_translation(position),
             ))

@@ -58,7 +58,7 @@ pub use aid::{
 pub(crate) use botany::BEDS;
 pub use botany::{
     BotanyJobCompleted, BotanyPlot, BotanyPlotState, BotanyProduceProvenance, BotanyWorkState,
-    BOTANY_SECOND_CORE, CROP_REQUEST_YIELD, MAX_CROP_REQUESTS,
+    BOTANY_SECOND_CORE, CROP_REQUEST_YIELD, MAX_CROP_REQUESTS, TANK_REQUEST,
 };
 pub use capacity::{work_capacity, work_risk};
 pub use cargo_pilot::{

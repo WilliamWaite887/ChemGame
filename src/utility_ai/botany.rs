@@ -55,26 +55,34 @@ pub(super) const BOTANY_ROSTER: DepartmentRoster = DepartmentRoster {
     capabilities: &BOTANY_CAPABILITIES,
 };
 
-/// The six real beds. Each id is a floor `utility_spot` in the aisle beside
-/// one `bot.grow_plot` in `lab.map`, which is where a worker stands to work
-/// it, and each grows this crop (an index into `station.produce.ron`) for
-/// Service.
-pub(crate) const BEDS: [(&str, ProduceId); 6] = [
-    ("botany.bed.1", ProduceId(0)),  // ambrosia
-    ("botany.bed.2", ProduceId(3)),  // corn
-    ("botany.bed.3", ProduceId(1)),  // aloe
-    ("botany.bed.4", ProduceId(8)),  // coffee cherries
-    ("botany.bed.5", ProduceId(10)), // fermentation culture
-    ("botany.bed.6", ProduceId(2)),  // poppy
+/// The real beds. Each id is a floor `utility_spot` in the aisle beside one
+/// `bot.grow_plot` (or, in the Nursery, one `bot.hydro_rack`) in `lab.map`,
+/// which is where a worker stands to work it, and each grows this crop (an
+/// index into `station.produce.ron`) for Service.
+pub(crate) const BEDS: [(&str, ProduceId); 10] = [
+    ("botany.bed.1", ProduceId(0)),     // ambrosia
+    ("botany.bed.2", ProduceId(3)),     // corn
+    ("botany.bed.3", ProduceId(1)),     // aloe
+    ("botany.bed.4", ProduceId(8)),     // coffee cherries
+    ("botany.bed.5", ProduceId(10)),    // fermentation culture
+    ("botany.bed.6", ProduceId(2)),     // poppy
+    ("botany.nursery.1", ProduceId(0)), // ambrosia
+    ("botany.nursery.2", ProduceId(1)), // aloe
+    ("botany.nursery.3", ProduceId(3)), // corn
+    ("botany.nursery.4", ProduceId(5)), // ambrosia deus
 ];
 const OUTPUT_SHELF_SPOT: &str = "botany.output.shelf";
-const BOTANY_SPOTS: [&str; 7] = [
+const BOTANY_SPOTS: [&str; 11] = [
     BEDS[0].0,
     BEDS[1].0,
     BEDS[2].0,
     BEDS[3].0,
     BEDS[4].0,
     BEDS[5].0,
+    BEDS[6].0,
+    BEDS[7].0,
+    BEDS[8].0,
+    BEDS[9].0,
     OUTPUT_SHELF_SPOT,
 ];
 
@@ -115,10 +123,26 @@ const TROUBLE_NOTICED: f32 = 0.4;
 /// Request names that settle a bed: `botany:<bed id>`, or the tank.
 const REQUEST: &str = "botany:";
 const TANK: &str = "tank";
+/// The receipt name of a delivery for the nutrient tank, whoever carries it.
+pub const TANK_REQUEST: &str = "botany:tank";
+/// How long Botany waits, once the tank runs low, for Grower Aleksy to make
+/// the ask himself while his thread is on its first step.
+const ALEKSY_FIRST_CLAIM_SECONDS: f32 = 60.0;
+// ponytail: first-guess pollen numbers; tune from a playtest.
+/// Chance per step that a ripe bed sheds a puff of pollen.
+const POLLEN_CHANCE: f64 = 1.0 / 3.0;
+/// Units of pollen in one puff.
+const POLLEN_UNITS: i32 = 3;
+/// Radius of a puff, metres.
+const POLLEN_FOOTPRINT: f32 = 1.5;
+/// Seconds of hay fever that send someone to Chemistry for something for it.
+const HAY_FEVER_ASK_AT: f32 = 8.0;
+/// Nobody asks about their hay fever twice inside this many seconds.
+const HAY_FEVER_COOLDOWN: f32 = 600.0;
 /// Most of a bed's leftover chemistry one harvest carries out of the soil.
 const RESIDUE_PER_HARVEST: i32 = 10;
-/// Crops Chemistry may have asked for at once, waiting or growing. Six beds
-/// less this many always grow for Service.
+/// Crops Chemistry may have asked for at once, waiting or growing. Every
+/// other bed always grows for Service.
 pub const MAX_CROP_REQUESTS: usize = 2;
 /// What a bed grown for Chemistry puts in the locker when it is harvested.
 pub const CROP_REQUEST_YIELD: usize = 3;
@@ -331,9 +355,9 @@ pub struct BotanyWorkState {
 impl Default for BotanyWorkState {
     /// Staggered, so the beds do not all want the same thing at once.
     fn default() -> Self {
-        let growth = [0.9, 0.6, 0.3, 0.75, 0.45, 0.15];
-        let water = [0.8, 0.5, 1.0, 0.3, 0.9, 0.6];
-        let nutrient = [0.9, 0.7, 0.5, 1.0, 0.4, 0.8];
+        let growth = [0.9, 0.6, 0.3, 0.75, 0.45, 0.15, 0.5, 0.2, 0.85, 0.05];
+        let water = [0.8, 0.5, 1.0, 0.3, 0.9, 0.6, 0.7, 0.4, 0.95, 0.55];
+        let nutrient = [0.9, 0.7, 0.5, 1.0, 0.4, 0.8, 0.6, 0.95, 0.45, 0.75];
         Self {
             plots: BEDS
                 .iter()
@@ -509,9 +533,6 @@ impl BotanyWorkState {
 pub struct BotanyProduceProvenance {
     pub source_plot: String,
     pub hazardous: bool,
-    /// What the bed's soil put into it besides the crop's own chemistry:
-    /// leftover pesticide, a tainted fertiliser. Service cooks it in.
-    pub contaminant: Solution,
 }
 
 /// In priority order: `work_for` takes the first a bed needs.
@@ -652,7 +673,11 @@ pub(super) fn register(app: &mut App) {
         )
         .add_systems(
             Update,
-            (ask_for_botany_remedies, receive_botany_remedies)
+            (
+                ask_for_botany_remedies,
+                receive_botany_remedies,
+                ask_for_hay_fever,
+            )
                 .chain()
                 .run_if(crate::net::is_authority)
                 .run_if(in_state(crate::AppState::Playing))
@@ -847,11 +872,15 @@ fn locker_with_room(
 ///
 /// Touches the resource only when a step lands, so the save (which is
 /// rewritten whenever it changes) is not rewritten every frame.
+#[allow(clippy::too_many_arguments)]
 fn tick_botany_beds(
+    mut commands: Commands,
     time: Res<Time>,
     mut since: Local<f32>,
     mut state: ResMut<BotanyWorkState>,
     catalog: Option<Res<ProduceCatalog>>,
+    db: Option<Res<ChemDb>>,
+    spots: Option<Res<UtilitySpots>>,
     mut radio: Option<ResMut<RadioLog>>,
 ) {
     use rand::prelude::*;
@@ -859,6 +888,34 @@ fn tick_botany_beds(
     let mut rng = rand::rng();
     while *since >= STEP_SECONDS {
         *since -= STEP_SECONDS;
+        // A ripe crop is in flower, and sheds pollen into the room's air as
+        // ordinary smoke. Breathing it is hay fever, not harm, so nobody flees
+        // it or calls it in (`air::threat::harmful`).
+        if let (Some(spots), Some(pollen)) = (
+            spots.as_deref(),
+            db.as_deref().and_then(|db| db.reagents.id_of("pollen")),
+        ) {
+            for plot in &state.plots {
+                if plot.state != BotanyPlotState::Ripe || rng.random::<f64>() >= POLLEN_CHANCE {
+                    continue;
+                }
+                let Some(spot) = spots.get(&plot.id) else {
+                    continue;
+                };
+                let mut payload = Solution::unbounded();
+                let _ = payload.add(pollen, Units::whole(POLLEN_UNITS));
+                if let Some(cloud) = crate::hazards::spawn_smoke(
+                    &mut commands,
+                    crate::hazards::SmokeKind::Spill { seconds: 3.0 },
+                    POLLEN_FOOTPRINT,
+                    payload,
+                    None,
+                    spot.at + Vec3::Y,
+                ) {
+                    commands.entity(cloud).insert(crate::hazards::Accidental);
+                }
+            }
+        }
         for event in state.step(STEP_SECONDS, &mut || rng.random()) {
             let Some(radio) = radio.as_deref_mut() else {
                 continue;
@@ -922,6 +979,9 @@ fn ask_for_botany_remedies(
     supplies: Option<Res<super::supply::DepartmentSupplies>>,
     asking: Query<(), Or<(With<crate::order_intake::PendingOrder>, With<Order>)>>,
     crew: Query<&CrewMember>,
+    retained: Query<&crate::orders::RetainsDelivery>,
+    aleksy: Option<Res<crate::botanist::BotanistProgress>>,
+    mut low_since: Local<Option<f32>>,
     mut asks: ResMut<BotanyAsks>,
     mut intake: crate::order_intake::Intake,
     mut residents: crate::crew::AvailableResidents,
@@ -934,6 +994,22 @@ fn ask_for_botany_remedies(
     let tank_low = supplies
         .as_deref()
         .is_some_and(|supplies| supplies.asking(Department::Botany, 0));
+    // Grower Aleksy's first ask is this one: while his thread is there, he
+    // gets the first minute to make it himself (`botanist`). Nobody asks while
+    // someone, Aleksy included, is already at the counter for it.
+    *low_since = if tank_low {
+        Some(low_since.unwrap_or(now))
+    } else {
+        None
+    };
+    let aleksy_first = aleksy
+        .as_deref()
+        .is_some_and(|progress| progress.step == 0 && !progress.supplied && !progress.closed)
+        && low_since.is_some_and(|since| now - since < ALEKSY_FIRST_CLAIM_SECONDS);
+    let tank_asked = retained
+        .iter()
+        .any(|retains| retains.request == TANK_REQUEST);
+    let tank_low = tank_low && !aleksy_first && !tank_asked;
     let wants = state
         .plots
         .iter()
@@ -1009,6 +1085,96 @@ fn spend(solution: &mut Solution, remedy: Remedy, db: &ChemDb, mut budget: Units
         }
         budget -= solution.remove(id, amount.min(budget));
     }
+}
+
+/// Who has hay fever and wants something for it. Host only.
+#[derive(Default)]
+struct HayFever {
+    /// The one person at the counter about it, if anyone.
+    asking: Option<Entity>,
+    /// When each person last asked, by name.
+    asked: std::collections::HashMap<String, f32>,
+}
+
+/// Someone with hay fever from Botany's pollen asks Chemistry for something
+/// for it, one person at a time, and drinks whatever they are handed. It is
+/// judged by what it does to the body (`Need::Allergy`), like any patient's.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn ask_for_hay_fever(
+    mut commands: Commands,
+    time: Res<Time>,
+    db: Option<Res<ChemDb>>,
+    shift: Option<Res<crate::orders::Shift>>,
+    sufferers: Query<(&CrewMember, &crate::body::Bloodstream), With<StationResident>>,
+    asking: Query<(), Or<(With<crate::order_intake::PendingOrder>, With<Order>)>>,
+    mut state: Local<HayFever>,
+    mut intake: crate::order_intake::Intake,
+    mut residents: crate::crew::AvailableResidents,
+) {
+    let Some(db) = db else {
+        return;
+    };
+    if !shift.as_deref().is_some_and(|shift| shift.accepting_orders) {
+        return;
+    }
+    if state.asking.is_some_and(|asker| asking.contains(asker)) {
+        return;
+    }
+    state.asking = None;
+    let now = time.elapsed_secs();
+    let Some(member) = sufferers
+        .iter()
+        .filter(|(_, blood)| {
+            blood.0.status(chem_sim::StatusKind::Allergic).remaining >= HAY_FEVER_ASK_AT
+        })
+        .map(|(member, _)| member)
+        .find(|member| {
+            state
+                .asked
+                .get(&member.name)
+                .is_none_or(|at| now - at >= HAY_FEVER_COOLDOWN)
+                && intake.available(&member.name)
+        })
+        .cloned()
+    else {
+        return;
+    };
+    let mut retry = Timer::from_seconds(0.0, TimerMode::Once);
+    let Some(context) = intake.admit(
+        crate::order_intake::RequestSource::Personal,
+        &member.name,
+        &mut retry,
+        false,
+    ) else {
+        return;
+    };
+    let Some(asker) = crate::crew::recall_resident_for_order(
+        &mut commands,
+        &mut residents,
+        &member.name,
+        &member.role,
+        0.0,
+    ) else {
+        intake.cancel_admission(&member.name);
+        return;
+    };
+    let remedy = Remedy::Treat(crate::orders::Need::Allergy);
+    let reagent = db.reagent(remedy.reference());
+    let order = Order {
+        reagent,
+        specific: false,
+        minimum_purity: 0.0,
+        amount: crate::orders::deliverable_amount(&db, reagent, Units::whole(10)),
+        plea: "I've been sneezing since I walked through Botany and my eyes won't stop streaming. Got anything for that?".into(),
+        patience: super::remedies::PATIENCE,
+        waited: 0.0,
+        remedy: Some(remedy),
+    };
+    commands
+        .entity(asker)
+        .insert(crate::order_intake::PendingOrder::new(order, context));
+    state.asking = Some(asker);
+    state.asked.insert(member.name, now);
 }
 
 /// Whatever does the job puts the bed right, or refills the tank.
@@ -1287,25 +1453,34 @@ fn apply_botany_job_results(
                 supplies.draw(Department::Botany, FEED_DRAW);
             }
         }
-        // Only a harvest for Service carries the soil's chemistry out.
-        // ponytail: produce sent to the locker leaves it in the soil, since a
-        // grinder hopper holds only a `ProduceId`; give the hopper solutions
-        // if a tainted crop for Chemistry is ever wanted.
-        let contaminant = match prepared_output {
-            Some((_, _, None, _)) => state.plots[plot_index].harvest_residue(),
-            _ => Solution::unbounded(),
+        // The harvest carries some of the soil's chemistry out, shared across
+        // however many items it makes, to the shelf or the locker alike.
+        let mut contaminant = match prepared_output {
+            Some(_) => state.plots[plot_index].harvest_residue(),
+            None => Solution::unbounded(),
         };
         let changed = state.complete(plot_index, kind);
         debug_assert!(changed, "the Botany plot was validated before commit");
 
         let output = prepared_output.map(|(produce, position, locker, count)| {
-            let entity = crate::produce::spawn_produce(&mut commands, produce, position);
+            let mut spawn_one = |commands: &mut Commands, remaining: usize| {
+                let entity = crate::produce::spawn_produce(commands, produce, position);
+                let share = contaminant.total_volume().as_f64() / remaining as f64;
+                let dirt = contaminant.split(Units::from_f64(share));
+                if !dirt.is_empty() {
+                    commands
+                        .entity(entity)
+                        .insert(crate::produce::ProduceResidue(dirt));
+                }
+                entity
+            };
+            let entity = spawn_one(&mut commands, count);
             match locker {
                 // No provenance: Service takes anything that carries it.
                 Some(locker) => {
                     commands.entity(entity).insert(Stored(locker));
-                    for _ in 1..count {
-                        let more = crate::produce::spawn_produce(&mut commands, produce, position);
+                    for remaining in (1..count).rev() {
+                        let more = spawn_one(&mut commands, remaining);
                         commands.entity(more).insert(Stored(locker));
                     }
                     announce_locker_drop(
@@ -1320,7 +1495,6 @@ fn apply_botany_job_results(
                     commands.entity(entity).insert(BotanyProduceProvenance {
                         source_plot: plot_id.clone(),
                         hazardous,
-                        contaminant: contaminant.clone(),
                     });
                 }
             }
@@ -1527,7 +1701,7 @@ mod tests {
             app.world_mut().resource_mut::<UtilitySpots>().insert(
                 id,
                 // Kept inside the same few metres of real floor as ever.
-                Vec3::new(-4.0 + index as f32 * 1.3, 0.0, 0.0),
+                Vec3::new(-4.0 + index as f32 * 0.8, 0.0, 0.0),
                 1,
             );
         }
@@ -2033,7 +2207,6 @@ mod tests {
                 BotanyProduceProvenance {
                     source_plot: BEDS[1].0.into(),
                     hazardous: false,
-                    contaminant: Solution::unbounded(),
                 },
             ));
         }
@@ -2358,6 +2531,10 @@ mod tests {
             let mut state = app.world_mut().resource_mut::<BotanyWorkState>();
             state.plots[0].state = BotanyPlotState::Harvested;
             state.plots[0].for_chemistry = true;
+            // Leftover pesticide in the soil, which used to stay there when
+            // the harvest went to Chemistry.
+            let sulfur = db().reagents.id_of("sulfur").unwrap();
+            let _ = state.plots[0].residue.add(sulfur, Units::whole(9));
         }
         let worker = app.world_mut().spawn_empty().id();
         let id = plot_ticket_id(BEDS[0].0);
@@ -2405,6 +2582,9 @@ mod tests {
             .filter(|(produce, inside)| produce.0 == BEDS[0].1 && inside.0 == locker)
             .count();
         assert_eq!(in_locker, CROP_REQUEST_YIELD);
+        let mut dirty = world.query::<&crate::produce::ProduceResidue>();
+        let carried: Units = dirty.iter(world).map(|dirt| dirt.0.total_volume()).sum();
+        assert_eq!(carried, Units::whole(9), "the soil went with the harvest");
         let mut shelf = world.query::<&BotanyProduceProvenance>();
         assert_eq!(shelf.iter(world).count(), 0);
     }
@@ -2423,6 +2603,167 @@ mod tests {
                 kind.name
             );
         }
+    }
+
+    /// Whether a Botany worker goes to the counter for the tank this frame.
+    fn sends_for_the_tank(aleksy: Option<usize>, already_asked: bool) -> bool {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(db())
+            .init_resource::<BotanyWorkState>()
+            .init_resource::<BotanyAsks>()
+            .add_systems(Update, ask_for_botany_remedies);
+        let mut supplies = super::super::supply::DepartmentSupplies::default();
+        supplies.draw(Department::Botany, 0.9);
+        app.insert_resource(supplies);
+        if let Some(step) = aleksy {
+            app.insert_resource(crate::botanist::BotanistProgress {
+                step,
+                ..Default::default()
+            });
+        }
+        if already_asked {
+            app.world_mut().spawn(crate::orders::RetainsDelivery {
+                request: TANK_REQUEST.into(),
+            });
+        }
+        app.world_mut().spawn((
+            CrewMember {
+                name: BOTANY_SECOND_CORE.into(),
+                role: "Botany".into(),
+            },
+            crate::body::Body::default(),
+            crate::body::Bloodstream::default(),
+            StationResident,
+            Ambient::new(5.0),
+            Transform::default(),
+        ));
+        app.update();
+        let world = app.world_mut();
+        let mut sent = world.query::<(&CrewMember, &crate::orders::RetainsDelivery)>();
+        let vale_sent = sent.iter(world).any(|(member, retains)| {
+            member.name == BOTANY_SECOND_CORE && retains.request == TANK_REQUEST
+        });
+        vale_sent
+    }
+
+    /// Aleksy's first ask is the tank's fertiliser order. Botany gives him
+    /// the first claim on it, and nobody doubles up on an ask already made.
+    #[test]
+    fn aleksy_gets_the_first_claim_on_a_low_tank() {
+        assert!(sends_for_the_tank(None, false), "positive control");
+        assert!(!sends_for_the_tank(Some(0), false), "Aleksy's to make");
+        assert!(sends_for_the_tank(Some(1), false), "past his first ask");
+        assert!(!sends_for_the_tank(None, true), "already being asked for");
+    }
+
+    #[test]
+    fn ripe_beds_shed_pollen_into_the_air() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .insert_resource(db())
+            .init_resource::<BotanyWorkState>()
+            .init_resource::<UtilitySpots>()
+            .add_systems(Update, tick_botany_beds);
+        insert_test_spots(&mut app);
+        set_every_bed(&mut app, |plot| plot.state = BotanyPlotState::Ripe);
+        for _ in 0..6 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(STEP_SECONDS));
+            app.update();
+        }
+        let pollen = db().reagents.id_of("pollen").unwrap();
+        let world = app.world_mut();
+        let mut clouds = world.query::<&crate::hazards::SmokePayload>();
+        assert!(
+            clouds
+                .iter(world)
+                .any(|payload| payload.0.volume_of(pollen).is_positive()),
+            "a greenhouse in flower shed nothing"
+        );
+    }
+
+    /// Hay fever is weather. Nobody flees a flowering bed or calls it in, but
+    /// whoever breathes it sneezes for a while.
+    #[test]
+    fn pollen_gives_hay_fever_and_no_harm() {
+        let db = db();
+        let pollen = db.reagents.id_of("pollen").unwrap();
+        let mut puff = Solution::unbounded();
+        let _ = puff.add(pollen, Units::whole(POLLEN_UNITS));
+        let verdict = crate::chem_world::assess_exposure(
+            &puff,
+            chem_sim::Route::Inhaled,
+            &crate::body::Body::default(),
+            &crate::body::Bloodstream::default(),
+            &db,
+        );
+        assert!(!verdict.harmful && !verdict.illicit);
+
+        let mut body = crate::body::Body::default();
+        let mut blood = crate::body::Bloodstream::default();
+        let _ = blood
+            .0
+            .receive(&mut puff, chem_sim::Route::Inhaled, &mut body.0, &db);
+        chem_sim::metabolise(&mut body.0, &mut blood.0, &db);
+        assert!(
+            blood.0.status(chem_sim::StatusKind::Allergic).remaining >= HAY_FEVER_ASK_AT,
+            "one puff is enough to send someone to Chemistry"
+        );
+        assert!(body.0.damage.toxin.is_zero());
+    }
+
+    /// Whether someone with hay fever goes to the counter, and with what ask.
+    fn hay_fever_asks(sneezing: bool) -> Vec<Order> {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(db())
+            .insert_resource(crate::orders::Shift {
+                accepting_orders: true,
+                ..Default::default()
+            })
+            .add_systems(Update, ask_for_hay_fever);
+        let mut blood = crate::body::Bloodstream::default();
+        if sneezing {
+            blood
+                .0
+                .add_status(chem_sim::StatusKind::Allergic, 20.0, 1.0);
+        }
+        app.world_mut().spawn((
+            CrewMember {
+                name: "Chef Dubois".into(),
+                role: "Service".into(),
+            },
+            crate::body::Body::default(),
+            blood,
+            StationResident,
+            Ambient::new(5.0),
+            Transform::default(),
+        ));
+        app.update();
+        let world = app.world_mut();
+        let mut pending = world.query::<&crate::order_intake::PendingOrder>();
+        pending
+            .iter(world)
+            .map(|pending| pending.order.clone())
+            .collect()
+    }
+
+    #[test]
+    fn hay_fever_sends_someone_for_something_that_clears_it() {
+        assert!(hay_fever_asks(false).is_empty(), "nobody is sneezing");
+        let asks = hay_fever_asks(true);
+        assert_eq!(asks.len(), 1);
+        assert_eq!(
+            asks[0].remedy,
+            Some(Remedy::Treat(crate::orders::Need::Allergy))
+        );
+        let plea = asks[0].plea.to_lowercase();
+        assert!(
+            !plea.contains("diphenhydramine"),
+            "names the trouble, not the fix"
+        );
     }
 
     #[test]

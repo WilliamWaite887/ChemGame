@@ -1836,7 +1836,9 @@ fn spawn_machine_at(commands: &mut Commands, id: &str, placement: &MachinePlacem
                 .insert(Buffer(Solution::new(Units::whole(300))));
         }
         MachineKind::Grinder => {
-            commands.entity(machine).insert(Hopper::default());
+            commands
+                .entity(machine)
+                .insert((Hopper::default(), crate::machines::HopperResidue::default()));
         }
         MachineKind::ReactionChamber => {
             commands.entity(machine).insert(Thermostat::default());

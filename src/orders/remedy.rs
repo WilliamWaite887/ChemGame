@@ -48,6 +48,8 @@ pub enum Need {
     Poisoning,
     Breathing,
     Concussion,
+    /// Hay fever, from Botany's pollen. Appended: orders are postcard-saved.
+    Allergy,
 }
 
 impl Need {
@@ -71,15 +73,8 @@ impl Need {
                 || reagent.effects.iter().any(
                     |effect| matches!(effect, ReagentEffect::Purge(amount) if amount.is_positive()),
                 ),
-            Need::Concussion => reagent.effects.iter().any(|effect| {
-                matches!(
-                    effect,
-                    ReagentEffect::Counter {
-                        kind: StatusKind::Concussed,
-                        ..
-                    }
-                )
-            }),
+            Need::Concussion => counters(reagent, StatusKind::Concussed),
+            Need::Allergy => counters(reagent, StatusKind::Allergic),
         }
     }
 
@@ -90,8 +85,17 @@ impl Need {
             Need::Poisoning => "poisoning",
             Need::Breathing => "breathing trouble",
             Need::Concussion => "a concussion",
+            Need::Allergy => "hay fever",
         }
     }
+}
+
+/// Whether one of this reagent's own effects clears `status`.
+fn counters(reagent: &Reagent, status: StatusKind) -> bool {
+    reagent
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, ReagentEffect::Counter { kind, .. } if *kind == status))
 }
 
 impl Remedy {
@@ -180,6 +184,7 @@ impl Remedy {
             Remedy::Treat(Need::Poisoning) => "dylovene",
             Remedy::Treat(Need::Breathing) => "dexalin",
             Remedy::Treat(Need::Concussion) => "mannitol",
+            Remedy::Treat(Need::Allergy) => "diphenhydramine",
             Remedy::Pesticide => "sulfur",
             Remedy::Sterilant => "sterilizine",
             Remedy::Fertiliser => "ammonia",
@@ -225,6 +230,8 @@ mod tests {
             "headroom is not a repair"
         );
         assert!(!treats(Need::Burns, "space_cleaner"), "only medicine");
+        assert!(treats(Need::Allergy, "diphenhydramine"));
+        assert!(!treats(Need::Allergy, "dylovene"));
     }
 
     #[test]
@@ -285,6 +292,7 @@ mod tests {
                 Need::Poisoning,
                 Need::Breathing,
                 Need::Concussion,
+                Need::Allergy,
             ]
             .map(Remedy::Treat),
         );

@@ -994,6 +994,7 @@ fn status_priority(kind: StatusKind) -> u8 {
         StatusKind::Happiness => 54,
         StatusKind::Sadness => 52,
         StatusKind::KnockedDown => 50,
+        StatusKind::Allergic => 48,
     }
 }
 
@@ -1020,7 +1021,8 @@ fn status_motion(kind: StatusKind) -> ParticleMotion {
         | StatusKind::Concussed
         | StatusKind::Drunk
         | StatusKind::Euphoric
-        | StatusKind::Happiness => ParticleMotion::Bubble,
+        | StatusKind::Happiness
+        | StatusKind::Allergic => ParticleMotion::Bubble,
     }
 }
 

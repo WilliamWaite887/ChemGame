@@ -463,6 +463,22 @@ pub struct Buffer(pub Solution);
 #[derive(Component, Default, Serialize, Deserialize)]
 pub struct Hopper(pub Vec<ProduceId>);
 
+/// What each item in the [`Hopper`] brought from its soil, by the same index.
+/// Authority-only, so it is not replicated with the hopper.
+///
+/// ponytail: not saved, so a reload grinds the hopper clean; save it beside
+/// the hopper if tainted produce left overnight ever matters.
+#[derive(Component, Default)]
+pub struct HopperResidue(pub Vec<Solution>);
+
+impl HopperResidue {
+    /// Lines the residue up with a hopper of `len` items: anything loaded
+    /// without one (a reload, a test) is clean.
+    fn align(&mut self, len: usize) {
+        self.0.resize(len, Solution::unbounded());
+    }
+}
+
 /// How much a ChemMaster 5000 gives per press. Persists between visits.
 #[derive(Component, Serialize, Deserialize)]
 pub struct DispenseAmount(pub Units);
@@ -780,13 +796,17 @@ fn handle_machine_interact(
     mut commands: Commands,
     mut requests: MessageReader<FromClient<InteractRequested>>,
     mut machines: MachineSockets,
-    mut hoppers: Query<&mut Hopper>,
+    mut hoppers: Query<(&mut Hopper, Option<&mut HopperResidue>)>,
     mut modes: Query<&mut InteractionMode>,
     chemists: Query<(Entity, &Chemist)>,
     active: Query<&ActiveHand>,
     inventory: Query<(Entity, &InventorySlot)>,
     // Combine related queries/feedback to stay within Bevy's parameter limit.
-    carried: Query<(Option<&Produce>, Option<&Container>)>,
+    carried: Query<(
+        Option<&Produce>,
+        Option<&Container>,
+        Option<&crate::produce::ProduceResidue>,
+    )>,
     slotted: Query<(Entity, &InSlot)>,
     slotted_b: Query<(Entity, &InSlotB)>,
     slotted_c: Query<(Entity, &InSlotC)>,
@@ -857,8 +877,14 @@ fn handle_machine_interact(
         // parked in the machine, so the hopper is a list of kinds and nothing
         // has to track entities the player can no longer reach.
         if let Some(item) = carrying {
-            if let Ok((Some(kind), _)) = carried.get(item) {
-                if let Ok(mut hopper) = hoppers.get_mut(request.target) {
+            if let Ok((Some(kind), _, dirt)) = carried.get(item) {
+                if let Ok((mut hopper, residue)) = hoppers.get_mut(request.target) {
+                    if let Some(mut residue) = residue {
+                        residue.align(hopper.0.len());
+                        residue
+                            .0
+                            .push(dirt.map_or_else(Solution::unbounded, |dirt| dirt.0.clone()));
+                    }
                     hopper.0.push(kind.0);
                     commands.entity(item).despawn();
                     emit_world_sfx(&mut sounds, Sfx::BackpackStore, transform.translation);
@@ -869,8 +895,11 @@ fn handle_machine_interact(
 
         // Only a vessel goes in a vessel slot. A wrench, a coil or a report
         // in hand falls through to opening the panel instead.
-        let loading =
-            carrying.filter(|item| carried.get(*item).is_ok_and(|(_, vessel)| vessel.is_some()));
+        let loading = carrying.filter(|item| {
+            carried
+                .get(*item)
+                .is_ok_and(|(_, vessel, _)| vessel.is_some())
+        });
 
         // Reserve immediately as the command buffer is deferred: simultaneous
         // interactions must see A, B, then C rather than all choosing A.
@@ -909,7 +938,7 @@ fn handle_machine_interact(
                     MachineSlot::B => item.insert(InSlotB(request.target)),
                     MachineSlot::C => item.insert(InSlotC(request.target)),
                 };
-                let glass = carried.get(container).is_ok_and(|(_, vessel)| {
+                let glass = carried.get(container).is_ok_and(|(_, vessel, _)| {
                     vessel.is_some_and(|vessel| {
                         matches!(
                             vessel.kind,
@@ -3035,7 +3064,7 @@ fn handle_grind(
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
     mut fired: MessageWriter<ReactionsFired>,
-    mut hoppers: Query<&mut Hopper>,
+    mut hoppers: Query<(&mut Hopper, Option<&mut HopperResidue>)>,
     transforms: Query<&Transform>,
     slotted: Query<(Entity, &InSlot)>,
     mut containers: Query<&mut Container>,
@@ -3057,9 +3086,12 @@ fn handle_grind(
         ) else {
             continue;
         };
-        let Ok(mut hopper) = hoppers.get_mut(request.machine) else {
+        let Ok((mut hopper, mut residue)) = hoppers.get_mut(request.machine) else {
             continue;
         };
+        if let Some(residue) = residue.as_deref_mut() {
+            residue.align(hopper.0.len());
+        }
         // No beaker means nothing to grind into. The hopper keeps its contents
         // rather than the machine running dry and eating them.
         let Some(target) = slotted_container(request.machine, &slotted) else {
@@ -3086,15 +3118,22 @@ fn handle_grind(
                 break;
             };
             let kind = catalog.get(next);
+            let dirt = residue
+                .as_deref()
+                .and_then(|residue| residue.0.first())
+                .map_or(Units::ZERO, |dirt| dirt.total_volume());
 
             // Checked before the item is consumed: a full beaker must refuse
             // the plant rather than swallow it and drop the overflow, which is
             // the same contract `Solution::add` holds callers to.
-            if container.solution.available_volume() < kind.total_yield() {
+            if container.solution.available_volume() < kind.total_yield() + dirt {
                 break;
             }
 
             hopper.0.remove(0);
+            let mut dirt = residue
+                .as_deref_mut()
+                .map_or_else(Solution::unbounded, |residue| residue.0.remove(0));
             ground += 1;
             if let Some(observations) = observations.as_mut() {
                 observations.write(crate::interaction::observations::ActionCommitted::Ground {
@@ -3109,6 +3148,7 @@ fn handle_grind(
                     let definition = db.reagents.get(*reagent);
                     let _ = solution.add_profiled(*reagent, *amount, 1.0, definition.ph);
                 }
+                let _ = dirt.transfer_to(solution, dirt.total_volume());
             });
             reactions.extend(report.fired_reactions());
             effects.extend(report.effects);
@@ -4939,6 +4979,39 @@ pub(crate) mod tests {
         assert_eq!(contents.volume_of(dylovene), Units::whole(12));
         assert_eq!(contents.volume_of(fibre), Units::whole(8));
         assert!(hopper_of(&app, grinder).is_empty(), "the plant is consumed");
+    }
+
+    /// Whatever a crop picked up in its bed (leftover pesticide, a tainted
+    /// fertiliser) comes out of the grinder with it. A hopper loaded without
+    /// residue, as after a reload, grinds clean.
+    #[test]
+    fn grinding_tainted_produce_carries_its_residue_into_the_beaker() {
+        let mut app = test_app();
+        let ambrosia = produce(&app, "Ambrosia");
+        let amanitin = reagent(&app, "amanitin");
+        let grinder = grinder(
+            &mut app,
+            &[ambrosia, ambrosia],
+            Some(ContainerKind::LargeBeaker),
+        );
+        let mut dirt = Solution::unbounded();
+        let _ = dirt.add(amanitin, Units::whole(5));
+        app.world_mut()
+            .entity_mut(grinder)
+            .insert(HopperResidue(vec![dirt]));
+
+        grind(&mut app, grinder, false);
+        assert_eq!(
+            slot_contents(&mut app, grinder).volume_of(amanitin),
+            Units::whole(5)
+        );
+        grind(&mut app, grinder, false);
+        assert_eq!(
+            slot_contents(&mut app, grinder).volume_of(amanitin),
+            Units::whole(5),
+            "the second plant was clean"
+        );
+        assert!(hopper_of(&app, grinder).is_empty());
     }
 
     #[test]

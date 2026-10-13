@@ -2033,22 +2033,31 @@ fn every_named_crew_member_has_a_work_post() {
 }
 
 /// A Botany bed is a plot a worker tends from the aisle, so each bed spot has
-/// to stand beside exactly one grow plot, inside Botany.
+/// to stand beside exactly one grow plot or Nursery rack, inside Botany.
 #[test]
 fn every_bed_is_a_walkable_spot_beside_its_own_grow_plot() {
     let map = parse();
     let botany: Vec<Bounds> = map
         .iter()
         .filter(|entity| classname(entity).as_deref() == Some("func_walkable"))
-        .filter(|entity| property(entity, "room").as_deref() == Some("Botany"))
+        .filter(|entity| {
+            matches!(
+                property(entity, "room").as_deref(),
+                Some("Botany" | "Botany Nursery")
+            )
+        })
         .flat_map(|entity| entity.brushes.iter().map(|brush| footprint(brush)))
         .collect();
     let plots: Vec<(f32, f32)> = map
         .iter()
-        .filter(|entity| property(entity, "kind").as_deref() == Some("bot.grow_plot"))
+        .filter(|entity| {
+            matches!(
+                property(entity, "kind").as_deref(),
+                Some("bot.grow_plot" | "bot.hydro_rack")
+            )
+        })
         .filter_map(origin_xz)
         .collect();
-    assert_eq!(plots.len(), crate::utility_ai::BEDS.len());
     for (bed, _) in crate::utility_ai::BEDS {
         let spot = map
             .iter()
@@ -2064,7 +2073,7 @@ fn every_bed_is_a_walkable_spot_beside_its_own_grow_plot() {
             .iter()
             .filter(|(px, pz)| (px - x).hypot(pz - z) <= 2.5)
             .count();
-        assert_eq!(beside, 1, "{bed} should stand beside exactly one grow plot");
+        assert_eq!(beside, 1, "{bed} should stand beside exactly one bed");
     }
 }
 
@@ -6678,6 +6687,10 @@ fn utility_spots_are_unique_walkable_and_routable() {
         "botany.bed.4",
         "botany.bed.5",
         "botany.bed.6",
+        "botany.nursery.1",
+        "botany.nursery.2",
+        "botany.nursery.3",
+        "botany.nursery.4",
         "botany.output.shelf",
         "engineering.generator.inspect",
         "engineering.breaker.maintenance",

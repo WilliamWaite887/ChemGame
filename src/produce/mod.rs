@@ -397,6 +397,15 @@ fn dress_produce(
 // Delivery
 // ---------------------------------------------------------------------------
 
+/// Chemistry an item picked up in the soil it grew in, beyond its own: leftover
+/// pesticide, a tainted fertiliser (see `utility_ai::botany`). It goes wherever
+/// the item goes, into a meal or through the grinder into a beaker.
+///
+/// Authority-only, never replicated: looking at a tomato must not tell anyone
+/// what it was sprayed with.
+#[derive(Component, Clone, Debug, PartialEq)]
+pub struct ProduceResidue(pub chem_sim::Solution);
+
 /// A courier walking in with an armful of produce.
 #[derive(Component)]
 pub(crate) struct ProduceDelivery {

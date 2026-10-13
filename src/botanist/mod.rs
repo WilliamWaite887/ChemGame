@@ -174,6 +174,8 @@ fn generate_botanist_visit(
     progress: Res<BotanistProgress>,
     shift: Res<Shift>,
     chemists: Query<(), With<crate::player::Chemist>>,
+    supplies: Option<Res<crate::utility_ai::DepartmentSupplies>>,
+    retained: Query<&RetainsDelivery>,
     mut intake: crate::order_intake::Intake,
     mut residents: crate::crew::AvailableResidents,
 ) {
@@ -187,17 +189,39 @@ fn generate_botanist_visit(
     }
     let mut rng = rand::rng();
     let rules = crate::shift::current_rules(&station.config, &shift, chemists.iter().count());
-    let Some(visit) = threat::due_visit(
-        &time,
-        &shift,
-        &mut spawner.timer,
-        &rules,
-        &mut rng,
-        script.gap_multiplier,
-        threat::ChainProgress(progress.step),
-        &script.visits,
-    ) else {
-        return;
+    // His first ask is feed stock, and it is Botany's real fertiliser order:
+    // it comes when the nutrient tank is actually low, not on his timer, and
+    // never while somebody is already at the counter for the tank.
+    let feeding_the_tank = progress.step == 0;
+    let visit = if feeding_the_tank {
+        let tank_low = supplies
+            .as_deref()
+            .is_some_and(|supplies| supplies.asking(crate::orders::Department::Botany, 0));
+        let tank_asked = retained
+            .iter()
+            .any(|retains| retains.request == crate::utility_ai::TANK_REQUEST);
+        if !shift.accepting_orders || !tank_low || tank_asked {
+            return;
+        }
+        let Some(visit) = script.visits.first() else {
+            return;
+        };
+        spawner.timer = threat::roll_next_gap(&mut rng, &rules, script.gap_multiplier);
+        visit
+    } else {
+        let Some(visit) = threat::due_visit(
+            &time,
+            &shift,
+            &mut spawner.timer,
+            &rules,
+            &mut rng,
+            script.gap_multiplier,
+            threat::ChainProgress(progress.step),
+            &script.visits,
+        ) else {
+            return;
+        };
+        visit
     };
     let Some(reagent) = db.reagents.id_of(&visit.reagent) else {
         warn!("botanist visit names unknown reagent '{}'", visit.reagent);
@@ -238,6 +262,12 @@ fn generate_botanist_visit(
     if progress.step + 1 >= script.visits.len() {
         commands.entity(visitor).insert(RetainsDelivery {
             request: script.name.clone(),
+        });
+    } else if feeding_the_tank {
+        // What he is handed goes into the tank, judged like any fertiliser
+        // (`botany::receive_botany_remedies`).
+        commands.entity(visitor).insert(RetainsDelivery {
+            request: crate::utility_ai::TANK_REQUEST.into(),
         });
     }
 }

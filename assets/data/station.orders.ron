@@ -444,12 +444,6 @@
             specific_plea: "Bit too much at the bar last night. Antihol, if you've got any.",
         ),
         (
-            reagent: "diphenhydramine", personal: true, self_dose: true, exact: true,
-            themes: ["poison"], amounts: [8, 12], minimum_successes: 10, patience_scale: 1.3,
-            plea: "Botany's pollen has my eyes streaming. Diphenhydramine would sort me out.",
-            specific_plea: "Botany's pollen has my eyes streaming. Diphenhydramine would sort me out.",
-        ),
-        (
             reagent: "oculine", personal: true, self_dose: true, exact: true,
             themes: ["concussion"], amounts: [8, 10], minimum_successes: 10, patience_scale: 1.3,
             plea: "Twelve hours on the monitors and my eyes are shot. Any oculine?",

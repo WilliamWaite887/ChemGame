@@ -116,6 +116,9 @@ pub enum StatusKind {
     /// A blow to the head. Wears off very slowly on its own and makes Medical
     /// want to see you; mannitol and neurine are what clear it.
     Concussed,
+    /// Hay fever: streaming eyes and sneezing from Botany's pollen. Felt, not
+    /// harmful, so nobody flees a flowering bed; an antihistamine clears it.
+    Allergic,
 }
 
 impl StatusKind {
@@ -124,12 +127,12 @@ impl StatusKind {
     /// The network compatibility fingerprint includes this literal. Keep it
     /// in the same append-only order as [`Self::ALL`] so a status addition or
     /// reorder cannot silently connect peers that disagree about enum tags.
-    pub const NETWORK_SCHEMA: &'static str = "Sluggish|Hastened|Blurred|Unsteady|Drunk|Irradiated|Stabilized|Sedated|Euphoric|Hallucinating|Paranoid|Analgesic|Burning|Chilled|RadiationShield|Choking|Mutating|Focused|Happiness|Sadness|Obscured|Muted|Pacified|KnockedDown|Concussed";
+    pub const NETWORK_SCHEMA: &'static str = "Sluggish|Hastened|Blurred|Unsteady|Drunk|Irradiated|Stabilized|Sedated|Euphoric|Hallucinating|Paranoid|Analgesic|Burning|Chilled|RadiationShield|Choking|Mutating|Focused|Happiness|Sadness|Obscured|Muted|Pacified|KnockedDown|Concussed|Allergic";
 
     /// Stable iteration order for audits, replication registration and UI.
     /// New variants are appended so existing binary enum discriminants remain
     /// stable for old statuses.
-    pub const ALL: [StatusKind; 25] = [
+    pub const ALL: [StatusKind; 26] = [
         StatusKind::Sluggish,
         StatusKind::Hastened,
         StatusKind::Blurred,
@@ -155,6 +158,7 @@ impl StatusKind {
         StatusKind::Pacified,
         StatusKind::KnockedDown,
         StatusKind::Concussed,
+        StatusKind::Allergic,
     ];
 
     /// Damage this status deals per metabolism tick at the given intensity.
@@ -227,6 +231,7 @@ impl StatusKind {
             StatusKind::Pacified => "Pacified",
             StatusKind::KnockedDown => "Knocked down",
             StatusKind::Concussed => "Concussed",
+            StatusKind::Allergic => "Hay fever",
         }
     }
 
@@ -267,6 +272,8 @@ impl StatusKind {
             StatusKind::Focused => -0.40 * intensity,
             StatusKind::Happiness => 0.05 * intensity,
             StatusKind::Sadness => 0.15 * intensity,
+            // Streaming eyes.
+            StatusKind::Allergic => 0.15 * intensity,
             _ => 0.0,
         }
     }

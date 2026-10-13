@@ -23,9 +23,11 @@
     // wants a working greenhouse; only the last is the turn.
     visits: [
         (
+            // Not on his timer: this one comes when Botany's nutrient tank is
+            // actually low, and whatever he is handed goes into the tank.
             reagent: "ammonia",
             amount: 30,
-            plea: "Feed stock for the plots. Service gets a budget for garnish; we get whatever's left.",
+            plea: "The nutrient tank's nearly dry. Service gets a budget for garnish; we get whatever's left. Feed stock, if you've got it.",
         ),
         (
             reagent: "diethylamine",

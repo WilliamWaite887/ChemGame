@@ -264,6 +264,14 @@
     // has no use of its own: it is the contaminant that stops ground produce
     // being delivered without a trip through the Mixing Chamber.
     (id: "plant_fibre", name: "Plant Fibre", color: (0.42, 0.50, 0.32), from_produce: true),
+    // Shed into the air by Botany's ripe beds (`utility_ai::botany`), never
+    // made or dispensed. Felt, not harmful: hay fever is weather.
+    (
+        id: "pollen", name: "Pollen", color: (0.95, 0.85, 0.35), from_produce: true,
+        treats: Some("Nothing. What a flowering crop sheds; it sets off hay fever."),
+        metabolism: Some(1.0),
+        effects: [Status(kind: Allergic, seconds: 20.0, intensity: 1.0)],
+    ),
 
     // ---- Medicines --------------------------------------------------------
     //
@@ -1097,9 +1105,9 @@
     ),
     (
         id: "diphenhydramine", name: "Diphenhydramine", color: (0.39, 1.00, 0.90),
-        overdose: Some(25), treats: Some("A sedating counteragent for stimulant-driven motor and perception symptoms."),
+        overdose: Some(25), treats: Some("A sedating counteragent for stimulant-driven motor and perception symptoms, and for hay fever."),
         categories: [Antitoxins, Stimulants], potency: 2, metabolism: Some(0.2),
-        effects: [Counter(kind: Hastened, seconds: 5.0, intensity: 2.0), Counter(kind: Unsteady, seconds: 4.0, intensity: 1.5), Status(kind: Sedated, seconds: 3.0, intensity: 0.4)],
+        effects: [Counter(kind: Hastened, seconds: 5.0, intensity: 2.0), Counter(kind: Unsteady, seconds: 4.0, intensity: 1.5), Counter(kind: Allergic, seconds: 20.0, intensity: 2.0), Status(kind: Sedated, seconds: 3.0, intensity: 0.4)],
         overdose_effects: [Status(kind: Sedated, seconds: 10.0, intensity: 2.5)],
     ),
     (
