@@ -12,6 +12,9 @@
 //! - `ORDER_SOAK_RUNS`: seeds per scenario, pooled (default 3).
 //! - `ORDER_SOAK_SWEEP=1`: instead of the scenarios, a grid of chemist speed
 //!   against accuracy for a new career: what kind of chemist the tuning asks for.
+//! Each scenario compares constant 1x drain with the production director using
+//! identical seeds. The emergency scenario holds an urgent lease during
+//! minutes 10-13 and 25-29; its chemist pauses routine work in those windows.
 //!
 //! Not covered: orders raised by station events (Medical cases, Engineering
 //! washes, addiction, antagonists, crisis), which need bodies, nav and the
@@ -24,6 +27,10 @@ use std::fmt::Write as _;
 use chem_sim::ChemData;
 
 use super::*;
+use crate::arc::director::{
+    install_soak_director, stock_pacing_diagnostics, DirectorDecisions, PressureLeases,
+};
+use crate::arc::CampaignId;
 use crate::instability::StabilityEvent;
 use crate::order_intake::{
     clear_frame_reservations, AwaitingConversation, IntakeState, PendingOrder, RequestSource,
@@ -53,6 +60,7 @@ struct Scenario {
     veteran: bool,
     /// `None`: nobody ever comes to the window.
     bot: Option<Bot>,
+    emergencies: bool,
 }
 
 const SCENARIOS: &[Scenario] = &[
@@ -60,6 +68,7 @@ const SCENARIOS: &[Scenario] = &[
         name: "New career, nobody at the counter",
         veteran: false,
         bot: None,
+        emergencies: false,
     },
     Scenario {
         name: "New career, steady chemist",
@@ -69,6 +78,7 @@ const SCENARIOS: &[Scenario] = &[
             brew: (60.0, 150.0),
             success: 0.85,
         }),
+        emergencies: false,
     },
     Scenario {
         name: "Veteran (all recipes), fast chemist",
@@ -78,6 +88,17 @@ const SCENARIOS: &[Scenario] = &[
             brew: (40.0, 90.0),
             success: 0.95,
         }),
+        emergencies: false,
+    },
+    Scenario {
+        name: "Veteran fast chemist, scripted emergencies",
+        veteran: true,
+        bot: Some(Bot {
+            greet: 10.0,
+            brew: (40.0, 90.0),
+            success: 0.95,
+        }),
+        emergencies: true,
     },
 ];
 
@@ -105,6 +126,8 @@ struct Soak {
     working: Option<(Entity, f32, bool)>,
     rng: rand::rngs::StdRng,
     tally: Tally,
+    adaptive: bool,
+    emergencies: bool,
 }
 
 /// Everything counted, pooled over every run of one scenario.
@@ -131,6 +154,17 @@ struct Tally {
     /// Department orders open, waiting to be heard or accepted.
     open_seconds: f32,
     open_max: usize,
+    routine_gaps: Vec<f32>,
+    last_routine_arrival: Option<f32>,
+    idle_seconds: f32,
+    idle_for: f32,
+    idle_gaps: Vec<f32>,
+    multiplier_seconds: f32,
+    multiplier_min: Option<f32>,
+    multiplier_max: f32,
+    modes: BTreeMap<String, f32>,
+    emergency_seconds: f32,
+    emergency_multiplier_seconds: f32,
 }
 
 struct DeptRow {
@@ -227,6 +261,12 @@ fn soak_chemist(
     // `instability` keeps this in the game; the difficulty tier reads it.
     shift.station_age_seconds = now as u32;
     let soak = &mut *soak;
+    let urgent = soak.emergencies && emergency_window(now);
+    if urgent {
+        if let Some((_, done_at, _)) = &mut soak.working {
+            *done_at += dt;
+        }
+    }
 
     for (entity, member, pending, development) in &arrivals {
         let order = &pending.order;
@@ -272,6 +312,11 @@ fn soak_chemist(
             tally.gaps.push(now - last);
         }
         tally.development += development as u32;
+        if !personal && !development {
+            if let Some(last) = tally.last_routine_arrival.replace(now) {
+                tally.routine_gaps.push(now - last);
+            }
+        }
         soak.jobs.push_back(Job {
             entity,
             accepted_as: (order.clone(), pending.context),
@@ -312,7 +357,7 @@ fn soak_chemist(
     let mut kept = VecDeque::new();
     for mut job in std::mem::take(&mut soak.jobs) {
         let outcome = match job.accepted {
-            None if soak.bot.is_some_and(|bot| now - job.arrived >= bot.greet) => {
+            None if !urgent && soak.bot.is_some_and(|bot| now - job.arrived >= bot.greet) => {
                 job.accepted = Some(now);
                 commands
                     .entity(job.entity)
@@ -400,7 +445,7 @@ fn soak_chemist(
     }
     soak.jobs = kept;
 
-    if let (None, Some(bot)) = (soak.working, soak.bot) {
+    if let (false, None, Some(bot)) = (urgent, soak.working, soak.bot) {
         // Department work first: `min_by_key` keeps the oldest of equals.
         let next = soak
             .jobs
@@ -445,6 +490,54 @@ fn soak_chemist(
     tally.asking_seconds += asking as f32 * dt;
     tally.open_max = tally.open_max.max(open);
     tally.open_seconds += open as f32 * dt;
+    let routine = soak
+        .jobs
+        .iter()
+        .filter(|job| !job.personal && !job.development)
+        .count();
+    if routine == 0 {
+        tally.idle_seconds += dt;
+        tally.idle_for += dt;
+    } else if tally.idle_for > 0.0 {
+        tally.idle_gaps.push(std::mem::take(&mut tally.idle_for));
+    }
+}
+
+fn emergency_window(now: f32) -> bool {
+    (600.0..780.0).contains(&now) || (1500.0..1740.0).contains(&now)
+}
+
+fn scripted_emergencies(time: Res<Time>, soak: Res<Soak>, mut leases: ResMut<PressureLeases>) {
+    leases.set(
+        CampaignId(u64::MAX),
+        soak.emergencies && emergency_window(time.elapsed_secs()),
+    );
+}
+
+fn sample_pacing(world: &mut World) {
+    let time = world.resource::<Time>();
+    let (now, dt) = (time.elapsed_secs(), time.delta_secs());
+    let soak = world.resource::<Soak>();
+    let urgent = soak.emergencies && emergency_window(now);
+    let (mode, multiplier) = if soak.adaptive {
+        stock_pacing_diagnostics(world)
+    } else {
+        ("constant", 1.0)
+    };
+    let mut soak = world.resource_mut::<Soak>();
+    let tally = &mut soak.tally;
+    tally.multiplier_seconds += multiplier * dt;
+    tally.multiplier_min = Some(
+        tally
+            .multiplier_min
+            .map_or(multiplier, |old| old.min(multiplier)),
+    );
+    tally.multiplier_max = tally.multiplier_max.max(multiplier);
+    *tally.modes.entry(mode.to_string()).or_default() += dt;
+    if urgent {
+        tally.emergency_seconds += dt;
+        tally.emergency_multiplier_seconds += multiplier * dt;
+    }
 }
 
 fn read(path: &str) -> String {
@@ -560,7 +653,15 @@ fn content_check() -> String {
 }
 
 /// One seeded run, pooled into `tally`.
-fn run_once(bot: Option<Bot>, veteran: bool, minutes: f32, seed: u64, tally: &mut Tally) {
+fn run_once(
+    bot: Option<Bot>,
+    veteran: bool,
+    minutes: f32,
+    seed: u64,
+    adaptive: bool,
+    emergencies: bool,
+    tally: &mut Tally,
+) {
     use rand::SeedableRng;
     let rng =
         |salt: u64| rand::rngs::StdRng::seed_from_u64(seed.wrapping_mul(31).wrapping_add(salt));
@@ -581,6 +682,8 @@ fn run_once(bot: Option<Bot>, veteran: bool, minutes: f32, seed: u64, tally: &mu
     }
     let start_successes = shift.succeeded;
     tally.last_arrival = None;
+    tally.last_routine_arrival = None;
+    tally.idle_for = 0.0;
 
     let mut app = App::new();
     app.insert_resource(ChemDb(data))
@@ -598,8 +701,12 @@ fn run_once(bot: Option<Bot>, veteran: bool, minutes: f32, seed: u64, tally: &mu
             working: None,
             rng: rng(3),
             tally: std::mem::take(tally),
+            adaptive,
+            emergencies,
         })
         .init_resource::<Time>()
+        .init_resource::<Time<Virtual>>()
+        .init_resource::<PressureLeases>()
         .init_resource::<RadioLog>()
         .init_resource::<IntakeState>()
         .init_resource::<DepartmentProblemDirector>()
@@ -612,10 +719,18 @@ fn run_once(bot: Option<Bot>, veteran: bool, minutes: f32, seed: u64, tally: &mu
                 generate_orders,
                 generate_specific_orders,
                 soak_chemist,
-                run_supplies,
+                scripted_emergencies,
             )
-                .chain(),
+                .chain()
+                .before(DirectorDecisions),
+        )
+        .add_systems(
+            Update,
+            (run_supplies.after(DirectorDecisions), sample_pacing).chain(),
         );
+    if adaptive {
+        install_soak_director(&mut app);
+    }
     let world = app.world_mut();
     world.spawn(Chemist {
         client: ClientId::Server,
@@ -630,6 +745,9 @@ fn run_once(bot: Option<Bot>, veteran: bool, minutes: f32, seed: u64, tally: &mu
         app.world_mut()
             .resource_mut::<Time>()
             .advance_by(std::time::Duration::from_secs_f32(STEP_SECONDS));
+        app.world_mut()
+            .resource_mut::<Time<Virtual>>()
+            .advance_by(std::time::Duration::from_secs_f32(STEP_SECONDS));
         app.update();
     }
 
@@ -637,6 +755,9 @@ fn run_once(bot: Option<Bot>, veteran: bool, minutes: f32, seed: u64, tally: &mu
     let shift = world.resource::<Shift>().clone();
     let crew = world.resource::<StationData>().crew.clone();
     *tally = std::mem::take(&mut world.resource_mut::<Soak>().tally);
+    if tally.idle_for > 0.0 {
+        tally.idle_gaps.push(std::mem::take(&mut tally.idle_for));
+    }
     tally.runs += 1;
     tally.seconds += minutes * 60.0;
     tally.succeeded += shift.succeeded - start_successes;
@@ -705,6 +826,34 @@ fn report(name: &str, tally: &Tally) -> String {
     let _ = writeln!(out, "gap between arrivals: {}", stats(&tally.gaps));
     let _ = writeln!(out, "patience:             {}", stats(&tally.patience));
     let _ = writeln!(out, "arrival to served:    {}", stats(&tally.served));
+    let _ = writeln!(out, "routine arrival gap:  {}", stats(&tally.routine_gaps));
+    let _ = writeln!(
+        out,
+        "no required requests: {} of the time; stretches: {}",
+        percent(tally.idle_seconds, seconds),
+        stats(&tally.idle_gaps)
+    );
+    let _ = writeln!(
+        out,
+        "background drain: mean {:.3}x, min {:.3}x, max {:.3}x",
+        tally.multiplier_seconds / seconds,
+        tally.multiplier_min.unwrap_or(1.0),
+        tally.multiplier_max
+    );
+    let modes: Vec<_> = tally
+        .modes
+        .iter()
+        .map(|(mode, time)| format!("{mode} {}", percent(*time, seconds)))
+        .collect();
+    let _ = writeln!(out, "director modes: {}", modes.join(", "));
+    if tally.emergency_seconds > 0.0 {
+        let _ = writeln!(
+            out,
+            "scripted urgent phases: {:.0}s per run, mean drain {:.3}x",
+            tally.emergency_seconds / runs,
+            tally.emergency_multiplier_seconds / tally.emergency_seconds
+        );
+    }
     let _ = writeln!(
         out,
         "waiting line full ({WAITING_LIMIT}) {} of the time",
@@ -839,38 +988,53 @@ fn sweep(minutes: f32, seed: u64, runs: u32) -> String {
         "{:>5} {:>7} | {:>9} {:>8} {:>8} {:>7} {:>7} {:>8}",
         "brew", "success", "dept/min", "good/min", "expired", "out", "pers/min", "standing"
     );
-    for brew in [30.0, 60.0, 90.0, 120.0] {
-        for success in [0.75, 0.9, 0.97] {
-            let bot = Bot {
-                greet: 15.0,
-                brew: (brew * 0.6, brew * 1.4),
-                success,
-            };
-            let mut tally = Tally::default();
-            for run in 0..runs {
-                run_once(Some(bot), false, minutes, seed + run as u64, &mut tally);
+    for adaptive in [false, true] {
+        let _ = writeln!(
+            out,
+            "\n{} drain",
+            if adaptive { "Director" } else { "Constant 1x" }
+        );
+        for brew in [30.0, 60.0, 90.0, 120.0] {
+            for success in [0.75, 0.9, 0.97] {
+                let bot = Bot {
+                    greet: 15.0,
+                    brew: (brew * 0.6, brew * 1.4),
+                    success,
+                };
+                let mut tally = Tally::default();
+                for run in 0..runs {
+                    run_once(
+                        Some(bot),
+                        false,
+                        minutes,
+                        seed + run as u64,
+                        adaptive,
+                        false,
+                        &mut tally,
+                    );
+                }
+                let minutes = tally.seconds / 60.0;
+                let rows = tally.departments.values();
+                let asked: u32 = rows.clone().map(|row| row.asked).sum();
+                let good: u32 = rows.clone().map(|row| row.success).sum();
+                let expired: u32 = rows.clone().map(|row| row.expired).sum();
+                let out_seconds: f32 = rows.clone().map(|row| row.out_seconds).sum();
+                let standing: i32 = rows.map(|row| row.standing).sum();
+                let personal: u32 = tally.people.values().map(|row| row.asked).sum();
+                let departments = Department::ALL.len() as f32;
+                let _ = writeln!(
+                    out,
+                    "{:>4.0}s {:>7.2} | {:>9.2} {:>8.2} {:>8} {:>7} {:>7.2} {:>8.1}",
+                    brew,
+                    success,
+                    asked as f32 / minutes,
+                    good as f32 / minutes,
+                    percent(expired as f32, asked as f32),
+                    percent(out_seconds, tally.seconds * departments),
+                    personal as f32 / minutes,
+                    standing as f32 / (tally.runs as f32 * departments),
+                );
             }
-            let minutes = tally.seconds / 60.0;
-            let rows = tally.departments.values();
-            let asked: u32 = rows.clone().map(|row| row.asked).sum();
-            let good: u32 = rows.clone().map(|row| row.success).sum();
-            let expired: u32 = rows.clone().map(|row| row.expired).sum();
-            let out_seconds: f32 = rows.clone().map(|row| row.out_seconds).sum();
-            let standing: i32 = rows.map(|row| row.standing).sum();
-            let personal: u32 = tally.people.values().map(|row| row.asked).sum();
-            let departments = Department::ALL.len() as f32;
-            let _ = writeln!(
-                out,
-                "{:>4.0}s {:>7.2} | {:>9.2} {:>8.2} {:>8} {:>7} {:>7.2} {:>8.1}",
-                brew,
-                success,
-                asked as f32 / minutes,
-                good as f32 / minutes,
-                percent(expired as f32, asked as f32),
-                percent(out_seconds, tally.seconds * departments),
-                personal as f32 / minutes,
-                standing as f32 / (tally.runs as f32 * departments),
-            );
         }
     }
     out
@@ -887,20 +1051,63 @@ fn order_soak() {
     } else {
         let mut out = content_check();
         for scenario in SCENARIOS {
-            let mut tally = Tally::default();
-            for run in 0..runs {
-                run_once(
-                    scenario.bot,
-                    scenario.veteran,
-                    minutes,
-                    seed + run as u64,
-                    &mut tally,
+            for adaptive in [false, true] {
+                let mut tally = Tally::default();
+                for run in 0..runs {
+                    run_once(
+                        scenario.bot,
+                        scenario.veteran,
+                        minutes,
+                        seed + run as u64,
+                        adaptive,
+                        scenario.emergencies,
+                        &mut tally,
+                    );
+                }
+                let name = format!(
+                    "{} / {}",
+                    scenario.name,
+                    if adaptive { "director" } else { "constant 1x" }
                 );
+                out += &report(&name, &tally);
             }
-            out += &report(scenario.name, &tally);
         }
         out
     };
     print!("{out}");
     let _ = std::fs::write("target/order-soak.txt", &out);
+}
+
+#[test]
+fn director_soak_restores_routine_demand_and_eases_scripted_emergencies() {
+    let bot = Some(Bot {
+        greet: 5.0,
+        brew: (30.0, 30.0),
+        success: 1.0,
+    });
+    let mut constant = Tally::default();
+    let mut adaptive = Tally::default();
+    run_once(bot, false, 30.0, 7, false, true, &mut constant);
+    run_once(bot, false, 30.0, 7, true, true, &mut adaptive);
+    let asked = |tally: &Tally| tally.departments.values().map(|row| row.asked).sum::<u32>();
+    assert!(
+        asked(&adaptive) > asked(&constant),
+        "quiet-period demand: adaptive {} <= constant {}",
+        asked(&adaptive),
+        asked(&constant)
+    );
+    assert_eq!(adaptive.emergency_seconds, 420.0);
+    assert_eq!(adaptive.modes["urgent"], 420.0);
+    assert!(adaptive.modes["recovery"] >= 149.0); // The run ends a minute into the second recovery.
+    assert!(adaptive.emergency_multiplier_seconds / adaptive.emergency_seconds < 0.55);
+    assert_eq!(
+        constant.emergency_multiplier_seconds / constant.emergency_seconds,
+        1.0
+    );
+    assert_eq!(adaptive.multiplier_min, Some(0.5));
+    assert_eq!(adaptive.multiplier_max, 2.0);
+    let botany = &adaptive.departments[Department::Botany.label()];
+    assert_eq!(botany.asked, 0);
+    assert!((botany.level_seconds / adaptive.seconds - botany.level_min).abs() < 0.0002);
+    assert_eq!(botany.out_seconds, 0.0);
 }

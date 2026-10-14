@@ -12,6 +12,12 @@
 //! The band ceilings are ceilings, not quotas: an open slot never spawns
 //! anything by itself. Clocks tick on virtual time, so the singleplayer pause
 //! stops them and a save/reload resumes them where they were.
+//!
+//! This same director also paces background department consumption from its
+//! urgent leases and the lab's outstanding work. It pushes the chosen rate to
+//! supplies before their tick, independently of antagonist admission gates.
+
+mod stock_pacing;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -25,6 +31,10 @@ use serde::{Deserialize, Serialize};
 use super::{AntagId, ArcOutcome, Campaign, CampaignId};
 use crate::instability::StabilityBand;
 use crate::player::Chemist;
+
+/// Supplies apply the director's command after its decisions this frame.
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DirectorDecisions;
 
 /// A lower band must hold this long before its extra slot counts.
 pub const BAND_SETTLE_SECONDS: f32 = 60.0;
@@ -71,7 +81,7 @@ pub fn pressure_budget(chemists: usize) -> usize {
 ///
 /// Host-only and not saved: each module re-declares its hold every frame
 /// with [`PressureLeases::set`], which rebuilds this after a reload.
-/// `track_admission` drops the holds of resolved arcs.
+/// `update_director` drops the holds of resolved arcs.
 #[derive(Resource, Default, Debug)]
 pub struct PressureLeases(Vec<CampaignId>);
 
@@ -317,19 +327,38 @@ pub fn decide(
 // ---------------------------------------------------------------------------
 
 pub(super) fn register(app: &mut App) {
-    app.init_resource::<Admission>()
-        .init_resource::<RosterLog>()
-        .init_resource::<PressureLeases>()
+    init_resources(app);
+    app.add_systems(OnEnter(crate::AppState::Playing), stock_pacing::reset)
         .add_systems(
             Update,
-            track_admission
+            update_director
+                .in_set(DirectorDecisions)
                 .after(super::reroll_campaign)
                 .run_if(crate::net::is_authority)
                 .run_if(in_state(crate::AppState::Playing))
-                // Site conflicts are judged on the loaded map's markers.
-                .run_if(resource_exists::<crate::lab::MapReady>)
                 .run_if(crate::session::career_session),
         );
+}
+
+fn init_resources(app: &mut App) {
+    app.init_resource::<Admission>()
+        .init_resource::<RosterLog>()
+        .init_resource::<PressureLeases>()
+        .init_resource::<stock_pacing::StockPacing>();
+}
+
+/// Installs the actual director in a headless order fixture. Missing campaign
+/// and map data disable admission only; stock pacing is the production path.
+#[cfg(test)]
+pub(crate) fn install_soak_director(app: &mut App) {
+    init_resources(app);
+    app.add_systems(Update, update_director.in_set(DirectorDecisions));
+}
+
+#[cfg(test)]
+pub(crate) fn stock_pacing_diagnostics(world: &World) -> (&'static str, f32) {
+    let pacing = world.resource::<stock_pacing::StockPacing>();
+    (pacing.mode(), pacing.multiplier())
 }
 
 /// Where each antagonist's authored content stands on this map. `blob_core`
@@ -414,12 +443,12 @@ type Scripts<'w> = (
     Option<Res<'w, super::Script>>,
     Option<Res<'w, crate::blob::Script>>,
     Option<Res<'w, crate::spy::Script>>,
-    Res<'w, crate::lab::CrisisSpots>,
-    Res<'w, crate::blob::BlobProgress>,
+    Option<Res<'w, crate::lab::CrisisSpots>>,
+    Option<Res<'w, crate::blob::BlobProgress>>,
 );
 
 #[allow(clippy::too_many_arguments)]
-fn track_admission(
+fn update_director(
     time: Res<Time<Virtual>>,
     campaign: Option<ResMut<Campaign>>,
     stability: Option<Res<crate::instability::Instability>>,
@@ -431,8 +460,36 @@ fn track_admission(
     mut log: ResMut<RosterLog>,
     mut leases: ResMut<PressureLeases>,
     ai_ready: Option<Res<crate::rogue_ai::AiReady>>,
+    mut pacing: ResMut<stock_pacing::StockPacing>,
+    requests: stock_pacing::Requests,
+    supplies: Option<ResMut<crate::utility_ai::DepartmentSupplies>>,
+    map_ready: Option<Res<crate::lab::MapReady>>,
 ) {
-    let (Some(mut campaign), Some(stability)) = (campaign, stability) else {
+    // A resolved module may no longer release its lease. Clean it before the
+    // pacing decision, including while admission is at its ceiling or quiet.
+    if let Some(campaign) = campaign.as_deref() {
+        leases.0.retain(|id| {
+            campaign
+                .arcs()
+                .any(|arc| arc.id == *id && arc.outcome.is_none())
+        });
+    }
+    let previous_mode = pacing.mode();
+    let multiplier = pacing.advance(
+        time.delta_secs(),
+        requests.measure(),
+        !leases.0.is_empty(),
+        chemists.iter().count(),
+    );
+    if let Some(mut supplies) = supplies {
+        supplies.set_background_drain_multiplier(multiplier);
+    }
+
+    // Site claims still require the loaded map. Neither this nor any later
+    // admission rejection can prevent the stock command above.
+    let (Some(mut campaign), Some(stability), Some(spots), Some(blob_progress), Some(_)) =
+        (campaign, stability, spots, blob_progress, map_ready)
+    else {
         return;
     };
     let arcs: Vec<_> = campaign
@@ -441,8 +498,6 @@ fn track_admission(
         .collect();
     let events = state.observe(time.delta_secs(), stability.band, &arcs);
     let unresolved: Vec<_> = arcs.iter().filter(|a| a.2.is_none()).collect();
-    // A resolved arc's module stops running, so it never releases its own.
-    leases.0.retain(|id| unresolved.iter().any(|a| a.0 == *id));
     // Order pacing reads this; written only on change, since `Shift` is
     // replicated on change.
     let concurrent = unresolved.len().min(u8::MAX as usize) as u8;
@@ -458,6 +513,12 @@ fn track_admission(
         log.write("VERDICT = the director's answer now (decision=Retire/Admit acts). EVENT = arrival/resolution/band change/action. SNAP = periodic clocks. t is game seconds.");
     }
     let now = time.elapsed_secs();
+    if previous_mode != pacing.mode() {
+        log.write(&format!(
+            "PACING t={now:.1}s mode={} multiplier={multiplier:.3}",
+            pacing.mode(),
+        ));
+    }
     for event in &events {
         log.write(&format!("EVENT t={now:.1}s {event}"));
     }
@@ -551,12 +612,13 @@ fn track_admission(
         .collect();
     let chemists = chemists.iter().count();
     let snap = format!(
-        "SNAP t={now:.1}s stability={:.0} band={:?} for {:.0}s | chemists={} pressure_budget={} | next_id={} since_arrival={} since_resolution={} | history=[{}]",
+        "SNAP t={now:.1}s stability={:.0} band={:?} for {:.0}s | chemists={} pressure_budget={} | stock_pacing={} multiplier={multiplier:.3} | next_id={} since_arrival={} since_resolution={} | history=[{}]",
         stability.value,
         state.band,
         state.band_seconds,
         chemists,
         pressure_budget(chemists),
+        pacing.mode(),
         state.next_id,
         clock(state.since_arrival),
         clock(state.since_resolution),
@@ -834,7 +896,7 @@ mod tests {
     type Roster = Vec<(CampaignId, AntagId, Option<ArcOutcome>)>;
 
     /// Runs the director second by second at `band`, applying its decisions
-    /// to `roster` the way `track_admission` does.
+    /// to `roster` the way `update_director` does.
     fn run(state: &mut Admission, roster: &mut Roster, band: StabilityBand, seconds: u32) {
         let eligible = [AntagId::Spy, AntagId::Blob];
         for _ in 0..seconds {
@@ -1004,6 +1066,8 @@ mod tests {
             .init_resource::<crate::orders::Shift>()
             .init_resource::<Time<Virtual>>()
             .init_resource::<PressureLeases>()
+            .init_resource::<stock_pacing::StockPacing>()
+            .insert_resource(crate::lab::MapReady)
             .insert_resource(crate::lab::CrisisSpots::authored())
             .init_resource::<crate::blob::BlobProgress>()
             // Already "open", with no file: a test never writes the real log.
@@ -1011,7 +1075,7 @@ mod tests {
                 started: Some(Instant::now()),
                 ..default()
             })
-            .add_systems(Update, track_admission);
+            .add_systems(Update, update_director);
         app.update();
         let roster = app.world().resource::<Campaign>();
         let arcs: Vec<_> = roster.arcs().map(|a| (a.antag, a.module_owned())).collect();

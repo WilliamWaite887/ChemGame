@@ -411,6 +411,10 @@ enum Knob {
     /// A quiet microphone that never reaches this dial is otherwise
     /// permanently quiet with no in-game fix.
     MicGain,
+    /// Comfort dial for chemical camera motion and screen warping, read by
+    /// `fx`. Zero keeps every status readable (tint, sounds, phantoms) while
+    /// holding the picture still.
+    ScreenDistortion,
 }
 
 impl Knob {
@@ -435,6 +439,7 @@ impl Knob {
             // work, so the dial's high end still sounds like gain and not
             // like a wall of distortion.
             Knob::MicGain => (0.0, 3.0),
+            Knob::ScreenDistortion => (0.0, 1.0),
         }
     }
 
@@ -446,6 +451,7 @@ impl Knob {
             Knob::Volume => "Volume",
             Knob::VoiceVolume => "Voice chat volume",
             Knob::MicGain => "Microphone gain",
+            Knob::ScreenDistortion => "Screen distortion",
         }
     }
 
@@ -457,6 +463,7 @@ impl Knob {
             Knob::Volume => settings.master_volume,
             Knob::VoiceVolume => settings.voice_volume,
             Knob::MicGain => settings.mic_gain,
+            Knob::ScreenDistortion => settings.screen_distortion,
         }
     }
 
@@ -468,6 +475,7 @@ impl Knob {
             Knob::Volume => settings.master_volume = value,
             Knob::VoiceVolume => settings.voice_volume = value,
             Knob::MicGain => settings.mic_gain = value,
+            Knob::ScreenDistortion => settings.screen_distortion = value,
         }
     }
 
@@ -483,6 +491,7 @@ impl Knob {
             Knob::Volume => format!("{:.0}%", value * 100.0),
             Knob::VoiceVolume => format!("{:.0}%", value * 100.0),
             Knob::MicGain => format!("{:.0}%", value * 100.0),
+            Knob::ScreenDistortion => format!("{:.0}%", value * 100.0),
         }
     }
 }
@@ -588,6 +597,7 @@ pub(crate) fn settings_body(panel: &mut ChildSpawnerCommands, settings: &Setting
                 Knob::Volume,
                 Knob::VoiceVolume,
                 Knob::MicGain,
+                Knob::ScreenDistortion,
             ] {
                 slider_row(pane, knob, settings);
             }
@@ -1111,6 +1121,8 @@ pub struct Settings {
     /// in, and also what `voice::capture` falls back to when a saved id no
     /// longer resolves to a present device.
     pub voice_input_device: Option<String>,
+    /// 0..=1 scale on chemical camera motion and screen warping (`fx`).
+    pub screen_distortion: f32,
 }
 
 impl Default for Settings {
@@ -1139,6 +1151,7 @@ impl Default for Settings {
             voice_volume: 1.0,
             mic_gain: 1.0,
             voice_input_device: None,
+            screen_distortion: 1.0,
         }
     }
 }
@@ -1851,6 +1864,7 @@ mod tests {
             Knob::Volume,
             Knob::VoiceVolume,
             Knob::MicGain,
+            Knob::ScreenDistortion,
         ] {
             let (lo, hi) = knob.range();
             let value = knob.read(&settings);
@@ -1870,6 +1884,7 @@ mod tests {
             Knob::Volume,
             Knob::VoiceVolume,
             Knob::MicGain,
+            Knob::ScreenDistortion,
         ] {
             for fraction in [0.0, 0.25, 0.5, 1.0] {
                 let value = value_at(knob, fraction);
@@ -1892,6 +1907,7 @@ mod tests {
             Knob::Volume,
             Knob::VoiceVolume,
             Knob::MicGain,
+            Knob::ScreenDistortion,
         ] {
             let (lo, hi) = knob.range();
             assert_eq!(value_at(knob, -3.0), lo);

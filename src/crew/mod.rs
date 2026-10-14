@@ -761,6 +761,25 @@ impl CrewAssets {
         };
         (theme, &self.models[theme])
     }
+
+    /// The herald's body for a hallucinated figure: the one model with no
+    /// alternate species/hair parts for `appearance::configure_models` to
+    /// pick between, so a bare spawn of it is a single whole body.
+    pub(crate) fn phantom(
+        &self,
+        clip: CharacterAnimation,
+    ) -> (
+        Handle<WorldAsset>,
+        Handle<AnimationGraph>,
+        AnimationNodeIndex,
+    ) {
+        let model = &self.models[0];
+        (
+            model.scene.clone(),
+            model.animation_graph.clone(),
+            model.animation_nodes[clip as usize],
+        )
+    }
 }
 
 struct CrewModelAsset {

@@ -28,12 +28,16 @@ use crate::settings::Settings;
 use crate::AppState;
 
 mod chem_particles;
+mod hallucination;
+mod screen_warp;
 pub(crate) use chem_particles::{FxOnly, SprayKind, TissueSpray};
 
 pub struct FxPlugin;
 
 impl Plugin for FxPlugin {
     fn build(&self, app: &mut App) {
+        screen_warp::register(app);
+        hallucination::register(app);
         app.add_plugins(chem_particles::ChemicalParticlePlugin)
             .init_resource::<ScreenFx>()
             .add_systems(OnEnter(AppState::Playing), build_overlay)
@@ -50,7 +54,6 @@ impl Plugin for FxPlugin {
                         .after(crate::player::follow_chemist)
                         .after(crate::capture::fly_camera),
                     update_status_readout,
-                    update_hallucination_cue,
                     animate_chemist_body,
                     animate_crew_body.after(crate::crew::appearance::refresh_uniforms),
                     animate_test_subject,
@@ -86,12 +89,6 @@ struct HitIndicator;
 /// felt; this label makes it unambiguous which state the player is actually in.
 #[derive(Component)]
 struct StatusReadout;
-
-/// A transient false station cue produced by hallucinogens. It is deliberately
-/// presentation-only: believable enough to create doubt, never an input loss
-/// or a fabricated gameplay state other systems can react to.
-#[derive(Component)]
-struct HallucinationCue;
 
 fn build_overlay(mut commands: Commands) {
     commands.spawn((
@@ -131,21 +128,6 @@ fn build_overlay(mut commands: Commands) {
         },
         StatusReadout,
         GlobalZIndex(1001),
-        crate::until_we_leave_the_lab(),
-    ));
-    commands.spawn((
-        Text::new(""),
-        TextFont::from_font_size(17.0),
-        TextColor(Color::srgb(0.80, 0.67, 0.94)),
-        Node {
-            position_type: PositionType::Absolute,
-            right: px(12),
-            top: Val::Percent(38.0),
-            max_width: px(290),
-            ..default()
-        },
-        HallucinationCue,
-        GlobalZIndex(1002),
         crate::until_we_leave_the_lab(),
     ));
 }
@@ -189,43 +171,6 @@ fn update_status_readout(
     }
 }
 
-fn hallucination_cue(blood: &ChemBloodstream, t: f32) -> Option<&'static str> {
-    let intensity = blood.status(StatusKind::Hallucinating).intensity;
-    if intensity <= 0.0 {
-        return None;
-    }
-    let period = (5.2 - intensity.min(3.0) * 0.45).max(3.4);
-    let cycle = (t / period).floor() as usize;
-    let phase = (t / period).fract();
-    if !(0.58..0.82).contains(&phase) {
-        return None;
-    }
-    const CUES: [&str; 4] = [
-        "A beaker shatters somewhere behind you.",
-        "Footsteps stop just outside the room.",
-        "Someone whispers your name over the intercom.",
-        "A figure slips past the edge of your vision.",
-    ];
-    Some(CUES[cycle % CUES.len()])
-}
-
-fn update_hallucination_cue(
-    time: Res<Time>,
-    local: Query<&Bloodstream, With<LocalPlayer>>,
-    mut cue: Query<&mut Text, With<HallucinationCue>>,
-) {
-    let Ok(blood) = local.single() else {
-        return;
-    };
-    let Ok(mut text) = cue.single_mut() else {
-        return;
-    };
-    let next = hallucination_cue(&blood.0, time.elapsed_secs()).unwrap_or_default();
-    if text.0 != next {
-        text.0 = next.to_string();
-    }
-}
-
 /// `Camera3d` requires `Projection` (for FOV) but not `ColorGrading` — insert
 /// it once, on sight, rather than at every spawn site that might one day
 /// create a camera.
@@ -234,7 +179,9 @@ fn ensure_camera_fx_components(
     cameras: Query<Entity, Added<PlayerCamera>>,
 ) {
     for camera in &cameras {
-        commands.entity(camera).insert(ColorGrading::default());
+        commands
+            .entity(camera)
+            .insert((ColorGrading::default(), screen_warp::ScreenWarp::default()));
     }
 }
 
@@ -373,7 +320,12 @@ fn vignette_tint(blood: &ChemBloodstream) -> (Color, f32) {
         .active_statuses()
         .map(|(_, state)| state.intensity.max(0.0) * 0.035)
         .sum::<f32>();
-    let alpha = (status_alpha + blood.perception_distortion() * 0.075).clamp(0.0, 0.58);
+    // Hallucination's distortion is drawn by `screen_warp` now; counting it
+    // here as well buried the picture under a flat purple wash.
+    let hallucinating = StatusKind::Hallucinating
+        .perception_distortion(blood.status(StatusKind::Hallucinating).intensity);
+    let perception = (blood.perception_distortion() - hallucinating).max(0.0);
+    let alpha = (status_alpha + perception * 0.075).clamp(0.0, 0.58);
 
     if blood.appears_dead() {
         return (Color::srgb(0.025, 0.025, 0.035), alpha.max(0.68));
@@ -410,7 +362,15 @@ fn apply_camera_fx(
     settings: Res<Settings>,
     capture: Option<Res<crate::capture::CaptureState>>,
     local: Query<&Bloodstream, With<LocalPlayer>>,
-    mut cameras: Query<(&mut Transform, &mut Projection), With<PlayerCamera>>,
+    mut cameras: Query<
+        (
+            &mut Transform,
+            &mut Projection,
+            Option<&mut ColorGrading>,
+            Option<&mut screen_warp::ScreenWarp>,
+        ),
+        With<PlayerCamera>,
+    >,
     mut overlay: Query<&mut BackgroundColor, (With<ScreenOverlay>, Without<HitIndicator>)>,
     mut indicator: Query<
         (&mut Node, &mut BackgroundColor),
@@ -425,7 +385,7 @@ fn apply_camera_fx(
     fx.flash_alpha = (fx.flash_alpha - 1.4 * dt).max(0.0);
     fx.hit_alpha = (fx.hit_alpha - 1.1 * dt).max(0.0);
     // Placed from the camera before this frame's shake is added to it.
-    if let (Ok((mut node, mut color)), Some((camera, _))) =
+    if let (Ok((mut node, mut color)), Some((camera, ..))) =
         (indicator.single_mut(), cameras.iter().next())
     {
         match fx.hit_from {
@@ -438,9 +398,15 @@ fn apply_camera_fx(
     }
 
     if crate::capture::clean_camera(capture.as_deref()) {
-        for (_, mut projection) in &mut cameras {
+        for (_, mut projection, grading, warp) in &mut cameras {
             if let Projection::Perspective(p) = &mut *projection {
                 p.fov = settings.fov_degrees.to_radians();
+            }
+            if let Some(mut grading) = grading {
+                *grading = ColorGrading::default();
+            }
+            if let Some(mut warp) = warp {
+                *warp = screen_warp::ScreenWarp::default();
             }
         }
         for mut color in &mut overlay {
@@ -461,19 +427,32 @@ fn apply_camera_fx(
     let perception = blood.0.perception_distortion();
     let instability = blood.0.motor_instability();
     let (motor_warning, stumble) = stumble_cadence(t, instability);
+    // The comfort dial. Scales motion only: tint, FOV and sound still say
+    // what is in your blood at zero.
+    let calm = settings.screen_distortion.clamp(0.0, 1.0);
+    let shake = fx.shake * calm;
+    let drunk = drunk * calm;
+    let perception = perception * calm;
 
     let mut rng = rand::rng();
-    for (mut transform, mut projection) in &mut cameras {
+    for (mut transform, mut projection, grading, warp) in &mut cameras {
+        if let Some(mut warp) = warp {
+            *warp = screen_warp::screen_warp_for(&blood.0, calm, t);
+        }
+        if let Some(mut grading) = grading {
+            screen_warp::grade_for(&blood.0, t, &mut *grading);
+        }
+
         // Hazard shake: a random jolt, strongest the instant it lands.
-        if fx.shake > 0.0 {
+        if shake > 0.0 {
             let jolt = Vec3::new(
                 rng.random_range(-1.0..1.0),
                 rng.random_range(-1.0..1.0),
                 0.0,
-            ) * fx.shake
+            ) * shake
                 * 0.06;
             transform.translation += jolt;
-            transform.rotate_local_z(rng.random_range(-1.0..1.0) * fx.shake * 0.03);
+            transform.rotate_local_z(rng.random_range(-1.0..1.0) * shake * 0.03);
         }
 
         // Drunk: a slow, deliberate sway — the room tilting with you.
@@ -494,7 +473,7 @@ fn apply_camera_fx(
         // body keeps obeying input throughout; this is warning/presentation,
         // not a random movement veto.
         if instability > 0.0 {
-            let strength = instability.min(3.0);
+            let strength = instability.min(3.0) * calm;
             transform.rotate_local_z(motor_warning * (t * 18.0).sin() * 0.018 * strength);
             transform.translation.y -= stumble * 0.09 * strength;
             transform.rotate_local_z(stumble * 0.055 * strength);
@@ -1129,20 +1108,6 @@ mod tests {
 
         assert_ne!(body_scale(&blood, 0.4), Vec3::ONE);
         assert_eq!(body_scale(&ChemBloodstream::default(), 0.4), Vec3::ONE);
-    }
-
-    #[test]
-    fn hallucinations_emit_deterministic_false_station_cues() {
-        let mut blood = ChemBloodstream::default();
-        blood.add_status(StatusKind::Hallucinating, 10.0, 1.0);
-        let period = 5.2 - 0.45;
-        let at = period * 0.70;
-
-        let cue = hallucination_cue(&blood, at).expect("active cue window");
-        assert!(!cue.is_empty());
-        assert_eq!(Some(cue), hallucination_cue(&blood, at));
-        assert_eq!(hallucination_cue(&blood, period * 0.2), None);
-        assert_eq!(hallucination_cue(&ChemBloodstream::default(), at), None);
     }
 
     #[test]

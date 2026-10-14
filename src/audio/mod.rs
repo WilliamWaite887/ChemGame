@@ -805,12 +805,24 @@ fn play_world_sfx(
 }
 
 /// Keeps every sound scaled by the settings dial — `Settings::master_volume`
-/// was carried unread since the knob shipped for exactly this.
-fn sync_master_volume(settings: Res<Settings>, mut global_volume: ResMut<GlobalVolume>) {
-    if !settings.is_changed() {
-        return;
+/// was carried unread since the knob shipped for exactly this — and ducked
+/// while the local chemist is concussed, so the station sounds far away.
+///
+/// ponytail: `GlobalVolume` only scales sounds started after it changes and
+/// is gain, not a low-pass. A per-sink sweep or a `Decodable` filter (the
+/// `voice::radio_filter` pattern) if playtest says the muffle reads weak.
+fn sync_master_volume(
+    settings: Res<Settings>,
+    local: Query<&crate::body::Bloodstream, With<crate::player::LocalPlayer>>,
+    mut global_volume: ResMut<GlobalVolume>,
+) {
+    let concussed = local.single().map_or(0.0, |blood| {
+        blood.0.status(chem_sim::StatusKind::Concussed).intensity
+    });
+    let wanted = Volume::Linear(settings.master_volume * (1.0 - 0.35 * concussed.clamp(0.0, 1.0)));
+    if global_volume.volume != wanted {
+        global_volume.volume = wanted;
     }
-    global_volume.volume = Volume::Linear(settings.master_volume);
 }
 
 /// `ReactionsFired` is authority-only. It becomes an [`EmitWorldSfx`] here,

@@ -82,6 +82,24 @@ const STALE_AIR_PACE_COST: f32 = 0.5;
 /// How much likelier an accident is in stale air.
 const STALE_AIR_RISK_BONUS: f32 = 0.5;
 
+/// The director pushes a rate here; supplies never inspect director state.
+/// Accumulate weighted seconds so a rate change inside a ten-second stock
+/// tick applies only to the time spent at that rate.
+#[derive(Clone, Debug)]
+struct BackgroundDrain {
+    multiplier: f32,
+    tick: f32,
+}
+
+impl Default for BackgroundDrain {
+    fn default() -> Self {
+        Self {
+            multiplier: 1.0,
+            tick: 0.0,
+        }
+    }
+}
+
 #[derive(Resource, Clone, Debug, Default)]
 pub struct DepartmentSupplies {
     /// Missing means full: a save from before supplies. A fresh career is
@@ -91,6 +109,7 @@ pub struct DepartmentSupplies {
     /// the reason `shift::impatience` gives one.
     session_age: f32,
     tick: f32,
+    background_drain: BackgroundDrain,
     out_for: HashMap<Department, f32>,
     /// How much of each department something hostile has physically covered
     /// (the Blob), 0 to 1. Work slows and accidents rise with it. Session
@@ -105,6 +124,17 @@ pub struct DepartmentSupplies {
 }
 
 impl DepartmentSupplies {
+    /// Sets background consumption only. Physical uses, shortage penalties,
+    /// and delivery refills do not consult this rate. It is session scratch,
+    /// excluded from the saved stock snapshot.
+    pub(crate) fn set_background_drain_multiplier(&mut self, multiplier: f32) {
+        self.background_drain.multiplier = if multiplier.is_finite() {
+            multiplier.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+    }
+
     /// A fresh career's: part stocked, each department at its own level, so
     /// the first asks come soon and not all at once.
     pub fn fresh(rng: &mut impl Rng) -> Self {
@@ -287,10 +317,18 @@ pub(crate) fn run_supplies(
     let dt = time.delta_secs();
     supplies.session_age += dt;
     supplies.tick += dt;
+    let multiplier = supplies.background_drain.multiplier;
+    supplies.background_drain.tick += dt * multiplier;
     if supplies.tick >= TICK_SECONDS {
         let elapsed = std::mem::take(&mut supplies.tick);
+        let background_elapsed = std::mem::take(&mut supplies.background_drain.tick);
         if supplies.session_age >= GRACE_SECONDS {
             let debrief = shift.as_ref().is_some_and(|shift| shift.called);
+            let background_elapsed = if debrief {
+                background_elapsed / DEBRIEF_SLOWDOWN
+            } else {
+                background_elapsed
+            };
             let elapsed = if debrief {
                 elapsed / DEBRIEF_SLOWDOWN
             } else {
@@ -301,7 +339,10 @@ pub(crate) fn run_supplies(
                 // real beds (`botany::FEED_DRAW`), not by the clock.
                 if department != Department::Botany {
                     let level = supplies.level(department);
-                    supplies.set(department, level - elapsed / FULL_TO_EMPTY_SECONDS);
+                    supplies.set(
+                        department,
+                        level - background_elapsed / FULL_TO_EMPTY_SECONDS,
+                    );
                 }
                 if supplies.level(department) > 0.0 {
                     supplies.out_for.remove(&department);
@@ -375,6 +416,7 @@ pub(super) fn register(app: &mut App) {
         .add_systems(
             Update,
             run_supplies
+                .after(crate::arc::director::DirectorDecisions)
                 .run_if(crate::net::is_authority)
                 .run_if(in_state(crate::AppState::Playing))
                 .run_if(crate::session::career_session),
@@ -523,6 +565,30 @@ mod tests {
         assert!((supplies.level(Department::Cargo) - 0.1).abs() < 1e-5);
         assert!((supplies.level(Department::Bridge) - 0.1).abs() < 1e-5);
         assert!((supplies.level(Department::Botany) - 0.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_rate_change_inside_a_stock_tick_only_applies_to_its_own_elapsed_time() {
+        let mut app = app();
+        run_for(&mut app, GRACE_SECONDS as u32);
+        let before = app
+            .world()
+            .resource::<DepartmentSupplies>()
+            .level(Department::Cargo);
+        app.world_mut()
+            .resource_mut::<DepartmentSupplies>()
+            .set_background_drain_multiplier(2.0);
+        run_for(&mut app, 5);
+        app.world_mut()
+            .resource_mut::<DepartmentSupplies>()
+            .set_background_drain_multiplier(0.5);
+        run_for(&mut app, 5);
+        let supplies = app.world().resource::<DepartmentSupplies>();
+        assert!(
+            (before - supplies.level(Department::Cargo) - 12.5 / FULL_TO_EMPTY_SECONDS).abs()
+                < 1e-5
+        );
+        assert_eq!(supplies.level(Department::Botany), 1.0);
     }
 
     #[test]

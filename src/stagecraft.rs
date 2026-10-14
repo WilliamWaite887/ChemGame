@@ -130,6 +130,16 @@ impl Performance {
         self.animation(blood).and(self.kind.first_person())
     }
 
+    /// A gesture only this peer sees, with no cue sent: a hallucinating
+    /// chemist swatting at a phantom (`fx::hallucination`). A real action
+    /// inserted over it simply replaces it.
+    pub(crate) fn local(kind: ActionKind) -> Self {
+        Self {
+            kind,
+            remaining: kind.duration(),
+        }
+    }
+
     /// A clip already playing, for tests that need to assert nothing queues a
     /// second one on top of it.
     #[cfg(test)]
