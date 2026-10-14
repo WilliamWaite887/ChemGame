@@ -579,6 +579,7 @@ pub(crate) fn handle_apply_held(
                     if let Some(message) = ReactionsFired::from_report(target, &report) {
                         fired.write(message);
                     }
+                    crate::containers::note_loader(&mut commands, target, player);
                     if let Ok(transform) = transforms.get(target) {
                         emit_world_sfx(&mut sounds, Sfx::DirectPour, transform.translation);
                         if !impact {

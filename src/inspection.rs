@@ -3,7 +3,9 @@
 #[cfg(test)]
 use crate::containers::HeldBy;
 use crate::{
-    containers::{active_hand_item, ActiveHand, Container, ContainerKind, InventorySlot},
+    containers::{
+        active_hand_item, ActiveHand, Container, ContainerKind, InventorySlot, LoadedBy,
+    },
     interaction::{Interactable, InteractionMode},
     labels::Label,
     player::LocalPlayer,
@@ -38,8 +40,27 @@ impl Plugin for InspectionPlugin {
     }
 }
 
+/// What a chemist who loaded a container remembers putting in it.
+pub fn known_contents(solution: &chem_sim::Solution, db: &crate::chem_data::ChemDb) -> String {
+    solution
+        .iter()
+        .map(|(r, amount)| format!("{} {}", db.reagents.get(r).name, amount.as_f32()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Whether `viewer` put something in this container themselves.
+pub fn loaded_by(loaded: Option<&LoadedBy>, viewer: Option<Entity>) -> bool {
+    viewer.is_some_and(|v| loaded.is_some_and(|l| l.0.contains(&v)))
+}
+
 /// Safe for a hand, shelf or pickup prompt. Instrument readouts do not use this.
-pub fn container_description(container: &Container) -> String {
+/// `known` is the database when the viewer loaded the container themselves, in
+/// which case they are told what is in it.
+pub fn container_description(
+    container: &Container,
+    known: Option<&crate::chem_data::ChemDb>,
+) -> String {
     match container.kind {
         ContainerKind::PhPaper => "Unused".into(),
         ContainerKind::PhPaperStrongAcid
@@ -48,7 +69,10 @@ pub fn container_description(container: &Container) -> String {
         | ContainerKind::PhPaperBase
         | ContainerKind::PhPaperStrongBase => container.kind.label().into(),
         _ if container.solution.is_empty() => "Empty".into(),
-        _ => "Unknown contents".into(),
+        _ => known.map_or_else(
+            || "Unknown contents".into(),
+            |db| known_contents(&container.solution, db),
+        ),
     }
 }
 
@@ -142,6 +166,7 @@ fn chemical_or_document_description(
     label: Option<&Label>,
     container: Option<&Container>,
     report: Option<&crate::analysis_reports::AnalysisReport>,
+    known: Option<&crate::chem_data::ChemDb>,
 ) -> Option<String> {
     if let Some(label) = label {
         return Some(format!("LABEL\n\n{}", label.0));
@@ -153,7 +178,7 @@ fn chemical_or_document_description(
         format!(
             "{}\n\n{}",
             container.kind.label(),
-            container_description(container)
+            container_description(container, known)
         )
     })
 }
@@ -171,6 +196,7 @@ type Items<'w, 's> = Query<
         Option<&'static crate::machines::Overclock>,
         Option<&'static crate::social::SocialParcel>,
         Option<&'static crate::combat::MeleeWeapon>,
+        Option<&'static LoadedBy>,
     ),
 >;
 
@@ -178,6 +204,7 @@ type Items<'w, 's> = Query<
 fn draw(
     mut commands: Commands,
     players: Query<&InteractionMode, With<LocalPlayer>>,
+    local: Query<Entity, With<LocalPlayer>>,
     items: Items,
     catalog: Option<Res<crate::produce::ProduceCatalog>>,
     db: Option<Res<crate::chem_data::ChemDb>>,
@@ -216,9 +243,13 @@ fn draw(
                 overclock,
                 parcel,
                 weapon,
+                loaded,
             )| {
+                let known = db
+                    .as_deref()
+                    .filter(|_| loaded_by(loaded, local.iter().next()));
                 if let Some(description) =
-                    chemical_or_document_description(label, container, report)
+                    chemical_or_document_description(label, container, report, known)
                 {
                     return description;
                 }
@@ -490,9 +521,9 @@ mod tests {
         let _ = c
             .solution
             .add(chem_sim::ReagentId(0), chem_sim::Units::whole(5));
-        assert_eq!(container_description(&c), "Unknown contents");
+        assert_eq!(container_description(&c, None), "Unknown contents");
         c.solution.clear();
-        assert_eq!(container_description(&c), "Empty");
+        assert_eq!(container_description(&c, None), "Empty");
     }
 
     #[test]
@@ -509,19 +540,19 @@ mod tests {
         };
         let label = Label("Definitely drinking water".into());
         assert_eq!(
-            chemical_or_document_description(Some(&label), None, Some(&report)).unwrap(),
+            chemical_or_document_description(Some(&label), None, Some(&report), None).unwrap(),
             "LABEL\n\nDefinitely drinking water"
         );
-        assert!(chemical_or_document_description(None, None, Some(&report))
+        assert!(chemical_or_document_description(None, None, Some(&report), None)
             .unwrap()
             .contains("pH 12.00"));
         assert_eq!(report.ph, 12.0);
         let paper = Container::new(ContainerKind::PhPaperAcid);
         assert_eq!(
-            chemical_or_document_description(Some(&label), Some(&paper), None).unwrap(),
+            chemical_or_document_description(Some(&label), Some(&paper), None, None).unwrap(),
             "LABEL\n\nDefinitely drinking water"
         );
-        assert!(chemical_or_document_description(None, Some(&paper), None)
+        assert!(chemical_or_document_description(None, Some(&paper), None, None)
             .unwrap()
             .contains(ContainerKind::PhPaperAcid.label()));
     }

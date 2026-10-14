@@ -431,6 +431,9 @@ struct ContainerSave {
     solution: SolutionSave,
     #[serde(default)]
     label: Option<String>,
+    /// Accounts that loaded this container and so know what is in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    loaded_by: Vec<AccountId>,
 }
 
 /// Key-based solution data keeps a beaker meaningful if reagent ordering moves
@@ -505,6 +508,7 @@ impl ContainerSave {
                 reagents,
             },
             label: label.map(|label| label.0.clone()),
+            loaded_by: Vec::new(),
         }
     }
 
@@ -690,6 +694,10 @@ fn restore_lobby_players(
 #[derive(Component)]
 struct SavedChargeOwner(AccountId);
 
+/// Loaders read from a save whose accounts have not joined yet.
+#[derive(Component)]
+struct SavedLoaders(Vec<AccountId>);
+
 fn restore_physical_world(
     mut commands: Commands,
     db: Res<ChemDb>,
@@ -700,6 +708,7 @@ fn restore_physical_world(
         &SavedChargeOwner,
         &mut crate::containers::ArmedCharge,
     )>,
+    mut loaders: Query<(Entity, &mut SavedLoaders, &Container)>,
     mut crew: Query<(Entity, &crate::crew::CrewMember, &mut Transform), Without<Machine>>,
     mut machines: Query<(Entity, &mut Machine, &Transform), Without<crate::crew::CrewMember>>,
 ) {
@@ -707,6 +716,19 @@ fn restore_physical_world(
         if let Some((player, _)) = accounts.iter().find(|(_, account)| account.0 == owner.0) {
             charge.owner = player;
             commands.entity(entity).remove::<SavedChargeOwner>();
+        }
+    }
+    for (entity, mut saved, container) in &mut loaders {
+        saved.0.retain(|wanted| {
+            let Some((player, _)) = accounts.iter().find(|(_, account)| account.0 == *wanted)
+            else {
+                return true;
+            };
+            crate::containers::note_loader(&mut commands, entity, player);
+            false
+        });
+        if saved.0.is_empty() || container.solution.is_empty() {
+            commands.entity(entity).remove::<SavedLoaders>();
         }
     }
     pending.crew.retain(|saved| {
@@ -1002,7 +1024,11 @@ fn spawn_item(
                 Visibility::default(),
             ));
         }
-        ItemSave::Container(saved) => {
+        ItemSave::Container(mut saved) => {
+            let loaders = std::mem::take(&mut saved.loaded_by);
+            if !loaders.is_empty() {
+                entity.insert(SavedLoaders(loaders));
+            }
             let (container, label) = saved.into_live(db);
             entity.insert(container);
             if let Some(label) = label {
@@ -1010,9 +1036,13 @@ fn spawn_item(
             }
         }
         ItemSave::EvidenceContainer {
-            container,
+            mut container,
             evidence,
         } => {
+            let loaders = std::mem::take(&mut container.loaded_by);
+            if !loaders.is_empty() {
+                entity.insert(SavedLoaders(loaders));
+            }
             let (container, label) = container.into_live(db);
             entity.insert((container, evidence));
             if let Some(label) = label {
@@ -1106,6 +1136,14 @@ struct SnapshotSource<'w, 's> {
         ),
     >,
     reports: Query<'w, 's, &'static crate::analysis_reports::AnalysisReport>,
+    loaders: Query<
+        'w,
+        's,
+        (
+            Option<&'static crate::containers::LoadedBy>,
+            Option<&'static SavedLoaders>,
+        ),
+    >,
     at_counter: Query<'w, 's, &'static crate::crew::AtCounter>,
     // Beside `items` rather than in it: that tuple is at Bevy's 15-element
     // limit.
@@ -1289,6 +1327,22 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
         else {
             continue;
         };
+        let mut item = item;
+        if let (
+            ItemSave::Container(saved) | ItemSave::EvidenceContainer { container: saved, .. },
+            Ok((loaded, pending)),
+        ) = (&mut item, source.loaders.get(_entity))
+        {
+            saved.loaded_by = loaded
+                .iter()
+                .flat_map(|loaded| &loaded.0)
+                .filter_map(|player| source.players.get(*player).ok())
+                .map(|(_, account, ..)| account.0)
+                .chain(pending.iter().flat_map(|pending| pending.0.iter().copied()))
+                .collect();
+            saved.loaded_by.sort();
+            saved.loaded_by.dedup();
+        }
         let item = if let Ok((armed, pending_owner)) = source.charges.get(_entity) {
             ItemSave::ArmedCharge {
                 item: Box::new(item),
@@ -2337,6 +2391,60 @@ mod tests {
     }
 
     #[test]
+    fn a_chemist_still_knows_what_they_loaded_after_a_reload() {
+        let account = AccountId::from_bytes([9; 16]);
+        let chemist = |world: &mut World| {
+            world
+                .spawn((
+                    PlayerAccount(account),
+                    Chemist {
+                        client: ClientId::Server,
+                    },
+                    Transform::default(),
+                    Look::default(),
+                ))
+                .id()
+        };
+        let mut world = World::new();
+        let chem = db();
+        let mut beaker = Container::new(ContainerKind::Beaker);
+        let _ = beaker.solution.add(chem.reagent("water"), Units::whole(5));
+        world.insert_resource(chem);
+        world.insert_resource(PendingWorldState::default());
+        world.insert_resource(CachedWorldState::default());
+        let holder = chemist(&mut world);
+        world.spawn((
+            beaker,
+            Transform::default(),
+            InventorySlot {
+                owner: holder,
+                slot: CarrySlot::Hand(Hand::Left),
+            },
+            HeldBy(holder),
+            crate::containers::LoadedBy(vec![holder]),
+        ));
+        world.run_system_once(capture_world_cache).unwrap();
+        let saved = world.resource::<CachedWorldState>().0.clone().unwrap();
+        let restored: WorldSave = ron::from_str(&ron::to_string(&saved).unwrap()).unwrap();
+
+        let mut reloaded = World::new();
+        reloaded.insert_resource(db());
+        reloaded.insert_resource(PendingWorldState {
+            players: restored.players.into(),
+            ..default()
+        });
+        let new_holder = chemist(&mut reloaded);
+        reloaded.run_system_once(restore_lobby_players).unwrap();
+        reloaded.run_system_once(restore_physical_world).unwrap();
+        let loaders: Vec<_> = reloaded
+            .query::<&crate::containers::LoadedBy>()
+            .iter(&reloaded)
+            .map(|loaded| loaded.0.clone())
+            .collect();
+        assert_eq!(loaders, vec![vec![new_holder]]);
+    }
+
+    #[test]
     fn a_melee_weapon_survives_save_and_restore() {
         let saved = vec![PlacedItemSave {
             transform: TransformSave::from_transform(&Transform::default()),
@@ -2673,6 +2781,7 @@ mod tests {
                     reagents: Vec::new(),
                 },
                 label: None,
+                loaded_by: Vec::new(),
             }),
         };
         assert_eq!(
@@ -2767,6 +2876,7 @@ mod tests {
                         reagents: Vec::new(),
                     },
                     label: None,
+                    loaded_by: Vec::new(),
                 }),
             }],
         };

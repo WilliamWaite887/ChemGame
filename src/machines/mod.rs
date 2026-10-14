@@ -56,6 +56,7 @@ impl Plugin for MachinePlugin {
         app.add_mapped_client_message::<DispenseRequested>(Channel::Ordered)
             .add_mapped_client_message::<AdjustPhRequested>(Channel::Ordered)
             .add_mapped_client_message::<EjectRequested>(Channel::Ordered)
+            .add_mapped_client_message::<LoadRequested>(Channel::Ordered)
             .add_mapped_client_message::<EmptyRequested>(Channel::Ordered)
             .add_mapped_client_message::<TakeRequested>(Channel::Ordered)
             .add_mapped_client_message::<BufferTransferRequested>(Channel::Ordered)
@@ -84,7 +85,7 @@ impl Plugin for MachinePlugin {
                         handle_analyze,
                         handle_purify,
                         handle_grind,
-                        handle_eject,
+                        (handle_eject, handle_load).chain(),
                         handle_take,
                         handle_empty,
                         handle_thermostat_controls,
@@ -585,6 +586,17 @@ pub struct EjectRequested {
     #[entities]
     pub machine: Entity,
     pub slot: MachineSlot,
+}
+
+/// Put the vessel in one of the chemist's hands or pack cells into a machine
+/// tray from inside the open panel. A tray that is already full swaps: its
+/// vessel takes the place the new one came from. Nothing to close or re-aim.
+#[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
+pub struct LoadRequested {
+    #[entities]
+    pub machine: Entity,
+    pub slot: MachineSlot,
+    pub from: CarrySlot,
 }
 
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
@@ -1648,6 +1660,7 @@ pub(crate) fn authorized_machine_actor(
 }
 
 fn handle_dispense(
+    mut commands: Commands,
     db: Res<ChemDb>,
     knowledge: Res<Knowledge>,
     mut requests: MessageReader<FromClient<DispenseRequested>>,
@@ -1663,18 +1676,16 @@ fn handle_dispense(
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     for request in requests.read() {
-        if authorized_machine_actor(
+        let Some(actor) = authorized_machine_actor(
             request.client_id,
             machine_states.get(request.machine).ok(),
             &[MachineKind::ChemMaster5000],
             &chemists,
             &bodies,
             &bloodstreams,
-        )
-        .is_none()
-        {
+        ) else {
             continue;
-        }
+        };
         // The panel only ever offers unlocked reagents as live buttons, but
         // a request is trusted input from the network — refusing a locked
         // one here is what actually enforces the lock rather than merely
@@ -1720,6 +1731,7 @@ fn handle_dispense(
             fired.write(message);
         }
         if overflow != amount.0 {
+            crate::containers::note_loader(&mut commands, target, actor);
             if let Ok(transform) = transforms.get(request.machine) {
                 emit_world_sfx(&mut sounds, Sfx::DispensePour, transform.translation);
             }
@@ -1827,17 +1839,17 @@ fn handle_agitate(
         let Ok((machine, active)) = machines.get(request.machine) else {
             continue;
         };
-        if authorized_machine_actor(
+        let Some(actor) = authorized_machine_actor(
             request.client_id,
             Some(machine),
             &[MachineKind::MixingChamber],
             &chemists,
             &bodies,
             &bloodstreams,
-        )
-        .is_none()
-            || active.is_some()
-        {
+        ) else {
+            continue;
+        };
+        if active.is_some() {
             continue;
         }
 
@@ -1947,6 +1959,7 @@ fn handle_agitate(
         destination_container.solution.temperature = combined_temperature;
         source_container.set_changed();
         destination_container.set_changed();
+        crate::containers::note_loader(&mut commands, destination, actor);
 
         let expected_secs =
             expected_agitation_secs(&destination_container.solution, &activation, &db);
@@ -2079,6 +2092,7 @@ fn handle_combine_hands(
                     let volume = drawn.total_volume();
                     let _ = drawn.transfer_to(solution, volume);
                 });
+                crate::containers::note_loader(&mut commands, needle, player);
             }
             continue;
         }
@@ -2137,6 +2151,7 @@ fn handle_combine_hands(
                     fired.write(message);
                 }
             }
+            crate::containers::note_loader(&mut commands, other, player);
             continue;
         }
         let source_volume = source_container.solution.total_volume();
@@ -2164,6 +2179,7 @@ fn handle_combine_hands(
         destination_container.solution.temperature = combined_temperature;
         source_container.set_changed();
         destination_container.set_changed();
+        crate::containers::note_loader(&mut commands, other, player);
 
         let expected_secs =
             expected_agitation_secs(&destination_container.solution, &activation, &db);
@@ -2186,6 +2202,7 @@ fn handle_combine_hands(
 }
 
 fn handle_buffer_transfer(
+    mut commands: Commands,
     mut prepared: Option<ResMut<crate::security_case::preparation::PreparedBatches>>,
     db: Res<ChemDb>,
     mut requests: MessageReader<FromClient<BufferTransferRequested>>,
@@ -2193,8 +2210,11 @@ fn handle_buffer_transfer(
     mut buffers: Query<&mut Buffer>,
     machine_states: Query<&Machine>,
     chemists: Query<(Entity, &Chemist)>,
-    bodies: Query<&crate::body::Body>,
-    bloodstreams: Query<&crate::body::Bloodstream>,
+    // One parameter: Bevy caps a system at sixteen.
+    (bodies, bloodstreams): (
+        Query<&crate::body::Body>,
+        Query<&crate::body::Bloodstream>,
+    ),
     transforms: Query<&Transform>,
     active: Query<(), With<AgitationRun>>,
     slotted: Query<(Entity, &InSlot)>,
@@ -2271,6 +2291,7 @@ fn handle_buffer_transfer(
             if moved == overflow {
                 continue;
             }
+            crate::containers::note_loader(&mut commands, to, actor);
             if let Some(prepared) = prepared.as_mut() {
                 prepared.transfer(
                     from,
@@ -2365,6 +2386,9 @@ fn handle_buffer_transfer(
             BufferDirection::ToOtherBeaker => false,
         };
         if moved_any {
+            if request.direction == BufferDirection::ToContainer {
+                crate::containers::note_loader(&mut commands, target, actor);
+            }
             if let Some(observations) = observations.as_mut() {
                 let amount = Units::from_raw(
                     (volume_before - container.solution.volume_of(request.reagent))
@@ -2704,6 +2728,127 @@ fn handle_eject(
             item.insert(HeldBy(player));
         }
         emit_world_sfx(&mut sounds, Sfx::Eject, transform.translation);
+    }
+}
+
+/// Loads the vessel in `from` into a tray of the machine the chemist has open,
+/// swapping with whatever already sits there.
+///
+/// Mirrors the load branch of [`handle_machine_interact`], but sourced from any
+/// carry slot rather than only the active hand, and gated like an eject: the
+/// machine must be claimed by the sender. Only vessels go in a tray.
+#[allow(clippy::too_many_arguments)]
+fn handle_load(
+    mut commands: Commands,
+    mut requests: MessageReader<FromClient<LoadRequested>>,
+    machines: Query<(
+        &Machine,
+        &Transform,
+        Option<&ContainerSlot>,
+        Option<&ContainerSlotB>,
+        Option<&ContainerSlotC>,
+    )>,
+    active: Query<(), With<AgitationRun>>,
+    chemists: Query<(Entity, &Chemist)>,
+    slotted: Query<(Entity, &InSlot)>,
+    slotted_b: Query<(Entity, &InSlotB)>,
+    slotted_c: Query<(Entity, &InSlotC)>,
+    inventory: Query<(Entity, &InventorySlot)>,
+    vessels: Query<&Container>,
+    bodies: Query<&crate::body::Body>,
+    bloodstreams: Query<&crate::body::Bloodstream>,
+    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
+) {
+    // Deferred commands are invisible to the queries above, so a second request
+    // in the same frame must not reuse a tray or a carry cell already spoken for.
+    let mut touched_trays = HashSet::new();
+    let mut touched_cells = HashSet::new();
+    for request in requests.read() {
+        if active.contains(request.machine) || !request.from.is_valid() {
+            continue;
+        }
+        let Ok((machine, transform, slot_a, slot_b, slot_c)) = machines.get(request.machine)
+        else {
+            continue;
+        };
+        let Some(player) = authorized_machine_actor(
+            request.client_id,
+            Some(machine),
+            &[
+                MachineKind::ChemMaster5000,
+                MachineKind::MixingChamber,
+                MachineKind::Grinder,
+                MachineKind::Analyzer,
+                MachineKind::DeliveryWindow,
+                MachineKind::ReactionChamber,
+            ],
+            &chemists,
+            &bodies,
+            &bloodstreams,
+        ) else {
+            continue;
+        };
+        let (offset, occupant) = match request.slot {
+            MachineSlot::A => (
+                slot_a.map(|s| s.offset),
+                slotted_container(request.machine, &slotted),
+            ),
+            MachineSlot::B => (
+                slot_b.map(|s| s.offset),
+                slotted_container_b(request.machine, &slotted_b),
+            ),
+            MachineSlot::C => (
+                slot_c.map(|s| s.offset),
+                slotted_container_c(request.machine, &slotted_c),
+            ),
+        };
+        let Some(offset) = offset else {
+            continue;
+        };
+        let Some(item) = inventory.iter().find_map(|(item, entry)| {
+            (entry.owner == player && entry.slot == request.from).then_some(item)
+        }) else {
+            continue;
+        };
+        if vessels.get(item).is_err()
+            || !touched_trays.insert((request.machine, request.slot))
+            || !touched_cells.insert((player, request.from))
+        {
+            continue;
+        }
+
+        // The old occupant takes the cell the new vessel is leaving.
+        if let Some(old) = occupant {
+            let mut old = commands.entity(old);
+            match request.slot {
+                MachineSlot::A => old.remove::<InSlot>(),
+                MachineSlot::B => old.remove::<InSlotB>(),
+                MachineSlot::C => old.remove::<InSlotC>(),
+            };
+            old.insert(InventorySlot {
+                owner: player,
+                slot: request.from,
+            });
+            if request.from.is_hand() {
+                old.insert(HeldBy(player));
+            }
+        }
+        let mut loading = commands.entity(item);
+        loading
+            .remove::<HeldBy>()
+            .remove::<InventorySlot>()
+            .remove::<ChildOf>()
+            .insert(Transform::from_translation(transform.translation + offset));
+        match request.slot {
+            MachineSlot::A => loading.insert(InSlot(request.machine)),
+            MachineSlot::B => loading.insert(InSlotB(request.machine)),
+            MachineSlot::C => loading.insert(InSlotC(request.machine)),
+        };
+        emit_world_sfx(
+            &mut sounds,
+            Sfx::BeakerPlace,
+            transform.translation + offset,
+        );
     }
 }
 
@@ -3217,6 +3362,7 @@ pub(crate) mod tests {
             .add_message::<FromClient<PackageRequested>>()
             .add_message::<FromClient<PurifyRequested>>()
             .add_message::<FromClient<EjectRequested>>()
+            .add_message::<FromClient<LoadRequested>>()
             .add_message::<FromClient<EmptyRequested>>()
             .add_message::<FromClient<TakeRequested>>()
             .add_message::<FromClient<ApplyHeldRequested>>()
@@ -3239,7 +3385,7 @@ pub(crate) mod tests {
                     handle_package,
                     handle_purify,
                     handle_grind,
-                    handle_eject,
+                    (handle_eject, handle_load).chain(),
                     handle_take,
                     handle_empty,
                     handle_thermostat_controls,
@@ -4861,6 +5007,63 @@ pub(crate) mod tests {
             app.world().get::<InSlot>(beaker_a).is_some(),
             "slot A's beaker is untouched by ejecting slot B"
         );
+    }
+
+    #[test]
+    fn loading_from_the_pack_swaps_with_the_tray_and_unclaimed_machines_refuse() {
+        let mut app = test_app();
+        let (client, chemist) = chemist(&mut app);
+        let machine = app
+            .world_mut()
+            .spawn((
+                Machine::new(MachineKind::ChemMaster5000),
+                Transform::default(),
+                ContainerSlot { offset: Vec3::Y },
+            ))
+            .id();
+        let loaded = app
+            .world_mut()
+            .spawn((Container::new(ContainerKind::Beaker), InSlot(machine)))
+            .id();
+        let packed = app
+            .world_mut()
+            .spawn((
+                Container::new(ContainerKind::Beaker),
+                InventorySlot {
+                    owner: chemist,
+                    slot: CarrySlot::Pack(2),
+                },
+            ))
+            .id();
+        let load = |app: &mut App| {
+            app.world_mut().write_message(FromClient {
+                client_id: client,
+                message: LoadRequested {
+                    machine,
+                    slot: MachineSlot::A,
+                    from: CarrySlot::Pack(2),
+                },
+            });
+            app.update();
+        };
+
+        load(&mut app);
+        assert!(
+            app.world().get::<InSlot>(packed).is_none(),
+            "the panel is not open, so the machine is not the sender's to load"
+        );
+
+        press_e(&mut app, client, machine);
+        load(&mut app);
+        assert!(app.world().get::<InSlot>(packed).is_some());
+        assert!(app.world().get::<InventorySlot>(packed).is_none());
+        assert!(app.world().get::<InSlot>(loaded).is_none());
+        assert_eq!(
+            app.world().get::<InventorySlot>(loaded).map(|s| s.slot),
+            Some(CarrySlot::Pack(2)),
+            "the displaced vessel takes the cell the new one left"
+        );
+        assert!(app.world().get::<HeldBy>(loaded).is_none());
     }
 
     #[test]

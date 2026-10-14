@@ -644,7 +644,8 @@ pub(super) fn animate_bookmarks(
         // invisible ghost still swallowed presses meant for the panel beneath.
         //
         // That is what made "Next page" sometimes close the book: the pager row
-        // sits under a card grid whose height depends on how many cards the page
+        // sat (it is now pinned above it) under a card grid whose height
+        // depended on how many cards the page
         // holds, so on a short page — the last one, or a filter matching only a
         // few methods — the buttons ride up under the landed ghost, and the
         // click reached the Manual tab and toggled the book shut instead of

@@ -898,6 +898,7 @@ fn register_replication(app: &mut App) {
         .replicate::<Container>()
         .replicate::<ArmedCharge>()
         .replicate::<HeldBy>()
+        .replicate::<crate::containers::LoadedBy>()
         .replicate::<InventorySlot>()
         // Which hand a chemist is working with: the other chemist sees it,
         // and it decides what their own E and Q act on.

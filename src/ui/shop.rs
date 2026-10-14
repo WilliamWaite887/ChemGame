@@ -173,8 +173,10 @@ pub(super) fn draw(
         .spawn((
             Node {
                 width: percent(100),
-                max_height: vh(43),
-                min_height: px(100),
+                // Fixed, not capped: a short department's catalogue would
+                // otherwise shrink the board, re-centre it, and move the tabs
+                // out from under the pointer mid-sweep.
+                height: vh(43),
                 flex_direction: FlexDirection::Column,
                 row_gap: px(10),
                 padding: UiRect::right(px(5)),

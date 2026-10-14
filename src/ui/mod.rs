@@ -31,7 +31,8 @@ use crate::machines::{
     slotted_container, slotted_container_b, slotted_container_c, stored_in, AdjustPhRequested,
     AgitateDirection, AgitateRequested, AgitationRun, AnalyzeRequested, Buffer, BufferDirection,
     BufferTransferRequested, DispenseAmount, DispenseRequested, EjectRequested, EmptyRequested,
-    GrindRequested, Hopper, HplcReport, Machine, MachineKind, MachineSlot, PackageRequested,
+    GrindRequested, Hopper, HplcReport, LoadRequested, Machine, MachineKind, MachineSlot,
+    PackageRequested,
     PurifyRequested, SetHeaterPower, SetTargetTemperature, TakeRequested, Thermostat,
     LOCKER_CAPACITY, TEMPERATURE_MAX, TEMPERATURE_MIN,
 };
@@ -292,6 +293,7 @@ impl Plugin for UiPlugin {
                 sync_thermostat_slider,
                 (
                     animate_beaker_previews,
+                    update_beaker_tips,
                     mixing::update_live_readouts,
                     update_reward_bars,
                 ),
@@ -404,6 +406,9 @@ enum PanelAction {
     /// Which physical vessel to act on: mixers expose A/B and delivery
     /// windows expose all three tray positions.
     Eject(MachineSlot),
+    /// Load (or swap in) whichever hand/pack slot is picked up in the panel's
+    /// carried footer.
+    LoadSlot(MachineSlot),
     /// Take one named item out of the open locker. Carries the item because a
     /// locker holds many, unlike every slot in the lab, which holds one.
     Take(Entity),
@@ -1590,6 +1595,9 @@ struct StorageView<'w, 's> {
     /// already do for the locker.
     carried: Query<'w, 's, (Entity, &'static InventorySlot)>,
     local: Query<'w, 's, Entity, With<LocalPlayer>>,
+    /// Beakers the local chemist filled, whose contents they remember.
+    loaded: Query<'w, 's, &'static crate::containers::LoadedBy>,
+    db: Res<'w, ChemDb>,
 }
 
 /// What the standing board reads on top of [`Shift`] itself.
@@ -1906,6 +1914,10 @@ struct StoredItem {
     /// What is in it, for glassware. Empty for anything that is not a
     /// container, which is most of what a locker will eventually hold.
     detail: String,
+    /// What a carried slot draws for it.
+    icon: ItemIcon,
+    /// Colour and level of whatever is in it, for that icon.
+    liquid: Option<Liquid>,
 }
 
 /// Reads a locker's contents into the lines its panel draws.
@@ -1949,10 +1961,19 @@ fn describe_item(item: Entity, view: &StorageView, containers: &SlotContents) ->
         if entry.is_some_and(|(_, label)| label.is_some()) {
             String::new()
         } else {
-            crate::inspection::container_description(container)
+            let known = crate::inspection::loaded_by(view.loaded.get(item).ok(), view.local.iter().next())
+                .then_some(&*view.db);
+            crate::inspection::container_description(container, known)
         }
     });
-    StoredItem { item, name, detail }
+    let liquid = container.and_then(|container| Liquid::of(container, &view.db));
+    StoredItem {
+        item,
+        name,
+        detail,
+        icon: ItemIcon::of(container),
+        liquid,
+    }
 }
 
 /// What the local chemist is carrying, in `all_carry_slots` order.
@@ -2109,6 +2130,8 @@ fn sync_panel(
         InteractionMode::ReadingBook(_) if views.book.tab == BookTab::Backpack => {
             carried_items(&storage, &containers)
         }
+        // The machine panel's footer shows the same hands and pack.
+        InteractionMode::UsingMachine(_) => carried_items(&storage, &containers),
         _ => Vec::new(),
     };
 
@@ -2388,8 +2411,8 @@ fn sync_panel(
                     max_width: percent(96),
                     // A cap, not a fixed height, so a short panel like the
                     // Reaction Chamber's stays a short box rather than a
-                    // full-screen column of empty background. The rail centres
-                    // itself against whatever height the machine card takes.
+                    // full-screen column of empty background. The rail has a
+                    // fixed height of its own, so its tabs never resize the pair.
                     max_height: percent(90),
                     align_items: AlignItems::Stretch,
                     column_gap: px(12),
@@ -2651,6 +2674,18 @@ fn sync_panel(
                                         }
                                     }
                                 });
+                            carried_footer(
+                                panel,
+                                &views.icons,
+                                machine.kind,
+                                views.book.held_slot,
+                                &carried,
+                                [
+                                    loaded_entity.is_some(),
+                                    loaded_entity_b.is_some(),
+                                    loaded_entity_c.is_some(),
+                                ],
+                            );
                         });
 
                     if rail {
@@ -7290,9 +7325,101 @@ fn backpack_body(
                 ))
                 .with_children(|grid| {
                     for slot in slots {
-                        carry_slot_cell(grid, *slot, item_in(*slot), held);
+                        carry_slot_cell(grid, icons, *slot, item_in(*slot), held, 150.0);
                     }
                 });
+            }
+        });
+}
+
+/// Hands and pack along the bottom of a machine panel, so a vessel can be
+/// swapped between them and loaded into a tray without closing the machine.
+///
+/// Click a cell to pick it up, then click a cell to swap with it or a "Load"
+/// button to put it in that tray - the same two-click model as the backpack
+/// screen, and the load buttons only appear once something is picked up.
+fn carried_footer(
+    panel: &mut ChildSpawnerCommands,
+    icons: &BookIconAssets,
+    kind: MachineKind,
+    held: Option<CarrySlot>,
+    carried: &[(CarrySlot, StoredItem)],
+    occupied: [bool; 3],
+) {
+    let trays = match kind {
+        MachineKind::MixingChamber => 2,
+        MachineKind::DeliveryWindow => 3,
+        MachineKind::ChemMaster5000
+        | MachineKind::Grinder
+        | MachineKind::Analyzer
+        | MachineKind::ReactionChamber => 1,
+        MachineKind::StandingBoard | MachineKind::Locker => return,
+    };
+    let item_in = |slot: CarrySlot| {
+        carried
+            .iter()
+            .find(|(carried_slot, _)| *carried_slot == slot)
+            .map(|(_, item)| item)
+    };
+    panel.spawn(accent_rule(machine_accent(kind)));
+    // No heading or how-to line: the cells explain themselves on hover, and
+    // the load buttons only exist once there is something picked up to load.
+    if held.is_some() {
+        panel
+            .spawn(Node {
+                width: percent(100),
+                align_items: AlignItems::Center,
+                column_gap: px(8),
+                flex_wrap: FlexWrap::Wrap,
+                ..default()
+            })
+            .with_children(|row| {
+                for (index, slot) in [MachineSlot::A, MachineSlot::B, MachineSlot::C]
+                    .into_iter()
+                    .take(trays)
+                    .enumerate()
+                {
+                    let verb = if occupied[index] {
+                        "Swap into"
+                    } else {
+                        "Load into"
+                    };
+                    let target = if trays == 1 {
+                        "machine".to_string()
+                    } else {
+                        format!("tray {}", ["A", "B", "C"][index])
+                    };
+                    row.spawn(styled_button(
+                        format!("{verb} {target}"),
+                        PanelAction::LoadSlot(slot),
+                        ButtonTone::Primary,
+                    ));
+                }
+            });
+    }
+    panel
+        .spawn(Node {
+            width: percent(100),
+            flex_wrap: FlexWrap::Wrap,
+            column_gap: px(6),
+            row_gap: px(6),
+            ..default()
+        })
+        .with_children(|grid| {
+            for slot in crate::containers::all_carry_slots() {
+                // Hands, then a rule, then the pack: the pair on the left is
+                // the pair in the hotbar.
+                if slot == CarrySlot::Pack(0) {
+                    grid.spawn((
+                        Node {
+                            width: px(1),
+                            margin: UiRect::horizontal(px(4)),
+                            ..default()
+                        },
+                        BackgroundColor(HOTBAR_EDGE),
+                    ));
+                }
+                carry_slot_cell(grid, icons, slot, item_in(slot), held, 108.0);
             }
         });
 }
@@ -7300,81 +7427,131 @@ fn backpack_body(
 /// One slot of the backpack screen.
 fn carry_slot_cell(
     grid: &mut ChildSpawnerCommands,
+    icons: &BookIconAssets,
     slot: CarrySlot,
     item: Option<&StoredItem>,
     held: Option<CarrySlot>,
+    width: f32,
 ) {
     let name = match slot {
         CarrySlot::Hand(hand) => hand.label().to_string(),
         CarrySlot::Pack(index) => format!("Pack {}", index + 1),
     };
-    let explanation = match (item, held) {
-        (_, Some(from)) if from == slot => "Click again to put this back down.",
-        (Some(_), Some(_)) => "Swap these two.",
-        (None, Some(_)) => "Move it here.",
-        (Some(_), None) => "Pick this up.",
-        (None, None) => "Empty.",
-    };
+    // The bubble says what is in a vessel - the cell has no room for it - and
+    // nothing else: no how-to lines, and no bubble at all over anything whose
+    // contents are not known.
+    let contents = item
+        .filter(|item| !item.detail.is_empty())
+        .map(|item| format!("{}: {}", item.name, item.detail));
     let mut entity = grid.spawn(icon_control(
         PanelAction::CarrySlotClicked(slot, item.is_some()),
         name.clone(),
-        explanation,
-        150.0,
-        78.0,
+        contents.clone().unwrap_or_default(),
+        width,
+        92.0,
     ));
+    if contents.is_none() {
+        entity.remove::<TooltipSource>();
+    }
     // `icon_control` lays its children out in a row, which suits the filter
-    // tabs it was written for — an icon beside a count. A slot has two or
-    // three lines of text and has to stack them, left-aligned, or they run
-    // together into "Left handEmpty".
+    // tabs it was written for — an icon beside a count. A slot stacks a
+    // caption, the item's icon and its name, or they run together into
+    // "Left handEmpty".
     //
     // Overridden with a second `insert` rather than a `Node` in the spawn
     // tuple: two of the same component in one bundle is a **runtime panic**
     // (`Bundle … has duplicate components`), which compiles and tests clean
     // and only fires when the cell is actually drawn.
     entity.insert(Node {
-        width: px(150),
-        min_height: px(78),
-        padding: UiRect::all(px(8)),
+        width: px(width),
+        min_height: px(92),
+        padding: UiRect::all(px(6)),
         flex_direction: FlexDirection::Column,
-        justify_content: JustifyContent::Center,
-        align_items: AlignItems::Start,
-        row_gap: px(3),
+        justify_content: JustifyContent::SpaceBetween,
+        align_items: AlignItems::Center,
+        row_gap: px(2),
         border: UiRect::all(px(1)),
         border_radius: BorderRadius::all(px(6)),
         overflow: Overflow::clip(),
         ..default()
     });
-    entity.with_children(|cell| {
-        cell.spawn(label(name, 11.0, TEXT_DIM));
-        match item {
-            Some(item) => {
-                cell.spawn((
-                    label(item.name.clone(), 13.0, TEXT),
-                    // The cell is a fixed width and an item name is not - let
-                    // it clip rather than push the cell wider than its row.
-                    TextLayout {
-                        linebreak: LineBreak::NoWrap,
-                        ..default()
-                    },
-                ));
-                if !item.detail.is_empty() {
-                    cell.spawn((
-                        label(item.detail.clone(), 11.0, TEXT_DIM),
-                        TextLayout {
-                            linebreak: LineBreak::NoWrap,
-                            ..default()
-                        },
-                    ));
-                }
-            }
-            None => {
-                cell.spawn(label("Empty", 12.0, TEXT_DIM));
-            }
-        }
-    });
-    if held == Some(slot) {
-        entity.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
+    // Filled slots stand forward on the ordinary button face; empty ones sink
+    // to the darker utility face, so the row reads as "what I have" at a glance
+    // instead of six identical grey boxes.
+    let selected = held == Some(slot);
+    let tone = if item.is_some() {
+        ButtonTone::Choice
+    } else {
+        ButtonTone::Utility
+    };
+    let (face, edge) = button_colors(tone, Interaction::None, selected);
+    entity.insert((tone, BackgroundColor(face), BorderColor::all(edge)));
+    if selected {
+        entity.insert((
+            Selected,
+            BoxShadow(vec![ShadowStyle {
+                color: BUTTON_ACTIVE_BORDER.with_alpha(0.35),
+                x_offset: px(0),
+                y_offset: px(0),
+                spread_radius: px(0),
+                blur_radius: px(12),
+            }]),
+        ));
     }
+    let caption = match slot {
+        CarrySlot::Hand(_) => HAND_ACCENT.mix(&TEXT_DIM, 0.35),
+        CarrySlot::Pack(_) => TEXT_DIM,
+    };
+    // About 7px a character at 12pt, inside the padding and border.
+    let name_chars = ((width - 14.0) / 7.2) as usize;
+    entity.with_children(|cell| {
+        cell.spawn((
+            label(name, 11.0, caption),
+            Node {
+                align_self: AlignSelf::Start,
+                ..default()
+            },
+        ));
+        // Kept at full height when empty, so every name sits on one line.
+        cell.spawn(Node {
+            width: percent(100),
+            height: px(SLOT_ICON_ROW),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::End,
+            ..default()
+        })
+        .with_children(|icon| match item.map(|item| (item.icon, item.liquid)) {
+            Some((ItemIcon::Glass, liquid)) => {
+                icon.spawn(slot_glass()).with_children(|glass| {
+                    glass.spawn(slot_fill(liquid));
+                });
+            }
+            Some((ItemIcon::Glyph(glyph), liquid)) => {
+                icon.spawn(icon_image(
+                    icons,
+                    glyph,
+                    SLOT_GLYPH_SIZE,
+                    glyph_tint(liquid),
+                ));
+            }
+            None => {}
+        });
+        // The label if it has one, else what the thing is; the contents line
+        // lives in the hover bubble.
+        let (text, color) = match item {
+            // Only a written label is quoted (`describe_item`).
+            Some(item) if item.name.starts_with('"') => (item.name.clone(), LABEL_INK),
+            Some(item) => (item.name.clone(), TEXT),
+            None => ("Empty".to_string(), TEXT_DIM.with_alpha(0.6)),
+        };
+        cell.spawn((
+            label(clip_chars(text, name_chars), 12.0, color),
+            TextLayout {
+                justify: Justify::Center,
+                linebreak: LineBreak::NoWrap,
+            },
+        ));
+    });
 }
 
 /// The browse screen: category navigation stays fixed at the left while the
@@ -7424,152 +7601,202 @@ fn book_entries(
     let (page, page_count, first, last) = book_page_window(visible.len(), view.page);
 
     columns
-        .spawn((
-            Node {
-                flex_grow: 1.0,
-                flex_direction: FlexDirection::Column,
-                row_gap: px(8),
-                max_height: vh(69),
-                overflow: Overflow::scroll_y(),
-                ..default()
-            },
-            ScrollPosition::default(),
-            ScrollPane,
-        ))
-        .with_children(|pane| {
-            pane.spawn(row()).with_children(|heading_row| {
-                heading_row
-                    .spawn(icon_badge(title, blurb, 36.0))
-                    .with_children(|badge| {
-                        badge.spawn(icon_image(
-                            icons,
-                            view.category.icon(),
-                            23.0,
-                            view.category.color(),
-                        ));
-                    });
-                heading_row.spawn(label(title, 20.0, view.category.color()));
-            });
-            pane.spawn(accent_rule(view.category.color()));
-            pane.spawn(label(blurb, 14.0, TEXT_DIM));
-
-            if let Some((state, reaction)) = progress.recommendation(db, knowledge) {
-                let guidance = match state {
-                    RecipeState::Ready => "all inputs are obtainable now",
-                    RecipeState::Frontier => "one precursor discovery away",
-                    _ => unreachable!("recommendations only use actionable states"),
-                };
-                pane.spawn((
-                    Node {
-                        width: percent(100),
-                        padding: UiRect::axes(px(10), px(7)),
-                        align_items: AlignItems::Center,
-                        column_gap: px(8),
-                        border: UiRect::left(px(3)),
-                        border_radius: BorderRadius::all(px(5)),
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgba(0.11, 0.20, 0.27, 0.88)),
-                    BorderColor::from(state.color()),
-                ))
-                .with_children(|next| {
-                    next.spawn(icon_image(icons, state.icon(), 24.0, state.color()));
-                    next.spawn(label("NEXT EXPERIMENT", 13.0, state.color()));
-                    next.spawn(label(product_name(db, reaction.id), 15.0, TEXT));
-                    next.spawn(label(guidance, 12.0, TEXT_DIM));
-                });
-            }
-
-            pane.spawn(row()).with_children(|filters| {
-                for (index, filter) in BookFilter::ALL.into_iter().enumerate() {
-                    let count = match filter {
-                        BookFilter::All => recorded + ready + frontier + locked,
-                        BookFilter::Recorded => recorded,
-                        BookFilter::Ready => ready,
-                        BookFilter::Frontier => frontier,
-                        BookFilter::Locked => locked,
-                    };
-                    let mut entity = filters.spawn(icon_control(
-                        PanelAction::ShowBookFilter(filter),
-                        filter.label(),
-                        filter.explanation(),
-                        62.0,
-                        62.0,
-                    ));
-                    entity.insert(crate::menu::NavigationTab(1, index));
-                    entity.with_children(|control| {
-                        control.spawn(icon_image(
-                            icons,
-                            filter.icon(),
-                            22.0,
+        .spawn(Node {
+            flex_grow: 1.0,
+            min_width: px(0),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(8),
+            ..default()
+        })
+        .with_children(|entries| {
+            // Filters and pager sit above the scroll pane, not in it: under a
+            // category's blurb and a page of cards they rode up and down with
+            // the content, so clicking through them meant re-aiming each time.
+            entries
+                .spawn(Node {
+                    width: percent(100),
+                    flex_wrap: FlexWrap::Wrap,
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    row_gap: px(6),
+                    flex_shrink: 0.0,
+                    ..default()
+                })
+                .with_children(|toolbar| {
+                    toolbar.spawn(row()).with_children(|filters| {
+                        for (index, filter) in BookFilter::ALL.into_iter().enumerate() {
+                            let count = match filter {
+                                BookFilter::All => recorded + ready + frontier + locked,
+                                BookFilter::Recorded => recorded,
+                                BookFilter::Ready => ready,
+                                BookFilter::Frontier => frontier,
+                                BookFilter::Locked => locked,
+                            };
+                            let mut entity = filters.spawn(icon_control(
+                                PanelAction::ShowBookFilter(filter),
+                                filter.label(),
+                                filter.explanation(),
+                                62.0,
+                                62.0,
+                            ));
+                            entity.insert(crate::menu::NavigationTab(1, index));
+                            entity.with_children(|control| {
+                                control.spawn(icon_image(
+                                    icons,
+                                    filter.icon(),
+                                    22.0,
+                                    if filter == view.filter {
+                                        filter_color(filter)
+                                    } else {
+                                        TEXT_DIM
+                                    },
+                                ));
+                                control.spawn(label(count.to_string(), 12.0, TEXT));
+                            });
                             if filter == view.filter {
-                                filter_color(filter)
-                            } else {
-                                TEXT_DIM
+                                entity.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
+                            }
+                        }
+                    });
+
+                    // Both buttons always, disabled at the ends, and the label
+                    // a fixed width, so nothing slides sideways between pages.
+                    let tone = |enabled: bool| {
+                        if enabled {
+                            ButtonTone::Choice
+                        } else {
+                            ButtonTone::Disabled
+                        }
+                    };
+                    toolbar.spawn(row()).with_children(|pager| {
+                        pager.spawn(styled_button(
+                            "‹ Previous page",
+                            PanelAction::SetBookPage(page.saturating_sub(1)),
+                            tone(page > 0),
+                        ));
+                        pager.spawn((
+                            label(
+                                if visible.is_empty() {
+                                    "Page 1/1  ·  none".to_string()
+                                } else {
+                                    format!(
+                                        "Page {}/{}  ·  {}–{} of {}",
+                                        page + 1,
+                                        page_count,
+                                        first + 1,
+                                        last,
+                                        visible.len()
+                                    )
+                                },
+                                13.0,
+                                TEXT_DIM,
+                            ),
+                            Node {
+                                // Fits the widest "Page 25/25  ·  145–147 of 147".
+                                width: px(245),
+                                ..default()
+                            },
+                            TextLayout {
+                                linebreak: LineBreak::NoWrap,
+                                ..default()
                             },
                         ));
-                        control.spawn(label(count.to_string(), 12.0, TEXT));
+                        pager.spawn(styled_button(
+                            "Next page ›",
+                            PanelAction::SetBookPage(page + 1),
+                            tone(page + 1 < page_count),
+                        ));
                     });
-                    if filter == view.filter {
-                        entity.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
+                });
+
+            entries
+                .spawn((
+                    Node {
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(8),
+                        // vh(69) before the toolbar moved out above it.
+                        max_height: vh(60),
+                        overflow: Overflow::scroll_y(),
+                        ..default()
+                    },
+                    ScrollPosition::default(),
+                    ScrollPane,
+                ))
+                .with_children(|pane| {
+                    pane.spawn(row()).with_children(|heading_row| {
+                        heading_row
+                            .spawn(icon_badge(title, blurb, 36.0))
+                            .with_children(|badge| {
+                                badge.spawn(icon_image(
+                                    icons,
+                                    view.category.icon(),
+                                    23.0,
+                                    view.category.color(),
+                                ));
+                            });
+                        heading_row.spawn(label(title, 20.0, view.category.color()));
+                    });
+                    pane.spawn(accent_rule(view.category.color()));
+                    pane.spawn(label(blurb, 14.0, TEXT_DIM));
+
+                    if let Some((state, reaction)) = progress.recommendation(db, knowledge) {
+                        let guidance = match state {
+                            RecipeState::Ready => "all inputs are obtainable now",
+                            RecipeState::Frontier => "one precursor discovery away",
+                            _ => unreachable!("recommendations only use actionable states"),
+                        };
+                        pane.spawn((
+                            Node {
+                                width: percent(100),
+                                padding: UiRect::axes(px(10), px(7)),
+                                align_items: AlignItems::Center,
+                                column_gap: px(8),
+                                border: UiRect::left(px(3)),
+                                border_radius: BorderRadius::all(px(5)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgba(0.11, 0.20, 0.27, 0.88)),
+                            BorderColor::from(state.color()),
+                        ))
+                        .with_children(|next| {
+                            next.spawn(icon_image(icons, state.icon(), 24.0, state.color()));
+                            next.spawn(label("NEXT EXPERIMENT", 13.0, state.color()));
+                            next.spawn(label(product_name(db, reaction.id), 15.0, TEXT));
+                            next.spawn(label(guidance, 12.0, TEXT_DIM));
+                        });
                     }
-                }
-            });
 
-            if visible.is_empty() {
-                pane.spawn(label(
-                    "No methods match this view. Try another status or category.",
-                    14.0,
-                    TEXT_DIM,
-                ));
-                return;
-            }
+                    if visible.is_empty() {
+                        pane.spawn(label(
+                            "No methods match this view. Try another status or category.",
+                            14.0,
+                            TEXT_DIM,
+                        ));
+                        return;
+                    }
 
-            pane.spawn(Node {
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                align_content: AlignContent::FlexStart,
-                column_gap: px(10),
-                row_gap: px(10),
-                ..default()
-            })
-            .with_children(|cards| {
-                for reaction in &visible[first..last] {
-                    book_entry(
-                        cards,
-                        db,
-                        knowledge,
-                        progress,
-                        reaction,
-                        icons,
-                        tier(reaction),
-                    );
-                }
-            });
-
-            pane.spawn(row()).with_children(|pager| {
-                if page > 0 {
-                    pager.spawn(button(
-                        "‹ Previous page",
-                        PanelAction::SetBookPage(page - 1),
-                    ));
-                }
-                pager.spawn(label(
-                    format!(
-                        "Page {} of {}   ·   showing {}–{} of {} methods",
-                        page + 1,
-                        page_count,
-                        first + 1,
-                        last,
-                        visible.len()
-                    ),
-                    13.0,
-                    TEXT_DIM,
-                ));
-                if page + 1 < page_count {
-                    pager.spawn(button("Next page ›", PanelAction::SetBookPage(page + 1)));
-                }
-            });
+                    pane.spawn(Node {
+                        flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::Wrap,
+                        align_content: AlignContent::FlexStart,
+                        column_gap: px(10),
+                        row_gap: px(10),
+                        ..default()
+                    })
+                    .with_children(|cards| {
+                        for reaction in &visible[first..last] {
+                            book_entry(
+                                cards,
+                                db,
+                                knowledge,
+                                progress,
+                                reaction,
+                                icons,
+                                tier(reaction),
+                            );
+                        }
+                    });
+                });
         });
 }
 
@@ -8004,13 +8231,16 @@ fn machine_reference_rail(
         .spawn((
             Node {
                 // A reference box, not a second panel: roughly half the
-                // machine card's width and short enough to sit inside its
-                // height rather than matching it. `align_self` overrides the
-                // row's `Stretch`, which would otherwise pull it full-height
-                // and leave the empty band this replaced.
+                // machine card's width. Fixed height, so switching category or
+                // picking a method never resizes it - an auto-height rail
+                // re-centred on every tab click and walked its own tabs out
+                // from under the pointer. `align_self` overrides the row's
+                // `Stretch`; `cult::sync_hud` owns it (and `max_height`) from
+                // here on.
                 width: percent(38),
                 max_width: px(430),
                 min_width: px(0),
+                height: vh(66),
                 align_self: AlignSelf::Center,
                 // A sibling of the machine card rather than part of it, so the
                 // formula stays put while the machine's own body scrolls -
@@ -8126,17 +8356,17 @@ fn machine_reference_rail(
             // picking a long-listed method does not push its own formula off
             // the bottom - the formula is what the chemist is here to read.
             //
-            // Capped rather than grown: growing it spread a six-entry list
-            // across the whole column and left a band of empty background
-            // between the last method and the formula below.
+            // Grown into the fixed-height rail when nothing is picked, and
+            // capped so a picked method's formula still gets its share.
             rail.spawn((
                 Node {
                     width: percent(100),
                     flex_direction: FlexDirection::Column,
                     row_gap: px(2),
+                    flex_grow: 1.0,
                     flex_shrink: 1.0,
                     min_height: px(0),
-                    max_height: vh(26),
+                    max_height: if subject.is_some() { vh(26) } else { Val::Auto },
                     overflow: Overflow::scroll_y(),
                     ..default()
                 },
@@ -10449,9 +10679,194 @@ struct HotbarCell(Hand);
 
 #[derive(Component)]
 enum HotbarText {
+    Side(Hand),
     Key(Hand),
     Name(Hand),
     Amount(Hand),
+}
+
+/// A hotbar cell's [`slot_glass`], shown only while the hand holds glassware.
+#[derive(Component)]
+struct HotbarGlass(Hand);
+
+/// The liquid inside a [`HotbarGlass`].
+#[derive(Component)]
+struct HotbarFill(Hand);
+
+/// A hotbar cell's glyph, for anything in the hand that is not glassware.
+#[derive(Component)]
+struct HotbarGlyph(Hand);
+
+/// The keycap-and-verb inspect hint, shown only on the active, occupied hand.
+#[derive(Component)]
+struct HotbarHint(Hand);
+
+/// Gold for "the hand the next click acts with": the hotbar's active border,
+/// and the hand captions in a machine panel's carried row, so the two read as
+/// the same pair of hands.
+const HAND_ACCENT: Color = Color::srgb(0.92, 0.80, 0.42);
+const HOTBAR_EMPTY: Color = Color::srgba(0.045, 0.055, 0.075, 0.92);
+const HOTBAR_HOLDING: Color = Color::srgba(0.09, 0.11, 0.145, 0.96);
+const HOTBAR_EDGE: Color = Color::srgba(0.30, 0.36, 0.43, 0.55);
+
+/// Characters of item name a 120px hotbar cell shows whole at 11pt.
+const HOTBAR_NAME_CHARS: usize = 16;
+const SLOT_GLASS_WIDTH: f32 = 22.0;
+const SLOT_GLASS_HEIGHT: f32 = 28.0;
+const SLOT_GLYPH_SIZE: f32 = 26.0;
+/// The icon row's height, kept whether or not it holds anything so an empty
+/// slot's name sits where a full one's does.
+const SLOT_ICON_ROW: f32 = 30.0;
+
+/// A solution's colour and how full its vessel is, quantised so a carried item
+/// can sit in the `Eq` panel signature without rebuilding the panel every frame
+/// over a float that moved in the fourth decimal place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Liquid {
+    rgb: [u8; 3],
+    percent: u8,
+}
+
+impl Liquid {
+    fn of(container: &Container, db: &ChemDb) -> Option<Self> {
+        let fill = fill_fraction(container);
+        if fill <= 0.0 {
+            return None;
+        }
+        let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let [r, g, b] = container.solution.color(&db.reagents);
+        Some(Self {
+            rgb: [byte(r), byte(g), byte(b)],
+            // A drop still shows: 0% would read as empty.
+            percent: (fill * 100.0).round().max(1.0) as u8,
+        })
+    }
+
+    fn color(self) -> Color {
+        let [r, g, b] = self.rgb;
+        Color::srgb_u8(r, g, b)
+    }
+}
+
+/// What a slot draws for the thing in it, the way an inventory game does:
+/// glassware as a little beaker holding its own liquid, everything else as its
+/// glyph from the book's icon set.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ItemIcon {
+    Glass,
+    Glyph(BookIcon),
+}
+
+impl ItemIcon {
+    fn of(container: Option<&Container>) -> Self {
+        let Some(container) = container else {
+            // ponytail: one generic glyph for every non-container item; give
+            // `Interactable` an icon when wrenches and crops need telling apart.
+            return Self::Glyph(BookIcon::Utility);
+        };
+        Self::Glyph(match container.kind {
+            // A bottle borrows the beaker's silhouette; it is the same idea.
+            ContainerKind::Beaker | ContainerKind::LargeBeaker | ContainerKind::Bottle => {
+                return Self::Glass
+            }
+            ContainerKind::Syringe | ContainerKind::SyringeGun => BookIcon::Inject,
+            ContainerKind::Pill => BookIcon::Ingest,
+            ContainerKind::Patch => BookIcon::Patch,
+            ContainerKind::SprayBottle
+            | ContainerKind::PressureSprayer
+            | ContainerKind::WaterGun
+            | ContainerKind::ChemicalJet => BookIcon::Spray,
+            ContainerKind::SmokeProjector => BookIcon::Smoke,
+            ContainerKind::ChemicalCharge5
+            | ContainerKind::ChemicalCharge10
+            | ContainerKind::ChemicalCharge20 => BookIcon::Explosive,
+            ContainerKind::PhPaper
+            | ContainerKind::PhPaperStrongAcid
+            | ContainerKind::PhPaperAcid
+            | ContainerKind::PhPaperNeutral
+            | ContainerKind::PhPaperBase
+            | ContainerKind::PhPaperStrongBase => BookIcon::Ph,
+            ContainerKind::Mop => BookIcon::Clean,
+        })
+    }
+}
+
+/// A glyph takes the colour of what it holds, lifted toward `TEXT` so a dark
+/// liquid's syringe still shows on a dark cell.
+fn glyph_tint(liquid: Option<Liquid>) -> Color {
+    liquid.map_or(TEXT_SECONDARY, |liquid| liquid.color().mix(&TEXT, 0.3))
+}
+
+/// The machine panel's beaker in miniature: same glass, same rounded foot,
+/// same opaque liquid. Its one child is a [`slot_fill`].
+fn slot_glass() -> impl Bundle {
+    (
+        Node {
+            width: px(SLOT_GLASS_WIDTH),
+            height: px(SLOT_GLASS_HEIGHT),
+            flex_shrink: 0.0,
+            border: UiRect::all(px(2)),
+            border_radius: BorderRadius {
+                top_left: px(3),
+                top_right: px(3),
+                bottom_left: px(8),
+                bottom_right: px(8),
+            },
+            overflow: Overflow::clip(),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.09, 0.10, 0.13, 0.65)),
+        BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.28)),
+        Pickable::IGNORE,
+    )
+}
+
+/// Height, colour and surface line of a [`slot_fill`].
+fn slot_fill_paint(liquid: Option<Liquid>) -> (Val, Color, Color) {
+    match liquid {
+        Some(liquid) => {
+            let color = liquid.color();
+            (
+                percent(liquid.percent),
+                color,
+                color.mix(&Color::WHITE, 0.35),
+            )
+        }
+        None => (percent(0), Color::NONE, Color::NONE),
+    }
+}
+
+fn slot_fill(liquid: Option<Liquid>) -> impl Bundle {
+    let (height, color, surface) = slot_fill_paint(liquid);
+    (
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(0),
+            right: px(0),
+            bottom: px(0),
+            height,
+            border: UiRect::top(px(1)),
+            border_radius: BorderRadius::bottom(px(6)),
+            ..default()
+        },
+        BackgroundColor(color),
+        BorderColor::all(surface),
+        Pickable::IGNORE,
+    )
+}
+
+/// `text` made font-safe and cut to `max` characters, for a centred name under
+/// a slot icon: centred text wider than its cell clips at both ends. Cut with
+/// "..." because the UI font has no "…" - and after `font_safe_text`, so the
+/// count is of what is actually drawn.
+fn clip_chars(text: String, max: usize) -> String {
+    let text = font_safe_text(text);
+    if text.chars().count() <= max {
+        return text;
+    }
+    let mut cut: String = text.chars().take(max.saturating_sub(3)).collect();
+    cut.push_str("...");
+    cut
 }
 
 /// Everything a hotbar cell needs off the thing in the slot: what kind of
@@ -10468,7 +10883,7 @@ type HotbarItems<'w, 's> = Query<
     ),
 >;
 
-/// A cell is 96px wide and its name does not wrap, so anything much over
+/// A cell is 120px wide and its name does not wrap, so anything much over
 /// eleven characters is cut off mid-word. These are the kinds whose full
 /// `label()` is too long; everything else already fits.
 fn hotbar_container_name(kind: ContainerKind) -> &'static str {
@@ -10525,7 +10940,7 @@ pub(crate) fn carried_item_name(
     }
 }
 
-fn spawn_hotbar(mut commands: Commands) {
+fn spawn_hotbar(mut commands: Commands, icons: Res<BookIconAssets>) {
     commands
         .spawn((
             Node {
@@ -10542,59 +10957,141 @@ fn spawn_hotbar(mut commands: Commands) {
         .with_children(|root| {
             root.spawn((
                 Node {
-                    padding: UiRect::all(px(4)),
-                    column_gap: px(4),
-                    border_radius: BorderRadius::all(px(5)),
+                    padding: UiRect::all(px(5)),
+                    column_gap: px(5),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(8)),
                     ..default()
                 },
-                BackgroundColor(Color::srgba(0.035, 0.04, 0.05, 0.88)),
+                BackgroundColor(PANEL_BG.with_alpha(0.86)),
+                BorderColor::all(HOTBAR_EDGE.with_alpha(0.35)),
+                BoxShadow(vec![ShadowStyle {
+                    color: Color::BLACK.with_alpha(0.45),
+                    x_offset: px(0),
+                    y_offset: px(6),
+                    spread_radius: px(0),
+                    blur_radius: px(16),
+                }]),
             ))
             .with_children(|bar| {
                 for slot in Hand::ALL {
                     bar.spawn((
                         Node {
-                            width: px(96),
-                            height: px(72),
+                            width: px(120),
+                            height: px(84),
                             flex_direction: FlexDirection::Column,
                             justify_content: JustifyContent::SpaceBetween,
-                            padding: UiRect::all(px(6)),
-                            border: UiRect::all(px(3)),
-                            border_radius: BorderRadius::all(px(3)),
-                            // A name longer than the cell is cut off at the
-                            // edge rather than spilling out through the
-                            // border and over the volume line below it.
+                            align_items: AlignItems::Center,
+                            padding: UiRect::all(px(5)),
+                            border: UiRect::all(px(2)),
+                            border_radius: BorderRadius::all(px(6)),
                             overflow: Overflow::clip(),
                             ..default()
                         },
-                        BackgroundColor(Color::srgba(0.10, 0.11, 0.13, 0.94)),
-                        BorderColor::all(Color::srgb(0.28, 0.30, 0.34)),
+                        BackgroundColor(HOTBAR_EMPTY),
+                        BorderColor::all(HOTBAR_EDGE),
+                        BoxShadow::default(),
                         HotbarCell(slot),
                     ))
                     .with_children(|cell| {
+                        cell.spawn(Node {
+                            width: percent(100),
+                            justify_content: JustifyContent::SpaceBetween,
+                            align_items: AlignItems::Center,
+                            ..default()
+                        })
+                        .with_children(|header| {
+                            header.spawn((
+                                Text::new(match slot {
+                                    Hand::Left => "L",
+                                    Hand::Right => "R",
+                                }),
+                                TextFont::from_font_size(12.0),
+                                TextColor(TEXT_DIM),
+                                HotbarText::Side(slot),
+                            ));
+                            header
+                                .spawn((
+                                    Node {
+                                        align_items: AlignItems::Center,
+                                        column_gap: px(3),
+                                        ..default()
+                                    },
+                                    Visibility::Hidden,
+                                    HotbarHint(slot),
+                                ))
+                                .with_children(|hint| {
+                                    hint.spawn((
+                                        Node {
+                                            padding: UiRect::axes(px(4), px(0)),
+                                            border: UiRect::all(px(1)),
+                                            border_radius: BorderRadius::all(px(3)),
+                                            ..default()
+                                        },
+                                        BackgroundColor(HAND_ACCENT.with_alpha(0.10)),
+                                        BorderColor::all(HAND_ACCENT.with_alpha(0.55)),
+                                        children![(
+                                            Text::new(""),
+                                            TextFont::from_font_size(10.0),
+                                            TextColor(HAND_ACCENT),
+                                            HotbarText::Key(slot),
+                                        )],
+                                    ));
+                                    hint.spawn((
+                                        Text::new("inspect"),
+                                        TextFont::from_font_size(10.0),
+                                        TextColor(TEXT_DIM),
+                                    ));
+                                });
+                        });
+                        // The item itself, with its volume in the corner the
+                        // way an inventory game puts a stack count.
+                        cell.spawn(Node {
+                            width: percent(100),
+                            height: px(SLOT_ICON_ROW),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::End,
+                            ..default()
+                        })
+                        .with_children(|icon| {
+                            icon.spawn((slot_glass(), HotbarGlass(slot)))
+                                .with_children(|glass| {
+                                    glass.spawn((slot_fill(None), HotbarFill(slot)));
+                                });
+                            icon.spawn((
+                                icon_image(
+                                    &icons,
+                                    BookIcon::Utility,
+                                    SLOT_GLYPH_SIZE,
+                                    TEXT_SECONDARY,
+                                ),
+                                HotbarGlyph(slot),
+                            ));
+                            icon.spawn((
+                                Text::new(""),
+                                TextFont::from_font_size(10.0),
+                                TextColor(TEXT_SECONDARY),
+                                Node {
+                                    position_type: PositionType::Absolute,
+                                    right: px(0),
+                                    bottom: px(0),
+                                    ..default()
+                                },
+                                HotbarText::Amount(slot),
+                            ));
+                        });
                         cell.spawn((
                             Text::new(""),
-                            TextFont::from_font_size(12.0),
-                            TextColor(TEXT_DIM),
-                            HotbarText::Key(slot),
-                        ));
-                        cell.spawn((
-                            Text::new(""),
-                            TextFont::from_font_size(13.0),
+                            TextFont::from_font_size(11.0),
                             TextColor(TEXT),
-                            // The cell is a fixed 72px tall with three lines
-                            // in it. A name that wrapped to two would push the
-                            // volume line out through the bottom border.
+                            // Fixed-height cell: a name that wrapped would push
+                            // out through the bottom border. `clip_chars` keeps
+                            // it inside the width instead.
                             TextLayout {
+                                justify: Justify::Center,
                                 linebreak: LineBreak::NoWrap,
-                                ..default()
                             },
                             HotbarText::Name(slot),
-                        ));
-                        cell.spawn((
-                            Text::new(""),
-                            TextFont::from_font_size(12.0),
-                            TextColor(TEXT_DIM),
-                            HotbarText::Amount(slot),
                         ));
                     });
                 }
@@ -10606,33 +11103,84 @@ fn spawn_hotbar(mut commands: Commands) {
 /// the **fill** marks a hand with something in it. Painting both with one
 /// colour would make "holding" and "about to act with" indistinguishable, and
 /// those are exactly the two things a chemist needs to tell apart at a glance.
+/// The icon is a third: what is *in* the hand, glassware drawn holding its own
+/// liquid.
+#[allow(clippy::too_many_arguments)]
 fn update_hotbar(
+    db: Res<ChemDb>,
+    icons: Res<BookIconAssets>,
     local: Query<(Entity, &crate::containers::ActiveHand), With<LocalPlayer>>,
     items: HotbarItems,
     settings: Option<Res<crate::settings::Settings>>,
     instructions: Option<Res<crate::local_input::presentation::InstructionBindings>>,
-    mut cells: Query<(&HotbarCell, &mut BackgroundColor, &mut BorderColor)>,
+    mut cells: Query<
+        (
+            &HotbarCell,
+            &mut BackgroundColor,
+            &mut BorderColor,
+            &mut BoxShadow,
+        ),
+        Without<HotbarFill>,
+    >,
+    mut glasses: Query<(&HotbarGlass, &mut Node), (Without<HotbarFill>, Without<HotbarGlyph>)>,
+    mut fills: Query<
+        (
+            &HotbarFill,
+            &mut Node,
+            &mut BackgroundColor,
+            &mut BorderColor,
+        ),
+        (
+            Without<HotbarCell>,
+            Without<HotbarGlass>,
+            Without<HotbarGlyph>,
+        ),
+    >,
+    mut glyphs: Query<
+        (&HotbarGlyph, &mut Node, &mut ImageNode),
+        (Without<HotbarGlass>, Without<HotbarFill>),
+    >,
+    mut hints: Query<(&HotbarHint, &mut Visibility)>,
     mut texts: Query<(&HotbarText, &mut Text, &mut TextColor)>,
 ) {
     let Ok((owner, active)) = local.single() else {
         return;
     };
-    let holding = |hand: Hand| {
+    let item_in = |hand: Hand| {
         items
             .iter()
-            .any(|(entry, _, _, _)| entry.owner == owner && entry.slot == CarrySlot::Hand(hand))
+            .find(|(entry, _, _, _)| entry.owner == owner && entry.slot == CarrySlot::Hand(hand))
     };
+    // What the icon row draws for a hand: nothing, or an icon and its liquid.
+    let shown = |hand: Hand| {
+        item_in(hand).map(|(_, container, _, _)| {
+            (
+                ItemIcon::of(container),
+                container.and_then(|container| Liquid::of(container, &db)),
+            )
+        })
+    };
+    let display = |on: bool| if on { Display::Flex } else { Display::None };
 
-    for (cell, mut background, mut border) in &mut cells {
-        let wanted_background = if holding(cell.0) {
-            Color::srgba(0.18, 0.20, 0.23, 0.98)
+    for (cell, mut background, mut border, mut shadow) in &mut cells {
+        let wanted_background = if item_in(cell.0).is_some() {
+            HOTBAR_HOLDING
         } else {
-            Color::srgba(0.10, 0.11, 0.13, 0.94)
+            HOTBAR_EMPTY
         };
-        let wanted_border = if cell.0 == active.0 {
-            Color::srgb(0.92, 0.80, 0.42)
+        let (wanted_border, wanted_shadow) = if cell.0 == active.0 {
+            (
+                HAND_ACCENT,
+                BoxShadow(vec![ShadowStyle {
+                    color: HAND_ACCENT.with_alpha(0.28),
+                    x_offset: px(0),
+                    y_offset: px(0),
+                    spread_radius: px(0),
+                    blur_radius: px(12),
+                }]),
+            )
         } else {
-            Color::srgb(0.28, 0.30, 0.34)
+            (HOTBAR_EDGE, BoxShadow::default())
         };
         if background.0 != wanted_background {
             background.0 = wanted_background;
@@ -10641,65 +11189,117 @@ fn update_hotbar(
         if *border != wanted_border {
             *border = wanted_border;
         }
+        if *shadow != wanted_shadow {
+            *shadow = wanted_shadow;
+        }
+    }
+
+    for (glass, mut node) in &mut glasses {
+        let wanted = display(matches!(shown(glass.0), Some((ItemIcon::Glass, _))));
+        if node.display != wanted {
+            node.display = wanted;
+        }
+    }
+
+    for (fill, mut node, mut color, mut surface) in &mut fills {
+        let (height, wanted_color, wanted_surface) =
+            slot_fill_paint(shown(fill.0).and_then(|(_, liquid)| liquid));
+        if node.height != height {
+            node.height = height;
+        }
+        if color.0 != wanted_color {
+            color.0 = wanted_color;
+        }
+        let wanted_surface = BorderColor::all(wanted_surface);
+        if *surface != wanted_surface {
+            *surface = wanted_surface;
+        }
+    }
+
+    for (glyph, mut node, mut image) in &mut glyphs {
+        let (wanted_display, wanted) = match shown(glyph.0) {
+            Some((ItemIcon::Glyph(icon), liquid)) => {
+                (Display::Flex, Some((icons.image(icon), glyph_tint(liquid))))
+            }
+            _ => (Display::None, None),
+        };
+        if node.display != wanted_display {
+            node.display = wanted_display;
+        }
+        if let Some((handle, tint)) = wanted {
+            if image.image != handle {
+                image.image = handle;
+            }
+            if image.color != tint {
+                image.color = tint;
+            }
+        }
+    }
+
+    // Only on the active hand, and only when there is something to look at.
+    // No "click to use" or "scroll to swap": those are learned in the first
+    // ten seconds and then read as clutter forever after.
+    for (hint, mut visibility) in &mut hints {
+        let wanted = if hint.0 == active.0 && item_in(hint.0).is_some() {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *visibility != wanted {
+            *visibility = wanted;
+        }
     }
 
     for (part, mut text, mut color) in &mut texts {
         let slot = match part {
-            HotbarText::Key(slot) | HotbarText::Name(slot) | HotbarText::Amount(slot) => *slot,
+            HotbarText::Side(slot)
+            | HotbarText::Key(slot)
+            | HotbarText::Name(slot)
+            | HotbarText::Amount(slot) => *slot,
         };
-        let item = items
-            .iter()
-            .find(|(entry, _, _, _)| entry.owner == owner && entry.slot == CarrySlot::Hand(slot));
-        let side = match slot {
-            Hand::Left => "L",
-            Hand::Right => "R",
-        };
+        let item = item_in(slot);
         let (wanted, wanted_color) = match part {
-            // Which hand, and — only on the active one, and only when there is
-            // something to look at — how to inspect it. No "click to use" or
-            // "scroll to swap": those are learned in the first ten seconds and
-            // then read as clutter forever after.
-            HotbarText::Key(_) => (
-                if slot == active.0 && item.is_some() {
-                    let key = settings
-                        .as_deref()
-                        .map_or(KeyCode::KeyI, |s| s.bindings.inspect);
-                    format!(
-                        "{side}  {} inspect",
-                        crate::local_input::presentation::binding_label(
-                            "{inspect}",
-                            key,
-                            instructions.as_deref()
-                        )
-                    )
+            HotbarText::Side(_) => (
+                text.0.clone(),
+                if slot == active.0 {
+                    HAND_ACCENT
                 } else {
-                    side.to_string()
+                    TEXT_DIM
                 },
-                TEXT_DIM,
             ),
+            HotbarText::Key(_) => (
+                crate::local_input::presentation::binding_label(
+                    "{inspect}",
+                    settings
+                        .as_deref()
+                        .map_or(KeyCode::KeyI, |s| s.bindings.inspect),
+                    instructions.as_deref(),
+                ),
+                HAND_ACCENT,
+            ),
+            // The label if it has one, else what the thing is.
             HotbarText::Name(_) => match item {
                 Some((_, container, interactable, marked)) => (
-                    carried_item_name(container, interactable, marked),
+                    clip_chars(
+                        carried_item_name(container, interactable, marked),
+                        HOTBAR_NAME_CHARS,
+                    ),
                     if marked.is_some_and(|m| !m.0.trim().is_empty()) {
                         LABEL_INK
                     } else {
                         TEXT
                     },
                 ),
-                None => ("-".to_string(), Color::srgb(0.34, 0.37, 0.42)),
+                None => ("Empty".to_string(), TEXT_DIM.with_alpha(0.6)),
             },
+            // Only a volume: an empty glass, a tool and a wrench all say what
+            // they are through the icon already.
             HotbarText::Amount(_) => match item {
-                Some((_, Some(container), _, _)) if container.kind.capacity().is_zero() => {
-                    ("TOOL".to_string(), TEXT_DIM)
-                }
-                Some((_, Some(container), _, _)) if container.solution.is_empty() => {
-                    ("EMPTY".to_string(), TEXT_DIM)
-                }
-                Some((_, Some(container), _, _)) => {
-                    (format!("{}", container.solution.total_volume()), GOOD_TEXT)
-                }
-                Some(_) => ("ITEM".to_string(), TEXT_DIM),
-                None => (String::new(), TEXT_DIM),
+                Some((_, Some(container), _, _)) if !container.solution.is_empty() => (
+                    format!("{}", container.solution.total_volume()),
+                    TEXT_SECONDARY,
+                ),
+                _ => (String::new(), TEXT_SECONDARY),
             },
         };
         if text.0 != wanted {
@@ -11796,7 +12396,13 @@ fn beaker_preview_sized(
         let Some(entity) = container else {
             return; // Dim static glass outline; nothing to animate.
         };
-        glass.insert((BeakerOf(entity), BeakerGlow, BoxShadow::default()));
+        glass.insert((
+            BeakerOf(entity),
+            BeakerGlow,
+            BoxShadow::default(),
+            Interaction::default(),
+            TooltipSource::new("Contents", ""),
+        ));
         glass.with_children(|glass| {
             glass
                 .spawn((
@@ -11906,6 +12512,42 @@ fn beaker_preview_sized(
             )],
         ));
     });
+}
+
+/// Hover bubble on a machine's beaker: what is in it, if the local chemist
+/// loaded it themselves (or it is a machine's own vessel, which the panel
+/// already itemises).
+fn update_beaker_tips(
+    db: Res<ChemDb>,
+    local: Query<Entity, With<LocalPlayer>>,
+    containers: Query<(&Container, Option<&crate::containers::LoadedBy>)>,
+    buffers: Query<&Buffer>,
+    mut glasses: Query<(&BeakerOf, &mut TooltipSource), With<BeakerGlow>>,
+) {
+    let viewer = local.iter().next();
+    for (of, mut tip) in &mut glasses {
+        let body = if let Ok((container, loaded)) = containers.get(of.0) {
+            if container.solution.is_empty() {
+                "Empty".to_string()
+            } else {
+                crate::inspection::container_description(
+                    container,
+                    crate::inspection::loaded_by(loaded, viewer).then_some(&*db),
+                )
+            }
+        } else if let Ok(buffer) = buffers.get(of.0) {
+            if buffer.0.is_empty() {
+                "Empty".to_string()
+            } else {
+                crate::inspection::known_contents(&buffer.0, &db)
+            }
+        } else {
+            continue;
+        };
+        if tip.body != body {
+            tip.body = body;
+        }
+    }
 }
 
 /// Repaints every live [`beaker_preview`] from its container's current
@@ -12653,6 +13295,7 @@ struct PanelMessages<'w> {
     adjust_ph: MessageWriter<'w, AdjustPhRequested>,
     agitate: MessageWriter<'w, AgitateRequested>,
     eject: MessageWriter<'w, EjectRequested>,
+    load: MessageWriter<'w, LoadRequested>,
     take: MessageWriter<'w, TakeRequested>,
     transfer: MessageWriter<'w, BufferTransferRequested>,
     package: MessageWriter<'w, PackageRequested>,
@@ -12894,6 +13537,9 @@ fn handle_panel_clicks(
                 continue;
             }
             PanelAction::Close => {
+                // A pick-up made in the machine's carried footer must not
+                // reappear as a half-made move on the backpack tab.
+                book.held_slot = None;
                 let mut machines = machine_views.p0();
                 leave_machine(player, &mut mode, &mut machines, &mut out.leave_machine);
                 return;
@@ -12939,6 +13585,15 @@ fn handle_panel_clicks(
                     out.eject.write(EjectRequested {
                         machine,
                         slot: *slot,
+                    });
+                }
+            }
+            PanelAction::LoadSlot(slot) => {
+                if let Some(from) = book.held_slot.take() {
+                    out.load.write(LoadRequested {
+                        machine,
+                        slot: *slot,
+                        from,
                     });
                 }
             }
@@ -13552,6 +14207,7 @@ mod tests {
             .add_message::<AdjustPhRequested>()
             .add_message::<AgitateRequested>()
             .add_message::<EjectRequested>()
+            .add_message::<LoadRequested>()
             .add_message::<TakeRequested>()
             .add_message::<EmptyRequested>()
             .add_message::<BufferTransferRequested>()
@@ -14559,21 +15215,36 @@ mod tests {
     #[test]
     fn every_carry_slot_cell_spawns_without_panicking() {
         let mut app = App::new();
+        // A glyph cell loads its icon, so the real icon set has to exist.
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            ImagePlugin::default(),
+        ))
+        .init_resource::<BookIconAssets>();
         let item = StoredItem {
             item: Entity::PLACEHOLDER,
             name: "\"Bicaridine batch\"".into(),
             detail: "30u · pH 7.0".into(),
+            icon: ItemIcon::Glass,
+            liquid: Some(Liquid {
+                rgb: [200, 60, 60],
+                percent: 60,
+            }),
         };
         let bare = StoredItem {
             item: Entity::PLACEHOLDER,
             name: "Syringe".into(),
             detail: String::new(),
+            icon: ItemIcon::Glyph(BookIcon::Inject),
+            liquid: None,
         };
         // Through `Commands`, because that is what the panel itself uses -
         // `World::spawn` hands out a different spawner type, and the point of
         // this test is to build the widget exactly the way the game does.
         let mut queue = bevy::ecs::world::CommandQueue::default();
         {
+            let icons = app.world().resource::<BookIconAssets>();
             let mut commands = Commands::new(&mut queue, app.world());
             commands.spawn(Node::default()).with_children(|grid| {
                 for slot in crate::containers::all_carry_slots() {
@@ -14581,7 +15252,7 @@ mod tests {
                         // Unselected, selected, and with a *different*
                         // slot selected: the three ways a cell is drawn.
                         for held in [None, Some(slot), Some(CarrySlot::Pack(3))] {
-                            carry_slot_cell(grid, slot, contents, held);
+                            carry_slot_cell(grid, icons, slot, contents, held, 150.0);
                         }
                     }
                 }
@@ -14635,6 +15306,8 @@ mod tests {
                     item: Entity::PLACEHOLDER,
                     name: "Beaker".into(),
                     detail: "30u water".into(),
+                    icon: ItemIcon::Glass,
+                    liquid: None,
                 },
             )
         };

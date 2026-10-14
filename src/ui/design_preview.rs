@@ -81,6 +81,57 @@ fn request(world: &mut World, name: &str, role: &str, seconds: f32) -> Entity {
         .id()
 }
 
+/// Something in each kind of carried slot, for a machine panel's carried row
+/// and the hotbar: a metal mix in the active right hand, a labelled antitoxin
+/// in the left, water and an empty beaker in the pack.
+fn carried(world: &mut World, player: Entity) {
+    let db = world.resource::<ChemDb>();
+    let mut held = Container::new(ContainerKind::Beaker);
+    for reagent in ["sodium", "lithium", "mercury", "lead"] {
+        assert_eq!(
+            held.solution.add(db.reagent(reagent), Units::whole(10)),
+            Units::ZERO
+        );
+    }
+    let mut antitoxin = Container::new(ContainerKind::LargeBeaker);
+    assert_eq!(
+        antitoxin
+            .solution
+            .add(db.reagent("dylovene"), Units::whole(60)),
+        Units::ZERO
+    );
+    let mut water = Container::new(ContainerKind::LargeBeaker);
+    assert_eq!(
+        water.solution.add(db.reagent("water"), Units::whole(25)),
+        Units::ZERO
+    );
+    world
+        .entity_mut(player)
+        .insert(crate::containers::ActiveHand(Hand::Right));
+    for (slot, container) in [
+        (CarrySlot::Hand(Hand::Right), held),
+        (CarrySlot::Hand(Hand::Left), antitoxin),
+        (CarrySlot::Pack(1), water),
+        (CarrySlot::Pack(2), Container::new(ContainerKind::Beaker)),
+    ] {
+        let item = world
+            .spawn((
+                Fixture,
+                InventorySlot {
+                    owner: player,
+                    slot,
+                },
+                container,
+            ))
+            .id();
+        if slot == CarrySlot::Hand(Hand::Left) {
+            world
+                .entity_mut(item)
+                .insert(crate::labels::Label("Dylovene batch".into()));
+        }
+    }
+}
+
 fn prepare(app: &mut App, case: &str) {
     let world = app.world_mut();
     let old: Vec<_> = world
@@ -122,6 +173,7 @@ fn prepare(app: &mut App, case: &str) {
             }
             crate::local_input::set_design_preview(world, Some(case == "backpack"));
         }
+        "hotbar" => carried(world, player),
         "standing-board" | "botany-shop" | "engineering-shop" => {
             let board = world
                 .spawn((Fixture, Machine::new(MachineKind::StandingBoard)))
@@ -218,6 +270,7 @@ fn prepare(app: &mut App, case: &str) {
                 .id;
             world.spawn((Fixture, sample, InSlot(chamber)));
             world.resource_mut::<BookView>().rail_recipe = Some(recipe);
+            carried(world, player);
         }
         "recipe-book" | "recipe-book-fertiliser" | "recipe-book-fertiliser-late" => {
             let fertiliser = case.starts_with("recipe-book-fertiliser");
@@ -576,23 +629,27 @@ fn render_ui_design_previews() {
     .init_state::<AppState>();
     resources(&mut app);
     crate::local_input::install_design_preview(&mut app);
-    app.add_systems(Startup, (spawn_order_queue, bookmarks::spawn_bookmarks))
-        .add_systems(
-            Update,
-            (
-                button_feedback,
-                bookmarks::update_bookmark_keys,
-                bookmarks::animate_bookmarks,
-                bookmarks::animate_panel_entrance,
-                update_phase_banner,
-                update_order_queue,
-                update_ai_request_slot,
-                fit_order_queue,
-                animate_beaker_previews,
-            )
-                .chain(),
+    app.add_systems(
+        Startup,
+        (spawn_order_queue, bookmarks::spawn_bookmarks, spawn_hotbar),
+    )
+    .add_systems(
+        Update,
+        (
+            button_feedback,
+            bookmarks::update_bookmark_keys,
+            bookmarks::animate_bookmarks,
+            bookmarks::animate_panel_entrance,
+            update_phase_banner,
+            update_order_queue,
+            update_ai_request_slot,
+            fit_order_queue,
+            animate_beaker_previews,
+            update_hotbar,
         )
-        .add_systems(Last, normalize_changed_ui_text);
+            .chain(),
+    )
+    .add_systems(Last, normalize_changed_ui_text);
     app.finish();
     app.cleanup();
     let mut target = Image::new_uninit(
@@ -675,6 +732,7 @@ fn render_ui_design_previews() {
             );
         }
     }
+    let mut shop_tab_anchor: Option<Vec2> = None;
     for case in [
         "menus",
         "backpack",
@@ -687,6 +745,7 @@ fn render_ui_design_previews() {
         "order-hud",
         "order-hud-busy",
         "reaction-chamber",
+        "hotbar",
         "recipe-book",
         "recipe-book-fertiliser",
         "recipe-book-fertiliser-late",
@@ -696,6 +755,26 @@ fn render_ui_design_previews() {
             frame(&mut app);
         }
         layout(&mut app, case, Vec2::new(1366.0, 768.0));
+        if case.ends_with("-board") || case.ends_with("-shop") {
+            // Sweeping across the tabs must not mean re-aiming at each one.
+            let world = app.world_mut();
+            let tabs: Vec<_> = world
+                .query::<(&PanelAction, &UiGlobalTransform)>()
+                .iter(world)
+                .filter(|(action, _)| matches!(action, PanelAction::ShowShopTab(_)))
+                .map(|(_, transform)| transform.translation)
+                .collect();
+            let first = tabs
+                .iter()
+                .copied()
+                .reduce(|a, b| if (a.y, a.x) <= (b.y, b.x) { a } else { b })
+                .expect("the board draws its department tabs");
+            let anchor = *shop_tab_anchor.get_or_insert(first);
+            assert!(
+                first.distance(anchor) < 0.5,
+                "{case}: the shop tabs moved when the tab changed: {first:?} vs {anchor:?}"
+            );
+        }
         let path = output.join(format!("{case}-1366x768.png"));
         app.world_mut()
             .spawn(Screenshot::image(image.clone().into()))

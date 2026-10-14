@@ -75,6 +75,7 @@ impl Plugin for ContainerPlugin {
                         handle_pickup,
                         handle_drop,
                         tick_armed_charges,
+                        forget_emptied_loaders,
                     )
                         .chain()
                         .run_if(is_authority),
@@ -406,6 +407,38 @@ impl ContainerKind {
 pub struct Container {
     pub kind: ContainerKind,
     pub solution: Solution,
+}
+
+/// Chemists who put something in this container, and so know what is in it
+/// without a label. Session-local: cleared when the container empties.
+#[derive(Component, Default, Serialize, Deserialize)]
+pub struct LoadedBy(#[entities] pub Vec<Entity>);
+
+/// Records `player` as having loaded `container`. Call wherever a player's
+/// action adds liquid to a container.
+pub fn note_loader(commands: &mut Commands, container: Entity, player: Entity) {
+    commands
+        .entity(container)
+        .queue(move |mut entity: EntityWorldMut| {
+            if let Some(mut loaded) = entity.get_mut::<LoadedBy>() {
+                if !loaded.0.contains(&player) {
+                    loaded.0.push(player);
+                }
+            } else {
+                entity.insert(LoadedBy(vec![player]));
+            }
+        });
+}
+
+fn forget_emptied_loaders(
+    mut commands: Commands,
+    emptied: Query<(Entity, &Container), (With<LoadedBy>, Changed<Container>)>,
+) {
+    for (entity, container) in &emptied {
+        if container.solution.is_empty() {
+            commands.entity(entity).remove::<LoadedBy>();
+        }
+    }
 }
 
 /// A placed charge counting down on the authority. It remains pickable and
