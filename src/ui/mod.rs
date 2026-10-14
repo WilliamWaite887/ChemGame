@@ -12838,7 +12838,7 @@ pub(crate) fn row() -> impl Bundle {
     }
 }
 
-fn wrap_row() -> impl Bundle {
+pub(crate) fn wrap_row() -> impl Bundle {
     Node {
         flex_direction: FlexDirection::Row,
         flex_wrap: FlexWrap::Wrap,

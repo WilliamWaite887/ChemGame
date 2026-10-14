@@ -2,7 +2,9 @@
 
 use bevy::prelude::*;
 
-use super::{Look, EYE_HEIGHT};
+use super::Look;
+#[cfg(test)]
+use super::EYE_HEIGHT;
 
 const FLOOR_EYE_HEIGHT: f32 = 0.28;
 const GET_UP_SECONDS: f32 = 0.65;
@@ -24,6 +26,7 @@ impl CollapseView {
         &mut self,
         camera: &mut Transform,
         look: &Look,
+        eye: f32,
         collapsed: bool,
         unconscious: bool,
         dt: f32,
@@ -42,7 +45,9 @@ impl CollapseView {
             // Keep the eye inside the standing footprint and above the floor,
             // so collapsing next to a wall never pushes the view through it.
             let (tip, bounce) = crate::character_animation::fall_curve(self.age);
-            self.drop = (EYE_HEIGHT - FLOOR_EYE_HEIGHT) * tip - bounce * 0.25;
+            // `eye` is this species' standing height, so every body lands
+            // its eyes at the same height off the floor.
+            self.drop = (eye - FLOOR_EYE_HEIGHT) * tip - bounce * 0.25;
             self.rotation = Quat::from_rotation_y(self.yaw)
                 * Quat::from_rotation_x(self.pitch.lerp(1.30, tip))
                 * Quat::from_rotation_z(0.22 * tip);
@@ -70,6 +75,10 @@ mod tests {
     use std::time::Duration;
 
     fn setup() -> (App, Entity, Entity) {
+        setup_as(None)
+    }
+
+    fn setup_as(look: Option<crate::crew::CrewAppearance>) -> (App, Entity, Entity) {
         let mut app = App::new();
         app.init_resource::<Time>()
             .add_systems(Update, follow_chemist);
@@ -84,6 +93,9 @@ mod tests {
                 Transform::from_xyz(2.0, EYE_HEIGHT + 4.0, 3.0),
             ))
             .id();
+        if let Some(look) = look {
+            app.world_mut().entity_mut(player).insert(look);
+        }
         let camera = app
             .world_mut()
             .spawn((PlayerCamera { chemist: player }, Transform::default()))
@@ -155,5 +167,35 @@ mod tests {
             app.world().get::<Transform>(camera).unwrap().translation.y,
             4.0 + EYE_HEIGHT
         );
+    }
+
+    #[test]
+    fn eye_height_follows_the_species_and_every_fall_lands_on_the_floor() {
+        use crate::crew::{appearance::CrewSpecies, CrewAppearance};
+        let standing = |species| {
+            let (mut app, _, camera) = setup_as(Some(CrewAppearance {
+                species,
+                ..default()
+            }));
+            step(&mut app, 0.016);
+            app.world().get::<Transform>(camera).unwrap().translation.y - 4.0
+        };
+        let human = standing(CrewSpecies::HumanFeminine);
+        let brine = standing(CrewSpecies::Brine);
+        let cairn = standing(CrewSpecies::Cairn);
+        assert!((human - EYE_HEIGHT).abs() < 1e-5);
+        assert!(cairn > human && human > brine, "{cairn} > {human} > {brine}");
+        assert!((cairn / human - 1.96 / 1.78).abs() < 1e-4);
+
+        for species in [CrewSpecies::Brine, CrewSpecies::Cairn] {
+            let (mut app, player, camera) = setup_as(Some(CrewAppearance {
+                species,
+                ..default()
+            }));
+            app.world_mut().get_mut::<Body>(player).unwrap().0.collapsed = true;
+            step(&mut app, 0.45);
+            let y = app.world().get::<Transform>(camera).unwrap().translation.y;
+            assert!((y - (4.0 + FLOOR_EYE_HEIGHT)).abs() < 0.001, "{species:?}: {y}");
+        }
     }
 }

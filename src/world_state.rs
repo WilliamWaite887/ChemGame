@@ -6,7 +6,7 @@
 //! not career totals. Keeping the formats apart lets this snapshot grow toward
 //! more entity kinds without coupling every gameplay module to `ProgressSave`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
@@ -183,8 +183,29 @@ struct WorldSave {
     crew: Vec<CrewSave>,
     #[serde(default)]
     appearances: HashMap<String, crate::crew::CrewAppearance>,
+    /// Every chemist who has ever built a look in this save, present or not.
+    #[serde(default)]
+    looks: BTreeMap<AccountId, crate::crew::CrewAppearance>,
     #[serde(default)]
     machines: Vec<MachineSave>,
+}
+
+/// The saved looks alone, for the menu and the Steam lobby, which run before
+/// `load_world`. Missing or unreadable reads as "nobody has one yet".
+pub fn saved_looks(slot: &SaveSlot) -> BTreeMap<AccountId, crate::crew::CrewAppearance> {
+    looks_at(&slot.world_path())
+}
+
+fn looks_at(path: &std::path::Path) -> BTreeMap<AccountId, crate::crew::CrewAppearance> {
+    #[derive(Deserialize)]
+    struct LooksOnly {
+        #[serde(default)]
+        looks: BTreeMap<AccountId, crate::crew::CrewAppearance>,
+    }
+    crate::saves::read_slot_text(path)
+        .and_then(|text| ron::from_str::<LooksOnly>(&text).ok())
+        .map(|save| save.looks)
+        .unwrap_or_default()
 }
 
 impl WorldSave {
@@ -552,6 +573,7 @@ fn load_world(mut commands: Commands, slot: Option<Res<SaveSlot>>) {
     commands.insert_resource(WorldAutosaveClock::default());
     commands.insert_resource(crate::security_case::SecurityCaseState::default());
     commands.insert_resource(crate::crew::appearance::AppearanceRoster::default());
+    commands.insert_resource(crate::player::PlayerLooks::default());
     let Some(slot) = slot else {
         commands.insert_resource(PendingWorldState::default());
         return;
@@ -584,6 +606,7 @@ fn load_world(mut commands: Commands, slot: Option<Res<SaveSlot>>) {
                 }
             }
             commands.insert_resource(crate::crew::appearance::AppearanceRoster(save.appearances));
+            commands.insert_resource(crate::player::PlayerLooks(save.looks));
             commands.insert_resource(save.security);
             commands.insert_resource(PendingWorldState {
                 loaded_from_disk: true,
@@ -1124,6 +1147,7 @@ type ItemQuery<'w, 's> = Query<
 #[derive(SystemParam)]
 struct SnapshotSource<'w, 's> {
     appearances: Option<Res<'w, crate::crew::appearance::AppearanceRoster>>,
+    looks: Option<Res<'w, crate::player::PlayerLooks>>,
     players: PlayerQuery<'w, 's>,
     items: ItemQuery<'w, 's>,
     slot_c: Query<'w, 's, &'static InSlotC>,
@@ -1475,6 +1499,10 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
             }
             appearances
         },
+        looks: source
+            .looks
+            .as_ref()
+            .map_or_else(BTreeMap::new, |looks| looks.0.clone()),
         players,
         placed,
         security: source.security.as_deref().cloned().unwrap_or_default(),
@@ -2085,6 +2113,34 @@ mod tests {
     fn sparse_older_world_snapshot_remains_readable() {
         let save: WorldSave = ron::from_str("(players: [], placed: [])").unwrap();
         assert_eq!(save.version, 0);
+        assert!(save.looks.is_empty());
+    }
+
+    #[test]
+    fn every_saved_look_round_trips_and_is_readable_before_loading() {
+        let look = |skin_tone| crate::crew::CrewAppearance {
+            species: crate::crew::appearance::CrewSpecies::Cairn,
+            skin_tone,
+            ..default()
+        };
+        // More chemists than fit in a lab at once.
+        let looks: BTreeMap<_, _> = (1..=6u8)
+            .map(|i| (AccountId::from_bytes([i; 16]), look(i % 6)))
+            .collect();
+        let text = ron::to_string(&WorldSave {
+            looks: looks.clone(),
+            ..default()
+        })
+        .unwrap();
+        assert_eq!(ron::from_str::<WorldSave>(&text).unwrap().looks, looks);
+        // Plain RON is the legacy import path, so no integrity key is touched.
+        let dir = std::env::temp_dir().join(format!("chemgame-looks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("world.ron");
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(looks_at(&path), looks);
+        assert!(looks_at(&dir.join("missing.ron")).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

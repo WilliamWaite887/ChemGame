@@ -63,7 +63,7 @@ pub mod steam;
 /// Explicit revision for replicated Rust types that are not represented by
 /// the authored chemistry catalogs below. Bump it when one of those wire
 /// shapes changes incompatibly.
-const PROTOCOL_REVISION: u64 = 53;
+const PROTOCOL_REVISION: u64 = 54;
 
 /// FNV-1a is deliberately small and `const`: the protocol id is derived at
 /// compile time from every catalog whose list position crosses the wire.
@@ -222,6 +222,9 @@ pub struct ConnectedAccount(pub AccountId);
 #[derive(Message, Clone, Copy, Debug, Serialize, Deserialize)]
 struct AccountHello {
     account: AccountId,
+    /// The look just built in the character creator, if this guest needed
+    /// one. Otherwise the host's save already has theirs.
+    look: Option<CrewAppearance>,
 }
 
 #[derive(Message, Clone, Debug, Serialize, Deserialize)]
@@ -653,9 +656,14 @@ impl Plugin for NetPlugin {
 }
 
 /// Starts the game-level half of joining after the transport/protocol handshake.
-fn send_account_hello(account: Res<LocalAccount>, mut hello: MessageWriter<AccountHello>) {
+fn send_account_hello(
+    account: Res<LocalAccount>,
+    chosen: Option<Res<crate::player::ChosenLook>>,
+    mut hello: MessageWriter<AccountHello>,
+) {
     hello.write(AccountHello {
         account: account.id,
+        look: chosen.and_then(|chosen| chosen.0),
     });
 }
 
@@ -670,6 +678,7 @@ fn bind_accounts(
     // Absent for a LAN game, a singleplayer save and every existing test,
     // which is exactly the "no cap beyond the transport's own" case.
     settings: Option<Res<lobby::LobbySettings>>,
+    mut looks: Option<ResMut<crate::player::PlayerLooks>>,
 ) {
     // Commands are deferred, so this frame-local map is deliberately updated
     // as hellos are accepted. Without it, two clients claiming the same ID in
@@ -732,6 +741,10 @@ fn bind_accounts(
             continue;
         }
 
+        // Stored before the chemist spawns, so `assign_player_looks` finds it.
+        if let (Some(look), Some(looks)) = (incoming.message.look, looks.as_deref_mut()) {
+            looks.0.insert(account, look);
+        }
         commands.entity(client).insert(ConnectedAccount(account));
         bindings.insert(client, account);
         decisions.write(ToClients {
@@ -1491,7 +1504,7 @@ mod tests {
             .id();
         let chemist = server
             .world_mut()
-            .spawn((Replicated, Player, Transform::default()))
+            .spawn((Replicated, Player, CrewAppearance::default(), Transform::default()))
             .id();
 
         settle(&mut server, &mut client);
@@ -2190,7 +2203,10 @@ mod tests {
         let first = app.world_mut().spawn(AuthorizedClient).id();
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Client(first),
-            message: AccountHello { account },
+            message: AccountHello {
+                account,
+                look: None,
+            },
         });
         app.update();
         assert_eq!(
@@ -2201,7 +2217,10 @@ mod tests {
         // Repeating the same hello is harmless and does not disconnect.
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Client(first),
-            message: AccountHello { account },
+            message: AccountHello {
+                account,
+                look: None,
+            },
         });
         app.update();
         assert!(app
@@ -2212,7 +2231,10 @@ mod tests {
         let second = app.world_mut().spawn(AuthorizedClient).id();
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Client(second),
-            message: AccountHello { account },
+            message: AccountHello {
+                account,
+                look: None,
+            },
         });
         app.update();
         assert!(app.world().get::<ConnectedAccount>(second).is_none());
@@ -2221,6 +2243,51 @@ mod tests {
             1,
             "a second live connection cannot control the same saved chemist"
         );
+    }
+
+    #[test]
+    fn a_guests_new_look_is_saved_under_their_account_and_a_refused_one_is_not() {
+        let account = AccountId::from_bytes([12; 16]);
+        let look = CrewAppearance {
+            species: crate::crew::appearance::CrewSpecies::Loop,
+            skin_tone: 4,
+            ..default()
+        };
+        let mut app = App::new();
+        app.add_message::<FromClient<AccountHello>>()
+            .add_message::<ToClients<AccountDecision>>()
+            .add_message::<DisconnectRequest>()
+            .init_resource::<crate::player::PlayerLooks>()
+            .add_systems(Update, bind_accounts);
+        let first = app.world_mut().spawn(AuthorizedClient).id();
+        app.world_mut().write_message(FromClient {
+            client_id: ClientId::Client(first),
+            message: AccountHello {
+                account,
+                look: Some(look),
+            },
+        });
+        app.update();
+        let saved = |app: &App| {
+            app.world()
+                .resource::<crate::player::PlayerLooks>()
+                .0
+                .get(&account)
+                .copied()
+        };
+        assert_eq!(saved(&app), Some(look));
+
+        // A duplicate connection is refused before it can restyle anyone.
+        let second = app.world_mut().spawn(AuthorizedClient).id();
+        app.world_mut().write_message(FromClient {
+            client_id: ClientId::Client(second),
+            message: AccountHello {
+                account,
+                look: Some(CrewAppearance::default()),
+            },
+        });
+        app.update();
+        assert_eq!(saved(&app), Some(look));
     }
 
     #[test]
@@ -2236,7 +2303,10 @@ mod tests {
         for client in [first, second] {
             app.world_mut().write_message(FromClient {
                 client_id: ClientId::Client(client),
-                message: AccountHello { account },
+                message: AccountHello {
+                account,
+                look: None,
+            },
             });
         }
         app.update();
@@ -2277,6 +2347,7 @@ mod tests {
                 client_id: ClientId::Client(client),
                 message: AccountHello {
                     account: AccountId::from_bytes([byte; 16]),
+                    look: None,
                 },
             });
         }
@@ -2314,6 +2385,7 @@ mod tests {
                 client_id: ClientId::Client(*client),
                 message: AccountHello {
                     account: AccountId::from_bytes([index as u8 + 31; 16]),
+                    look: None,
                 },
             });
         }

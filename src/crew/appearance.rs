@@ -15,6 +15,136 @@ pub enum CrewSpecies {
     Loop,
 }
 
+/// Indexed by `CrewAppearance::hair_color`. Append only: saved crew keep
+/// their index.
+pub(crate) const HAIR_COLORS: [[f32; 3]; 8] = [
+    [0.12, 0.095, 0.085],
+    [0.35, 0.22, 0.15],
+    [0.55, 0.27, 0.16],
+    [0.77, 0.79, 0.81],
+    [0.82, 0.68, 0.42],
+    [0.80, 0.40, 0.16],
+    [0.86, 0.42, 0.66],
+    [0.22, 0.58, 0.62],
+];
+
+/// Indexed by `CrewAppearance::skin_tone` on a human. Append only.
+const HUMAN_SKIN: [[f32; 3]; 6] = [
+    [0.81, 0.62, 0.46],
+    [0.64, 0.43, 0.28],
+    [0.38, 0.235, 0.17],
+    [0.25, 0.15, 0.105],
+    [0.93, 0.78, 0.66],
+    [0.72, 0.55, 0.36],
+];
+
+// Each alien's first entry is its authored colour (`npc_crew_geometry.py`).
+const BRINE_SKIN: [[f32; 3]; 6] = [
+    [0.36, 0.65, 0.64],
+    [0.22, 0.45, 0.38],
+    [0.86, 0.50, 0.45],
+    [0.20, 0.32, 0.55],
+    [0.80, 0.82, 0.78],
+    [0.72, 0.62, 0.42],
+];
+const VEIL_SKIN: [[f32; 3]; 6] = [
+    [0.65, 0.59, 0.77],
+    [0.78, 0.55, 0.62],
+    [0.58, 0.74, 0.66],
+    [0.62, 0.62, 0.66],
+    [0.40, 0.30, 0.55],
+    [0.84, 0.72, 0.45],
+];
+const CAIRN_SKIN: [[f32; 3]; 6] = [
+    [0.36, 0.35, 0.32],
+    [0.70, 0.56, 0.40],
+    [0.32, 0.38, 0.46],
+    [0.45, 0.25, 0.22],
+    [0.38, 0.45, 0.30],
+    [0.80, 0.78, 0.72],
+];
+const LOOP_SKIN: [[f32; 3]; 6] = [
+    [0.77, 0.36, 0.18],
+    [0.30, 0.62, 0.52],
+    [0.80, 0.62, 0.25],
+    [0.22, 0.36, 0.70],
+    [0.50, 0.24, 0.42],
+    [0.85, 0.80, 0.68],
+];
+
+impl CrewSpecies {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::HumanMasculine,
+        Self::HumanFeminine,
+        Self::Brine,
+        Self::Veil,
+        Self::Cairn,
+        Self::Loop,
+    ];
+
+    pub(crate) fn model_path(self) -> &'static str {
+        match self {
+            Self::HumanMasculine => "3dassets/glb/npc_crew_human_masculine.glb",
+            Self::HumanFeminine => "3dassets/glb/npc_crew_human_feminine.glb",
+            Self::Brine => "3dassets/glb/npc_crew_brine.glb",
+            Self::Veil => "3dassets/glb/npc_crew_veil.glb",
+            Self::Cairn => "3dassets/glb/npc_crew_cairn.glb",
+            Self::Loop => "3dassets/glb/npc_crew_loop.glb",
+        }
+    }
+
+    pub(crate) fn is_human(self) -> bool {
+        matches!(self, Self::HumanMasculine | Self::HumanFeminine)
+    }
+
+    /// What `hair_style` 0..4 is on this body (`HAIR_POOLS` in
+    /// `npc_crew_geometry.py`). Aliens have none.
+    pub(crate) fn hair_styles(self) -> &'static [&'static str] {
+        match self {
+            Self::HumanMasculine => &["Cropped", "Side part", "Quiff", "Short curls"],
+            Self::HumanFeminine => &["Bob", "Ponytail", "Bun", "Long sweep"],
+            Self::Brine | Self::Veil | Self::Cairn | Self::Loop => &[],
+        }
+    }
+
+    /// What `skin_tone` indexes: human skin, or the alien's body colour.
+    pub(crate) fn skin_palette(self) -> &'static [[f32; 3]] {
+        match self {
+            Self::HumanMasculine | Self::HumanFeminine => &HUMAN_SKIN,
+            Self::Brine => &BRINE_SKIN,
+            Self::Veil => &VEIL_SKIN,
+            Self::Cairn => &CAIRN_SKIN,
+            Self::Loop => &LOOP_SKIN,
+        }
+    }
+
+    /// Height against a 1.78 m human, as built by `build_npc_crew.py`.
+    pub(crate) fn height_scale(self) -> f32 {
+        match self {
+            Self::HumanMasculine | Self::HumanFeminine => 1.0,
+            Self::Brine | Self::Loop => 1.56 / 1.78,
+            Self::Veil => 1.87 / 1.78,
+            Self::Cairn => 1.96 / 1.78,
+        }
+    }
+
+    /// The authored material on an alien's skin. Bevy names a glTF
+    /// primitive `"{mesh}.{material}"`, so this suffix finds it.
+    fn body_material(self) -> Option<&'static str> {
+        match self {
+            Self::HumanMasculine | Self::HumanFeminine => None,
+            Self::Brine => Some(".Brine muted sea glass"),
+            Self::Veil => Some(".Veil membrane"),
+            Self::Cairn => Some(".Cairn charcoal stone"),
+            Self::Loop => Some(".Loop rust orange"),
+        }
+    }
+}
+
+fn swatch(palette: &[[f32; 3]], index: u8) -> [f32; 3] {
+    *palette.get(index as usize).unwrap_or(&palette[0])
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct AppearanceRoster(pub(crate) HashMap<String, CrewAppearance>);
 
@@ -34,8 +164,8 @@ impl CrewAppearance {
             species,
             face_variant: rand::random_range(0..3),
             hair_style: rand::random_range(0..4),
-            hair_color: rand::random_range(0..4),
-            skin_tone: rand::random_range(0..4),
+            hair_color: rand::random_range(0..HAIR_COLORS.len() as u8),
+            skin_tone: rand::random_range(0..species.skin_palette().len() as u8),
             mutation_seed: rand::random(),
         }
     }
@@ -56,6 +186,26 @@ fn marker_index(name: &str, prefix: &str) -> Option<u8> {
     // Blender may suffix duplicate datablock names; only the numeric marker
     // before that suffix is meaningful. Mesh names have a nonnumeric prefix.
     value.split('.').next()?.parse().ok()
+}
+
+/// Whether a marker node of a species scene shows for this look, body form
+/// (see [`visual_form`]) and outfit. `None` for a node that is not a marker.
+pub(crate) fn marker_visible(
+    name: &str,
+    appearance: &CrewAppearance,
+    form: u8,
+    outfit: CultOutfit,
+) -> Option<bool> {
+    let style = appearance.hair_style.min(3);
+    if let Some(index) = marker_index(name, "NpcCult") {
+        Some(index == outfit as u8)
+    } else if let Some(index) = marker_index(name, "NpcForm") {
+        Some(index == form)
+    } else if let Some(index) = marker_index(name, "NpcHair") {
+        Some(form != 1 && index == style)
+    } else {
+        marker_index(name, "NpcRevealHair").map(|index| form == 1 && index == style)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,15 +252,9 @@ pub(crate) fn configure_models(
     )>,
 ) {
     for (entity, name, mut visibility) in &mut nodes {
-        let form_marker = marker_index(name.as_str(), "NpcForm");
-        let hair_marker = marker_index(name.as_str(), "NpcHair");
-        let revealed_hair = marker_index(name.as_str(), "NpcRevealHair");
-        let outfit_marker = marker_index(name.as_str(), "NpcCult");
-        if form_marker.is_none()
-            && hair_marker.is_none()
-            && revealed_hair.is_none()
-            && outfit_marker.is_none()
-        {
+        // Cheap reject before the ancestor walk; the form and outfit do not
+        // change whether a name is a marker.
+        if marker_visible(name.as_str(), &default(), 0, CultOutfit::Civilian).is_none() {
             continue;
         }
         let Some(root) = crew_visual_ancestor(entity, &parents, &visuals) else {
@@ -130,15 +274,13 @@ pub(crate) fn configure_models(
                 blood.0.status(chem_sim::StatusKind::Mutating).intensity
             }),
         );
-        let selected = if let Some(index) = outfit_marker {
-            index == cult_outfit(cultist, vested) as u8
-        } else if let Some(index) = form_marker {
-            index == current
-        } else if let Some(index) = hair_marker {
-            current != 1 && index == visual.appearance.hair_style.min(3)
-        } else {
-            current == 1 && revealed_hair == Some(visual.appearance.hair_style.min(3))
-        };
+        let selected = marker_visible(
+            name.as_str(),
+            &visual.appearance,
+            current,
+            cult_outfit(cultist, vested),
+        )
+        .unwrap_or(false);
         let wanted = if selected {
             Visibility::Inherited
         } else {
@@ -212,28 +354,27 @@ pub(crate) fn part_color(
             "Engineering" => [0.94, 0.72, 0.24],
             "Cargo" => [0.72, 0.52, 0.29],
             "Botany" => [0.63, 0.84, 0.48],
+            // The player rig's Chemistry_Teal accent, so chemists stay
+            // recognisable out of the old lab coat.
+            "Chemistry" => [0.15, 0.68, 0.665],
             _ => [0.62, 0.66, 0.72],
         };
         return Color::srgb(rgb[0], rgb[1], rgb[2]);
     }
     if name.starts_with("NpcHairMesh__") {
-        let colors = [
-            [0.12, 0.095, 0.085],
-            [0.35, 0.22, 0.15],
-            [0.55, 0.27, 0.16],
-            [0.77, 0.79, 0.81],
-        ];
-        let rgb = colors[appearance.hair_color.min(3) as usize];
+        let rgb = swatch(&HAIR_COLORS, appearance.hair_color);
+        return Color::srgb(rgb[0], rgb[1], rgb[2]);
+    }
+    if appearance
+        .species
+        .body_material()
+        .is_some_and(|material| name.ends_with(material))
+    {
+        let rgb = swatch(appearance.species.skin_palette(), appearance.skin_tone);
         return Color::srgb(rgb[0], rgb[1], rgb[2]);
     }
     if let Some(skin) = name.strip_prefix("NpcSkin") {
-        let colors = [
-            [0.81, 0.62, 0.46],
-            [0.64, 0.43, 0.28],
-            [0.38, 0.235, 0.17],
-            [0.25, 0.15, 0.105],
-        ];
-        let mut rgb = colors[appearance.skin_tone.min(3) as usize];
+        let mut rgb = swatch(&HUMAN_SKIN, appearance.skin_tone);
         let severity = skin
             .chars()
             .next()
@@ -427,7 +568,63 @@ mod tests {
             postcard::from_bytes::<CrewAppearance>(&bytes).unwrap(),
             appearance
         );
-        assert!(appearance.hair_style < 4 && appearance.skin_tone < 4 && appearance.hair_color < 4);
+        assert!(appearance.hair_style < 4);
+    }
+    #[test]
+    fn random_looks_stay_inside_their_species_palette() {
+        for _ in 0..500 {
+            let look = CrewAppearance::random();
+            assert!((look.hair_color as usize) < HAIR_COLORS.len());
+            assert!((look.skin_tone as usize) < look.species.skin_palette().len());
+        }
+    }
+    #[test]
+    fn alien_skin_takes_the_chosen_colour_and_its_face_does_not() {
+        let look = CrewAppearance {
+            species: CrewSpecies::Veil,
+            skin_tone: 2,
+            ..default()
+        };
+        let civilian = CultOutfit::Civilian;
+        let rgb = VEIL_SKIN[2];
+        assert_eq!(
+            part_color("NpcPart__Veil torso.Veil membrane", "Bridge", &look, civilian, Color::WHITE),
+            Color::srgb(rgb[0], rgb[1], rgb[2])
+        );
+        assert_eq!(
+            part_color(
+                "NpcPart__Veil inner head.Veil recessed face",
+                "Bridge",
+                &look,
+                civilian,
+                Color::WHITE
+            ),
+            Color::WHITE
+        );
+        // Another species' material is not this one's skin.
+        assert_eq!(
+            part_color("NpcPart__Brine head.Brine muted sea glass", "Bridge", &look, civilian, Color::WHITE),
+            Color::WHITE
+        );
+    }
+    #[test]
+    fn markers_pick_one_form_hair_and_outfit() {
+        let look = CrewAppearance {
+            hair_style: 2,
+            ..default()
+        };
+        let civilian = CultOutfit::Civilian;
+        assert_eq!(marker_visible("NpcForm0", &look, 0, civilian), Some(true));
+        assert_eq!(marker_visible("NpcForm3", &look, 0, civilian), Some(false));
+        assert_eq!(marker_visible("NpcHair2", &look, 0, civilian), Some(true));
+        assert_eq!(marker_visible("NpcHair1", &look, 0, civilian), Some(false));
+        assert_eq!(marker_visible("NpcHair2", &look, 1, civilian), Some(false));
+        assert_eq!(marker_visible("NpcRevealHair2", &look, 1, civilian), Some(true));
+        assert_eq!(marker_visible("NpcRevealHair2", &look, 0, civilian), Some(false));
+        assert_eq!(marker_visible("NpcCult1", &look, 0, civilian), Some(false));
+        assert_eq!(marker_visible("NpcCult1", &look, 0, CultOutfit::Watching), Some(true));
+        assert_eq!(marker_visible("NpcHairMesh__scalp", &look, 0, civilian), None);
+        assert_eq!(marker_visible("NpcSkin0__head", &look, 0, civilian), None);
     }
     #[test]
     fn bridge_and_service_clothes_match_the_door_palette() {

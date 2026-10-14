@@ -807,51 +807,13 @@ fn load_crew_assets(
     asset_server: Res<AssetServer>,
     mut animation_graphs: ResMut<Assets<AnimationGraph>>,
 ) {
+    // Slot 0 is the herald; the species follow in `CrewSpecies` order.
+    let paths = std::iter::once("3dassets/glb/first_char_corwin.glb")
+        .chain(appearance::CrewSpecies::ALL.map(appearance::CrewSpecies::model_path));
     let assets = CrewAssets {
-        models: vec![
-            load_crew_model(
-                &mut commands,
-                "3dassets/glb/first_char_corwin.glb",
-                &asset_server,
-                &mut animation_graphs,
-            ),
-            load_crew_model(
-                &mut commands,
-                "3dassets/glb/npc_crew_human_masculine.glb",
-                &asset_server,
-                &mut animation_graphs,
-            ),
-            load_crew_model(
-                &mut commands,
-                "3dassets/glb/npc_crew_human_feminine.glb",
-                &asset_server,
-                &mut animation_graphs,
-            ),
-            load_crew_model(
-                &mut commands,
-                "3dassets/glb/npc_crew_brine.glb",
-                &asset_server,
-                &mut animation_graphs,
-            ),
-            load_crew_model(
-                &mut commands,
-                "3dassets/glb/npc_crew_veil.glb",
-                &asset_server,
-                &mut animation_graphs,
-            ),
-            load_crew_model(
-                &mut commands,
-                "3dassets/glb/npc_crew_cairn.glb",
-                &asset_server,
-                &mut animation_graphs,
-            ),
-            load_crew_model(
-                &mut commands,
-                "3dassets/glb/npc_crew_loop.glb",
-                &asset_server,
-                &mut animation_graphs,
-            ),
-        ],
+        models: paths
+            .map(|path| load_crew_model(&mut commands, path, &asset_server, &mut animation_graphs))
+            .collect(),
     };
     commands.insert_resource(assets);
 }

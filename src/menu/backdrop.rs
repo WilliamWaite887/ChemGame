@@ -12,6 +12,23 @@ const REACTION_ORIGIN: Vec3 = Vec3::new(1.35, 0.0, 0.35);
 const LIQUID_CENTER: Vec3 = Vec3::new(1.30, 0.91, 1.04);
 const BUBBLE_COUNT: usize = 18;
 
+// Framed for the uncovered right-hand two thirds of a widescreen window:
+// close enough that the bay reads as a place rather than a model, and
+// aimed just left of it so the reaction chamber lands off-centre right.
+const CAMERA_BASE: Vec3 = Vec3::new(4.65, 2.72, 5.55);
+const CAMERA_TARGET: Vec3 = Vec3::new(0.55, 1.03, 0.52);
+
+/// Where the character creator's preview stands: on the bay floor in front of
+/// the island, clear of the reaction chamber. The y is the floor top plus the
+/// crew rigs' 0.93 m from root to sole.
+pub(super) const PREVIEW_ROOT: Vec3 = Vec3::new(2.75, 0.98, 1.05);
+/// Turned three-quarters, toward the panel.
+pub(super) const PREVIEW_YAW: f32 = -0.32;
+// Frames the preview to the right of the panel, the tallest species with room
+// to spare. One fixed frame, so a Cairn really is taller than a Brine.
+const CREATOR_CAMERA_BASE: Vec3 = Vec3::new(3.45, 1.4, 4.45);
+const CREATOR_CAMERA_TARGET: Vec3 = Vec3::new(1.62, 1.05, 1.28);
+
 #[derive(Resource)]
 pub(super) struct MenuSceneAssets {
     bay: Handle<WorldAsset>,
@@ -175,11 +192,6 @@ pub(crate) fn ensure_environment(
         ChildOf(root),
     ));
 
-    // Framed for the uncovered right-hand two thirds of a widescreen window:
-    // close enough that the bay reads as a place rather than a model, and
-    // aimed just left of it so the reaction chamber lands off-centre right.
-    let camera_base = Vec3::new(4.65, 2.72, 5.55);
-    let camera_target = Vec3::new(0.55, 1.03, 0.52);
     commands.spawn((
         Camera3d::default(),
         Camera {
@@ -187,10 +199,10 @@ pub(crate) fn ensure_environment(
             clear_color: Color::srgb(0.025, 0.038, 0.055).into(),
             ..default()
         },
-        Transform::from_translation(camera_base).looking_at(camera_target, Vec3::Y),
+        Transform::from_translation(CAMERA_BASE).looking_at(CAMERA_TARGET, Vec3::Y),
         MenuSceneCamera {
-            base: camera_base,
-            target: camera_target,
+            base: CAMERA_BASE,
+            target: CAMERA_TARGET,
         },
         ChildOf(root),
     ));
@@ -246,6 +258,22 @@ pub(super) fn animate_environment(
             );
         let scale = 0.55 + travel * 0.8;
         transform.scale = Vec3::splat(scale);
+    }
+}
+
+/// Every frame the character creator is up, since the camera may not exist on
+/// the frame the screen opens from a lobby.
+pub(super) fn frame_creator(mut cameras: Query<&mut MenuSceneCamera>) {
+    for mut camera in &mut cameras {
+        camera.base = CREATOR_CAMERA_BASE;
+        camera.target = CREATOR_CAMERA_TARGET;
+    }
+}
+
+pub(super) fn frame_bay(mut cameras: Query<&mut MenuSceneCamera>) {
+    for mut camera in &mut cameras {
+        camera.base = CAMERA_BASE;
+        camera.target = CAMERA_TARGET;
     }
 }
 

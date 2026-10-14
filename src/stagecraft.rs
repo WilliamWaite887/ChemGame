@@ -386,18 +386,19 @@ fn animate_items(
                 .unwrap_or(crate::containers::Hand::Right);
             // Your own item goes in your viewmodel's hand; until that has
             // loaded it stays where `carry_held_containers` hung it.
+            // A first-person hand also says how far its arms are drawn in.
             let hand = if first_person {
                 viewmodel_hands
                     .iter()
                     .find(|(hand, _)| hand.0 == wanted)
-                    .map(|(_, at)| at)
+                    .map(|(hand, at)| (at, hand.1))
             } else {
                 hands
                     .iter()
                     .find(|(anchor, _)| anchor.actor == holder.0 && anchor.hand == wanted)
-                    .map(|(_, at)| at)
+                    .map(|(_, at)| (at, 1.0))
             };
-            if let Some(hand) = hand {
+            if let Some((hand, squeeze)) = hand {
                 let weapon = weapons.get(visual.0).ok();
                 let radius = if weapon.is_some() {
                     WEAPON_GRIP_RADIUS
@@ -406,7 +407,11 @@ fn animate_items(
                         .get(visual.0)
                         .map_or(HELD_ITEM_RADIUS, |item| item.kind.dimensions().0)
                 };
-                let point = hand.transform_point(palm_seat(wanted, radius));
+                // The squeeze narrows the hand's own sideways axis too; undo
+                // it, or the item sinks into the fingers.
+                let seat = palm_seat(wanted, radius);
+                let seat = Vec3::new(seat.x / squeeze.max(0.1), seat.y, seat.z);
+                let point = hand.transform_point(seat);
                 t.translation = root.affine().inverse().transform_point3(point);
                 // A beaker stays upright whatever the wrist does; a weapon is
                 // gripped, so it turns with the hand. The hand joint's +Z is

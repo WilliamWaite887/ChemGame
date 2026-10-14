@@ -23,6 +23,8 @@ use crate::character_animation::{
     CharacterAnimation, CharacterNodes, PresentedSymptom, ReactionSelection,
 };
 use crate::chem_data::ChemDb;
+use crate::crew::appearance::{self, CrewSpecies, CultOutfit};
+use crate::crew::CrewAppearance;
 use crate::interaction::{Focus, InteractionMode};
 use crate::lab::{self, Solid};
 use crate::net::{is_authority, AccountId, ConnectedAccount, LocalAccount};
@@ -52,8 +54,14 @@ pub struct PlayerPlugin;
 impl Plugin for PlayerPlugin {
     fn build(&self, app: &mut App) {
         viewmodel::register(app);
-        app.add_mapped_server_message::<YouAreChemist>(Channel::Ordered)
+        app.init_resource::<PlayerLooks>()
+            .init_resource::<ChosenLook>()
+            .add_mapped_server_message::<YouAreChemist>(Channel::Ordered)
             .add_client_message::<MoveInput>(Channel::Unreliable)
+            .add_systems(
+                OnEnter(AppState::MainMenu),
+                |mut chosen: ResMut<ChosenLook>| chosen.0 = None,
+            )
             .add_systems(
                 OnEnter(AppState::Playing),
                 (
@@ -62,6 +70,8 @@ impl Plugin for PlayerPlugin {
                     spawn_host_chemist.run_if(is_authority),
                 ),
             )
+            // Ungated: the character creator's preview wears a look too.
+            .add_systems(Update, wear_looks)
             .add_systems(
                 Update,
                 (
@@ -70,6 +80,7 @@ impl Plugin for PlayerPlugin {
                     // client".
                     (
                         spawn_joining_chemists,
+                        assign_player_looks.after(spawn_joining_chemists),
                         despawn_leaving_chemists,
                         expire_reconnect_grace,
                         (receive_move_input, apply_move_input).chain(),
@@ -78,8 +89,7 @@ impl Plugin for PlayerPlugin {
                     // Local presentation, runs everywhere.
                     (
                         dress_chemists,
-                        configure_chemist_faces.after(dress_chemists),
-                        tag_chemist_surfaces.after(dress_chemists),
+                        tag_chemist_surfaces.after(dress_chemists).after(wear_looks),
                         attach_chemist_animation.after(dress_chemists),
                         drive_chemist_animation
                             .after(attach_chemist_animation)
@@ -138,6 +148,41 @@ pub struct Player;
 /// in `world.ron`. It carries no secret and grants no authority by itself.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayerAccount(pub AccountId);
+
+/// Authority: every look this save remembers, by account. Absent players keep
+/// theirs, so it holds far more people than fit in the lab at once.
+#[derive(Resource, Default)]
+pub struct PlayerLooks(pub std::collections::BTreeMap<AccountId, CrewAppearance>);
+
+/// The look this player just built in the character creator, for the next
+/// chemist they become. Cleared on returning to the main menu.
+#[derive(Resource, Default)]
+pub struct ChosenLook(pub Option<CrewAppearance>);
+
+/// A chemist wears the look just built in the creator, else the one this save
+/// remembers, else a roll (command-line launches skip the creator). A chemist
+/// carries the crew's own [`CrewAppearance`], so it replicates the same way.
+#[allow(clippy::type_complexity)]
+fn assign_player_looks(
+    mut commands: Commands,
+    local: Res<LocalAccount>,
+    mut chosen: ResMut<ChosenLook>,
+    mut looks: ResMut<PlayerLooks>,
+    added: Query<(Entity, &PlayerAccount), (Added<PlayerAccount>, Without<CrewAppearance>)>,
+) {
+    for (chemist, account) in &added {
+        let fresh = if account.0 == local.id {
+            chosen.0.take()
+        } else {
+            None
+        };
+        let look = fresh
+            .or_else(|| looks.0.get(&account.0).copied())
+            .unwrap_or_else(CrewAppearance::random);
+        looks.0.insert(account.0, look);
+        commands.entity(chemist).insert(look);
+    }
+}
 
 /// The adjectives half of [`display_name`]'s word pair.
 ///
@@ -514,12 +559,43 @@ fn adopt_my_chemist(mut commands: Commands, mut assigned: MessageReader<YouAreCh
     }
 }
 
-/// The player/Chemistry version of the shared station character rig.
+/// Every species a chemist can be, in [`CrewSpecies`] order: the crew's own
+/// rigs, so a chemist is built exactly like the people they serve.
 #[derive(Resource)]
 pub(crate) struct ChemistAssets {
-    model: Handle<WorldAsset>,
-    animation_graph: Handle<AnimationGraph>,
+    models: Vec<ChemistModel>,
+    /// Shared: every graph is built from the same clip manifest, so a node
+    /// index means the same clip in each.
     animation_nodes: CharacterNodes,
+}
+
+pub(crate) struct ChemistModel {
+    pub(crate) scene: Handle<WorldAsset>,
+    pub(crate) animation_graph: Handle<AnimationGraph>,
+}
+
+impl ChemistAssets {
+    pub(crate) fn model(&self, species: CrewSpecies) -> &ChemistModel {
+        &self.models[species as usize]
+    }
+
+    pub(crate) fn animation_nodes(&self) -> &CharacterNodes {
+        &self.animation_nodes
+    }
+
+    /// Placeholder handles for every species, for tests with no asset server.
+    #[cfg(test)]
+    pub(crate) fn placeholder(animation_graph: Handle<AnimationGraph>, nodes: CharacterNodes) -> Self {
+        Self {
+            models: CrewSpecies::ALL
+                .map(|_| ChemistModel {
+                    scene: Handle::default(),
+                    animation_graph: animation_graph.clone(),
+                })
+                .into(),
+            animation_nodes: nodes,
+        }
+    }
 }
 
 pub(crate) fn load_chemist_assets(
@@ -527,14 +603,92 @@ pub(crate) fn load_chemist_assets(
     asset_server: Res<AssetServer>,
     mut animation_graphs: ResMut<Assets<AnimationGraph>>,
 ) {
-    let path = "3dassets/glb/first_char_player.glb";
-    let (graph, nodes) =
-        load_character_graph(&mut commands, &asset_server, &mut animation_graphs, path);
+    let mut animation_nodes = None;
+    let models = CrewSpecies::ALL
+        .map(|species| {
+            let path = species.model_path();
+            let (graph, nodes) =
+                load_character_graph(&mut commands, &asset_server, &mut animation_graphs, path);
+            debug_assert!(animation_nodes.is_none_or(|first| first == nodes));
+            animation_nodes = Some(nodes);
+            ChemistModel {
+                scene: asset_server.load(GltfAssetLabel::Scene(0).from_asset(path)),
+                animation_graph: graph,
+            }
+        })
+        .into();
     commands.insert_resource(ChemistAssets {
-        model: asset_server.load(GltfAssetLabel::Scene(0).from_asset(path)),
-        animation_graph: graph,
-        animation_nodes: nodes,
+        models,
+        animation_nodes: animation_nodes.expect("at least one species"),
     });
+}
+
+/// A species scene dressed in one look: a chemist's body, your own
+/// first-person arms, or the character creator's preview. See [`wear_looks`].
+#[derive(Component, Clone, Copy)]
+pub(crate) struct WornLook(pub(crate) CrewAppearance);
+
+/// As a [`WornLook`] scene spawns, shows only its plain body and chosen hair,
+/// and gives each mesh a private material in the look's colours. Chemists
+/// wear Chemistry's colour and never the crew's mutation or Cult forms.
+#[allow(clippy::type_complexity)]
+pub(crate) fn wear_looks(
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut nodes: Query<
+        (
+            Entity,
+            &Name,
+            Option<&mut Visibility>,
+            Option<&mut MeshMaterial3d<StandardMaterial>>,
+        ),
+        Added<Name>,
+    >,
+    parents: Query<&ChildOf>,
+    worn: Query<&WornLook>,
+) {
+    for (entity, name, visibility, material) in &mut nodes {
+        let Some(look) = worn_ancestor(entity, &parents, &worn) else {
+            continue;
+        };
+        let name = name.as_str();
+        if let (Some(shown), Some(mut visibility)) = (
+            appearance::marker_visible(name, &look, 0, CultOutfit::Civilian),
+            visibility,
+        ) {
+            *visibility = if shown {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            };
+        }
+        if let Some(mut material) = material {
+            let Some(mut source) = materials.get(&material.0).cloned() else {
+                continue;
+            };
+            source.base_color = appearance::part_color(
+                name,
+                "Chemistry",
+                &look,
+                CultOutfit::Civilian,
+                source.base_color,
+            );
+            material.0 = materials.add(source);
+        }
+    }
+}
+
+fn worn_ancestor(
+    mut entity: Entity,
+    parents: &Query<&ChildOf>,
+    worn: &Query<&WornLook>,
+) -> Option<CrewAppearance> {
+    for _ in 0..64 {
+        if let Ok(look) = worn.get(entity) {
+            return Some(look.0);
+        }
+        entity = parents.get(entity).ok()?.parent();
+    }
+    None
 }
 
 /// The imported visual root, and the chemist it belongs to.
@@ -546,6 +700,7 @@ pub(crate) struct ChemistBody {
     pub(crate) chemist: Entity,
     pub(crate) rest: Vec3,
     pub(crate) rest_rotation: Quat,
+    species: CrewSpecies,
 }
 
 /// A privately cloned material below an imported chemist scene.
@@ -557,9 +712,6 @@ pub(crate) struct ChemistSurface {
 }
 
 #[derive(Component)]
-struct ChemistFaceConfigured;
-
-#[derive(Component)]
 struct ChemistAnimationController {
     chemist: Entity,
     current: CharacterAnimation,
@@ -569,21 +721,32 @@ struct ChemistAnimationController {
     motion_hold: f32,
 }
 
-/// Gives every chemist something to look at.
+/// Gives every chemist something to look at: their own species, in their own
+/// colours.
 ///
-/// Runs on both ends against `Added<Player>`, so it covers a chemist spawned
-/// locally and one that arrived by replication without either being a special
-/// case. The mesh is deliberately not replicated: it is presentation, and the
-/// other end can build it from the marker alone.
+/// Runs on both ends against the replicated [`CrewAppearance`], so it covers
+/// a chemist spawned locally and one that arrived by replication without
+/// either being a special case. Keyed on the look rather than `Added<Player>`
+/// because the authority assigns it a frame after the chemist spawns, and a
+/// client can receive the two apart. The mesh is deliberately not replicated:
+/// it is presentation, and the other end can build it from the look alone.
+#[allow(clippy::type_complexity)]
 pub(crate) fn dress_chemists(
     mut commands: Commands,
     assets: Option<Res<ChemistAssets>>,
-    chemists: Query<Entity, Added<Player>>,
+    chemists: Query<(Entity, &CrewAppearance), (With<Player>, Changed<CrewAppearance>)>,
+    children: Query<&Children>,
+    bodies: Query<(), With<ChemistBody>>,
 ) {
     let Some(assets) = assets else {
         return;
     };
-    for chemist in &chemists {
+    for (chemist, look) in &chemists {
+        if let Ok(children) = children.get(chemist) {
+            for child in children.iter().filter(|child| bodies.contains(*child)) {
+                commands.entity(child).despawn();
+            }
+        }
         // A replicated chemist arrives without `Visibility` — it is
         // presentation, so it is not on the wire — and a parent that has none
         // cannot propagate it to the parts below. Without this the other
@@ -593,15 +756,16 @@ pub(crate) fn dress_chemists(
             .insert_if_new(Visibility::default());
 
         // The chemist's own transform sits at eye height, so the body hangs
-        // below it rather than centring on it.
+        // below it with its feet on the floor, as a crew member's does below
+        // `BODY_OFFSET`.
         // `Visibility` is spelled out rather than left to `Mesh3d`'s required
         // components, because `hide_own_body` writes it: a part that only got
         // one implicitly is a part the hiding query cannot see.
-        let body_rest = Vec3::new(0.0, -0.75, 0.0);
+        let body_rest = Vec3::new(0.0, crate::crew::BODY_OFFSET - EYE_HEIGHT, 0.0);
         let body_rotation = Quat::from_rotation_y(std::f32::consts::PI);
         commands.spawn((
             Name::new("player chemistry character"),
-            WorldAssetRoot(assets.model.clone()),
+            WorldAssetRoot(assets.model(look.species).scene.clone()),
             // The camera and movement convention face -Z at zero yaw, while
             // Blender's authored character faces +Z after glTF conversion.
             Transform::from_translation(body_rest).with_rotation(body_rotation),
@@ -610,7 +774,9 @@ pub(crate) fn dress_chemists(
                 chemist,
                 rest: body_rest,
                 rest_rotation: body_rotation,
+                species: look.species,
             },
+            WornLook(*look),
             ChildOf(chemist),
         ));
     }
@@ -628,33 +794,6 @@ fn chemist_visual_ancestor(
         entity = parents.get(entity).ok()?.parent();
     }
     None
-}
-
-fn chemist_face_variant(name: &str) -> Option<u8> {
-    let prefix = name.strip_prefix("Face")?;
-    prefix.get(..2)?.parse::<u8>().ok()?.checked_sub(1)
-}
-
-fn configure_chemist_faces(
-    mut commands: Commands,
-    mut nodes: Query<(Entity, &Name, &mut Visibility), Without<ChemistFaceConfigured>>,
-    parents: Query<&ChildOf>,
-    visuals: Query<&ChemistBody>,
-) {
-    for (entity, name, mut visibility) in &mut nodes {
-        let Some(variant) = chemist_face_variant(name.as_str()) else {
-            continue;
-        };
-        if chemist_visual_ancestor(entity, &parents, &visuals).is_none() {
-            continue;
-        }
-        *visibility = if variant == 0 {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-        commands.entity(entity).insert(ChemistFaceConfigured);
-    }
 }
 
 fn tag_chemist_surfaces(
@@ -717,7 +856,7 @@ fn attach_chemist_animation(
             )
             .repeat();
         commands.entity(entity).insert((
-            AnimationGraphHandle(assets.animation_graph.clone()),
+            AnimationGraphHandle(assets.model(visual.species).animation_graph.clone()),
             transitions,
             ChemistAnimationController {
                 chemist: visual.chemist,
@@ -1199,9 +1338,18 @@ pub(crate) type LocalChemists<'w, 's> = Query<
         Option<&'static Predicted>,
         Option<&'static Body>,
         Option<&'static Bloodstream>,
+        Option<&'static CrewAppearance>,
     ),
     (With<LocalPlayer>, Without<PlayerCamera>),
 >;
+
+/// Where your eyes are above the floor: a human's [`EYE_HEIGHT`], scaled by
+/// your species' height. The chemist itself always stands at `EYE_HEIGHT`;
+/// only the camera moves, so a Cairn looms over the bench and a Brine peers
+/// over it.
+pub(crate) fn eye_height(look: Option<&CrewAppearance>) -> f32 {
+    EYE_HEIGHT * look.map_or(1.0, |look| look.species.height_scale())
+}
 
 /// `pub(crate)` since M12, so `fx`'s camera-effect systems can order
 /// themselves `.after(follow_chemist)` from a separate plugin — Bevy resolves
@@ -1215,14 +1363,18 @@ pub(crate) fn follow_chemist(
     mut cameras: Query<(&mut Transform, &PlayerCamera, &mut collapse::CollapseView)>,
 ) {
     for (mut camera, target, mut collapse) in &mut cameras {
-        let Ok((chemist, look, predicted, body, blood)) = chemists.get(target.chemist) else {
+        let Ok((chemist, look, predicted, body, blood, appearance)) = chemists.get(target.chemist)
+        else {
             continue;
         };
-        camera.translation = predicted.map_or(chemist.translation, |p| p.translation);
+        let eye = eye_height(appearance);
+        camera.translation = predicted.map_or(chemist.translation, |p| p.translation)
+            + Vec3::Y * (eye - EYE_HEIGHT);
         camera.rotation = Quat::from_rotation_y(look.yaw) * Quat::from_rotation_x(look.pitch);
         collapse.apply(
             &mut camera,
             look,
+            eye,
             body.is_some_and(|body| body.0.collapsed),
             // A slip falls and gets back up exactly like waking from sedation.
             blood.is_some_and(|blood| blood.0.incapacitated() || blood.0.knocked_down()),
@@ -1384,10 +1536,64 @@ mod tests {
     /// components on the wire and nothing else. `Look`, `Focus` and
     /// `InteractionMode` are all deliberately local, so they are absent here
     /// exactly as they are absent in a real client's world.
+    #[test]
+    fn look_queries_are_disjoint_at_runtime() {
+        // B0001 only surfaces when a schedule initializes these, which no
+        // build, clippy or ordinary test run does.
+        let mut world = World::new();
+        let mut schedule = Schedule::default();
+        schedule.add_systems((
+            assign_player_looks,
+            wear_looks,
+            dress_chemists,
+            tag_chemist_surfaces,
+            attach_chemist_animation,
+            follow_chemist,
+        ));
+        schedule.initialize(&mut world).unwrap();
+    }
+
+    #[test]
+    fn a_chemist_wears_the_new_look_then_the_saved_one_then_a_roll() {
+        let local = LocalAccount::default();
+        let returning = AccountId::from_bytes([5; 16]);
+        let stranger = AccountId::from_bytes([6; 16]);
+        let chosen = CrewAppearance {
+            species: CrewSpecies::Cairn,
+            ..default()
+        };
+        let saved = CrewAppearance {
+            species: CrewSpecies::Brine,
+            ..default()
+        };
+        let mut looks = PlayerLooks::default();
+        // The look just built beats the one this save had.
+        looks.0.insert(local.id, saved);
+        looks.0.insert(returning, saved);
+        let mut app = App::new();
+        app.insert_resource(local)
+            .insert_resource(ChosenLook(Some(chosen)))
+            .insert_resource(looks)
+            .add_systems(Update, assign_player_looks);
+        let host = app.world_mut().spawn(PlayerAccount(local.id)).id();
+        let back = app.world_mut().spawn(PlayerAccount(returning)).id();
+        let new = app.world_mut().spawn(PlayerAccount(stranger)).id();
+        app.update();
+
+        assert_eq!(app.world().get::<CrewAppearance>(host), Some(&chosen));
+        assert_eq!(app.world().get::<CrewAppearance>(back), Some(&saved));
+        let rolled = *app.world().get::<CrewAppearance>(new).unwrap();
+        let looks = &app.world().resource::<PlayerLooks>().0;
+        assert_eq!(looks[&local.id], chosen);
+        assert_eq!(looks[&stranger], rolled, "a roll is remembered too");
+        assert!(app.world().resource::<ChosenLook>().0.is_none(), "used once");
+    }
+
     fn replicated_chemist(app: &mut App) -> Entity {
         app.world_mut()
             .spawn((
                 Player,
+                CrewAppearance::default(),
                 Body::default(),
                 Bloodstream::default(),
                 Transform::from_xyz(0.0, EYE_HEIGHT, 2.6),
@@ -1716,11 +1922,10 @@ mod tests {
         let (_, nodes) = AnimationGraph::from_clips(
             (0..CharacterAnimation::COUNT * 2).map(|_| Handle::<AnimationClip>::default()),
         );
-        app.insert_resource(ChemistAssets {
-            model: Handle::default(),
-            animation_graph: Handle::default(),
-            animation_nodes: nodes.try_into().unwrap(),
-        })
+        app.insert_resource(ChemistAssets::placeholder(
+            Handle::default(),
+            nodes.try_into().unwrap(),
+        ))
         .add_systems(Update, drive_chemist_animation);
         let mut blood = Bloodstream::default();
         blood
@@ -1846,11 +2051,10 @@ mod tests {
             .world_mut()
             .resource_mut::<Assets<AnimationGraph>>()
             .add(graph);
-        app.insert_resource(ChemistAssets {
-            model: Handle::default(),
+        app.insert_resource(ChemistAssets::placeholder(
             animation_graph,
-            animation_nodes: nodes.try_into().unwrap(),
-        });
+            nodes.try_into().unwrap(),
+        ));
 
         let me = replicated_chemist(&mut app);
         let them = replicated_chemist(&mut app);

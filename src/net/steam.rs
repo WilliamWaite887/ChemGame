@@ -163,6 +163,11 @@ struct SteamJoinAttempt {
 
 pub struct SteamPlugin;
 
+/// This guest joined a lobby whose save has no look for them, so the menu
+/// shows the character creator before the crew screen.
+#[derive(Resource)]
+pub struct NeedsLook;
+
 impl Plugin for SteamPlugin {
     fn build(&self, app: &mut App) {
         // The renet2 backend itself. Nothing below works without it, and its
@@ -209,6 +214,13 @@ impl Plugin for SteamPlugin {
                     .run_if(hosting_steam)
                     .run_if(resource_exists::<HostedLobby>),
             )
+            .add_systems(
+                Update,
+                publish_looks
+                    .run_if(in_state(AppState::Playing))
+                    .run_if(resource_exists::<HostedLobby>)
+                    .run_if(resource_changed::<crate::player::PlayerLooks>),
+            )
             // The pre-game crew screen. Ordered: carry out the click, re-read
             // Steam, then act on what it says — so a ready flag set this frame
             // is visible to the countdown in the same frame.
@@ -221,7 +233,14 @@ impl Plugin for SteamPlugin {
                         .run_if(resource_exists::<HostedLobby>)
                         .run_if(resource_exists::<lobby::LobbyView>)
                         .run_if(resource_exists::<lobby::LobbySettings>),
-                    (follow_host_launch, notice_host_left)
+                    (
+                        // Held while a guest builds their look; they follow
+                        // the host in as soon as they are done.
+                        follow_host_launch.run_if(not(in_state(
+                            crate::menu::MenuScreen::CharacterCreator,
+                        ))),
+                        notice_host_left,
+                    )
                         .run_if(resource_exists::<JoinedLobby>)
                         .run_if(resource_exists::<lobby::LobbyView>),
                 )
@@ -456,6 +475,7 @@ fn poll_lobby_creation(
     mut commands: Commands,
     pending: Res<PendingLobbyCreation>,
     client: Res<Client>,
+    slot: Option<Res<crate::saves::SaveSlot>>,
 ) {
     let Ok(result) = pending.0.lock().unwrap().try_recv() else {
         return;
@@ -482,9 +502,37 @@ fn poll_lobby_creation(
     let matchmaking = client.matchmaking();
     matchmaking.set_lobby_data(lobby, lobby::OPEN_SLOTS_KEY, &LOBBY_CAPACITY.to_string());
     matchmaking.set_lobby_data(lobby, lobby::STATE_KEY, lobby::STATE_LOBBY);
+    // Read from disk: the save is not loaded until the lab opens, after
+    // which `publish_looks` keeps the key current.
+    let looks = slot
+        .map(|slot| crate::world_state::saved_looks(&slot))
+        .unwrap_or_default();
+    matchmaking.set_lobby_data(lobby, lobby::LOOKS_KEY, &looks_value(looks.keys()));
     commands.insert_resource(HostedLobby(lobby));
     commands.init_resource::<lobby::LobbySettings>();
     info!("Steam lobby {lobby:?} open — invite a friend");
+}
+
+/// The `looks` key's value: every account's hex id, run together.
+///
+/// ponytail: one value holds about 248 ids under Steam's 8 KB cap; hash them
+/// if a save ever remembers more chemists than that.
+fn looks_value<'a>(accounts: impl Iterator<Item = &'a super::AccountId>) -> String {
+    accounts.map(ToString::to_string).collect()
+}
+
+/// Keeps the `looks` key in step with the live save, so a guest who built a
+/// look this session is not asked for another on rejoining.
+fn publish_looks(
+    client: Res<Client>,
+    hosted: Res<HostedLobby>,
+    looks: Res<crate::player::PlayerLooks>,
+) {
+    client.matchmaking().set_lobby_data(
+        hosted.0,
+        lobby::LOOKS_KEY,
+        &looks_value(looks.0.keys()),
+    );
 }
 
 /// Turns the already-open lobby into a served lab.
@@ -996,6 +1044,7 @@ fn poll_lobby_join(
     mut commands: Commands,
     pending: Res<PendingLobbyJoin>,
     client: Res<Client>,
+    account: Res<super::LocalAccount>,
     channels: Res<RepliconChannels>,
     time: Res<Time<Real>>,
     mut app_state: ResMut<NextState<AppState>>,
@@ -1058,6 +1107,21 @@ fn poll_lobby_join(
 
     let host = client.matchmaking().lobby_owner(lobby);
     commands.insert_resource(JoinedLobby(lobby));
+
+    // A guest the host's save has no look for builds one before taking a
+    // seat, even joining a lab already running: `follow_host_launch` dials
+    // from the crew screen the moment they are done.
+    let saved_look = client
+        .matchmaking()
+        .lobby_data(lobby, lobby::LOOKS_KEY)
+        .is_some_and(|looks| looks.contains(&account.id.to_string()));
+    if !saved_look {
+        info!("joined Steam lobby {lobby:?} — building a look first");
+        commands.insert_resource(NeedsLook);
+        app_state.set(AppState::Lobby);
+        return;
+    }
+    commands.remove_resource::<NeedsLook>();
 
     // The host has not opened the lab yet, so there is nothing to dial: wait
     // in the crew screen with everyone else and ready up. `follow_host_launch`

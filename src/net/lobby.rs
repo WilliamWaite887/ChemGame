@@ -26,6 +26,7 @@
 //! | `open_slots` | room | host — how many of the four seats are open |
 //! | `state` | room | host — `lobby` or `playing` |
 //! | `launch_at` | room | host — when the countdown started |
+//! | `looks` | room | host — the accounts its save already has a look for |
 //! | `ready` | member | each member, for themselves |
 //!
 //! `set_lobby_data` is owner-only, so the host is the single writer of every
@@ -44,6 +45,9 @@ pub(super) const OPEN_SLOTS_KEY: &str = "open_slots";
 pub(super) const STATE_KEY: &str = "state";
 pub(super) const LAUNCH_AT_KEY: &str = "launch_at";
 pub(super) const READY_KEY: &str = "ready";
+/// Every account with a saved look, as concatenated `AccountId` hex. A guest
+/// not in it builds a look before taking a seat.
+pub(super) const LOOKS_KEY: &str = "looks";
 
 /// `state` values.
 pub(super) const STATE_LOBBY: &str = "lobby";

@@ -30,6 +30,7 @@ use crate::ui::{
 use crate::AppState;
 
 mod backdrop;
+mod character;
 
 /// Which menu screen is up.
 ///
@@ -49,6 +50,9 @@ pub enum MenuScreen {
     Save,
     /// Name a new career before its save slot is chosen.
     NameCareer,
+    /// Build the look this player wears in this save: after naming a new one,
+    /// on loading one without a look for them, or a guest joining such a lab.
+    CharacterCreator,
     Training,
     TrainingLessons,
     /// Debug-only deterministic campaign selection for a fresh chemist save.
@@ -128,6 +132,30 @@ impl Plugin for MenuPlugin {
             .add_systems(OnEnter(MenuScreen::Multiplayer), show_multiplayer_screen)
             .add_systems(OnEnter(MenuScreen::Save), show_save_screen)
             .add_systems(OnEnter(MenuScreen::NameCareer), show_name_career_screen)
+            .add_systems(
+                OnEnter(MenuScreen::CharacterCreator),
+                (
+                    crate::player::load_chemist_assets
+                        .run_if(not(resource_exists::<crate::player::ChemistAssets>)),
+                    character::show_creator_screen,
+                ),
+            )
+            .add_systems(
+                OnExit(MenuScreen::CharacterCreator),
+                (clear_screen, character::clear_preview, backdrop::frame_bay),
+            )
+            .add_systems(
+                Update,
+                (
+                    character::handle_creator_clicks,
+                    character::refresh_creator_screen,
+                    character::update_preview,
+                    character::animate_preview,
+                    backdrop::frame_creator,
+                )
+                    .chain()
+                    .run_if(in_state(MenuScreen::CharacterCreator)),
+            )
             .add_systems(
                 OnEnter(MenuScreen::LobbyVisibility),
                 show_lobby_visibility_screen,
@@ -1056,12 +1084,21 @@ fn hide_menu(mut screen: ResMut<NextState<MenuScreen>>) {
 /// rather than owning a resource of its own is what keeps the choice from
 /// outliving the one lobby it applies to.
 fn open_lobby(
+    mut commands: Commands,
     mut screen: ResMut<NextState<MenuScreen>>,
     hosted: Option<Res<crate::net::steam::HostedLobby>>,
     joined: Option<Res<crate::net::steam::JoinedLobby>>,
+    needs_look: Option<Res<crate::net::steam::NeedsLook>>,
 ) {
     if hosted.is_none() && joined.is_none() {
         screen.set(MenuScreen::LobbyVisibility);
+    } else if joined.is_some() && needs_look.is_some() {
+        character::open(
+            &mut commands,
+            character::Then::Lobby,
+            character::Back::LeaveLobby,
+            &mut screen,
+        );
     } else {
         screen.set(MenuScreen::Lobby);
     }
@@ -2073,6 +2110,9 @@ fn begin_new_career(
 struct MenuSaveEdits<'w> {
     rename: ResMut<'w, PendingRename>,
     new_career: ResMut<'w, PendingNewCareer>,
+    /// Whose look a save is checked for before opening it.
+    account: Res<'w, crate::net::LocalAccount>,
+    creator: Option<Res<'w, character::Creator>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2097,6 +2137,8 @@ fn handle_menu_clicks(
     let MenuSaveEdits {
         rename: mut pending_rename,
         new_career: mut pending_new,
+        account,
+        creator,
     } = edits;
     let mut clicked: Vec<_> = buttons
         .iter()
@@ -2165,13 +2207,17 @@ fn handle_menu_clicks(
                     continue;
                 }
                 match saves::validate_new_slot_name(&pending_new.draft) {
-                    Ok(()) => start(
+                    Ok(()) => character::open(
                         &mut commands,
-                        SaveSlot::new(pending_new.draft.clone()),
-                        pending.0,
-                        pending_new.campaign,
-                        &mut mode,
-                        &mut app_state,
+                        character::Then::Start {
+                            slot: SaveSlot::new(pending_new.draft.clone()),
+                            campaign: pending_new.campaign,
+                        },
+                        character::Back::NameCareer {
+                            back: pending_new.back,
+                            draft: pending_new.draft.clone(),
+                            campaign: pending_new.campaign,
+                        },
                         &mut screen,
                     ),
                     Err(error) => pending_new.error = Some(error.to_string()),
@@ -2187,17 +2233,29 @@ fn handle_menu_clicks(
                 if crate::shift::is_evacuated(&slot.progress_path()) {
                     continue;
                 }
-                start(
-                    &mut commands,
-                    slot,
-                    pending.0,
-                    // The save carries its own campaign; forcing one here
-                    // would overwrite the arc already in progress.
-                    None,
-                    &mut mode,
-                    &mut app_state,
-                    &mut screen,
-                );
+                // The save carries its own campaign; forcing one here would
+                // overwrite the arc already in progress.
+                if crate::world_state::saved_looks(&slot).contains_key(&account.id) {
+                    start(
+                        &mut commands,
+                        slot,
+                        pending.0,
+                        None,
+                        &mut mode,
+                        &mut app_state,
+                        &mut screen,
+                    );
+                } else {
+                    character::open(
+                        &mut commands,
+                        character::Then::Start {
+                            slot,
+                            campaign: None,
+                        },
+                        character::Back::Save,
+                        &mut screen,
+                    );
+                }
             }
             // Only clears the reason; `refresh_multiplayer_screen` is what
             // redraws the screen without the card — the same split the delete
@@ -2236,6 +2294,18 @@ fn handle_menu_clicks(
             // Back goes up one level, not all the way out: Controls is
             // reached *through* Settings, so leaving it should land one level
             // up rather than all the way back at Mode.
+            MenuAction::Back if *current.get() == MenuScreen::CharacterCreator => {
+                if let Some(creator) = &creator {
+                    character::go_back(
+                        creator,
+                        &mut pending_new,
+                        &mut intent,
+                        &mut return_to,
+                        &mut app_state,
+                        &mut screen,
+                    );
+                }
+            }
             MenuAction::Back => screen.set(match current.get() {
                 MenuScreen::NameCareer => pending_new.back.unwrap_or(MenuScreen::Save),
                 #[cfg(debug_assertions)]
@@ -2916,10 +2986,30 @@ mod tests {
             .init_resource::<MenuReturn>()
             .init_resource::<Settings>()
             .init_resource::<crate::net::lobby::LobbyIntent>()
+            // A fresh identity no save on disk has a look for, so opening any
+            // save always passes through the creator.
+            .init_resource::<crate::net::LocalAccount>()
+            .init_resource::<crate::player::ChosenLook>()
             .add_message::<AppExit>()
             .add_message::<ConnectFailed>()
-            .add_systems(Update, (handle_menu_clicks, handle_connect_failure).chain());
+            .add_systems(OnEnter(AppState::Lobby), open_lobby)
+            .add_systems(
+                Update,
+                (
+                    handle_menu_clicks,
+                    character::handle_creator_clicks
+                        .run_if(resource_exists::<character::Creator>),
+                    handle_connect_failure,
+                )
+                    .chain(),
+            );
         app
+    }
+
+    /// Finishes the character creator with whatever look it rolled.
+    fn finish_look(app: &mut App) {
+        assert_eq!(screen(app), MenuScreen::CharacterCreator);
+        click(app, character::CreatorAction::Done);
     }
 
     /// Clicks a button, the way the UI would.
@@ -2928,7 +3018,7 @@ mod tests {
     /// `handle_menu_clicks` filters on. Twice, because `StateTransition` runs
     /// before `Update`: a state set while handling the click is not the current
     /// state until the following frame.
-    fn click(app: &mut App, action: MenuAction) {
+    fn click(app: &mut App, action: impl Component) {
         app.world_mut().spawn((Interaction::Pressed, action));
         app.update();
         app.update();
@@ -3016,6 +3106,7 @@ mod tests {
         let mut app = menu_app();
         click(&mut app, MenuAction::ChooseHost);
         click(&mut app, MenuAction::LoadSave("Chemist".into()));
+        finish_look(&mut app);
 
         // The lobby, not the lab: a Steam host gathers a crew first, and
         // `drive_host_countdown` is what finally opens the lab.
@@ -3035,6 +3126,7 @@ mod tests {
         let mut app = menu_app();
         click(&mut app, MenuAction::ChooseSolo);
         click(&mut app, MenuAction::LoadSave("Chemist".into()));
+        finish_look(&mut app);
 
         assert_eq!(state(&app), AppState::Playing);
         assert_eq!(screen(&app), MenuScreen::Hidden);
@@ -3124,6 +3216,7 @@ mod tests {
         click(&mut app, MenuAction::ChooseSolo);
         click(&mut app, MenuAction::NewSave);
         click(&mut app, MenuAction::ConfirmNewCareer);
+        finish_look(&mut app);
 
         assert_eq!(state(&app), AppState::Playing);
         assert!(
@@ -3141,9 +3234,122 @@ mod tests {
         let name = format!("Menu Career {}", std::process::id());
         app.world_mut().resource_mut::<PendingNewCareer>().draft = name.clone();
         click(&mut app, MenuAction::ConfirmNewCareer);
+        assert!(
+            app.world().get_resource::<SaveSlot>().is_none(),
+            "nothing opens until the chemist has a look"
+        );
+        finish_look(&mut app);
 
         assert_eq!(state(&app), AppState::Playing);
         assert_eq!(app.world().resource::<SaveSlot>().name(), name);
+        let built = app.world().resource::<character::Creator>().look;
+        assert_eq!(
+            app.world().resource::<crate::player::ChosenLook>().0,
+            Some(built),
+            "the look built is the one the chemist will wear"
+        );
+    }
+
+    #[test]
+    fn a_hosted_new_career_builds_a_look_before_the_lobby() {
+        let mut app = menu_app();
+        click(&mut app, MenuAction::ChooseHost);
+        click(&mut app, MenuAction::NewSave);
+        click(&mut app, MenuAction::ConfirmNewCareer);
+        assert_ne!(state(&app), AppState::Lobby);
+        finish_look(&mut app);
+        assert_eq!(state(&app), AppState::Lobby);
+        assert!(app.world().resource::<crate::player::ChosenLook>().0.is_some());
+    }
+
+    #[test]
+    fn backing_out_of_the_creator_keeps_the_typed_name() {
+        let mut app = menu_app();
+        click(&mut app, MenuAction::ChooseSolo);
+        click(&mut app, MenuAction::NewSave);
+        app.world_mut().resource_mut::<PendingNewCareer>().draft = "Kept name".into();
+        click(&mut app, MenuAction::ConfirmNewCareer);
+        assert_eq!(screen(&app), MenuScreen::CharacterCreator);
+        click(&mut app, MenuAction::Back);
+        assert_eq!(screen(&app), MenuScreen::NameCareer);
+        assert_eq!(app.world().resource::<PendingNewCareer>().draft, "Kept name");
+        assert!(app.world().get_resource::<SaveSlot>().is_none());
+    }
+
+    #[test]
+    fn a_save_with_no_look_for_this_chemist_opens_the_creator_and_back_returns_to_the_list() {
+        let mut app = menu_app();
+        click(&mut app, MenuAction::ChooseSolo);
+        click(&mut app, MenuAction::LoadSave("Chemist".into()));
+        assert_eq!(screen(&app), MenuScreen::CharacterCreator);
+        assert!(app.world().get_resource::<SaveSlot>().is_none());
+        click(&mut app, MenuAction::Back);
+        assert_eq!(screen(&app), MenuScreen::Save);
+    }
+
+    #[test]
+    fn creator_choices_change_the_look_and_human_keeps_its_gender() {
+        use crate::crew::appearance::CrewSpecies;
+        let mut app = menu_app();
+        click(&mut app, MenuAction::ChooseSolo);
+        click(&mut app, MenuAction::NewSave);
+        click(&mut app, MenuAction::ConfirmNewCareer);
+        let look = |app: &App| app.world().resource::<character::Creator>().look;
+        click(&mut app, character::CreatorAction::Gender(CrewSpecies::HumanFeminine));
+        click(&mut app, character::CreatorAction::HairStyle(3));
+        click(&mut app, character::CreatorAction::HairColor(6));
+        click(&mut app, character::CreatorAction::Species(CrewSpecies::HumanMasculine));
+        assert_eq!(look(&app).species, CrewSpecies::HumanFeminine);
+        assert_eq!((look(&app).hair_style, look(&app).hair_color), (3, 6));
+        click(&mut app, character::CreatorAction::Species(CrewSpecies::Veil));
+        click(&mut app, character::CreatorAction::Skin(5));
+        assert_eq!((look(&app).species, look(&app).skin_tone), (CrewSpecies::Veil, 5));
+    }
+
+    /// A guest whose host's save has no look for them builds one before the
+    /// crew screen, and backing out leaves the lobby.
+    #[test]
+    fn a_guest_without_a_saved_look_builds_one_before_taking_a_seat() {
+        use crate::net::steam::{JoinedLobby, NeedsLook};
+        use bevy_steamworks::LobbyId;
+        for finish in [true, false] {
+            let mut app = menu_app();
+            app.insert_resource(JoinedLobby(LobbyId::from_raw(1)))
+                .insert_resource(NeedsLook);
+            app.world_mut()
+                .resource_mut::<NextState<AppState>>()
+                .set(AppState::Lobby);
+            app.update();
+            app.update();
+            assert_eq!(screen(&app), MenuScreen::CharacterCreator);
+            if finish {
+                finish_look(&mut app);
+                assert_eq!(screen(&app), MenuScreen::Lobby);
+                assert!(app.world().get_resource::<NeedsLook>().is_none());
+                assert!(app.world().resource::<crate::player::ChosenLook>().0.is_some());
+            } else {
+                click(&mut app, MenuAction::Back);
+                assert_eq!(state(&app), AppState::MainMenu);
+                assert_eq!(
+                    app.world().resource::<crate::net::lobby::LobbyIntent>().0,
+                    Some(LobbyCommand::Leave)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_guest_the_save_already_knows_goes_straight_to_the_seats() {
+        use crate::net::steam::JoinedLobby;
+        use bevy_steamworks::LobbyId;
+        let mut app = menu_app();
+        app.insert_resource(JoinedLobby(LobbyId::from_raw(1)));
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::Lobby);
+        app.update();
+        app.update();
+        assert_eq!(screen(&app), MenuScreen::Lobby);
     }
 
     #[test]
@@ -3178,6 +3384,7 @@ mod tests {
             click(&mut app, MenuAction::ChooseSolo);
             click(&mut app, MenuAction::NewTestChemistRun(antag));
             click(&mut app, MenuAction::ConfirmNewCareer);
+            finish_look(&mut app);
 
             assert_eq!(state(&app), AppState::Playing);
             let choice = app.world().resource::<CampaignChoice>();
@@ -3192,6 +3399,7 @@ mod tests {
             MenuAction::NewTestOverlapRun(AntagId::Cult, AntagId::Blob),
         );
         click(&mut app, MenuAction::ConfirmNewCareer);
+        finish_look(&mut app);
         let choice = app.world().resource::<CampaignChoice>();
         assert_eq!(
             (choice.antag, choice.with),
@@ -3209,6 +3417,7 @@ mod tests {
 
         click(&mut app, MenuAction::NewTestChemistRun(AntagId::Cult));
         click(&mut app, MenuAction::ConfirmNewCareer);
+        finish_look(&mut app);
         assert_eq!(*app.world().resource::<LaunchMode>(), LaunchMode::HostSteam);
         assert_eq!(
             app.world().resource::<CampaignChoice>().antag,
