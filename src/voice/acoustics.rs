@@ -11,18 +11,15 @@
 //!
 //! # Attenuation ownership
 //!
-//! Split deliberately so nothing downstream ever attenuates the same
-//! distance twice:
-//! - **Bevy owns the visible segment** — panning and distance falloff from
-//!   [`Audibility::emitter`] to the listener's own ears, free from
-//!   `PlaybackSettings::with_spatial(true)`.
-//! - **This module owns everything Bevy cannot see** — the speaker-to-emitter
-//!   leg, folded into [`Audibility::gain`]; and the character of what is in
-//!   the way, folded into [`Audibility::muffle`].
+//! - **This module owns all of the volume** — one [`falloff`] curve over the
+//!   whole distance the voice travels, folded into [`Audibility::gain`]; and
+//!   the character of what is in the way, folded into [`Audibility::muffle`].
+//! - **Bevy only pans**, from [`Audibility::emitter`]. Its own inverse-square
+//!   falloff is scaled out (`stream::VOICE_SPATIAL_SCALE`): it can never reach
+//!   zero, so with it the range cull was always heard as a cut.
 //!
-//! So a voice coming around a corner is attenuated here for the hidden leg
-//! up to the doorway, and by Bevy for the visible leg from the doorway to the
-//! ear — never both for the same metre.
+//! So a voice coming around a corner fades by the length of the route it
+//! takes, and is heard from the doorway it comes through.
 
 use bevy::prelude::*;
 
@@ -47,10 +44,14 @@ const MUFFLE_PER_CLOSED_DOOR: f32 = 0.4;
 /// muffle only ever shapes one that is still being sent.
 const MAX_MUFFLE: f32 = 0.92;
 
-/// Floor under [`Audibility::gain`] for the same reason: a route this module
-/// found *at all* is a route Bevy will still play something for, however
-/// distant, rather than a hard cut a route existing failed to produce.
-const MIN_GAIN: f32 = 0.05;
+/// Volume over the distance a voice travels: full face to face, fading to
+/// exactly nothing at [`PROXIMITY_RANGE`], so the cull that stops sending it
+/// there is never heard. Squared, not linear: a linear gain sounds loud for
+/// most of the way and then drops off at the end. The knob for how far a
+/// voice carries, alongside `PROXIMITY_RANGE` itself.
+fn falloff(distance: f32) -> f32 {
+    (1.0 - distance / PROXIMITY_RANGE).clamp(0.0, 1.0).powi(2)
+}
 
 /// Where a listener should hear a voice from, how loud, and how muffled —
 /// computed for one (speaker, listener) pair. `None` means out of range
@@ -68,10 +69,11 @@ pub struct Audibility {
 ///
 /// 1. Distance cull beyond [`PROXIMITY_RANGE`] (plus no margin — a voice
 ///    right at the edge is a voice right at the edge).
-/// 2. A clear line ⇒ full gain, no muffle, `emitter` is the speaker.
-/// 3. Otherwise the portal graph, if one is given and a route exists ⇒
-///    attenuated by the hidden leg, muffled by what the route crosses,
-///    `emitter` is the last portal before the listener.
+/// 2. A clear line ⇒ [`falloff`] over the distance, no muffle, `emitter` is
+///    the speaker.
+/// 3. Otherwise the portal graph, if one is given and a route shorter than
+///    the range exists ⇒ [`falloff`] over the route, muffled by what it
+///    crosses, `emitter` is the last portal before the listener.
 /// 4. No graph, or no route ⇒ not audible. This is the honest answer for two
 ///    points in unconnected parts of the station, and — before a `NavGraph`
 ///    has ever been built — the safe one: nothing else here can tell whether
@@ -97,7 +99,7 @@ pub fn compute_audibility(
     if !blocked {
         return Some(Audibility {
             emitter: speaker,
-            gain: 1.0,
+            gain: falloff(speaker.distance(listener)),
             muffle: 0.0,
         });
     }
@@ -105,13 +107,13 @@ pub fn compute_audibility(
     let nav = nav?;
     let path = nav.acoustic_path(speaker, listener, door_open)?;
 
-    // Only the hidden leg — speaker up to the last portal — is this
-    // module's to attenuate; the portal-to-listener leg is `emitter`'s job,
-    // left to Bevy. `path.length` is the *whole* route, so the visible leg
-    // is subtracted back out here rather than asked of the graph again.
-    let visible_leg = path.last_portal.distance(listener);
-    let hidden_leg = (path.length - visible_leg).max(0.0);
-    let gain = (1.0 - hidden_leg / PROXIMITY_RANGE).clamp(MIN_GAIN, 1.0);
+    // The whole route, not the straight line: a voice that has to come round
+    // by the corridor has further to fade. Past the range it has faded out
+    // entirely, so it is not sent — the same floor as the cull above.
+    if path.length >= PROXIMITY_RANGE {
+        return None;
+    }
+    let gain = falloff(path.length);
 
     let muffle = (path.portals as f32 * MUFFLE_PER_PORTAL
         + path.muffled_doors as f32 * MUFFLE_PER_CLOSED_DOOR)
@@ -198,14 +200,39 @@ mod tests {
     }
 
     #[test]
-    fn a_clear_line_is_full_volume_from_the_speakers_own_position() {
+    fn a_clear_line_falls_off_by_distance_from_the_speakers_own_position() {
         let speaker = Vec3::new(-2.0, 1.0, 0.0);
         let listener = Vec3::new(2.0, 1.0, 0.0);
         let audibility = compute_audibility(speaker, listener, &[], None, ALWAYS_OPEN)
             .expect("in range with nothing blocking it");
         assert_eq!(audibility.emitter, speaker);
-        assert_eq!(audibility.gain, 1.0);
+        assert_eq!(audibility.gain, falloff(4.0));
         assert_eq!(audibility.muffle, 0.0);
+    }
+
+    #[test]
+    fn the_voice_fades_to_nothing_at_the_edge_of_range_rather_than_cutting_off() {
+        let gain_at = |distance: f32| {
+            compute_audibility(
+                Vec3::ZERO,
+                Vec3::new(distance, 0.0, 0.0),
+                &[],
+                None,
+                ALWAYS_OPEN,
+            )
+            .map_or(0.0, |audibility| audibility.gain)
+        };
+        assert!(gain_at(0.5) > 0.9, "face to face is near full volume");
+        let mut previous = 1.0;
+        for step in 0..=(PROXIMITY_RANGE * 4.0) as u32 {
+            let gain = gain_at(step as f32 * 0.25);
+            assert!(gain <= previous, "louder further away at {}", step as f32 * 0.25);
+            previous = gain;
+        }
+        assert!(
+            gain_at(PROXIMITY_RANGE - 0.3) < 0.001,
+            "just inside the cull must already be inaudible, or the cull is heard"
+        );
     }
 
     #[test]
@@ -254,7 +281,7 @@ mod tests {
             audibility.muffle < MAX_MUFFLE + f32::EPSILON,
             "muffle must stay short of total silence"
         );
-        assert!(audibility.gain >= MIN_GAIN);
+        assert!(audibility.gain > 0.0);
     }
 
     #[test]

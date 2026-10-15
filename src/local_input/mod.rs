@@ -64,6 +64,10 @@ pub(crate) enum Action {
 /// the wheel is itself a context switch, and suppressing the key that opened
 /// it would read as an instant release.
 const HOLD_WHEELS: u64 = Action::MenuWheel.bit() | Action::PackWheel.bit();
+/// Push-to-talk is exempt too: it is allowed in both Roaming and Panels, so
+/// opening a machine mid-sentence switches context under a key still held on
+/// purpose — suppressing it cut the voice off until a fresh press.
+const HOLD_VOICE: u64 = Action::ProximityVoice.bit() | Action::HandsetVoice.bit();
 impl Action {
     pub const ALL: [Self; 32] = [
         Self::Interact,
@@ -384,7 +388,7 @@ fn sample(
         }
     }
     if frame.context != context || frame.controller != controller.source {
-        frame.suppressed_controller |= controller.held & !HOLD_WHEELS;
+        frame.suppressed_controller |= controller.held & !(HOLD_WHEELS | HOLD_VOICE);
         frame.controller_neutral_required = true;
     }
     frame.suppressed_controller &= controller.held;
@@ -458,7 +462,7 @@ fn sample(
     // on a button that closes it (Accept) would otherwise arrive in roaming as
     // a fresh UseHand and punch the customer.
     if frame.initialized && frame.context != context {
-        frame.suppressed_keyboard |= keyboard & !HOLD_WHEELS;
+        frame.suppressed_keyboard |= keyboard & !(HOLD_WHEELS | HOLD_VOICE);
     }
     frame.suppressed_keyboard &= keyboard;
     frame.previous_keyboard = keyboard;
@@ -810,6 +814,30 @@ mod tests {
             .world_mut()
             .resource_mut::<LocalInputFrame>()
             .take(Action::UseHand));
+    }
+
+    /// Opening a machine or the book mid-sentence must not cut the voice off.
+    #[test]
+    fn push_to_talk_stays_held_across_opening_a_panel() {
+        let mut app = roaming_app();
+        let ptt = app.world().resource::<Settings>().bindings.push_to_talk;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(ptt);
+        app.update();
+        assert!(app
+            .world()
+            .resource::<LocalInputFrame>()
+            .held(Action::ProximityVoice));
+        {
+            let mut modes = app.world_mut().query::<&mut InteractionMode>();
+            *modes.single_mut(app.world_mut()).unwrap() = InteractionMode::ReadingBook(None);
+        }
+        app.update();
+        assert!(app
+            .world()
+            .resource::<LocalInputFrame>()
+            .held(Action::ProximityVoice));
     }
 
     #[test]

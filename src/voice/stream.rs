@@ -3,7 +3,7 @@
 //!
 //! One [`VoiceStream`]/[`AudioPlayer`] pair per speaker, spawned on their
 //! first frame. The jitter buffer and the Opus decoder both run here, on the
-//! game thread, on a 20 ms tick; the audio thread only ever pops raw `f32`
+//! game thread, keeping a cushion queued; the audio thread only ever pops raw `f32`
 //! samples from a lock-free ring buffer. That split — not the decoder doing
 //! its own timing — is what keeps a lock or an allocation off the audio
 //! thread, which is the standard way this kind of feature ends up crackling.
@@ -26,7 +26,7 @@ use crate::settings::Settings;
 use crate::AppState;
 
 use super::codec::VoiceDecoder;
-use super::frame::{FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE};
+use super::frame::{FRAME_SAMPLES, SAMPLE_RATE};
 use super::jitter::{FrameAction, JitterBuffer};
 use super::net::VoiceMode;
 use super::radio_filter::RadioFilter;
@@ -38,12 +38,18 @@ use super::VoiceHeard;
 /// have to import to stay true.
 const HEAD_HEIGHT: f32 = 0.78;
 
-/// Ring buffer capacity between the decode tick and the audio thread: half a
-/// second at 48 kHz mono. Generous relative to the jitter buffer's own
-/// ~80 ms depth sitting upstream of it — the audio thread draining on its
-/// own clock, slightly faster or slower than real time, must never overrun
-/// this before the next 20 ms tick tops it back up.
+/// Ring buffer capacity between the decode loop and the audio thread: half a
+/// second at 48 kHz mono. Far above the [`PLAYBACK_CUSHION`] plus one frame
+/// it is ever filled to, so a push never fails.
 const RING_CAPACITY: usize = SAMPLE_RATE as usize / 2;
+
+/// Scales Bevy's own inverse-square falloff out of the voice: every in-range
+/// distance lands inside rodio's unit radius, where it plays at full volume.
+/// `acoustics::falloff` owns distance instead, so the voice can fade to zero
+/// exactly where the relay stops sending it. Panning compares the two ears'
+/// distances with each other, so the scale leaves it alone.
+const VOICE_SPATIAL_SCALE: bevy::audio::SpatialScale =
+    bevy::audio::SpatialScale::new(1.0 / super::PROXIMITY_RANGE);
 
 /// How long since a speaker's last frame before they are swept as gone.
 /// Comfortably past the jitter buffer's own silence-after-loss threshold, so
@@ -247,9 +253,17 @@ fn receive_voice_heard(
             // module cannot change after the fact, so it has to be decided
             // correctly right here, at spawn.
             let spatial = message.mode == VoiceMode::Proximity;
+            // `ONCE`, never `LOOP`: the stream never ends, so it already plays
+            // forever. `LOOP` makes bevy_audio wrap it in rodio's
+            // `repeat_infinite`, whose `Buffered` reads 32768 samples (~680 ms)
+            // per gulp — draining the ring and padding the rest with silence,
+            // then letting the ring overflow while that chunk plays. That was
+            // the voice cutting out: ~180 ms lost every ~680 ms, plus the delay.
             let mut entity = commands.spawn((
                 AudioPlayer::<VoiceStream>(handle),
-                PlaybackSettings::LOOP.with_spatial(spatial),
+                PlaybackSettings::ONCE
+                    .with_spatial(spatial)
+                    .with_spatial_scale(VOICE_SPATIAL_SCALE),
                 crate::until_we_leave_the_lab(),
             ));
             if spatial {
@@ -297,88 +311,106 @@ fn receive_voice_heard(
     }
 }
 
-/// Decodes and mixes one 20 ms frame per speaker, on a fixed cadence.
+/// Audio kept queued ahead of the audio thread: 60 ms. Decoding runs on the
+/// game thread, so this is the slack a slow render frame can eat before the
+/// device runs dry and plays a gap. The calibration knob — raise it if voice
+/// still drops out on frame hitches, lower it to trade that for latency.
+const PLAYBACK_CUSHION: usize = 3 * FRAME_SAMPLES;
+
+/// Keeps every speaker's ring topped up to [`PLAYBACK_CUSHION`].
 ///
-/// A `Local` accumulator rather than `FixedUpdate` — this codebase
-/// deliberately has no fixed timestep schedule (see `player::MoveIntent`'s
-/// doc), so every periodic system here follows the same
-/// `send_move_input`-style pattern instead of introducing the one thing the
-/// rest of the game avoids.
+/// Paced by how much the audio thread has left, not by `Time`: the device's
+/// clock is the one draining the ring, and it keeps running through a render
+/// hitch or a `Time<Virtual>` delta clamped at 250 ms. A game-time tick left
+/// the ring next to empty between pushes, so any frame a few ms late played
+/// as a gap. A stall's backlog now stays in the jitter buffer, whose own cap
+/// sheds it, instead of being dumped into the ring as permanent delay.
 fn tick_voice_playback(
-    time: Res<Time>,
     settings: Res<Settings>,
     muted: Res<MutedSpeakers>,
     accounts: Query<&PlayerAccount>,
     mut players: NonSendMut<VoicePlayers>,
-    mut since_tick: Local<f32>,
 ) {
-    const FRAME_SECONDS: f32 = FRAME_MS as f32 / 1000.0;
+    for (&speaker, entry) in players.entries.iter_mut() {
+        let is_muted = accounts
+            .get(speaker)
+            .is_ok_and(|account| muted.0.contains(&account.0));
+        if is_muted {
+            // Nothing decoded or queued; unmuting re-latches on what is said
+            // next rather than replaying what was said meanwhile.
+            entry.jitter.reset();
+            continue;
+        }
 
-    *since_tick += time.delta_secs();
-    // A `while` rather than `if`: a stall (a load hitch, a debugger pause)
-    // must catch up in frame-sized steps rather than let `since_tick` grow
-    // without bound and then dump a burst of silence into the ring buffer.
-    while *since_tick >= FRAME_SECONDS {
-        *since_tick -= FRAME_SECONDS;
+        // Attenuation ownership: `gain` is the whole distance falloff, over
+        // the route the voice takes (Bevy's own is scaled out, see
+        // `VOICE_SPATIAL_SCALE`); `voice_volume` is the player's own dial;
+        // `muffle` softens the signal itself rather than only its volume. The relay always sends
+        // `gain: 1.0, muffle: 0.0` for a handset frame — nothing here has
+        // to special-case that; the formula is already a no-op multiply
+        // for it, and the filter is what actually shapes it.
+        let volume = entry.gain * settings.voice_volume * (1.0 - entry.muffle);
+        top_up(entry, volume);
+    }
+}
 
-        for (&speaker, entry) in players.entries.iter_mut() {
-            let current_stream = entry.jitter.current_stream();
-            if current_stream.is_some() && current_stream != entry.decoder_stream {
-                if let Err(error) = entry.decoder.reset() {
-                    warn!("voice playback: could not reset decoder for a new talk-spurt: {error}");
-                }
-                // The filter's own memory is as stale as the decoder's the
-                // moment a new talk-spurt starts — see `RadioFilter::reset`'s
-                // own doc for why leaving it running would smear one
-                // utterance's tail into the next one's start.
-                if let Some(filter) = entry.filter.as_mut() {
-                    filter.reset();
-                }
-                entry.decoder_stream = current_stream;
-            }
+/// One speaker's half of [`tick_voice_playback`], split out so the pacing is
+/// testable without an audio device.
+fn top_up(entry: &mut PlayerVoice, volume: f32) {
+    let current_stream = entry.jitter.current_stream();
+    if current_stream.is_some() && current_stream != entry.decoder_stream {
+        if let Err(error) = entry.decoder.reset() {
+            warn!("voice playback: could not reset decoder for a new talk-spurt: {error}");
+        }
+        // The filter's own memory is as stale as the decoder's the moment a
+        // new talk-spurt starts — see `RadioFilter::reset`'s own doc for why
+        // leaving it running would smear one utterance's tail into the next
+        // one's start.
+        if let Some(filter) = entry.filter.as_mut() {
+            filter.reset();
+        }
+        entry.decoder_stream = current_stream;
+    }
 
-            let action = entry.jitter.next_action();
-            let mut pcm = [0.0_f32; FRAME_SAMPLES];
-            let decoded = match action {
-                FrameAction::Decode(data) => entry.decoder.decode(&data, &mut pcm).is_ok(),
-                FrameAction::Conceal => entry.decoder.conceal(&mut pcm).is_ok(),
-                FrameAction::Silence => false,
-            };
-            if !decoded {
-                continue;
-            }
-
-            let is_muted = accounts
-                .get(speaker)
-                .is_ok_and(|account| muted.0.contains(&account.0));
-            if is_muted {
-                continue;
-            }
-
-            // Attenuation ownership, per the plan: `gain` is everything Bevy's
-            // own spatial falloff cannot see (the speaker-to-emitter leg, and
-            // corner/door penalties from Phase 2's occlusion); `voice_volume`
-            // is the player's own dial; `muffle` softens the signal itself
-            // rather than only its volume. The relay always sends
-            // `gain: 1.0, muffle: 0.0` for a handset frame — nothing here has
-            // to special-case that; the formula is already a no-op multiply
-            // for it, and the filter below is what actually shapes it.
-            let volume = entry.gain * settings.voice_volume * (1.0 - entry.muffle);
-            for sample in &mut pcm {
-                *sample *= volume;
-            }
-            if let Some(filter) = entry.filter.as_mut() {
-                filter.process_frame(&mut pcm);
-            }
-            for sample in pcm {
-                // Best-effort: if the audio thread has fallen behind enough
-                // to fill half a second of buffer, dropping the newest
-                // sample is the right failure — the alternative is growing
-                // latency without bound, which is worse than a lost sample.
-                let _ = entry.producer.push(sample);
+    // Terminates: every pass either breaks or queues a whole frame, and the
+    // ring holds far more than the cushion plus one frame.
+    while queued(&entry.producer) < PLAYBACK_CUSHION {
+        let starting = !entry.jitter.is_playing();
+        let mut pcm = [0.0_f32; FRAME_SAMPLES];
+        let decoded = match entry.jitter.next_action() {
+            FrameAction::Decode(data) => entry.decoder.decode(&data, &mut pcm),
+            FrameAction::Conceal => entry.decoder.conceal(&mut pcm),
+            FrameAction::Silence => break,
+        };
+        if decoded.is_err() {
+            // Keep the slot as silence so the frames after it stay on time.
+            pcm = [0.0; FRAME_SAMPLES];
+        }
+        for sample in &mut pcm {
+            *sample *= volume;
+        }
+        if let Some(filter) = entry.filter.as_mut() {
+            filter.process_frame(&mut pcm);
+        }
+        if starting {
+            // A talk-spurt is starting: lead it with silence up to the
+            // cushion, so the device has slack before the first real sample
+            // and the jitter buffer is drawn on at the device's pace from
+            // here — not emptied into the ring in one go, which would leave
+            // the very next frame to be concealed instead of waited for.
+            for _ in queued(&entry.producer)..PLAYBACK_CUSHION {
+                let _ = entry.producer.push(0.0);
             }
         }
+        for sample in pcm {
+            let _ = entry.producer.push(sample);
+        }
     }
+}
+
+/// Samples written but not yet played.
+fn queued(producer: &rtrb::Producer<f32>) -> usize {
+    producer.buffer().capacity() - producer.slots()
 }
 
 /// How often the jitter-buffer counters are worth writing to the log. Once a
@@ -670,6 +702,43 @@ mod tests {
             },
         );
         assert!(!speaking_now(&players, chemist));
+    }
+
+    #[test]
+    fn playback_leads_with_a_cushion_and_draws_one_frame_per_frame_played() {
+        let (producer, mut consumer) = rtrb::RingBuffer::new(RING_CAPACITY);
+        let mut entry = PlayerVoice {
+            playback_entity: Entity::from_raw_u32(2).unwrap(),
+            producer,
+            jitter: JitterBuffer::new(),
+            decoder: VoiceDecoder::new().expect("decoder"),
+            decoder_stream: None,
+            mode: VoiceMode::Proximity,
+            filter: None,
+            gain: 1.0,
+            muffle: 0.0,
+            last_heard: Instant::now(),
+        };
+        let mut encoder = super::super::codec::VoiceEncoder::new().expect("encoder");
+        for seq in 0..super::super::jitter::TARGET_DEPTH as u16 {
+            let packet = encoder.encode(&[0.1; FRAME_SAMPLES]).expect("encode");
+            entry.jitter.push(1, seq, packet);
+        }
+
+        top_up(&mut entry, 1.0);
+        assert_eq!(queued(&entry.producer), PLAYBACK_CUSHION + FRAME_SAMPLES);
+        assert_eq!(
+            entry.jitter.held(),
+            super::super::jitter::TARGET_DEPTH - 1,
+            "a starting spurt must take one frame, not empty the jitter buffer"
+        );
+
+        // The device plays two frames' worth: exactly one more is drawn.
+        for _ in 0..2 * FRAME_SAMPLES {
+            consumer.pop().expect("queued");
+        }
+        top_up(&mut entry, 1.0);
+        assert_eq!(entry.jitter.held(), super::super::jitter::TARGET_DEPTH - 2);
     }
 
     #[test]

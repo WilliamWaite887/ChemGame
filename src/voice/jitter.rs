@@ -128,6 +128,12 @@ impl JitterBuffer {
         self.stream
     }
 
+    /// Whether playback has latched — false while still filling to
+    /// [`TARGET_DEPTH`], so the next non-silent action starts a talk-spurt.
+    pub fn is_playing(&self) -> bool {
+        self.cursor.is_some()
+    }
+
     /// Whether anything is currently being played out.
     pub fn is_active(&self) -> bool {
         self.cursor.is_some() || !self.held.is_empty()

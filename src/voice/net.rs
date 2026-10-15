@@ -90,12 +90,9 @@ pub struct VoiceFrame {
 /// 0.0; Phase 2 changes only how these three are computed; nothing about the
 /// wire shape changes.
 ///
-/// Attenuation ownership is split deliberately so the two attenuation stages
-/// downstream never double-count the same distance: Bevy's own spatial audio
-/// owns the *visible* segment (`emitter` to the listener's ears — panning and
-/// distance falloff, for free from `PlaybackSettings::with_spatial(true)`),
-/// and `gain` owns everything Bevy cannot see (the speaker-to-emitter leg,
-/// and in Phase 2 corner and closed-door penalties).
+/// `gain` owns all of the distance falloff, over the route the voice takes;
+/// Bevy's spatial audio only pans from `emitter`, its own falloff scaled out
+/// in `stream` so the two never double-count the same metre.
 #[derive(Message, Clone, Debug, Serialize, Deserialize, MapEntities)]
 pub struct VoiceHeard {
     #[entities]
@@ -114,7 +111,8 @@ pub struct VoiceHeard {
 /// read back out of that client's memory. Chosen to match `speech::EARSHOT`,
 /// the range NPC dialogue already established as "audible in the room you are
 /// in or the one next to it" — reusing it means voice and NPC speech agree on
-/// what counts as nearby rather than each inventing its own answer.
+/// what counts as nearby rather than each inventing its own answer. The
+/// volume falloff reaches zero here too, so stopping sending is never heard.
 pub const PROXIMITY_RANGE: f32 = 14.0;
 
 /// Packets per second one sender may transmit before the authority starts
@@ -143,6 +141,11 @@ const AUDIBILITY_RECOMPUTE_INTERVAL: f32 = 0.2;
 pub(super) fn register(app: &mut App) {
     app.add_client_message::<VoiceFrame>(Channel::Unreliable)
         .add_mapped_server_message::<VoiceHeard>(Channel::Unreliable)
+        // Otherwise the client holds every frame until that tick's spawns and
+        // removals land over the reliable channel, so one retransmit stalls
+        // the voice and then bursts it past the jitter buffer's cap. The
+        // speaker entity is replicated long before they can talk.
+        .make_message_independent::<VoiceHeard>()
         .init_resource::<SenderThrottles>()
         .init_resource::<AudibilityCache>()
         .add_systems(
