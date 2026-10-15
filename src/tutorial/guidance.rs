@@ -6,6 +6,60 @@ use crate::containers::{InventorySlot, Stored};
 struct Callout {
     content: String,
 }
+#[derive(Component)]
+struct CalloutText;
+
+/// The tutorial's one bubble look, in the world and on a machine panel alike.
+pub(super) const ACCENT: Color = Color::srgb(0.4, 0.95, 0.8);
+
+pub(super) fn bubble() -> impl Bundle {
+    (
+        Node {
+            position_type: PositionType::Absolute,
+            width: px(260),
+            padding: UiRect::all(px(10)),
+            border: UiRect::all(px(2)),
+            border_radius: BorderRadius::all(px(8)),
+            ..default()
+        },
+        BackgroundColor(crate::ui::PANEL_BG),
+        BorderColor::all(ACCENT),
+        glow(0.0),
+        Visibility::Hidden,
+        Pickable::IGNORE,
+        bevy::ui::FocusPolicy::Pass,
+    )
+}
+
+/// Its own node: layout measures text only on a node without children, and
+/// a bubble has its pointer's parts as children.
+pub(super) fn bubble_text() -> impl Bundle {
+    (
+        Node {
+            width: percent(100),
+            ..default()
+        },
+        Text::default(),
+        TextFont::from_font_size(16.0),
+        TextColor(crate::ui::TEXT),
+        TextLayout::justify(Justify::Center),
+        Pickable::IGNORE,
+        // Without a policy a node blocks: a bubble would eat the very click
+        // it is asking for whenever it sits over a control.
+        bevy::ui::FocusPolicy::Pass,
+    )
+}
+
+/// The border's glow, breathing slowly so the eye finds it.
+pub(super) fn glow(seconds: f32) -> BoxShadow {
+    BoxShadow(vec![ShadowStyle {
+        color: ACCENT.with_alpha(0.35 + 0.25 * (seconds * 3.0).sin()),
+        x_offset: px(0),
+        y_offset: px(0),
+        spread_radius: px(2),
+        blur_radius: px(14),
+    }])
+}
 
 #[derive(Resource, Default)]
 pub(super) struct GuidanceState {
@@ -53,7 +107,7 @@ fn tether(card: Rect, target: Vec2) -> (Vec2, Vec2) {
     (card.center() + delta * factor.min(1.0), target)
 }
 
-fn pointer(world: &mut World, card: Entity, position: Vec2, size: Vec2, end: Vec2) {
+pub(super) fn pointer(world: &mut World, card: Entity, position: Vec2, size: Vec2, end: Vec2) {
     let (start, end) = tether(Rect::from_corners(position, position + size), end);
     let direction = (end - start).normalize_or_zero();
     let side = Vec2::new(-direction.y, direction.x);
@@ -96,12 +150,8 @@ fn pointer(world: &mut World, card: Entity, position: Vec2, size: Vec2, end: Vec
         let components = (
             node,
             UiTransform::from_rotation(Rot2::radians(rotation)),
-            BackgroundColor(if tip {
-                Color::NONE
-            } else {
-                Color::srgb(0.4, 0.95, 0.8)
-            }),
-            BorderColor::all(Color::srgb(0.4, 0.95, 0.8)),
+            BackgroundColor(if tip { Color::NONE } else { ACCENT }),
+            BorderColor::all(ACCENT),
             bevy::ui::FocusPolicy::Pass,
         );
         if let Some((e, _)) = children
@@ -207,9 +257,8 @@ fn collect_item(
 }
 
 fn item_selection(world: &mut World, stage: &Stage, eye: Vec3) -> (Option<Entity>, &'static str) {
-    let lesson = world.resource::<Runner>().lesson.clone();
     match stage.goal {
-        Goal::Select => (
+        Goal::Select | Goal::TwoBeakers => (
             nearest(world, eye, |w, e| {
                 w.get::<Container>(e)
                     .is_some_and(|c| c.kind == ContainerKind::Beaker && c.solution.is_empty())
@@ -217,20 +266,18 @@ fn item_selection(world: &mut World, stage: &Stage, eye: Vec3) -> (Option<Entity
                     && w.get::<HeldBy>(e).is_none()
                     && w.get::<InSlot>(e).is_none()
             }),
-            "second beaker",
+            if stage.goal == Goal::Select {
+                "second beaker"
+            } else {
+                "empty beaker"
+            },
         ),
-        Goal::Pickup | Goal::Load | Goal::Batch20 => (
+        Goal::Pickup | Goal::InaprovalineBatch => (
             nearest(world, eye, |w, e| {
                 w.get::<Container>(e)
                     .is_some_and(|c| c.kind == ContainerKind::Beaker && c.solution.is_empty())
             }),
             "empty beaker",
-        ),
-        Goal::Retrieve => (
-            nearest(world, eye, |w, e| {
-                w.resource::<Runner>().evidence.loaded.contains(&e)
-            }),
-            "beaker",
         ),
         Goal::AnalyzeMistake | Goal::StaleReport | Goal::Reanalyzed => (
             nearest(world, eye, |w, e| w.get::<MistakeSample>(e).is_some()),
@@ -248,7 +295,7 @@ fn item_selection(world: &mut World, stage: &Stage, eye: Vec3) -> (Option<Entity
             }),
             "Water sample",
         ),
-        Goal::Analyze | Goal::TwoForms => (
+        Goal::TwoForms => (
             nearest(world, eye, |w, e| {
                 w.get::<Container>(e).is_some_and(|c| {
                     // Visible volume and glassware, never unmeasured reagent identity.
@@ -256,23 +303,9 @@ fn item_selection(world: &mut World, stage: &Stage, eye: Vec3) -> (Option<Entity
                         c.kind,
                         ContainerKind::Beaker | ContainerKind::Bottle | ContainerKind::LargeBeaker
                     ) && !c.solution.is_empty()
-                        && (lesson != "independent"
-                            || (matches!(
-                                c.kind,
-                                ContainerKind::Beaker | ContainerKind::LargeBeaker
-                            ) && c.solution.total_volume() >= Units::whole(20)))
                 })
             }),
             "sample",
-        ),
-        Goal::Deliver if lesson == "independent" => (
-            nearest(world, eye, |w, e| {
-                w.get::<Container>(e).is_some_and(|c| {
-                    matches!(c.kind, ContainerKind::Beaker | ContainerKind::LargeBeaker)
-                        && c.solution.total_volume() == Units::whole(20)
-                })
-            }),
-            "20u supply beaker",
         ),
         Goal::Inspect | Goal::Deliver => (
             nearest(world, eye, |w, e| {
@@ -325,7 +358,7 @@ fn target(world: &mut World, stage: &Stage, eye: Vec3) -> Option<(Vec3, String)>
                 .map(|(e, _)| e)
         });
     let (item, name) = item_selection(world, stage, eye);
-    if stage.goal == Goal::Select {
+    if matches!(stage.goal, Goal::Select | Goal::TwoBeakers) {
         let full = world
             .query::<&InventorySlot>()
             .iter(world)
@@ -349,10 +382,7 @@ fn target(world: &mut World, stage: &Stage, eye: Vec3) -> Option<(Vec3, String)>
         }
     }
     // Reading and inventory-only objectives have no world destination.
-    if matches!(
-        stage.goal,
-        Goal::Select | Goal::Book | Goal::Directory | Goal::Inspect
-    ) {
+    if matches!(stage.goal, Goal::Select | Goal::Directory | Goal::Inspect) {
         return None;
     }
     if let Some(entity) = destination {
@@ -513,30 +543,18 @@ pub(super) fn draw(world: &mut World) {
         expanded
     };
     let entity = existing.unwrap_or_else(|| {
-        world
+        let card = world
             .spawn((
                 Callout {
                     content: String::new(),
                 },
                 crate::until_we_leave_the_lab(),
                 GlobalZIndex(11),
-                Node {
-                    position_type: PositionType::Absolute,
-                    width: px(240),
-                    padding: UiRect::all(px(8)),
-                    border: UiRect::all(px(1)),
-                    ..default()
-                },
-                Visibility::Hidden,
-                BackgroundColor(crate::ui::PANEL_BG),
-                BorderColor::all(Color::srgb(0.4, 0.95, 0.8)),
-                Text::default(),
-                TextFont::from_font_size(16.0),
-                TextColor(crate::ui::TEXT),
-                TextLayout::justify(Justify::Center),
-                bevy::ui::FocusPolicy::Pass,
+                bubble(),
             ))
-            .id()
+            .id();
+        world.spawn((CalloutText, bubble_text(), ChildOf(card)));
+        card
     });
     if world
         .get::<Callout>(entity)
@@ -546,9 +564,16 @@ pub(super) fn draw(world: &mut World) {
             Callout {
                 content: content.clone(),
             },
-            Text::new(content.clone()),
             Visibility::Hidden,
         ));
+        let text = world
+            .query_filtered::<(Entity, &ChildOf), With<CalloutText>>()
+            .iter(world)
+            .find(|(_, parent)| parent.parent() == entity)
+            .map(|(e, _)| e);
+        if let Some(text) = text {
+            world.entity_mut(text).insert(Text::new(content));
+        }
         return;
     }
     let measured = world
@@ -574,7 +599,10 @@ pub(super) fn draw(world: &mut World) {
         let mut node = world.get_mut::<Node>(entity).unwrap();
         node.left = px(point.x);
         node.top = px(point.y);
-        world.entity_mut(entity).insert(Visibility::Visible);
+        let seconds = world.resource::<Time>().elapsed_secs();
+        world
+            .entity_mut(entity)
+            .insert((Visibility::Visible, glow(seconds)));
     } else {
         world.entity_mut(entity).insert(Visibility::Hidden);
     }
@@ -627,7 +655,7 @@ mod tests {
 
     #[test]
     fn marker_follows_dropped_glassware_then_points_to_its_destination() {
-        let (mut world, stage) = setup("bearings", Goal::Load);
+        let (mut world, stage) = setup("independent", Goal::InaprovalineBatch);
         let chemmaster5000 = world
             .spawn((
                 crate::lab::MachineSpotId(stage.focus.clone()),

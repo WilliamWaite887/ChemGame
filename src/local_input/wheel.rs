@@ -196,6 +196,9 @@ struct WheelItem {
 struct WheelRoot(WheelKind, Vec<WheelItem>);
 #[derive(Component)]
 struct WheelEntry(usize);
+/// What a card does, for the training walkthrough that points at one.
+#[derive(Component)]
+pub(crate) struct WheelChoice(pub(crate) Action);
 #[derive(Component)]
 struct WheelCircle;
 #[derive(Component)]
@@ -526,6 +529,7 @@ fn draw_wheel(
                         .spawn((
                             Button,
                             WheelEntry(i),
+                            WheelChoice(kind.entries()[i].0),
                             crate::ui::PreserveButtonBackground,
                             Node {
                                 position_type: PositionType::Absolute,

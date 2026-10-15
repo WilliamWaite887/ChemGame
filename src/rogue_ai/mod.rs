@@ -79,6 +79,17 @@ impl Plugin for RogueAiPlugin {
         .add_mapped_server_message::<AiConsoleOpened>(Channel::Ordered)
         .add_mapped_server_message::<AiConsoleUpdated>(Channel::Ordered)
         .add_mapped_client_message::<AiConsoleClosed>(Channel::Ordered)
+        // Threat scripts load only in careers, but training's Chemistry
+        // terminal speaks from this one. Without it, a first launch straight
+        // into training never spawned the terminal and the course stalled.
+        .add_systems(
+            Update,
+            crate::threat::promote_script::<AiScript>
+                .in_set(crate::threat::PromoteScripts)
+                .run_if(crate::net::is_authority)
+                .run_if(in_state(crate::AppState::Playing))
+                .run_if(crate::session::training_session),
+        )
         .add_systems(OnEnter(crate::AppState::Playing), prepare_visuals)
         .add_systems(
             Update,

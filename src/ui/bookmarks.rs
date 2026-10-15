@@ -404,6 +404,10 @@ pub(super) struct BookmarkTint(Bookmark, Color);
 #[derive(Component)]
 pub(super) struct BookmarkChip;
 
+/// The MENUS tab, for the training walkthrough that points at it.
+#[derive(Component)]
+pub(crate) struct MenusTab;
+
 pub(super) fn spawn_bookmarks(mut commands: Commands, icons: Res<BookIconAssets>) {
     for bookmark in Bookmark::ALL {
         let accent = bookmark.accent();
@@ -460,6 +464,7 @@ pub(super) fn spawn_bookmarks(mut commands: Commands, icons: Res<BookIconAssets>
                 },
                 crate::until_we_leave_the_lab(),
             ))
+            .insert_if(MenusTab, || bookmark == Bookmark::Menus)
             .with_children(|tab| {
                 tab.spawn((
                     icon_image(&icons, bookmark.icon(), 22.0, accent),

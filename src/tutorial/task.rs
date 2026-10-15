@@ -53,7 +53,7 @@ pub(super) fn refresh(world: &mut World) {
             }
         }),
         progress: if lesson.id == "independent" && stage.is_some_and(|s| s.goal == Goal::Deliver) {
-            format!("{} of 1 supply order delivered", runner.evidence.deliveries)
+            format!("{} of 1 order delivered", runner.evidence.deliveries)
         } else {
             let step = (runner.stage + 1).min(lesson.stages.len());
             let core = world
@@ -120,8 +120,10 @@ pub(super) fn sync_panels(
     hosts: Query<(Entity, Option<&Children>), With<GuidePanelHost>>,
     strips: Query<Entity, With<GuideStrip>>,
     mut texts: Query<&mut Text, With<GuideStripText>>,
+    runner: Option<Res<Runner>>,
 ) {
-    if view.objective.is_empty() {
+    // A walkthrough bubble says the same thing, pointing at the control.
+    if view.objective.is_empty() || runner.is_some_and(|r| r.walkthroughs.showing) {
         for strip in &strips {
             commands.entity(strip).try_despawn();
         }
@@ -203,7 +205,7 @@ mod tests {
             .single(app.world())
             .unwrap();
         assert!(text.0.contains(&objective));
-        assert!(text.0.contains("Load the beaker"));
+        assert!(text.0.contains("Load the sample"));
         assert_eq!(app.world().get::<Children>(host).unwrap().len(), 1);
         app.world_mut().resource_mut::<Runner>().lesson = "free".into();
         app.update();
@@ -240,7 +242,7 @@ mod tests {
         app.update();
         assert_eq!(
             app.world().resource::<TrainingTaskView>().progress,
-            "1 of 1 supply order delivered"
+            "1 of 1 order delivered"
         );
     }
 }

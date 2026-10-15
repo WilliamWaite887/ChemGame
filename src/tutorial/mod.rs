@@ -4,6 +4,7 @@ mod book_playtest;
 pub(crate) mod first_run;
 mod guidance;
 mod task;
+mod walkthrough;
 pub(crate) use task::{GuidePanelHost, TrainingTaskView};
 #[cfg(debug_assertions)]
 mod lifecycle_playtest;
@@ -94,21 +95,19 @@ enum Goal {
     Meet,
     Pickup,
     Select,
-    Load,
-    Retrieve,
+    TwoBeakers,
     Terminal,
     Converse,
     Accept,
     Directory,
     Book,
     Batch10,
-    Analyze,
     Package,
     Inspect,
     Deliver,
     AnalyzeMistake,
     Repair,
-    Batch20,
+    InaprovalineBatch,
     Measured,
     Divided,
     Recombined,
@@ -172,11 +171,7 @@ impl Profile {
 struct Evidence {
     goals: HashSet<GoalKey>,
     held: HashSet<Entity>,
-    loaded: HashSet<Entity>,
     scans: HashMap<u64, crate::analysis_reports::AnalyzerSnapshot>,
-    verified: Vec<crate::analysis_reports::AnalysisReport>,
-    buffer_reports: HashMap<Entity, Vec<crate::analysis_reports::AnalysisReport>>,
-    package_reports: HashMap<Entity, Vec<crate::analysis_reports::AnalysisReport>>,
     packages: HashSet<Entity>,
     forms: HashSet<ContainerKind>,
     warm: HashSet<Entity>,
@@ -222,6 +217,7 @@ pub struct Runner {
     feedback: String,
     recap: String,
     recap_left: f32,
+    walkthroughs: walkthrough::Walkthroughs,
 }
 impl Runner {
     fn new(lesson: String) -> Self {
@@ -242,6 +238,7 @@ impl Runner {
             feedback: String::new(),
             recap: String::new(),
             recap_left: 0.0,
+            walkthroughs: default(),
         }
     }
 }
@@ -446,20 +443,37 @@ fn spot(world: &World, id: &str) -> Vec3 {
         .expect("validated training marker")
         .translation
 }
-fn spawn_customer(world: &mut World, runner: &Runner, amount: i32, accepted: bool) {
+/// The final order: one bottle that takes 7.5u each of Oxygen, Carbon and
+/// Sugar. The ChemMaster's presets cannot make 7.5u, so it needs a typed amount.
+const INDEPENDENT_ORDER: Units = Units::from_raw(2250);
+
+fn independent_order(solution: &Solution, db: &crate::chem_data::ChemDb) -> bool {
+    solution.len() == 1 && solution.volume_of(db.reagent("inaprovaline")) == INDEPENDENT_ORDER
+}
+
+fn spawn_customer(world: &mut World, runner: &Runner, accepted: bool) {
     let at = spot(world, "customer");
     let id = actor(world, "Practice Customer", Actor::Customer, at);
+    let independent = runner.lesson == "independent";
     let order = crate::orders::Order {
         reagent: world
             .resource::<crate::chem_data::ChemDb>()
-            .reagent("kelotane"),
+            .reagent(if independent {
+                "inaprovaline"
+            } else {
+                "kelotane"
+            }),
         specific: true,
         minimum_purity: 0.0,
-        amount: Units::whole(amount),
-        plea: if runner.lesson == "independent" {
-            "Please prepare 20u of clean Kelotane in one beaker for Medical supplies. I will keep it for later use. This practice request is untimed.".into()
+        amount: if independent {
+            INDEPENDENT_ORDER
         } else {
-            format!("Please prepare {amount}u of Kelotane in a bottle. This practice request is untimed.")
+            Units::whole(10)
+        },
+        plea: if independent {
+            "Please prepare 22.5u of clean Inaprovaline in one bottle for Medical supplies. I will keep it for later use. This practice request is untimed.".into()
+        } else {
+            "Please prepare 10u of Kelotane in a bottle. This practice request is untimed.".into()
         },
         patience: 600.0,
         waited: 0.0,
@@ -598,10 +612,10 @@ fn prepare(world: &mut World) {
         crate::until_we_leave_the_lab(),
     ));
     match runner.lesson.as_str() {
-        "request" => spawn_customer(world, &runner, 10, false),
-        "batch" => spawn_customer(world, &runner, 10, true),
+        "request" => spawn_customer(world, &runner, false),
+        "batch" => spawn_customer(world, &runner, true),
         "delivery" => {
-            spawn_customer(world, &runner, 10, true);
+            spawn_customer(world, &runner, true);
             fixture(
                 world,
                 ContainerKind::Beaker,
@@ -613,7 +627,7 @@ fn prepare(world: &mut World) {
         "mistake" => {
             mistake(world);
         }
-        "independent" => spawn_customer(world, &runner, 20, false),
+        "independent" => spawn_customer(world, &runner, false),
         "reports" => {
             mistake(world);
         }
@@ -795,17 +809,27 @@ fn observe(world: &mut World) {
     // to the left one. Pickup fills the active (right) hand first, so the left
     // being active proves the switch rather than an accident of pickup order.
     use crate::containers::{ActiveHand, Hand, InventorySlot};
-    let full_hands = world
-        .query::<&InventorySlot>()
+    let hands: Vec<_> = world
+        .query::<(&InventorySlot, Option<&Container>)>()
         .iter(world)
-        .filter(|entry| entry.owner == player && entry.slot.is_hand())
-        .count();
+        .filter(|(entry, _)| entry.owner == player && entry.slot.is_hand())
+        .map(|(_, c)| c.map(|c| c.kind))
+        .collect();
     let switched = world
         .get::<ActiveHand>(player)
         .is_some_and(|active| active.0 == Hand::Left);
     let evidence = &mut runner.evidence;
-    if full_hands == Hand::ALL.len() && switched {
+    if hands.len() == Hand::ALL.len() && switched {
         evidence.set(Goal::Select);
+    }
+    // The ChemMaster walkthrough opens with a swap, so it needs a spare beaker
+    // still in hand after the first one is loaded.
+    if hands.len() == Hand::ALL.len()
+        && hands
+            .iter()
+            .all(|k| matches!(k, Some(ContainerKind::Beaker | ContainerKind::LargeBeaker)))
+    {
+        evidence.set(Goal::TwoBeakers);
     }
     match mode {
         InteractionMode::ReadingBook(_)
@@ -871,26 +895,22 @@ fn observe(world: &mut World) {
         {
             evidence.held.insert(*id);
             evidence.set(Goal::Pickup);
-            if evidence.loaded.contains(id) {
-                evidence.set(Goal::Retrieve);
-            }
-        }
-        if slot.is_some_and(|s| machine_kind(s) == Some(MachineKind::ChemMaster5000))
-            && matches!(c.kind, ContainerKind::Beaker | ContainerKind::LargeBeaker)
-        {
-            evidence.loaded.insert(*id);
-            evidence.set(Goal::Load);
         }
         if clean_amount(sol, &db, 10) {
             evidence.set(Goal::Batch10);
         }
-        if clean_amount(sol, &db, 20)
+        if independent_order(sol, &db)
             && matches!(c.kind, ContainerKind::Beaker | ContainerKind::LargeBeaker)
         {
-            evidence.set(Goal::Batch20);
+            evidence.set(Goal::InaprovalineBatch);
         }
+        // Purifying the supplied bottle keeps 90% of its Kelotane, so that
+        // recovery is clean but no longer a round 10u or 20u.
+        let purified = world.get::<MistakeSample>(*id).is_some()
+            && sol.len() == 1
+            && sol.volume_of(db.reagent("kelotane")).is_positive();
         if evidence.has(Goal::AnalyzeMistake)
-            && (clean_amount(sol, &db, 10) || clean_amount(sol, &db, 20))
+            && (clean_amount(sol, &db, 10) || clean_amount(sol, &db, 20) || purified)
         {
             evidence.set(Goal::Repair);
         }
@@ -969,28 +989,20 @@ fn observe(world: &mut World) {
                 kind,
                 solution,
             } if actor == player && machine_kind(machine) == Some(MachineKind::MixingChamber) => {
-                let amount = if runner.lesson == "application" {
-                    5
-                } else {
-                    10
+                let clean = match runner.lesson.as_str() {
+                    "application" => clean_amount(&solution, &db, 5),
+                    "independent" => independent_order(&solution, &db),
+                    _ => clean_amount(&solution, &db, 10),
                 };
-                if clean_amount(&solution, &db, amount)
-                    && (runner.lesson == "application" || kind == ContainerKind::Bottle)
-                {
+                if clean && (runner.lesson == "application" || kind == ContainerKind::Bottle) {
                     evidence.packages.insert(package);
                     evidence.forms.insert(kind);
                     evidence.set(Goal::Package);
-                    evidence.package_reports.insert(
-                        package,
-                        evidence
-                            .buffer_reports
-                            .get(&machine)
-                            .cloned()
-                            .unwrap_or_default(),
-                    );
                 } else {
                     feedback = Some(if runner.lesson == "application" {
                         "Package exactly 5u of clean Kelotane per form. Make two different forms, including a syringe."
+                    } else if runner.lesson == "independent" {
+                        "Package exactly 22.5u of clean Inaprovaline in one bottle."
                     } else {
                         "Package exactly 10u of clean Kelotane in a bottle. Correct or separate the batch before packaging again."
                     });
@@ -1003,45 +1015,12 @@ fn observe(world: &mut World) {
                 reagent,
                 amount,
                 to_buffer,
-                source,
-                buffer_was_empty,
+                ..
             } if actor == player
                 && reagent == db.reagent("kelotane")
                 && amount.is_positive()
                 && machine_kind(machine) == Some(MachineKind::MixingChamber) =>
             {
-                if to_buffer {
-                    let expected = 10;
-                    let measured = evidence
-                        .scans
-                        .values()
-                        .find(|s| {
-                            s.item == sample
-                                && evidence.verified.iter().any(|r| r.id == s.report.id)
-                                && s.report.chemicals.len() == 1
-                                && s.report.chemicals[0].key == "kelotane"
-                                && s.report.chemicals[0].amount_raw == Units::whole(expected).raw()
-                                && source.len() == 1
-                                && source.total_volume() <= Units::whole(expected)
-                                && (s.report.chemicals[0].purity - source.purity_of(reagent)).abs()
-                                    < 0.001
-                        })
-                        .map(|s| s.report.clone());
-                    if buffer_was_empty {
-                        evidence.buffer_reports.remove(&machine);
-                    }
-                    if let Some(report) = measured {
-                        if buffer_was_empty || evidence.buffer_reports.contains_key(&machine) {
-                            evidence
-                                .buffer_reports
-                                .entry(machine)
-                                .or_default()
-                                .push(report);
-                        }
-                    } else {
-                        evidence.buffer_reports.remove(&machine);
-                    }
-                }
                 if evidence.measured.contains(&sample) {
                     evidence.transferred.insert(sample);
                     if to_buffer
@@ -1146,25 +1125,6 @@ fn observe(world: &mut World) {
             evidence.report_sample = Some(snapshot.item);
             evidence.set(Goal::AnalyzeMistake);
         }
-        let wanted = if runner.lesson == "independent" {
-            20
-        } else {
-            10
-        };
-        if current.is_some_and(|c| {
-            clean_amount(&c.solution, &db, wanted)
-                && (runner.lesson != "independent"
-                    || matches!(c.kind, ContainerKind::Beaker | ContainerKind::LargeBeaker))
-        }) {
-            evidence.verified.push(snapshot.report.clone());
-            evidence.set(Goal::Analyze);
-        } else if matches!(runner.lesson.as_str(), "delivery" | "independent") {
-            feedback = Some(if wanted == 20 {
-                "Analyze a clean 20u Kelotane supply beaker. Remove extra reagents or correct the mixture, then scan again."
-            } else {
-                "Analyze a clean 10u Kelotane batch. Remove extra reagents or correct the mixture, then scan again."
-            });
-        }
         if evidence.has(Goal::StaleReport)
             && evidence.report_sample == Some(snapshot.item)
             && current.is_some()
@@ -1255,28 +1215,12 @@ fn observe(world: &mut World) {
         if event.request != runner.epoch || !evidence.handovers.insert(event.container) {
             continue;
         }
-        let wanted = if runner.lesson == "independent" {
-            20
-        } else {
-            10
-        };
-        let measured_batch = 10;
+        let wanted = 10;
         let reason = if runner.lesson == "independent" {
-            if !matches!(
-                event.kind,
-                ContainerKind::Beaker | ContainerKind::LargeBeaker
-            ) {
-                Some("This is a bulk supply order. Deliver one beaker with 20u Kelotane; keep bottles for single doses.")
-            } else if !clean_amount(&event.actual, &db, 20) || !event.outcome.is_good() {
-                Some("The supply order needs exactly 20u of clean Kelotane. Correct the batch, scan it, and try again.")
-            } else if !evidence.verified.iter().any(|report| {
-                report.matches(&event.actual, &db)
-                    && evidence
-                        .scans
-                        .get(&report.id)
-                        .is_some_and(|scan| scan.item == event.container)
-            }) {
-                Some("The beaker needs a matching measurement. Analyze the actual 20u beaker you will deliver; scan again after changing the batch.")
+            if event.kind != ContainerKind::Bottle {
+                Some("The order wants one bottle. Package all 22.5u of Inaprovaline into a single bottle at the mixer.")
+            } else if !independent_order(&event.actual, &db) || !event.outcome.is_good() {
+                Some("The order needs exactly 22.5u of clean Inaprovaline. Correct the batch and try again.")
             } else {
                 None
             }
@@ -1290,22 +1234,6 @@ fn observe(world: &mut World) {
             Some(
                 "Inspect your next bottle before delivering it. Check its contents and 10u amount.",
             )
-        } else if !evidence
-            .package_reports
-            .get(&event.container)
-            .is_some_and(|reports| {
-                reports.iter().any(|report| {
-                    report.chemicals.len() == 1
-                        && report.chemicals[0].key == "kelotane"
-                        && report.chemicals[0].amount_raw == Units::whole(measured_batch).raw()
-                        && (report.chemicals[0].purity
-                            - event.actual.purity_of(db.reagent("kelotane")))
-                        .abs()
-                            < 0.001
-                })
-            })
-        {
-            Some("The bottle needs a matching measurement. Analyze a clean 10u Kelotane batch before packaging; scan again after changing its purity.")
         } else {
             None
         };
@@ -1317,7 +1245,7 @@ fn observe(world: &mut World) {
         } else {
             #[cfg(debug_assertions)]
             if std::env::args().any(|a| a == "--tutorial-playtest") {
-                let _ = std::fs::write("target/tutorial-playtest/delivery-retry.txt", format!("outcome={:?}, kind={:?}, amount={}, clean={}, packaged={}, inspection_taught={}, actual={:?}, reports={:?}", event.outcome, event.kind, event.actual.total_volume(), clean_amount(&event.actual, &db, wanted), evidence.packages.contains(&event.container), evidence.has(Goal::Inspect), event.actual, evidence.verified));
+                let _ = std::fs::write("target/tutorial-playtest/delivery-retry.txt", format!("outcome={:?}, kind={:?}, amount={}, clean={}, packaged={}, inspection_taught={}, actual={:?}", event.outcome, event.kind, event.actual.total_volume(), clean_amount(&event.actual, &db, wanted), evidence.packages.contains(&event.container), evidence.has(Goal::Inspect), event.actual));
             }
             runner.feedback = reason.unwrap().into();
             runner.revision += 1;
@@ -1359,16 +1287,7 @@ fn observe(world: &mut World) {
         runner.revision += 1;
     }
     if retry_delivery {
-        spawn_customer(
-            world,
-            &runner,
-            if runner.lesson == "independent" {
-                20
-            } else {
-                10
-            },
-            retry_delivery,
-        );
+        spawn_customer(world, &runner, retry_delivery);
     }
     world.insert_resource(runner);
 }
@@ -1454,11 +1373,11 @@ fn advance(world: &mut World) {
                 context.id = runner.epoch;
             }
             match next.as_str() {
-                "request" => spawn_customer(world, &runner, 10, false),
+                "request" => spawn_customer(world, &runner, false),
                 "mistake" => {
                     mistake(world);
                 }
-                "independent" => spawn_customer(world, &runner, 20, false),
+                "independent" => spawn_customer(world, &runner, false),
                 _ => {}
             }
             runner.evidence.initial = world

@@ -18,8 +18,6 @@ pub(crate) enum ActionCommitted {
         reagent: ReagentId,
         amount: Units,
         to_buffer: bool,
-        source: Solution,
-        buffer_was_empty: bool,
     },
     Purified {
         sample: Entity,

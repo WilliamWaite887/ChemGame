@@ -178,7 +178,7 @@ where
     app.update();
 }
 #[test]
-fn actual_preparation_analysis_packaging_and_delivery_complete_only_after_verified_handoff() {
+fn actual_preparation_packaging_and_delivery_complete_only_after_the_handoff() {
     use crate::machines::*;
     let (mut app, worker, bench, beaker) = app();
     let reagent = |app: &App, key: &str| {
@@ -205,12 +205,7 @@ fn actual_preparation_analysis_packaging_and_delivery_complete_only_after_verifi
         },
     );
     assert!(app.world().resource::<Runner>().evidence.has(Goal::Batch10));
-    // A request sent to the wrong machine is rejected and cannot count as analysis.
-    send(&mut app, AnalyzeRequested { machine: bench });
-    assert!(!app.world().resource::<Runner>().evidence.has(Goal::Analyze));
-    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::Analyzer;
-    send(&mut app, AnalyzeRequested { machine: bench });
-    assert!(app.world().resource::<Runner>().evidence.has(Goal::Analyze));
+    // Delivery no longer asks for a scan: the analyzer has its own lesson.
     app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::MixingChamber;
     send(
         &mut app,
@@ -464,6 +459,34 @@ fn stale_delivery_generation_and_seeded_bottles_cannot_complete_an_exercise() {
 }
 
 #[test]
+fn purifying_the_supplied_bottle_recovers_it() {
+    use crate::machines::*;
+    let (mut app, _, bench, bottle) = app();
+    let db = app.world().resource::<crate::chem_data::ChemDb>().0.clone();
+    let kel = db.reagent("kelotane");
+    app.world_mut().entity_mut(bottle).insert(MistakeSample);
+    let mut c = app.world_mut().get_mut::<Container>(bottle).unwrap();
+    let _ = c.solution.add(kel, Units::whole(10));
+    let _ = c.solution.add(db.reagent("silicon"), Units::whole(5));
+    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::Analyzer;
+    send(&mut app, AnalyzeRequested { machine: bench });
+    assert!(!app.world().resource::<Runner>().evidence.has(Goal::Repair));
+    send(
+        &mut app,
+        PurifyRequested {
+            machine: bench,
+            reagent: kel,
+        },
+    );
+    let left = &app.world().get::<Container>(bottle).unwrap().solution;
+    assert_eq!(left.len(), 1, "the leftover Silicon went to the chamber");
+    assert!(
+        left.volume_of(kel) < Units::whole(10),
+        "purifying loses some"
+    );
+    assert!(app.world().resource::<Runner>().evidence.has(Goal::Repair));
+}
+#[test]
 fn measured_mistake_accepts_both_correction_and_fresh_preparation() {
     use crate::machines::*;
     for remake in [false, true] {
@@ -535,7 +558,7 @@ fn restarting_discards_pending_actions_and_evidence_but_keeps_profile() {
     app.world_mut()
         .resource_mut::<Runner>()
         .evidence
-        .set(Goal::Analyze);
+        .set(Goal::Package);
     clear_session(app.world_mut());
     assert!(app
         .world()
@@ -655,7 +678,7 @@ fn separating_the_measured_leftover_is_a_valid_recovery() {
 }
 
 #[test]
-fn independent_course_requires_one_verified_twenty_unit_supply_handoff() {
+fn independent_course_requires_one_inaprovaline_bottle_handoff() {
     use crate::machines::*;
     let (mut app, worker, bench, beaker) = app();
     app.add_message::<crate::orders::DeliveryReceipt>();
@@ -665,9 +688,10 @@ fn independent_course_requires_one_verified_twenty_unit_supply_handoff() {
         Transform::default(),
     )])));
     let db = app.world().resource::<crate::chem_data::ChemDb>().0.clone();
-    let kel = db.reagent("kelotane");
-    app.world_mut().get_mut::<DispenseAmount>(bench).unwrap().0 = Units::whole(10);
-    for key in ["silicon", "carbon"] {
+    let inaprovaline = db.reagent("inaprovaline");
+    // 7.5u of each: the presets cannot make it, so the player types it.
+    app.world_mut().get_mut::<DispenseAmount>(bench).unwrap().0 = Units::from_raw(750);
+    for key in ["oxygen", "carbon", "sugar"] {
         send(
             &mut app,
             DispenseRequested {
@@ -676,10 +700,11 @@ fn independent_course_requires_one_verified_twenty_unit_supply_handoff() {
             },
         );
     }
-    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::Analyzer;
-    send(&mut app, AnalyzeRequested { machine: bench });
-    assert!(app.world().resource::<Runner>().evidence.has(Goal::Batch20));
-    assert!(app.world().resource::<Runner>().evidence.has(Goal::Analyze));
+    assert!(app
+        .world()
+        .resource::<Runner>()
+        .evidence
+        .has(Goal::InaprovalineBatch));
     send(
         &mut app,
         EjectRequested {
@@ -688,8 +713,10 @@ fn independent_course_requires_one_verified_twenty_unit_supply_handoff() {
         },
     );
     assert_eq!(app.world().get::<HeldBy>(beaker).unwrap().0, worker);
+    // Stands in for packaging the batch at the mixer: the order wants a bottle.
+    app.world_mut().get_mut::<Container>(beaker).unwrap().kind = ContainerKind::Bottle;
     let runner = app.world_mut().remove_resource::<Runner>().unwrap();
-    spawn_customer(app.world_mut(), &runner, 20, true);
+    spawn_customer(app.world_mut(), &runner, true);
     app.world_mut().insert_resource(runner);
     let customer = app
         .world_mut()
@@ -705,10 +732,10 @@ fn independent_course_requires_one_verified_twenty_unit_supply_handoff() {
         .is_some());
     assert_eq!(
         crate::orders::grade(
-            crate::orders::Wanted::Exact(kel),
-            Units::whole(20),
+            crate::orders::Wanted::Exact(inaprovaline),
+            INDEPENDENT_ORDER,
             &app.world().get::<Container>(beaker).unwrap().solution,
-            ContainerKind::Beaker,
+            ContainerKind::Bottle,
             &crate::chem_data::ChemDb(db)
         )
         .0,
@@ -752,7 +779,6 @@ fn one_growing_batch_cannot_substitute_for_two_measured_batches() {
         }
     }
     assert!(app.world().resource::<Runner>().evidence.has(Goal::Batch10));
-    assert!(app.world().resource::<Runner>().evidence.has(Goal::Batch20));
     assert!(!app
         .world()
         .resource::<Runner>()
@@ -770,45 +796,37 @@ fn one_growing_batch_cannot_substitute_for_two_measured_batches() {
 }
 
 #[test]
-fn unrelated_machine_load_does_not_teach_loading_the_dispenser() {
-    let (mut app, _, bench, _) = app();
-    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::Analyzer;
-    app.update();
-    assert!(!app.world().resource::<Runner>().evidence.has(Goal::Load));
-    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::ChemMaster5000;
-    app.update();
-    assert!(app.world().resource::<Runner>().evidence.has(Goal::Load));
-}
-
-#[test]
-fn scan_requires_the_clean_requested_batch_and_can_be_corrected_in_place() {
-    use crate::machines::*;
-    let (mut app, _, bench, beaker) = app();
-    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::Analyzer;
-    let db = app.world().resource::<crate::chem_data::ChemDb>().0.clone();
-    for (key, n) in [("kelotane", 9), ("water", 1)] {
-        let _ = app
+fn two_beakers_needs_both_hands_holding_beakers() {
+    use crate::containers::{CarrySlot, Hand, HeldBy, InventorySlot};
+    let (mut app, worker, _, _) = app();
+    let hold = |app: &mut App, hand: Hand, kind: ContainerKind| {
+        let item = app
             .world_mut()
-            .get_mut::<Container>(beaker)
-            .unwrap()
-            .solution
-            .add(db.reagent(key), Units::whole(n));
-    }
-    send(&mut app, AnalyzeRequested { machine: bench });
-    assert!(!app.world().resource::<Runner>().evidence.has(Goal::Analyze));
-    assert!(app
-        .world()
-        .resource::<Runner>()
-        .feedback
-        .contains("clean 10u"));
-    let mut clean = Solution::unbounded();
-    let _ = clean.add(db.reagent("kelotane"), Units::whole(10));
-    app.world_mut()
-        .get_mut::<Container>(beaker)
-        .unwrap()
-        .solution = clean;
-    send(&mut app, AnalyzeRequested { machine: bench });
-    assert!(app.world().resource::<Runner>().evidence.has(Goal::Analyze));
+            .spawn((
+                Container::new(kind),
+                HeldBy(worker),
+                InventorySlot {
+                    owner: worker,
+                    slot: CarrySlot::Hand(hand),
+                },
+            ))
+            .id();
+        app.update();
+        item
+    };
+    let two = |app: &App| {
+        app.world()
+            .resource::<Runner>()
+            .evidence
+            .has(Goal::TwoBeakers)
+    };
+    hold(&mut app, Hand::Right, ContainerKind::Beaker);
+    assert!(!two(&app), "one beaker is not two");
+    let bottle = hold(&mut app, Hand::Left, ContainerKind::Bottle);
+    assert!(!two(&app), "a bottle is not a beaker");
+    app.world_mut().despawn(bottle);
+    hold(&mut app, Hand::Left, ContainerKind::LargeBeaker);
+    assert!(two(&app));
 }
 
 #[test]
@@ -967,19 +985,19 @@ fn spills_outside_the_authored_bay_are_not_exercise_evidence() {
 }
 
 #[test]
-fn failed_independent_delivery_keeps_supplies_and_explains_missing_measurement() {
+fn failed_independent_delivery_keeps_supplies_and_explains_why() {
     let (mut app, _, _, _) = app();
     app.world_mut().resource_mut::<Runner>().lesson = "independent".into();
     app.insert_resource(TrainingSpots(HashMap::from([(
         "customer".into(),
         Transform::default(),
     )])));
-    let kel = app
+    let inaprovaline = app
         .world()
         .resource::<crate::chem_data::ChemDb>()
-        .reagent("kelotane");
+        .reagent("inaprovaline");
     let mut actual = Solution::unbounded();
-    let _ = actual.add(kel, Units::whole(20));
+    let _ = actual.add(inaprovaline, INDEPENDENT_ORDER);
     let bottle = app
         .world_mut()
         .spawn(Container {
@@ -1005,63 +1023,10 @@ fn failed_independent_delivery_keeps_supplies_and_explains_missing_measurement()
     assert_eq!(runner.epoch, epoch);
     assert_eq!(runner.evidence.deliveries, 0);
     assert!(!runner.evidence.has(Goal::Deliver));
-    assert!(runner.feedback.contains("matching measurement"));
+    assert!(runner.feedback.contains("one bottle"));
     assert!(
         app.world().get::<Container>(bottle).is_some(),
         "feedback does not force-reset supplies"
-    );
-}
-
-#[test]
-fn analyzing_one_sample_does_not_certify_a_bottle_from_another() {
-    use crate::machines::*;
-    let (mut app, _, bench, analyzed) = app();
-    let kel = app
-        .world()
-        .resource::<crate::chem_data::ChemDb>()
-        .reagent("kelotane");
-    let mut solution = Solution::unbounded();
-    let _ = solution.add(kel, Units::whole(10));
-    app.world_mut()
-        .get_mut::<Container>(analyzed)
-        .unwrap()
-        .solution = solution.clone();
-    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::Analyzer;
-    send(&mut app, AnalyzeRequested { machine: bench });
-    assert!(app.world().resource::<Runner>().evidence.has(Goal::Analyze));
-    app.world_mut().entity_mut(analyzed).remove::<InSlot>();
-    app.world_mut().spawn((
-        Container {
-            kind: ContainerKind::Beaker,
-            solution,
-        },
-        InSlot(bench),
-    ));
-    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::MixingChamber;
-    send(
-        &mut app,
-        BufferTransferRequested {
-            machine: bench,
-            reagent: kel,
-            amount: Units::whole(10),
-            direction: BufferDirection::ToBuffer,
-            slot: MachineSlot::A,
-        },
-    );
-    send(
-        &mut app,
-        PackageRequested {
-            machine: bench,
-            kind: ContainerKind::Bottle,
-            label: None,
-            nonce: 900,
-        },
-    );
-    let evidence = &app.world().resource::<Runner>().evidence;
-    let bottle = *evidence.packages.iter().next().unwrap();
-    assert!(
-        evidence.package_reports[&bottle].is_empty(),
-        "measurement must follow its sample through the mixer"
     );
 }
 
@@ -1183,35 +1148,29 @@ fn extraction_accepts_a_fresh_second_aloe_batch_in_a_reused_beaker() {
 }
 
 #[test]
-fn independent_supply_verification_requires_bulk_glassware() {
-    let (mut app, _, bench, sample) = app();
+fn independent_batch_is_made_in_a_beaker() {
+    let (mut app, _, _, sample) = app();
     app.world_mut().resource_mut::<Runner>().lesson = "independent".into();
-    let kel = app
+    let inaprovaline = app
         .world()
         .resource::<crate::chem_data::ChemDb>()
-        .reagent("kelotane");
+        .reagent("inaprovaline");
     {
         let mut container = app.world_mut().get_mut::<Container>(sample).unwrap();
         container.kind = ContainerKind::Bottle;
-        let _ = container.solution.add(kel, Units::whole(20));
+        let _ = container.solution.add(inaprovaline, INDEPENDENT_ORDER);
     }
-    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::Analyzer;
-    send(
-        &mut app,
-        crate::machines::AnalyzeRequested { machine: bench },
-    );
-    assert!(!app.world().resource::<Runner>().evidence.has(Goal::Batch20));
-    assert!(!app.world().resource::<Runner>().evidence.has(Goal::Analyze));
+    app.update();
+    assert!(!app
+        .world()
+        .resource::<Runner>()
+        .evidence
+        .has(Goal::InaprovalineBatch));
+    app.world_mut().get_mut::<Container>(sample).unwrap().kind = ContainerKind::Beaker;
+    app.update();
     assert!(app
         .world()
         .resource::<Runner>()
-        .feedback
-        .contains("supply beaker"));
-    app.world_mut().get_mut::<Container>(sample).unwrap().kind = ContainerKind::Beaker;
-    send(
-        &mut app,
-        crate::machines::AnalyzeRequested { machine: bench },
-    );
-    assert!(app.world().resource::<Runner>().evidence.has(Goal::Batch20));
-    assert!(app.world().resource::<Runner>().evidence.has(Goal::Analyze));
+        .evidence
+        .has(Goal::InaprovalineBatch));
 }

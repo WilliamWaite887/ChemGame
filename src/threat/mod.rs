@@ -98,7 +98,7 @@ impl<T: Asset + for<'de> Deserialize<'de>> Plugin for ScriptPlugin<T> {
     }
 }
 
-fn promote_script<T: Asset>(
+pub(crate) fn promote_script<T: Asset>(
     mut commands: Commands,
     pending: Option<Res<Loading<T>>>,
     mut scripts: ResMut<Assets<T>>,

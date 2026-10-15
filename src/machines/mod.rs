@@ -2332,7 +2332,6 @@ fn handle_buffer_transfer(
             .as_ref()
             .and_then(|p| p.get(target, &container.solution));
         let volume_before = container.solution.volume_of(request.reagent);
-        let source = container.solution.clone();
         let moved_any = match request.direction {
             BufferDirection::ToBuffer => {
                 // Pulling a single named reagent out of a mixture is the whole
@@ -2403,8 +2402,6 @@ fn handle_buffer_transfer(
                         reagent: request.reagent,
                         amount,
                         to_buffer: matches!(request.direction, BufferDirection::ToBuffer),
-                        source,
-                        buffer_was_empty: buffer_empty,
                     },
                 );
             }

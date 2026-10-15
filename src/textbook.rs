@@ -151,6 +151,7 @@ pub fn expand(text: &str, settings: &Settings) -> String {
         ("{apply}", settings.bindings.apply),
         ("{drink}", settings.bindings.drink),
         ("{drop}", settings.bindings.drop),
+        ("{menu_wheel}", settings.bindings.menu_wheel),
     ] {
         text = text.replace(token, &crate::settings::key_label(key));
     }

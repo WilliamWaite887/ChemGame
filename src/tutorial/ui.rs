@@ -59,6 +59,21 @@ pub(super) fn install(app: &mut App) {
                 .run_if(in_state(AppState::Playing)),
         )
         .add_systems(
+            PreUpdate,
+            super::walkthrough::record_presses
+                .after(bevy::ui::UiSystems::Focus)
+                .run_if(in_state(AppState::Playing))
+                .run_if(crate::session::training_session),
+        )
+        .add_systems(
+            PostUpdate,
+            super::walkthrough::update
+                .after(super::advance)
+                .after(bevy::ui::UiSystems::Layout)
+                .run_if(in_state(AppState::Playing))
+                .run_if(crate::session::training_session),
+        )
+        .add_systems(
             PostUpdate,
             super::guidance::draw
                 .after(bevy::transform::TransformSystems::Propagate)

@@ -65,6 +65,7 @@ mod tooltip;
 
 use accesskit::Role;
 use book::{ProfileCoverage, RecipePresentation};
+pub(crate) use bookmarks::MenusTab;
 pub(crate) use icons::{icon_image, BookIcon, BookIconAssets};
 use shop::{ShopTab, ShopView};
 use tooltip::{accessibility_label, TooltipSource, TooltipState};
@@ -396,8 +397,13 @@ pub(crate) enum ButtonTone {
 }
 
 /// What a button does when clicked.
+///
+/// Crate-visible so the training walkthrough can find and watch the controls
+/// it points at. The variants it matches carry only crate-public types; the
+/// book and shop tabs some others carry stay private to this module.
 #[derive(Component, Clone)]
-enum PanelAction {
+#[allow(private_interfaces)]
+pub(crate) enum PanelAction {
     SetAmount(Units),
     Dispense(ReagentId),
     /// Acidic (`true`) or basic buffer on the beaker in this slot.
@@ -4774,7 +4780,7 @@ fn chemmaster_sample_card(
 /// Only one is ever alive: a client only ever has one panel open, unlike
 /// `settings::Knob`, which has to tell several simultaneous sliders apart.
 #[derive(Component)]
-struct TempSlider;
+pub(crate) struct TempSlider;
 
 /// The filled portion of [`TempSlider`], resized to match the live target.
 #[derive(Component)]

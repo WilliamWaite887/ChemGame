@@ -352,7 +352,7 @@ fn drive(world: &mut World) {
             near(world, player, target);
             request(world, crate::interaction::InteractRequested { target });
         }
-        Goal::Select => {
+        Goal::Select | Goal::TwoBeakers => {
             let hands = world
                 .query::<&InventorySlot>()
                 .iter(world)
@@ -373,32 +373,9 @@ fn drive(world: &mut World) {
                 near(world, player, target);
                 request(world, crate::interaction::InteractRequested { target });
                 sent = false;
-            } else {
+            } else if stage.goal == Goal::Select {
                 request(world, crate::containers::SwitchHandRequested);
             }
-        }
-        Goal::Load => {
-            let target = machine(world, MachineKind::ChemMaster5000);
-            let item = world
-                .query::<(Entity, &InventorySlot)>()
-                .iter(world)
-                .find(|(_, s)| s.owner == player)
-                .unwrap()
-                .0;
-            hold(world, player, item);
-            near(world, player, target);
-            request(world, crate::interaction::InteractRequested { target });
-        }
-        Goal::Retrieve => {
-            let target = machine(world, MachineKind::ChemMaster5000);
-            request(world, crate::interaction::InteractRequested { target });
-            request(
-                world,
-                EjectRequested {
-                    machine: target,
-                    slot: MachineSlot::A,
-                },
-            );
         }
         Goal::Terminal => {
             let terminal = world
@@ -467,14 +444,17 @@ fn drive(world: &mut World) {
             crate::ui::tutorial_open_recipe(world, recipe);
             world.resource_mut::<Scenario>().mouse_press = true;
         }
-        Goal::Batch10 | Goal::Batch20 => {
+        Goal::Batch10 | Goal::InaprovalineBatch => {
             let target = machine(world, MachineKind::ChemMaster5000);
             let item = empty(world);
             load(world, player, target, item);
-            world.entity_mut(target).insert(DispenseAmount(Units::whole(
-                if stage.goal == Goal::Batch20 { 10 } else { 5 },
-            )));
-            for key in ["silicon", "carbon"] {
+            let (amount, keys): (_, &[&str]) = if stage.goal == Goal::InaprovalineBatch {
+                (Units::from_raw(750), &["oxygen", "carbon", "sugar"])
+            } else {
+                (Units::whole(5), &["silicon", "carbon"])
+            };
+            world.entity_mut(target).insert(DispenseAmount(amount));
+            for key in keys {
                 let reagent = world.resource::<crate::chem_data::ChemDb>().reagent(key);
                 request(
                     world,
@@ -485,15 +465,11 @@ fn drive(world: &mut World) {
                 );
             }
         }
-        Goal::Analyze | Goal::AnalyzeMistake => {
-            let item = if stage.goal == Goal::AnalyzeMistake {
-                world
-                    .query_filtered::<Entity, With<MistakeSample>>()
-                    .iter(world)
-                    .next()
-            } else {
-                sample(world)
-            };
+        Goal::AnalyzeMistake => {
+            let item = world
+                .query_filtered::<Entity, With<MistakeSample>>()
+                .iter(world)
+                .next();
             if let Some(item) = item {
                 let target = machine(world, MachineKind::Analyzer);
                 load(world, player, target, item);
@@ -508,15 +484,23 @@ fn drive(world: &mut World) {
             if !buffer.is_positive() {
                 if let Some(item) = sample(world) {
                     load(world, player, target, item);
-                    let reagent = world
-                        .resource::<crate::chem_data::ChemDb>()
-                        .reagent("kelotane");
+                    let reagent = world.resource::<crate::chem_data::ChemDb>().reagent(
+                        if id == "independent" {
+                            "inaprovaline"
+                        } else {
+                            "kelotane"
+                        },
+                    );
                     request(
                         world,
                         BufferTransferRequested {
                             machine: target,
                             reagent,
-                            amount: Units::whole(10),
+                            amount: if id == "independent" {
+                                super::INDEPENDENT_ORDER
+                            } else {
+                                Units::whole(10)
+                            },
                             direction: BufferDirection::ToBuffer,
                             slot: MachineSlot::A,
                         },
@@ -570,27 +554,13 @@ fn drive(world: &mut World) {
                     .get::<crate::crew::CrewRoute>(target)
                     .is_some_and(|r| r.phase == crate::crew::CrewPhase::Waiting)
                 {
-                    let item = if id == "independent" {
-                        world
-                            .resource::<Runner>()
-                            .evidence
-                            .scans
-                            .values()
-                            .find(|scan| {
-                                world
-                                    .get::<Container>(scan.item)
-                                    .is_some_and(|c| c.solution.total_volume() == Units::whole(20))
-                            })
-                            .map(|scan| scan.item)
-                    } else {
-                        world
-                            .resource::<Runner>()
-                            .evidence
-                            .packages
-                            .iter()
-                            .copied()
-                            .find(|e| world.get::<Container>(*e).is_some())
-                    };
+                    let item = world
+                        .resource::<Runner>()
+                        .evidence
+                        .packages
+                        .iter()
+                        .copied()
+                        .find(|e| world.get::<Container>(*e).is_some());
                     if let Some(item) = item {
                         near(world, player, target);
                         hold(world, player, item);
@@ -701,7 +671,10 @@ fn practice(world: &mut World, player: Entity, goal: Goal) -> bool {
     match goal {
         Goal::Measured => {
             let small = world.resource::<Runner>().evidence.has(Goal::Batch10);
-            let large = world.resource::<Runner>().evidence.has(Goal::Batch20);
+            let large = world
+                .query::<&Container>()
+                .iter(world)
+                .any(|c| c.solution.len() == 1 && c.solution.total_volume() == Units::whole(20));
             if !small || !large {
                 let item = empty(world);
                 dispense(

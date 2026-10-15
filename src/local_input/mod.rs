@@ -13,6 +13,7 @@ pub(crate) mod presentation;
 mod steam;
 pub(crate) mod text_entry;
 mod wheel;
+pub(crate) use wheel::WheelChoice;
 #[cfg(test)]
 pub(crate) use wheel::{install_design_preview, set_design_preview};
 

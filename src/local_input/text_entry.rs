@@ -374,11 +374,11 @@ fn open_steam_keyboard(editor: &mut TextEntry, client: &bevy_steamworks::Client)
 /// Whether the drawn keyboard is the numpad, so switching straight from a
 /// text field to an amount field redraws it.
 #[derive(Component)]
-struct KeyboardRoot(bool);
+pub(crate) struct KeyboardRoot(bool);
 #[derive(Component)]
 struct KeyboardText;
 #[derive(Component, Clone, Copy)]
-enum KeyboardKey {
+pub(crate) enum KeyboardKey {
     Character(char),
     Shift,
     Backspace,
