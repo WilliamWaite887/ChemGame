@@ -328,6 +328,7 @@ pub(crate) fn panel_input(
     mut players: Query<(Entity, &mut InteractionMode), With<LocalPlayer>>,
     mut machines: Query<&mut Machine>,
     mut leaving: MessageWriter<LeaveMachineRequested>,
+    mut social_view: Option<ResMut<crate::ui::SocialView>>,
 ) {
     let escape = !rebinding.is_armed()
         && crate::local_input::take_action(
@@ -393,8 +394,12 @@ pub(crate) fn panel_input(
         // sprint, drop, drink, apply, use — is disabled for free by
         // `Labelling` simply not being `Roaming`.
         if social && !matches!(*mode, InteractionMode::Labelling(_)) {
+            if matches!(*mode, InteractionMode::Social { .. }) {
+                crate::ui::dismiss_social_popup(social_view.as_deref_mut());
+            }
             *mode = mode.toggled_social();
         } else if book && !matches!(*mode, InteractionMode::Labelling(_)) {
+            crate::ui::dismiss_social_popup(social_view.as_deref_mut());
             *mode = mode.toggled_book();
         }
 
@@ -423,6 +428,10 @@ pub(crate) fn panel_input(
                     continue;
                 }
                 InteractionMode::Social { .. } => {
+                    if crate::ui::dismiss_social_popup(social_view.as_deref_mut()) {
+                        panel_open = true;
+                        continue;
+                    }
                     *mode = mode.toggled_social();
                     panel_open = !mode.is_roaming();
                     continue;
@@ -961,9 +970,7 @@ fn update_prompt(
                             .target
                             .filter(|target| containers.get(*target).is_ok_and(|real| real))
                             .map(|_| format!("[{apply}]  draw")),
-                        (ContainerKind::Syringe, false) => {
-                            Some(format!("[{apply}]  inject"))
-                        }
+                        (ContainerKind::Syringe, false) => Some(format!("[{apply}]  inject")),
                         (ContainerKind::Mop, _) => (focus.target.is_none()
                             && focus.point.is_some())
                         .then(|| format!("[{apply}]  mop up spill")),

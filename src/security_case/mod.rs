@@ -112,6 +112,36 @@ impl Default for SecurityCaseState {
         }
     }
 }
+/// Spy-trace samples dropped at the lab counter and still waiting on their
+/// analysis, as `(sample, plea)`. Asked for at the counter like any order
+/// (`utility_ai::security_asks`).
+pub(crate) fn traces_awaiting_analysis(state: &SecurityCaseState) -> Vec<(u64, String)> {
+    state
+        .traces
+        .iter()
+        .filter(|trace| trace.delivered && trace.finding.is_none())
+        .map(|trace| (trace.sample, trace.plea()))
+        .collect()
+}
+
+/// A report handed back at the counter for a spy trace's sample: filed the
+/// same way presenting it to Bex files it. Returns Bex's reading, or `None`
+/// when no trace holds this sample.
+pub(crate) fn record_trace_report(
+    state: &mut SecurityCaseState,
+    report: &AnalysisReport,
+) -> Option<String> {
+    let trace = state
+        .traces
+        .iter_mut()
+        .find(|trace| trace.sample == report.sample)?;
+    Some(evidence::record(
+        trace,
+        report,
+        &evidence::EvidenceScript::default(),
+    ))
+}
+
 #[derive(Resource, Default)]
 struct Runtime {
     customer: Option<Entity>,
@@ -686,7 +716,7 @@ fn broadcast(
     }
     for trace in &state.traces {
         let text = if trace.delivered {
-            trace.finding.as_ref().map_or_else(|| format!("{} sample delivered to Chemistry. Analyze, isolate and take its printed report to Bex at Security.", trace.name()), |f| format!("{} trace recorded: {:.0}/100 confidence. Re-analyze to replace this finding.", trace.name(), f.confidence))
+            trace.finding.as_ref().map_or_else(|| format!("{} sample delivered to Chemistry. Analyze, isolate and hand the vial back with its printed report.", trace.name()), |f| format!("{} trace recorded: {:.0}/100 confidence. Re-analyze and show Bex to replace this finding.", trace.name(), f.confidence))
         } else if trace.collected {
             format!(
                 "Security is carrying the {} sample to Chemistry.",

@@ -2717,8 +2717,6 @@ mod tests {
             "mannitol",
             "saline_glucose",
             "chemical_foam",
-            "pax",
-            "sonic_powder",
             "sorium",
             "liquid_dark_matter",
             "gunpowder",
@@ -2756,7 +2754,7 @@ mod tests {
         // above them in `station.orders.ron`), so only department work counts.
         assert_eq!(
             base.requests.iter().filter(|r| !r.personal).count() + treated.len(),
-            43,
+            41,
             "order-facing medicines must be unique"
         );
     }

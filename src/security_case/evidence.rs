@@ -94,6 +94,15 @@ pub struct TraceFinding {
     pub reagent: Option<String>,
 }
 impl TraceCase {
+    /// What the officer at the counter says, handing the lab this sample.
+    pub(super) fn plea(&self) -> String {
+        match &self.kind {
+            TraceKind::Clamp => "This swab came off the clamp on the Bridge. Find out what was on it and give me the vial back with its report.".into(),
+            TraceKind::Crate => "This swab's off the flagged Cargo crate. Identify the residue and give me the vial back with its report.".into(),
+            TraceKind::Blood { resident, known_intake } => format!("{resident} reported feeling strangely giddy. They knowingly took {}. That's their blood at the draw. Find out what they were drugged with and give me the vial back with its report.", known_intake.join(" and ")),
+        }
+    }
+
     pub(super) fn name(&self) -> &str {
         match self.kind {
             TraceKind::Clamp => "Clamp",
@@ -115,14 +124,14 @@ impl TraceCase {
             target,
             case: self.id,
             title: BEX.into(),
-            text: format!("{} trace {:016X}\nSample {:016X}\n\n{instructions} Analyze the sample, separate a compound with HPLC, then bring its printed analyzer report here. Stores records will help us interpret the result.\n\n{finding}\n\nEach new analysis replaces this trace's previous finding. A single trace does not authorize an arrest.", self.name(), self.id, self.sample),
+            text: format!("{} trace {:016X}\nSample {:016X}\n\n{instructions} Analyze the sample, separate a compound with HPLC, then hand the vial back with its printed analyzer report. Stores records will help us interpret the result.\n\n{finding}\n\nEach new analysis replaces this trace's previous finding. A single trace does not authorize an arrest.", self.name(), self.id, self.sample),
             stage: Stage::Custody,
             actions: vec![(CaseAction::PresentReport, format!("Present {} sample report", self.name().to_lowercase()))],
         }
     }
 }
 impl TraceFinding {
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         let strength = match self.confidence {
             n if n >= 90.0 => "Very clean result",
             n if n >= 70.0 => "Solid result",
@@ -249,6 +258,18 @@ pub(super) fn present(
         response.text = format!("Bex: Bring a printed analyzer report for this {} sample in your inventory. A label or another sample's report is not evidence.\n\n", trace.name().to_lowercase()) + &response.text;
         return response;
     };
+    record(trace, report, script);
+    trace.menu(target)
+}
+
+/// Files `report` against this trace unless what is on file is newer: a later
+/// revision, then a later scan, then a later print wins. Returns what Bex
+/// makes of the trace now.
+pub(super) fn record(
+    trace: &mut TraceCase,
+    report: &AnalysisReport,
+    script: &EvidenceScript,
+) -> String {
     if trace.finding.as_ref().is_none_or(|old| {
         report.revision > old.revision
             || (report.revision == old.revision
@@ -257,7 +278,10 @@ pub(super) fn present(
     }) {
         trace.finding = Some(finding(report, script));
     }
-    trace.menu(target)
+    trace
+        .finding
+        .as_ref()
+        .map_or_else(String::new, TraceFinding::text)
 }
 
 #[derive(Clone, Copy)]
@@ -651,11 +675,12 @@ pub(super) fn arrivals(
                                 + Vec3::Y * 0.08;
                     }
                     trace.delivered = true;
-                    let task = match &trace.kind {
-                        TraceKind::Clamp => "Chemistry, this swab came from the clamp on the Bridge. Find out what was on it. Separate the trace and bring a printed analyzer report to Bex at Security.".into(),
-                        TraceKind::Crate => "Chemistry, this swab came from the flagged Cargo crate. Identify the residue, separate the trace and bring its printed analyzer report to Bex at Security.".into(),
-                        TraceKind::Blood { resident, known_intake } => format!("Chemistry, {resident} reported feeling strangely giddy. They knowingly took {}. This is their blood at the draw. Find out what they were drugged by; separate the trace and bring its printed analyzer report to Bex at Security.", known_intake.join(" and ")),
-                    };
+                    // The ask itself comes from the counter, like any order
+                    // (`utility_ai::security_asks`).
+                    let task = format!(
+                        "Chemistry, {} sample on your counter. Someone will be at the window for it.",
+                        trace.name().to_lowercase()
+                    );
                     say(&mut commands, &mut radio, event.walker, &member.name, &task);
                 }
             }
@@ -914,7 +939,7 @@ mod tests {
                 .resource::<RadioLog>()
                 .entries
                 .iter()
-                .filter(|e| e.text.contains("swab came from"))
+                .filter(|e| e.text.contains("sample on your counter"))
                 .count(),
             1
         );
@@ -1100,14 +1125,10 @@ mod tests {
         let menu = trace.menu(mark);
         assert!(menu.text.contains("Kelotane"));
         assert!(!menu.text.contains("Space Drugs"));
-        let task = app
-            .world()
-            .resource::<RadioLog>()
-            .entries
-            .iter()
-            .find(|e| e.text.contains("their blood at the draw"))
-            .unwrap();
-        assert!(!task.text.contains("Space Drugs"));
+        // What the officer asks at the counter.
+        let task = trace.plea();
+        assert!(task.contains("their blood at the draw"));
+        assert!(!task.contains("Space Drugs"));
         assert_eq!(app.world().resource::<SecurityCaseState>().traces.len(), 1);
     }
 

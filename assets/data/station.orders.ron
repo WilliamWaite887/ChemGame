@@ -226,20 +226,9 @@
             specific_plea: "Janitorial specifically require clean Chemical Foam for a mixture-carriage test.",
             themes: ["service", "cleaning"], minimum_successes: 25, exact: true, minimum_purity: 0.80, patience_scale: 1.6,
         ),
-        (
-            reagent: "pax",
-            amounts: [5, 10],
-            plea: "Security medical need a controlled non-sedating pacifier for a hostile-subject response exercise.",
-            specific_plea: "Security medical specifically require Pax that can stop hostile pursuit without incapacitating the subject.",
-            themes: ["security", "containment"], minimum_successes: 55, exact: true, minimum_purity: 0.90, patience_scale: 2.0,
-        ),
-        (
-            reagent: "sonic_powder",
-            amounts: [9, 12],
-            plea: "Security need a stabilized concussive agent for a hearing-protection and crowd-warning drill.",
-            specific_plea: "Security specifically require stabilized Sonic Powder for a 374K activation trial.",
-            themes: ["concussion", "security"], minimum_successes: 25, exact: true, minimum_purity: 0.80, patience_scale: 1.5,
-        ),
+        // Pax and Sonic Powder were retired 2026-10-16: Security asks for
+        // its restraint kit when the kit actually runs low
+        // (`utility_ai::security_asks`, `Remedy::Restraint`).
         (
             reagent: "sorium",
             amounts: [12, 16],

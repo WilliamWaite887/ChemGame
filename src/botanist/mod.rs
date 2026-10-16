@@ -819,6 +819,7 @@ mod tests {
                 accepted,
                 claimed_label: "feed stock".into(),
                 request: "Grower Aleksy".into(),
+                report: None,
             });
         app.update();
 
@@ -873,6 +874,7 @@ mod tests {
                 accepted,
                 claimed_label: "feed stock".into(),
                 request: "Grower Aleksy".into(),
+                report: None,
             });
         app.update();
 

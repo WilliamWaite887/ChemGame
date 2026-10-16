@@ -546,10 +546,10 @@ fn reset_favor_clock(mut clock: ResMut<FavorClock>) {
 fn remember_resident_dialogue(
     mut social: ResMut<SocialState>,
     shift: Res<Shift>,
-    spoken: Query<(&CrewMember, &Speech), Changed<Speech>>,
+    spoken: Query<(&CrewMember, &Speech, Has<crate::crew::StationResident>), Changed<Speech>>,
 ) {
-    for (member, speech) in &spoken {
-        if RESIDENT_NAMES.contains(&member.name.as_str()) {
+    for (member, speech, persistent) in &spoken {
+        if persistent || RESIDENT_NAMES.contains(&member.name.as_str()) {
             social.remember_dialogue(&member.name, &speech.text, Some(shift.station_age_seconds));
         }
     }
@@ -575,13 +575,14 @@ fn sync_public_social_views(
         &CrewMember,
         Option<&PublicRelationship>,
         Option<&ConversationHistory>,
+        Has<crate::crew::StationResident>,
     )>,
 ) {
-    for (entity, member, current_relationship, current_history) in &residents {
-        let Some(relationship) = social.relationships.get(&member.name) else {
+    for (entity, member, current_relationship, current_history, persistent) in &residents {
+        let relationship = social.relationships.get(&member.name);
+        if !persistent && relationship.is_none() {
             continue;
-        };
-        let public_relationship = public_relationship(relationship);
+        }
         let history = ConversationHistory {
             lines: social
                 .dialogue_history
@@ -589,10 +590,13 @@ fn sync_public_social_views(
                 .cloned()
                 .unwrap_or_default(),
         };
-        if current_relationship != Some(&public_relationship) || current_history != Some(&history) {
-            commands
-                .entity(entity)
-                .insert((public_relationship, history));
+        if current_history != Some(&history) {
+            commands.entity(entity).insert(history);
+        }
+        if let Some(relationship) = relationship.map(public_relationship) {
+            if current_relationship != Some(&relationship) {
+                commands.entity(entity).insert(relationship);
+            }
         }
     }
 }
@@ -1700,6 +1704,49 @@ mod tests {
             ron::from_str(r#"(speaker:"Miner Sato",text:"An old conversation.")"#).unwrap();
         assert_eq!(line.station_age_seconds, None);
         assert_eq!(line.timestamp_label(), "Time not recorded");
+    }
+
+    #[test]
+    fn support_resident_dialogue_is_saved_and_published_without_new_relationships() {
+        let mut app = App::new();
+        app.insert_resource(SocialState::fresh())
+            .init_resource::<Shift>()
+            .add_systems(
+                Update,
+                (remember_resident_dialogue, sync_public_social_views).chain(),
+            );
+        let crew = app
+            .world_mut()
+            .spawn((
+                crate::crew::StationResident,
+                CrewMember {
+                    name: "Orderly Imani".into(),
+                    role: "Medical".into(),
+                },
+                Speech {
+                    text: "The treatment shelf is ready.".into(),
+                    tone: SpeechTone::Neutral,
+                },
+            ))
+            .id();
+        app.update();
+        let saved = ron::to_string(app.world().resource::<SocialState>()).unwrap();
+        let restored: SocialState = ron::from_str(&saved).unwrap();
+        assert_eq!(
+            restored.dialogue_history["Orderly Imani"][0].text,
+            "The treatment shelf is ready."
+        );
+        assert!(!restored.relationships.contains_key("Orderly Imani"));
+        assert!(!restored.profiles.contains_key("Orderly Imani"));
+        assert!(app.world().get::<PublicRelationship>(crew).is_none());
+        assert_eq!(
+            app.world()
+                .get::<ConversationHistory>(crew)
+                .unwrap()
+                .lines
+                .len(),
+            1
+        );
     }
 
     #[test]

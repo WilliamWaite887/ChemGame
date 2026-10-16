@@ -45,6 +45,7 @@ pub(crate) mod remedies;
 pub(crate) mod reports;
 mod scripted_residents;
 mod security;
+pub(crate) mod security_asks;
 mod service;
 mod social;
 pub(crate) mod supply;
@@ -105,8 +106,8 @@ pub use perception::{
     EARSHOT, EYE_HEIGHT, SIGHT_RANGE,
 };
 pub use public::{
-    ConditionReason, DepartmentCondition, DepartmentWorkState, PublicActivity, PublicCrewStatus,
-    PublicDepartmentStatus,
+    ConditionReason, DepartmentCondition, DepartmentWorkState, PublicActivity, PublicAssignment,
+    PublicCrewStatus, PublicDepartmentStatus, PublicWorkPhase,
 };
 pub use service::{
     consume_meal_serving, MealBatch, MealChemistry, MealConsumption, MealConsumptionError,
@@ -262,6 +263,7 @@ impl Plugin for UtilityAiPlugin {
         cult_acts::register(app);
         deals::register(app);
         security::register(app);
+        security_asks::register(app);
         social::register(app);
         public::register(app);
         decision_log::register(app);

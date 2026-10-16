@@ -570,6 +570,9 @@ fn withdraw(commands: &mut Commands, entity: Entity, route: &mut CrewRoute) {
 
 pub fn requirements(order: &Order, db: &crate::chem_data::ChemDb) -> String {
     if let Some(remedy) = order.remedy {
+        if remedy == crate::orders::Remedy::Analysis {
+            return remedy.need();
+        }
         return format!("{} {}", order.amount, remedy.need());
     }
     let want = if order.specific {

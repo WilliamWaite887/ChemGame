@@ -16,15 +16,26 @@
 //! routine dense would starve the thing the department exists for.
 
 use bevy::prelude::*;
+use chem_sim::{Category, Solution, Units};
+use rand::prelude::*;
 
 use super::department::{control_for_resident, DepartmentRoster};
 use super::jobs::{take_completed_standing_posts, StandingPostCooldowns, UtilitySpots};
+use super::security_asks::{SecurityAsks, SecurityFinds, KIT_CHECK_SECONDS, KIT_DRAW};
+use super::supply::DepartmentSupplies;
 use super::{
-    stable_text_key, ActionResult, ActionTarget, JobBoard, JobCapability, JobDomain, JobTicket,
-    JobTicketId, JobTicketState, Normalized, ReservationKey, UtilityActionId,
-    UtilityActionResolved, UtilityBucket,
+    stable_text_key, ActionResult, ActionTarget, DepartmentProblemCandidate,
+    DepartmentProblemDirector, DepartmentProblemPolicy, IncidentCreated, IncidentKind,
+    IncidentLedger, JobBoard, JobCapability, JobDomain, JobTicket, JobTicketId, JobTicketState,
+    Normalized, ProblemPermitDecision, ReservationKey, UtilityActionId, UtilityActionResolved,
+    UtilityBucket,
 };
+use crate::body::{Bloodstream, Body};
+use crate::chem_data::ChemDb;
+use crate::containers::{Container, Stored};
 use crate::crew::{CrewMember, CrewRoute, StationResident};
+use crate::orders::Department;
+use crate::radio::{RadioChannel, RadioEntry, RadioLog};
 
 pub const SECURITY_SUPPORT: [&str; 2] = crate::crew::fluff::SECURITY_SUPPORT_NAMES;
 const SECURITY_CORE: [&str; 2] = [crate::social::REYES, "Warden Bex"];
@@ -73,6 +84,10 @@ enum SecurityJobKind {
     WorkDesk,
     /// Auditing the evidence locker in the secure back room.
     AuditEvidence,
+    /// Checking the restraint kit at the desk bank: what uses Security's
+    /// store up between pursuits (`security_asks::KIT_DRAW`), and where its
+    /// officers do daft things with it.
+    CheckKit,
 }
 
 impl SecurityJobKind {
@@ -81,13 +96,14 @@ impl SecurityJobKind {
             Self::ManDispatch => "security.dispatch",
             Self::WorkDesk => "security.desk",
             Self::AuditEvidence => "security.evidence",
+            Self::CheckKit => "security.kit_check",
         }
     }
 
     fn spot(self) -> &'static str {
         match self {
             Self::ManDispatch => DISPATCH_SPOT,
-            Self::WorkDesk => DESK_SPOT,
+            Self::WorkDesk | Self::CheckKit => DESK_SPOT,
             Self::AuditEvidence => EVIDENCE_SPOT,
         }
     }
@@ -95,7 +111,7 @@ impl SecurityJobKind {
     fn capability(self) -> &'static str {
         match self {
             Self::ManDispatch => DISPATCH_CAPABILITY,
-            Self::WorkDesk => PATROL_CAPABILITY,
+            Self::WorkDesk | Self::CheckKit => PATROL_CAPABILITY,
             Self::AuditEvidence => EVIDENCE_CAPABILITY,
         }
     }
@@ -105,7 +121,7 @@ impl SecurityJobKind {
     fn urgency(self) -> f32 {
         match self {
             Self::ManDispatch => 0.45,
-            Self::WorkDesk => 0.3,
+            Self::WorkDesk | Self::CheckKit => 0.3,
             Self::AuditEvidence => 0.35,
         }
     }
@@ -115,15 +131,53 @@ impl SecurityJobKind {
             Self::ManDispatch => 12.0,
             Self::WorkDesk => 8.0,
             Self::AuditEvidence => 10.0,
+            Self::CheckKit => 6.0,
+        }
+    }
+
+    /// Only the kit can go wrong: see [`work_security_posts`].
+    fn risk(self) -> Normalized {
+        match self {
+            Self::CheckKit => Normalized::new(KIT_CHECK_RISK).expect("normalized"),
+            _ => Normalized::ZERO,
         }
     }
 }
 
-const SECURITY_JOBS: [SecurityJobKind; 3] = [
+const SECURITY_JOBS: [SecurityJobKind; 4] = [
     SecurityJobKind::ManDispatch,
     SecurityJobKind::WorkDesk,
     SecurityJobKind::AuditEvidence,
+    SecurityJobKind::CheckKit,
 ];
+
+/// Authored chance a kit check goes wrong, before the director's own gates.
+/// ponytail: the Security accident numbers below are first guesses; tune them
+/// from a playtest log.
+const KIT_CHECK_RISK: f32 = 0.12;
+const SECURITY_PROBLEM_POLICY: DepartmentProblemPolicy = DepartmentProblemPolicy {
+    domain: JobDomain::Security,
+    opening_grace: 120.0,
+    domain_cooldown: 240.0,
+    actor_cooldown: 480.0,
+    unresolved_cap: 1,
+    window_cap: 2,
+};
+const KIT_TASTE_TEST: &str = "security.kit.taste_test";
+const BATON_SLIP: &str = "security.kit.baton_slip";
+/// What an officer swallows checking the kit is "still good".
+const TASTE_UNITS: i32 = 3;
+/// Chance an evidence audit ends with a taste of the evidence, and how much.
+const EVIDENCE_SAMPLE_CHANCE: f32 = 0.04;
+const EVIDENCE_SAMPLE_UNITS: i32 = 8;
+/// Chance a finished patrol turns something up.
+const PATROL_FIND_CHANCE: f32 = 0.04;
+
+/// When the next kit check may go on the board. Host only.
+#[derive(Resource, Default)]
+struct KitCheck {
+    next_at: f32,
+}
 
 const PATROL_KIND: &str = "security.station_patrol";
 
@@ -187,12 +241,18 @@ fn publish_patrol(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_patrol_results(
     time: Res<Time>,
+    db: Option<Res<ChemDb>>,
+    shift: Option<Res<crate::orders::Shift>>,
+    script: Option<Res<crate::threat::Authored<crate::security::SecurityScript>>>,
+    mut finds: Option<ResMut<SecurityFinds>>,
     mut results: MessageReader<UtilityActionResolved>,
     mut patrol: ResMut<SecurityPatrol>,
     mut board: ResMut<JobBoard>,
 ) {
+    let now = time.elapsed_secs();
     for result in results.read().filter(|result| {
         result.key.action == UtilityActionId::PerformJob
             && result.key.target_key == patrol_ticket_id().0
@@ -203,6 +263,25 @@ fn apply_patrol_results(
                 .is_err()
             {
                 continue;
+            }
+            // Now and then a patrol turns something up for the lab to
+            // identify. The patrol is real; what it found is authored.
+            if let (Some(db), Some(script), Some(finds)) =
+                (db.as_deref(), script.as_deref(), finds.as_deref_mut())
+            {
+                let open = shift.as_deref().is_some_and(|shift| shift.accepting_orders);
+                let mut rng = rand::rng();
+                if open && finds.wants(now) && rng.random::<f32>() < PATROL_FIND_CHANCE {
+                    if let Some(find) = script.finds.choose(&mut rng) {
+                        let mut contents = Solution::unbounded();
+                        for (key, units) in &find.parts {
+                            if let Some(id) = db.reagents.id_of(key) {
+                                let _ = contents.add(id, Units::whole(*units));
+                            }
+                        }
+                        finds.offer(now, contents, format!("{} on patrol", find.what));
+                    }
+                }
             }
         } else if matches!(
             result.result,
@@ -231,12 +310,23 @@ fn publish_security_tickets(
     time: Res<Time>,
     spots: Res<UtilitySpots>,
     cooldowns: Res<StandingPostCooldowns>,
+    supplies: Option<Res<DepartmentSupplies>>,
+    kit: Option<Res<KitCheck>>,
     mut board: ResMut<JobBoard>,
 ) {
     let now = time.elapsed_secs();
     for kind in SECURITY_JOBS {
         let id = security_ticket_id(kind);
         if board.ticket(id).is_some() {
+            continue;
+        }
+        // An empty kit has nothing to check, and a checked one waits its turn.
+        if kind == SecurityJobKind::CheckKit
+            && (supplies
+                .as_deref()
+                .is_some_and(|supplies| supplies.level(Department::Security) < KIT_DRAW)
+                || kit.as_deref().is_some_and(|kit| now < kit.next_at))
+        {
             continue;
         }
         // After the `is_some` check deliberately, so
@@ -264,7 +354,7 @@ fn publish_security_tickets(
             required_capability: JobCapability::new(kind.capability()),
             created_at: time.elapsed_secs(),
             deadline: None,
-            risk: Normalized::ZERO,
+            risk: kind.risk(),
             perform_seconds: kind.seconds(),
             state: JobTicketState::Available,
         });
@@ -344,13 +434,250 @@ fn apply_security_post_results(
     );
 }
 
+/// What can go wrong checking the kit. Both are an officer being daft with
+/// the real kit in front of them: what they swallow is what Chemistry last
+/// stocked, so pax is a funny story and sodium thiopental a Medical case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KitMishap {
+    /// A taste, "to check it's still good".
+    TasteTest,
+    /// A baton dropped and caught with the face.
+    BatonSlip,
+}
+
+/// Whether an officer helps themselves to this from the evidence locker.
+fn tempting(db: &ChemDb, id: chem_sim::ReagentId) -> bool {
+    let reagent = db.reagents.get(id);
+    reagent.addictive > 0.0 || reagent.categories.contains(&Category::Illicit)
+}
+
+/// What a worked kit check or evidence audit does beyond the post itself.
+///
+/// A kit check draws Security's store and may go wrong under the director's
+/// usual permit. An evidence audit may end with the officer sampling the
+/// evidence: a real dose out of a real seized bottle, which is how Security
+/// gets hooked and comes back to the counter as a customer
+/// (`addiction::generate_addict_visits`).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn work_security_posts(
+    mut commands: Commands,
+    time: Res<Time>,
+    stability: Res<crate::instability::StationStability>,
+    db: Option<Res<ChemDb>>,
+    (asks, mut supplies, mut kit): (
+        Res<SecurityAsks>,
+        Option<ResMut<DepartmentSupplies>>,
+        ResMut<KitCheck>,
+    ),
+    (mut problems, mut incidents, mut created): (
+        ResMut<DepartmentProblemDirector>,
+        ResMut<IncidentLedger>,
+        MessageWriter<IncidentCreated>,
+    ),
+    mut radio: Option<ResMut<RadioLog>>,
+    mut results: MessageReader<UtilityActionResolved>,
+    mut workers: Query<(&CrewMember, &Transform, &mut Body, &mut Bloodstream)>,
+    lockers: Query<Entity, With<crate::security_case::CaseLocker>>,
+    mut evidence: Query<
+        (Entity, &mut Container, &Stored),
+        (With<crate::security_case::CaseCustody>, Without<CrewMember>),
+    >,
+) {
+    let Some(db) = db else {
+        results.clear();
+        return;
+    };
+    problems.ensure_policy(SECURITY_PROBLEM_POLICY);
+    let now = time.elapsed_secs();
+    let mut rng = rand::rng();
+    let mut say = |line: String, speaker: &str, bad: bool| {
+        if let Some(radio) = radio.as_deref_mut() {
+            let entry = RadioEntry::new(RadioChannel::Security, line).speaker(speaker);
+            radio.push(if bad { entry.negative() } else { entry });
+        }
+    };
+    for result in results.read().filter(|result| {
+        result.key.action == UtilityActionId::PerformJob && result.result == ActionResult::Completed
+    }) {
+        let agent = result.agent;
+        if result.key.target_key == security_ticket_id(SecurityJobKind::CheckKit).0 {
+            if let Some(supplies) = supplies.as_deref_mut() {
+                let _ = supplies.draw(Department::Security, KIT_DRAW);
+            }
+            kit.next_at = now + KIT_CHECK_SECONDS;
+            let Ok((member, at, mut body, mut blood)) = workers.get_mut(agent) else {
+                continue;
+            };
+            let mishap = if rng.random::<f32>() < 0.6 {
+                KitMishap::TasteTest
+            } else {
+                KitMishap::BatonSlip
+            };
+            let (problem, kind) = match mishap {
+                KitMishap::TasteTest => (KIT_TASTE_TEST, IncidentKind::Poisoning),
+                KitMishap::BatonSlip => (BATON_SLIP, IncidentKind::BruteInjury),
+            };
+            let ProblemPermitDecision::Permit(permit) = problems.request_permit(
+                DepartmentProblemCandidate::new(
+                    problem,
+                    JobDomain::Security,
+                    kind,
+                    agent,
+                    SecurityJobKind::CheckKit.risk(),
+                    stable_text_key(&format!("{}:{problem}", member.name)),
+                ),
+                &stability,
+                &incidents,
+                now,
+            ) else {
+                continue;
+            };
+            let name = member.name.clone();
+            let location = at.translation;
+            match mishap {
+                KitMishap::TasteTest => {
+                    let mut dose = Solution::unbounded();
+                    if let Some(id) = db.reagents.id_of(asks.kit()) {
+                        let _ = dose.add(id, Units::whole(TASTE_UNITS));
+                    }
+                    let kit_name = db
+                        .reagents
+                        .id_of(asks.kit())
+                        .map_or("the kit", |id| db.reagents.get(id).name.as_str());
+                    let harmful = crate::chem_world::assess_exposure(
+                        &dose,
+                        chem_sim::Route::Ingested,
+                        &body,
+                        &blood,
+                        &db,
+                    )
+                    .harmful;
+                    let _ = blood
+                        .0
+                        .receive(&mut dose, chem_sim::Route::Ingested, &mut body.0, &db);
+                    if !harmful {
+                        say(
+                            format!("{name} tasted the {kit_name} to check it was still good. Reports it is. Nobody else is to taste the kit."),
+                            "Security Desk",
+                            false,
+                        );
+                        problems.abort(permit);
+                        continue;
+                    }
+                    let health = permit.stability().health();
+                    let severity = Normalized::new(0.3 + (1.0 - health) * 0.3)
+                        .expect("the clamped kit severity is normalized");
+                    let Ok(id) = incidents.create(
+                        IncidentKind::Poisoning,
+                        JobDomain::Security,
+                        agent,
+                        None,
+                        location,
+                        severity,
+                        now,
+                    ) else {
+                        problems.abort(permit);
+                        continue;
+                    };
+                    let previously_collapsed = body.0.collapsed;
+                    body.0.apply(chem_sim::Damage::of(
+                        chem_sim::DamageKind::Toxin,
+                        Units::whole(12 + ((1.0 - health) * 8.0).round() as i32),
+                    ));
+                    blood
+                        .0
+                        .reconcile_collapse(&mut body.0, previously_collapsed);
+                    say(
+                        format!("{name} tasted the {kit_name} to check it was still good. It was. Medical's been called."),
+                        "Security Desk",
+                        true,
+                    );
+                    problems.commit(permit);
+                    created.write(IncidentCreated {
+                        id,
+                        kind: IncidentKind::Poisoning,
+                        department: JobDomain::Security,
+                        subject: agent,
+                        location,
+                        severity,
+                    });
+                }
+                KitMishap::BatonSlip => {
+                    // A real knock: Medical files it on its own if it is
+                    // theirs (`crew::handle_crew_collapse`), and a bruise
+                    // sends the officer to the lab instead.
+                    let previously_collapsed = body.0.collapsed;
+                    body.0.apply(chem_sim::Damage::of(
+                        chem_sim::DamageKind::Brute,
+                        Units::whole(rng.random_range(6..=12)),
+                    ));
+                    let concussed = rng.random::<f32>() < 0.35;
+                    if concussed {
+                        blood.0.concuss();
+                    }
+                    blood
+                        .0
+                        .reconcile_collapse(&mut body.0, previously_collapsed);
+                    say(
+                        format!("{name} dropped their baton and caught it with their face."),
+                        "Security Desk",
+                        concussed,
+                    );
+                    problems.commit(permit);
+                }
+            }
+        } else if result.key.target_key == security_ticket_id(SecurityJobKind::AuditEvidence).0 {
+            if rng.random::<f32>() >= EVIDENCE_SAMPLE_CHANCE {
+                continue;
+            }
+            let Some(locker) = lockers.iter().next() else {
+                continue;
+            };
+            let Some((bottle, mut container, _)) =
+                evidence.iter_mut().find(|(_, container, stored)| {
+                    stored.0 == locker
+                        && container
+                            .solution
+                            .iter()
+                            .any(|(id, amount)| amount.is_positive() && tempting(&db, id))
+                })
+            else {
+                continue;
+            };
+            let Ok((_, _, mut body, mut blood)) = workers.get_mut(agent) else {
+                continue;
+            };
+            let (mut dose, _) = container.mutate(&db, |solution| {
+                solution.split(Units::whole(EVIDENCE_SAMPLE_UNITS))
+            });
+            let _ = blood
+                .0
+                .receive(&mut dose, chem_sim::Route::Ingested, &mut body.0, &db);
+            if !container.solution.total_volume().is_positive() {
+                commands.entity(bottle).despawn();
+            }
+            // Noticed now and then, never explained.
+            if rng.random::<f32>() < 0.35 {
+                say(
+                    "Someone's been at the evidence locker again. It's lighter than I left it."
+                        .into(),
+                    "Warden Bex",
+                    false,
+                );
+            }
+        }
+    }
+}
+
 fn reset_security_work(
     mut board: ResMut<JobBoard>,
     mut cooldowns: ResMut<StandingPostCooldowns>,
     mut reservations: ResMut<super::ReservationBook>,
     mut patrol: ResMut<SecurityPatrol>,
+    mut kit: ResMut<KitCheck>,
 ) {
     *patrol = SecurityPatrol::default();
+    *kit = KitCheck::default();
     reservations.release_key(&ReservationKey(PATROL_KIND.into()));
     cooldowns.clear();
     SECURITY_ROSTER
@@ -364,6 +691,7 @@ fn reset_security_work(
 
 pub(super) fn register(app: &mut App) {
     app.init_resource::<SecurityPatrol>()
+        .init_resource::<KitCheck>()
         .add_systems(
             OnEnter(crate::AppState::Playing),
             reset_security_work
@@ -387,7 +715,11 @@ pub(super) fn register(app: &mut App) {
         )
         .add_systems(
             Update,
-            (apply_security_post_results, apply_patrol_results)
+            (
+                apply_security_post_results,
+                apply_patrol_results,
+                work_security_posts,
+            )
                 .after(super::resolve_reference_actions)
                 .in_set(super::UtilityAiSet::Resolve)
                 .run_if(crate::net::is_authority)

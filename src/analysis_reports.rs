@@ -98,6 +98,11 @@ impl AnalysisReport {
     }
 }
 
+/// A printed report clipped to a bottle, so the two travel and are handed
+/// over as one object. Clipping another replaces it; there is no unclip.
+#[derive(Component, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClippedReport(pub AnalysisReport);
+
 #[derive(Component, Clone, Debug, Serialize, Deserialize)]
 pub struct AnalyzerSnapshot {
     #[entities]
@@ -118,6 +123,7 @@ impl Plugin for AnalysisReportPlugin {
     fn build(&self, app: &mut App) {
         app.replicate::<SampleId>()
             .replicate::<AnalysisReport>()
+            .replicate::<ClippedReport>()
             .replicate::<AnalyzerSnapshot>()
             .replicate::<ReportOutput>()
             .add_mapped_client_message::<PrintReportRequested>(Channel::Ordered)
@@ -130,6 +136,7 @@ impl Plugin for AnalysisReportPlugin {
                         scan.after(crate::machines::handle_analyze),
                         print,
                         clear_output,
+                        clip_report,
                     )
                         .chain()
                         .run_if(is_authority),
@@ -306,6 +313,44 @@ fn clear_output(
         commands.entity(item).remove::<ReportOutput>();
     }
 }
+/// A report in one hand and a container in the other: the combine-hands verb
+/// clips the paper onto the container. `machines::handle_combine_hands` reads
+/// the same request and passes over this pair, because paper is no container.
+fn clip_report(
+    mut commands: Commands,
+    mut requests: MessageReader<FromClient<crate::machines::CombineHandsRequested>>,
+    chemists: Query<(Entity, &crate::player::Chemist)>,
+    active: Query<&crate::containers::ActiveHand>,
+    held: Query<(Entity, &InventorySlot)>,
+    reports: Query<&AnalysisReport>,
+    containers: Query<(), With<Container>>,
+) {
+    for request in requests.read() {
+        let Some(player) = crate::machines::chemist_entity(&chemists, request.client_id) else {
+            continue;
+        };
+        let Ok(hand) = active.get(player) else {
+            continue;
+        };
+        let in_hand = |hand| crate::containers::item_in_hand(player, hand, &held);
+        let (Some(a), Some(b)) = (in_hand(hand.0), in_hand(hand.0.other())) else {
+            continue;
+        };
+        let (paper, bottle) = if containers.contains(b) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let (Ok(report), true) = (reports.get(paper), containers.contains(bottle)) else {
+            continue;
+        };
+        commands
+            .entity(bottle)
+            .insert(ClippedReport(report.clone()));
+        commands.entity(paper).despawn();
+    }
+}
+
 pub fn spawn(commands: &mut Commands, report: AnalysisReport, position: Vec3) -> Entity {
     commands
         .spawn((
@@ -641,5 +686,65 @@ mod tests {
         let mut output: ReportOutput = postcard::from_bytes(&bytes).unwrap();
         <ReportOutput as Component>::map_entities(&mut output, &mut (machine, remote));
         assert_eq!(output.0, remote);
+    }
+
+    /// Falsified by dropping `clip_report` from the schedule, or by letting it
+    /// act on two bottles.
+    #[test]
+    fn a_report_clips_onto_the_bottle_in_the_other_hand() {
+        use crate::containers::{ActiveHand, CarrySlot, Hand};
+        let (mut app, machine, _, client) = fixture();
+        let report = analyze(&mut app, machine, client);
+        app.add_message::<FromClient<crate::machines::CombineHandsRequested>>()
+            .add_systems(Update, clip_report);
+        let player = app
+            .world_mut()
+            .query::<(Entity, &crate::player::Chemist)>()
+            .single(app.world())
+            .unwrap()
+            .0;
+        app.world_mut()
+            .entity_mut(player)
+            .insert(ActiveHand(Hand::Right));
+        let hold = |app: &mut App, hand, item: Entity| {
+            app.world_mut().entity_mut(item).insert(InventorySlot {
+                owner: player,
+                slot: CarrySlot::Hand(hand),
+            });
+        };
+        let combine = |app: &mut App| {
+            app.world_mut().write_message(FromClient {
+                client_id: client,
+                message: crate::machines::CombineHandsRequested,
+            });
+            app.update();
+        };
+        let bottle = app
+            .world_mut()
+            .spawn(Container::new(ContainerKind::Bottle))
+            .id();
+        let other = app
+            .world_mut()
+            .spawn(Container::new(ContainerKind::Bottle))
+            .id();
+        hold(&mut app, Hand::Left, bottle);
+        hold(&mut app, Hand::Right, other);
+        combine(&mut app);
+        assert!(app.world().get::<ClippedReport>(bottle).is_none());
+        assert!(app.world().get::<ClippedReport>(other).is_none());
+
+        app.world_mut().despawn(other);
+        let paper = spawn(&mut app.world_mut().commands(), report.clone(), Vec3::ZERO);
+        app.world_mut().flush();
+        hold(&mut app, Hand::Right, paper);
+        combine(&mut app);
+        assert_eq!(
+            app.world().get::<ClippedReport>(bottle),
+            Some(&ClippedReport(report))
+        );
+        assert!(
+            app.world().get_entity(paper).is_err(),
+            "the paper went with it"
+        );
     }
 }

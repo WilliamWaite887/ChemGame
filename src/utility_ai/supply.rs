@@ -82,6 +82,14 @@ const STALE_AIR_PACE_COST: f32 = 0.5;
 /// How much likelier an accident is in stale air.
 const STALE_AIR_RISK_BONUS: f32 = 0.5;
 
+/// Departments whose store is something real they draw down and ask for
+/// themselves, so the clock, the generic refill and the generic ask leave
+/// them alone: Botany's nutrient tank (`botany`), Security's restraint kit
+/// (`security_asks`). Running dry still costs them.
+pub(crate) fn self_stocked(department: Department) -> bool {
+    matches!(department, Department::Botany | Department::Security)
+}
+
 /// The director pushes a rate here; supplies never inspect director state.
 /// Accumulate weighted seconds so a rate change inside a ten-second stock
 /// tick applies only to the time spent at that rate.
@@ -160,13 +168,19 @@ impl DepartmentSupplies {
     }
 
     /// Takes `amount` from this department's store, if it has that much.
-    pub(super) fn draw(&mut self, department: Department, amount: f32) -> bool {
+    pub(crate) fn draw(&mut self, department: Department, amount: f32) -> bool {
         let level = self.level(department);
         if level < amount {
             return false;
         }
         self.set(department, level - amount);
         true
+    }
+
+    /// Takes up to `amount`: whatever is left, when that is less.
+    pub(crate) fn use_up(&mut self, department: Department, amount: f32) {
+        let level = self.level(department);
+        self.set(department, level - amount);
     }
 
     fn set(&mut self, department: Department, level: f32) {
@@ -304,9 +318,9 @@ pub(crate) fn run_supplies(
         let Some(department) = Department::from_role(&report.role) else {
             continue;
         };
-        // Botany's tank is refilled by fertiliser it asked for, not by any
-        // order its crew happens to place (`botany::receive_botany_remedies`).
-        if department == Department::Botany {
+        // Botany's tank is refilled by fertiliser it asked for, Security's kit
+        // by what subdues, not by any order their crew happens to place.
+        if self_stocked(department) {
             continue;
         }
         let level = supplies.level(department);
@@ -335,9 +349,9 @@ pub(crate) fn run_supplies(
                 elapsed
             };
             for department in Department::ALL {
-                // Botany's store is its nutrient tank, drawn down by feeding
-                // real beds (`botany::FEED_DRAW`), not by the clock.
-                if department != Department::Botany {
+                // Drawn down by real work (feeding beds, checking kit), not
+                // by the clock.
+                if !self_stocked(department) {
                     let level = supplies.level(department);
                     supplies.set(
                         department,
@@ -374,6 +388,12 @@ pub(crate) fn run_supplies(
             }
             (StockLevel::Out, Department::Botany) => {
                 "the nutrient tank's empty. The beds are starving and everything's going slow."
+            }
+            (StockLevel::Low, Department::Security) => {
+                "the restraint kit's running low. Officers are being told to ask nicely."
+            }
+            (StockLevel::Out, Department::Security) => {
+                "the restraint kit's empty. If anyone needs subduing, we'll be shouting at them."
             }
             (StockLevel::Low, _) => {
                 "we're running low on what Chemistry sends us. Work's slowing down."
@@ -492,7 +512,7 @@ mod tests {
         run_for(&mut app, 10 + FULL_TO_EMPTY_SECONDS as u32 + 10);
         let supplies = app.world().resource::<DepartmentSupplies>();
         for department in Department::ALL {
-            if department != Department::Botany {
+            if !self_stocked(department) {
                 assert_eq!(supplies.reading(department), StockLevel::Out);
             }
         }
@@ -509,38 +529,43 @@ mod tests {
         );
         assert_eq!(
             app.world().resource::<Charged>().0,
-            2 * (Department::ALL.len() - 1),
+            2 * (Department::ALL.len() - 2),
             "each department out of supplies costs the station",
         );
     }
 
-    /// Botany's store is its nutrient tank: only feeding beds draws it down,
-    /// but running it dry still costs. Falsified by draining Botany on the
-    /// clock again, or by skipping it in the penalty loop.
+    /// Botany's store is its nutrient tank and Security's its restraint kit:
+    /// only real work draws them down, but running dry still costs. Falsified
+    /// by draining either on the clock again, or by skipping it in the penalty
+    /// loop.
     #[test]
-    fn the_botany_tank_does_not_drain_on_the_clock_but_still_costs_when_empty() {
-        let mut app = app();
-        let standing = app.world().resource::<Shift>().standing(Department::Botany);
-        run_for(
-            &mut app,
-            GRACE_SECONDS as u32 + FULL_TO_EMPTY_SECONDS as u32 + 10,
-        );
-        assert_eq!(
-            app.world()
-                .resource::<DepartmentSupplies>()
-                .level(Department::Botany),
-            1.0
-        );
+    fn a_self_stocked_store_does_not_drain_on_the_clock_but_still_costs_when_empty() {
+        for department in [Department::Botany, Department::Security] {
+            let mut app = app();
+            let standing = app.world().resource::<Shift>().standing(department);
+            run_for(
+                &mut app,
+                GRACE_SECONDS as u32 + FULL_TO_EMPTY_SECONDS as u32 + 10,
+            );
+            assert_eq!(
+                app.world()
+                    .resource::<DepartmentSupplies>()
+                    .level(department),
+                1.0,
+                "{department:?}"
+            );
 
-        assert!(app
-            .world_mut()
-            .resource_mut::<DepartmentSupplies>()
-            .draw(Department::Botany, 1.0));
-        run_for(&mut app, OUT_PENALTY_SECONDS as u32 + 10);
-        assert_eq!(
-            app.world().resource::<Shift>().standing(Department::Botany),
-            standing - 1,
-        );
+            assert!(app
+                .world_mut()
+                .resource_mut::<DepartmentSupplies>()
+                .draw(department, 1.0));
+            run_for(&mut app, OUT_PENALTY_SECONDS as u32 + 10);
+            assert_eq!(
+                app.world().resource::<Shift>().standing(department),
+                standing - 1,
+                "{department:?}"
+            );
+        }
     }
 
     /// Falsified by refilling every department, or by counting illicit or
@@ -558,10 +583,16 @@ mod tests {
             .write_message(delivered("Cargo", OrderKind::Illicit));
         app.world_mut()
             .write_message(delivered("Bridge", OrderKind::Personal));
+        app.world_mut()
+            .write_message(delivered("Security", OrderKind::Normal));
         app.update();
 
         let supplies = app.world().resource::<DepartmentSupplies>();
         assert!((supplies.level(Department::Engineering) - 0.5).abs() < 1e-5);
+        assert!(
+            (supplies.level(Department::Security) - 0.1).abs() < 1e-5,
+            "the kit refills only from what subdues"
+        );
         assert!((supplies.level(Department::Cargo) - 0.1).abs() < 1e-5);
         assert!((supplies.level(Department::Bridge) - 0.1).abs() < 1e-5);
         assert!((supplies.level(Department::Botany) - 0.1).abs() < 1e-5);

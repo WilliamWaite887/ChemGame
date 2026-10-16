@@ -404,6 +404,9 @@ enum ItemSave {
         case_sample: Option<u64>,
         #[serde(default)]
         custody: Option<u64>,
+        /// A printed report clipped to this container.
+        #[serde(default)]
+        clipped: Option<crate::analysis_reports::AnalysisReport>,
     },
     Container(ContainerSave),
     EvidenceContainer {
@@ -1014,9 +1017,15 @@ fn spawn_item(
         sample,
         case_sample,
         custody,
+        clipped,
     } = saved
     {
         let entity = spawn_item(commands, *item, transform, db);
+        if let Some(report) = clipped {
+            commands
+                .entity(entity)
+                .insert(crate::analysis_reports::ClippedReport(report));
+        }
         if let Some(label) = label {
             commands.entity(entity).insert(Label(label));
         }
@@ -1177,6 +1186,7 @@ struct SnapshotSource<'w, 's> {
     samples: Query<'w, 's, &'static crate::analysis_reports::SampleId>,
     case_samples: Query<'w, 's, &'static crate::security_case::CaseSample>,
     custody: Query<'w, 's, &'static crate::security_case::CaseCustody>,
+    clipped: Query<'w, 's, &'static crate::analysis_reports::ClippedReport>,
     report_outputs: Query<'w, 's, &'static crate::analysis_reports::ReportOutput>,
     security: Option<Res<'w, crate::security_case::SecurityCaseState>>,
     machines: Query<'w, 's, (&'static Machine, &'static Transform)>,
@@ -1385,18 +1395,24 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
         let sample = source.samples.get(_entity).ok().map(|s| s.0);
         let case_sample = source.case_samples.get(_entity).ok().map(|s| s.0);
         let custody = source.custody.get(_entity).ok().map(|s| s.0);
-        let item =
-            if label.is_some() || sample.is_some() || case_sample.is_some() || custody.is_some() {
-                ItemSave::Annotated {
-                    item: Box::new(item),
-                    label: label.map(|l| l.0.clone()),
-                    sample,
-                    case_sample,
-                    custody,
-                }
-            } else {
-                item
-            };
+        let clipped = source.clipped.get(_entity).ok().map(|c| c.0.clone());
+        let item = if label.is_some()
+            || sample.is_some()
+            || case_sample.is_some()
+            || custody.is_some()
+            || clipped.is_some()
+        {
+            ItemSave::Annotated {
+                item: Box::new(item),
+                label: label.map(|l| l.0.clone()),
+                sample,
+                case_sample,
+                custody,
+                clipped,
+            }
+        } else {
+            item
+        };
         let owner = inventory
             .and_then(|inventory| owners.get(&inventory.owner).copied())
             .or_else(|| held.and_then(|held| owners.get(&held.0).copied()));
@@ -1466,6 +1482,11 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
     let mut accepted: Vec<AcceptedOrderSave> = source
         .accepted
         .iter()
+        // A remedy order (a fault, a bed, a patient, Security's kit or a
+        // sample) is asked again by whatever raised it. Restored without its
+        // remedy it would come back as a plain order for the reference
+        // reagent, kept by nobody.
+        .filter(|(_, order, ..)| order.remedy.is_none())
         .map(|(member, order, context, sequence)| AcceptedOrderSave {
             name: member.name.clone(),
             role: member.role.clone(),
@@ -2070,6 +2091,7 @@ mod tests {
                             sample: None,
                             case_sample: None,
                             custody: None,
+                            clipped: None,
                         },
                     })
                     .collect(),
@@ -2244,6 +2266,7 @@ mod tests {
                         sample: None,
                         case_sample: None,
                         custody: None,
+                        clipped: None,
                     },
                 },
                 PlacedItemSave {
@@ -2257,6 +2280,7 @@ mod tests {
                         sample: Some(17),
                         case_sample: Some(42),
                         custody: Some(42),
+                        clipped: None,
                     },
                 },
             ],
@@ -2317,6 +2341,7 @@ mod tests {
                 sample: Some(17),
                 case_sample: Some(42),
                 custody: Some(42),
+                clipped: None,
                 ..
             }
         )));
@@ -2721,6 +2746,7 @@ mod tests {
             ItemSave::Annotated {
                 case_sample: None,
                 custody: None,
+                clipped: None,
                 ..
             }
         ));

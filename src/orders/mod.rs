@@ -694,6 +694,37 @@ pub struct RetainsDelivery {
     pub request: String,
 }
 
+/// Request names that ask for a sample to be analysed:
+/// `security.analysis:<sample id, hex>`.
+pub(crate) const ANALYSIS_REQUEST: &str = "security.analysis:";
+
+pub(crate) fn analysis_request(sample: u64) -> String {
+    format!("{ANALYSIS_REQUEST}{sample:016x}")
+}
+
+pub(crate) fn analysis_sample(request: &str) -> Option<u64> {
+    u64::from_str_radix(request.strip_prefix(ANALYSIS_REQUEST)?, 16).ok()
+}
+
+/// Whether what is being handed over answers an analysis order: the very
+/// bottle the officer gave, with a printed report on that sample clipped to
+/// it. `Err` is what the officer says instead of taking it.
+pub(crate) fn analysis_handover(
+    retains: Option<&RetainsDelivery>,
+    sample: Option<&crate::analysis_reports::SampleId>,
+    clipped: Option<&crate::analysis_reports::ClippedReport>,
+) -> Result<crate::analysis_reports::AnalysisReport, &'static str> {
+    let wanted = retains.and_then(|retains| analysis_sample(&retains.request));
+    if wanted.is_none() || sample.map(|sample| sample.0) != wanted {
+        return Err("That's not the bottle I gave you.");
+    }
+    match clipped {
+        Some(clipped) if Some(clipped.0.sample) == wanted => Ok(clipped.0.clone()),
+        Some(_) => Err("That report's for a different sample."),
+        None => Err("Where's the report? I need it with the bottle."),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FulfillmentApplicationResult {
     Applied,
@@ -1051,6 +1082,8 @@ pub struct DeliveryReceipt {
     pub claimed_label: String,
     /// Which authored request this settles.
     pub request: String,
+    /// The analysis clipped to the bottle, for a [`Remedy::Analysis`] order.
+    pub report: Option<crate::analysis_reports::AnalysisReport>,
 }
 
 /// A station department whose standing rises and falls with how you treat its
@@ -1881,9 +1914,10 @@ impl Demand<'_, '_> {
         Some(
             Department::ALL
                 .into_iter()
-                // Botany asks for what its beds actually need, as remedies
-                // (`utility_ai::botany`), never from the generic pool.
-                .filter(|department| *department != Department::Botany)
+                // Botany and Security ask for what their real stores need, as
+                // remedies (`utility_ai::botany`, `security_asks`), never from
+                // the generic pool.
+                .filter(|department| !crate::utility_ai::supply::self_stocked(*department))
                 .filter(|department| {
                     supplies.asking(*department, open.get(department).copied().unwrap_or(0))
                 })
@@ -2584,7 +2618,11 @@ pub(crate) fn handle_delivery(
     chemists: Query<(Entity, &Chemist, &ActiveHand)>,
     mut knowledge: ResMut<Knowledge>,
     instability: Option<Res<crate::instability::Instability>>,
-    labels: Query<&crate::labels::Label>,
+    labels: Query<(
+        Option<&crate::labels::Label>,
+        Option<&crate::analysis_reports::SampleId>,
+        Option<&crate::analysis_reports::ClippedReport>,
+    )>,
     estranged: Option<Res<crate::estrangement::Estranged>>,
     mut suspicion: Option<ResMut<crate::antagonist::SecuritySuspicion>>,
 ) {
@@ -2635,23 +2673,44 @@ pub(crate) fn handle_delivery(
 
         let kind = OrderKind::of_with_hostile(illicit, crisis, counter.is_some(), hostile)
             .for_request(context);
-        let label = labels.get(container_entity).ok();
+        let (label, sample, clipped) = labels.get(container_entity).unwrap_or((None, None, None));
         let is_estranged = estranged
             .as_ref()
             .is_some_and(|estranged| estranged.0.contains(&member.name));
 
+        // An analysis is the paperwork, not the chemistry: the bottle they
+        // gave, with its report on it. Nothing to lie about on a label.
+        let analysis = if order.remedy == Some(Remedy::Analysis) {
+            match analysis_handover(retains, sample, clipped) {
+                Ok(report) => Some(report),
+                Err(complaint) => {
+                    crate::speech::say(
+                        &mut commands,
+                        request.target,
+                        complaint,
+                        crate::speech::SpeechTone::Neutral,
+                    );
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+
         // Face to face, they get to look at the bottle. Whether they bother
         // is what the relationship buys — see `trust_in_a_label`.
-        if caught_lying(
-            &db,
-            order,
-            kind,
-            &container.solution,
-            label,
-            shift.npc_standing(&member.name),
-            is_estranged,
-            rand::rng().random::<f64>(),
-        ) {
+        if analysis.is_none()
+            && caught_lying(
+                &db,
+                order,
+                kind,
+                &container.solution,
+                label,
+                shift.npc_standing(&member.name),
+                is_estranged,
+                rand::rng().random::<f64>(),
+            )
+        {
             // Refused, not graded. They keep their order and their patience
             // clock, and the chemist keeps the bottle — being caught costs
             // you the attempt and the relationship, not the glassware.
@@ -2662,9 +2721,10 @@ pub(crate) fn handle_delivery(
             continue;
         }
 
-        let believed = believed_a_lie(&db, order, kind, &container.solution, label)
-            .then(|| claimed_reagent(&db, label))
-            .flatten();
+        let believed = (analysis.is_none()
+            && believed_a_lie(&db, order, kind, &container.solution, label))
+        .then(|| claimed_reagent(&db, label))
+        .flatten();
 
         complete_delivery(
             &mut commands,
@@ -2689,6 +2749,7 @@ pub(crate) fn handle_delivery(
                 believed,
                 use_plan: use_plan.copied(),
                 retains: retains.cloned(),
+                analysis,
             },
         );
     }
@@ -2741,6 +2802,10 @@ struct Handover<'a> {
     /// The caller has already decided they believed it (see
     /// [`caught_lying`]); this is what they believed.
     believed: Option<ReagentId>,
+    /// The report clipped to the bottle, when this answers a
+    /// [`Remedy::Analysis`] order the caller has already checked
+    /// ([`analysis_handover`]).
+    analysis: Option<crate::analysis_reports::AnalysisReport>,
 }
 
 /// Whether a delivered batch is station supplies rather than something to take.
@@ -2810,15 +2875,27 @@ fn complete_delivery(
         development,
         use_plan,
         retains,
+        analysis,
     } = handover;
 
-    let (mut outcome, mut matched) = grade(
-        wanted_for(order, kind, db),
-        order.amount,
-        &container.solution,
-        container.kind,
-        db,
-    );
+    let (mut outcome, mut matched) = if analysis.is_some() {
+        // The paperwork was the job, and it came back done. What it found is
+        // the bottle's own dominant compound.
+        let found = container
+            .solution
+            .iter()
+            .max_by_key(|(_, amount)| *amount)
+            .map(|(id, _)| id);
+        (Outcome::Success, found)
+    } else {
+        grade(
+            wanted_for(order, kind, db),
+            order.amount,
+            &container.solution,
+            container.kind,
+            db,
+        )
+    };
     outcome = enforce_minimum_purity(outcome, matched, order.minimum_purity, &container.solution);
 
     if member.name == "Practice Customer" {
@@ -3022,6 +3099,7 @@ fn complete_delivery(
             accepted,
             claimed_label: order.plea.clone(),
             request: retains.request.clone(),
+            report: analysis,
         };
         commands.queue(move |world: &mut World| {
             world.write_message(receipt);
@@ -3767,6 +3845,9 @@ fn handle_window_delivery(
                     believed: None,
                     use_plan: use_plan.copied(),
                     retains: retains.cloned(),
+                    // Never an analysis: no reagent answers one, so
+                    // `window_recipient` never picks it.
+                    analysis: None,
                 },
             );
         }
@@ -4783,6 +4864,95 @@ mod tests {
         assert!(app.world().get::<Container>(hand).is_some());
         assert!(app.world().get::<Container>(tray).is_some());
         assert!(app.world().get::<PendingOrder>(npc).is_some());
+    }
+
+    /// Falsified by grading an analysis on what is in the bottle, or by
+    /// taking it with nothing clipped on, another sample's report, or another
+    /// bottle.
+    #[test]
+    fn an_analysis_is_handed_back_as_the_bottle_with_its_report_clipped_on() {
+        use crate::analysis_reports::{AnalysisReport, ClippedReport, SampleId};
+        use crate::containers::{CarrySlot, Hand};
+        let mut app = window_app();
+        app.add_message::<FromClient<InteractRequested>>()
+            .add_message::<DeliveryReceipt>()
+            .add_systems(Update, handle_delivery.before(handle_window_delivery));
+        let npc = waiting_crew(&mut app, "Patrol Officer Dlamini", "water", 1, 300.0, true);
+        app.world_mut().get_mut::<Order>(npc).unwrap().remedy = Some(Remedy::Analysis);
+        app.world_mut().entity_mut(npc).insert(RetainsDelivery {
+            request: analysis_request(7),
+        });
+        let player = app
+            .world_mut()
+            .spawn((
+                Chemist {
+                    client: ClientId::Server,
+                },
+                ActiveHand(Hand::Right),
+            ))
+            .id();
+        let sugar = solution_of(&data(), &[("sugar", 10)]);
+        let bottle = app
+            .world_mut()
+            .spawn((
+                Container {
+                    kind: ContainerKind::Bottle,
+                    solution: sugar,
+                },
+                InventorySlot {
+                    owner: player,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+                SampleId(7),
+            ))
+            .id();
+        let report = |sample| AnalysisReport {
+            id: sample,
+            sample,
+            scanned_at: 0.0,
+            chemicals: Vec::new(),
+            ph: 7.0,
+            temperature: 293.0,
+            case: None,
+            revision: 0,
+        };
+        let hand_over = |app: &mut App| {
+            app.world_mut().write_message(FromClient {
+                client_id: ClientId::Server,
+                message: InteractRequested { target: npc },
+            });
+            app.update();
+        };
+
+        hand_over(&mut app);
+        assert!(outcomes(&app).is_empty(), "nothing clipped on");
+        app.world_mut()
+            .entity_mut(bottle)
+            .insert(ClippedReport(report(8)));
+        hand_over(&mut app);
+        assert!(outcomes(&app).is_empty(), "another sample's report");
+        app.world_mut()
+            .entity_mut(bottle)
+            .insert((ClippedReport(report(7)), SampleId(9)));
+        hand_over(&mut app);
+        assert!(outcomes(&app).is_empty(), "not the bottle they gave");
+        assert!(app.world().get::<Order>(npc).is_some(), "still waiting");
+
+        app.world_mut().entity_mut(bottle).insert(SampleId(7));
+        hand_over(&mut app);
+        assert_eq!(
+            outcomes(&app),
+            vec![("Patrol Officer Dlamini".to_string(), Outcome::Success)],
+            "sugar is no reagent anyone asked for: only the paperwork is graded"
+        );
+        let messages = app.world().resource::<Messages<DeliveryReceipt>>();
+        let receipts: Vec<_> = messages.get_cursor().read(messages).cloned().collect();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].report.as_ref().map(|r| r.sample), Some(7));
+        assert!(
+            app.world().get_entity(bottle).is_err(),
+            "the officer kept it"
+        );
     }
 
     #[test]

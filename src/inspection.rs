@@ -197,6 +197,7 @@ type Items<'w, 's> = Query<
         Option<&'static crate::social::SocialParcel>,
         Option<&'static crate::combat::MeleeWeapon>,
         Option<&'static LoadedBy>,
+        Option<&'static crate::analysis_reports::ClippedReport>,
     ),
 >;
 
@@ -244,6 +245,7 @@ fn draw(
                 parcel,
                 weapon,
                 loaded,
+                clipped,
             )| {
                 let known = db
                     .as_deref()
@@ -251,7 +253,10 @@ fn draw(
                 if let Some(description) =
                     chemical_or_document_description(label, container, report, known)
                 {
-                    return description;
+                    return match clipped {
+                        Some(clipped) => format!("{description}\n\n{}", clipped.0.read()),
+                        None => description,
+                    };
                 }
                 if let (Some(produce), Some(catalog), Some(db)) =
                     (produce, catalog.as_deref(), db.as_deref())

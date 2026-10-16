@@ -1090,11 +1090,20 @@ fn director_soak_restores_routine_demand_and_eases_scripted_emergencies() {
     run_once(bot, false, 30.0, 7, false, true, &mut constant);
     run_once(bot, false, 30.0, 7, true, true, &mut adaptive);
     let asked = |tally: &Tally| tally.departments.values().map(|row| row.asked).sum::<u32>();
+    // Over a few seeds: with Botany and Security on their own stores, only
+    // five departments drain on the clock, and one seed's handful of asks
+    // can tie.
+    let (mut quiet_constant, mut quiet_adaptive) = (asked(&constant), asked(&adaptive));
+    for seed in [8, 9] {
+        let (mut constant, mut adaptive) = (Tally::default(), Tally::default());
+        run_once(bot, false, 30.0, seed, false, true, &mut constant);
+        run_once(bot, false, 30.0, seed, true, true, &mut adaptive);
+        quiet_constant += asked(&constant);
+        quiet_adaptive += asked(&adaptive);
+    }
     assert!(
-        asked(&adaptive) > asked(&constant),
-        "quiet-period demand: adaptive {} <= constant {}",
-        asked(&adaptive),
-        asked(&constant)
+        quiet_adaptive > quiet_constant,
+        "quiet-period demand: adaptive {quiet_adaptive} <= constant {quiet_constant}"
     );
     assert_eq!(adaptive.emergency_seconds, 420.0);
     assert_eq!(adaptive.modes["urgent"], 420.0);
@@ -1106,8 +1115,15 @@ fn director_soak_restores_routine_demand_and_eases_scripted_emergencies() {
     );
     assert_eq!(adaptive.multiplier_min, Some(0.5));
     assert_eq!(adaptive.multiplier_max, 2.0);
-    let botany = &adaptive.departments[Department::Botany.label()];
-    assert_eq!(botany.asked, 0);
-    assert!((botany.level_seconds / adaptive.seconds - botany.level_min).abs() < 0.0002);
-    assert_eq!(botany.out_seconds, 0.0);
+    // Self-stocked stores ask through their own remedies, never the pool,
+    // and nothing on the clock draws them down.
+    for department in [Department::Botany, Department::Security] {
+        let row = &adaptive.departments[department.label()];
+        assert_eq!(row.asked, 0, "{department:?}");
+        assert!(
+            (row.level_seconds / adaptive.seconds - row.level_min).abs() < 0.0002,
+            "{department:?}"
+        );
+        assert_eq!(row.out_seconds, 0.0, "{department:?}");
+    }
 }

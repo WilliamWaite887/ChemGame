@@ -18,13 +18,15 @@ use std::path::PathBuf;
 #[derive(Component)]
 struct Fixture;
 
-fn resources(app: &mut App) {
+pub(crate) fn resources(app: &mut App) {
+    if !app.is_plugin_added::<TaskPoolPlugin>() {
+        app.add_plugins(MinimalPlugins);
+    }
     if !app.world().contains_resource::<AssetServer>() {
-        app.add_plugins((
-            MinimalPlugins,
-            AssetPlugin::default(),
-            ImagePlugin::default(),
-        ));
+        app.add_plugins(AssetPlugin::default());
+    }
+    if !app.is_plugin_added::<ImagePlugin>() {
+        app.add_plugins(ImagePlugin::default());
     }
     let data = chem_sim::ChemData::from_ron(
         include_str!("../../assets/data/chem.reagents.ron"),
@@ -47,6 +49,7 @@ fn resources(app: &mut App) {
         .init_resource::<HplcView>()
         .init_resource::<ShopView>()
         .init_resource::<SocialView>()
+        .init_resource::<crew_directory::DirectoryState>()
         .init_resource::<LastPanel>()
         .init_resource::<CarriedScroll>()
         .init_resource::<Shift>()
@@ -54,7 +57,28 @@ fn resources(app: &mut App) {
         .init_resource::<mixing::PackagingDraft>()
         .init_resource::<mixing::AmountDraft>()
         .init_resource::<mixing::TransferTargets>()
-        .add_systems(Update, (sync_panel, restore_panel_scroll).chain());
+        .add_systems(
+            Update,
+            (
+                sync_panel,
+                restore_panel_scroll,
+                crew_directory::restore_state,
+            )
+                .chain(),
+        );
+}
+
+/// Opens the production directory in a client that has only public components.
+pub(crate) fn open_directory(app: &mut App, department: Department, resident: Option<&str>) {
+    app.world_mut().resource_mut::<SocialView>().department = department;
+    app.world_mut().resource_mut::<SocialView>().resident = resident.map(str::to_string);
+    app.world_mut().spawn((
+        LocalPlayer,
+        InteractionMode::Social {
+            machine: None,
+            return_to_book: false,
+        },
+    ));
 }
 
 fn request(world: &mut World, name: &str, role: &str, seconds: f32) -> Entity {
@@ -132,7 +156,7 @@ fn carried(world: &mut World, player: Entity) {
     }
 }
 
-fn prepare(app: &mut App, case: &str) {
+pub(super) fn prepare(app: &mut App, case: &str) {
     let world = app.world_mut();
     let old: Vec<_> = world
         .query_filtered::<Entity, With<Fixture>>()
@@ -144,6 +168,7 @@ fn prepare(app: &mut App, case: &str) {
     *world.resource_mut::<LastPanel>() = default();
     *world.resource_mut::<BookView>() = default();
     *world.resource_mut::<ShopView>() = default();
+    *world.resource_mut::<SocialView>() = default();
     *world.resource_mut::<Shift>() = default();
     world.remove_resource::<Campaign>();
     world.remove_resource::<crate::security_case::SecurityCaseSummary>();
@@ -174,6 +199,7 @@ fn prepare(app: &mut App, case: &str) {
             crate::local_input::set_design_preview(world, Some(case == "backpack"));
         }
         "hotbar" => carried(world, player),
+        case if case.starts_with("crew-") => directory_fixture(world, player, case),
         "standing-board" | "botany-shop" | "engineering-shop" => {
             let board = world
                 .spawn((Fixture, Machine::new(MachineKind::StandingBoard)))
@@ -329,6 +355,173 @@ fn prepare(app: &mut App, case: &str) {
         }
         _ => panic!("unknown preview case"),
     }
+}
+
+fn directory_fixture(world: &mut World, player: Entity, case: &str) {
+    use crate::utility_ai::{
+        ConditionReason, DepartmentCondition, PublicActivity, PublicAssignment, PublicCrewStatus,
+        PublicDepartmentStatus, PublicWorkPhase, StockLevel, StockReading,
+    };
+    let department = match case {
+        "crew-security" => Department::Security,
+        "crew-engineering" => Department::Engineering,
+        "crew-cargo" => Department::Cargo,
+        "crew-service" => Department::Service,
+        "crew-botany" => Department::Botany,
+        "crew-bridge" => Department::Bridge,
+        _ => Department::Medical,
+    };
+    world.resource_mut::<SocialView>().department = department;
+    world.entity_mut(player).insert(InteractionMode::Social {
+        machine: None,
+        return_to_book: false,
+    });
+    for (index, dept) in Department::ALL.into_iter().enumerate() {
+        world
+            .resource_mut::<Shift>()
+            .adjust(dept, [24, -7, 14, 6, 11, 22, 4][index]);
+        let names: Vec<_> = dept
+            .members()
+            .iter()
+            .copied()
+            .chain(
+                crate::crew::fluff::support_crew()
+                    .iter()
+                    .filter_map(|(name, role)| {
+                        (Department::from_role(role) == Some(dept)).then_some(*name)
+                    }),
+            )
+            .collect();
+        let empty = case == "crew-empty";
+        let task = [
+            "Treating a patient",
+            "Patrolling the station",
+            "Servicing air filtration",
+            "Sorting freight",
+            "Preparing meals",
+            "Harvesting crops",
+            "Monitoring station systems",
+        ][index];
+        if case != "crew-unpublished" {
+            world.spawn((
+                Fixture,
+                PublicDepartmentStatus {
+                    department: dept,
+                    condition: if empty {
+                        DepartmentCondition::OnSchedule
+                    } else if dept == Department::Security {
+                        DepartmentCondition::Strained
+                    } else {
+                        DepartmentCondition::Busy
+                    },
+                    reason: ConditionReason::WorkInProgress {
+                        count: if empty { 0 } else { 2 },
+                    },
+                    workers_present: names.len(),
+                    workers_total: names.len(),
+                    supply: if dept == Department::Security || dept == Department::Botany {
+                        StockLevel::Low
+                    } else {
+                        StockLevel::Stocked
+                    },
+                    supply_percent: Some([78, 15, 64, 91, 55, 24, 86][index]),
+                },
+                crate::utility_ai::PublicAidStatus {
+                    department: dept,
+                    state: None,
+                    claimed_label: None,
+                    stock: if dept == Department::Medical {
+                        ["Burns", "Trauma", "Poison", "Breathing", "Concussion"]
+                            .into_iter()
+                            .zip([8, 3, 1, 0, 5])
+                            .map(|(injury, doses)| StockReading {
+                                injury: injury.into(),
+                                level: StockLevel::from_doses(doses),
+                                doses,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                },
+            ));
+        }
+        for (person, name) in names.into_iter().enumerate() {
+            let mut resident = world.spawn((Fixture, crate::crew::StationResident,
+                CrewMember { name: name.into(), role: dept.label().into() },
+                PublicCrewStatus { activity: if empty { PublicActivity::OnBreak } else { PublicActivity::Working },
+                    visibly_hurt: false,
+                    assignment: (!empty && (person < 2 || case == "crew-busy")).then(|| PublicAssignment {
+                        department: dept, task: task.into(), phase: if person == 0 { PublicWorkPhase::Working } else { PublicWorkPhase::Traveling },
+                    }),
+                },
+                ConversationHistory { lines: (0..if case == "crew-popup" { 18 } else { 2 }).map(|i| crate::social::DialogueLine {
+                    speaker: name.into(), text: if i % 2 == 0 {
+                        "We have been using the shelf stock for routine cases. The next delivery will help keep the department running.".into()
+                    } else { "Thanks for bringing that batch over. I will check the label and get it where it is needed.".into() },
+                    station_age_seconds: Some(110 + i * 137),
+                }).collect() },
+            ));
+            if dept.members().contains(&name) {
+                resident.insert(PublicRelationship::default());
+            }
+        }
+    }
+    if case == "crew-popup" {
+        world.resource_mut::<SocialView>().resident = Some("Nurse Okonkwo".into());
+    }
+    if case != "crew-empty" && case != "crew-unpublished" {
+        request(world, department.members()[0], department.label(), 155.0);
+        let reagent = world.resource::<ChemDb>().reagent("dylovene");
+        if let Some(mut order) = world.query::<&mut Order>().iter_mut(world).next() {
+            order.reagent = reagent;
+            order.plea = "A crew member needs treatment after a workplace accident.".into();
+        }
+        if case == "crew-busy" {
+            for (i, name) in ["Paramedic Hale", "Orderly Imani", "Nurse Okonkwo"]
+                .into_iter()
+                .enumerate()
+            {
+                request(world, name, department.label(), 25.0 + i as f32 * 30.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn directory_activity_does_not_rebuild_an_open_machine_panel() {
+    let mut app = App::new();
+    resources(&mut app);
+    prepare(&mut app, "reaction-chamber");
+    let crew = app
+        .world_mut()
+        .spawn((
+            crate::crew::StationResident,
+            CrewMember {
+                name: "Dr. Vance".into(),
+                role: "Medical".into(),
+            },
+            crate::utility_ai::PublicCrewStatus::default(),
+        ))
+        .id();
+    app.update();
+    let before = app
+        .world_mut()
+        .query_filtered::<Entity, With<PanelRoot>>()
+        .single(app.world())
+        .unwrap();
+    app.world_mut()
+        .get_mut::<crate::utility_ai::PublicCrewStatus>(crew)
+        .unwrap()
+        .activity = crate::utility_ai::PublicActivity::OnBreak;
+    app.update();
+    assert_eq!(
+        app.world_mut()
+            .query_filtered::<Entity, With<PanelRoot>>()
+            .single(app.world())
+            .unwrap(),
+        before
+    );
 }
 
 #[test]
@@ -692,6 +885,24 @@ fn render_ui_design_previews() {
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    fn centered_personnel_popup(app: &mut App, viewport: Vec2) {
+        let world = app.world_mut();
+        let (node, transform) = world
+            .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<crew_directory::PersonnelPopup>>()
+            .single(world)
+            .expect("the selected crew member has one personnel popup");
+        assert!(node.size().min_element() > 0.0);
+        assert!(
+            transform.translation.distance(viewport * 0.5) <= 1.0,
+            "personnel popup moved away from the viewport center: {:?}, viewport {viewport:?}",
+            transform.translation
+        );
+        let bounds = Rect::from_center_size(transform.translation, node.size());
+        assert!(
+            bounds.min.cmpge(Vec2::ZERO).all() && bounds.max.cmple(viewport + Vec2::ONE).all(),
+            "personnel popup is outside the viewport: {bounds:?}"
+        );
+    }
     fn layout(app: &mut App, case: &str, viewport: Vec2) {
         let world = app.world_mut();
         let visible_text = world
@@ -703,6 +914,35 @@ fn render_ui_design_previews() {
             visible_text >= 10,
             "{case}: the production UI has no measured content"
         );
+        if case.starts_with("crew-") {
+            for (key, node) in world
+                .query::<(&crew_directory::DirectoryPane, &ComputedNode)>()
+                .iter(world)
+            {
+                if matches!(key, crew_directory::DirectoryPane::Roster(_)) {
+                    assert!(
+                        (node.size().x * node.inverse_scale_factor() - 256.0).abs() < 1.0,
+                        "{case}: the crew roster consumed the operations column"
+                    );
+                }
+            }
+            for (action, node, transform) in world
+                .query::<(&PanelAction, &ComputedNode, &UiGlobalTransform)>()
+                .iter(world)
+            {
+                if matches!(
+                    action,
+                    PanelAction::CloseSocial | PanelAction::CloseSocialResident
+                ) {
+                    let bounds = Rect::from_center_size(transform.translation, node.size());
+                    assert!(
+                        bounds.min.cmpge(Vec2::ZERO).all()
+                            && bounds.max.cmple(viewport + Vec2::ONE).all(),
+                        "{case}: a close control is outside the viewport: {bounds:?}"
+                    );
+                }
+            }
+        }
         if case == "reaction-chamber" {
             let guidance = world
                 .query::<(&Text, &ComputedNode)>()
@@ -852,6 +1092,90 @@ fn render_ui_design_previews() {
                 frame(&mut app);
             }
             assert!(path.exists());
+        }
+    }
+    for (width, height, scale) in [
+        (1366, 768, 1.0),
+        (1920, 1080, 1.0),
+        (1280, 800, 1.25),
+        (1280, 800, 1.5),
+    ] {
+        app.world_mut().resource_mut::<UiScale>().0 = scale;
+        let mut target = Image::new_uninit(
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        target.texture_descriptor.usage |= TextureUsages::RENDER_ATTACHMENT;
+        let target = app.world_mut().resource_mut::<Assets<Image>>().add(target);
+        app.world_mut()
+            .entity_mut(camera)
+            .insert(RenderTarget::Image(target.clone().into()));
+        for case in [
+            "crew-medical",
+            "crew-security",
+            "crew-engineering",
+            "crew-cargo",
+            "crew-service",
+            "crew-botany",
+            "crew-bridge",
+            "crew-empty",
+            "crew-unpublished",
+            "crew-popup",
+            "crew-busy",
+        ] {
+            prepare(&mut app, case);
+            app.world_mut().resource_mut::<SocialView>().compact = width as f32 / scale < 1200.0;
+            for frame_index in 0..18 {
+                if case == "crew-popup" {
+                    // Force live panel rebuilds and record switches: the popup must
+                    // be centered on every rendered frame, including its first.
+                    if (4..12).contains(&frame_index) {
+                        let world = app.world_mut();
+                        for mut status in world
+                            .query::<&mut crate::utility_ai::PublicDepartmentStatus>()
+                            .iter_mut(world)
+                        {
+                            if status.department == Department::Medical {
+                                status.supply_percent =
+                                    Some(if frame_index % 2 == 0 { 23 } else { 78 });
+                            }
+                        }
+                    }
+                    if frame_index == 8 || frame_index == 12 {
+                        app.world_mut().resource_mut::<SocialView>().resident = Some(
+                            if frame_index == 8 {
+                                "Dr. Vance"
+                            } else {
+                                "Nurse Okonkwo"
+                            }
+                            .into(),
+                        );
+                    }
+                }
+                frame(&mut app);
+                if case == "crew-popup" {
+                    centered_personnel_popup(&mut app, Vec2::new(width as f32, height as f32));
+                }
+            }
+            layout(&mut app, case, Vec2::new(width as f32, height as f32));
+            let path = output.join(format!("{case}-{width}x{height}-scale{scale}.png"));
+            app.world_mut()
+                .spawn(Screenshot::image(target.clone().into()))
+                .observe(save_to_disk(path.clone()));
+            for _ in 0..6 {
+                frame(&mut app);
+            }
+            assert!(
+                path.exists(),
+                "directory screenshot did not finish: {}",
+                path.display()
+            );
         }
     }
     println!("UI previews: {}", output.display());

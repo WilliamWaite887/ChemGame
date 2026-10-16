@@ -147,6 +147,8 @@ fn describe(asset: &str, remedy: Remedy) -> (&'static str, String) {
         Remedy::Pesticide => "crawling with pests".into(),
         Remedy::Sterilant => "gone to rot".into(),
         Remedy::Fertiliser => "starving".into(),
+        Remedy::Restraint => "nearly empty".into(),
+        Remedy::Analysis => "unidentified".into(),
     };
     (name, trouble)
 }
@@ -332,6 +334,7 @@ mod tests {
             accepted,
             claimed_label: String::new(),
             request: format!("{REQUEST}engineering.asset.breaker"),
+            report: None,
         });
         app.update();
     }

@@ -121,6 +121,19 @@ pub struct SecurityScript {
     pub cooldown_seconds: f32,
     #[serde(default = "default_search_seconds")]
     pub search_seconds: f32,
+    /// What a patrol sometimes turns up and brings to the lab to identify.
+    /// The patrol is real; what it found is authored.
+    #[serde(default)]
+    pub finds: Vec<FindDef>,
+}
+
+/// One thing a patrol might find.
+#[derive(Clone, Debug, Deserialize)]
+pub struct FindDef {
+    /// What the officer found, as they would say it.
+    pub what: String,
+    /// What is really in it: `(reagent key, units)`.
+    pub parts: Vec<(String, i32)>,
 }
 
 fn default_discovery_points() -> i32 {
@@ -222,6 +235,7 @@ fn schedule_raid(
     mut shift: ResMut<Shift>,
     mut radio: ResMut<RadioLog>,
     officers: Query<(), With<RaidOfficer>>,
+    mut supplies: Option<ResMut<crate::utility_ai::DepartmentSupplies>>,
 ) {
     let Some(script) = script else {
         return;
@@ -270,6 +284,13 @@ fn schedule_raid(
                 forged: false,
                 incomplete: false,
             });
+            // A raid goes out kitted.
+            if let Some(supplies) = supplies.as_deref_mut() {
+                supplies.use_up(
+                    Department::Security,
+                    crate::utility_ai::security_asks::KIT_USE_DRAW,
+                );
+            }
             return;
         }
         threat::Ticked::Idle => {}
@@ -433,6 +454,9 @@ fn run_sweep(
             Without<crate::containers::InSlotC>,
             Without<crate::containers::Stored>,
             Without<crate::security_case::CaseCustody>,
+            // Security's own sample, handed to the lab to identify: not the
+            // lab's contraband.
+            Without<crate::security_case::CaseSample>,
         ),
     >,
     solids: Query<(&Transform, &crate::lab::Solid)>,
@@ -657,6 +681,23 @@ mod tests {
             app.world().get_resource::<RaidSchedule>().is_some(),
             "SecurityPlugin must initialise every resource its own systems require"
         );
+    }
+
+    /// A typo in `finds` would plant an empty bottle the officer can never
+    /// get identified.
+    #[test]
+    fn every_patrol_find_names_real_reagents() {
+        let script: SecurityScript =
+            ron::from_str(include_str!("../../assets/data/station.security.ron")).unwrap();
+        let data = data();
+        assert!(!script.finds.is_empty());
+        for find in &script.finds {
+            assert!(!find.parts.is_empty(), "{}", find.what);
+            for (key, units) in &find.parts {
+                assert!(data.reagents.id_of(key).is_some(), "{}: {key}", find.what);
+                assert!(*units > 0, "{}: {key}", find.what);
+            }
+        }
     }
 
     fn data() -> ChemData {

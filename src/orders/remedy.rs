@@ -35,6 +35,13 @@ pub enum Remedy {
     Sterilant,
     /// Botany's nutrient tank has run dry: a fertiliser.
     Fertiliser,
+    /// Security's restraint kit has run low: anything that puts a suspect
+    /// down without putting them in Medical. Appended after Botany's.
+    Restraint,
+    /// Something Security found, to be identified: the bottle handed back with
+    /// its printed analysis clipped on. No reagent does this job; the counter
+    /// judges the bundle (`orders::analysis_handover`).
+    Analysis,
 }
 
 /// What a casualty's body needs treated, read off the body itself (see
@@ -140,6 +147,19 @@ impl Remedy {
             }
             Remedy::Sterilant => Residue::Organic.washed_by(reagent),
             Remedy::Fertiliser => has(|e| matches!(e, WorldEffect::Nourish { .. })),
+            // Calms, sedates, staggers or blinds whoever is standing in it.
+            Remedy::Restraint => {
+                has(|e| {
+                    matches!(
+                        e,
+                        WorldEffect::Aura {
+                            status: StatusKind::Pacified | StatusKind::Sedated | StatusKind::Unsteady,
+                            ..
+                        }
+                    )
+                }) || has(|e| matches!(e, WorldEffect::Flash { .. }))
+            }
+            Remedy::Analysis => false,
             Remedy::Treat(_) => unreachable!("handled above"),
         }
     }
@@ -157,6 +177,8 @@ impl Remedy {
             Remedy::Pesticide => "for a bed crawling with pests".into(),
             Remedy::Sterilant => "for a bed gone to rot".into(),
             Remedy::Fertiliser => "for an empty nutrient tank".into(),
+            Remedy::Restraint => "for Security's restraint kit".into(),
+            Remedy::Analysis => "a found sample analysed: the bottle back with its report".into(),
         }
     }
 
@@ -188,6 +210,9 @@ impl Remedy {
             Remedy::Pesticide => "sulfur",
             Remedy::Sterilant => "sterilizine",
             Remedy::Fertiliser => "ammonia",
+            Remedy::Restraint => "pax",
+            // Only fills `Order::reagent`; an analysis is never graded on it.
+            Remedy::Analysis => "water",
         }
     }
 }
@@ -268,6 +293,20 @@ mod tests {
         assert!(fixes(Remedy::Fertiliser, "saltpetre"));
         assert!(!fixes(Remedy::Fertiliser, "sulfur"));
         assert!(!fixes(Remedy::Fertiliser, "water"));
+        assert!(fixes(Remedy::Restraint, "pax"));
+        assert!(fixes(Remedy::Restraint, "sonic_powder"));
+        assert!(fixes(Remedy::Restraint, "flash_powder"));
+        assert!(fixes(Remedy::Restraint, "sodium_thiopental"));
+        assert!(
+            !fixes(Remedy::Restraint, "chloral_hydrate"),
+            "medicine never"
+        );
+        assert!(
+            !fixes(Remedy::Restraint, "zombie_powder"),
+            "contraband never"
+        );
+        assert!(!fixes(Remedy::Restraint, "water"));
+        assert!(!fixes(Remedy::Analysis, "water"), "a report, not a reagent");
     }
 
     #[test]
@@ -282,6 +321,8 @@ mod tests {
             Remedy::Pesticide,
             Remedy::Sterilant,
             Remedy::Fertiliser,
+            Remedy::Restraint,
+            // Not `Analysis`: no reagent does that job, by design.
         ]
         .into_iter()
         .chain(Residue::ALL.into_iter().map(Remedy::Wash))

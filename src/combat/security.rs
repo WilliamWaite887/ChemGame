@@ -53,6 +53,7 @@ pub(crate) fn security_responds(
         ),
     >,
     smoke: crate::air::SmokeSight,
+    mut supplies: Option<ResMut<crate::utility_ai::DepartmentSupplies>>,
 ) {
     for assault in assaults.read() {
         let Ok(victim_at) = victims.get(assault.target).map(|at| at.translation) else {
@@ -105,6 +106,13 @@ pub(crate) fn security_responds(
                         .with_notice()
                         .at(assault.actor),
                 );
+            // A chase goes through the restraint kit.
+            if let Some(supplies) = supplies.as_deref_mut() {
+                supplies.use_up(
+                    Department::Security,
+                    crate::utility_ai::security_asks::KIT_USE_DRAW,
+                );
+            }
             crate::stagecraft::action(
                 &mut commands,
                 crate::stagecraft::ActionCue {

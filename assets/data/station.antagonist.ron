@@ -108,6 +108,34 @@
             // not accumulated suspicion.
             sting_chance: 0.2,
         ),
+        // Security is the station's best customer and its worst-kept secret.
+        // Space Drugs and Methamphetamine yield in threes, Kronkaine in sixes.
+        (
+            reagent: "space_drugs",
+            amounts: [12, 15],
+            role: "Security",
+            pretext: "Need some Space Drugs for drug-dog training. We don't have a dog. Don't worry about it.",
+            incident_line: "Security dispatch went quiet for twenty minutes. The duty officer says he was 'monitoring the lights'.",
+            chaos_line: "The 'training sample' was last seen in the squad room. So was most of the squad, giggling.",
+        ),
+        (
+            reagent: "methamphetamine",
+            amounts: [6, 9],
+            role: "Security",
+            pretext: "Night shift needs some Methamphetamine. Strictly for alertness. It's a safety thing.",
+            incident_line: "A patrol officer filed forty-one incident reports in an hour. Thirty-nine of them are about the vending machine.",
+            chaos_line: "Security's night shift has not blinked since Tuesday. Medical would like a word.",
+            min_standing: 2, sting_chance: 0.10,
+        ),
+        (
+            reagent: "kronkaine",
+            amounts: [12, 18],
+            role: "Security",
+            pretext: "Kronkaine, please. Pursuit readiness. The last suspect walked away from us. Walked.",
+            incident_line: "An officer chased a suspect across four decks and arrested a mop.",
+            chaos_line: "Security's response times are the best on record. Nobody can find the officers to tell them.",
+            min_standing: 4, sting_chance: 0.15,
+        ),
         (
             reagent: "krokodil",
             amounts: [10, 15],

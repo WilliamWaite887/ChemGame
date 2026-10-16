@@ -384,9 +384,17 @@ fn generate_addict_visits(
     let Some((name, habit)) = candidates.choose(&mut rng).copied() else {
         return;
     };
-    let Some(crew_def) = station.crew.iter().find(|def| &def.name == *name) else {
+    // Support residents (Security's Dlamini and Novak, sampling the evidence
+    // locker) are not on the customer roster, but a habit is a habit: their
+    // own body comes back, and nobody is ever spawned for them.
+    let crew_def = station.crew.iter().find(|def| &def.name == *name);
+    let resident_role = residents
+        .iter()
+        .find(|(_, member, ..)| &member.name == *name)
+        .map(|(_, member, ..)| member.role.clone());
+    if crew_def.is_none() && resident_role.is_none() {
         return;
-    };
+    }
     let Some(reagent) = db.reagents.id_of(&habit.reagent) else {
         return;
     };
@@ -403,17 +411,24 @@ fn generate_addict_visits(
     let patience = rng.random_range(rules.patience_seconds.0..=rules.patience_seconds.1);
     let Some(context) = intake.admit(
         crate::order_intake::RequestSource::Addiction,
-        &crew_def.name,
+        name,
         &mut spawner.timer,
         true,
     ) else {
         return;
     };
     let lane = active.iter().count() as f32 * 0.95;
-    let Some(crew) =
-        crate::crew::recall_or_spawn_crew_member(&mut commands, &mut residents, crew_def, lane)
-    else {
-        intake.cancel_admission(&crew_def.name);
+    let crew = match (crew_def, resident_role) {
+        (Some(crew_def), _) => {
+            crate::crew::recall_or_spawn_crew_member(&mut commands, &mut residents, crew_def, lane)
+        }
+        (None, Some(role)) => {
+            crate::crew::recall_resident_for_order(&mut commands, &mut residents, name, &role, lane)
+        }
+        (None, None) => None,
+    };
+    let Some(crew) = crew else {
+        intake.cancel_admission(name);
         return;
     };
 
@@ -442,10 +457,7 @@ fn generate_addict_visits(
         crate::interaction::Interactable::new("Waiting to speak"),
     ));
 
-    info!(
-        "addiction: {} is back for {} {}",
-        crew_def.name, amount, reagent_name
-    );
+    info!("addiction: {name} is back for {amount} {reagent_name}");
 }
 
 /// Pays for a sale, and resets the customer's clock.

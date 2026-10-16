@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use super::incidents::IncidentLedger;
 use super::jobs::{JobBoard, JobDomain, JobTicketState, NpcJobProfile};
-use super::NpcActivity;
+use super::{ActionPhase, CurrentAction, NpcActivity, ReservationOwner, UtilityActionId};
 
 /// How much work one available worker is expected to absorb before the
 /// department reads as under pressure. Tuned against the authored rosters:
@@ -212,6 +212,9 @@ pub struct PublicDepartmentStatus {
     /// How much of what Chemistry supplies it the department has left, only
     /// as stocked, low or out. See `supply`.
     pub supply: super::StockLevel,
+    /// The real store, rounded to the precision shown by the directory.
+    /// None means the store has not been published yet.
+    pub supply_percent: Option<u8>,
 }
 
 impl PublicDepartmentStatus {
@@ -223,6 +226,7 @@ impl PublicDepartmentStatus {
             workers_present: 0,
             workers_total: 0,
             supply: super::StockLevel::Stocked,
+            supply_percent: None,
         }
     }
 }
@@ -284,12 +288,135 @@ impl PublicActivity {
 }
 
 /// The replicated per-resident snapshot. Attached to the resident's own entity.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Component, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicCrewStatus {
     pub activity: PublicActivity,
     /// True only when the body is visibly down or in a bed. A private injury
     /// nobody has seen never sets this.
     pub visibly_hurt: bool,
+    /// A description of visible work, never the private action or ticket id.
+    pub assignment: Option<PublicAssignment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicAssignment {
+    pub department: crate::orders::Department,
+    pub task: String,
+    pub phase: PublicWorkPhase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PublicWorkPhase {
+    Preparing,
+    Traveling,
+    Working,
+}
+
+impl PublicWorkPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Preparing => "Preparing",
+            Self::Traveling => "On the way",
+            Self::Working => "In progress",
+        }
+    }
+}
+
+/// This whitelist is the boundary between real job kinds and public prose.
+/// Dynamic suffixes (case ids, for example) never leave the authority.
+fn public_job_label(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "cargo.manifest" => "Reviewing freight manifests",
+        "cargo.weigh" => "Weighing incoming freight",
+        "cargo.sort" => "Sorting freight",
+        "cargo.dispatch" => "Dispatching freight",
+        "cargo.requisition" => "Processing requisitions",
+        "engineering.inspect" | "engineering.maintain" | "engineering.repair" => {
+            "Servicing station equipment"
+        }
+        "engineering.coolant" => "Checking coolant supplies",
+        "engineering.power" => "Checking the power supply",
+        "engineering.atmos" => "Servicing air filtration",
+        "security.dispatch" => "Monitoring Security dispatch",
+        "security.desk" => "Processing Security reports",
+        "security.evidence" => "Reviewing evidence records",
+        "security.kit_check" => "Checking restraint equipment",
+        "security.station_patrol" => "Patrolling the station",
+        "service.intake" => "Stocking the kitchen pantry",
+        "service.prepare" => "Preparing meals",
+        "service.serve" => "Serving meals",
+        "service.host" => "Attending the dining room",
+        "service.clean" => "Cleaning kitchen equipment",
+        "service.clean_floor" => "Cleaning station floors",
+        "botany.inspect" => "Inspecting grow beds",
+        "botany.irrigate" => "Irrigating crops",
+        "botany.feed" => "Feeding grow beds",
+        "botany.harvest" => "Harvesting crops",
+        "botany.process" => "Processing the harvest",
+        "botany.clean_quarantine" => "Cleaning a quarantined bed",
+        "bridge.helm" => "Operating the helm",
+        "bridge.comms" => "Managing station communications",
+        "bridge.monitor" => "Monitoring station systems",
+        "bridge.brief" => "Preparing the station briefing",
+        "aid.assess" => "Handling department supplies",
+        _ if kind.starts_with("medical.respond.") => "Responding to a casualty",
+        _ if kind.starts_with("medical.treat_from_stock.") => "Treating a patient",
+        _ if kind.starts_with("medical.request_treatment.") => "Collecting patient treatment",
+        _ if kind.starts_with("security.interview") => "Conducting an interview",
+        _ => return None,
+    })
+}
+
+fn public_assignment(
+    entity: Entity,
+    action: &CurrentAction,
+    board: &JobBoard,
+    profile: Option<&NpcJobProfile>,
+) -> Option<PublicAssignment> {
+    if action.result.is_some() || action.phase == ActionPhase::Resolving {
+        return None;
+    }
+    let phase = match action.phase {
+        ActionPhase::Selected | ActionPhase::Reserving => PublicWorkPhase::Preparing,
+        ActionPhase::Traveling => PublicWorkPhase::Traveling,
+        ActionPhase::Performing => PublicWorkPhase::Working,
+        ActionPhase::Resolving => return None,
+    };
+    let (department, task) = if action.key.action == UtilityActionId::PerformJob {
+        let ticket = board.ticket(super::jobs::JobTicketId(action.key.target_key))?;
+        if ticket.state
+            != JobTicketState::Claimed(ReservationOwner {
+                agent: entity,
+                action_instance: action.instance,
+            })
+        {
+            return None;
+        }
+        (ticket.domain.department(), public_job_label(&ticket.kind)?)
+    } else {
+        // Describe handling, not motive. These are deliberately the same words
+        // used for the equivalent ordinary work above.
+        let task = match action.key.action {
+            UtilityActionId::PoisonFood => "Preparing meals",
+            UtilityActionId::Sabotage => "Servicing station equipment",
+            UtilityActionId::TamperContainer | UtilityActionId::ConcealEvidence => {
+                "Handling department supplies"
+            }
+            UtilityActionId::RespondToCasualty => "Responding to a casualty",
+            UtilityActionId::TransportPatient => "Transporting a patient",
+            UtilityActionId::RequestTreatment | UtilityActionId::ReturnTreatmentToCase => {
+                "Collecting patient treatment"
+            }
+            UtilityActionId::ReportIncident => "Reporting a station incident",
+            _ => return None,
+        };
+        (profile?.primary.department(), task)
+    };
+    Some(PublicAssignment {
+        department,
+        task: task.into(),
+        phase,
+    })
 }
 
 /// Marks the entity carrying one department's public status row.
@@ -361,6 +488,9 @@ fn project_department_status(
                 .map_or(super::StockLevel::Stocked, |supplies| {
                     supplies.reading(row.0)
                 }),
+            supply_percent: supplies
+                .as_deref()
+                .map(|s| (s.level(row.0) * 100.0).round() as u8),
         };
         // Change detection drives replication, so only write on a real change.
         if *status != next {
@@ -371,19 +501,27 @@ fn project_department_status(
 
 fn project_crew_status(
     mut commands: Commands,
+    board: Res<JobBoard>,
     residents: Query<(
         Entity,
         &NpcActivity,
         Option<&super::NpcPosture>,
         Option<&PublicCrewStatus>,
+        Option<&CurrentAction>,
+        Option<&NpcJobProfile>,
     )>,
 ) {
-    for (entity, activity, posture, current) in &residents {
+    for (entity, activity, posture, current, action, profile) in &residents {
         let lying = matches!(posture, Some(super::NpcPosture::Lying));
         let down = matches!(activity, NpcActivity::Down);
         let next = PublicCrewStatus {
             activity: PublicActivity::from_activity(*activity, lying && !down),
             visibly_hurt: down || lying,
+            assignment: if down || lying {
+                None
+            } else {
+                action.and_then(|action| public_assignment(entity, action, &board, profile))
+            },
         };
         if current != Some(&next) {
             commands.entity(entity).insert(next);
@@ -607,17 +745,290 @@ mod tests {
     }
 
     #[test]
-    fn public_crew_status_never_exposes_which_job_is_being_done() {
+    fn public_crew_status_does_not_invent_a_job_from_activity_alone() {
         let mut app = projection_app();
         let worker = app.world_mut().spawn(NpcActivity::Working).id();
         app.update();
-        let status = *app
+        let status = app
             .world()
             .entity(worker)
             .get::<PublicCrewStatus>()
-            .expect("a resident gets a public status");
+            .expect("a resident gets a public status")
+            .clone();
         assert_eq!(status.activity, PublicActivity::Working);
         assert!(!status.visibly_hurt);
+    }
+
+    #[test]
+    fn directory_assignment_follows_the_live_claim_and_action_instance() {
+        let mut app = projection_app();
+        let worker = app.world_mut().spawn(NpcActivity::Working).id();
+        let owner = ReservationOwner {
+            agent: worker,
+            action_instance: 17,
+        };
+        let mut ticket = cargo_ticket(92, JobTicketState::Claimed(owner));
+        ticket.kind = "cargo.sort".into();
+        let mut action = super::super::action_for_ticket(&ticket);
+        action.instance = owner.action_instance;
+        action.phase = ActionPhase::Traveling;
+        app.world_mut().entity_mut(worker).insert(action.clone());
+        app.world_mut()
+            .resource_mut::<JobBoard>()
+            .publish(ticket)
+            .unwrap();
+        app.update();
+        let assignment = app
+            .world()
+            .get::<PublicCrewStatus>(worker)
+            .unwrap()
+            .assignment
+            .as_ref()
+            .unwrap();
+        assert_eq!(assignment.task, "Sorting freight");
+        assert_eq!(assignment.phase, PublicWorkPhase::Traveling);
+        action.phase = ActionPhase::Performing;
+        app.world_mut().entity_mut(worker).insert(action.clone());
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<PublicCrewStatus>(worker)
+                .unwrap()
+                .assignment
+                .as_ref()
+                .unwrap()
+                .phase,
+            PublicWorkPhase::Working
+        );
+        action.instance += 1;
+        app.world_mut().entity_mut(worker).insert(action);
+        app.update();
+        assert!(app
+            .world()
+            .get::<PublicCrewStatus>(worker)
+            .unwrap()
+            .assignment
+            .is_none());
+        app.world_mut()
+            .resource_mut::<JobBoard>()
+            .cancel(super::super::jobs::JobTicketId(92));
+        app.update();
+        assert!(app
+            .world()
+            .get::<PublicCrewStatus>(worker)
+            .unwrap()
+            .assignment
+            .is_none());
+    }
+
+    #[test]
+    fn unknown_and_private_job_kinds_never_cross_the_directory_boundary() {
+        for kind in [
+            "secret.sabotage",
+            "covert.poison",
+            "cargo.test",
+            "spy.act.1",
+        ] {
+            assert!(public_job_label(kind).is_none());
+        }
+        assert_eq!(
+            public_job_label("medical.respond.9482"),
+            Some("Responding to a casualty")
+        );
+    }
+
+    #[test]
+    fn directory_reserve_quantity_updates_from_the_real_store() {
+        use std::collections::HashMap;
+        let mut app = projection_app();
+        let mut supplies = super::super::DepartmentSupplies::default();
+        supplies.restore(&HashMap::from([(crate::orders::Department::Botany, 0.735)]));
+        app.insert_resource(supplies);
+        app.update();
+        assert_eq!(
+            status_of(&mut app, crate::orders::Department::Botany).supply_percent,
+            Some(74)
+        );
+        app.world_mut()
+            .resource_mut::<super::super::DepartmentSupplies>()
+            .restore(&HashMap::from([(crate::orders::Department::Botany, 0.0)]));
+        app.update();
+        let status = status_of(&mut app, crate::orders::Department::Botany);
+        assert_eq!(status.supply_percent, Some(0));
+        assert_eq!(status.supply, super::super::StockLevel::Out);
+    }
+
+    #[test]
+    fn directory_live_host_changes_reach_a_guests_open_menu_and_personnel_popup() {
+        use crate::{
+            crew::{CrewMember, StationResident},
+            orders::Department,
+            social::{ConversationHistory, DialogueLine, PublicRelationship},
+        };
+        use bevy::state::app::StatesPlugin;
+        use bevy_replicon::{prelude::*, test_app::ServerTestAppExt};
+        use std::collections::HashMap;
+
+        let mut server = App::new();
+        let mut guest = App::new();
+        for app in [&mut server, &mut guest] {
+            app.add_plugins((
+                MinimalPlugins,
+                StatesPlugin,
+                RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+            ));
+            app.replicate::<PublicDepartmentStatus>()
+                .replicate::<PublicCrewStatus>()
+                .replicate::<super::super::PublicAidStatus>()
+                .replicate::<CrewMember>()
+                .replicate::<StationResident>()
+                .replicate::<ConversationHistory>()
+                .replicate::<PublicRelationship>();
+        }
+        server
+            .init_resource::<JobBoard>()
+            .init_resource::<IncidentLedger>()
+            .init_resource::<super::super::DepartmentSupplies>()
+            .add_systems(
+                Update,
+                (
+                    spawn_department_rows,
+                    project_department_status,
+                    project_crew_status,
+                )
+                    .chain(),
+            );
+        server
+            .world_mut()
+            .resource_mut::<super::super::DepartmentSupplies>()
+            .restore(&HashMap::from([(Department::Cargo, 0.83)]));
+        crate::ui::design_preview::resources(&mut guest);
+        crate::ui::design_preview::open_directory(
+            &mut guest,
+            Department::Cargo,
+            Some("Loader Bell"),
+        );
+        let worker = server
+            .world_mut()
+            .spawn((
+                Replicated,
+                StationResident,
+                CrewMember {
+                    name: "Loader Bell".into(),
+                    role: "Cargo".into(),
+                },
+                NpcActivity::Working,
+                NpcJobProfile::new(
+                    JobDomain::Cargo,
+                    super::super::jobs::NarrativeTier::Support,
+                    [super::super::jobs::JobCapability::new("cargo.freight")],
+                ),
+                ConversationHistory {
+                    lines: vec![DialogueLine {
+                        speaker: "Loader Bell".into(),
+                        text: "The freight is ready for sorting.".into(),
+                        station_age_seconds: Some(35),
+                    }],
+                },
+            ))
+            .id();
+        let owner = ReservationOwner {
+            agent: worker,
+            action_instance: 27,
+        };
+        let mut ticket = cargo_ticket(91, JobTicketState::Claimed(owner));
+        ticket.kind = "cargo.sort".into();
+        let mut action = super::super::action_for_ticket(&ticket);
+        action.instance = owner.action_instance;
+        action.phase = ActionPhase::Performing;
+        server.world_mut().entity_mut(worker).insert(action);
+        server
+            .world_mut()
+            .resource_mut::<JobBoard>()
+            .publish(ticket)
+            .unwrap();
+        server.finish();
+        guest.finish();
+        server.connect_client(&mut guest);
+        let settle = |server: &mut App, guest: &mut App| {
+            for _ in 0..4 {
+                server.update();
+                server.exchange_with_client(guest);
+                guest.update();
+            }
+        };
+        let texts = |app: &mut App| {
+            app.world_mut()
+                .query::<&Text>()
+                .iter(app.world())
+                .map(|t| t.0.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        settle(&mut server, &mut guest);
+        let shown = texts(&mut guest);
+        assert!(shown.contains("83%"), "{shown}");
+        assert!(shown.contains("Sorting freight"), "{shown}");
+        assert!(shown.contains("Loader Bell"));
+        assert!(shown.contains("The freight is ready for sorting."));
+        assert!(shown.contains("PERSONNEL RECORD"));
+        assert!(guest.world().get_resource::<JobBoard>().is_none());
+        assert!(guest.world().get_resource::<IncidentLedger>().is_none());
+        server
+            .world_mut()
+            .resource_mut::<super::super::DepartmentSupplies>()
+            .restore(&HashMap::from([(Department::Cargo, 0.09)]));
+        server
+            .world_mut()
+            .resource_mut::<JobBoard>()
+            .cancel(super::super::jobs::JobTicketId(91));
+        server
+            .world_mut()
+            .entity_mut(worker)
+            .remove::<CurrentAction>();
+        server
+            .world_mut()
+            .get_mut::<ConversationHistory>(worker)
+            .unwrap()
+            .lines
+            .push(DialogueLine {
+                speaker: "Loader Bell".into(),
+                text: "That shipment is sorted now.".into(),
+                station_age_seconds: Some(75),
+            });
+        settle(&mut server, &mut guest);
+        let shown = texts(&mut guest);
+        assert!(shown.contains("9%"), "{shown}");
+        assert!(!shown.contains("Sorting freight"));
+        assert!(shown.contains("No active assignments."));
+        assert!(shown.contains("That shipment is sorted now."));
+        assert!(shown.contains("PERSONNEL RECORD"));
+        let mut late = App::new();
+        late.add_plugins((
+            MinimalPlugins,
+            StatesPlugin,
+            RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+        ));
+        late.replicate::<PublicDepartmentStatus>()
+            .replicate::<PublicCrewStatus>()
+            .replicate::<super::super::PublicAidStatus>()
+            .replicate::<CrewMember>()
+            .replicate::<StationResident>()
+            .replicate::<ConversationHistory>()
+            .replicate::<PublicRelationship>();
+        crate::ui::design_preview::resources(&mut late);
+        crate::ui::design_preview::open_directory(
+            &mut late,
+            Department::Cargo,
+            Some("Loader Bell"),
+        );
+        late.finish();
+        server.connect_client(&mut late);
+        settle(&mut server, &mut late);
+        let shown = texts(&mut late);
+        assert!(shown.contains("9%"));
+        assert!(shown.contains("That shipment is sorted now."));
+        assert!(late.world().get_resource::<JobBoard>().is_none());
     }
 
     #[test]
@@ -636,10 +1047,12 @@ mod tests {
                 workers_present: 1,
                 workers_total: 4,
                 supply: super::super::StockLevel::Low,
+                supply_percent: Some(12),
             },
             PublicCrewStatus {
                 activity: PublicActivity::Working,
                 visibly_hurt: false,
+                assignment: None,
             },
         ));
         assert!(guest.get_resource::<JobBoard>().is_none());
@@ -691,6 +1104,45 @@ mod tests {
         let covert = PublicActivity::from_activity(NpcActivity::Working, false);
         assert_eq!(honest, covert);
         assert_eq!(honest, PublicActivity::Working);
+        let mut world = World::new();
+        let entity = world.spawn_empty().id();
+        for (domain, kind, covert_action) in [
+            (
+                JobDomain::Service,
+                "service.prepare",
+                UtilityActionId::PoisonFood,
+            ),
+            (
+                JobDomain::Engineering,
+                "engineering.inspect",
+                UtilityActionId::Sabotage,
+            ),
+            (
+                JobDomain::Medical,
+                "aid.assess",
+                UtilityActionId::TamperContainer,
+            ),
+        ] {
+            let profile = NpcJobProfile::new(domain, super::super::jobs::NarrativeTier::Core, []);
+            let mut ticket = cargo_ticket(
+                4,
+                JobTicketState::Claimed(ReservationOwner {
+                    agent: entity,
+                    action_instance: 8,
+                }),
+            );
+            ticket.domain = domain;
+            ticket.kind = kind.into();
+            let mut action = super::super::action_for_ticket(&ticket);
+            action.instance = 8;
+            action.phase = ActionPhase::Performing;
+            let mut board = JobBoard::default();
+            board.publish(ticket).unwrap();
+            let honest = public_assignment(entity, &action, &board, Some(&profile)).unwrap();
+            action.key.action = covert_action;
+            let covert = public_assignment(entity, &action, &board, Some(&profile)).unwrap();
+            assert_eq!(honest, covert);
+        }
     }
 
     #[test]

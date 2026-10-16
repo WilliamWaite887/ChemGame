@@ -210,6 +210,13 @@ pub(super) fn notice_high(
         if !high || observations.episodes[&who].reported {
             continue;
         }
+        // Officers do not report officers, however high. Security sampling
+        // its own evidence locker is Security's business.
+        if member
+            .is_some_and(|member| Department::from_role(&member.role) == Some(Department::Security))
+        {
+            continue;
+        }
         let hidden = blood.0.concealment();
         if let Some((officer, officer_name, ..)) =
             officers
@@ -275,6 +282,7 @@ type Loose<'w, 's> = Query<
         Without<InSlotC>,
         Without<Stored>,
         Without<crate::security_case::CaseCustody>,
+        Without<crate::security_case::CaseSample>,
     ),
 >;
 
@@ -447,10 +455,11 @@ pub(super) fn apply_inspections(
     mut results: MessageReader<UtilityActionResolved>,
     mut board: ResMut<JobBoard>,
     mut observations: ResMut<DrugObservations>,
-    (shift, mut radio, mut suspicion): (
+    (shift, mut radio, mut suspicion, mut finds): (
         Res<Shift>,
         ResMut<RadioLog>,
         ResMut<crate::antagonist::SecuritySuspicion>,
+        Option<ResMut<crate::utility_ai::security_asks::SecurityFinds>>,
     ),
 ) {
     let (Some(db), Some(script), Some(areas)) = (db, script, areas) else {
@@ -550,6 +559,34 @@ pub(super) fn apply_inspections(
                 .ok()
                 .is_some_and(|(_, _, puddle)| illicit(&db, &puddle.solution))
         };
+        // Outside Chemistry, a loose drug or a spill nobody has explained is
+        // bagged for the lab to identify (`utility_ai::security_asks`).
+        let room = areas.room_at(point);
+        let in_chemistry =
+            room.is_some_and(|room| crate::lab::ROOMS.iter().any(|r| r.name == room));
+        if let (false, Some(finds)) = (in_chemistry, finds.as_deref_mut()) {
+            let place = room.unwrap_or("a corridor");
+            let bagged = match containers.get(who) {
+                Ok((_, _, container, _)) => found.then(|| {
+                    (
+                        container.solution.clone(),
+                        format!("a bottle lying loose in {place}"),
+                    )
+                }),
+                Err(_) => puddles
+                    .get(who)
+                    .ok()
+                    .filter(|(_, _, puddle)| {
+                        puddle.solution.iter().any(|(id, amount)| {
+                            amount.is_positive() && db.reagents.get(id).key != "water"
+                        })
+                    })
+                    .map(|(_, _, puddle)| (puddle.solution.clone(), format!("a spill in {place}"))),
+            };
+            if let Some((sample, what)) = bagged {
+                finds.offer_from(who, time.elapsed_secs(), sample, what);
+            }
+        }
         if found && observations.claim(who) {
             let room = areas.room_at(point).unwrap_or("the station");
             announce(

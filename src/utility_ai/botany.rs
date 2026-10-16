@@ -2551,6 +2551,7 @@ mod tests {
             accepted,
             claimed_label: String::new(),
             request: format!("{REQUEST}{key}"),
+            report: None,
         });
         app.update();
     }
@@ -2642,6 +2643,7 @@ mod tests {
             accepted,
             claimed_label: String::new(),
             request: format!("{REQUEST}{TANK}"),
+            report: None,
         });
         app.update();
         let level = tank(&app);

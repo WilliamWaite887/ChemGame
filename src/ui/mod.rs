@@ -32,9 +32,8 @@ use crate::machines::{
     AgitateDirection, AgitateRequested, AgitationRun, AnalyzeRequested, Buffer, BufferDirection,
     BufferTransferRequested, DispenseAmount, DispenseRequested, EjectRequested, EmptyRequested,
     GrindRequested, Hopper, HplcReport, LoadRequested, Machine, MachineKind, MachineSlot,
-    PackageRequested,
-    PurifyRequested, SetHeaterPower, SetTargetTemperature, TakeRequested, Thermostat,
-    LOCKER_CAPACITY, TEMPERATURE_MAX, TEMPERATURE_MIN,
+    PackageRequested, PurifyRequested, SetHeaterPower, SetTargetTemperature, TakeRequested,
+    Thermostat, LOCKER_CAPACITY, TEMPERATURE_MAX, TEMPERATURE_MIN,
 };
 use crate::orders::{Department, DevelopmentOrder, GlasswarePackId, Order, Shift, StationData};
 use crate::player::LocalPlayer;
@@ -54,9 +53,10 @@ use crate::AppState;
 
 mod book;
 mod bookmarks;
+pub(crate) mod crew_directory;
 pub(crate) mod cult;
 #[cfg(test)]
-mod design_preview;
+pub(crate) mod design_preview;
 pub(crate) mod icons;
 pub(crate) mod mixing;
 pub(crate) mod projected;
@@ -66,6 +66,7 @@ mod tooltip;
 use accesskit::Role;
 use book::{ProfileCoverage, RecipePresentation};
 pub(crate) use bookmarks::MenusTab;
+use crew_directory::spawn_social_directory;
 pub(crate) use icons::{icon_image, BookIcon, BookIconAssets};
 use shop::{ShopTab, ShopView};
 use tooltip::{accessibility_label, TooltipSource, TooltipState};
@@ -269,7 +270,7 @@ impl Plugin for UiPlugin {
         .add_systems(
             Update,
             (
-                handle_panel_clicks,
+                (crew_directory::capture_state, handle_panel_clicks).chain(),
                 drag_thermostat_slider,
                 step_thermostat_slider,
                 button_feedback,
@@ -281,7 +282,13 @@ impl Plugin for UiPlugin {
                     bookmarks::update_bookmark_keys,
                     bookmarks::animate_bookmarks,
                 ),
-                (sync_panel, restore_panel_scroll, tick_hold_buttons).chain(),
+                (
+                    sync_panel,
+                    restore_panel_scroll,
+                    crew_directory::restore_state,
+                    tick_hold_buttons,
+                )
+                    .chain(),
                 // After the spawn, so a panel drawn this frame takes its first
                 // entrance step now rather than flashing at full size for one
                 // frame - the same reason `sync_thermostat_slider` sits here.
@@ -348,6 +355,7 @@ impl Plugin for UiPlugin {
         )
         .init_resource::<HplcView>()
         .init_resource::<SocialView>()
+        .init_resource::<crew_directory::DirectoryState>()
         .init_resource::<ShopView>()
         .init_resource::<LastPanel>()
         .init_resource::<CarriedScroll>()
@@ -486,6 +494,7 @@ pub(crate) enum PanelAction {
     ShowShopTab(ShopTab),
     ShowSocialDepartment(Department),
     SelectSocialResident(String),
+    CloseSocialResident,
     /// Answer a live illicit approach from this crew member.
     ///
     /// Carries the requester's name and the chosen response. The response is
@@ -502,9 +511,10 @@ pub(crate) enum PanelAction {
 /// lines are save data; which department and person this player is currently
 /// looking at are only presentation.
 #[derive(Resource, Clone, Debug, PartialEq, Eq)]
-struct SocialView {
+pub(crate) struct SocialView {
     department: Department,
     resident: Option<String>,
+    compact: bool,
 }
 
 impl Default for SocialView {
@@ -512,6 +522,7 @@ impl Default for SocialView {
         Self {
             department: Department::Medical,
             resident: None,
+            compact: false,
         }
     }
 }
@@ -519,12 +530,19 @@ impl Default for SocialView {
 pub(crate) fn visible_order_department(world: &World) -> Option<Department> {
     world
         .get_resource::<SocialView>()
-        .filter(|view| view.resident.is_none())
         .map(|view| view.department)
 }
 
-fn reset_social_view(mut view: ResMut<SocialView>) {
+pub(crate) fn dismiss_social_popup(view: Option<&mut SocialView>) -> bool {
+    view.is_some_and(|view| view.resident.take().is_some())
+}
+
+fn reset_social_view(
+    mut view: ResMut<SocialView>,
+    mut directory: ResMut<crew_directory::DirectoryState>,
+) {
     *view = SocialView::default();
+    *directory = default();
 }
 
 /// Which of the manual's two halves is open.
@@ -1231,6 +1249,7 @@ struct PanelSignature {
     /// it renders. Exact impressions and secret roles never enter this type.
     social_view: SocialView,
     social_residents: Vec<ResidentSocialSnapshot>,
+    social_conditions: StationStatusSnapshot,
     /// The selected department's orders. Countdowns tick in place, so only an
     /// order arriving, changing stage or leaving rebuilds the directory.
     department_orders: Vec<DepartmentOrderLine>,
@@ -1340,6 +1359,7 @@ impl Default for PanelSignature {
             // difference on the first comparison, so this only needs a value.
             social_view: SocialView::default(),
             social_residents: Vec::new(),
+            social_conditions: StationStatusSnapshot::default(),
             department_orders: Vec::new(),
             radio_sequence: None,
             board: BoardStage::Open,
@@ -1643,7 +1663,7 @@ struct BoardView<'w, 's> {
     radio_scroll:
         Query<'w, 's, (&'static ScrollPosition, &'static ComputedNode), With<RadioHistoryPane>>,
     social_view: Res<'w, SocialView>,
-    social_residents: Query<'w, 's, SocialResidentData>,
+    social_residents: Query<'w, 's, SocialResidentData, With<crate::crew::StationResident>>,
     /// Replicated department condition and intake state. A guest holds these
     /// components too, which is what lets the whole menu draw on a client
     /// without ever reading the authority-only job board.
@@ -1715,6 +1735,7 @@ type SocialResidentData = (
     Option<&'static PublicRelationship>,
     Option<&'static ConversationHistory>,
     Option<&'static crate::utility_ai::PublicApproach>,
+    Option<&'static crate::utility_ai::PublicCrewStatus>,
 );
 
 impl BoardView<'_, '_> {
@@ -1756,25 +1777,25 @@ impl BoardView<'_, '_> {
     }
 
     fn social_snapshot(&self) -> Vec<ResidentSocialSnapshot> {
-        crate::social::RESIDENT_NAMES
-            .into_iter()
-            .map(|name| {
-                let visible = self
-                    .social_residents
-                    .iter()
-                    .find(|(member, _, _, _)| member.name == name);
-                ResidentSocialSnapshot {
-                    name: name.to_string(),
-                    relationship: visible
-                        .and_then(|(_, relationship, _, _)| relationship.cloned())
-                        .unwrap_or_default(),
-                    history: visible
-                        .and_then(|(_, _, history, _)| history.cloned())
-                        .unwrap_or_default(),
-                    approach: visible.and_then(|(_, _, _, approach)| approach.cloned()),
-                }
+        let mut residents: Vec<_> = self
+            .social_residents
+            .iter()
+            .filter_map(|(member, relationship, history, approach, status)| {
+                let department = resident_department(&member.name)
+                    .or_else(|| Department::from_role(&member.role))?;
+                Some(ResidentSocialSnapshot {
+                    name: member.name.clone(),
+                    department,
+                    relationship: relationship.cloned().unwrap_or_default(),
+                    relationship_tracked: relationship.is_some(),
+                    history: history.cloned().unwrap_or_default(),
+                    approach: approach.cloned(),
+                    status: status.cloned(),
+                })
             })
-            .collect()
+            .collect();
+        residents.sort_by(|a, b| a.name.cmp(&b.name));
+        residents
     }
 }
 
@@ -1878,7 +1899,10 @@ impl BoardView<'_, '_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ResidentSocialSnapshot {
     name: String,
+    department: Department,
     relationship: PublicRelationship,
+    relationship_tracked: bool,
+    status: Option<crate::utility_ai::PublicCrewStatus>,
     history: ConversationHistory,
     /// A live illicit approach from this person, if the player has heard one.
     /// Replicated, and carries only what was said to their face.
@@ -1967,8 +1991,9 @@ fn describe_item(item: Entity, view: &StorageView, containers: &SlotContents) ->
         if entry.is_some_and(|(_, label)| label.is_some()) {
             String::new()
         } else {
-            let known = crate::inspection::loaded_by(view.loaded.get(item).ok(), view.local.iter().next())
-                .then_some(&*view.db);
+            let known =
+                crate::inspection::loaded_by(view.loaded.get(item).ok(), view.local.iter().next())
+                    .then_some(&*view.db);
             crate::inspection::container_description(container, known)
         }
     });
@@ -2112,7 +2137,13 @@ fn sync_panel(
         knowledge.known_count(),
         db.reactions.recipe_count(),
     );
-    let social_residents = board.social_snapshot();
+    // Work phases change frequently. Only a directory displaying them should
+    // rebuild for those changes; machine panels must keep their controls alive.
+    let social_residents = if matches!(mode, InteractionMode::Social { .. }) {
+        board.social_snapshot()
+    } else {
+        Vec::new()
+    };
     let department_orders = if matches!(mode, InteractionMode::Social { .. }) {
         board.department_orders(board.social_view.department, &db)
     } else {
@@ -2265,6 +2296,11 @@ fn sync_panel(
         accepting_orders: shift.accepting_orders,
         social_view: board.social_view.clone(),
         social_residents: social_residents.clone(),
+        social_conditions: if matches!(mode, InteractionMode::Social { .. }) {
+            board.station_snapshot(board.social_view.department)
+        } else {
+            StationStatusSnapshot::default()
+        },
         department_orders: department_orders.clone(),
         radio_sequence: board.radio.entries.back().map(|entry| entry.sequence),
         board: stage.clone(),
@@ -2311,7 +2347,8 @@ fn sync_panel(
         && previous.0.book_recipe == signature.book_recipe
         && previous.0.rail_recipe == signature.rail_recipe
         && previous.0.rail_category == signature.rail_category
-        && previous.0.social_view == signature.social_view
+        && previous.0.social_view.department == signature.social_view.department
+        && previous.0.social_view.compact == signature.social_view.compact
         && previous.0.shop_tab == signature.shop_tab
         && previous.0.hplc_selection == signature.hplc_selection;
     previous.into_inner().0 = signature;
@@ -2918,484 +2955,6 @@ fn signed_standing(standing: i32) -> String {
     }
 }
 
-/// The anytime social directory. Its composition deliberately mirrors the
-/// new field manual: a fixed category rail, one generous scrolling detail
-/// pane, compact fact chips, inset cards, and the same blue active state.
-///
-/// The parameter count is content, not accident: this screen draws the roster,
-/// the department conditions, and each is an independent read the caller already holds.
-#[allow(clippy::too_many_arguments)]
-fn spawn_social_directory(
-    commands: &mut Commands,
-    view: &SocialView,
-    residents: &[ResidentSocialSnapshot],
-    shift: &Shift,
-    icons: &BookIconAssets,
-    // See `spawn_reference_book`: the same handoff, on the same shell.
-    entrance: bookmarks::PanelEntrance,
-    // Every department's public condition, from replicated state: the rail
-    // draws all seven, the page draws the selected one.
-    conditions: &StationStatusSnapshot,
-    orders: &[DepartmentOrderLine],
-) {
-    let heard_lines: usize = residents
-        .iter()
-        .map(|resident| resident.history.lines.len())
-        .sum();
-    commands
-        .spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                width: percent(100),
-                height: percent(100),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                ..default()
-            },
-            BackgroundColor(Color::srgba(0.015, 0.02, 0.025, 0.72)),
-            GlobalZIndex(30),
-            PanelRoot,
-            entrance,
-            crate::until_we_leave_the_lab(),
-        ))
-        .with_children(|screen| {
-            screen
-                .spawn((
-                    Node {
-                        width: percent(95),
-                        max_width: px(1360),
-                        height: vh(92),
-                        flex_direction: FlexDirection::Column,
-                        padding: UiRect::all(px(16)),
-                        row_gap: px(8),
-                        border: UiRect::all(px(2)),
-                        border_radius: BorderRadius::all(px(10)),
-                        ..default()
-                    },
-                    BackgroundColor(PANEL_BG),
-                    shell_chrome(BOOK_ACCENT),
-                    crate::tutorial::GuidePanelHost,
-                ))
-                .with_children(|social| {
-                    social
-                        .spawn(Node {
-                            width: percent(100),
-                            align_items: AlignItems::Center,
-                            justify_content: JustifyContent::SpaceBetween,
-                            ..default()
-                        })
-                        .with_children(|header| {
-                            header.spawn(row()).with_children(|title| {
-                                title.spawn(icon_image(icons, BookIcon::Orders, 30.0, BOOK_ACCENT));
-                                title.spawn(heading("CREW DIRECTORY"));
-                                title.spawn(label(
-                                    "RELATIONSHIPS  /  REQUISITIONS",
-                                    10.0,
-                                    TEXT_DIM,
-                                ));
-                            });
-                            header.spawn(button("‹ Back to station", PanelAction::CloseSocial));
-                        });
-
-                    social
-                        .spawn((
-                            Node {
-                                width: percent(100),
-                                flex_wrap: FlexWrap::Wrap,
-                                align_items: AlignItems::Center,
-                                column_gap: px(6),
-                                row_gap: px(5),
-                                padding: UiRect::axes(px(8), px(6)),
-                                border_radius: BorderRadius::all(px(6)),
-                                ..default()
-                            },
-                            BackgroundColor(BOOK_PAPER),
-                        ))
-                        .with_children(|strip| {
-                            fact_chip(
-                                strip,
-                                icons,
-                                BookIcon::All,
-                                residents.len().to_string(),
-                                "Named crew",
-                                "Persistent residents tracked during this save.",
-                                BOOK_ACCENT,
-                            );
-                            fact_chip(
-                                strip,
-                                icons,
-                                BookIcon::Book,
-                                heard_lines.to_string(),
-                                "Lines remembered",
-                                "Only dialogue actually heard in this save appears here.",
-                                GOOD_TEXT,
-                            );
-                            fact_chip(
-                                strip,
-                                icons,
-                                BookIcon::Inputs,
-                                "SHOPS",
-                                "Department requisitions",
-                                "Each department's catalog sits beside its crew records.",
-                                Color::srgb(0.76, 0.68, 0.96),
-                            );
-                            fact_chip(
-                                strip,
-                                icons,
-                                BookIcon::Key,
-                                "TAB / ESC",
-                                "Close directory",
-                                "Return to the exact lab, machine, or manual screen underneath.",
-                                TEXT_DIM,
-                            );
-                        });
-
-                    social
-                        .spawn(Node {
-                            column_gap: px(16),
-                            align_items: AlignItems::Start,
-                            flex_grow: 1.0,
-                            ..default()
-                        })
-                        .with_children(|columns| {
-                            social_department_sidebar(columns, view, shift, icons, conditions);
-                            social_department_page(
-                                columns,
-                                view,
-                                residents,
-                                shift,
-                                icons,
-                                &conditions.selected,
-                                orders,
-                            );
-                        });
-                });
-        });
-}
-
-fn social_department_sidebar(
-    columns: &mut ChildSpawnerCommands,
-    view: &SocialView,
-    shift: &Shift,
-    icons: &BookIconAssets,
-    conditions: &StationStatusSnapshot,
-) {
-    columns
-        .spawn((
-            Node {
-                width: px(154),
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                align_content: AlignContent::FlexStart,
-                column_gap: px(4),
-                row_gap: px(4),
-                padding: UiRect::all(px(3)),
-                flex_shrink: 0.0,
-                border_radius: BorderRadius::all(px(7)),
-                ..default()
-            },
-            BackgroundColor(BOOK_INSET),
-        ))
-        .with_children(|sidebar| {
-            for (index, department) in Department::ALL.into_iter().enumerate() {
-                let mut entity = sidebar.spawn(icon_control(
-                    PanelAction::ShowSocialDepartment(department),
-                    department.label(),
-                    department.blurb(),
-                    145.0,
-                    52.0,
-                ));
-                entity.insert(crate::menu::NavigationTab(0, index));
-                entity.with_children(|control| {
-                    control.spawn(icon_image(
-                        icons,
-                        department_icon(department),
-                        20.0,
-                        if department == view.department {
-                            BOOK_ACCENT
-                        } else {
-                            TEXT_DIM
-                        },
-                    ));
-                    let balance = shift.standing(department);
-                    control.spawn(label(
-                        format!(
-                            "{}  {}  {}",
-                            department.label(),
-                            signed_standing(balance),
-                            standing_label(balance)
-                        ),
-                        11.0,
-                        TEXT,
-                    ));
-                    // The rail doubles as the crew overview: one glance says
-                    // which department needs attention. Only rendered once the
-                    // projection has published, for the same reason the
-                    // department page stays silent until then.
-                    if let Some(public) = conditions
-                        .get(department)
-                        .and_then(|snapshot| snapshot.status)
-                    {
-                        control.spawn(label(
-                            public.condition.label(),
-                            10.0,
-                            condition_color(public.condition),
-                        ));
-                    }
-                });
-                if department == view.department {
-                    entity.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
-                }
-            }
-        });
-}
-
-/// The colour a condition reads at. Deliberately not a gradient: these are five
-/// named states, and a player should be able to tell `Strained` from
-/// `Backlogged` at a glance rather than comparing two similar oranges.
-fn condition_color(condition: crate::utility_ai::DepartmentCondition) -> Color {
-    use crate::utility_ai::DepartmentCondition;
-    match condition {
-        DepartmentCondition::OnSchedule => GOOD_TEXT,
-        DepartmentCondition::Busy => TEXT,
-        DepartmentCondition::Strained => Color::srgb(0.92, 0.78, 0.36),
-        DepartmentCondition::Backlogged => Color::srgb(0.95, 0.60, 0.28),
-        DepartmentCondition::Emergency => ERROR_TEXT,
-    }
-}
-
-/// One line of "what is this department dealing with right now", plus the
-/// intake state if anything has been donated.
-///
-/// Every value here came off a replicated component. Nothing in this function
-/// can reach the job board, the incident ledger, or a utility score — which is
-/// the structural reason the menu cannot leak them.
-fn department_condition_strip(
-    pane: &mut ChildSpawnerCommands,
-    status: &DepartmentStatusSnapshot,
-    icons: &BookIconAssets,
-) {
-    let Some(public) = status.status else {
-        // Nothing published yet. Say nothing rather than claim "on schedule",
-        // which would be a fact the station has not actually asserted.
-        return;
-    };
-    pane.spawn((
-        Node {
-            width: percent(100),
-            flex_wrap: FlexWrap::Wrap,
-            align_items: AlignItems::Center,
-            column_gap: px(6),
-            row_gap: px(5),
-            padding: UiRect::axes(px(8), px(6)),
-            border_radius: BorderRadius::all(px(6)),
-            ..default()
-        },
-        BackgroundColor(BOOK_PAPER),
-    ))
-    .with_children(|strip| {
-        // The reason has to be *on screen*, not in a tooltip. A label with its
-        // evidence hidden behind a hover is exactly the "trust me" status the
-        // plan forbids, so both go in the rendered value.
-        fact_chip(
-            strip,
-            icons,
-            BookIcon::All,
-            format!("{} — {}", public.condition.label(), public.reason.text()),
-            public.condition.label(),
-            "What the department is dealing with, from work you can go and look at.",
-            condition_color(public.condition),
-        );
-        fact_chip(
-            strip,
-            icons,
-            BookIcon::All,
-            format!("{}/{}", public.workers_present, public.workers_total),
-            "On duty",
-            "Crew currently able to work, out of the department's roster.",
-            TEXT,
-        );
-        {
-            use crate::utility_ai::StockLevel;
-            fact_chip(
-                strip,
-                icons,
-                BookIcon::Inputs,
-                format!("Supplies: {}", public.supply.label()),
-                "Chemistry supplies",
-                "What the department has left of what you supply it. It runs down \
-                 as they work, and only your completed orders for its crew refill it. \
-                 Low, they work slower and have more accidents; out, your standing \
-                 and the station's stability start to slip.",
-                match public.supply {
-                    StockLevel::Stocked => GOOD_TEXT,
-                    StockLevel::Low => Color::srgb(0.92, 0.78, 0.36),
-                    StockLevel::Out => ERROR_TEXT,
-                },
-            );
-        }
-        if let Some(aid) = status.aid.as_ref().filter(|aid| aid.state.is_some()) {
-            let state = aid.state.expect("filtered to Some");
-            fact_chip(
-                strip,
-                icons,
-                BookIcon::Inputs,
-                // The claim, never the contents. An unlabelled donation stays
-                // unlabelled here — the menu does not analyse it for you.
-                format!(
-                    "{}: {}",
-                    state.label(),
-                    aid.claimed_label.as_deref().unwrap_or("unlabelled"),
-                ),
-                "Donated batch",
-                "What you donated, and how far the department has got with it. \
-                 The label is what was written on it, not what is in it.",
-                TEXT_DIM,
-            );
-        }
-        // Shown before anything is donated too: "Burns: out" is exactly what
-        // tells a player what to make next.
-        for reading in status.aid.iter().flat_map(|aid| aid.stock.iter()) {
-            use crate::utility_ai::StockLevel;
-            fact_chip(
-                strip,
-                icons,
-                BookIcon::Inputs,
-                format!("{}: {}", reading.injury, reading.level.label()),
-                "Shelf stock",
-                "Doses on the department's shelf for this injury, counted from what \
-                 the labels say. Routine cases are treated from it without asking you; \
-                 severe ones still come to your counter.",
-                match reading.level {
-                    StockLevel::Stocked => GOOD_TEXT,
-                    StockLevel::Low => Color::srgb(0.92, 0.78, 0.36),
-                    StockLevel::Out => ERROR_TEXT,
-                },
-            );
-        }
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn social_department_page(
-    columns: &mut ChildSpawnerCommands,
-    view: &SocialView,
-    residents: &[ResidentSocialSnapshot],
-    shift: &Shift,
-    icons: &BookIconAssets,
-    status: &DepartmentStatusSnapshot,
-    orders: &[DepartmentOrderLine],
-) {
-    columns
-        .spawn((
-            Node {
-                flex_grow: 1.0,
-                flex_direction: FlexDirection::Column,
-                row_gap: px(8),
-                max_height: vh(69),
-                overflow: Overflow::scroll_y(),
-                ..default()
-            },
-            ScrollPosition::default(),
-            ScrollPane,
-        ))
-        .with_children(|pane| {
-            pane.spawn(row()).with_children(|heading_row| {
-                heading_row
-                    .spawn(icon_badge(
-                        view.department.label(),
-                        view.department.blurb(),
-                        36.0,
-                    ))
-                    .with_children(|badge| {
-                        badge.spawn(icon_image(
-                            icons,
-                            department_icon(view.department),
-                            23.0,
-                            BOOK_ACCENT,
-                        ));
-                    });
-                let balance = shift.standing(view.department);
-                heading_row.spawn(label(
-                    format!(
-                        "{}  {}  {}",
-                        view.department.label(),
-                        signed_standing(balance),
-                        standing_label(balance)
-                    ),
-                    20.0,
-                    TEXT,
-                ));
-                heading_row.spawn(label(
-                    "Department goodwill",
-                    12.0,
-                    TEXT_DIM,
-                ));
-            });
-            pane.spawn(label(view.department.blurb(), 14.0, TEXT_DIM));
-            department_condition_strip(pane, status, icons);
-
-            pane.spawn(wrap_row()).with_children(|cards| {
-                for resident in residents.iter().filter(|resident| {
-                    resident_department(&resident.name) == Some(view.department)
-                }) {
-                    let selected = view.resident.as_deref() == Some(resident.name.as_str());
-                    let mut entity = cards.spawn(icon_control(
-                        PanelAction::SelectSocialResident(resident.name.clone()),
-                        resident.name.clone(),
-                        "Open this crew member's relationship record and remembered dialogue.",
-                        180.0,
-                        64.0,
-                    ));
-                    entity.with_children(|card| {
-                        card.spawn(label(resident.name.clone(), 14.0, TEXT));
-                        card.spawn(label(
-                            relationship_label(resident.relationship.tier),
-                            11.0,
-                            relationship_color(resident.relationship.tier),
-                        ));
-                    });
-                    if selected {
-                        entity.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
-                    }
-                }
-            });
-
-            if let Some(selected) = view
-                .resident
-                .as_deref()
-                .and_then(|name| residents.iter().find(|resident| resident.name == name))
-                .filter(|resident| resident_department(&resident.name) == Some(view.department))
-            {
-                draw_resident_record(pane, selected);
-            } else {
-                pane.spawn((section(), BackgroundColor(BOOK_INSET)))
-                    .with_children(|card| {
-                        card.spawn(label("SELECT A CREW MEMBER", 13.0, BOOK_ACCENT));
-                        card.spawn(label(
-                            "Choose a resident above to review your relationship and the dialogue heard in this save.",
-                            13.0,
-                            TEXT_DIM,
-                        ));
-                    });
-            }
-
-            pane.spawn(label(
-                "Buy from this department at the standing board in the lab.",
-                12.0,
-                TEXT_DIM,
-            ));
-
-            pane.spawn(label(format!("ORDERS  /  {}", orders.len()), 13.0, BOOK_ACCENT));
-            if orders.is_empty() {
-                pane.spawn(label("No orders from this department.", 13.0, TEXT_DIM));
-            }
-            for order in orders {
-                draw_department_order(pane, order);
-            }
-        });
-}
-
 fn draw_department_order(pane: &mut ChildSpawnerCommands, order: &DepartmentOrderLine) {
     let accent = match order.stage {
         OrderStage::Active => BOOK_ACCENT,
@@ -3417,7 +2976,13 @@ fn draw_department_order(pane: &mut ChildSpawnerCommands, order: &DepartmentOrde
         BorderColor::all(accent),
     ))
     .with_children(|card| {
-        card.spawn(row()).with_children(|header| {
+        card.spawn(Node {
+            align_items: AlignItems::Center,
+            column_gap: px(10),
+            flex_wrap: FlexWrap::Wrap,
+            ..default()
+        })
+        .with_children(|header| {
             header.spawn(label(order.name.clone(), 15.0, TEXT));
             header.spawn(label(order.stage.label(), 11.0, accent));
         });
@@ -3513,24 +3078,35 @@ fn draw_resident_record(panel: &mut ChildSpawnerCommands, resident: &ResidentSoc
             BorderColor::all(relationship_color(resident.relationship.tier)),
         ))
         .with_children(|record| {
-            record.spawn(row()).with_children(|header| {
-                header.spawn(label(resident.name.clone(), 18.0, TEXT));
-                header.spawn(label(
-                    relationship_label(resident.relationship.tier).to_uppercase(),
-                    11.0,
-                    relationship_color(resident.relationship.tier),
+            record
+                .spawn(Node {
+                    align_items: AlignItems::Center,
+                    column_gap: px(10),
+                    flex_wrap: FlexWrap::Wrap,
+                    ..default()
+                })
+                .with_children(|header| {
+                    header.spawn(label(resident.name.clone(), 18.0, TEXT));
+                    if resident.relationship_tracked {
+                        header.spawn(label(
+                            relationship_label(resident.relationship.tier).to_uppercase(),
+                            11.0,
+                            relationship_color(resident.relationship.tier),
+                        ));
+                    }
+                });
+            if resident.relationship_tracked {
+                record.spawn(label(
+                    personal_history_label(resident.relationship.personal_history),
+                    12.0,
+                    TEXT_DIM,
                 ));
-            });
-            record.spawn(label(
-                personal_history_label(resident.relationship.personal_history),
-                12.0,
-                TEXT_DIM,
-            ));
-            record.spawn(label(
-                outcome_label(resident.relationship.last_outcome),
-                12.0,
-                TEXT_DIM,
-            ));
+                record.spawn(label(
+                    outcome_label(resident.relationship.last_outcome),
+                    12.0,
+                    TEXT_DIM,
+                ));
+            }
             // A live approach, if this person has made one. Deliberately not
             // labelled "illicit": the panel states the terms the player was
             // given and lets them judge, rather than tagging the character as
@@ -13484,21 +13060,16 @@ fn handle_panel_clicks(
             }
             PanelAction::ShowSocialDepartment(department) => {
                 social_view.department = *department;
-                if social_view
-                    .resident
-                    .as_deref()
-                    .and_then(resident_department)
-                    != Some(*department)
-                {
-                    social_view.resident = None;
-                }
+                social_view.resident = None;
                 continue;
             }
             PanelAction::SelectSocialResident(resident) => {
-                if let Some(department) = resident_department(resident) {
-                    social_view.department = department;
-                    social_view.resident = Some(resident.clone());
-                }
+                social_view.resident =
+                    (social_view.resident.as_ref() != Some(resident)).then(|| resident.clone());
+                continue;
+            }
+            PanelAction::CloseSocialResident => {
+                social_view.resident = None;
                 continue;
             }
             PanelAction::AnswerApproach(requester, response) => {
@@ -13512,6 +13083,7 @@ fn handle_panel_clicks(
                 continue;
             }
             PanelAction::CloseSocial => {
+                social_view.resident = None;
                 *mode = mode.toggled_social();
                 return;
             }
@@ -13729,6 +13301,7 @@ fn handle_panel_clicks(
             | PanelAction::ShowSocialDepartment(_)
             | PanelAction::ShowShopTab(_)
             | PanelAction::SelectSocialResident(_)
+            | PanelAction::CloseSocialResident
             | PanelAction::CloseSocial
             // Handled above, where it writes its request and `continue`s.
             | PanelAction::AnswerApproach(_, _)
@@ -13897,6 +13470,9 @@ mod tests {
             .into_iter()
             .map(|name| ResidentSocialSnapshot {
                 name: name.into(),
+                department: resident_department(name).unwrap(),
+                relationship_tracked: true,
+                status: None,
                 relationship: PublicRelationship::default(),
                 history: ConversationHistory::default(),
                 approach: None,
@@ -13978,12 +13554,11 @@ mod tests {
         }
         assert!(visible.contains("Dr. Vance"));
         assert!(visible.contains("Nurse Okonkwo"));
-        assert!(
-            visible.contains("at the standing board"),
-            "the shop moved to the board"
-        );
-        assert!(visible.contains("Medical  0  Unproven"));
-        assert!(visible.contains("ORDERS  /  3"));
+        assert!(visible.contains("DEPARTMENT REPUTATION"));
+        assert!(visible.contains("Unproven"));
+        assert!(visible.contains("MATERIAL RESERVES"));
+        assert!(visible.contains("ACTIVE JOBS"));
+        assert!(visible.contains("ACTIVE ORDERS"));
         assert!(visible.contains("10u Kelotane"));
         assert!(visible.contains("WAITING AT THE WINDOW"));
         assert!(visible.contains("ON THE WAY"));
@@ -14024,6 +13599,7 @@ mod tests {
                 workers_present: 2,
                 workers_total: 3,
                 supply: crate::utility_ai::StockLevel::Stocked,
+                supply_percent: Some(84),
             }),
             aid: None,
         })
@@ -14043,10 +13619,9 @@ mod tests {
             ConditionReason::QueuedWork { count: 4 },
         )));
         assert!(swamped.contains("Backlogged"));
-        assert!(
-            swamped.contains("4 jobs waiting"),
-            "the label needs its inspectable reason beside it: {swamped}",
-        );
+        assert!(!swamped.contains("jobs waiting"));
+        assert!(!swamped.contains("jobs underway"));
+        assert!(!swamped.contains("on duty"));
         assert!(!swamped.contains("On schedule"));
     }
 
@@ -14072,13 +13647,14 @@ mod tests {
     }
 
     #[test]
-    fn the_crew_menu_shows_headcount_but_never_a_utility_score() {
+    fn the_crew_menu_shows_its_roster_without_repeating_workload_or_private_scores() {
         use crate::utility_ai::{ConditionReason, DepartmentCondition};
         let visible = crew_menu_text(Some(department_status(
             DepartmentCondition::Strained,
             ConditionReason::AllWorkersEngaged { count: 3 },
         )));
-        assert!(visible.contains("2/3"), "on-duty headcount: {visible}");
+        assert!(visible.contains("DEPARTMENT CREW"));
+        assert!(!visible.contains("on duty"));
         for leak in ["SCORE", "UTILITY", "URGENCY", "RESERVATION", "TICKET"] {
             assert!(
                 !visible.to_uppercase().contains(leak),
@@ -14109,6 +13685,7 @@ mod tests {
                 workers_present: 2,
                 workers_total: 3,
                 supply: crate::utility_ai::StockLevel::Stocked,
+                supply_percent: Some(84),
             }),
             aid: Some(crate::utility_ai::PublicAidStatus {
                 department: Department::Medical,
@@ -14135,6 +13712,7 @@ mod tests {
                 workers_present: 4,
                 workers_total: 4,
                 supply: crate::utility_ai::StockLevel::Stocked,
+                supply_percent: Some(84),
             }),
             aid: Some(crate::utility_ai::PublicAidStatus {
                 department: Department::Medical,
@@ -14143,10 +13721,12 @@ mod tests {
                 stock: vec![
                     StockReading {
                         injury: "Burns".into(),
+                        doses: 3,
                         level: StockLevel::Stocked,
                     },
                     StockReading {
                         injury: "Poison".into(),
+                        doses: 0,
                         level: StockLevel::Out,
                     },
                 ],
@@ -14268,7 +13848,10 @@ mod tests {
         );
         app.world_mut().resource_mut::<SocialView>().resident =
             Some(crate::social::RESIDENT_NAMES[0].into());
-        assert_eq!(visible_order_department(app.world()), None);
+        assert_eq!(
+            visible_order_department(app.world()),
+            Some(Department::Cargo)
+        );
     }
 
     #[test]
@@ -14314,6 +13897,77 @@ mod tests {
         let messages = app.world().resource::<Messages<CallItAShift>>();
         let mut cursor = messages.get_cursor();
         assert_eq!(cursor.read(messages).count(), 0);
+    }
+
+    #[test]
+    fn directory_support_names_toggle_the_personnel_bubble() {
+        let mut app = panel_click_app();
+        app.world_mut().spawn((
+            LocalPlayer,
+            InteractionMode::Social {
+                machine: None,
+                return_to_book: false,
+            },
+        ));
+        let button = app
+            .world_mut()
+            .spawn((
+                Interaction::Pressed,
+                PanelAction::SelectSocialResident("Orderly Imani".into()),
+            ))
+            .id();
+        app.update();
+        assert_eq!(
+            app.world().resource::<SocialView>().resident.as_deref(),
+            Some("Orderly Imani")
+        );
+        app.world_mut().entity_mut(button).insert(Interaction::None);
+        app.update();
+        app.world_mut()
+            .entity_mut(button)
+            .insert(Interaction::Pressed);
+        app.update();
+        assert!(app.world().resource::<SocialView>().resident.is_none());
+    }
+
+    #[test]
+    fn directory_escape_dismisses_the_bubble_before_leaving_the_department() {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<crate::settings::Settings>()
+            .init_resource::<crate::settings::Paused>()
+            .init_resource::<crate::settings::PauseScreen>()
+            .init_resource::<crate::settings::Rebinding>()
+            .init_resource::<crate::interaction::CursorReleased>()
+            .init_resource::<SocialView>()
+            .add_message::<LeaveMachineRequested>()
+            .add_systems(Update, crate::interaction::panel_input);
+        app.world_mut()
+            .spawn(bevy::window::CursorOptions::default());
+        let social = InteractionMode::Social {
+            machine: None,
+            return_to_book: false,
+        };
+        let player = app.world_mut().spawn((LocalPlayer, social)).id();
+        app.world_mut().resource_mut::<SocialView>().resident = Some("Orderly Imani".into());
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        assert!(app.world().resource::<SocialView>().resident.is_none());
+        assert_eq!(*app.world().get::<InteractionMode>(player).unwrap(), social);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .reset(KeyCode::Escape);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Escape);
+        app.update();
+        assert_eq!(
+            *app.world().get::<InteractionMode>(player).unwrap(),
+            InteractionMode::Roaming
+        );
     }
 
     #[test]

@@ -1722,6 +1722,7 @@ pub(super) fn shelf_readiness(
             super::aid::StockReading {
                 injury: (*name).to_string(),
                 level: super::aid::StockLevel::from_doses(doses),
+                doses,
             }
         })
         .collect()
@@ -5004,8 +5005,15 @@ mod tests {
     #[test]
     fn a_used_up_bottle_drops_readiness_to_out() {
         use super::super::aid::StockLevel;
+        let doses = |app: &App| {
+            shelf_readiness(
+                app.world().resource::<super::super::aid::AidIntakes>(),
+                app.world().resource::<crate::chem_data::ChemDb>(),
+            )[1].doses
+        };
         let mut app = stock_app();
         shelve(&mut app, Some("Bicaridine"), "bicaridine", 6);
+        assert_eq!(doses(&app), 2);
         assert_eq!(
             readiness(&app)[1].1,
             StockLevel::Stocked,
@@ -5025,12 +5033,14 @@ mod tests {
             .take_dose(bottle, dose)
             .unwrap();
         assert_eq!(readiness(&app)[1].1, StockLevel::Low);
+        assert_eq!(doses(&app), 1);
 
         app.world_mut()
             .resource_mut::<super::super::aid::AidIntakes>()
             .take_dose(bottle, dose)
             .unwrap();
         assert_eq!(readiness(&app)[1].1, StockLevel::Out);
+        assert_eq!(doses(&app), 0);
     }
 
     /// You stock Medical while a case is already waiting on the counter.

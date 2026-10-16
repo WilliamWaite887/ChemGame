@@ -997,6 +997,7 @@ mod tests {
                 accepted,
                 claimed_label: String::new(),
                 request: format!("{REQUEST}{ID}"),
+                report: None,
             });
             app.update();
         };

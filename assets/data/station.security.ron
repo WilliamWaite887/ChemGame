@@ -23,4 +23,20 @@
     confiscation_line: "Chemistry, that's a controlled substance. It's being logged, and it's not coming back.",
     forged_line: "Chemistry, this bottle doesn't hold what the label says it holds. We're taking all of it.",
     clean_line: "Security swept Chemistry. Nothing out of place. Sorry for the trouble.",
+
+    // What a patrol sometimes turns up and brings to the lab to identify
+    // (`utility_ai::security_asks`). The patrol and the counter visit are
+    // real; these bottles are planted. Some are what Security fears, most are
+    // not, and the officer never knows which until the report comes back.
+    finds: [
+        (what: "a baggie of white powder taped under a bunk", parts: [("sugar", 8), ("space_drugs", 2)]),
+        (what: "a jar of white powder in the vending machine tray", parts: [("sugar", 10)]),
+        (what: "an unlabelled vial in a lost-and-found jacket", parts: [("morphine", 5), ("water", 5)]),
+        (what: "a tub of 'gym vitamins' in a locker", parts: [("methamphetamine", 4), ("sugar", 6)]),
+        (what: "a hip flask wedged in a maintenance duct", parts: [("hooch", 10)]),
+        (what: "a spray bottle with the label scratched off", parts: [("space_cleaner", 10)]),
+        (what: "a jar of green sludge behind a vent grille", parts: [("maintenance_sludge", 6), ("water", 4)]),
+        (what: "a thermos that smells very wrong", parts: [("coffee", 9), ("kronkaine", 1)]),
+        (what: "a bottle of something slippery on the stairwell", parts: [("space_lube", 10)]),
+    ],
 )

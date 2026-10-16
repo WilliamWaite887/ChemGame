@@ -554,6 +554,9 @@ impl StockLevel {
 pub struct StockReading {
     pub injury: String,
     pub level: StockLevel,
+    /// Draws available according to the bottle labels, not their chemistry.
+    #[serde(default)]
+    pub doses: u32,
 }
 
 /// Seconds a labelled bottle sits in the shared locker before Medical takes it
