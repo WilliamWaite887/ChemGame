@@ -119,6 +119,9 @@ pub struct AidBatch {
     /// Set once, when an outcome is observed and paid out. Guards against a
     /// second payout from a repeated or replayed observation.
     pub consequences_applied: bool,
+    /// Validated at intake. Proportional dose draws preserve measured purity.
+    pub verified: Option<crate::analysis_reports::AnalysisReport>,
+    pub contributor_account: Option<crate::net::AccountId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -150,6 +153,7 @@ pub struct AidIntakes {
     /// The batch currently sitting in each department's intake, if any.
     occupied: std::collections::HashMap<JobDomain, AidBatchId>,
     next_id: u64,
+    feedback: std::collections::HashMap<JobDomain, String>,
 }
 
 impl AidIntakes {
@@ -170,6 +174,7 @@ impl AidIntakes {
         if self.occupied.contains_key(&domain) {
             return Err(AidError::IntakeOccupied);
         }
+        self.feedback.remove(&domain);
         self.next_id += 1;
         let id = AidBatchId(self.next_id);
         self.batches.insert(
@@ -181,10 +186,40 @@ impl AidIntakes {
                 state: AidState::AwaitingAssessment,
                 refusal: None,
                 consequences_applied: false,
+                verified: None,
+                contributor_account: None,
             },
         );
         self.occupied.insert(domain, id);
         Ok(id)
+    }
+
+    pub fn note_evidence(
+        &mut self,
+        id: AidBatchId,
+        report: Option<&crate::analysis_reports::AnalysisReport>,
+        account: Option<crate::net::AccountId>,
+        db: &crate::chem_data::ChemDb,
+    ) {
+        if let Some(batch) = self.batches.get_mut(&id) {
+            batch.verified = report
+                .filter(|r| {
+                    r.matches(&batch.contents, db) || r.certifies_remaining(&batch.contents, db)
+                })
+                .cloned();
+            batch.contributor_account = account;
+        }
+    }
+
+    /// Stock orders paid at the counter cannot also pay the donation reward.
+    pub fn mark_ordered(&mut self, id: AidBatchId) {
+        if let Some(batch) = self.batches.get_mut(&id) {
+            batch.consequences_applied = true;
+        }
+    }
+
+    pub fn feedback(&mut self, domain: JobDomain, message: &str) {
+        self.feedback.insert(domain, message.to_string());
     }
 
     pub fn get(&self, id: AidBatchId) -> Option<&AidBatch> {
@@ -317,24 +352,29 @@ impl AidIntakes {
     /// Waits for `consequences_applied` so the payout — which reads the
     /// `Accepted` state — is never skipped by shelving in the same frame.
     pub fn shelve_settled(&mut self) -> usize {
-        let settled: Vec<JobDomain> = self
-            .occupied
-            .iter()
-            .filter(|(_, id)| {
-                self.batches.get(id).is_some_and(|batch| {
-                    batch.state == AidState::Accepted && batch.consequences_applied
-                })
-            })
-            .map(|(domain, _)| *domain)
+        let settled: Vec<_> = self
+            .batches
+            .values()
+            .filter(|batch| batch.state == AidState::Accepted && batch.consequences_applied)
+            .map(|batch| (batch.id, batch.provenance.domain))
             .collect();
-        for domain in &settled {
-            let id = self.occupied[domain];
+        for (id, domain) in &settled {
             self.batches
-                .get_mut(&id)
-                .expect("an occupied slot names a live batch")
+                .get_mut(id)
+                .expect("settled batch exists")
                 .state = AidState::Stored;
-            self.occupied.remove(domain);
+            if self.occupied.get(domain) == Some(id) {
+                self.occupied.remove(domain);
+            }
         }
+        // A confiscated Medical bottle is retained as evidence, rather than
+        // occupying the sole working intake for the rest of the career.
+        self.occupied.retain(|domain, id| {
+            !(*domain == JobDomain::Medical
+                && self.batches.get(id).is_some_and(|batch| {
+                    batch.state == AidState::Quarantined && batch.consequences_applied
+                }))
+        });
         settled.len()
     }
 
@@ -425,6 +465,10 @@ pub struct AidRecord {
     /// reload would re-pay every settled donation still on the counter.
     #[serde(default)]
     pub consequences_applied: bool,
+    #[serde(default)]
+    pub verified: Option<crate::analysis_reports::AnalysisReport>,
+    #[serde(default)]
+    pub contributor_account: Option<crate::net::AccountId>,
 }
 
 impl AidIntakes {
@@ -447,6 +491,8 @@ impl AidIntakes {
                 refusal: batch.refusal,
                 offered_at: batch.provenance.offered_at,
                 consequences_applied: batch.consequences_applied,
+                verified: batch.verified.clone(),
+                contributor_account: batch.contributor_account,
             })
             .collect();
         // `HashMap` iteration order is unspecified, and a save file that
@@ -472,7 +518,10 @@ impl AidIntakes {
             // Shelved stock is not on the counter, so any number of batches
             // can come back. Only something still at the intake competes for
             // the one physical slot.
-            let on_shelf = record.state == AidState::Stored;
+            let on_shelf = record.state == AidState::Stored
+                || (record.domain == JobDomain::Medical
+                    && record.state == AidState::Quarantined
+                    && record.consequences_applied);
             if !on_shelf && self.occupied.contains_key(&record.domain) {
                 continue;
             }
@@ -492,6 +541,8 @@ impl AidIntakes {
                     state: record.state,
                     refusal: record.refusal,
                     consequences_applied: record.consequences_applied,
+                    verified: record.verified.clone(),
+                    contributor_account: record.contributor_account,
                 },
             );
             if !on_shelf {
@@ -519,6 +570,8 @@ pub struct PublicAidStatus {
     /// contents, or the menu would tell a client which bottle is really water.
     #[serde(default)]
     pub stock: Vec<StockReading>,
+    #[serde(default)]
+    pub notice: Option<String>,
 }
 
 /// How many doses a shelf holds for one kind of injury, as staff would count
@@ -557,95 +610,18 @@ pub struct StockReading {
     /// Draws available according to the bottle labels, not their chemistry.
     #[serde(default)]
     pub doses: u32,
+    #[serde(default)]
+    pub remaining: chem_sim::Units,
+    #[serde(default)]
+    pub partial: chem_sim::Units,
+    #[serde(default)]
+    pub incoming: chem_sim::Units,
+    #[serde(default)]
+    pub shared: bool,
 }
 
-/// Seconds a labelled bottle sits in the shared locker before Medical takes it
-/// for the shelf: long enough to take back one put in by mistake.
-const LOCKER_STOCK_GRACE_SECONDS: f32 = 30.0;
-
-/// The map id of the locker in Shared Storage, between Chemistry and Medical.
+/// Shared Storage remains ordinary storage; Medical contributions are explicit.
 pub(crate) const SHARED_LOCKER_ID: &str = "locker.shared";
-
-/// Medical collects labelled bottles left in the shared locker for its shelf.
-///
-/// This is how a player stocks Medical: put a labelled bottle in the locker in
-/// Shared Storage. It goes through the same intake as any donation — assessed
-/// by a medic, then shelved — so nothing here decides whether the bottle is
-/// any good. Medical's delivery hatch is for orders only.
-///
-/// Three rules, each deliberate:
-/// - **Labelled only.** Staff never dose from a bottle they cannot name, so an
-///   unlabelled one would sit on the shelf unused. It stays in the locker.
-/// - **Anonymous.** The locker is a drop box, so the donation names no
-///   contributor, and no witness memory is raised: a medic emptying a shared
-///   locker is not suspicious handling.
-/// - **One at a time.** The intake is a single slot. A second bottle waits in
-///   the locker until the first has been assessed and shelved.
-///
-/// Careers only: training seals the department, and a bottle left in the
-/// locker during a lesson must not become the career's stock.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn collect_locker_donations(
-    mut commands: Commands,
-    time: Res<Time>,
-    mut waited: Local<std::collections::HashMap<Entity, f32>>,
-    mut intakes: ResMut<AidIntakes>,
-    db: Option<Res<crate::chem_data::ChemDb>>,
-    lockers: Query<(Entity, &crate::lab::MachineSpotId)>,
-    stored: Query<(Entity, &crate::containers::Stored)>,
-    containers: Query<&crate::containers::Container>,
-    labels: Query<&crate::labels::Label>,
-) {
-    let shared: Vec<Entity> = lockers
-        .iter()
-        .filter(|(_, id)| id.0 == SHARED_LOCKER_ID)
-        .map(|(locker, _)| locker)
-        .collect();
-    let in_locker: Vec<Entity> = stored
-        .iter()
-        .filter(|(_, inside)| shared.contains(&inside.0))
-        .map(|(item, _)| item)
-        .collect();
-    // A bottle taken out of the locker starts its grace over if it comes back.
-    waited.retain(|bottle, _| in_locker.contains(bottle));
-
-    let now = time.elapsed_secs();
-    for bottle in in_locker {
-        let Ok(label) = labels.get(bottle) else {
-            continue;
-        };
-        let Ok(container) = containers.get(bottle) else {
-            continue;
-        };
-        // A batch still reacting is not finished.
-        if db
-            .as_deref()
-            .is_some_and(|db| chem_sim::is_reacting(&container.solution, &db.reactions))
-        {
-            continue;
-        }
-        let sat = waited.entry(bottle).or_default();
-        *sat += time.delta_secs();
-        if *sat < LOCKER_STOCK_GRACE_SECONDS {
-            continue;
-        }
-        let provenance = AidProvenance {
-            contributor: Entity::PLACEHOLDER,
-            claimed_label: Some(label.0.clone()),
-            offered_at: now,
-            domain: JobDomain::Medical,
-        };
-        // Refused while the intake is still busy with the last bottle; this
-        // one simply waits in the locker and is tried again next frame.
-        if intakes
-            .offer(JobDomain::Medical, provenance, container.solution.clone())
-            .is_ok()
-        {
-            commands.entity(bottle).despawn();
-            waited.remove(&bottle);
-        }
-    }
-}
 
 /// The authored intake spot for one department, by [`super::jobs::UtilitySpots`] id.
 ///
@@ -697,6 +673,30 @@ pub struct AidOffered {
 /// the held check they donate a container they are not carrying, and without
 /// despawning the container they keep it.
 #[allow(clippy::too_many_arguments)]
+#[derive(bevy::ecs::system::SystemParam)]
+struct AidOfferContext<'w, 's> {
+    db: Option<Res<'w, crate::chem_data::ChemDb>>,
+    evidence: Query<
+        'w,
+        's,
+        (
+            &'static crate::analysis_reports::ClippedReport,
+            &'static crate::analysis_reports::SampleId,
+        ),
+    >,
+    accounts: Query<'w, 's, &'static crate::player::PlayerAccount>,
+    machines: Query<'w, 's, (&'static crate::machines::Machine, &'static Transform)>,
+    session: Option<Res<'w, crate::session::SessionKind>>,
+    physical: Query<
+        'w,
+        's,
+        (
+            &'static crate::body::Body,
+            Option<&'static crate::body::Bloodstream>,
+        ),
+    >,
+}
+
 fn handle_aid_offers(
     mut commands: Commands,
     mut requests: MessageReader<FromClient<OfferAidRequested>>,
@@ -710,12 +710,32 @@ fn handle_aid_offers(
     inventory: Query<(Entity, &crate::containers::InventorySlot)>,
     containers: Query<&crate::containers::Container>,
     labels: Query<&crate::labels::Label>,
+    context: AidOfferContext,
 ) {
+    let AidOfferContext {
+        db,
+        evidence,
+        accounts,
+        machines,
+        session,
+        physical,
+    } = context;
     for request in requests.read() {
         let Some(player) = crate::machines::chemist_entity(&chemists, request.client_id) else {
             continue;
         };
         let domain = JobDomain::from_department(request.department);
+        if domain == JobDomain::Medical
+            && session.as_deref() == Some(&crate::session::SessionKind::Training)
+        {
+            continue;
+        }
+        if physical.get(player).is_ok_and(|(body, blood)| {
+            body.0.collapsed || blood.is_some_and(|blood| blood.0.incapacitated())
+        }) {
+            continue;
+        }
+
         // A department with no authored intake in the map cannot take aid.
         let Some(spot) = spots.get(intake_spot(domain)) else {
             continue;
@@ -723,11 +743,33 @@ fn handle_aid_offers(
         let Ok(at) = positions.get(player).map(|at| at.translation) else {
             continue;
         };
-        if !crate::interaction::authority_target_in_reach(at, spot.at, crate::interaction::REACH) {
+        // A staff work spot can be beside the cabinet. Players interact with
+        // the cabinet itself, so use its physical position for their reach.
+        let handoff_at = if domain == JobDomain::Medical {
+            machines
+                .iter()
+                .filter(|(machine, _)| {
+                    machine.kind == crate::machines::MachineKind::MedicalSupplyIntake
+                })
+                .min_by(|(_, left), (_, right)| {
+                    left.translation
+                        .distance_squared(spot.at)
+                        .total_cmp(&right.translation.distance_squared(spot.at))
+                })
+                .map_or(spot.at, |(_, transform)| transform.translation)
+        } else {
+            spot.at
+        };
+        if !crate::interaction::authority_target_in_reach(at, handoff_at, crate::interaction::REACH)
+        {
+            if domain == JobDomain::Medical {
+                intakes.feedback(domain, "Move closer to the Medical supply intake.");
+            }
             continue;
         }
         let Some(container) = crate::containers::active_hand_item(player, &active, &inventory)
         else {
+            intakes.feedback(domain, "Hold labelled medicine to donate it.");
             continue;
         };
         let Ok(contents) = containers
@@ -737,6 +779,28 @@ fn handle_aid_offers(
             continue;
         };
 
+        if domain == JobDomain::Medical {
+            let claim = labels.get(container).ok().map(|label| label.0.as_str());
+            if claim.is_none() {
+                intakes.feedback(domain, "Label the medicine before donating it.");
+                continue;
+            }
+            if let Some(db) = db.as_deref() {
+                if chem_sim::is_reacting(&contents, &db.reactions) {
+                    intakes.feedback(domain, "Wait for the batch to finish reacting.");
+                    continue;
+                }
+                if !super::medical_stock::CLASSES.iter().any(|(_, kind, ..)| {
+                    super::medical::label_treats(db, claim.unwrap_or_default(), *kind)
+                }) {
+                    intakes.feedback(
+                        domain,
+                        "This label does not name a treatment Medical can stock.",
+                    );
+                    continue;
+                }
+            }
+        }
         let provenance = AidProvenance {
             contributor: player,
             // The claim is whatever they wrote on it, including nothing. An
@@ -745,8 +809,29 @@ fn handle_aid_offers(
             offered_at: time.elapsed_secs(),
             domain,
         };
-        if intakes.offer(domain, provenance, contents).is_err() {
-            continue;
+        let id = match intakes.offer(domain, provenance, contents) {
+            Ok(id) => id,
+            Err(AidError::IntakeOccupied) => {
+                intakes.feedback(domain, "Staff are assessing the previous batch. Keep this medicine and try again shortly.");
+                continue;
+            }
+            Err(_) => {
+                intakes.feedback(domain, "The container has no medicine to donate.");
+                continue;
+            }
+        };
+        if let Some(db) = db.as_deref() {
+            let report = evidence
+                .get(container)
+                .ok()
+                .filter(|(report, sample)| report.0.sample == sample.0)
+                .map(|(report, _)| &report.0);
+            intakes.note_evidence(
+                id,
+                report,
+                accounts.get(player).ok().map(|account| account.0),
+                db,
+            );
         }
 
         // The container leaves the hand exactly once. Despawning rather than
@@ -1094,14 +1179,30 @@ fn reset_aid(mut intakes: ResMut<AidIntakes>) {
 fn publish_aid_status(
     intakes: Res<AidIntakes>,
     db: Option<Res<crate::chem_data::ChemDb>>,
+    incoming: Option<Res<super::medical_stock::MedicalIncoming>>,
+    mut radio: Option<ResMut<crate::radio::RadioLog>>,
     mut rows: Query<(&super::public::DepartmentStatusRow, &mut PublicAidStatus)>,
 ) {
     for (row, mut status) in &mut rows {
         let domain = JobDomain::from_department(row.0);
-        let stock = match (domain, db.as_deref()) {
+        let mut stock = match (domain, db.as_deref()) {
             (JobDomain::Medical, Some(db)) => super::medical::shelf_readiness(&intakes, db),
             _ => Vec::new(),
         };
+        if let Some(incoming) = incoming.as_deref() {
+            for reading in &mut stock {
+                if let Some((need, ..)) = super::medical_stock::CLASSES
+                    .iter()
+                    .find(|entry| entry.2 == reading.injury)
+                {
+                    reading.incoming = incoming
+                        .0
+                        .get(need)
+                        .copied()
+                        .unwrap_or(chem_sim::Units::ZERO);
+                }
+            }
+        }
         // The intake empties the moment an accepted batch is shelved, so fall
         // back to the newest batch. Otherwise a donation's "Stored" outcome
         // would vanish from the menu the frame it happened.
@@ -1111,8 +1212,26 @@ fn publish_aid_status(
             state: batch.map(|batch| batch.state),
             claimed_label: batch.and_then(|batch| batch.provenance.claimed_label.clone()),
             stock,
+            notice: intakes.feedback.get(&domain).cloned(),
         };
         if *status != next {
+            if domain == JobDomain::Medical && status.state != next.state {
+                if let (Some(state), Some(radio)) = (next.state, radio.as_deref_mut()) {
+                    radio.push(
+                        crate::radio::RadioEntry::new(
+                            crate::radio::RadioChannel::Medical,
+                            format!(
+                                "{}: {}.",
+                                state.label(),
+                                next.claimed_label
+                                    .as_deref()
+                                    .unwrap_or("unlabelled medicine")
+                            ),
+                        )
+                        .speaker("Medical Desk".to_string()),
+                    );
+                }
+            }
             *status = next;
         }
     }
@@ -1134,7 +1253,6 @@ pub(super) fn register(app: &mut App) {
         .add_systems(
             Update,
             (
-                collect_locker_donations.run_if(crate::session::career_session),
                 handle_aid_offers,
                 witness_aid_offers,
                 apply_assessment_results,
@@ -1673,25 +1791,26 @@ mod tests {
     }
 
     #[test]
-    fn an_unmarked_donation_to_a_calm_department_is_refused_end_to_end() {
-        // Same chain, opposite verdict, driven only by what the department
-        // could see: no label, no standing, no pressure.
+    fn an_unmarked_medical_donation_is_refused_before_assessment() {
         let mut app = end_to_end_app();
-        spawn_player(&mut app, SPOT);
-        let worker = app.world_mut().spawn_empty().id();
+        let (_, container) = spawn_player(&mut app, SPOT);
+        app.world_mut()
+            .entity_mut(container)
+            .remove::<crate::labels::Label>();
         request_offer(&mut app);
-        worker_finishes_assessment(&mut app, worker);
-
         let intakes = app.world().resource::<AidIntakes>();
-        let batch = intakes.in_intake(JobDomain::Medical).unwrap();
-        assert_eq!(batch.state, AidState::Rejected);
-        assert_eq!(batch.refusal, Some(AidRefusal::Untrusted));
-        assert_eq!(
-            app.world()
-                .resource::<crate::orders::Shift>()
-                .standing(crate::orders::Department::Medical),
-            REJECTED_STANDING,
-        );
+        assert!(intakes.is_empty());
+        assert!(intakes
+            .feedback
+            .get(&JobDomain::Medical)
+            .unwrap()
+            .contains("Label"));
+        assert!(app
+            .world()
+            .resource::<super::super::jobs::JobBoard>()
+            .is_empty());
+        assert!(app.world().get_entity(container).is_ok());
+        assert_eq!(medical_standing(&app), 0);
     }
 
     #[test]
@@ -1772,6 +1891,7 @@ mod tests {
             .add(chem_sim::ReagentId(1), chem_sim::Units::whole(5));
         app.world_mut().spawn((
             container,
+            crate::labels::Label("saline".into()),
             crate::containers::HeldBy(player),
             crate::containers::InventorySlot {
                 owner: player,
@@ -1973,11 +2093,7 @@ mod tests {
         let mut app = App::new();
         app.init_resource::<Time>()
             .init_resource::<AidIntakes>()
-            .insert_resource(session)
-            .add_systems(
-                Update,
-                collect_locker_donations.run_if(crate::session::career_session),
-            );
+            .insert_resource(session);
         app
     }
 
@@ -2019,7 +2135,7 @@ mod tests {
     /// Falsified by dropping the grace check: the first assert fails because
     /// the bottle is gone after five seconds.
     #[test]
-    fn a_labelled_bottle_left_in_the_shared_locker_goes_to_the_shelf_intake() {
+    fn labelled_bottles_in_shared_storage_are_not_automatically_donated() {
         let mut app = locker_app(crate::session::SessionKind::Career);
         let bottle = bottle_in_locker(&mut app, SHARED_LOCKER_ID, Some("Kelotane"));
 
@@ -2029,16 +2145,12 @@ mod tests {
             "a bottle can still be taken back for a while",
         );
 
-        wait(&mut app, LOCKER_STOCK_GRACE_SECONDS);
+        wait(&mut app, 30.0);
         let intakes = app.world().resource::<AidIntakes>();
-        let batch = intakes
-            .in_intake(JobDomain::Medical)
-            .expect("the bottle reached Medical's intake");
-        assert_eq!(batch.state, AidState::AwaitingAssessment);
-        assert_eq!(batch.provenance.claimed_label.as_deref(), Some("Kelotane"));
+        assert!(intakes.in_intake(JobDomain::Medical).is_none());
         assert!(
-            app.world().get_entity(bottle).is_err(),
-            "it left the locker"
+            app.world().get_entity(bottle).is_ok(),
+            "ordinary storage never donates an item automatically"
         );
     }
 
@@ -2050,14 +2162,14 @@ mod tests {
         let mut app = locker_app(crate::session::SessionKind::Career);
         let unlabelled = bottle_in_locker(&mut app, SHARED_LOCKER_ID, None);
         let prep = bottle_in_locker(&mut app, "locker.main", Some("Kelotane"));
-        wait(&mut app, LOCKER_STOCK_GRACE_SECONDS + 5.0);
+        wait(&mut app, 30.0 + 5.0);
         assert!(app.world().get_entity(unlabelled).is_ok());
         assert!(app.world().get_entity(prep).is_ok());
         assert!(app.world().resource::<AidIntakes>().is_empty());
 
         let mut training = locker_app(crate::session::SessionKind::Training);
         let lesson = bottle_in_locker(&mut training, SHARED_LOCKER_ID, Some("Kelotane"));
-        wait(&mut training, LOCKER_STOCK_GRACE_SECONDS + 5.0);
+        wait(&mut training, 30.0 + 5.0);
         assert!(training.world().get_entity(lesson).is_ok());
         assert!(training.world().resource::<AidIntakes>().is_empty());
     }
@@ -2116,6 +2228,9 @@ mod tests {
             refusal: None,
             offered_at: 0.0,
             consequences_applied: false,
+
+            verified: None,
+            contributor_account: None,
         };
         let mut intakes = AidIntakes::default();
         intakes.restore(&[record.clone(), record], Entity::PLACEHOLDER);
@@ -2350,6 +2465,7 @@ mod tests {
             .world_mut()
             .spawn((
                 container,
+                crate::labels::Label("saline".into()),
                 crate::containers::HeldBy(player),
                 crate::containers::InventorySlot {
                     owner: player,
@@ -2672,5 +2788,127 @@ mod tests {
         assert!(intakes
             .offer(JobDomain::Medical, provenance(None), solution(3))
             .is_ok());
+    }
+    #[test]
+    fn a_deliberate_medical_donation_preserves_verified_contents_and_account() {
+        let mut app = offer_app();
+        let db = crate::chem_data::ChemDb(
+            chem_sim::ChemData::from_ron(
+                include_str!("../../assets/data/chem.reagents.ron"),
+                include_str!("../../assets/data/chem.reactions.ron"),
+            )
+            .unwrap(),
+        );
+        let (player, bottle) = spawn_player(&mut app, SPOT);
+        let account = crate::net::AccountId::from_bytes([42; 16]);
+        app.world_mut()
+            .entity_mut(player)
+            .insert(crate::player::PlayerAccount(account));
+        let mut contents = chem_sim::Solution::unbounded();
+        let _ = contents.add(db.reagent("kelotane"), chem_sim::Units::whole(30));
+        let report = crate::analysis_reports::AnalysisReport::measure(&contents, &db, 7, 0.0, None);
+        app.world_mut().entity_mut(bottle).insert((
+            crate::containers::Container {
+                kind: crate::containers::ContainerKind::Bottle,
+                solution: contents,
+            },
+            crate::labels::Label("Kelotane".into()),
+            crate::analysis_reports::SampleId(7),
+            crate::analysis_reports::ClippedReport(report.clone()),
+        ));
+        app.insert_resource(db);
+        request_offer(&mut app);
+        let batch = app
+            .world()
+            .resource::<AidIntakes>()
+            .in_intake(JobDomain::Medical)
+            .unwrap();
+        assert_eq!(batch.contents.total_volume(), chem_sim::Units::whole(30));
+        assert_eq!(batch.verified.as_ref(), Some(&report));
+        assert_eq!(batch.contributor_account, Some(account));
+        let saved = ron::to_string(&app.world().resource::<AidIntakes>().snapshot()).unwrap();
+        let records: Vec<AidRecord> = ron::from_str(&saved).unwrap();
+        let mut restored = AidIntakes::default();
+        restored.restore(&records, Entity::PLACEHOLDER);
+        assert_eq!(
+            restored
+                .in_intake(JobDomain::Medical)
+                .unwrap()
+                .contributor_account,
+            Some(account)
+        );
+        assert_eq!(
+            restored
+                .in_intake(JobDomain::Medical)
+                .unwrap()
+                .verified
+                .as_ref(),
+            Some(&report)
+        );
+    }
+
+    #[test]
+    fn medical_keeps_an_unlabelled_bottle_in_the_players_hand_with_feedback() {
+        let mut app = offer_app();
+        let (_, bottle) = spawn_player(&mut app, SPOT);
+        app.world_mut()
+            .entity_mut(bottle)
+            .remove::<crate::labels::Label>();
+        request_offer(&mut app);
+        assert!(app.world().get_entity(bottle).is_ok());
+        let intakes = app.world().resource::<AidIntakes>();
+        assert!(intakes.is_empty());
+        assert!(intakes
+            .feedback
+            .get(&JobDomain::Medical)
+            .unwrap()
+            .contains("Label"));
+    }
+
+    #[test]
+    fn simultaneous_coop_donations_commit_one_batch_and_leave_the_other_in_hand() {
+        let mut app = offer_app();
+        let (host, host_bottle) = spawn_player(&mut app, SPOT);
+        let (guest, guest_bottle) = spawn_player(&mut app, SPOT);
+        let connection = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .get_mut::<crate::player::Chemist>(guest)
+            .unwrap()
+            .client = ClientId::Client(connection);
+        for client_id in [ClientId::Server, ClientId::Client(connection)] {
+            app.world_mut().write_message(FromClient {
+                client_id,
+                message: OfferAidRequested {
+                    department: crate::orders::Department::Medical,
+                },
+            });
+        }
+        app.update();
+        let intakes = app.world().resource::<AidIntakes>();
+        assert_eq!(intakes.len(), 1);
+        let batch = intakes.in_intake(JobDomain::Medical).unwrap();
+        assert_eq!(batch.provenance.contributor, host);
+        assert_eq!(batch.contents.total_volume(), chem_sim::Units::whole(20));
+        assert!(app.world().get_entity(host_bottle).is_err());
+        assert_eq!(
+            app.world()
+                .get::<crate::containers::HeldBy>(guest_bottle)
+                .unwrap()
+                .0,
+            guest
+        );
+        assert_eq!(
+            app.world()
+                .get::<crate::containers::Container>(guest_bottle)
+                .unwrap()
+                .solution
+                .total_volume(),
+            chem_sim::Units::whole(20)
+        );
+        assert!(intakes
+            .feedback
+            .get(&JobDomain::Medical)
+            .unwrap()
+            .contains("previous batch"));
     }
 }

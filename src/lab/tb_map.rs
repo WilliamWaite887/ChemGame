@@ -13,9 +13,9 @@
 use bevy::prelude::Vec3;
 use quake_map::Entity;
 
-use crate::lab::{Bounds, FloorProfile, WalkableAreas, COUNTER_SPOT, TB_SCALE};
+use crate::lab::{Bounds, COUNTER_SPOT, FloorProfile, TB_SCALE, WalkableAreas};
 use crate::machines::MachineKind;
-use crate::nav::{NavGraph, NAV_RADIUS};
+use crate::nav::{NAV_RADIUS, NavGraph};
 
 const MAP: &str = "assets/maps/lab.map";
 
@@ -119,10 +119,12 @@ fn medbay_respawn_is_clear_and_walkable_in_quarantine() {
                 && property(e, "room").as_deref() == Some("Quarantine")
         })
         .expect("Medical's recovery room");
-    assert!(quarantine
-        .brushes
-        .iter()
-        .any(|b| footprint(b).inset(0.35).holds(spawn)));
+    assert!(
+        quarantine
+            .brushes
+            .iter()
+            .any(|b| footprint(b).inset(0.35).holds(spawn))
+    );
     assert_eq!(
         areas.contain_on_surface(
             spawn.with_y(crate::player::EYE_HEIGHT),
@@ -2722,7 +2724,7 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "med.waiting_row",
-            origin: "98 890 0",
+            origin: "98 914 0",
             angles: "0 0 0",
             mount: Mount::Floor,
             room: MEDICAL_FLOOR,
@@ -6291,11 +6293,16 @@ fn every_station_kit_glb_parses_with_bevys_gltf_parser() {
     };
     let mut expected =
         manifest_files("assets/3dassets/station_starter_kit/station_starter_kit_manifest.json");
-    for file in manifest_files("art-source/life-between-departments/inventory.json") {
-        assert!(
-            expected.insert(file.clone()),
-            "asset inventories both claim glb/{file}"
-        );
+    for inventory in [
+        "art-source/life-between-departments/inventory.json",
+        "art-source/medical-intake/inventory.json",
+    ] {
+        for file in manifest_files(inventory) {
+            assert!(
+                expected.insert(file.clone()),
+                "asset inventories both claim glb/{file}"
+            );
+        }
     }
 
     let mut found = std::collections::BTreeSet::new();
@@ -6320,7 +6327,7 @@ fn every_station_kit_glb_parses_with_bevys_gltf_parser() {
     }
     assert_eq!(
         found, expected,
-        "the runtime GLBs must exactly match the canonical kit and life-between-departments inventories"
+        "the runtime GLBs must exactly match the registered asset inventories"
     );
 }
 
@@ -7497,11 +7504,11 @@ fn shared_storage_is_a_destination_not_a_shortcut() {
         );
     }
 
-    // A medic going to the shared locker comes in through Medical's door.
-    let locker_front = nav.standable_goal(Vec3::new(-11.75, 0.0, -0.3));
+    // A medic assessing a delivery comes in through Medical's own door.
+    let intake_front = nav.standable_goal(Vec3::new(-11.75, 0.0, 0.35));
     let route = nav
-        .path(Vec3::new(-20.0, 0.0, 0.0), locker_front)
-        .expect("Medical reaches the shared locker");
+        .path(Vec3::new(-20.0, 0.0, 0.0), intake_front)
+        .expect("Medical reaches the donation mailbox");
     assert!(
         route
             .iter()
@@ -8109,7 +8116,12 @@ fn the_map_still_places_every_machine() {
         (
             "locker.shared",
             MachineKind::Locker,
-            Vec3::new(-11.75, 0.0, -0.95),
+            Vec3::new(-20.5, 0.0, -2.525),
+        ),
+        (
+            "medical.supply_intake",
+            MachineKind::MedicalSupplyIntake,
+            Vec3::new(-11.75, 1.0, -1.15),
         ),
     ];
 
@@ -8125,6 +8137,17 @@ fn the_map_still_places_every_machine() {
             .get(id)
             .unwrap_or_else(|| panic!("fallback has no machine spot `{id}`"));
         assert_eq!(placement.kind, *kind, "fallback `{id}` changed kind");
+        if *id == "medical.supply_intake" {
+            // The compact fallback has no Medical wing; its intake is in Prep.
+            assert!(
+                placement
+                    .transform
+                    .translation
+                    .distance(Vec3::new(-6.0, 1.0, 2.25))
+                    < 0.001
+            );
+            continue;
+        }
         assert!(
             placement.transform.translation.distance(*expected) < 0.001,
             "fallback `{id}` and authored map placement disagree",
@@ -8184,7 +8207,15 @@ fn the_map_still_places_every_machine() {
             "machine_spot `{id}` changed orientation",
         );
         let (x, z) = origin_xz(matches[0]).expect("machine spot with a valid origin");
-        let actual = Vec3::new(x, 0.0, z);
+        let height = property(matches[0], "origin")
+            .unwrap()
+            .split_whitespace()
+            .nth(2)
+            .unwrap()
+            .parse::<f32>()
+            .unwrap()
+            / TB_SCALE;
+        let actual = Vec3::new(x, height, z);
         assert!(
             actual.distance(*expected) < 0.001,
             "machine_spot `{id}` moved to {actual}; expected {expected}",
@@ -8220,6 +8251,76 @@ fn the_map_still_places_every_machine() {
         map.iter()
             .any(|entity| classname(entity).as_deref() == Some("worldspawn")),
         "{MAP} has no worldspawn, so it has no world",
+    );
+}
+
+#[test]
+fn medical_storage_is_against_the_ward_wall_and_the_mailbox_has_delivery_room_access() {
+    let map = parse();
+    let areas = authored_walkable_areas();
+    let placement = |id: &str, kind| {
+        let marker = map
+            .iter()
+            .find(|entity| property(entity, "id").as_deref() == Some(id))
+            .unwrap();
+        let (x, z) = origin_xz(marker).unwrap();
+        let height = property(marker, "origin")
+            .unwrap()
+            .split_whitespace()
+            .nth(2)
+            .unwrap()
+            .parse::<f32>()
+            .unwrap()
+            / TB_SCALE;
+        super::MachineFit::from_placement(kind, bevy::prelude::Transform::from_xyz(x, height, z))
+    };
+    let cabinet = placement("locker.shared", MachineKind::Locker);
+    let mailbox = placement("medical.supply_intake", MachineKind::MedicalSupplyIntake);
+    assert_eq!(areas.room_at(cabinet.base), Some("Medical"));
+    assert_eq!(areas.room_at(mailbox.base), Some("Shared Storage"));
+    assert_eq!(cabinet.base.y, 0.0);
+    assert_eq!(mailbox.base.y, 1.0, "the mailbox hangs above the floor");
+    let world = map
+        .iter()
+        .find(|entity| classname(entity).as_deref() == Some("worldspawn"))
+        .unwrap();
+    // Locker GLB back is -0.325m; its intentionally conservative collider
+    // extends farther. The mailbox mesh follows its 0.38m depth envelope.
+    for (fit, rear_depth) in [(&cabinet, 0.325), (&mailbox, 0.19)] {
+        let back = fit.base.z - rear_depth;
+        assert!(
+            world.brushes.iter().any(|brush| {
+                let wall = footprint(brush);
+                let gap = back - wall.max_z;
+                vertical_span(brush).1 > 2.0
+                    && wall.min_x < fit.base.x
+                    && wall.max_x > fit.base.x
+                    && (0.0..0.1).contains(&gap)
+            }),
+            "the machine's back must clear its wall by less than 10cm"
+        );
+    }
+    let staff = map
+        .iter()
+        .find(|entity| property(entity, "id").as_deref() == Some("medical.aid_intake"))
+        .unwrap();
+    let (x, z) = origin_xz(staff).unwrap();
+    let standing = Vec3::new(x, 0.0, z);
+    assert_eq!(areas.room_at(standing), Some("Shared Storage"));
+    assert!(crate::interaction::authority_target_in_reach(
+        standing.with_y(crate::player::EYE_HEIGHT),
+        mailbox.center(),
+        crate::interaction::REACH
+    ));
+    let nav = NavGraph::build(&areas, NAV_RADIUS);
+    assert!(
+        nav.path(authored_department_home("Medical"), standing)
+            .is_some(),
+        "Medical staff must reach the mailbox"
+    );
+    assert!(
+        nav.path(crate::lab::SPAWN_SPOT, standing).is_some(),
+        "the chemist must reach the mailbox"
     );
 }
 

@@ -141,13 +141,15 @@ pub enum MachineKind {
     /// already teaches. Nothing about it knows what a beaker is, which is the
     /// point — it stores whatever exists now and whatever gets added later.
     Locker,
+    /// A deliberate medicine donation, assessed by Medical staff.
+    MedicalSupplyIntake,
 }
 
 impl MachineKind {
     /// Every equipment kind. Authored map spots may repeat a kind (the paired
     /// ChemMaster 5000/mixer lanes do); this list is the code-owned catalogue used
     /// for geometry, fittings and legacy placement coverage.
-    pub const ALL: [MachineKind; 8] = [
+    pub const ALL: [MachineKind; 9] = [
         MachineKind::ChemMaster5000,
         MachineKind::MixingChamber,
         MachineKind::Grinder,
@@ -156,6 +158,7 @@ impl MachineKind {
         MachineKind::StandingBoard,
         MachineKind::ReactionChamber,
         MachineKind::Locker,
+        MachineKind::MedicalSupplyIntake,
     ];
 
     pub fn label(self) -> &'static str {
@@ -168,6 +171,7 @@ impl MachineKind {
             MachineKind::StandingBoard => "Standing Board",
             MachineKind::ReactionChamber => "Reaction Chamber",
             MachineKind::Locker => "Storage Locker",
+            MachineKind::MedicalSupplyIntake => "Medical supply intake",
         }
     }
 }
@@ -2211,10 +2215,7 @@ fn handle_buffer_transfer(
     machine_states: Query<&Machine>,
     chemists: Query<(Entity, &Chemist)>,
     // One parameter: Bevy caps a system at sixteen.
-    (bodies, bloodstreams): (
-        Query<&crate::body::Body>,
-        Query<&crate::body::Bloodstream>,
-    ),
+    (bodies, bloodstreams): (Query<&crate::body::Body>, Query<&crate::body::Bloodstream>),
     transforms: Query<&Transform>,
     active: Query<(), With<AgitationRun>>,
     slotted: Query<(Entity, &InSlot)>,
@@ -2764,8 +2765,7 @@ fn handle_load(
         if active.contains(request.machine) || !request.from.is_valid() {
             continue;
         }
-        let Ok((machine, transform, slot_a, slot_b, slot_c)) = machines.get(request.machine)
-        else {
+        let Ok((machine, transform, slot_a, slot_b, slot_c)) = machines.get(request.machine) else {
             continue;
         };
         let Some(player) = authorized_machine_actor(

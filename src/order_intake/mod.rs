@@ -50,6 +50,8 @@ pub enum RequestSource {
     /// Someone wanting something for themselves (`RequestDef::personal`).
     /// Last on purpose: saves store the variant index.
     Personal,
+    /// A real shortage on Medical's medicine shelf. Appended for save compatibility.
+    MedicalStock,
 }
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

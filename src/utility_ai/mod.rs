@@ -39,6 +39,7 @@ mod invariants;
 pub mod janitor;
 mod jobs;
 mod medical;
+pub(crate) mod medical_stock;
 mod perception;
 pub(crate) mod public;
 pub(crate) mod remedies;
@@ -53,7 +54,7 @@ mod tuning;
 
 pub use aid::{
     AidBatch, AidBatchId, AidError, AidIntakes, AidProvenance, AidRecord, AidRefusal, AidState,
-    PublicAidStatus, StockLevel, StockReading,
+    OfferAidRequested, PublicAidStatus, StockLevel, StockReading,
 };
 #[cfg(test)]
 pub(crate) use botany::BEDS;
@@ -253,6 +254,7 @@ impl Plugin for UtilityAiPlugin {
         engineering::register(app);
         remedies::register(app);
         medical::register(app);
+        medical_stock::register(app);
         service::register(app);
         janitor::register(app);
         perception::register(app);

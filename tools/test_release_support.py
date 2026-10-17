@@ -127,7 +127,8 @@ class ReleaseTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / "working tree"
         self.repo.mkdir()
-        for name in ("Cargo.toml", "Cargo.lock", "build.rs", "CREDITS.md", "EULA.md", "PRIVACY.md", "release/assets.ron", "assets/sounds/untracked.ogg", "src/main.rs", release.STATION_INVENTORY):
+        for name in ("Cargo.toml", "Cargo.lock", "build.rs", "CREDITS.md", "EULA.md", "PRIVACY.md", "release/assets.ron", "assets/sounds/untracked.ogg", "src/main.rs",
+                     "art-source/life-between-departments/inventory.json", "art-source/medical-intake/inventory.json"):
             path = self.repo / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(name, encoding="utf-8")
@@ -187,21 +188,31 @@ class ReleaseTests(unittest.TestCase):
                 self.snapshot()
         self.assertFalse((self.run / "snapshot.json").exists())
 
-    def test_station_test_inventory_is_frozen_without_other_authoring_files(self):
-        inventory = self.repo / release.STATION_INVENTORY
-        (inventory.parent / "private-source.blend").write_bytes(b"authoring only")
+    def test_glb_test_inventories_are_frozen_without_other_authoring_files(self):
+        names = ("art-source/life-between-departments/inventory.json", "art-source/medical-intake/inventory.json")
+        for name in names:
+            (self.repo / name).with_name("private-source.blend").write_bytes(b"authoring only")
         manifest = self.snapshot()
-        self.assertIn(release.STATION_INVENTORY, manifest["files"])
-        self.assertEqual((self.source / release.STATION_INVENTORY).read_bytes(), inventory.read_bytes())
-        self.assertFalse((self.source / inventory.relative_to(self.repo).parent / "private-source.blend").exists())
-        inventory.write_text("later authoring edit", encoding="utf-8")
+        for name in names:
+            with self.subTest(inventory=name):
+                self.assertIn(name, manifest["files"])
+                self.assertEqual((self.source / name).read_bytes(), (self.repo / name).read_bytes())
+                self.assertFalse((self.source / name).with_name("private-source.blend").exists())
+                (self.repo / name).write_text("later authoring edit", encoding="utf-8")
         self.assertEqual(release.verify_snapshot(self.source)["snapshot_id"], manifest["snapshot_id"])
 
-    def test_missing_station_inventory_fails_before_creating_a_snapshot(self):
-        (self.repo / release.STATION_INVENTORY).unlink()
-        with self.assertRaisesRegex(ValueError, "missing snapshot input: art-source/"):
-            self.snapshot()
-        self.assertFalse(self.source.exists())
+    def test_missing_glb_test_inventory_fails_before_creating_a_snapshot(self):
+        for name in ("art-source/life-between-departments/inventory.json", "art-source/medical-intake/inventory.json"):
+            with self.subTest(inventory=name):
+                inventory = self.repo / name
+                original = inventory.read_bytes()
+                inventory.unlink()
+                try:
+                    with self.assertRaisesRegex(ValueError, "missing snapshot input: art-source/"):
+                        self.snapshot()
+                    self.assertFalse(self.source.exists())
+                finally:
+                    inventory.write_bytes(original)
 
     def test_stage_changes_extras_missing_and_mismatched_snapshot_fail(self):
         stage, snapshot_id = self.package()

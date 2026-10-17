@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use chem_sim::{Solution, Units};
 
+use crate::AppState;
 use crate::containers::{Container, InSlot, InSlotB, InSlotC};
 use crate::interaction::Interactable;
 use crate::machines::{
@@ -31,7 +32,6 @@ use crate::machines::{
     MachineKind, Thermostat,
 };
 use crate::net::is_authority;
-use crate::AppState;
 
 /// Checks on the hand-edited TrenchBroom map. Test-only, and unconditional: the
 /// map is in the repo whether or not the feature that loads it is on.
@@ -1529,6 +1529,7 @@ fn machine_local_size(kind: MachineKind) -> Vec3 {
         | MachineKind::Analyzer
         | MachineKind::Locker
         | MachineKind::StandingBoard => CABINET,
+        MachineKind::MedicalSupplyIntake => Vec3::new(1.08, 0.74, 0.38),
         MachineKind::ReactionChamber => Vec3::new(1.4, 1.5, 1.0),
         MachineKind::DeliveryWindow => Vec3::new(3.4, COUNTER_TOP, 0.7),
     }
@@ -1596,6 +1597,11 @@ fn legacy_machine_spots() -> MachineSpots {
             "locker.main",
             MachineKind::Locker,
             north(&ROOMS[PREP], -1.5),
+        ),
+        (
+            "medical.supply_intake",
+            MachineKind::MedicalSupplyIntake,
+            placement_transform(Vec3::new(-6.0, 1.0, ROOMS[PREP].min_z + 0.25), Vec3::Z),
         ),
     ] {
         spots.insert(id, kind, transform);
@@ -1687,7 +1693,9 @@ fn authored_container_sockets(kind: MachineKind) -> (Option<Vec3>, Option<Vec3>,
             Some(Vec3::new(0.0, 1.27, 0.14)),
             Some(Vec3::new(0.65, 1.27, 0.14)),
         ),
-        MachineKind::StandingBoard | MachineKind::Locker => (None, None, None),
+        MachineKind::StandingBoard | MachineKind::Locker | MachineKind::MedicalSupplyIntake => {
+            (None, None, None)
+        }
     }
 }
 
@@ -1701,7 +1709,7 @@ struct MachineVisual;
 /// export folder — one string, so a move of the kit is one edit.
 pub(crate) const STATION_KIT: &str = "3dassets/station_starter_kit/glb";
 
-/// Primitive fixture assets plus the eight authored machine scenes.
+/// Primitive fixture assets plus the authored machine scenes.
 #[derive(Resource)]
 pub(crate) struct MachineAssets {
     cube: Handle<Mesh>,
@@ -1714,6 +1722,7 @@ pub(crate) struct MachineAssets {
     standing_board: Handle<WorldAsset>,
     reaction_chamber: Handle<WorldAsset>,
     locker: Handle<WorldAsset>,
+    medical_intake: Handle<WorldAsset>,
 }
 
 impl MachineAssets {
@@ -1727,6 +1736,7 @@ impl MachineAssets {
             MachineKind::StandingBoard => self.standing_board.clone(),
             MachineKind::ReactionChamber => self.reaction_chamber.clone(),
             MachineKind::Locker => self.locker.clone(),
+            MachineKind::MedicalSupplyIntake => self.medical_intake.clone(),
         }
     }
 }
@@ -1757,6 +1767,7 @@ pub(crate) fn load_machine_assets(
         standing_board: model("machine_standing_board.glb"),
         reaction_chamber: model("machine_reaction_chamber.glb"),
         locker: model("machine_storage_locker.glb"),
+        medical_intake: model("machine_medical_intake.glb"),
     });
 }
 
@@ -1850,7 +1861,10 @@ fn spawn_machine_at(commands: &mut Commands, id: &str, placement: &MachinePlacem
                 crate::containers::ContainerKind::LargeBeaker.capacity(),
             )));
         }
-        MachineKind::DeliveryWindow | MachineKind::StandingBoard | MachineKind::Locker => {}
+        MachineKind::DeliveryWindow
+        | MachineKind::StandingBoard
+        | MachineKind::Locker
+        | MachineKind::MedicalSupplyIntake => {}
     }
     machine
 }
@@ -2220,16 +2234,20 @@ mod tests {
     }
 
     #[test]
-    fn the_two_machines_that_must_not_catch_a_beaker_have_no_slot() {
+    fn machines_with_deliberate_actions_have_no_automatic_beaker_slot() {
         // The board, because parking a beaker on it instead of opening the
         // panel would leave nothing to explain why it had stopped responding.
         // The locker, because what you are carrying belongs *inside* it, and a
         // slot would catch the first beaker on the roof.
         let mut app = client_lab();
-        let slotless: Vec<Entity> = [MachineKind::StandingBoard, MachineKind::Locker]
-            .into_iter()
-            .map(|kind| app.world_mut().spawn(Machine::new(kind)).id())
-            .collect();
+        let slotless: Vec<Entity> = [
+            MachineKind::StandingBoard,
+            MachineKind::Locker,
+            MachineKind::MedicalSupplyIntake,
+        ]
+        .into_iter()
+        .map(|kind| app.world_mut().spawn(Machine::new(kind)).id())
+        .collect();
 
         app.update();
 
@@ -2453,7 +2471,7 @@ mod tests {
     #[test]
     fn the_fallback_registry_spawns_two_independent_core_lanes() {
         let spots = legacy_machine_spots();
-        assert_eq!(spots.len(), 10);
+        assert_eq!(spots.len(), 11);
 
         let mut app = App::new();
         app.insert_resource(spots)
@@ -2469,7 +2487,7 @@ mod tests {
                 (entity, id.0.clone(), machine.kind, *transform)
             })
             .collect();
-        assert_eq!(placed.len(), 10);
+        assert_eq!(placed.len(), 11);
         for kind in MachineKind::ALL {
             let expected = if matches!(
                 kind,
@@ -2817,19 +2835,25 @@ mod tests {
 
         assert!(!world.contains_resource::<MapReady>());
         assert!(world.resource::<WalkableAreas>().regions().is_empty());
-        assert!(world
-            .resource::<CrisisSpots>()
-            .get("old.incident")
-            .is_none());
+        assert!(
+            world
+                .resource::<CrisisSpots>()
+                .get("old.incident")
+                .is_none()
+        );
         assert!(world.resource::<MachineSpots>().is_empty());
-        assert!(world
-            .resource::<crate::crew::Departments>()
-            .home("Engineering")
-            .is_none());
-        assert!(world
-            .resource::<crate::nav::NavGraph>()
-            .path(Vec3::ZERO, Vec3::ONE)
-            .is_none());
+        assert!(
+            world
+                .resource::<crate::crew::Departments>()
+                .home("Engineering")
+                .is_none()
+        );
+        assert!(
+            world
+                .resource::<crate::nav::NavGraph>()
+                .path(Vec3::ZERO, Vec3::ONE)
+                .is_none()
+        );
     }
 
     #[test]

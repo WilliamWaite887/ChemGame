@@ -2,7 +2,7 @@
 //! `cargo run -- --solo --asset-tour target/asset-session/after`
 //! No save slot is loaded or written. Cameras use the real station renderer.
 use super::CaptureState;
-use crate::{lab::MapReady, player::PlayerCamera, session::SessionKind, AppState};
+use crate::{AppState, lab::MapReady, player::PlayerCamera, session::SessionKind};
 use bevy::{
     prelude::*,
     render::view::screenshot::{Screenshot, ScreenshotCaptured},
@@ -160,6 +160,30 @@ const BOTANY_VIEWS: &[(&str, [f32; 3], [f32; 3])] = &[
     ),
 ];
 
+// --medical-supply-tour checks the new mailbox and the relocated ward cabinet.
+const MEDICAL_SUPPLY_VIEWS: &[(&str, [f32; 3], [f32; 3])] = &[
+    (
+        "medical-storage-wall",
+        [-18.0, 1.65, 0.4],
+        [-20.5, 1.0, -2.525],
+    ),
+    (
+        "medical-intake-mailbox",
+        [-10.25, 1.65, 1.0],
+        [-11.75, 1.35, -1.15],
+    ),
+    (
+        "medical-intake-front",
+        [-11.75, 1.65, 0.65],
+        [-11.75, 1.37, -1.15],
+    ),
+    (
+        "medical-delivery-room",
+        [-8.3, 1.65, 3.8],
+        [-13.6, 1.2, 0.0],
+    ),
+];
+
 fn tour(
     mut commands: Commands,
     time: Res<Time<Real>>,
@@ -203,6 +227,8 @@ fn tour(
         ENGINEERING_VIEWS
     } else if std::env::args().any(|arg| arg == "--botany-tour") {
         BOTANY_VIEWS
+    } else if std::env::args().any(|arg| arg == "--medical-supply-tour") {
+        MEDICAL_SUPPLY_VIEWS
     } else {
         VIEWS
     };

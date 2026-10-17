@@ -63,7 +63,7 @@ pub mod steam;
 /// Explicit revision for replicated Rust types that are not represented by
 /// the authored chemistry catalogs below. Bump it when one of those wire
 /// shapes changes incompatibly.
-const PROTOCOL_REVISION: u64 = 56;
+const PROTOCOL_REVISION: u64 = 57;
 
 /// FNV-1a is deliberately small and `const`: the protocol id is derived at
 /// compile time from every catalog whose list position crosses the wire.
@@ -1504,7 +1504,12 @@ mod tests {
             .id();
         let chemist = server
             .world_mut()
-            .spawn((Replicated, Player, CrewAppearance::default(), Transform::default()))
+            .spawn((
+                Replicated,
+                Player,
+                CrewAppearance::default(),
+                Transform::default(),
+            ))
             .id();
 
         settle(&mut server, &mut client);
@@ -2304,9 +2309,9 @@ mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: ClientId::Client(client),
                 message: AccountHello {
-                account,
-                look: None,
-            },
+                    account,
+                    look: None,
+                },
             });
         }
         app.update();

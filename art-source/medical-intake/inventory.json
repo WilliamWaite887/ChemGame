@@ -1,0 +1,32 @@
+{
+  "count": 1,
+  "units": "metres",
+  "source": "tools/build_medical_intake.py",
+  "assets": [
+    {
+      "asset_id": "MCH_MedicalIntake",
+      "file": "glb/machine_medical_intake.glb",
+      "category": "machine",
+      "front": "+Z",
+      "up": "+Y",
+      "mount_base_height_m": 1.0,
+      "runtime_size_whd_m": [
+        1.08,
+        0.74,
+        0.38
+      ],
+      "visual_bounds": {
+        "min_xyz_m": [
+          -0.54,
+          0.0,
+          -0.19
+        ],
+        "max_xyz_m": [
+          0.54,
+          0.74,
+          0.1875
+        ]
+      }
+    }
+  ]
+}

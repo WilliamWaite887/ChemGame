@@ -1,24 +1,9 @@
-//! Departments running on what Chemistry supplies them.
+//! Abstract operating reserves for departments without a physical inventory.
 //!
-//! Until this, leaving the station alone cost nothing while the lab was shut.
-//! Orders only expire at an open counter, impatience only arms once the sign has
-//! been up this session, and nothing a department did depended on the chemist
-//! at all. A 39-minute AFK run with the lab never opened left every department
-//! "Good" and every condition "On schedule".
-//!
-//! So each department now draws down a store of what Chemistry sends it,
-//! whether or not the lab is open, and only a completed order from its own crew
-//! puts any back. Running low slows its work and makes its accidents more
-//! likely, which is also how neglect reaches Medical: an accident is the only
-//! thing that puts a patient on Medical's list. Running out costs standing with
-//! that department and the station's stability, and a department running low
-//! asks for more (`orders::generate_orders` weights its requester draw by
-//! [`DepartmentSupplies::order_weight`]).
-//!
-//! Lighter than Medical's shelf on purpose: one number per department, no
-//! batches and no labels. Only orders refill it for now; restocking through
-//! Shared Storage's locker (`aid::collect_locker_donations`, Medical only so
-//! far) is the obvious next step.
+//! Completed orders refill these reserves. Shortages slow work, increase
+//! accidents, and eventually cost standing and stability. Medical is excluded
+//! entirely: its five treatment classes come from actual batches in `AidIntakes`.
+//! Botany and Security also manage their own inventory and replenishment.
 
 use std::collections::{HashMap, HashSet};
 
@@ -85,9 +70,13 @@ const STALE_AIR_RISK_BONUS: f32 = 0.5;
 /// Departments whose store is something real they draw down and ask for
 /// themselves, so the clock, the generic refill and the generic ask leave
 /// them alone: Botany's nutrient tank (`botany`), Security's restraint kit
-/// (`security_asks`). Running dry still costs them.
+/// (`security_asks`), and Medical's medicine batches (`medical_stock`).
+/// Medical has no numeric reserve or generic shortage penalties.
 pub(crate) fn self_stocked(department: Department) -> bool {
-    matches!(department, Department::Botany | Department::Security)
+    matches!(
+        department,
+        Department::Botany | Department::Security | Department::Medical
+    )
 }
 
 /// The director pushes a rate here; supplies never inspect director state.
@@ -147,7 +136,10 @@ impl DepartmentSupplies {
     /// the first asks come soon and not all at once.
     pub fn fresh(rng: &mut impl Rng) -> Self {
         let mut supplies = Self::default();
-        for department in Department::ALL {
+        for department in Department::ALL
+            .into_iter()
+            .filter(|department| *department != Department::Medical)
+        {
             supplies.set(
                 department,
                 rng.random_range(FRESH_LEVELS.0..=FRESH_LEVELS.1),
@@ -157,6 +149,9 @@ impl DepartmentSupplies {
     }
 
     pub fn level(&self, department: Department) -> f32 {
+        if department == Department::Medical {
+            return 1.0;
+        }
         self.levels.get(&department).copied().unwrap_or(1.0)
     }
 
@@ -184,6 +179,9 @@ impl DepartmentSupplies {
     }
 
     fn set(&mut self, department: Department, level: f32) {
+        if department == Department::Medical {
+            return;
+        }
         self.levels.insert(department, level.clamp(0.0, 1.0));
     }
 
@@ -281,11 +279,18 @@ impl DepartmentSupplies {
     }
 
     pub fn snapshot(&self) -> HashMap<Department, f32> {
-        self.levels.clone()
+        self.levels
+            .iter()
+            .filter(|(department, _)| **department != Department::Medical)
+            .map(|(department, level)| (*department, *level))
+            .collect()
     }
 
     pub fn restore(&mut self, levels: &HashMap<Department, f32>) {
         for (department, level) in levels {
+            if *department == Department::Medical {
+                continue;
+            }
             self.set(*department, *level);
         }
     }
@@ -349,6 +354,12 @@ pub(crate) fn run_supplies(
                 elapsed
             };
             for department in Department::ALL {
+                // Medical has no operating-supply resource. Its real medicine
+                // batches and patients own both readiness and consequences.
+                if department == Department::Medical {
+                    supplies.out_for.remove(&department);
+                    continue;
+                }
                 // Drawn down by real work (feeding beds, checking kit), not
                 // by the clock.
                 if !self_stocked(department) {
@@ -378,6 +389,9 @@ pub(crate) fn run_supplies(
     // Said on the radio as it gets worse, never as it recovers, so the player
     // hears about a shortage without being told the same thing twice.
     for (department, was) in Department::ALL.into_iter().zip(before) {
+        if department == Department::Medical {
+            continue;
+        }
         let now = supplies.reading(department);
         if now >= was {
             continue;
@@ -529,7 +543,7 @@ mod tests {
         );
         assert_eq!(
             app.world().resource::<Charged>().0,
-            2 * (Department::ALL.len() - 2),
+            2 * (Department::ALL.len() - 3),
             "each department out of supplies costs the station",
         );
     }
@@ -667,7 +681,11 @@ mod tests {
         let supplies = world.resource::<DepartmentSupplies>();
         for department in Department::ALL {
             let level = supplies.level(department);
-            assert!((FRESH_LEVELS.0..=FRESH_LEVELS.1).contains(&level));
+            if department == Department::Medical {
+                assert_eq!(level, 1.0, "Medical has no numeric operating supply");
+            } else {
+                assert!((FRESH_LEVELS.0..=FRESH_LEVELS.1).contains(&level));
+            }
         }
 
         world
@@ -677,7 +695,7 @@ mod tests {
             world
                 .resource::<DepartmentSupplies>()
                 .level(Department::Medical),
-            0.95
+            1.0
         );
     }
 
@@ -698,5 +716,36 @@ mod tests {
         supplies.set_stale_air(HashSet::new());
         assert_eq!(supplies.pace_scale(Department::Medical), 1.0);
         assert_eq!(supplies.risk_scale(Department::Medical), 1.0);
+    }
+    #[test]
+    fn medical_has_no_operating_drain_refill_or_shortage_penalty_even_in_a_legacy_save() {
+        let mut app = app();
+        app.world_mut()
+            .resource_mut::<DepartmentSupplies>()
+            .restore(&HashMap::from([(Department::Medical, 0.0)]));
+        run_for(
+            &mut app,
+            GRACE_SECONDS as u32 + OUT_PENALTY_SECONDS as u32 * 3,
+        );
+        let supplies = app.world().resource::<DepartmentSupplies>();
+        assert_eq!(supplies.level(Department::Medical), 1.0);
+        assert_eq!(supplies.pace_scale(Department::Medical), 1.0);
+        assert_eq!(supplies.risk_scale(Department::Medical), 1.0);
+        assert!(!supplies.snapshot().contains_key(&Department::Medical));
+        assert_eq!(
+            app.world()
+                .resource::<Shift>()
+                .standing(Department::Medical),
+            0
+        );
+        assert_eq!(app.world().resource::<Charged>().0, 0);
+        app.world_mut()
+            .write_message(delivered("Medical", OrderKind::Normal));
+        app.update();
+        assert!(!app
+            .world()
+            .resource::<DepartmentSupplies>()
+            .snapshot()
+            .contains_key(&Department::Medical));
     }
 }

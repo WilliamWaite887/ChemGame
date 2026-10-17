@@ -100,7 +100,11 @@ pub(crate) fn send_tech(
         .map(|member| (member.name.clone(), member.role.clone()))?;
     let mut retry = Timer::from_seconds(0.0, TimerMode::Once);
     let context = intake.admit(
-        crate::order_intake::RequestSource::Engineering,
+        if request.starts_with("medical:stock:") {
+            crate::order_intake::RequestSource::MedicalStock
+        } else {
+            crate::order_intake::RequestSource::Engineering
+        },
         &name,
         &mut retry,
         false,
@@ -144,6 +148,7 @@ fn describe(asset: &str, remedy: Remedy) -> (&'static str, String) {
         Remedy::Sealant => "split along the mixing line and bleeding into the vents".into(),
         Remedy::Wash(residue) => residue.look().into(),
         Remedy::Treat(need) => format!("hurt: {}", need.label()),
+        Remedy::Stock(need) => format!("short of {} medicine", need.label()),
         Remedy::Pesticide => "crawling with pests".into(),
         Remedy::Sterilant => "gone to rot".into(),
         Remedy::Fertiliser => "starving".into(),

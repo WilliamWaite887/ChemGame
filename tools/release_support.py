@@ -15,9 +15,13 @@ import struct
 import subprocess
 import sys
 
-# Tests need this authoring inventory, but not the rest of the art-source tree.
-STATION_INVENTORY = "art-source/life-between-departments/inventory.json"
-ROOT_FILES = ("Cargo.toml", "Cargo.lock", "build.rs", "CREDITS.md", "EULA.md", "PRIVACY.md", "rust-toolchain.toml", STATION_INVENTORY)
+# The GLB tests read these inventories; freeze them without copying the rest of
+# the art-source tree. Keep this list aligned with src/lab/tb_map.rs.
+ASSET_INVENTORIES = (
+    "art-source/life-between-departments/inventory.json",
+    "art-source/medical-intake/inventory.json",
+)
+ROOT_FILES = ("Cargo.toml", "Cargo.lock", "build.rs", "CREDITS.md", "EULA.md", "PRIVACY.md", "rust-toolchain.toml", *ASSET_INVENTORIES)
 ROOT_DIRS = ("src", "crates", "assets", "release", "tools", "docs")
 BINARIES = {"Windows": ("chemgame.exe", "steam_api64.dll"), "Linux": ("chemgame", "libsteam_api.so")}
 AUDIO_SOURCES = "tools/fulp_audio_sources.json"
@@ -82,7 +86,7 @@ def input_files(repo):
         if path.name.startswith(".env") or ".local." in path.name or path.suffix in (".pem", ".key", ".pfx", ".dpapi"): continue
         safe_path(repo, relative)
         out[relative] = digest(path)
-    for name in ("Cargo.toml", "Cargo.lock", "build.rs", "CREDITS.md", "EULA.md", "PRIVACY.md", "release/assets.ron", STATION_INVENTORY):
+    for name in ("Cargo.toml", "Cargo.lock", "build.rs", "CREDITS.md", "EULA.md", "PRIVACY.md", "release/assets.ron", *ASSET_INVENTORIES):
         if name not in out: raise ValueError(f"missing snapshot input: {name}")
     return out
 

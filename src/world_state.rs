@@ -14,22 +14,22 @@ use bevy_replicon::prelude::*;
 use chem_sim::{Kelvin, Solution, Units};
 use serde::{Deserialize, Serialize};
 
+use crate::AppState;
 use crate::chem_data::ChemDb;
 use crate::containers::{
-    all_carry_slots, ActiveHand, CarrySlot, Container, ContainerKind, Hand, HeldBy, InSlot,
-    InSlotB, InSlotC, InventorySlot, Stored, BACKPACK_SLOTS,
+    ActiveHand, BACKPACK_SLOTS, CarrySlot, Container, ContainerKind, Hand, HeldBy, InSlot, InSlotB,
+    InSlotC, InventorySlot, Stored, all_carry_slots,
 };
 use crate::labels::Label;
 use crate::machines::{Machine, MachineKind, Overclock};
-use crate::net::{is_authority, AccountId};
+use crate::net::{AccountId, is_authority};
 use crate::player::{Chemist, Look, PlayerAccount};
 use crate::produce::{Produce, ProduceId};
 use crate::rogue_security::Deterrent;
 use crate::saves::SaveSlot;
 use crate::social::{EvidenceItem, ParcelPayload, SocialParcel};
-use crate::AppState;
 
-const WORLD_FORMAT_VERSION: u32 = 10;
+const WORLD_FORMAT_VERSION: u32 = 11;
 const AUTOSAVE_SECONDS: f32 = 2.0;
 
 pub struct WorldStatePlugin;
@@ -138,6 +138,16 @@ pub struct PendingWorldState {
 }
 
 impl PendingWorldState {
+    pub(crate) fn has_medical_stock_orders(&self) -> bool {
+        self.accepted
+            .iter()
+            .any(|saved| matches!(saved.remedy, Some(crate::orders::Remedy::Stock(_))))
+            || self
+                .placed
+                .iter()
+                .any(|saved| matches!(saved.placement, PlacementSave::MedicalStock { .. }))
+    }
+
     pub fn loaded_from_disk(&self) -> bool {
         self.loaded_from_disk
     }
@@ -289,6 +299,8 @@ struct AcceptedOrderSave {
     waited: f32,
     context: crate::order_intake::RequestContext,
     sequence: u64,
+    #[serde(default)]
+    remedy: Option<crate::orders::Remedy>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -372,12 +384,55 @@ enum PlacementSave {
     ReportOutput {
         machine: MachineLocator,
     },
+    MedicalStock {
+        carrier: String,
+        need: crate::orders::Need,
+        #[serde(default)]
+        supplier: Option<AccountId>,
+    },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct MachineLocator {
     kind: MachineKind,
     position: [f32; 3],
+    /// Authored identity survives room-layout changes. Positional saves remain
+    /// readable, including the two Medical placements moved before ids were saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+}
+
+impl MachineLocator {
+    fn matches(
+        &self,
+        kind: MachineKind,
+        at: Vec3,
+        id: Option<&crate::lab::MachineSpotId>,
+        tolerance_squared: f32,
+    ) -> bool {
+        if self.kind != kind {
+            return false;
+        }
+        if let Some(wanted) = &self.id {
+            return id.is_some_and(|id| &id.0 == wanted);
+        }
+        let old = Vec3::from_array(self.position);
+        let legacy_id = match kind {
+            MachineKind::Locker if old.distance_squared(Vec3::new(-11.75, 0.85, -0.95)) < 0.01 => {
+                Some("locker.shared")
+            }
+            MachineKind::MedicalSupplyIntake
+                if old.distance_squared(Vec3::new(-20.5, 0.85, -1.5)) < 0.01 =>
+            {
+                Some("medical.supply_intake")
+            }
+            _ => None,
+        };
+        if let (Some(wanted), Some(id)) = (legacy_id, id) {
+            return id.0 == wanted;
+        }
+        at.distance_squared(old) < tolerance_squared
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -736,7 +791,15 @@ fn restore_physical_world(
     )>,
     mut loaders: Query<(Entity, &mut SavedLoaders, &Container)>,
     mut crew: Query<(Entity, &crate::crew::CrewMember, &mut Transform), Without<Machine>>,
-    mut machines: Query<(Entity, &mut Machine, &Transform), Without<crate::crew::CrewMember>>,
+    mut machines: Query<
+        (
+            Entity,
+            &mut Machine,
+            &Transform,
+            Option<&crate::lab::MachineSpotId>,
+        ),
+        Without<crate::crew::CrewMember>,
+    >,
 ) {
     for (entity, owner, mut charge) in &mut charges {
         if let Some((player, _)) = accounts.iter().find(|(_, account)| account.0 == owner.0) {
@@ -789,13 +852,13 @@ fn restore_physical_world(
         false
     });
     pending.machines.retain(|saved| {
-        let Some((entity, mut machine, _)) = machines.iter_mut().find(|(_, machine, transform)| {
-            machine.kind == saved.locator.kind
-                && transform
-                    .translation
-                    .distance_squared(Vec3::from_array(saved.locator.position))
-                    < 0.01
-        }) else {
+        let Some((entity, mut machine, _, _)) =
+            machines.iter_mut().find(|(_, machine, transform, id)| {
+                saved
+                    .locator
+                    .matches(machine.kind, transform.translation, *id, 0.01)
+            })
+        else {
             return true;
         };
         machine.disabled_for = saved.disabled_for;
@@ -831,17 +894,72 @@ fn restore_placed_items(
     mut commands: Commands,
     db: Res<ChemDb>,
     mut pending: ResMut<PendingWorldState>,
-    machines: Query<(Entity, &Machine, &Transform)>,
+    machines: Query<(
+        Entity,
+        &Machine,
+        &Transform,
+        Option<&crate::lab::MachineSpotId>,
+    )>,
+    crew: Query<&crate::crew::CrewMember>,
+    accounts: Query<(Entity, &PlayerAccount)>,
+    mut residents: crate::crew::AvailableResidents,
+    spots: Option<Res<crate::utility_ai::UtilitySpots>>,
 ) {
     let mut waiting = Vec::new();
     for saved in std::mem::take(&mut pending.placed) {
+        if let PlacementSave::MedicalStock {
+            carrier,
+            need,
+            supplier,
+        } = &saved.placement
+        {
+            if spots
+                .as_ref()
+                .is_none_or(|spots| spots.get("medical.aid_intake").is_none())
+            {
+                waiting.push(saved);
+                continue;
+            }
+            let Some(member) = crew.iter().find(|member| &member.name == carrier) else {
+                waiting.push(saved);
+                continue;
+            };
+            let Some(holder) = crate::crew::recall_resident_for_order(
+                &mut commands,
+                &mut residents,
+                &member.name,
+                &member.role,
+                0.0,
+            ) else {
+                waiting.push(saved);
+                continue;
+            };
+            let giver = supplier.and_then(|id| {
+                accounts
+                    .iter()
+                    .find(|(_, account)| account.0 == id)
+                    .map(|(entity, _)| entity)
+            });
+            let (need, supplier) = (*need, *supplier);
+            let item = spawn_item(
+                &mut commands,
+                saved.item,
+                saved.transform.into_transform(),
+                &db,
+            );
+            crate::orders::carry_medical_stock(&mut commands, holder, item, need, giver, supplier);
+            continue;
+        }
         let relation = match &saved.placement {
             PlacementSave::World => None,
+            PlacementSave::MedicalStock { .. } => unreachable!("handled above"),
             PlacementSave::Machine { machine, .. } | PlacementSave::ReportOutput { machine } => {
                 let target = machines
                     .iter()
-                    .filter(|(_, state, _)| state.kind == machine.kind)
-                    .min_by(|(_, _, left), (_, _, right)| {
+                    .filter(|(_, state, transform, id)| {
+                        machine.matches(state.kind, transform.translation, *id, 1.0)
+                    })
+                    .min_by(|(_, _, left, _), (_, _, right, _)| {
                         left.translation
                             .distance_squared(Vec3::from_array(machine.position))
                             .total_cmp(
@@ -850,13 +968,7 @@ fn restore_placed_items(
                                     .distance_squared(Vec3::from_array(machine.position)),
                             )
                     })
-                    .filter(|(_, _, transform)| {
-                        transform
-                            .translation
-                            .distance_squared(Vec3::from_array(machine.position))
-                            < 1.0
-                    })
-                    .map(|(entity, _, _)| {
+                    .map(|(entity, _, _, _)| {
                         (
                             entity,
                             match &saved.placement {
@@ -953,7 +1065,7 @@ fn restore_accepted_orders(
             plea: saved.plea.clone(),
             patience: saved.patience,
             waited: saved.waited,
-            remedy: None,
+            remedy: saved.remedy,
         };
         if let Some(intake) = intake.as_mut() {
             intake.resume_after(saved.context.id, saved.sequence);
@@ -1189,7 +1301,15 @@ struct SnapshotSource<'w, 's> {
     clipped: Query<'w, 's, &'static crate::analysis_reports::ClippedReport>,
     report_outputs: Query<'w, 's, &'static crate::analysis_reports::ReportOutput>,
     security: Option<Res<'w, crate::security_case::SecurityCaseState>>,
-    machines: Query<'w, 's, (&'static Machine, &'static Transform)>,
+    machines: Query<
+        'w,
+        's,
+        (
+            &'static Machine,
+            &'static Transform,
+            Option<&'static crate::lab::MachineSpotId>,
+        ),
+    >,
     machine_contents: Query<
         'w,
         's,
@@ -1200,6 +1320,7 @@ struct SnapshotSource<'w, 's> {
             Option<&'static crate::machines::Hopper>,
             Option<&'static crate::machines::DispenseAmount>,
             Option<&'static crate::machines::Thermostat>,
+            Option<&'static crate::lab::MachineSpotId>,
         ),
     >,
     bodies: Query<
@@ -1231,6 +1352,7 @@ struct SnapshotSource<'w, 's> {
             &'static crate::order_intake::AcceptedOrder,
         ),
     >,
+    fulfillments: Query<'w, 's, &'static crate::orders::CarryingFulfillment>,
 }
 
 fn item_save(
@@ -1363,7 +1485,10 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
         };
         let mut item = item;
         if let (
-            ItemSave::Container(saved) | ItemSave::EvidenceContainer { container: saved, .. },
+            ItemSave::Container(saved)
+            | ItemSave::EvidenceContainer {
+                container: saved, ..
+            },
             Ok((loaded, pending)),
         ) = (&mut item, source.loaders.get(_entity))
         {
@@ -1433,6 +1558,37 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
             continue;
         }
 
+        if let Some((holder, delivery, need)) = held.and_then(|held| {
+            source
+                .fulfillments
+                .get(held.0)
+                .ok()
+                .and_then(|delivery| delivery.stock.map(|need| (held.0, delivery, need)))
+        }) {
+            if let Some((_, member, ..)) = source.crew.iter().find(|(entity, ..)| *entity == holder)
+            {
+                let supplier = delivery.supplier_account.or_else(|| {
+                    delivery.supplier.and_then(|entity| {
+                        source
+                            .players
+                            .iter()
+                            .find(|(player, ..)| *player == entity)
+                            .map(|(_, account, ..)| account.0)
+                    })
+                });
+                placed.push(PlacedItemSave {
+                    transform: TransformSave::from_transform(transform),
+                    placement: PlacementSave::MedicalStock {
+                        carrier: member.name.clone(),
+                        need,
+                        supplier,
+                    },
+                    item,
+                });
+                continue;
+            }
+        }
+
         let relation = in_slot
             .map(|slot| (slot.0, MachineSlot::Primary))
             .or_else(|| in_slot_b.map(|slot| (slot.0, MachineSlot::Secondary)))
@@ -1446,21 +1602,23 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
             .or_else(|| stored.map(|stored| (stored.0, MachineSlot::Stored)));
         let mut placement = relation
             .and_then(|(target, slot)| source.machines.get(target).ok().map(|m| (m, slot)))
-            .map_or(PlacementSave::World, |((machine, transform), slot)| {
+            .map_or(PlacementSave::World, |((machine, transform, id), slot)| {
                 PlacementSave::Machine {
                     machine: MachineLocator {
                         kind: machine.kind,
                         position: transform.translation.to_array(),
+                        id: id.map(|id| id.0.clone()),
                     },
                     slot,
                 }
             });
         if let Ok(output) = source.report_outputs.get(_entity) {
-            if let Ok((machine, transform)) = source.machines.get(output.0) {
+            if let Ok((machine, transform, id)) = source.machines.get(output.0) {
                 placement = PlacementSave::ReportOutput {
                     machine: MachineLocator {
                         kind: machine.kind,
                         position: transform.translation.to_array(),
+                        id: id.map(|id| id.0.clone()),
                     },
                 };
             }
@@ -1486,13 +1644,16 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
         // sample) is asked again by whatever raised it. Restored without its
         // remedy it would come back as a plain order for the reference
         // reagent, kept by nobody.
-        .filter(|(_, order, ..)| order.remedy.is_none())
+        .filter(|(_, order, ..)| {
+            order.remedy.is_none() || crate::utility_ai::medical_stock::stock_need(order).is_some()
+        })
         .map(|(member, order, context, sequence)| AcceptedOrderSave {
             name: member.name.clone(),
             role: member.role.clone(),
             reagent: db.reagents.get(order.reagent).key.clone(),
             specific: order.specific,
             minimum_purity: order.minimum_purity,
+            remedy: order.remedy,
             amount_raw: order.amount.raw(),
             plea: order.plea.clone(),
             patience: order.patience,
@@ -1549,10 +1710,11 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
             .machine_contents
             .iter()
             .map(
-                |(machine, transform, buffer, hopper, dispense, thermostat)| MachineSave {
+                |(machine, transform, buffer, hopper, dispense, thermostat, id)| MachineSave {
                     locator: MachineLocator {
                         kind: machine.kind,
                         position: transform.translation.to_array(),
+                        id: id.map(|id| id.0.clone()),
                     },
                     buffer: buffer.map(|b| b.0.clone()),
                     reagent_keys: db.reagents.iter().map(|r| r.key.clone()).collect(),
@@ -1966,9 +2128,11 @@ mod tests {
             restored.get::<Transform>(crew).unwrap().translation,
             Vec3::new(10.0, 0.93, 12.0)
         );
-        assert!(restored
-            .get::<crate::crew::NeedsDepartmentPlacement>(crew)
-            .is_none());
+        assert!(
+            restored
+                .get::<crate::crew::NeedsDepartmentPlacement>(crew)
+                .is_none()
+        );
         assert_eq!(restored.get::<crate::body::Bloodstream>(crew), Some(&blood));
         assert_eq!(
             restored.get::<crate::crew::CrewAppearance>(crew),
@@ -1989,6 +2153,100 @@ mod tests {
                 .0,
             Units::whole(25)
         );
+    }
+
+    #[test]
+    fn relocated_medical_storage_keeps_bottles_and_machine_state_in_legacy_and_named_saves() {
+        for legacy in [false, true] {
+            let mut source = World::new();
+            source.insert_resource(db());
+            source.init_resource::<PendingWorldState>();
+            source.init_resource::<CachedWorldState>();
+            let mut machine = Machine::new(MachineKind::Locker);
+            machine.disabled_for = 7.0;
+            let old = Transform::from_xyz(-11.75, 0.85, -0.95);
+            let locker = source
+                .spawn((
+                    machine,
+                    old,
+                    crate::lab::MachineSpotId("locker.shared".into()),
+                ))
+                .id();
+            let mut medicine = Container::new(ContainerKind::Bottle);
+            let _ = medicine.solution.add(
+                source.resource::<ChemDb>().reagent("kelotane"),
+                Units::whole(23),
+            );
+            source.spawn((
+                medicine,
+                Label("Ward burn medicine".into()),
+                Stored(locker),
+                Transform::default(),
+            ));
+            source.run_system_once(capture_world_cache).unwrap();
+            let mut save = source
+                .resource::<CachedWorldState>()
+                .0
+                .as_ref()
+                .unwrap()
+                .clone();
+            if legacy {
+                for machine in &mut save.machines {
+                    machine.locator.id = None;
+                }
+                for item in &mut save.placed {
+                    if let PlacementSave::Machine { machine, .. } = &mut item.placement {
+                        machine.id = None;
+                    }
+                }
+            }
+            let decoded: WorldSave = ron::from_str(&ron::ser::to_string(&save).unwrap()).unwrap();
+            let mut restored = World::new();
+            restored.insert_resource(db());
+            restored.insert_resource(PendingWorldState {
+                placed: decoded.placed,
+                machines: decoded.machines,
+                ..default()
+            });
+            let moved = restored
+                .spawn((
+                    Machine::new(MachineKind::Locker),
+                    Transform::from_xyz(-20.5, 0.85, -2.525),
+                    crate::lab::MachineSpotId("locker.shared".into()),
+                ))
+                .id();
+            let unrelated = restored
+                .spawn((
+                    Machine::new(MachineKind::Locker),
+                    old,
+                    crate::lab::MachineSpotId("locker.unrelated".into()),
+                ))
+                .id();
+            restored.run_system_once(restore_physical_world).unwrap();
+            restored.run_system_once(restore_placed_items).unwrap();
+            assert!(restored.resource::<PendingWorldState>().placed.is_empty());
+            assert!(restored.resource::<PendingWorldState>().machines.is_empty());
+            let (container, label, stored) = restored
+                .query::<(&Container, &Label, &Stored)>()
+                .single(&restored)
+                .unwrap();
+            assert_eq!(
+                stored.0, moved,
+                "contents must follow the cabinet rather than its former position"
+            );
+            assert_eq!(label.0, "Ward burn medicine");
+            assert_eq!(
+                container
+                    .solution
+                    .volume_of(restored.resource::<ChemDb>().reagent("kelotane")),
+                Units::whole(23)
+            );
+            assert_eq!(restored.get::<Machine>(moved).unwrap().disabled_for, 7.0);
+            assert_eq!(
+                restored.get::<Machine>(unrelated).unwrap().disabled_for,
+                0.0
+            );
+        }
     }
 
     #[test]
@@ -2258,6 +2516,7 @@ mod tests {
                         machine: MachineLocator {
                             kind: MachineKind::Analyzer,
                             position: [0.0; 3],
+                            id: None,
                         },
                     },
                     item: ItemSave::Annotated {
@@ -2331,10 +2590,12 @@ mod tests {
         world.run_system_once(capture_world_cache).unwrap();
         let captured = world.resource::<CachedWorldState>().0.as_ref().unwrap();
         assert_eq!(captured.security, saved.security);
-        assert!(captured
-            .placed
-            .iter()
-            .any(|item| matches!(item.placement, PlacementSave::ReportOutput { .. })));
+        assert!(
+            captured
+                .placed
+                .iter()
+                .any(|item| matches!(item.placement, PlacementSave::ReportOutput { .. }))
+        );
         assert!(captured.placed.iter().any(|item| matches!(
             item.item,
             ItemSave::Annotated {
@@ -2608,6 +2869,186 @@ mod tests {
     }
 
     #[test]
+    fn medical_stock_purpose_survives_an_accepted_order_save() {
+        let mut world = World::new();
+        let chem = db();
+        let order = crate::orders::Order {
+            reagent: chem.reagent("kelotane"),
+            specific: false,
+            minimum_purity: 0.0,
+            amount: Units::whole(30),
+            plea: "We need more burn medicine.".into(),
+            patience: 300.0,
+            waited: 41.0,
+            remedy: Some(crate::orders::Remedy::Stock(crate::orders::Need::Burns)),
+        };
+        let context = crate::order_intake::RequestContext {
+            id: 91,
+            source: crate::order_intake::RequestSource::MedicalStock,
+            campaign: None,
+            greeting: crate::order_intake::GreetingKind::Ordinary,
+            step: None,
+        };
+        world.insert_resource(chem);
+        world.init_resource::<PendingWorldState>();
+        world.init_resource::<CachedWorldState>();
+        world.spawn((
+            crate::crew::CrewMember {
+                name: "Dr. Vance".into(),
+                role: "Medical".into(),
+            },
+            order.clone(),
+            context,
+            crate::order_intake::AcceptedOrder { sequence: 8 },
+        ));
+        world.run_system_once(capture_world_cache).unwrap();
+        let saved = world.resource::<CachedWorldState>().0.as_ref().unwrap();
+        let saved: WorldSave = ron::from_str(&ron::to_string(saved).unwrap()).unwrap();
+        assert_eq!(saved.accepted.len(), 1);
+        let mut restored = World::new();
+        restored.insert_resource(db());
+        restored.insert_resource(crate::orders::StationData {
+            crew: ron::from_str(include_str!("../assets/data/station.crew.ron")).unwrap(),
+            config: ron::from_str(include_str!("../assets/data/station.orders.ron")).unwrap(),
+        });
+        restored.init_resource::<crate::order_intake::IntakeState>();
+        restored.insert_resource(PendingWorldState {
+            accepted: saved.accepted,
+            ..default()
+        });
+        assert!(
+            restored
+                .resource::<PendingWorldState>()
+                .has_medical_stock_orders()
+        );
+        restored.run_system_once(restore_accepted_orders).unwrap();
+        let (actual, actual_context) = restored
+            .query::<(&crate::orders::Order, &crate::order_intake::RequestContext)>()
+            .single(&restored)
+            .unwrap();
+        assert_eq!(actual.remedy, order.remedy);
+        assert_eq!(actual.amount, Units::whole(30));
+        assert_eq!(actual.waited, 41.0);
+        assert_eq!(*actual_context, context);
+        assert!(
+            !restored
+                .resource::<PendingWorldState>()
+                .has_medical_stock_orders()
+        );
+    }
+
+    #[test]
+    fn a_medical_stock_bottle_in_transit_restores_once_with_evidence_and_guest_credit() {
+        fn resident(world: &mut World) -> Entity {
+            world
+                .spawn((
+                    crate::crew::CrewMember {
+                        name: "Dr. Vance".into(),
+                        role: "Medical".into(),
+                    },
+                    crate::crew::StationResident,
+                    crate::crew::Ambient::new(0.0),
+                    crate::body::Body::default(),
+                    crate::body::Bloodstream::default(),
+                    Transform::default(),
+                ))
+                .id()
+        }
+        let mut source = World::new();
+        let chem = db();
+        let mut bottle = Container::new(ContainerKind::Bottle);
+        let _ = bottle
+            .solution
+            .add(chem.reagent("rezadone"), Units::whole(25));
+        let report = crate::analysis_reports::AnalysisReport::measure(
+            &bottle.solution,
+            &chem,
+            42,
+            0.0,
+            None,
+        );
+        source.insert_resource(chem);
+        source.init_resource::<PendingWorldState>();
+        source.init_resource::<CachedWorldState>();
+        let mut spots = crate::utility_ai::UtilitySpots::default();
+        spots.insert("medical.aid_intake", Vec3::new(3.0, 0.0, 0.0), 1);
+        let mut source_spots = crate::utility_ai::UtilitySpots::default();
+        source_spots.insert("medical.aid_intake", Vec3::new(3.0, 0.0, 0.0), 1);
+        source.insert_resource(source_spots);
+        let account = AccountId::from_bytes([7; 16]);
+        // The supplier may have disconnected already. Stable credit must not
+        // depend on there being a player entity at snapshot or restore time.
+        let carrier = resident(&mut source);
+        let bottle = source
+            .spawn((
+                bottle,
+                Transform::default(),
+                Label("Rezadone".into()),
+                crate::analysis_reports::SampleId(42),
+                crate::analysis_reports::ClippedReport(report.clone()),
+            ))
+            .id();
+        {
+            let mut commands = source.commands();
+            crate::orders::carry_medical_stock(
+                &mut commands,
+                carrier,
+                bottle,
+                crate::orders::Need::Burns,
+                None,
+                Some(account),
+            );
+        }
+        source.flush();
+        source.run_system_once(capture_world_cache).unwrap();
+        let saved = source.resource::<CachedWorldState>().0.as_ref().unwrap();
+        assert_eq!(saved.placed.len(), 1);
+        assert!(
+            matches!(saved.placed[0].placement, PlacementSave::MedicalStock { supplier: Some(id), .. } if id == account)
+        );
+        let saved: WorldSave = ron::from_str(&ron::to_string(saved).unwrap()).unwrap();
+        let mut restored = World::new();
+        restored.insert_resource(db());
+        restored.insert_resource(PendingWorldState {
+            placed: saved.placed,
+            ..default()
+        });
+        // Nothing is spawned while the map or carrier is still loading.
+        restored.run_system_once(restore_placed_items).unwrap();
+        assert_eq!(restored.query::<&Container>().iter(&restored).count(), 0);
+        restored.insert_resource(spots);
+        restored.run_system_once(restore_placed_items).unwrap();
+        assert_eq!(restored.query::<&Container>().iter(&restored).count(), 0);
+        let carrier = resident(&mut restored);
+        restored.run_system_once(restore_placed_items).unwrap();
+        restored.run_system_once(restore_placed_items).unwrap();
+        assert!(restored.resource::<PendingWorldState>().placed.is_empty());
+        let (entity, bottle, label, clipped, sample, held) = restored
+            .query::<(
+                Entity,
+                &Container,
+                &Label,
+                &crate::analysis_reports::ClippedReport,
+                &crate::analysis_reports::SampleId,
+                &HeldBy,
+            )>()
+            .single(&restored)
+            .unwrap();
+        assert_eq!(bottle.solution.total_volume(), Units::whole(25));
+        assert_eq!(label.0, "Rezadone");
+        assert_eq!(clipped.0, report);
+        assert_eq!(sample.0, 42);
+        assert_eq!(held.0, carrier);
+        let delivery = restored
+            .get::<crate::orders::CarryingFulfillment>(carrier)
+            .unwrap();
+        assert_eq!(delivery.container, entity);
+        assert_eq!(delivery.stock, Some(crate::orders::Need::Burns));
+        assert_eq!(delivery.supplier_account, Some(account));
+        assert_eq!(restored.query::<&Container>().iter(&restored).count(), 1);
+    }
+
+    #[test]
     fn a_reloaded_counter_request_still_counts_for_its_arc() {
         let context = |step| crate::order_intake::RequestContext {
             id: 3,
@@ -2823,11 +3264,13 @@ mod tests {
         world.flush();
         let captured = world.resource::<Captured>();
         assert_eq!(captured.0.players.len(), 2);
-        assert!(captured
-            .0
-            .players
-            .iter()
-            .all(|player| player.items.len() == 1));
+        assert!(
+            captured
+                .0
+                .players
+                .iter()
+                .all(|player| player.items.len() == 1)
+        );
         // Where each item was carried has to survive the round trip, or a
         // stowed item would come back in a hand for everyone to see.
         let mut carried: Vec<_> = captured

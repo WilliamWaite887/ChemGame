@@ -5,10 +5,10 @@ use bevy::{
     asset::RenderAssetUsages,
     camera::RenderTarget,
     render::{
+        RenderPlugin,
         render_resource::{Extent3d, PollType, TextureDimension, TextureFormat, TextureUsages},
         renderer::RenderDevice,
-        view::screenshot::{save_to_disk, Screenshot},
-        RenderPlugin,
+        view::screenshot::{Screenshot, save_to_disk},
     },
     window::ExitCondition,
     winit::WinitPlugin,
@@ -156,6 +156,122 @@ fn carried(world: &mut World, player: Entity) {
     }
 }
 
+fn medical_intake_fixture(world: &mut World, player: Entity, case: &str) {
+    use crate::utility_ai::{
+        AidState, PublicAidStatus, PublicDepartmentStatus, StockLevel, StockReading,
+    };
+    let state = match case {
+        "medical-intake-assessment" | "medical-intake-busy" => Some(AidState::AwaitingAssessment),
+        "medical-intake-stored" => Some(AidState::Stored),
+        _ => None,
+    };
+    let intake = world
+        .spawn((Fixture, Machine::new(MachineKind::MedicalSupplyIntake)))
+        .id();
+    world.entity_mut(player).insert((
+        InteractionMode::UsingMachine(intake),
+        crate::containers::ActiveHand(Hand::Right),
+    ));
+    if !matches!(
+        case,
+        "medical-intake-empty" | "medical-intake-assessment" | "medical-intake-stored"
+    ) {
+        let mut medicine = Container::new(ContainerKind::Bottle);
+        assert_eq!(
+            medicine.solution.add(
+                world.resource::<ChemDb>().reagent("kelotane"),
+                Units::whole(30)
+            ),
+            Units::ZERO
+        );
+        let item = world
+            .spawn((
+                Fixture,
+                medicine,
+                InventorySlot {
+                    owner: player,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+            ))
+            .id();
+        if case != "medical-intake-unlabelled" {
+            world.entity_mut(item).insert(crate::labels::Label(
+                "Kelotane / burn medicine for Medical".into(),
+            ));
+        }
+    }
+    let stored = state == Some(AidState::Stored);
+    world.spawn((
+        Fixture,
+        PublicDepartmentStatus::empty(Department::Medical),
+        PublicAidStatus {
+            department: Department::Medical,
+            state,
+            claimed_label: state.map(|_| "Kelotane / burn medicine for Medical".into()),
+            notice: (case == "medical-intake-busy").then(|| {
+                "Staff are assessing the previous batch. Keep your medicine and try again soon."
+                    .into()
+            }),
+            stock: [
+                (
+                    "Burns",
+                    if stored { 68 } else { 38 },
+                    if stored { 13 } else { 7 },
+                    3,
+                    if state == Some(AidState::AwaitingAssessment) {
+                        30
+                    } else {
+                        0
+                    },
+                    true,
+                ),
+                ("Trauma", 8, 1, 3, 0, true),
+                ("Poison", 3, 0, 3, 0, true),
+                ("Breathing", 0, 0, 0, 30, false),
+                ("Concussion", 10, 2, 0, 0, false),
+            ]
+            .into_iter()
+            .map(
+                |(injury, remaining, doses, partial, incoming, shared)| StockReading {
+                    injury: injury.into(),
+                    level: StockLevel::from_doses(doses),
+                    doses,
+                    remaining: Units::whole(remaining),
+                    partial: Units::whole(partial),
+                    incoming: Units::whole(incoming),
+                    shared,
+                },
+            )
+            .collect(),
+        },
+    ));
+    if state.is_some() {
+        // Include real routine radio cards to catch overlays hiding stock rows.
+        let entries = [
+            RadioEntry::new(
+                RadioChannel::Bridge,
+                "Station briefing: Breach drill on deck two. Asphyxiation cases may be worse.",
+            ),
+            RadioEntry::new(RadioChannel::Medical, "Stored: Mannitol."),
+            RadioEntry::new(RadioChannel::Medical, "Awaiting assessment: Kelotane."),
+        ];
+        let items: Vec<_> = entries.into_iter().map(DispatchItem::new).collect();
+        let feed = RadioFeed {
+            lines: vec![0, 0, 0],
+            missed: 0,
+        };
+        spawn_radio_feed(&mut world.commands(), &items, feed, KeyCode::KeyR);
+        world.flush();
+        let roots: Vec<_> = world
+            .query_filtered::<Entity, With<RadioFeed>>()
+            .iter(world)
+            .collect();
+        for root in roots {
+            world.entity_mut(root).insert(Fixture);
+        }
+    }
+}
+
 pub(super) fn prepare(app: &mut App, case: &str) {
     let world = app.world_mut();
     let old: Vec<_> = world
@@ -179,6 +295,20 @@ pub(super) fn prepare(app: &mut App, case: &str) {
         .spawn((Fixture, LocalPlayer, InteractionMode::Roaming))
         .id();
     match case {
+        "medical-comparison" => {
+            let accepted = request(world, "Dr. Vance", "Medical", 240.0);
+            let kelotane = world.resource::<ChemDb>().reagent("kelotane");
+            let mut order = world.get_mut::<Order>(accepted).unwrap();
+            order.reagent = kelotane;
+            order.amount = Units::whole(30);
+            order.plea = "We need more burn medicine for Medical's shelf.".into();
+            order.remedy = Some(crate::orders::Remedy::Stock(crate::orders::Need::Burns));
+            world.resource_mut::<BookView>().focused_order = Some(accepted);
+            world
+                .entity_mut(player)
+                .insert(InteractionMode::ReadingBook(None));
+        }
+        case if case.starts_with("medical-intake") => medical_intake_fixture(world, player, case),
         "menus" | "backpack" => {
             if case == "backpack" {
                 for (slot, title) in [
@@ -424,7 +554,8 @@ fn directory_fixture(world: &mut World, player: Entity, case: &str) {
                     } else {
                         StockLevel::Stocked
                     },
-                    supply_percent: Some([78, 15, 64, 91, 55, 24, 86][index]),
+                    supply_percent: (dept != Department::Medical)
+                        .then_some([78, 15, 64, 91, 55, 24, 86][index]),
                 },
                 crate::utility_ai::PublicAidStatus {
                     department: dept,
@@ -438,11 +569,18 @@ fn directory_fixture(world: &mut World, player: Entity, case: &str) {
                                 injury: injury.into(),
                                 level: StockLevel::from_doses(doses),
                                 doses,
+
+                                remaining: chem_sim::Units::whole(doses as i32 * 5),
+                                partial: chem_sim::Units::ZERO,
+                                incoming: chem_sim::Units::ZERO,
+                                shared: false,
                             })
                             .collect()
                     } else {
                         Vec::new()
                     },
+
+                    notice: None,
                 },
             ));
         }
@@ -914,6 +1052,56 @@ fn render_ui_design_previews() {
             visible_text >= 10,
             "{case}: the production UI has no measured content"
         );
+        if case.starts_with("medical-intake") {
+            for (_, node, transform) in world
+                .query::<(&PanelAction, &ComputedNode, &UiGlobalTransform)>()
+                .iter(world)
+                .filter(|(action, ..)| {
+                    matches!(
+                        action,
+                        PanelAction::DonateMedicalMedicine | PanelAction::Close
+                    )
+                })
+            {
+                let bounds = Rect::from_center_size(transform.translation, node.size());
+                assert!(
+                    node.size().min_element() > 0.0
+                        && bounds.min.cmpge(Vec2::ZERO).all()
+                        && bounds.max.cmple(viewport + Vec2::ONE).all(),
+                    "{case}: intake control is outside the viewport: {bounds:?}"
+                );
+            }
+            let (pane, transform) = world
+                .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<ScrollPane>>()
+                .single(world)
+                .expect("the intake has one stock and handoff pane");
+            let visible = Rect::from_center_size(transform.translation, pane.size());
+            let mut classes = 0;
+            for (text, node, transform) in world
+                .query::<(&Text, &ComputedNode, &UiGlobalTransform)>()
+                .iter(world)
+            {
+                let class = text.0.strip_suffix(" *").unwrap_or(&text.0);
+                let is_class = matches!(
+                    class,
+                    "Burns" | "Trauma" | "Poison" | "Breathing" | "Concussion"
+                );
+                if !is_class && !text.0.starts_with("* Shared medicine.") {
+                    continue;
+                }
+                classes += usize::from(is_class);
+                let bounds = Rect::from_center_size(transform.translation, node.size());
+                assert!(
+                    bounds.min.cmpge(visible.min - Vec2::ONE).all()
+                        && bounds.max.cmple(visible.max + Vec2::ONE).all(),
+                    "{case}: {class} is clipped at this UI scale: {bounds:?}, pane {visible:?}"
+                );
+            }
+            assert_eq!(
+                classes, 5,
+                "{case}: the intake must show exactly five medicine classes"
+            );
+        }
         if case.starts_with("crew-") {
             for (key, node) in world
                 .query::<(&crew_directory::DirectoryPane, &ComputedNode)>()
@@ -976,6 +1164,13 @@ fn render_ui_design_previews() {
     for case in [
         "menus",
         "backpack",
+        "medical-comparison",
+        "medical-intake",
+        "medical-intake-empty",
+        "medical-intake-unlabelled",
+        "medical-intake-assessment",
+        "medical-intake-stored",
+        "medical-intake-busy",
         "standing-board",
         "engineering-shop",
         "botany-shop",
@@ -1046,6 +1241,8 @@ fn render_ui_design_previews() {
     for case in [
         "backpack",
         "botany-shop",
+        "medical-intake-assessment",
+        "medical-intake-stored",
         "locker-full",
         "reaction-chamber",
         "recipe-book",
@@ -1072,6 +1269,12 @@ fn render_ui_design_previews() {
         for case in [
             "backpack",
             "menus",
+            "medical-comparison",
+            "medical-intake",
+            "medical-intake-empty",
+            "medical-intake-assessment",
+            "medical-intake-stored",
+            "medical-intake-busy",
             "standing-board",
             "locker-full",
             "reaction-chamber",

@@ -20,9 +20,10 @@
 //     under — unconditionally, with a plain `Heal` — or a medic would carry
 //     back a batch that cannot help this particular patient.
 //
-// `exact` and `minimum_purity` are also what decides where treatment comes
-// from: a tier with neither can be treated from Medical's shelf, and one with
-// either always comes to the counter for a batch made to spec.
+// Shelf stock is checked first, including specialist medicine. `exact` needs
+// the named treatment, and `minimum_purity` needs valid Analyzer evidence for
+// the remaining batch. Missing or insufficiently verified stock comes to the
+// counter for a batch made to spec.
 //
 // `{patient}` in a plea is replaced with the casualty's name. Pleas are the
 // ones the fabricated orders used, reworded to be about somebody real.

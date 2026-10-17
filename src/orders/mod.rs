@@ -644,9 +644,15 @@ pub struct OrderUse {
     /// the category still counts as a delivery, but only as a stopgap — see
     /// [`STOPGAP_STANDING`]. Zero asks for nothing in particular.
     pub wanted_potency: u32,
+    pub return_stock: Option<Need>,
 }
 
 impl OrderUse {
+    pub fn returning_to_stock(mut self, need: Need) -> Self {
+        self.return_stock = Some(need);
+        self
+    }
+
     pub fn wanting_potency(self, wanted_potency: u32) -> Self {
         Self {
             wanted_potency,
@@ -668,6 +674,7 @@ impl OrderUse {
             route,
             dose,
             wanted_potency: 0,
+            return_stock: None,
         }
     }
 }
@@ -757,15 +764,74 @@ enum FulfillmentTravel {
 /// Authority-only custody and application state after Chemistry handoff.
 #[derive(Component, Clone, Copy, Debug)]
 pub(crate) struct CarryingFulfillment {
-    container: Entity,
+    pub(crate) container: Entity,
     beneficiary: Entity,
     source: Option<Entity>,
     use_destination: Vec3,
     route: Route,
     dose: Units,
-    supplier: Option<Entity>,
+    pub(crate) supplier: Option<Entity>,
     believed_label: bool,
     travel: FulfillmentTravel,
+    /// A stock destination never implies consuming the bottle.
+    pub(crate) stock: Option<Need>,
+    pub(crate) supplier_account: Option<crate::net::AccountId>,
+    return_stock: Option<Need>,
+}
+
+/// The same physical carry path is used by new deliveries and restored
+/// shipments. Destination comes from the authored intake, not a stale point.
+pub(crate) fn carry_medical_stock(
+    commands: &mut Commands,
+    carrier: Entity,
+    container: Entity,
+    need: Need,
+    supplier: Option<Entity>,
+    supplied_account: Option<crate::net::AccountId>,
+) {
+    commands
+        .entity(container)
+        .remove::<InSlot>()
+        .remove::<InSlotB>()
+        .remove::<InSlotC>()
+        .remove::<Stored>()
+        .remove::<InventorySlot>()
+        .insert(HeldBy(carrier));
+    commands.queue(move |world: &mut World| {
+        let destination = world
+            .get_resource::<crate::utility_ai::UtilitySpots>()
+            .and_then(|spots| spots.get("medical.aid_intake"))
+            .map(|spot| spot.at);
+        if let Some(at) = destination {
+            let supplier_account = supplied_account.or_else(|| {
+                supplier.and_then(|entity| {
+                    world
+                        .get::<crate::player::PlayerAccount>(entity)
+                        .map(|account| account.0)
+                })
+            });
+            world.entity_mut(carrier).insert((
+                CrewRoute::to(at),
+                CarryingFulfillment {
+                    container,
+                    beneficiary: carrier,
+                    source: None,
+                    use_destination: at,
+                    route: Route::Injected,
+                    dose: Units::ZERO,
+                    supplier,
+                    believed_label: false,
+                    travel: FulfillmentTravel::ToUseDestination,
+                    stock: Some(need),
+                    return_stock: None,
+                    supplier_account,
+                },
+                crate::utility_ai::NpcActivity::Traveling,
+            ));
+        } else {
+            world.entity_mut(container).remove::<HeldBy>();
+        }
+    });
 }
 
 /// Revokes a linked-delivery custody leg when another controller takes the
@@ -1790,7 +1856,7 @@ pub fn grade(
     // Only single-dose forms can overdose. A beaker is bulk supply that gets
     // measured out later; a pill is swallowed whole and a syringe goes straight
     // in, which makes it the least forgiving of the three.
-    if kind.is_single_dose() {
+    if kind.is_single_dose() && !matches!(wanted, Wanted::Remedy(Remedy::Stock(_))) {
         if let Some(threshold) = db.reagents.get(reagent).overdose {
             if supplied > threshold {
                 return (Outcome::Overdose, Some(reagent));
@@ -3012,7 +3078,11 @@ fn complete_delivery(
     let mut credits = 0;
     if let (true, Some(payer), Some(reagent)) = (outcome.is_good(), payer, matched) {
         let steps = db.synthesis_steps().get(&reagent).copied().unwrap_or(0);
-        let purity = if believed.is_some() { 1.0 } else { delivered_purity };
+        let purity = if believed.is_some() {
+            1.0
+        } else {
+            delivered_purity
+        };
         let paid_potency = if stopgap { 1 } else { potency };
         credits = delivery_pay(steps, paid_potency, purity);
         shift.bank_pay(payer, credits);
@@ -3071,7 +3141,9 @@ fn complete_delivery(
         outcome
     );
 
-    if let Some(retains) = retains {
+    if let Some(need) = crate::utility_ai::medical_stock::stock_need(order) {
+        carry_medical_stock(commands, crew, container_entity, need, actor, None);
+    } else if let Some(retains) = retains {
         // The requester keeps it. Checked before both dispositions below
         // because the point of this request is possession: this batch must not
         // be drunk on the spot, and its container must not be destroyed at the
@@ -3138,6 +3210,9 @@ fn complete_delivery(
                 supplier: actor,
                 believed_label: believed.is_some(),
                 travel,
+                stock: None,
+                return_stock: use_plan.return_stock,
+                supplier_account: None,
             },
             crate::utility_ai::NpcActivity::Traveling,
         ));
@@ -3322,9 +3397,18 @@ fn apply_carried_fulfillments(
         (&Transform, &mut Body, &mut Bloodstream),
         (Without<Container>, Without<CarryingFulfillment>),
     >,
+    intakes: Option<ResMut<crate::utility_ai::AidIntakes>>,
+    time: Res<Time>,
+    labels: Query<(
+        Option<&crate::labels::Label>,
+        Option<&crate::analysis_reports::ClippedReport>,
+        Option<&crate::analysis_reports::SampleId>,
+    )>,
+    accounts: Query<&crate::player::PlayerAccount>,
     mut containers: Query<(&mut Container, Option<&mut Transform>), Without<CarryingFulfillment>>,
 ) {
     const APPLICATION_REACH: f32 = 1.35;
+    let mut intakes = intakes;
 
     for (
         carrier,
@@ -3449,6 +3533,67 @@ fn apply_carried_fulfillments(
             continue;
         }
 
+        if let Some(need) = fulfillment.stock {
+            // A bad handover or an in-transit reaction may leave no liquid.
+            // It must finish the trip rather than wait forever for an intake
+            // to accept an empty batch.
+            if container.solution.is_empty() {
+                commands.entity(fulfillment.container).despawn();
+                commands
+                    .entity(carrier)
+                    .remove::<CarryingFulfillment>()
+                    .remove::<RetainsDelivery>()
+                    .remove::<crate::crew::AtCounter>();
+                route.leave();
+                continue;
+            }
+            if carrier_transform
+                .translation
+                .distance(fulfillment.use_destination)
+                > APPLICATION_REACH
+            {
+                *route = CrewRoute::to(fulfillment.use_destination);
+                continue;
+            }
+            let Some(intakes) = intakes.as_deref_mut() else {
+                continue;
+            };
+            let (label, report, sample) = labels
+                .get(fulfillment.container)
+                .unwrap_or((None, None, None));
+            let report =
+                report.filter(|report| sample.is_some_and(|sample| sample.0 == report.0.sample));
+            let provenance = crate::utility_ai::AidProvenance {
+                contributor: fulfillment.supplier.unwrap_or(Entity::PLACEHOLDER),
+                claimed_label: label.map(|label| label.0.clone()),
+                offered_at: time.elapsed_secs(),
+                domain: crate::utility_ai::JobDomain::Medical,
+            };
+            if let Ok(id) = intakes.offer(
+                crate::utility_ai::JobDomain::Medical,
+                provenance,
+                container.solution.clone(),
+            ) {
+                let account = fulfillment.supplier_account.or_else(|| {
+                    fulfillment
+                        .supplier
+                        .and_then(|supplier| accounts.get(supplier).ok())
+                        .map(|a| a.0)
+                });
+                intakes.note_evidence(id, report.map(|report| &report.0), account, &db);
+                intakes.mark_ordered(id);
+                commands.entity(fulfillment.container).despawn();
+                commands
+                    .entity(carrier)
+                    .remove::<CarryingFulfillment>()
+                    .remove::<RetainsDelivery>()
+                    .remove::<crate::crew::AtCounter>();
+                route.leave();
+            }
+            let _ = need; // The label determines which shelf classes this real batch serves.
+            continue;
+        }
+
         let Ok((target_transform, mut target_body, mut target_blood)) =
             targets.get_mut(fulfillment.beneficiary)
         else {
@@ -3501,6 +3646,19 @@ fn apply_carried_fulfillments(
             illicit: outcome.illicit,
             overdose: outcome.overdose,
         });
+        if outcome.is_clean_help() && container.solution.total_volume().is_positive() {
+            if let Some(need) = fulfillment.return_stock {
+                carry_medical_stock(
+                    &mut commands,
+                    carrier,
+                    fulfillment.container,
+                    need,
+                    fulfillment.supplier,
+                    fulfillment.supplier_account,
+                );
+                continue;
+            }
+        }
         commands
             .entity(carrier)
             .remove::<CarryingFulfillment>()
@@ -4255,6 +4413,116 @@ mod tests {
     }
 
     #[test]
+    fn unused_patient_medicine_returns_to_the_same_intake_with_its_purity_evidence() {
+        let mut app = App::new();
+        let db = ChemDb(data());
+        let mut container = Container::new(ContainerKind::Bottle);
+        let _ = container
+            .solution
+            .add(db.reagent("kelotane"), Units::whole(12));
+        let report = crate::analysis_reports::AnalysisReport::measure(
+            &container.solution,
+            &db,
+            71,
+            0.0,
+            None,
+        );
+        app.insert_resource(db)
+            .init_resource::<Time>()
+            .init_resource::<crate::utility_ai::AidIntakes>()
+            .add_message::<ChemicalExposure>()
+            .add_message::<FulfillmentApplied>()
+            .add_systems(Update, apply_carried_fulfillments);
+        let mut spots = crate::utility_ai::UtilitySpots::default();
+        spots.insert("medical.aid_intake", Vec3::ZERO, 1);
+        app.insert_resource(spots);
+        let mut body = Body::default();
+        body.0.damage.burn = Units::whole(18);
+        let patient = app
+            .world_mut()
+            .spawn((Transform::default(), body, Bloodstream::default()))
+            .id();
+        let carrier = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                CrewRoute::standing(),
+                Body::default(),
+                Bloodstream::default(),
+            ))
+            .id();
+        let bottle = app
+            .world_mut()
+            .spawn((
+                container,
+                HeldBy(carrier),
+                crate::labels::Label("Kelotane".into()),
+                crate::analysis_reports::SampleId(71),
+                crate::analysis_reports::ClippedReport(report.clone()),
+            ))
+            .id();
+        let supplier = crate::net::AccountId::from_bytes([18; 16]);
+        app.world_mut()
+            .entity_mut(carrier)
+            .insert(CarryingFulfillment {
+                container: bottle,
+                beneficiary: patient,
+                source: None,
+                use_destination: Vec3::ZERO,
+                route: Route::Patched,
+                dose: Units::whole(5),
+                supplier: None,
+                believed_label: false,
+                travel: FulfillmentTravel::ToUseDestination,
+                stock: None,
+                return_stock: Some(Need::Burns),
+                supplier_account: Some(supplier),
+            });
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<Container>(bottle)
+                .unwrap()
+                .solution
+                .total_volume(),
+            Units::whole(7)
+        );
+        assert_eq!(app.world().get::<HeldBy>(bottle).unwrap().0, carrier);
+        assert_eq!(
+            app.world()
+                .get::<CarryingFulfillment>(carrier)
+                .unwrap()
+                .stock,
+            Some(Need::Burns)
+        );
+        assert!(app
+            .world()
+            .resource::<crate::utility_ai::AidIntakes>()
+            .is_empty());
+        // Production navigation owns this arrival. The separate map-route
+        // regression verifies the physical walk to this same stock destination.
+        app.world_mut()
+            .entity_mut(carrier)
+            .insert(CrewRoute::standing());
+        app.update();
+        let batch = app
+            .world()
+            .resource::<crate::utility_ai::AidIntakes>()
+            .in_intake(crate::utility_ai::JobDomain::Medical)
+            .unwrap();
+        assert_eq!(batch.contents.total_volume(), Units::whole(7));
+        assert_eq!(batch.provenance.claimed_label.as_deref(), Some("Kelotane"));
+        assert_eq!(batch.verified.as_ref(), Some(&report));
+        assert_eq!(batch.contributor_account, Some(supplier));
+        assert!(app.world().get_entity(bottle).is_err());
+        assert_eq!(
+            app.world().resource::<Messages<FulfillmentApplied>>().len(),
+            1,
+            "the carrier never administers another dose at the intake"
+        );
+    }
+
+    #[test]
     fn a_missing_linked_patient_never_falls_back_to_dosing_the_carrier() {
         let mut app = linked_fulfillment_app();
         let kelotane = reagent_id(&app, "kelotane");
@@ -4359,6 +4627,7 @@ mod tests {
         let data = data();
         let mut app = App::new();
         app.insert_resource(ChemDb(data.clone()))
+            .init_resource::<Time>()
             .add_message::<ChemicalExposure>()
             .add_message::<FulfillmentApplied>()
             .add_systems(Update, apply_carried_fulfillments);
@@ -4386,6 +4655,11 @@ mod tests {
                 supplier: None,
                 believed_label: false,
                 travel: FulfillmentTravel::ToUseDestination,
+
+                stock: None,
+                return_stock: None,
+
+                supplier_account: None,
             },
         ));
 
@@ -5646,9 +5920,18 @@ mod tests {
     #[test]
     fn harder_cleaner_stronger_deliveries_pay_more() {
         assert_eq!(delivery_pay(0, 0, 1.0), BASE_PAY, "dispenser stock");
-        assert!(delivery_pay(3, 1, 1.0) > delivery_pay(1, 1, 1.0), "deeper recipe");
-        assert!(delivery_pay(1, 3, 1.0) > delivery_pay(1, 1, 1.0), "stronger medicine");
-        assert!(delivery_pay(1, 1, 0.5) < delivery_pay(1, 1, 1.0), "impure batch");
+        assert!(
+            delivery_pay(3, 1, 1.0) > delivery_pay(1, 1, 1.0),
+            "deeper recipe"
+        );
+        assert!(
+            delivery_pay(1, 3, 1.0) > delivery_pay(1, 1, 1.0),
+            "stronger medicine"
+        );
+        assert!(
+            delivery_pay(1, 1, 0.5) < delivery_pay(1, 1, 1.0),
+            "impure batch"
+        );
     }
 
     #[test]
@@ -6693,5 +6976,164 @@ mod tests {
                 request.reagent
             );
         }
+    }
+    #[test]
+    fn a_thirty_unit_stock_bottle_is_bulk_but_a_patient_bottle_is_a_dose() {
+        let db = db();
+        let mut solution = Solution::unbounded();
+        let _ = solution.add(db.reagent("kelotane"), Units::whole(30));
+        assert_eq!(
+            grade(
+                Wanted::Remedy(Remedy::Stock(Need::Burns)),
+                Units::whole(30),
+                &solution,
+                ContainerKind::Bottle,
+                &db
+            )
+            .0,
+            Outcome::Success
+        );
+        assert_eq!(
+            grade(
+                Wanted::Remedy(Remedy::Treat(Need::Burns)),
+                Units::whole(30),
+                &solution,
+                ContainerKind::Bottle,
+                &db
+            )
+            .0,
+            Outcome::Overdose
+        );
+        assert_eq!(
+            grade(
+                Wanted::Remedy(Remedy::Stock(Need::Poisoning)),
+                Units::whole(30),
+                &solution,
+                ContainerKind::Bottle,
+                &db
+            )
+            .0,
+            Outcome::Wrong
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "trenchbroom")]
+    fn stock_delivery_walks_back_with_the_real_bottle_before_entering_medical_intake() {
+        let mut app = linked_fulfillment_app();
+        app.init_resource::<crate::utility_ai::AidIntakes>()
+            .init_resource::<crate::utility_ai::UtilitySpots>();
+        let markers = crate::lab::CrisisSpots::authored();
+        let destination = markers.get("medical.aid_intake").unwrap().translation;
+        let destination = Vec3::new(destination.x, crate::crew::BODY_OFFSET, destination.z);
+        let areas = crate::lab::tb_map::authored_walkable_areas();
+        app.insert_resource(crate::nav::NavGraph::build(&areas, crate::nav::NAV_RADIUS));
+        app.world_mut()
+            .resource_mut::<crate::utility_ai::UtilitySpots>()
+            .insert("medical.aid_intake", destination, 1);
+        let doctor = waiting_crew_in_lane(
+            &mut app,
+            "Dr. Vance",
+            "kelotane",
+            30,
+            300.0,
+            true,
+            DeliveryLane::Medical,
+        );
+        app.world_mut().get_mut::<Order>(doctor).unwrap().remedy = Some(Remedy::Stock(Need::Burns));
+        app.world_mut().entity_mut(doctor).insert((
+            Transform::from_translation({
+                let at = markers.get("delivery.medical").unwrap().translation;
+                Vec3::new(at.x, crate::crew::BODY_OFFSET, at.z)
+            }),
+            Body::default(),
+            Bloodstream::default(),
+            crate::crew::ReturnsToDuty,
+            crate::crew::AtCounter(DeliveryLane::Medical),
+        ));
+        let (_, bottle) = window_with_lane(&mut app, &[("kelotane", 30)], DeliveryLane::Medical);
+        app.world_mut().get_mut::<Container>(bottle).unwrap().kind = ContainerKind::Bottle;
+        app.world_mut()
+            .entity_mut(bottle)
+            .insert(crate::labels::Label("Kelotane".into()));
+        app.update();
+        assert_eq!(outcomes(&app), vec![("Dr. Vance".into(), Outcome::Success)]);
+        assert_eq!(app.world().get::<HeldBy>(bottle).unwrap().0, doctor);
+        assert!(app
+            .world()
+            .resource::<crate::utility_ai::AidIntakes>()
+            .in_intake(crate::utility_ai::JobDomain::Medical)
+            .is_none());
+        for _ in 0..6000 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(50));
+            app.update();
+            if app
+                .world()
+                .resource::<crate::utility_ai::AidIntakes>()
+                .in_intake(crate::utility_ai::JobDomain::Medical)
+                .is_some()
+            {
+                break;
+            }
+        }
+        let batch = app
+            .world()
+            .resource::<crate::utility_ai::AidIntakes>()
+            .in_intake(crate::utility_ai::JobDomain::Medical)
+            .expect("doctor reached the actual intake");
+        assert_eq!(batch.contents.total_volume(), Units::whole(30));
+        assert_eq!(batch.provenance.claimed_label.as_deref(), Some("Kelotane"));
+        assert_eq!(batch.state, crate::utility_ai::AidState::AwaitingAssessment);
+        assert!(
+            batch.consequences_applied,
+            "the paid stock order cannot pay another donation reward"
+        );
+        assert!(app.world().get_entity(bottle).is_err());
+        assert!(app.world().get::<Bloodstream>(doctor).unwrap().0.is_empty());
+    }
+    #[test]
+    fn an_empty_stock_bottle_finishes_the_trip_without_jamming_the_intake() {
+        let mut app = linked_fulfillment_app();
+        app.init_resource::<crate::utility_ai::AidIntakes>();
+        let mut spots = crate::utility_ai::UtilitySpots::default();
+        spots.insert("medical.aid_intake", Vec3::ZERO, 1);
+        app.insert_resource(spots);
+        let carrier = app
+            .world_mut()
+            .spawn((
+                Transform::default(),
+                Body::default(),
+                Bloodstream::default(),
+            ))
+            .id();
+        let bottle = app
+            .world_mut()
+            .spawn((Container::new(ContainerKind::Bottle), Transform::default()))
+            .id();
+        carry_medical_stock(
+            &mut app.world_mut().commands(),
+            carrier,
+            bottle,
+            Need::Burns,
+            None,
+            None,
+        );
+        app.world_mut().flush();
+        app.world_mut()
+            .entity_mut(carrier)
+            .insert(CrewRoute::standing());
+        app.update();
+        assert!(app.world().get::<CarryingFulfillment>(carrier).is_none());
+        assert!(app.world().get_entity(bottle).is_err());
+        assert!(app
+            .world()
+            .resource::<crate::utility_ai::AidIntakes>()
+            .is_empty());
+        assert_eq!(
+            app.world().get::<CrewRoute>(carrier).unwrap().phase,
+            CrewPhase::Leaving
+        );
     }
 }

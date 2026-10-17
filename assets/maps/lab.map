@@ -2705,12 +2705,21 @@
 "lane" "medical"
 "angles" "0 90 0"
 }
-// Shared Storage: the locker Medical stocks its shelf from.
+// Medical storage sits flush with the ward wall. Keep its existing stable id
+// so stored items follow the cabinet when an existing career is loaded.
 {
 "classname" "machine_spot"
-"origin" "38 470 0"
+"origin" "101 820 0"
 "id" "locker.shared"
 "kind" "Locker"
+"angles" "0 0 0"
+}
+// Wall-mounted donation mailbox in the Medical delivery / Shared Storage room.
+{
+"classname" "machine_spot"
+"origin" "46 470 40"
+"id" "medical.supply_intake"
+"kind" "MedicalSupplyIntake"
 "angles" "0 0 0"
 }
 // Medical's way into Shared Storage. Training keeps it shut like every door.
@@ -3238,8 +3247,8 @@
 {
 "classname" "func_walkable"
 "room" "Shared Storage"
-// Shared by Chemistry and Medical: stock goes in the shared locker, Medical
-// collects it through its own door. Medical's order hatch stays in the north wall.
+// Shared by Chemistry and Medical: donations enter through the wall mailbox.
+// Medical's order hatch and staff access remain on the west side.
 {
 ( -200 300 0 ) ( -200 650 0 ) ( -200 300 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
 ( -200 300 0 ) ( -200 300 20 ) ( 60 300 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
@@ -7035,7 +7044,8 @@
 // entity 251
 {
 "classname" "decoration_spot"
-"origin" "98 890 0"
+// Leave the relocated storage cabinet clear of the waiting row's last seat.
+"origin" "98 914 0"
 "kind" "med.waiting_row"
 "angles" "0 0 0"
 }
@@ -8491,7 +8501,7 @@
 // origin to "fix" a missing intake.
 {
 "classname" "utility_spot"
-"origin" "-20 470 0"
+"origin" "-14 470 0"
 "id" "medical.aid_intake"
 "capacity" "1"
 }

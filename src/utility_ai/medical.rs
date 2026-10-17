@@ -59,9 +59,7 @@ pub(super) const MEDICAL_ROSTER: DepartmentRoster = DepartmentRoster {
 };
 const MEDICAL_BEDS: [&str; 2] = ["medical.bed.1", "medical.bed.2"];
 const RESPONSE_SECONDS: f32 = 2.0;
-const STANDARD_BURN_CARE_SECONDS: f32 = 12.0;
-const STANDARD_BURN_CARE_UNITS: i32 = 18;
-const STANDARD_CARE_MAX_SEVERITY: f32 = 0.45;
+const ASSESSMENT_SECONDS: f32 = 12.0;
 const TREATMENT_REQUEST_RETRY_SECONDS: f32 = 5.0;
 const TREATMENT_OBSERVATION_SECONDS: f32 = 45.0;
 const TREATMENT_ORDER_AMOUNT: i32 = 10;
@@ -1229,111 +1227,24 @@ fn discharge(
 }
 
 #[allow(clippy::type_complexity)]
+/// Admission provides diagnosis and a bed, never free chemical healing.
 fn tick_inpatient_care(
-    mut commands: Commands,
     time: Res<Time>,
     mut cases: ResMut<MedicalCaseLedger>,
-    mut incidents: ResMut<IncidentLedger>,
-    mut reservations: ResMut<ReservationBook>,
-    mut resolved: MessageWriter<IncidentResolved>,
-    mut patients: Query<(
-        Entity,
-        Option<&CrewMember>,
-        &MedicalPatient,
-        &mut InpatientCare,
-        &mut crate::body::Body,
-        Option<&mut crate::body::Bloodstream>,
-        &mut ControlOwner,
-        &mut LocomotionOwner,
-        &mut NpcActivity,
-        &mut NpcPosture,
-        Has<ReturnedOnDischarge>,
-    )>,
+    mut patients: Query<(&MedicalPatient, &mut InpatientCare)>,
 ) {
-    for (
-        entity,
-        member,
-        patient,
-        mut care,
-        mut body,
-        mut blood,
-        mut owner,
-        mut locomotion,
-        mut activity,
-        mut posture,
-        returned,
-    ) in &mut patients
-    {
+    for (patient, mut care) in &mut patients {
         care.elapsed += time.delta_secs();
-        if care.elapsed < STANDARD_BURN_CARE_SECONDS {
+        if care.case != patient.case || care.elapsed < ASSESSMENT_SECONDS {
             continue;
         }
-        if care.case != patient.case {
-            continue;
+        if let Some(case) = cases.cases.get_mut(&care.case) {
+            if matches!(case.status, MedicalCaseStatus::Admitted { .. }) {
+                case.status = MedicalCaseStatus::NeedsTreatment;
+                case.next_request_at = time.elapsed_secs();
+                care.elapsed = 0.0;
+            }
         }
-        let Some(case) = cases.get(care.case).cloned() else {
-            continue;
-        };
-        if !matches!(case.status, MedicalCaseStatus::Admitted { .. }) {
-            continue;
-        }
-
-        let needs_linked_treatment =
-            case.kind != IncidentKind::Burn || case.severity.get() > STANDARD_CARE_MAX_SEVERITY;
-        if needs_linked_treatment {
-            let active_case = cases
-                .cases
-                .get_mut(&care.case)
-                .expect("the inpatient case still exists");
-            active_case.status = MedicalCaseStatus::NeedsTreatment;
-            active_case.next_request_at = time.elapsed_secs();
-            care.elapsed = 0.0;
-            continue;
-        }
-
-        let previously_collapsed = body.0.collapsed;
-        body.0.heal(chem_sim::Damage::of(
-            chem_sim::DamageKind::Burn,
-            chem_sim::Units::whole(STANDARD_BURN_CARE_UNITS),
-        ));
-        if let Some(blood) = blood.as_deref_mut() {
-            blood
-                .0
-                .reconcile_collapse(&mut body.0, previously_collapsed);
-        }
-        if body.0.collapsed
-            || blood
-                .as_deref()
-                .is_some_and(|blood| blood.0.incapacitated())
-        {
-            let active_case = cases
-                .cases
-                .get_mut(&care.case)
-                .expect("the inpatient case still exists");
-            active_case.status = MedicalCaseStatus::NeedsTreatment;
-            active_case.next_request_at = time.elapsed_secs();
-            care.elapsed = 0.0;
-            continue;
-        }
-        resolve_case_incidents(&case, &mut incidents, &mut resolved);
-        cases
-            .cases
-            .get_mut(&care.case)
-            .expect("the inpatient case still exists")
-            .status = MedicalCaseStatus::Resolved;
-        reservations.release_owner(care.bed_claim);
-        commands.entity(case.source_entity).despawn();
-
-        discharge(
-            &mut commands,
-            entity,
-            member,
-            returned,
-            &mut owner,
-            &mut locomotion,
-            &mut activity,
-            &mut posture,
-        );
     }
 }
 
@@ -1660,28 +1571,6 @@ pub(super) fn label_treats(db: &crate::chem_data::ChemDb, label: &str, kind: Inc
     })
 }
 
-/// The oldest bottle on Medical's shelf whose label treats this injury.
-///
-/// Unlabelled stock never qualifies: staff do not dose a patient from a bottle
-/// when they cannot say what is in it.
-fn shelf_dose_for(
-    intakes: &super::aid::AidIntakes,
-    db: &crate::chem_data::ChemDb,
-    kind: IncidentKind,
-) -> Option<super::aid::AidBatchId> {
-    intakes
-        .shelf(JobDomain::Medical)
-        .find(|batch| {
-            !batch.contents.is_empty()
-                && batch
-                    .provenance
-                    .claimed_label
-                    .as_deref()
-                    .is_some_and(|label| label_treats(db, label, kind))
-        })
-        .map(|batch| batch.id)
-}
-
 /// The injuries Medical treats from its shelf, with the name the Crew menu
 /// shows. Only kinds a real accident can produce belong here — the page must
 /// never offer readiness for an injury the station cannot cause.
@@ -1704,7 +1593,7 @@ pub(super) fn shelf_readiness(
     SHELF_INJURIES
         .iter()
         .map(|(kind, name)| {
-            let doses: u32 = intakes
+            let batches: Vec<_> = intakes
                 .shelf(JobDomain::Medical)
                 .filter(|batch| {
                     batch
@@ -1713,34 +1602,86 @@ pub(super) fn shelf_readiness(
                         .as_deref()
                         .is_some_and(|label| label_treats(db, label, *kind))
                 })
-                // Rounded up: a medic draws until the bottle is empty, so a
-                // 14u bottle is three draws (5, 5, 4), not two.
+                .collect();
+            let remaining = batches.iter().fold(Units::ZERO, |sum, batch| {
+                sum + batch.contents.total_volume()
+            });
+            // Partial bottles are shown as remaining liquid, never promised as a
+            // complete dose. Staff do not mix unrelated batches to fabricate one.
+            let doses = batches
+                .iter()
                 .map(|batch| {
-                    (batch.contents.total_volume().as_f32() / TREATMENT_DOSE as f32).ceil() as u32
+                    (batch.contents.total_volume().raw() / super::medical_stock::DOSE.raw()) as u32
                 })
                 .sum();
+            let partial = remaining - super::medical_stock::DOSE * doses as i32;
+            let shared = batches.iter().any(|batch| {
+                SHELF_INJURIES
+                    .iter()
+                    .filter(|(kind, _)| {
+                        batch
+                            .provenance
+                            .claimed_label
+                            .as_deref()
+                            .is_some_and(|label| label_treats(db, label, *kind))
+                    })
+                    .count()
+                    > 1
+            });
             super::aid::StockReading {
                 injury: (*name).to_string(),
                 level: super::aid::StockLevel::from_doses(doses),
                 doses,
+                remaining,
+                partial,
+                incoming: Units::ZERO,
+                shared,
             }
         })
         .collect()
 }
 
-/// Whether this case is routine enough to treat from the shelf at all.
-///
-/// Routine means the tier this case would ask for names nothing exact: any
-/// burn treatment will do, so a labelled bottle of one is enough. A case whose
-/// tier names a reagent or a purity needs a batch made for it, however much
-/// else is on the shelf.
-fn stock_can_treat(
+/// Staff may use specialist stock too, provided they have the required
+/// named medicine and validated purity evidence. A label is not an analysis.
+fn case_shelf_dose_for(
+    intakes: &super::aid::AidIntakes,
+    db: &crate::chem_data::ChemDb,
     case: &MedicalCase,
     shift: Option<&crate::orders::Shift>,
     knowledge: Option<&crate::knowledge::Knowledge>,
-    db: Option<&crate::chem_data::ChemDb>,
-) -> bool {
-    chosen_tier(case, shift, knowledge, db).is_some_and(TreatmentTier::shelf_may_serve)
+) -> Option<super::aid::AidBatchId> {
+    let tier = chosen_tier(case, shift, knowledge, Some(db))?;
+    intakes
+        .shelf(JobDomain::Medical)
+        .find(|batch| {
+            if batch.contents.total_volume() < super::medical_stock::DOSE {
+                return false;
+            }
+            let Some(label) = batch.provenance.claimed_label.as_deref() else {
+                return false;
+            };
+            if !label_treats(db, label, case.kind) {
+                return false;
+            }
+            let requested = db.reagents.get(db.reagent(&tier.reagent));
+            if tier.exact
+                && !label
+                    .to_lowercase()
+                    .contains(&requested.name.to_lowercase())
+                && !label.to_lowercase().contains(&requested.key.to_lowercase())
+            {
+                return false;
+            }
+            tier.minimum_purity <= 0.0
+                || batch.verified.as_ref().is_some_and(|report| {
+                    report.certifies_remaining(&batch.contents, db)
+                        && report.chemicals.iter().any(|chemical| {
+                            chemical.key == tier.reagent
+                                && chemical.purity + f32::EPSILON >= tier.minimum_purity
+                        })
+                })
+        })
+        .map(|batch| batch.id)
 }
 
 fn stock_ticket_id(case: MedicalCaseId) -> JobTicketId {
@@ -1770,11 +1711,13 @@ fn publish_treatment_request_jobs(
     for case in cases.iter() {
         let stock_ticket = stock_ticket_id(case.id);
         let from_stock = case.status == MedicalCaseStatus::NeedsTreatment
-            && stock_can_treat(case, shift.as_deref(), knowledge.as_deref(), db.as_deref())
             && intakes
                 .as_deref()
                 .zip(db.as_deref())
-                .is_some_and(|(intakes, db)| shelf_dose_for(intakes, db, case.kind).is_some());
+                .is_some_and(|(intakes, db)| {
+                    case_shelf_dose_for(intakes, db, case, shift.as_deref(), knowledge.as_deref())
+                        .is_some()
+                });
         // Withdraw shelf work nobody has started once it no longer applies —
         // the shelf ran dry or the case moved on. A medic already walking over
         // keeps their claim and finds out at the bedside.
@@ -1882,12 +1825,14 @@ fn treat_from_stock(
     mut cases: ResMut<MedicalCaseLedger>,
     intakes: Option<ResMut<super::aid::AidIntakes>>,
     db: Option<Res<crate::chem_data::ChemDb>>,
+    shift: Option<Res<crate::orders::Shift>>,
+    knowledge: Option<Res<crate::knowledge::Knowledge>>,
     mut exposures: MessageWriter<crate::chem_world::ChemicalExposure>,
     mut patients: Query<
         (&mut crate::body::Body, &mut crate::body::Bloodstream),
         With<MedicalPatient>,
     >,
-    chemists: Query<(), With<crate::player::Chemist>>,
+    chemists: Query<(Entity, Option<&crate::player::PlayerAccount>), With<crate::player::Chemist>>,
 ) {
     let (Some(mut intakes), Some(db)) = (intakes, db) else {
         return;
@@ -1918,19 +1863,28 @@ fn treat_from_stock(
         if case.status != MedicalCaseStatus::NeedsTreatment {
             continue;
         }
-        let Some(batch) = shelf_dose_for(&intakes, &db, case.kind) else {
+        let Some(batch) =
+            case_shelf_dose_for(&intakes, &db, &case, shift.as_deref(), knowledge.as_deref())
+        else {
             continue;
         };
         let Ok((mut body, mut blood)) = patients.get_mut(case.patient) else {
             continue;
         };
-        // Only a donor still in the game can answer for a bad bottle. After a
-        // reload the recorded entity is a placeholder, and blaming whoever
-        // reused that id would be worse than blaming nobody.
-        let supplier = intakes
-            .get(batch)
-            .map(|batch| batch.provenance.contributor)
-            .filter(|contributor| chemists.contains(*contributor));
+        // Rebind saved contributions to the returning account, never to an
+        // unrelated player who inherited the old transient entity id.
+        let supplier = intakes.get(batch).and_then(|batch| {
+            if let Some(account) = batch.contributor_account {
+                chemists
+                    .iter()
+                    .find(|(_, player)| player.is_some_and(|player| player.0 == account))
+                    .map(|(entity, _)| entity)
+            } else {
+                chemists
+                    .contains(batch.provenance.contributor)
+                    .then_some(batch.provenance.contributor)
+            }
+        });
         let Ok(dose) = intakes.take_dose(batch, Units::whole(TREATMENT_DOSE)) else {
             continue;
         };
@@ -2151,7 +2105,12 @@ fn start_pending_medical_requests(
                 route,
                 Units::whole(TREATMENT_DOSE),
             )
-            .wanting_potency(wanted_potency),
+            .wanting_potency(wanted_potency)
+            .returning_to_stock(
+                TreatedInjury::of(case.kind)
+                    .expect("supported medical case")
+                    .need(),
+            ),
             MedicalTreatmentRequester { case: start.case },
             Interactable::new(format!("{requester_name} - treatment request")),
         ));
@@ -2863,7 +2822,7 @@ mod tests {
             .0
             .apply(chem_sim::Damage::of(
                 chem_sim::DamageKind::Burn,
-                chem_sim::Units::whole(STANDARD_BURN_CARE_UNITS),
+                chem_sim::Units::whole(18),
             ));
         let responder = app
             .world_mut()
@@ -2957,7 +2916,7 @@ mod tests {
                 .world()
                 .resource::<MedicalCaseLedger>()
                 .get(MedicalCaseId(incident.0))
-                .is_some_and(|case| case.status == MedicalCaseStatus::Resolved)
+                .is_some_and(|case| case.status == MedicalCaseStatus::NeedsTreatment)
             {
                 break;
             }
@@ -2989,19 +2948,20 @@ mod tests {
                 .get(MedicalCaseId(incident.0))
                 .unwrap()
                 .status,
-            MedicalCaseStatus::Resolved,
+            MedicalCaseStatus::NeedsTreatment,
         );
         assert_eq!(
             app.world().get::<Body>(patient).unwrap().0.damage.burn,
-            chem_sim::Units::ZERO,
+            chem_sim::Units::whole(18),
+            "admission must not heal burns without consuming medicine",
         );
         assert_eq!(
             app.world().get::<ControlOwner>(patient),
-            Some(&ControlOwner::UtilityAction),
+            Some(&ControlOwner::MedicalTransport),
         );
         assert_eq!(
             app.world().get::<NpcPosture>(patient),
-            Some(&NpcPosture::Standing),
+            Some(&NpcPosture::Lying),
         );
         assert_eq!(
             app.world().get::<ControlOwner>(responder),
@@ -3011,7 +2971,8 @@ mod tests {
             app.world()
                 .resource::<ReservationBook>()
                 .active_claim_count(),
-            0,
+            1,
+            "the patient keeps the bed while waiting for medicine",
         );
         assert!(app.world().resource::<JobBoard>().is_empty());
         assert_eq!(
@@ -3020,7 +2981,7 @@ mod tests {
                 .get(incident)
                 .unwrap()
                 .status,
-            super::super::IncidentStatus::Resolved,
+            super::super::IncidentStatus::Active,
         );
     }
 
@@ -4197,7 +4158,7 @@ mod tests {
             .0
             .apply(chem_sim::Damage::of(
                 chem_sim::DamageKind::Burn,
-                chem_sim::Units::whole(STANDARD_BURN_CARE_UNITS),
+                chem_sim::Units::whole(18),
             ));
         // Standing right next to the body and still unable to answer is the
         // point: the gate is what this responder *knows*, not how far away
@@ -4805,7 +4766,7 @@ mod tests {
     }
 
     /// Staff never dose a patient from a bottle they cannot name. Falsified by
-    /// letting an unlabelled batch through `shelf_dose_for`: the stock ticket
+    /// letting an unlabelled batch through `case_shelf_dose_for`: the stock ticket
     /// appears.
     #[test]
     fn an_unlabelled_bottle_is_never_used_on_a_patient() {
@@ -5000,26 +4961,22 @@ mod tests {
         );
     }
 
-    /// Readiness tracks the doses a medic would actually find, rounding a
-    /// part-bottle up because medics draw it too, and falls as doses are used.
+    /// Only complete 5u doses are promised; a partial remainder stays physical.
     #[test]
     fn a_used_up_bottle_drops_readiness_to_out() {
         use super::super::aid::StockLevel;
-        let doses = |app: &App| {
+        let reading = |app: &App| {
             shelf_readiness(
                 app.world().resource::<super::super::aid::AidIntakes>(),
                 app.world().resource::<crate::chem_data::ChemDb>(),
-            )[1].doses
+            )[1]
+            .clone()
         };
         let mut app = stock_app();
         shelve(&mut app, Some("Bicaridine"), "bicaridine", 6);
-        assert_eq!(doses(&app), 2);
-        assert_eq!(
-            readiness(&app)[1].1,
-            StockLevel::Stocked,
-            "6u is two draws: 5 and 1"
-        );
-
+        assert_eq!(reading(&app).doses, 1);
+        assert_eq!(reading(&app).partial, Units::whole(1));
+        assert_eq!(reading(&app).level, StockLevel::Low);
         let bottle = app
             .world()
             .resource::<super::super::aid::AidIntakes>()
@@ -5027,20 +4984,23 @@ mod tests {
             .next()
             .unwrap()
             .id;
-        let dose = Units::whole(TREATMENT_DOSE);
         app.world_mut()
             .resource_mut::<super::super::aid::AidIntakes>()
-            .take_dose(bottle, dose)
+            .take_dose(bottle, super::super::medical_stock::DOSE)
             .unwrap();
-        assert_eq!(readiness(&app)[1].1, StockLevel::Low);
-        assert_eq!(doses(&app), 1);
-
-        app.world_mut()
-            .resource_mut::<super::super::aid::AidIntakes>()
-            .take_dose(bottle, dose)
-            .unwrap();
-        assert_eq!(readiness(&app)[1].1, StockLevel::Out);
-        assert_eq!(doses(&app), 0);
+        assert_eq!(reading(&app).level, StockLevel::Out);
+        assert_eq!(reading(&app).doses, 0);
+        assert_eq!(reading(&app).remaining, Units::whole(1));
+        assert_eq!(reading(&app).partial, Units::whole(1));
+        assert_eq!(
+            app.world()
+                .resource::<super::super::aid::AidIntakes>()
+                .get(bottle)
+                .unwrap()
+                .contents
+                .total_volume(),
+            Units::whole(1)
+        );
     }
 
     /// You stock Medical while a case is already waiting on the counter.
@@ -5057,5 +5017,147 @@ mod tests {
         app.update();
         assert!(!has_ticket(&app, JobTicketId(71)));
         assert!(has_ticket(&app, stock_ticket_id(MedicalCaseId(7))));
+    }
+    #[test]
+    fn suitable_verified_specialist_stock_is_used_instead_of_ordering_again() {
+        let mut app = stock_app();
+        app.insert_resource(crate::orders::Shift {
+            succeeded: 35,
+            ..default()
+        });
+        burned_patient(&mut app, 31, 0.7);
+        shelve(&mut app, Some("Rezadone"), "rezadone", 10);
+        let db = crate::chem_data::ChemDb(chemistry());
+        let batch = app
+            .world()
+            .resource::<super::super::AidIntakes>()
+            .shelf(JobDomain::Medical)
+            .next()
+            .unwrap();
+        let id = batch.id;
+        let report =
+            crate::analysis_reports::AnalysisReport::measure(&batch.contents, &db, 77, 0.0, None);
+        app.world_mut()
+            .resource_mut::<super::super::AidIntakes>()
+            .note_evidence(id, Some(&report), None, &db);
+        app.update();
+        assert!(has_ticket(&app, stock_ticket_id(MedicalCaseId(31))));
+        assert!(
+            !has_ticket(&app, JobTicketId(311)),
+            "no duplicate fresh-batch request"
+        );
+        let medic = app.world_mut().spawn_empty().id();
+        medic_finishes(&mut app, stock_ticket_id(MedicalCaseId(31)), medic);
+        assert_eq!(
+            app.world()
+                .resource::<super::super::AidIntakes>()
+                .get(id)
+                .unwrap()
+                .contents
+                .total_volume(),
+            Units::whole(5)
+        );
+        assert!(matches!(
+            case_status(&app, 31),
+            MedicalCaseStatus::RecoveringFromTreatment { .. }
+        ));
+        assert!(app
+            .world()
+            .resource::<super::super::AidIntakes>()
+            .get(id)
+            .unwrap()
+            .verified
+            .is_some());
+    }
+
+    #[test]
+    fn unverified_specialist_stock_cannot_satisfy_a_purity_controlled_case() {
+        let mut app = stock_app();
+        app.insert_resource(crate::orders::Shift {
+            succeeded: 35,
+            ..default()
+        });
+        burned_patient(&mut app, 32, 0.7);
+        shelve(&mut app, Some("Rezadone"), "rezadone", 10);
+        app.update();
+        assert!(!has_ticket(&app, stock_ticket_id(MedicalCaseId(32))));
+        assert!(has_ticket(
+            &app,
+            app.world()
+                .resource::<MedicalCaseLedger>()
+                .get(MedicalCaseId(32))
+                .unwrap()
+                .request_ticket
+        ));
+        assert_eq!(
+            app.world()
+                .resource::<super::super::AidIntakes>()
+                .shelf(JobDomain::Medical)
+                .next()
+                .unwrap()
+                .contents
+                .total_volume(),
+            Units::whole(10)
+        );
+    }
+    #[test]
+    fn saved_stock_rebinds_the_donor_account_without_blame_from_reused_entities() {
+        for donor_connected in [true, false] {
+            let mut app = stock_app();
+            burned_patient(&mut app, 40, 0.5);
+            shelve(&mut app, Some("Kelotane"), "kelotane", 10);
+            let account = crate::net::AccountId::from_bytes([42; 16]);
+            let decoy = app
+                .world_mut()
+                .spawn((
+                    crate::player::Chemist {
+                        client: bevy_replicon::prelude::ClientId::Server,
+                    },
+                    crate::player::PlayerAccount(crate::net::AccountId::from_bytes([1; 16])),
+                ))
+                .id();
+            let id = app
+                .world()
+                .resource::<super::super::AidIntakes>()
+                .shelf(JobDomain::Medical)
+                .next()
+                .unwrap()
+                .id;
+            let db = crate::chem_data::ChemDb(chemistry());
+            app.world_mut()
+                .resource_mut::<super::super::AidIntakes>()
+                .note_evidence(id, None, Some(account), &db);
+            let records = app
+                .world()
+                .resource::<super::super::AidIntakes>()
+                .snapshot();
+            app.world_mut()
+                .resource_mut::<super::super::AidIntakes>()
+                .restore(&records, decoy);
+            let donor = donor_connected.then(|| {
+                app.world_mut()
+                    .spawn((
+                        crate::player::Chemist {
+                            client: bevy_replicon::prelude::ClientId::Client(decoy),
+                        },
+                        crate::player::PlayerAccount(account),
+                    ))
+                    .id()
+            });
+            app.update();
+            let medic = app.world_mut().spawn_empty().id();
+            medic_finishes(&mut app, stock_ticket_id(MedicalCaseId(40)), medic);
+            let exposures: Vec<_> = app
+                .world_mut()
+                .resource_mut::<Messages<crate::chem_world::ChemicalExposure>>()
+                .drain()
+                .collect();
+            assert_eq!(exposures.len(), 1);
+            assert_eq!(
+                exposures[0].actor, donor,
+                "account ownership survives reload or a disconnected donor"
+            );
+            assert_ne!(exposures[0].actor, Some(decoy));
+        }
     }
 }

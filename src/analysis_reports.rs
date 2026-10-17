@@ -70,6 +70,27 @@ impl AnalysisReport {
             && self.ph == measured.ph
             && self.temperature == measured.temperature
     }
+    /// A staff-only proportional dose draw changes quantity, not composition.
+    /// A clipped report can still certify the remainder's purity; dilution,
+    /// replacement chemicals, quality changes or added volume invalidate it.
+    pub(crate) fn certifies_remaining(&self, solution: &Solution, db: &ChemDb) -> bool {
+        let original: i64 = self
+            .chemicals
+            .iter()
+            .map(|chemical| chemical.amount_raw as i64)
+            .sum();
+        let remaining = solution.total_volume().raw() as i64;
+        !solution.is_empty() && original > 0 && solution.iter().all(|(id, amount)| {
+            self.chemicals.iter().find(|chemical| chemical.key == db.reagents.get(id).key)
+                .is_some_and(|chemical| amount.raw() <= chemical.amount_raw
+                    // Solution::split rounds each reagent to a fixed unit.
+                    && (amount.raw() as i64 * original - chemical.amount_raw as i64 * remaining).abs() <= original
+                    && (solution.purity_of(id) - chemical.purity).abs() <= 0.001
+                    && (solution.reagent_ph(id) - chemical.ph).abs() <= 0.001)
+        }) && self.chemicals.iter().all(|chemical|
+            db.reagents.id_of(&chemical.key).is_some_and(|id| solution.volume_of(id).is_positive()))
+    }
+
     pub fn read(&self) -> String {
         let lines = self
             .chemicals
@@ -745,6 +766,39 @@ mod tests {
         assert!(
             app.world().get_entity(paper).is_err(),
             "the paper went with it"
+        );
+    }
+    #[test]
+    fn a_purity_report_certifies_proportional_remainders_but_not_dilution_or_refills() {
+        let data = chem_sim::ChemData::from_ron(
+            include_str!("../assets/data/chem.reagents.ron"),
+            include_str!("../assets/data/chem.reactions.ron"),
+        )
+        .unwrap();
+        let db = ChemDb(data);
+        let mut contents = Solution::unbounded();
+        let _ = contents.add(db.reagent("kelotane"), chem_sim::Units::whole(30));
+        let report = AnalysisReport::measure(&contents, &db, 5, 0.0, None);
+        let _ = contents.split(chem_sim::Units::whole(5));
+        assert!(!report.matches(&contents, &db));
+        assert!(report.certifies_remaining(&contents, &db));
+        let _ = contents.add(db.reagent("water"), chem_sim::Units::whole(5));
+        assert!(!report.certifies_remaining(&contents, &db));
+        contents.clear();
+        let _ = contents.add(db.reagent("kelotane"), chem_sim::Units::whole(35));
+        assert!(!report.certifies_remaining(&contents, &db));
+        contents.clear();
+        let _ = contents.add(db.reagent("kelotane"), chem_sim::Units::whole(20));
+        let _ = contents.add(db.reagent("water"), chem_sim::Units::whole(10));
+        let mixed_report = AnalysisReport::measure(&contents, &db, 6, 0.0, None);
+        let _ = contents.split(chem_sim::Units::whole(5));
+        assert!(mixed_report.certifies_remaining(&contents, &db));
+        contents.clear();
+        let _ = contents.add(db.reagent("kelotane"), chem_sim::Units::whole(10));
+        let _ = contents.add(db.reagent("water"), chem_sim::Units::whole(10));
+        assert!(
+            !mixed_report.certifies_remaining(&contents, &db),
+            "selective removal changes the certified composition"
         );
     }
 }

@@ -58,7 +58,18 @@ pub(crate) mod cult;
 #[cfg(test)]
 pub(crate) mod design_preview;
 pub(crate) mod icons;
+mod medical;
 pub(crate) mod mixing;
+
+#[cfg(debug_assertions)]
+pub(crate) fn show_medical_playtest_status(world: &mut World, player: Entity) {
+    world.resource_mut::<SocialView>().department = Department::Medical;
+    world.resource_mut::<SocialView>().resident = None;
+    world.entity_mut(player).insert(InteractionMode::Social {
+        machine: None,
+        return_to_book: false,
+    });
+}
 pub(crate) mod projected;
 mod shop;
 mod tooltip;
@@ -182,6 +193,7 @@ pub(crate) fn machine_accent(kind: MachineKind) -> Color {
         MachineKind::DeliveryWindow => Color::srgb(0.96, 0.80, 0.36),
         MachineKind::StandingBoard => Color::srgb(0.40, 0.66, 0.98),
         MachineKind::Locker => Color::srgb(0.62, 0.70, 0.80),
+        MachineKind::MedicalSupplyIntake => Color::srgb(0.38, 0.80, 0.69),
     }
 }
 
@@ -192,8 +204,8 @@ pub(crate) fn section_title_color(kind: MachineKind) -> Color {
 }
 
 /// Border, glow and top-down wash for a full panel frame, all in one accent.
-/// The wash sits over the frame's own `BackgroundColor` and fades out a third
-/// of the way down, so body text below it stays on plain `PANEL_BG`.
+/// Bake the wash into an opaque base: a transparent gradient lets the world
+/// and HUD text show through, even when the frame has a `BackgroundColor`.
 pub(crate) fn shell_chrome(accent: Color) -> impl Bundle {
     (
         BorderColor::all(accent.mix(&PANEL_BG, 0.35)),
@@ -214,8 +226,11 @@ pub(crate) fn shell_chrome(accent: Color) -> impl Bundle {
             },
         ]),
         BackgroundGradient::from(LinearGradient::to_bottom(vec![
-            ColorStop::percent(accent.with_alpha(0.11), 0),
-            ColorStop::percent(accent.with_alpha(0.0), 32),
+            ColorStop::percent(
+                PANEL_BG.with_alpha(1.0).mix(&accent.with_alpha(1.0), 0.11),
+                0,
+            ),
+            ColorStop::percent(PANEL_BG.with_alpha(1.0), 32),
         ])),
     )
 }
@@ -434,6 +449,7 @@ pub(crate) enum PanelAction {
     Agitate(AgitateDirection),
     Package(ContainerKind),
     FinishPackage,
+    DonateMedicalMedicine,
     FocusPackageLabel,
     /// Start typing a custom transfer amount - see [`mixing::AmountDraft`].
     FocusAmount,
@@ -1219,6 +1235,9 @@ struct PanelSignature {
     /// authority a frame later, so nothing else in this signature has changed
     /// by the time the click is handled.
     carried: Vec<(CarrySlot, StoredItem)>,
+    /// The intake acts on the active hand, including its visible volume and
+    /// label. Changing hands must refresh this readout even if neither moves.
+    donation_hand: Option<medical::DonationHand>,
     book_filter: BookFilter,
     book_page: usize,
     /// The recipe whose tree screen is open, if any - same rationale as
@@ -1340,6 +1359,7 @@ impl Default for PanelSignature {
             book_tab: BookTab::Recipes,
             book_held_slot: None,
             carried: Vec::new(),
+            donation_hand: None,
             book_filter: BookFilter::All,
             book_page: 0,
             book_recipe: None,
@@ -1621,6 +1641,7 @@ struct StorageView<'w, 's> {
     /// already do for the locker.
     carried: Query<'w, 's, (Entity, &'static InventorySlot)>,
     local: Query<'w, 's, Entity, With<LocalPlayer>>,
+    active_hand: Query<'w, 's, &'static crate::containers::ActiveHand, With<LocalPlayer>>,
     /// Beakers the local chemist filled, whose contents they remember.
     loaded: Query<'w, 's, &'static crate::containers::LoadedBy>,
     db: Res<'w, ChemDb>,
@@ -2200,6 +2221,10 @@ fn sync_panel(
         _ => Vec::new(),
     };
 
+    let donation_hand = machine_parts
+        .filter(|(machine, ..)| machine.kind == MachineKind::MedicalSupplyIntake)
+        .map(|_| medical::DonationHand::read(&storage, &containers));
+
     let signature = PanelSignature {
         packaging: views.packaging.clone(),
         amount_draft: views.amount.clone(),
@@ -2280,6 +2305,7 @@ fn sync_panel(
         book_tab: views.book.tab,
         book_held_slot: views.book.held_slot,
         carried: carried.clone(),
+        donation_hand: donation_hand.clone(),
         book_filter: views.book.filter,
         book_page: views.book.page,
         book_recipe: views.book.open_recipe,
@@ -2296,7 +2322,11 @@ fn sync_panel(
         accepting_orders: shift.accepting_orders,
         social_view: board.social_view.clone(),
         social_residents: social_residents.clone(),
-        social_conditions: if matches!(mode, InteractionMode::Social { .. }) {
+        social_conditions: if matches!(mode, InteractionMode::Social { .. })
+            || machine_parts
+                .as_ref()
+                .is_some_and(|(machine, ..)| machine.kind == MachineKind::MedicalSupplyIntake)
+        {
             board.station_snapshot(board.social_view.department)
         } else {
             StationStatusSnapshot::default()
@@ -2699,6 +2729,13 @@ fn sync_panel(
                                                 loaded_entity,
                                                 loaded,
                                                 reacting,
+                                            );
+                                        }
+                                        MachineKind::MedicalSupplyIntake => {
+                                            medical::intake_body(
+                                                body,
+                                                &board.station_snapshot(Department::Medical),
+                                                donation_hand.as_ref().expect("intake hand snapshot"),
                                             );
                                         }
                                         MachineKind::Locker => {
@@ -5929,6 +5966,11 @@ fn locker_body(panel: &mut ChildSpawnerCommands, stored: &[StoredItem], store_ke
         } else {
             format!("{free} spaces free  |  Store your held item with {store_key} at the locker.")
         }, 13.0, if free == 0 { Color::srgb(1.0, 0.68, 0.54) } else { TEXT_SECONDARY }));
+            capacity.spawn(label(
+                "Medical donations go to the Medical supply intake.",
+                13.0,
+                machine_accent(MachineKind::MedicalSupplyIntake),
+            ));
         });
     panel.spawn(label(
         "STORED ITEMS",
@@ -6574,10 +6616,25 @@ fn spawn_reference_book(
                     }
 
                     let progress = RecipeProgress::new(db, knowledge);
+                    let comparing_medicine = view.tab == BookTab::Recipes
+                        && view.open_recipe.is_none()
+                        && focused.is_some_and(|order| {
+                            matches!(
+                                order.wanted,
+                                crate::orders::Wanted::Remedy(crate::orders::Remedy::Stock(_))
+                            )
+                        });
                     book.spawn(Node {
                         column_gap: px(16),
                         align_items: AlignItems::Start,
                         flex_grow: 1.0,
+                        min_height: px(0),
+                        flex_basis: if comparing_medicine { px(0) } else { Val::Auto },
+                        overflow: if comparing_medicine {
+                            Overflow::clip()
+                        } else {
+                            Overflow::default()
+                        },
                         ..default()
                     })
                     .with_children(|columns| {
@@ -6592,6 +6649,23 @@ fn spawn_reference_book(
                                 &view.tree_open,
                                 icons,
                             ),
+                            (BookTab::Recipes, None)
+                                if focused.is_some_and(|order| {
+                                    matches!(
+                                        order.wanted,
+                                        crate::orders::Wanted::Remedy(
+                                            crate::orders::Remedy::Stock(_)
+                                        )
+                                    )
+                                }) =>
+                            {
+                                medical::comparison(
+                                    columns,
+                                    db,
+                                    knowledge,
+                                    focused.expect("focused stock order"),
+                                );
+                            }
                             (BookTab::Recipes, None) => {
                                 book_sidebar(columns, db, knowledge, view.category, icons);
                                 book_entries(
@@ -6619,7 +6693,15 @@ fn order_strip(book: &mut ChildSpawnerCommands, orders: &[BookOrder], focused: O
             }
         }
         strip.spawn(label(
-            if focused.is_some() {
+            if orders.iter().any(|order| {
+                Some(order.entity) == focused
+                    && matches!(
+                        order.wanted,
+                        crate::orders::Wanted::Remedy(crate::orders::Remedy::Stock(_))
+                    )
+            }) {
+                "Choose a treatment below. Any matching medicine can fill this stock order."
+            } else if focused.is_some() {
                 "Frames match the reward tier: bronze, silver, or gold; best rewards first."
             } else {
                 "Pick an order to mark the methods that can fill it."
@@ -6935,7 +7017,9 @@ fn carried_footer(
         | MachineKind::Grinder
         | MachineKind::Analyzer
         | MachineKind::ReactionChamber => 1,
-        MachineKind::StandingBoard | MachineKind::Locker => return,
+        MachineKind::StandingBoard | MachineKind::Locker | MachineKind::MedicalSupplyIntake => {
+            return
+        }
     };
     let item_in = |slot: CarrySlot| {
         carried
@@ -11568,7 +11652,9 @@ fn spawn_radio_feed(
                 row_gap: px(6),
                 ..default()
             },
-            GlobalZIndex(40),
+            // Routine traffic stays readable around a workstation without
+            // covering its controls or stock rows. Urgent banners remain above.
+            GlobalZIndex(25),
             feed,
             crate::until_we_leave_the_lab(),
         ))
@@ -12879,6 +12965,7 @@ struct PanelMessages<'w> {
     eject: MessageWriter<'w, EjectRequested>,
     load: MessageWriter<'w, LoadRequested>,
     take: MessageWriter<'w, TakeRequested>,
+    donate: MessageWriter<'w, crate::utility_ai::OfferAidRequested>,
     transfer: MessageWriter<'w, BufferTransferRequested>,
     package: MessageWriter<'w, PackageRequested>,
     print: MessageWriter<'w, crate::analysis_reports::PrintReportRequested>,
@@ -13174,6 +13261,9 @@ fn handle_panel_clicks(
                         from,
                     });
                 }
+            }
+            PanelAction::DonateMedicalMedicine => {
+                out.donate.write(crate::utility_ai::OfferAidRequested { department: Department::Medical });
             }
             PanelAction::Take(item) => {
                 out.take.write(TakeRequested {
@@ -13692,6 +13782,8 @@ mod tests {
                 state: Some(crate::utility_ai::AidState::Accepted),
                 claimed_label: Some("saline".into()),
                 stock: Vec::new(),
+
+                notice: None,
             }),
         })));
         assert!(visible.contains("Accepted"));
@@ -13723,13 +13815,25 @@ mod tests {
                         injury: "Burns".into(),
                         doses: 3,
                         level: StockLevel::Stocked,
+
+                        remaining: chem_sim::Units::ZERO,
+                        partial: chem_sim::Units::ZERO,
+                        incoming: chem_sim::Units::ZERO,
+                        shared: false,
                     },
                     StockReading {
                         injury: "Poison".into(),
                         doses: 0,
                         level: StockLevel::Out,
+
+                        remaining: chem_sim::Units::ZERO,
+                        partial: chem_sim::Units::ZERO,
+                        incoming: chem_sim::Units::ZERO,
+                        shared: false,
                     },
                 ],
+
+                notice: None,
             }),
         })));
         assert!(visible.contains("Burns: stocked"), "{visible}");
@@ -13795,6 +13899,7 @@ mod tests {
             .add_message::<EjectRequested>()
             .add_message::<LoadRequested>()
             .add_message::<TakeRequested>()
+            .add_message::<crate::utility_ai::OfferAidRequested>()
             .add_message::<EmptyRequested>()
             .add_message::<BufferTransferRequested>()
             .add_message::<PackageRequested>()

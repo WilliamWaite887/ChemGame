@@ -559,12 +559,14 @@ fn stocks(
             .spawn(Node {
                 width: percent(100),
                 flex_wrap: FlexWrap::Wrap,
-                column_gap: px(12),
+                column_gap: px(8),
                 row_gap: px(12),
                 ..default()
             })
             .with_children(|cards| {
-                reserve_gauge(cards, department, status, icons);
+                if department != Department::Medical {
+                    reserve_gauge(cards, department, status, icons);
+                }
                 for stock in status.aid.iter().flat_map(|aid| &aid.stock) {
                     treatment_gauge(cards, stock, accent);
                 }
@@ -717,12 +719,12 @@ fn treatment_gauge(
     parent
         .spawn((
             Node {
-                min_width: px(140),
-                flex_basis: px(150),
+                min_width: px(130),
+                flex_basis: px(140),
                 flex_grow: 1.0,
                 min_height: px(146),
-                padding: UiRect::all(px(14)),
-                column_gap: px(12),
+                padding: UiRect::all(px(10)),
+                column_gap: px(8),
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(8)),
                 ..default()
@@ -733,7 +735,7 @@ fn treatment_gauge(
         .with_children(|card| {
             card.spawn((
                 Node {
-                    width: px(24),
+                    width: px(20),
                     height: px(88),
                     align_self: AlignSelf::Center,
                     flex_shrink: 0.0,
@@ -765,17 +767,31 @@ fn treatment_gauge(
                 ..default()
             })
             .with_children(|text| {
-                text.spawn(label(&stock.injury, 14.0, TEXT_SECONDARY));
+                text.spawn(label(&stock.injury, 13.0, TEXT_SECONDARY));
                 text.spawn(label(stock.doses.to_string(), 29.0, color));
                 text.spawn(label(
                     if stock.doses == 1 {
-                        "labelled dose"
+                        "complete dose"
                     } else {
-                        "labelled doses"
+                        "complete doses"
                     },
                     10.0,
                     TEXT_DIM,
                 ));
+                text.spawn(label(
+                    format!("{} remaining", stock.remaining),
+                    11.0,
+                    TEXT_SECONDARY,
+                ));
+                if stock.partial.is_positive() {
+                    text.spawn(label(format!("{} partial", stock.partial), 10.0, TEXT_DIM));
+                }
+                if stock.incoming.is_positive() {
+                    text.spawn(label(format!("{} incoming", stock.incoming), 11.0, accent));
+                }
+                if stock.shared {
+                    text.spawn(label("Shared stock", 10.0, TEXT_DIM));
+                }
                 text.spawn(label(
                     format!("{}: {}", stock.injury, stock.level.label()),
                     10.0,
@@ -1053,6 +1069,15 @@ mod tests {
                 status.supply_percent = Some(23);
             }
         }
+        for mut aid in app
+            .world_mut()
+            .query::<&mut crate::utility_ai::PublicAidStatus>()
+            .iter_mut(app.world_mut())
+        {
+            if aid.department == Department::Medical {
+                aid.stock[0].incoming = Units::whole(30);
+            }
+        }
         app.update();
         let shown = app
             .world_mut()
@@ -1061,7 +1086,8 @@ mod tests {
             .map(|t| t.0.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(shown.contains("23%"));
+        assert!(!shown.contains("23%"));
+        assert!(shown.contains("30u incoming"));
         assert!(shown.contains("PERSONNEL RECORD"));
         for (key, scroll) in app
             .world_mut()

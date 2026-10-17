@@ -1923,6 +1923,9 @@ fn load_progress(
     let Some(save) = read_progress(&slot.progress_path()) else {
         // A selected slot with no progress file is a genuinely fresh career.
         // Guests have no SaveSlot and returned above.
+        if let (Some(aid), Some(db)) = (covert.aid.as_deref_mut(), covert.medical_db.as_deref()) {
+            crate::utility_ai::medical_stock::seed_starter_stock(aid, db);
+        }
         if let Some(mut social) = social {
             *social = crate::social::SocialState::fresh();
         }
@@ -2139,6 +2142,7 @@ pub struct CovertPersistence<'w> {
     /// regeneration or undo a rupture.
     pub changeling: Option<ResMut<'w, crate::changeling::ChangelingState>>,
     pub admission: Option<ResMut<'w, crate::arc::director::Admission>>,
+    medical_db: Option<Res<'w, crate::chem_data::ChemDb>>,
 }
 
 /// Maps a holder entity to the crew name custody is saved under, and back.
@@ -3710,18 +3714,29 @@ mod tests {
             shift.bank_pay("Medical", 10);
             shift.bank_pay(crate::orders::OTHER_PAY, 5);
         }
-        assert_eq!(app.world().resource::<Shift>().credits, start, "owed, not paid");
+        assert_eq!(
+            app.world().resource::<Shift>().credits,
+            start,
+            "owed, not paid"
+        );
 
         put_the_sign_down(&mut app, board);
         call_it(&mut app, board);
         call_it(&mut app, board);
         let shift = app.world().resource::<Shift>();
-        assert_eq!(shift.credits, start + 45, "paid once, however often it's called");
+        assert_eq!(
+            shift.credits,
+            start + 45,
+            "paid once, however often it's called"
+        );
         assert_eq!(shift.paycheck["Medical"], 40, "kept for the debrief");
 
         open_up(&mut app, board);
         let shift = app.world().resource::<Shift>();
-        assert!(shift.paycheck.is_empty(), "the next shift starts owed nothing");
+        assert!(
+            shift.paycheck.is_empty(),
+            "the next shift starts owed nothing"
+        );
         assert_eq!(shift.credits, start + 45);
     }
 
@@ -4064,6 +4079,9 @@ mod tests {
                 refusal: None,
                 offered_at: 12.5,
                 consequences_applied: true,
+
+                verified: None,
+                contributor_account: None,
             }],
             ..default()
         };

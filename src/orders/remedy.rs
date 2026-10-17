@@ -42,6 +42,8 @@ pub enum Remedy {
     /// its printed analysis clipped on. No reagent does this job; the counter
     /// judges the bundle (`orders::analysis_handover`).
     Analysis,
+    /// Bulk medicine for Medical's shelf, measured into doses by staff.
+    Stock(Need),
 }
 
 /// What a casualty's body needs treated, read off the body itself (see
@@ -110,7 +112,7 @@ impl Remedy {
     /// nobody fixes a breaker with burn salve.
     pub fn accepts(self, reagent: &Reagent) -> bool {
         // A patient is the one job only medicine does.
-        if let Remedy::Treat(need) = self {
+        if let Remedy::Treat(need) | Remedy::Stock(need) = self {
             return reagent
                 .categories
                 .iter()
@@ -160,7 +162,7 @@ impl Remedy {
                 }) || has(|e| matches!(e, WorldEffect::Flash { .. }))
             }
             Remedy::Analysis => false,
-            Remedy::Treat(_) => unreachable!("handled above"),
+            Remedy::Treat(_) | Remedy::Stock(_) => unreachable!("handled above"),
         }
     }
 
@@ -174,6 +176,17 @@ impl Remedy {
             Remedy::Coolant => "for a cooling loop that is boiling dry".into(),
             Remedy::Sealant => "to close a split line".into(),
             Remedy::Treat(need) => format!("to treat {}", need.label()),
+            Remedy::Stock(need) => format!(
+                "{} medicine for Medical's shelf",
+                match need {
+                    Need::Burns => "burn",
+                    Need::Bleeding => "trauma",
+                    Need::Poisoning => "poison",
+                    Need::Breathing => "breathing",
+                    Need::Concussion => "concussion",
+                    Need::Allergy => "allergy",
+                }
+            ),
             Remedy::Pesticide => "for a bed crawling with pests".into(),
             Remedy::Sterilant => "for a bed gone to rot".into(),
             Remedy::Fertiliser => "for an empty nutrient tank".into(),
@@ -201,6 +214,7 @@ impl Remedy {
             Remedy::Charge => "teslium",
             Remedy::Coolant => "cryostylane",
             Remedy::Sealant => "metal_foam",
+            Remedy::Stock(need) => Remedy::Treat(need).reference(),
             Remedy::Treat(Need::Bleeding) => "bicaridine",
             Remedy::Treat(Need::Burns) => "kelotane",
             Remedy::Treat(Need::Poisoning) => "dylovene",

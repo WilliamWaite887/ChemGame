@@ -436,6 +436,8 @@ fn spawn_department_rows(mut commands: Commands, existing: Query<&DepartmentStat
                 state: None,
                 claimed_label: None,
                 stock: Vec::new(),
+
+                notice: None,
             },
             Replicated,
         ));
@@ -450,9 +452,13 @@ fn project_department_status(
     ledger: Res<IncidentLedger>,
     supplies: Option<Res<super::DepartmentSupplies>>,
     workers: Query<(&NpcJobProfile, &NpcActivity)>,
-    mut rows: Query<(&DepartmentStatusRow, &mut PublicDepartmentStatus)>,
+    mut rows: Query<(
+        &DepartmentStatusRow,
+        &mut PublicDepartmentStatus,
+        Option<&super::PublicAidStatus>,
+    )>,
 ) {
-    for (row, mut status) in &mut rows {
+    for (row, mut status, aid) in &mut rows {
         let domain = JobDomain::from_department(row.0);
         let mut state = DepartmentWorkState::default();
 
@@ -483,13 +489,19 @@ fn project_department_status(
             reason,
             workers_present: state.workers_available,
             workers_total: state.workers_total,
-            supply: supplies
-                .as_deref()
-                .map_or(super::StockLevel::Stocked, |supplies| {
-                    supplies.reading(row.0)
-                }),
+            supply: if row.0 == crate::orders::Department::Medical {
+                aid.and_then(|aid| aid.stock.iter().map(|reading| reading.level).min())
+                    .unwrap_or(super::StockLevel::Out)
+            } else {
+                supplies
+                    .as_deref()
+                    .map_or(super::StockLevel::Stocked, |supplies| {
+                        supplies.reading(row.0)
+                    })
+            },
             supply_percent: supplies
                 .as_deref()
+                .filter(|_| row.0 != crate::orders::Department::Medical)
                 .map(|s| (s.level(row.0) * 100.0).round() as u8),
         };
         // Change detection drives replication, so only write on a real change.
