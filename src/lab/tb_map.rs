@@ -13,9 +13,9 @@
 use bevy::prelude::Vec3;
 use quake_map::Entity;
 
-use crate::lab::{Bounds, COUNTER_SPOT, FloorProfile, TB_SCALE, WalkableAreas};
+use crate::lab::{Bounds, FloorProfile, WalkableAreas, COUNTER_SPOT, TB_SCALE};
 use crate::machines::MachineKind;
-use crate::nav::{NAV_RADIUS, NavGraph};
+use crate::nav::{NavGraph, NAV_RADIUS};
 
 const MAP: &str = "assets/maps/lab.map";
 
@@ -119,12 +119,10 @@ fn medbay_respawn_is_clear_and_walkable_in_quarantine() {
                 && property(e, "room").as_deref() == Some("Quarantine")
         })
         .expect("Medical's recovery room");
-    assert!(
-        quarantine
-            .brushes
-            .iter()
-            .any(|b| footprint(b).inset(0.35).holds(spawn))
-    );
+    assert!(quarantine
+        .brushes
+        .iter()
+        .any(|b| footprint(b).inset(0.35).holds(spawn)));
     assert_eq!(
         areas.contain_on_surface(
             spawn.with_y(crate::player::EYE_HEIGHT),
@@ -1082,7 +1080,7 @@ fn station_v2_keeps_its_department_and_route_footprints() {
         );
     }
 
-    // Cargo is two overlapping rectangles rather than one. Both of its long
+    // Cargo keeps its working floor and cross lane, plus the narrow dispatch approach. Both of its long
     // walls are built against now -- the freight line runs the length of the
     // north band and storage racking the south one -- so what is left walkable
     // is the working floor between them, plus one lane straight through the
@@ -1091,8 +1089,8 @@ fn station_v2_keeps_its_department_and_route_footprints() {
     let cargo = named_bounds("Cargo");
     assert_eq!(
         cargo.len(),
-        2,
-        "Cargo should be the working floor plus the cross lane between its two airlocks"
+        3,
+        "Cargo should keep its working floor, airlock lane and dispatch access strip"
     );
     for expected in [
         Bounds {
@@ -1106,6 +1104,12 @@ fn station_v2_keeps_its_department_and_route_footprints() {
             max_x: -78.5,
             min_z: 31.4,
             max_z: 51.0,
+        },
+        Bounds {
+            min_x: -67.0,
+            max_x: -65.0,
+            min_z: 31.4,
+            max_z: 35.5,
         },
     ] {
         assert!(
@@ -6728,6 +6732,7 @@ fn utility_spots_are_unique_walkable_and_routable() {
         "security.dispatch",
         "security.desk",
         "security.evidence",
+        "security.kit_check",
         "security.interview.room",
         "security.booking",
         "security.booking.officer",
@@ -7070,7 +7075,10 @@ fn work_posts_name_a_roster_member_and_communal_posts_do_not() {
         let occupant = property(post, "occupant").unwrap_or_default();
         if kind == "work" {
             assert!(
-                roster.iter().any(|member| member.name == occupant),
+                roster.iter().any(|member| member.name == occupant)
+                    || crate::crew::fluff::support_crew()
+                        .iter()
+                        .any(|(name, _)| *name == occupant),
                 "work crew_post names '{occupant}', who is not on the roster",
             );
         } else {
@@ -8546,3 +8554,5 @@ fn tutorial_sample_is_clear_of_the_rack_and_joyeuse_is_reachable_inside_training
         );
     }
 }
+
+include!("work_approaches.rs");

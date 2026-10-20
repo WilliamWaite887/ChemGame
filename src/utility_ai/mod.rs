@@ -51,6 +51,9 @@ mod service;
 mod social;
 pub(crate) mod supply;
 mod tuning;
+#[cfg(debug_assertions)]
+mod work_review;
+mod work_trace;
 
 pub use aid::{
     AidBatch, AidBatchId, AidError, AidIntakes, AidProvenance, AidRecord, AidRefusal, AidState,
@@ -108,7 +111,7 @@ pub use perception::{
 };
 pub use public::{
     ConditionReason, DepartmentCondition, DepartmentWorkState, PublicActivity, PublicAssignment,
-    PublicCrewStatus, PublicDepartmentStatus, PublicWorkPhase,
+    PublicCrewStatus, PublicDepartmentStatus, PublicWorkAnimation, PublicWorkPhase,
 };
 pub use service::{
     consume_meal_serving, MealBatch, MealChemistry, MealConsumption, MealConsumptionError,
@@ -153,6 +156,7 @@ impl Plugin for UtilityAiPlugin {
             .init_resource::<UtilityOpportunityBuffer>()
             .add_message::<UtilityActionResolved>()
             .add_message::<UtilityConsequenceResolved>()
+            .add_message::<work_trace::WorkProgress>()
             .add_message::<IncidentCreated>()
             .add_message::<IncidentResolved>()
             .replicate::<NpcActivity>()
@@ -233,11 +237,7 @@ impl Plugin for UtilityAiPlugin {
             )
             .add_systems(
                 Update,
-                (
-                    face_authored_work,
-                    perform_reference_actions,
-                    play_action_gestures,
-                )
+                (face_authored_work, perform_reference_actions)
                     .chain()
                     .in_set(UtilityAiSet::Perform)
                     .run_if(crate::net::is_authority),
@@ -272,6 +272,8 @@ impl Plugin for UtilityAiPlugin {
         aid::register(app);
         supply::register(app);
         scripted_residents::register(app);
+        #[cfg(debug_assertions)]
+        work_review::install(app);
         #[cfg(any(debug_assertions, test))]
         invariants::register(app);
     }
@@ -434,6 +436,8 @@ pub enum NpcActivity {
     Down,
     #[default]
     Idle,
+    // Appended: this presentation enum crosses the wire by position.
+    AtPost,
 }
 
 /// Public presentation posture kept separate from physiological collapse.
@@ -1114,6 +1118,11 @@ pub enum ActionTransitionError {
 }
 
 impl CurrentAction {
+    /// Finite MaintainPost opportunities (the janitor's existing rounds) still
+    /// finish normally. Only the kernel's unbounded fallback is standby.
+    fn is_standby(&self) -> bool {
+        self.key.action == UtilityActionId::MaintainPost && self.perform_for == f32::INFINITY
+    }
     pub fn advance(&mut self, next: ActionPhase) -> Result<(), ActionTransitionError> {
         let legal = matches!(
             (self.phase, next),
@@ -1432,8 +1441,20 @@ impl UtilityConsequenceLedger {
             return false;
         }
         let entries = self.per_agent.entry(outcome.agent).or_default();
-        if entries.len() == 16 {
-            entries.pop_front();
+        // Routine throughput must not evict the covert deduplication history.
+        // Keep sixteen acknowledgements of each class, in arrival order.
+        let work = outcome.key.action == UtilityActionId::PerformJob;
+        if entries
+            .iter()
+            .filter(|entry| (entry.key.action == UtilityActionId::PerformJob) == work)
+            .count()
+            == 16
+        {
+            let oldest = entries
+                .iter()
+                .position(|entry| (entry.key.action == UtilityActionId::PerformJob) == work)
+                .unwrap();
+            entries.remove(oldest);
         }
         entries.push_back(outcome);
         true
@@ -1700,7 +1721,7 @@ fn standing_bodies(bodies: &Query<(Entity, &Transform), With<CrewMember>>) -> Ve
 }
 
 const IDLE_OBSERVE_SECONDS: f32 = 0.6;
-const MAINTAIN_POST_SECONDS: f32 = 1.2;
+const MAINTAIN_POST_SECONDS: f32 = f32::INFINITY;
 
 /// Base weight for standing at a post with nothing else to do.
 ///
@@ -1830,7 +1851,7 @@ fn tick_current_actions(time: Res<Time>, mut actions: Query<&mut CurrentAction>)
         {
             action.timeout += dt;
         }
-        if action.timed_out() {
+        if action.timed_out() && !(action.is_standby() && action.phase == ActionPhase::Performing) {
             action.finish(ActionResult::TimedOut);
         }
     }
@@ -2128,6 +2149,14 @@ fn try_commit_replacement(
         {
             return false;
         }
+        let pace = world
+            .get_resource::<DepartmentSupplies>()
+            .map_or(1.0, |supplies| {
+                supplies.pace_scale(ticket.domain.department())
+            });
+        replacement.perform_for *= pace;
+        replacement.minimum_commitment *= pace;
+        replacement.timeout = replacement.perform_for + 60.0;
     }
     let Some(agent) = world.get::<UtilityAgent>(entity) else {
         return false;
@@ -2312,7 +2341,12 @@ fn reconsider_active_actions(world: &mut World, mut next_at: Local<HashMap<Entit
             entity,
             now + decision_interval(agent.seed, agent.decision_serial),
         );
-        let held_score = if current.key.action == UtilityActionId::PerformJob {
+        let held_score = if current.is_standby() {
+            // Standby has a fixed fallback value even when its original
+            // decision has fallen out of the diagnostic history. An absent
+            // log entry must never turn availability into a score of one.
+            Some(Normalized::new(MAINTAIN_POST_WEIGHT.get() * 0.75).unwrap())
+        } else if current.key.action == UtilityActionId::PerformJob {
             world
                 .get_resource::<JobBoard>()
                 .and_then(|jobs| jobs.ticket(JobTicketId(current.key.target_key)))
@@ -2906,7 +2940,11 @@ fn select_reference_actions(
             elapsed: 0.0,
             phase_elapsed: 0.0,
             perform_for,
-            minimum_commitment: perform_for,
+            minimum_commitment: if selected.action == UtilityActionId::MaintainPost {
+                0.0
+            } else {
+                perform_for
+            },
             timeout,
             interrupt_policy: InterruptPolicy::Emergency,
             instance: agent.decision_serial,
@@ -3115,6 +3153,14 @@ fn begin_reference_actions(
             action.finish(ActionResult::InvalidTarget);
             continue;
         };
+        work_trace::progress(
+            &mut commands,
+            entity,
+            &action,
+            jobs.as_deref(),
+            "CLAIM",
+            destination,
+        );
         // Horizontal, matching `crew::run_errands`' arrival test. Measured in
         // 3D this disagrees with the walk that follows it: a worker already
         // standing over a shelf item would be sent on an errand to where it is
@@ -3129,6 +3175,22 @@ fn begin_reference_actions(
                 .advance(ActionPhase::Performing)
                 .expect("reserved action may perform at its target");
             *activity = activity_for(action.key.action);
+            work_trace::progress(
+                &mut commands,
+                entity,
+                &action,
+                jobs.as_deref(),
+                "ARRIVE",
+                destination,
+            );
+            work_trace::progress(
+                &mut commands,
+                entity,
+                &action,
+                jobs.as_deref(),
+                "WORK",
+                destination,
+            );
             continue;
         }
 
@@ -3142,6 +3204,9 @@ fn begin_reference_actions(
 }
 
 fn consume_utility_arrivals(
+    mut commands: Commands,
+    jobs: Option<Res<JobBoard>>,
+    positions: Query<&Transform>,
     mut arrivals: MessageReader<ErrandResolved>,
     mut agents: Query<(
         &ControlOwner,
@@ -3168,6 +3233,25 @@ fn consume_utility_arrivals(
                     .advance(ActionPhase::Performing)
                     .expect("a traveling action may perform after arrival");
                 *activity = activity_for(action.key.action);
+                let at = positions
+                    .get(arrival.walker)
+                    .map_or(Vec3::ZERO, |t| t.translation);
+                work_trace::progress(
+                    &mut commands,
+                    arrival.walker,
+                    &action,
+                    jobs.as_deref(),
+                    "ARRIVE",
+                    at,
+                );
+                work_trace::progress(
+                    &mut commands,
+                    arrival.walker,
+                    &action,
+                    jobs.as_deref(),
+                    "WORK",
+                    at,
+                );
             }
             ErrandOutcome::Unreachable => action.finish(ActionResult::Unreachable),
         }
@@ -3177,35 +3261,106 @@ fn consume_utility_arrivals(
 /// Turn at the authored controls only after shared locomotion has arrived.
 /// Transform is authority-replicated; moving and externally owned actors keep
 /// their own heading. Spots without an authored facing retain existing behavior.
+#[allow(clippy::type_complexity)]
 fn face_authored_work(
     time: Res<Time>,
     board: Option<Res<JobBoard>>,
     spots: Option<Res<UtilitySpots>>,
     posts: Option<Res<crate::crew::CrewPosts>>,
-    mut agents: Query<(
-        &CurrentAction,
-        &ControlOwner,
-        &LocomotionOwner,
-        Option<&CrewMember>,
-        &mut Transform,
+    mut poses: ParamSet<(
+        Query<&Transform>,
+        Query<(
+            &CurrentAction,
+            &ControlOwner,
+            &LocomotionOwner,
+            Option<&CrewMember>,
+            &mut Transform,
+        )>,
     )>,
 ) {
-    for (action, owner, locomotion, member, mut transform) in &mut agents {
+    // Read target positions before mutably borrowing workers. This covers
+    // patients and loose ingredients without adding another movement owner.
+    let requested: Vec<_> = poses
+        .p1()
+        .iter()
+        .filter_map(|(action, ..)| match action.target {
+            Some(ActionTarget::Entity(target)) => Some(target),
+            _ => board
+                .as_deref()
+                .and_then(|b| b.ticket(JobTicketId(action.key.target_key)))
+                .and_then(|t| t.subject),
+        })
+        .collect();
+    let destinations: HashMap<_, _> = requested
+        .into_iter()
+        .filter_map(|e| poses.p0().get(e).ok().map(|t| (e, t.translation)))
+        .collect();
+    for (action, owner, locomotion, member, mut transform) in &mut poses.p1() {
         if action.phase != ActionPhase::Performing
             || *owner != ControlOwner::UtilityAction
             || *locomotion != LocomotionOwner::None
         {
             continue;
         }
+        let face_point = |point: Vec3| {
+            let delta = point - transform.translation;
+            (Vec2::new(delta.x, delta.z).length_squared() > 0.0001)
+                .then(|| Quat::from_rotation_y(delta.x.atan2(delta.z)))
+        };
         let facing = match action.key.action {
             UtilityActionId::PerformJob => board
                 .as_deref()
-                .and_then(|board| board.ticket(JobTicketId(action.key.target_key)))
-                .and_then(|ticket| ticket.reservation.0.strip_prefix("utility.spot."))
-                .and_then(|id| spots.as_deref().and_then(|spots| spots.work_facing(id))),
+                .and_then(|b| b.ticket(JobTicketId(action.key.target_key)))
+                .and_then(|ticket| {
+                    let authored = ticket
+                        .reservation
+                        .0
+                        .strip_prefix("utility.spot.")
+                        .and_then(|id| spots.as_deref()?.work_facing(id));
+                    authored
+                        .or_else(|| {
+                            if let ActionTarget::Point(target) = ticket.target {
+                                // Plot, batch and patient claims deliberately use keys
+                                // other than their floor approach's id.
+                                spots
+                                    .as_deref()?
+                                    .iter()
+                                    .filter_map(|(id, spot)| {
+                                        let gap = crate::nav::flat_distance(target, spot.at);
+                                        if gap >= 0.05 {
+                                            return None;
+                                        }
+                                        Some((gap, id, spots.as_deref()?.work_facing(id)?))
+                                    })
+                                    .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)))
+                                    .map(|(_, _, f)| f)
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| {
+                            let target = ticket.subject.or(match ticket.target {
+                                ActionTarget::Entity(e) => Some(e),
+                                _ => None,
+                            })?;
+                            face_point(*destinations.get(&target)?)
+                        })
+                }),
             UtilityActionId::MaintainPost => member
                 .zip(posts.as_deref())
-                .and_then(|(member, posts)| posts.work_facing(&member.name, transform.translation)),
+                .and_then(|(m, p)| p.work_facing(&m.name, transform.translation)),
+            UtilityActionId::Sabotage
+            | UtilityActionId::PoisonFood
+            | UtilityActionId::TamperContainer
+            | UtilityActionId::ConcealEvidence
+            | UtilityActionId::RespondToCasualty
+            | UtilityActionId::RequestTreatment
+            | UtilityActionId::ReturnTreatmentToCase
+            | UtilityActionId::ReportIncident => match action.target {
+                Some(ActionTarget::Point(p)) => face_point(p),
+                Some(ActionTarget::Entity(e)) => destinations.get(&e).and_then(|p| face_point(*p)),
+                _ => None,
+            },
             _ => None,
         };
         if let Some(facing) = facing {
@@ -3216,111 +3371,73 @@ fn face_authored_work(
     }
 }
 
-fn perform_reference_actions(mut agents: Query<(&mut CurrentAction, &mut NpcActivity)>) {
-    for (mut action, mut activity) in &mut agents {
+fn perform_reference_actions(
+    board: Option<Res<JobBoard>>,
+    targets: Query<&Transform>,
+    mut agents: Query<(
+        Entity,
+        &mut CurrentAction,
+        &mut NpcActivity,
+        Option<&Transform>,
+    )>,
+) {
+    for (entity, mut action, mut activity, at) in &mut agents {
         if action.phase != ActionPhase::Performing {
             continue;
         }
+        if let Some(board) = board
+            .as_deref()
+            .filter(|_| action.key.action == UtilityActionId::PerformJob)
+        {
+            let claim = ReservationOwner {
+                agent: entity,
+                action_instance: action.instance,
+            };
+            let valid = board
+                .ticket(JobTicketId(action.key.target_key))
+                .is_some_and(|ticket| {
+                    ticket.state == JobTicketState::Claimed(claim)
+                        && ticket
+                            .subject
+                            .is_none_or(|subject| targets.contains(subject))
+                });
+            if !valid {
+                action.finish(ActionResult::InvalidTarget);
+                continue;
+            }
+        }
+        // Validate physical work before the interval can complete.
+        if action.target.is_some() && at.is_none() {
+            action.finish(ActionResult::InvalidTarget);
+            continue;
+        }
+        if let Some(at) = at {
+            if let Some(target) = action.target {
+                let destination = match target {
+                    ActionTarget::Point(point) => Some(point),
+                    ActionTarget::Entity(target) => targets.get(target).ok().map(|t| t.translation),
+                };
+                let Some(destination) = destination else {
+                    action.finish(ActionResult::InvalidTarget);
+                    continue;
+                };
+                if !in_handling_reach(at.translation, destination) {
+                    action.finish(ActionResult::Unreachable);
+                    continue;
+                }
+            }
+        }
         *activity = activity_for(action.key.action);
-        if action.phase_elapsed >= action.perform_for {
+        if !action.is_standby() && action.phase_elapsed >= action.perform_for {
             action.finish(ActionResult::Completed);
         }
     }
 }
 
-/// Plays a visible gesture while a worker is actually performing.
-///
-/// Until this existed, the only thing separating a botanist harvesting from an
-/// engineer repairing was *where they stood*:
-/// `crew::post_presentation_animation` infers `Working` from proximity to a
-/// duty post, so two workers doing entirely different jobs were pixel-identical,
-/// and a worker performing away from a post — Medical at a bed, Cargo at a
-/// crate — read as idle while their action ran.
-///
-/// Nothing new is built here. `stagecraft::action` already writes both the
-/// local and the replicated cue, `Performance` already self-expires, and
-/// `drive_crew_animation` already feeds it to the resolver ahead of the idle
-/// fallback. Seven other modules were already calling it; this is the one that
-/// was missing.
-///
-/// `Performance` lasts about a second while a job runs for several, so the
-/// `Without<Performance>` filter re-fires it into a repeating gesture rather
-/// than a held pose. That is the right read for harvesting or repairing, and
-/// the clip durations in `stagecraft` are the knob if it looks wrong on the
-/// station.
-fn play_action_gestures(
-    mut commands: Commands,
-    board: Option<Res<JobBoard>>,
-    agents: Query<(Entity, &CurrentAction, &Transform), Without<crate::stagecraft::Performance>>,
-) {
-    for (entity, action, transform) in &agents {
-        if action.phase != ActionPhase::Performing {
-            continue;
-        }
-        let domain = (action.key.action == UtilityActionId::PerformJob)
-            .then_some(board.as_deref())
-            .flatten()
-            .and_then(|board| board.ticket(JobTicketId(action.key.target_key)))
-            .map(|ticket| ticket.domain);
-        let floor_cleaning = board
-            .as_deref()
-            .and_then(|board| board.ticket(JobTicketId(action.key.target_key)))
-            .is_some_and(|ticket| {
-                action.key.action == UtilityActionId::PerformJob
-                    && ticket.kind == janitor::CLEAN_FLOOR_KIND
-            });
-        let Some(kind) = (if floor_cleaning {
-            Some(crate::stagecraft::ActionKind::Apply)
-        } else {
-            gesture_for(action.key.action, domain)
-        }) else {
-            continue;
-        };
-        crate::stagecraft::action(
-            &mut commands,
-            crate::stagecraft::ActionCue {
-                actor: entity,
-                item: None,
-                kind,
-                target: transform.translation,
-            },
-        );
-    }
-}
-
-/// Which gesture a performing worker plays, if any.
-///
-/// Only unambiguous work gets a verb; anything else falls through to the
-/// existing positional `Working` read rather than inventing a pose for it.
-///
-/// Covert acts are deliberately absent, and that is load-bearing for the same
-/// reason `activity_for` collapses them into `Working`: from the outside a
-/// tamperer is a body at a bench handling glassware. Giving `PoisonFood` its
-/// own gesture would broadcast the one thing that has to stay hidden. A
-/// tamperer standing at a counter gets whatever an honest worker there gets.
-fn gesture_for(
-    action: UtilityActionId,
-    domain: Option<jobs::JobDomain>,
-) -> Option<crate::stagecraft::ActionKind> {
-    use crate::stagecraft::ActionKind;
-    match action {
-        UtilityActionId::RespondToCasualty => return Some(ActionKind::Apply),
-        UtilityActionId::PerformJob => {}
-        _ => return None,
-    }
-    match domain? {
-        jobs::JobDomain::Medical => Some(ActionKind::Apply),
-        jobs::JobDomain::Botany | jobs::JobDomain::Service => Some(ActionKind::Pour),
-        jobs::JobDomain::Engineering | jobs::JobDomain::Cargo => Some(ActionKind::Charge),
-        // Security and Bridge work is standing a post and watching. The
-        // existing `Working` read is already the honest picture.
-        jobs::JobDomain::Security | jobs::JobDomain::Bridge => None,
-    }
-}
-
 fn activity_for(action: UtilityActionId) -> NpcActivity {
     match action {
-        UtilityActionId::MaintainPost | UtilityActionId::PerformJob => NpcActivity::Working,
+        UtilityActionId::MaintainPost => NpcActivity::AtPost,
+        UtilityActionId::PerformJob => NpcActivity::Working,
         UtilityActionId::SeekMedicalHelp
         | UtilityActionId::RespondToCasualty
         | UtilityActionId::TransportPatient
@@ -4008,7 +4125,8 @@ mod tests {
             JobDomain::Engineering,
             &JobCapability::new("engineering.inspect"),
         );
-        ticket.reservation = ReservationKey("utility.spot.engineering.generator.inspect".into());
+        ticket.reservation = ReservationKey("engineering.asset.generator".into());
+        ticket.target = ActionTarget::Point(Vec3::ZERO);
         app.world_mut()
             .resource_mut::<JobBoard>()
             .publish(ticket)
@@ -4453,156 +4571,220 @@ mod tests {
         );
     }
 
-    fn gesture_app() -> App {
-        let mut app = App::new();
-        app.init_resource::<JobBoard>()
-            .init_resource::<Messages<crate::stagecraft::ActionCue>>()
-            .add_systems(Update, play_action_gestures);
-        app
-    }
-
-    fn cues_in(app: &mut App) -> Vec<crate::stagecraft::ActionCue> {
-        let messages = app
-            .world_mut()
-            .resource_mut::<Messages<crate::stagecraft::ActionCue>>();
-        let mut cursor = messages.get_cursor();
-        cursor.read(&messages).cloned().collect()
-    }
-
-    /// Two workers doing different jobs must not look identical.
-    ///
-    /// Before this, the only thing distinguishing a botanist from an engineer
-    /// was proximity to a post — `crew::post_presentation_animation` reads
-    /// position, not action, so every performing worker in the station played
-    /// the same clip.
-    ///
-    /// Falsified by collapsing the domain match in `gesture_for` to a single
-    /// arm: both cues become the same kind and the inequality fails.
     #[test]
-    fn a_botanist_and_an_engineer_at_work_play_different_gestures() {
-        let mut app = gesture_app();
-        let botany = JobTicketId(1);
-        let engineering = JobTicketId(2);
-        {
-            let mut board = app.world_mut().resource_mut::<JobBoard>();
-            board
-                .publish(scale_ticket(
-                    botany.0,
-                    JobDomain::Botany,
-                    &JobCapability::new("botany.tend"),
+    fn work_requires_a_present_target_and_physical_reach_before_completion() {
+        for (distance, remove_target, expected) in [
+            (0.0, false, ActionResult::Completed),
+            (3.0, false, ActionResult::Unreachable),
+            (0.0, true, ActionResult::InvalidTarget),
+        ] {
+            let mut app = App::new();
+            app.add_systems(Update, perform_reference_actions);
+            let target = app.world_mut().spawn(Transform::default()).id();
+            let mut action = performing_on(UtilityActionId::PerformJob, JobTicketId(1));
+            action.target = Some(ActionTarget::Entity(target));
+            action.perform_for = 1.0;
+            action.phase_elapsed = 2.0;
+            let worker = app
+                .world_mut()
+                .spawn((
+                    action,
+                    NpcActivity::Working,
+                    Transform::from_xyz(distance, 0.0, 0.0),
                 ))
-                .expect("botany ticket publishes");
-            board
-                .publish(scale_ticket(
-                    engineering.0,
-                    JobDomain::Engineering,
-                    &JobCapability::new("engineering.repair"),
-                ))
-                .expect("engineering ticket publishes");
+                .id();
+            if remove_target {
+                app.world_mut().despawn(target);
+            }
+            app.update();
+            assert_eq!(
+                app.world().get::<CurrentAction>(worker).unwrap().result,
+                Some(expected)
+            );
         }
-        let grower = app
-            .world_mut()
-            .spawn((
-                performing_on(UtilityActionId::PerformJob, botany),
-                Transform::default(),
-            ))
-            .id();
-        let technician = app
-            .world_mut()
-            .spawn((
-                performing_on(UtilityActionId::PerformJob, engineering),
-                Transform::default(),
-            ))
-            .id();
+    }
 
-        app.update();
+    #[test]
+    fn withdrawn_work_and_a_removed_subject_stop_before_success_and_release_the_claim() {
+        for withdrawn in [false, true] {
+            let mut app = App::new();
+            app.init_resource::<JobBoard>()
+                .init_resource::<ReservationBook>()
+                .add_message::<UtilityActionResolved>()
+                .add_systems(
+                    Update,
+                    (perform_reference_actions, resolve_reference_actions).chain(),
+                );
+            let subject = app.world_mut().spawn(Transform::default()).id();
+            let mut action = performing_on(UtilityActionId::PerformJob, JobTicketId(51));
+            action.target = Some(ActionTarget::Point(Vec3::ZERO));
+            action.perform_for = 2.0;
+            action.phase_elapsed = 3.0;
+            let claim_instance = action.instance;
+            let actor = app
+                .world_mut()
+                .spawn((
+                    action,
+                    NpcActivity::Working,
+                    ControlOwner::UtilityAction,
+                    LocomotionOwner::None,
+                    Transform::default(),
+                ))
+                .id();
+            let claim = ReservationOwner {
+                agent: actor,
+                action_instance: claim_instance,
+            };
+            let mut ticket =
+                scale_ticket(51, JobDomain::Medical, &JobCapability::new("medical.test"));
+            ticket.subject = Some(subject);
+            app.world_mut()
+                .resource_mut::<JobBoard>()
+                .publish(ticket)
+                .unwrap();
+            app.world_mut()
+                .resource_mut::<JobBoard>()
+                .claim(JobTicketId(51), claim)
+                .unwrap();
+            if withdrawn {
+                app.world_mut()
+                    .resource_mut::<JobBoard>()
+                    .cancel(JobTicketId(51));
+            } else {
+                app.world_mut().despawn(subject);
+            }
+            app.update();
+            assert!(app.world().get::<CurrentAction>(actor).is_none());
+            let events = app.world().resource::<Messages<UtilityActionResolved>>();
+            let mut cursor = events.get_cursor();
+            assert_eq!(
+                cursor.read(events).next().unwrap().result,
+                ActionResult::InvalidTarget
+            );
+            assert!(app
+                .world()
+                .resource::<JobBoard>()
+                .ticket(JobTicketId(51))
+                .is_none());
+        }
+    }
 
-        let cues = cues_in(&mut app);
-        let of = |who: Entity| {
-            cues.iter()
-                .find(|cue| cue.actor == who)
-                .unwrap_or_else(|| panic!("a performing worker plays a gesture"))
-                .kind
+    #[test]
+    fn standby_yields_to_real_jobs_needs_and_emergencies_without_commitment() {
+        for scenario in 0..3 {
+            let (mut app, actor) = reconsideration_app();
+            {
+                let mut action = app.world_mut().get_mut::<CurrentAction>(actor).unwrap();
+                action.key.action = UtilityActionId::MaintainPost;
+                action.perform_for = f32::INFINITY;
+                action.minimum_commitment = 0.0;
+                action.bucket = UtilityBucket::Routine;
+            }
+            // No diagnostic history: availability must still yield to work.
+            assert_eq!(
+                app.world()
+                    .resource::<UtilityDecisionLog>()
+                    .entries(actor)
+                    .count(),
+                0
+            );
+            let expected = if scenario == 1 {
+                app.world_mut()
+                    .resource_mut::<UtilityOpportunityBuffer>()
+                    .offer(
+                        UtilityOpportunity::new(
+                            actor,
+                            UtilityActionId::Rest,
+                            UtilityBucket::Routine,
+                            22,
+                            Normalized::new(0.9).unwrap(),
+                        )
+                        .with_target(ActionTarget::Point(Vec3::ZERO))
+                        .with_timing(10.0, 30.0),
+                    );
+                UtilityActionId::Rest
+            } else {
+                let cap = JobCapability::new("work.test");
+                app.world_mut().entity_mut(actor).insert(NpcJobProfile::new(
+                    JobDomain::Cargo,
+                    NarrativeTier::Support,
+                    [cap.clone()],
+                ));
+                let mut ticket = scale_ticket(23, JobDomain::Cargo, &cap);
+                if scenario == 0 {
+                    let mut supplies = DepartmentSupplies::default();
+                    supplies.restore(&HashMap::from([(crate::orders::Department::Cargo, 0.0)]));
+                    app.insert_resource(supplies);
+                }
+                if scenario == 2 {
+                    ticket.bucket = UtilityBucket::Emergency;
+                }
+                app.world_mut()
+                    .resource_mut::<JobBoard>()
+                    .publish(ticket)
+                    .unwrap();
+                UtilityActionId::PerformJob
+            };
+            tick_for(&mut app, 0.1);
+            tick_for(&mut app, 0.1);
+            assert_eq!(
+                app.world().get::<CurrentAction>(actor).unwrap().key.action,
+                expected,
+                "scenario {scenario}"
+            );
+            if scenario == 0 {
+                let action = app.world().get::<CurrentAction>(actor).unwrap();
+                let base = app
+                    .world()
+                    .resource::<JobBoard>()
+                    .ticket(JobTicketId(23))
+                    .unwrap()
+                    .perform_seconds;
+                let paced = base
+                    * app
+                        .world()
+                        .resource::<DepartmentSupplies>()
+                        .pace_scale(crate::orders::Department::Cargo);
+                assert!(paced > base);
+                assert_eq!(action.perform_for, paced);
+                assert_eq!(action.minimum_commitment, paced);
+            }
+        }
+    }
+
+    #[test]
+    fn routine_acknowledgements_do_not_evict_covert_deduplication_history() {
+        let agent = Entity::from_raw_u32(1).unwrap();
+        let mut ledger = UtilityConsequenceLedger::default();
+        let hidden = UtilityConsequenceResolved {
+            agent,
+            key: ActionKey {
+                action: UtilityActionId::PoisonFood,
+                target_key: 1,
+            },
+            claim: ReservationOwner {
+                agent,
+                action_instance: 1,
+            },
+            result: ConsequenceResult::Applied,
         };
-        assert_ne!(
-            of(grower),
-            of(technician),
-            "tending a plot and repairing a fault must not read as the same act",
-        );
-    }
-
-    /// The secrecy guard, and the reason `gesture_for` has no covert arm.
-    ///
-    /// `activity_for` already collapses every covert act into `Working` because
-    /// from the outside a tamperer is a body at a bench handling glassware. A
-    /// distinct gesture would replicate, to every client, the one thing the
-    /// whole covert layer exists to hide.
-    ///
-    /// Falsified by giving `TamperContainer` its own arm in `gesture_for`: a
-    /// cue appears and the emptiness assert fails.
-    #[test]
-    fn a_tamperer_never_gives_themselves_away_with_a_gesture() {
-        let mut app = gesture_app();
-        app.world_mut().spawn((
-            performing_on(UtilityActionId::TamperContainer, JobTicketId(9)),
-            Transform::default(),
-        ));
-        app.world_mut().spawn((
-            performing_on(UtilityActionId::PoisonFood, JobTicketId(10)),
-            Transform::default(),
-        ));
-
-        app.update();
-
-        assert!(
-            cues_in(&mut app).is_empty(),
-            "a covert act must look exactly like whatever an honest worker does here",
-        );
-    }
-
-    /// `Performance` self-expires after about a second while a job runs for
-    /// several, so the gesture has to re-fire or the worker freezes mid-task.
-    /// The `Without<Performance>` filter is what does it — falsified by
-    /// removing the filter's effect, i.e. holding a `Performance`, which is
-    /// exactly what the second half of this test checks.
-    #[test]
-    fn a_gesture_repeats_while_the_job_runs_but_not_over_a_live_one() {
-        let mut app = gesture_app();
-        let ticket = JobTicketId(3);
-        app.world_mut()
-            .resource_mut::<JobBoard>()
-            .publish(scale_ticket(
-                ticket.0,
-                JobDomain::Medical,
-                &JobCapability::new("medical.treat"),
-            ))
-            .expect("medical ticket publishes");
-        let medic = app
-            .world_mut()
-            .spawn((
-                performing_on(UtilityActionId::PerformJob, ticket),
-                Transform::default(),
-            ))
-            .id();
-
-        app.update();
-        app.update();
-        assert!(
-            cues_in(&mut app).len() >= 2,
-            "a long job keeps gesturing rather than freezing after one clip",
-        );
-
-        // While a clip is genuinely playing, no second cue is queued on top.
-        let before = cues_in(&mut app).len();
-        app.world_mut()
-            .entity_mut(medic)
-            .insert(crate::stagecraft::Performance::for_test());
-        app.update();
-        assert_eq!(
-            cues_in(&mut app).len(),
-            before,
-            "a gesture already playing is never interrupted by a duplicate",
-        );
+        assert!(ledger.record(hidden));
+        for action_instance in 2..40 {
+            ledger.record(UtilityConsequenceResolved {
+                key: ActionKey {
+                    action: UtilityActionId::PerformJob,
+                    target_key: action_instance,
+                },
+                claim: ReservationOwner {
+                    agent,
+                    action_instance,
+                },
+                ..hidden
+            });
+        }
+        assert!(ledger.contains(hidden.claim));
+        assert!(!ledger.record(hidden));
+        assert_eq!(ledger.entries(agent).count(), 17);
     }
 
     fn spawn_scale_worker(
@@ -5576,7 +5758,7 @@ mod tests {
     }
 
     #[test]
-    fn resident_selects_travels_performs_resolves_and_replans() {
+    fn resident_travels_then_holds_standby_without_repeated_completion() {
         let mut app = App::new();
         let areas = crate::lab::WalkableAreas::from_floor_plan();
         app.init_resource::<Time>()
@@ -5628,26 +5810,27 @@ mod tests {
             ))
             .id();
 
-        for _ in 0..240 {
+        for _ in 0..1_300 {
             app.world_mut()
                 .resource_mut::<Time>()
                 .advance_by(std::time::Duration::from_secs_f32(0.1));
             app.update();
-            if app.world().resource::<ResolutionLog>().0.len() >= 2 {
-                break;
-            }
         }
 
         let resolutions = &app.world().resource::<ResolutionLog>().0;
         assert!(
-            resolutions.len() >= 2,
-            "the resident never completed and replanned two actions: {resolutions:?}"
+            resolutions.is_empty(),
+            "standby must not repeatedly complete: {resolutions:?}"
         );
-        assert!(resolutions.iter().take(2).all(|resolution| {
-            resolution.agent == resident
-                && resolution.key.action == UtilityActionId::MaintainPost
-                && resolution.result == ActionResult::Completed
-        }));
+        let action = app.world().get::<CurrentAction>(resident).unwrap();
+        assert_eq!(action.key.action, UtilityActionId::MaintainPost);
+        assert_eq!(action.phase, ActionPhase::Performing);
+        assert_eq!(action.instance, 1);
+        assert_eq!(action.minimum_commitment, 0.0);
+        assert_eq!(
+            app.world().get::<NpcActivity>(resident),
+            Some(&NpcActivity::AtPost)
+        );
         let at = app.world().get::<Transform>(resident).unwrap().translation;
         assert!(
             at.distance(post.with_y(crate::crew::BODY_OFFSET)) <= AT_TARGET_DISTANCE,

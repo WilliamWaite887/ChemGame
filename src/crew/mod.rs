@@ -147,6 +147,7 @@ impl Plugin for CrewPlugin {
                         attach_crew_animation.after(dress_crew),
                         drive_crew_animation
                             .after(attach_crew_animation)
+                            .after(crate::utility_ai::UtilityAiSet::Publish)
                             .after(crate::stagecraft::PresentActions),
                     )
                         .after(assign_crew_appearances),
@@ -529,6 +530,28 @@ pub(crate) struct CrewRouteSave {
     lane_offset: f32,
 }
 impl CrewRouteSave {
+    /// Old ambient saves may still head for the crowded shared home anchor.
+    /// Reconstruct that homecoming against today's named post, while keeping
+    /// counter visits and travel to other destinations intact.
+    pub(crate) fn restore_resident(
+        &self,
+        position: Vec3,
+        home: Option<Vec3>,
+        post: Option<Vec3>,
+    ) -> CrewRoute {
+        let mut route = self.restore(position);
+        if !self.counter_bound {
+            if let Some((home, post)) = home.zip(post) {
+                if self.goal.is_some_and(|goal| {
+                    crate::nav::flat_distance(Vec3::from_array(goal), home) < 0.05
+                }) {
+                    route.pending = Some(post);
+                }
+            }
+        }
+        route
+    }
+
     pub(crate) fn restore(&self, position: Vec3) -> CrewRoute {
         let mut route = CrewRoute::to(self.goal.map(Vec3::from_array).unwrap_or(position));
         route.pending = self.goal.map(Vec3::from_array);
@@ -861,6 +884,15 @@ struct CrewAnimationController {
     motion_hold: f32,
 }
 
+#[cfg(debug_assertions)]
+pub(crate) fn presented_animation(world: &mut World, crew: Entity) -> Option<&'static str> {
+    world
+        .query::<&CrewAnimationController>()
+        .iter(world)
+        .find(|controller| controller.crew == crew)
+        .map(|controller| controller.current.name())
+}
+
 /// Spawns a crew member outside the door, walking in.
 ///
 /// No mesh: who is visiting is shared state and replicates, what they look
@@ -1074,6 +1106,10 @@ fn drive_crew_animation(
     time: Res<Time>,
     assets: Option<Res<CrewAssets>>,
     performances: Query<&crate::stagecraft::Performance>,
+    presentation: Query<(
+        Option<&crate::utility_ai::PublicCrewStatus>,
+        Has<crate::utility_ai::UtilityAgent>,
+    )>,
     crew_posts: Res<CrewPosts>,
     bloods: Query<(&Bloodstream, Option<&crate::body::Body>)>,
     routes: Query<&CrewRoute>,
@@ -1162,7 +1198,8 @@ fn drive_crew_animation(
                 });
             ragdoll.rest_on(bed);
         }
-        let post_animation = if !moving {
+        let (work, utility) = presentation.get(controller.crew).unwrap_or((None, false));
+        let post_animation = if !moving && !utility && work.is_none() {
             members
                 .get(controller.crew)
                 .ok()
@@ -1183,7 +1220,12 @@ fn drive_crew_animation(
         let action = performances
             .get(controller.crew)
             .ok()
-            .and_then(|p| p.animation(&blood.0));
+            .and_then(|p| p.animation(&blood.0))
+            .or_else(|| {
+                (!moving)
+                    .then(|| work?.work_animation.map(|a| a.clip()))
+                    .flatten()
+            });
         let mut desired = controller.reaction.resolve(
             &blood.0,
             AnimationContext {

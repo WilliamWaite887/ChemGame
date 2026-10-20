@@ -900,6 +900,7 @@ fn begin_medical_transport(
             bed: bed.clone(),
         };
         active_case.bed_claim = Some(bed_claim);
+        super::work_trace::applied(&mut commands, result);
 
         commands.entity(case.patient).insert(TransportedPatient {
             responder: result.agent,
@@ -1819,6 +1820,7 @@ fn publish_treatment_request_jobs(
 /// attributed to whoever donated it — staff acted on their label.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn treat_from_stock(
+    mut commands: Commands,
     time: Res<Time>,
     mut completed: MessageReader<UtilityActionResolved>,
     mut board: ResMut<JobBoard>,
@@ -1910,6 +1912,7 @@ fn treat_from_stock(
             .get_mut(&case.id)
             .expect("the stock-treated case still exists");
         active_case.treatment_attempts = active_case.treatment_attempts.saturating_add(1);
+        super::work_trace::applied(&mut commands, result);
         record_treatment_outcome(
             active_case,
             result.agent,
@@ -2096,6 +2099,18 @@ fn start_pending_medical_requests(
                 remedy: None,
             },
         };
+        super::work_trace::applied(
+            &mut commands,
+            &UtilityActionResolved {
+                agent: selected_requester,
+                key: super::ActionKey {
+                    action: UtilityActionId::PerformJob,
+                    target_key: start.ticket.0,
+                },
+                claim: start.claim,
+                result: ActionResult::Completed,
+            },
+        );
         commands.entity(selected_requester).insert((
             PendingOrder::new(order, context),
             OrderUse::medical(

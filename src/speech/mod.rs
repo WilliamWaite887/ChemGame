@@ -994,7 +994,7 @@ impl Situation {
             // solo greeting here would talk over the conversation this module
             // already gives them.
             NpcActivity::Socializing => None,
-            NpcActivity::Idle | NpcActivity::Down => None,
+            NpcActivity::Idle | NpcActivity::Down | NpcActivity::AtPost => None,
         }
     }
 }

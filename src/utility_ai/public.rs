@@ -246,6 +246,8 @@ pub enum PublicActivity {
     TreatingPatient,
     #[default]
     Unavailable,
+    AtPost,
+    Available,
 }
 
 impl PublicActivity {
@@ -269,6 +271,7 @@ impl PublicActivity {
             NpcActivity::Resting => PublicActivity::OnBreak,
             NpcActivity::Down => PublicActivity::RecoveringInMedical,
             NpcActivity::Idle => PublicActivity::Unavailable,
+            NpcActivity::AtPost => PublicActivity::AtPost,
         }
     }
 
@@ -283,6 +286,8 @@ impl PublicActivity {
             PublicActivity::RecoveringInMedical => "In Medical",
             PublicActivity::TreatingPatient => "Treating a patient",
             PublicActivity::Unavailable => "Unavailable",
+            PublicActivity::AtPost => "At post",
+            PublicActivity::Available => "Available",
         }
     }
 }
@@ -296,6 +301,88 @@ pub struct PublicCrewStatus {
     pub visibly_hurt: bool,
     /// A description of visible work, never the private action or ticket id.
     pub assignment: Option<PublicAssignment>,
+    /// Visible, looping work only. No private action identity is replicated.
+    pub work_animation: Option<PublicWorkAnimation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PublicWorkAnimation {
+    Working,
+    Handling,
+    Applying,
+    Pouring,
+}
+
+impl PublicWorkAnimation {
+    pub(crate) fn clip(self) -> crate::character_animation::CharacterAnimation {
+        use crate::character_animation::CharacterAnimation as Clip;
+        match self {
+            Self::Working => Clip::Working,
+            Self::Handling => Clip::Charge,
+            Self::Applying => Clip::Apply,
+            Self::Pouring => Clip::Pour,
+        }
+    }
+}
+
+fn job_animation(kind: &str) -> PublicWorkAnimation {
+    use PublicWorkAnimation::*;
+    match kind {
+        "cargo.weigh" | "cargo.sort" | "security.evidence" | "security.kit_check"
+        | "service.prepare" | "service.serve" | "service.intake" | "botany.harvest"
+        | "botany.process" | "aid.assess" => Handling,
+        "engineering.maintain"
+        | "engineering.atmos"
+        | "engineering.repair"
+        | "service.clean"
+        | "service.clean_floor"
+        | "botany.clean_quarantine" => Applying,
+        "botany.irrigate" | "botany.feed" => Pouring,
+        _ if kind.starts_with("medical.respond.")
+            || kind.starts_with("medical.treat_from_stock.") =>
+        {
+            Applying
+        }
+        _ => Working,
+    }
+}
+
+fn work_animation(
+    entity: Entity,
+    action: &CurrentAction,
+    board: &JobBoard,
+) -> Option<PublicWorkAnimation> {
+    if action.phase != ActionPhase::Performing || action.result.is_some() {
+        return None;
+    }
+    use PublicWorkAnimation::*;
+    Some(match action.key.action {
+        UtilityActionId::PerformJob => {
+            let ticket = board.ticket(super::jobs::JobTicketId(action.key.target_key))?;
+            if ticket.state
+                != JobTicketState::Claimed(ReservationOwner {
+                    agent: entity,
+                    action_instance: action.instance,
+                })
+            {
+                return None;
+            }
+            job_animation(&ticket.kind)
+        }
+        // Cover work uses the exact same presentation as its honest counterpart.
+        UtilityActionId::PoisonFood => job_animation("service.prepare"),
+        UtilityActionId::Sabotage => job_animation("engineering.repair"),
+        UtilityActionId::TamperContainer | UtilityActionId::ConcealEvidence => {
+            job_animation("aid.assess")
+        }
+        UtilityActionId::RespondToCasualty => Applying,
+        UtilityActionId::RequestTreatment
+        | UtilityActionId::ReturnTreatmentToCase
+        | UtilityActionId::ReportIncident
+        | UtilityActionId::Deface
+        | UtilityActionId::SpyAct => Working,
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -521,14 +608,27 @@ fn project_crew_status(
         Option<&PublicCrewStatus>,
         Option<&CurrentAction>,
         Option<&NpcJobProfile>,
+        Option<&super::ControlOwner>,
     )>,
 ) {
-    for (entity, activity, posture, current, action, profile) in &residents {
+    for (entity, activity, posture, current, action, profile, owner) in &residents {
         let lying = matches!(posture, Some(super::NpcPosture::Lying));
         let down = matches!(activity, NpcActivity::Down);
         let next = PublicCrewStatus {
-            activity: PublicActivity::from_activity(*activity, lying && !down),
+            activity: if !lying
+                && *activity == NpcActivity::Idle
+                && owner == Some(&super::ControlOwner::UtilityAction)
+            {
+                PublicActivity::Available
+            } else {
+                PublicActivity::from_activity(*activity, lying && !down)
+            },
             visibly_hurt: down || lying,
+            work_animation: if down || lying {
+                None
+            } else {
+                action.and_then(|a| work_animation(entity, a, &board))
+            },
             assignment: if down || lying {
                 None
             } else {
@@ -978,6 +1078,18 @@ mod tests {
                 .join("\n")
         };
         settle(&mut server, &mut guest);
+        let animation = guest
+            .world_mut()
+            .query::<&PublicCrewStatus>()
+            .iter(guest.world())
+            .find(|s| {
+                s.assignment
+                    .as_ref()
+                    .is_some_and(|a| a.task == "Sorting freight")
+            })
+            .unwrap()
+            .work_animation;
+        assert_eq!(animation, Some(PublicWorkAnimation::Handling));
         let shown = texts(&mut guest);
         assert!(shown.contains("83%"), "{shown}");
         assert!(shown.contains("Sorting freight"), "{shown}");
@@ -1035,12 +1147,54 @@ mod tests {
             Some("Loader Bell"),
         );
         late.finish();
+        // Join while a new interval is already underway: no private action or
+        // job-board bootstrap should be necessary to display its exact pose.
+        let mut ticket = cargo_ticket(92, JobTicketState::Claimed(owner));
+        ticket.kind = "cargo.sort".into();
+        let mut action = super::super::action_for_ticket(&ticket);
+        action.instance = owner.action_instance;
+        action.phase = ActionPhase::Performing;
+        server.world_mut().entity_mut(worker).insert(action);
+        server
+            .world_mut()
+            .resource_mut::<JobBoard>()
+            .publish(ticket)
+            .unwrap();
         server.connect_client(&mut late);
         settle(&mut server, &mut late);
         let shown = texts(&mut late);
         assert!(shown.contains("9%"));
+        assert!(shown.contains("Sorting freight"));
         assert!(shown.contains("That shipment is sorted now."));
         assert!(late.world().get_resource::<JobBoard>().is_none());
+        let status = late
+            .world_mut()
+            .query::<&PublicCrewStatus>()
+            .iter(late.world())
+            .find(|s| s.assignment.is_some())
+            .unwrap();
+        assert_eq!(status.work_animation, Some(PublicWorkAnimation::Handling));
+        assert_eq!(
+            late.world_mut()
+                .query::<&CurrentAction>()
+                .iter(late.world())
+                .count(),
+            0
+        );
+        server
+            .world_mut()
+            .entity_mut(worker)
+            .remove::<CurrentAction>();
+        server
+            .world_mut()
+            .resource_mut::<JobBoard>()
+            .cancel(super::super::jobs::JobTicketId(92));
+        settle(&mut server, &mut late);
+        assert!(late
+            .world_mut()
+            .query::<&PublicCrewStatus>()
+            .iter(late.world())
+            .all(|s| s.assignment.is_none() && s.work_animation.is_none()));
     }
 
     #[test]
@@ -1065,6 +1219,7 @@ mod tests {
                 activity: PublicActivity::Working,
                 visibly_hurt: false,
                 assignment: None,
+                work_animation: None,
             },
         ));
         assert!(guest.get_resource::<JobBoard>().is_none());
@@ -1167,5 +1322,160 @@ mod tests {
             PublicActivity::from_activity(NpcActivity::Down, false),
             PublicActivity::RecoveringInMedical,
         );
+    }
+    #[test]
+    fn standby_is_available_without_advertising_a_job_or_animation() {
+        let mut app = projection_app();
+        let worker = app
+            .world_mut()
+            .spawn((
+                NpcActivity::AtPost,
+                super::super::ControlOwner::UtilityAction,
+            ))
+            .id();
+        app.update();
+        let status = app.world().get::<PublicCrewStatus>(worker).unwrap();
+        assert_eq!(status.activity, PublicActivity::AtPost);
+        assert!(status.assignment.is_none() && status.work_animation.is_none());
+        app.world_mut().entity_mut(worker).insert(NpcActivity::Idle);
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<PublicCrewStatus>(worker)
+                .unwrap()
+                .activity,
+            PublicActivity::Available
+        );
+    }
+
+    #[test]
+    fn work_animation_requires_the_live_claim_and_performing_phase_in_every_department() {
+        use PublicWorkAnimation::*;
+        for (kind, domain, expected) in [
+            ("cargo.sort", JobDomain::Cargo, Handling),
+            ("medical.treat_from_stock.1", JobDomain::Medical, Applying),
+            ("security.dispatch", JobDomain::Security, Working),
+            ("engineering.repair", JobDomain::Engineering, Applying),
+            ("service.prepare", JobDomain::Service, Handling),
+            ("botany.irrigate", JobDomain::Botany, Pouring),
+            ("bridge.helm", JobDomain::Bridge, Working),
+        ] {
+            let mut app = projection_app();
+            let worker = app.world_mut().spawn(NpcActivity::Working).id();
+            let claim = ReservationOwner {
+                agent: worker,
+                action_instance: 1,
+            };
+            let mut ticket = cargo_ticket(900, JobTicketState::Claimed(claim));
+            ticket.kind = kind.into();
+            ticket.domain = domain;
+            let mut action = super::super::action_for_ticket(&ticket);
+            action.instance = 1;
+            action.phase = ActionPhase::Traveling;
+            app.world_mut()
+                .resource_mut::<JobBoard>()
+                .publish(ticket)
+                .unwrap();
+            app.world_mut().entity_mut(worker).insert(action.clone());
+            app.update();
+            assert_eq!(
+                app.world()
+                    .get::<PublicCrewStatus>(worker)
+                    .unwrap()
+                    .work_animation,
+                None,
+                "{kind}"
+            );
+            action.phase = ActionPhase::Performing;
+            app.world_mut().entity_mut(worker).insert(action.clone());
+            app.update();
+            assert_eq!(
+                app.world()
+                    .get::<PublicCrewStatus>(worker)
+                    .unwrap()
+                    .work_animation,
+                Some(expected),
+                "{kind}"
+            );
+            app.world_mut()
+                .resource_mut::<JobBoard>()
+                .cancel(super::super::JobTicketId(900));
+            app.update();
+            assert_eq!(
+                app.world()
+                    .get::<PublicCrewStatus>(worker)
+                    .unwrap()
+                    .work_animation,
+                None,
+                "withdrawn {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn covert_cover_has_the_same_public_assignment_and_animation_as_honest_work() {
+        use super::super::jobs::{JobCapability, NarrativeTier};
+        for (kind, domain, covert) in [
+            (
+                "service.prepare",
+                JobDomain::Service,
+                UtilityActionId::PoisonFood,
+            ),
+            (
+                "engineering.repair",
+                JobDomain::Engineering,
+                UtilityActionId::Sabotage,
+            ),
+            (
+                "aid.assess",
+                JobDomain::Cargo,
+                UtilityActionId::TamperContainer,
+            ),
+            (
+                "aid.assess",
+                JobDomain::Cargo,
+                UtilityActionId::ConcealEvidence,
+            ),
+        ] {
+            let mut app = projection_app();
+            let worker = app
+                .world_mut()
+                .spawn((
+                    NpcActivity::Working,
+                    NpcJobProfile::new(
+                        domain,
+                        NarrativeTier::Support,
+                        [JobCapability::new("cover")],
+                    ),
+                ))
+                .id();
+            let mut ticket = cargo_ticket(
+                901,
+                JobTicketState::Claimed(ReservationOwner {
+                    agent: worker,
+                    action_instance: 1,
+                }),
+            );
+            ticket.kind = kind.into();
+            ticket.domain = domain;
+            let mut action = super::super::action_for_ticket(&ticket);
+            action.instance = 1;
+            action.phase = ActionPhase::Performing;
+            app.world_mut()
+                .resource_mut::<JobBoard>()
+                .publish(ticket)
+                .unwrap();
+            app.world_mut().entity_mut(worker).insert(action.clone());
+            app.update();
+            let honest = app.world().get::<PublicCrewStatus>(worker).unwrap().clone();
+            action.key.action = covert;
+            app.world_mut().entity_mut(worker).insert(action);
+            app.update();
+            assert_eq!(
+                app.world().get::<PublicCrewStatus>(worker).unwrap(),
+                &honest,
+                "{covert:?}"
+            );
+        }
     }
 }

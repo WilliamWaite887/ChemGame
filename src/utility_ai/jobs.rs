@@ -252,7 +252,10 @@ impl JobBoard {
         Ok(())
     }
 
-    /// Completes successful work and reopens recoverable failures. Department
+    /// Completes successful work and reopens recoverable failures. Invalidated
+    /// targets withdraw their ticket; publishers may recreate it from a live
+    /// world fact. Keeping dead targets available causes repeated claim loops.
+    /// Department
     /// state is changed later by that department's resolution adapter.
     pub fn resolve(
         &mut self,
@@ -266,6 +269,10 @@ impl JobBoard {
             .ok_or(JobBoardError::UnknownTicket(id))?;
         if ticket.state != JobTicketState::Claimed(owner) {
             return Err(JobBoardError::ClaimChanged(id));
+        }
+        if result == ActionResult::InvalidTarget {
+            self.tickets.remove(&id);
+            return Ok(());
         }
         ticket.state = if result == ActionResult::Completed {
             JobTicketState::Completed(owner)
@@ -451,8 +458,8 @@ pub(super) fn take_completed_standing_posts(
     board: &mut JobBoard,
     cooldowns: &mut StandingPostCooldowns,
     now: f32,
-) -> usize {
-    let mut taken = 0;
+) -> Vec<(JobTicketId, ReservationOwner)> {
+    let mut taken = Vec::new();
     for (id, claim) in results {
         let Some(ticket) = board.ticket(*id) else {
             continue;
@@ -462,7 +469,7 @@ pub(super) fn take_completed_standing_posts(
         }
         if board.take_completed(*id, *claim).is_ok() {
             cooldowns.begin(*id, now);
-            taken += 1;
+            taken.push((*id, *claim));
         }
     }
     taken
@@ -587,6 +594,24 @@ mod tests {
             .unwrap();
         assert!(board.take_completed(JobTicketId(9), owner).is_ok());
         assert!(board.is_empty());
+
+        board.publish(ticket(9)).unwrap();
+        board.claim(JobTicketId(9), owner).unwrap();
+        let stale = ReservationOwner {
+            action_instance: 7,
+            ..owner
+        };
+        assert_eq!(
+            board.resolve(JobTicketId(9), stale, ActionResult::InvalidTarget),
+            Err(JobBoardError::ClaimChanged(JobTicketId(9)))
+        );
+        board
+            .resolve(JobTicketId(9), owner, ActionResult::InvalidTarget)
+            .unwrap();
+        assert!(
+            board.is_empty(),
+            "a removed work target must not be repeatedly reclaimed"
+        );
     }
 
     #[test]

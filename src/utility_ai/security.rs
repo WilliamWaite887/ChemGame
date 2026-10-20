@@ -67,12 +67,14 @@ pub(super) const SECURITY_ROSTER: DepartmentRoster = DepartmentRoster {
 const DISPATCH_SPOT: &str = "security.dispatch";
 const DESK_SPOT: &str = "security.desk";
 const EVIDENCE_SPOT: &str = "security.evidence";
+const KIT_SPOT: &str = "security.kit_check";
 
 /// The authored spots this department reserves, released on shift reset.
-const SECURITY_SPOTS: [&str; 4] = [
+const SECURITY_SPOTS: [&str; 5] = [
     DISPATCH_SPOT,
     DESK_SPOT,
     EVIDENCE_SPOT,
+    KIT_SPOT,
     "security.interview.room",
 ];
 
@@ -84,7 +86,7 @@ enum SecurityJobKind {
     WorkDesk,
     /// Auditing the evidence locker in the secure back room.
     AuditEvidence,
-    /// Checking the restraint kit at the desk bank: what uses Security's
+    /// Checking the restraint kit at the equipment locker: what uses Security's
     /// store up between pursuits (`security_asks::KIT_DRAW`), and where its
     /// officers do daft things with it.
     CheckKit,
@@ -103,7 +105,8 @@ impl SecurityJobKind {
     fn spot(self) -> &'static str {
         match self {
             Self::ManDispatch => DISPATCH_SPOT,
-            Self::WorkDesk | Self::CheckKit => DESK_SPOT,
+            Self::WorkDesk => DESK_SPOT,
+            Self::CheckKit => KIT_SPOT,
             Self::AuditEvidence => EVIDENCE_SPOT,
         }
     }
@@ -243,6 +246,7 @@ fn publish_patrol(
 
 #[allow(clippy::too_many_arguments)]
 fn apply_patrol_results(
+    mut commands: Commands,
     time: Res<Time>,
     db: Option<Res<ChemDb>>,
     shift: Option<Res<crate::orders::Shift>>,
@@ -293,6 +297,9 @@ fn apply_patrol_results(
         }
         patrol.cursor = patrol.cursor.wrapping_add(1);
         patrol.ready_at = time.elapsed_secs() + 10.0;
+        if result.result == ActionResult::Completed {
+            super::work_trace::applied(&mut commands, result);
+        }
     }
 }
 
@@ -409,6 +416,7 @@ fn activate_security_workers(
 /// a completed Security ticket stayed terminal on the board forever and the
 /// department published its three posts exactly once per shift.
 fn apply_security_post_results(
+    mut commands: Commands,
     time: Res<Time>,
     mut results: MessageReader<UtilityActionResolved>,
     mut board: ResMut<JobBoard>,
@@ -425,13 +433,27 @@ fn apply_security_post_results(
         })
         .map(|result| (JobTicketId(result.key.target_key), result.claim))
         .collect();
-    take_completed_standing_posts(
+    let committed = take_completed_standing_posts(
         JobDomain::Security,
         &completed,
         &mut board,
         &mut cooldowns,
         time.elapsed_secs(),
     );
+    for (id, claim) in committed {
+        super::work_trace::applied(
+            &mut commands,
+            &UtilityActionResolved {
+                agent: claim.agent,
+                key: super::ActionKey {
+                    action: UtilityActionId::PerformJob,
+                    target_key: id.0,
+                },
+                claim,
+                result: ActionResult::Completed,
+            },
+        );
+    }
 }
 
 /// What can go wrong checking the kit. Both are an officer being daft with

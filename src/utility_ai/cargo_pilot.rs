@@ -360,6 +360,7 @@ fn publish_cargo_tickets(
 }
 
 fn apply_cargo_job_results(
+    mut commands: Commands,
     mut results: MessageReader<UtilityActionResolved>,
     mut completed: MessageWriter<CargoJobCompleted>,
     mut cargo: ResMut<CargoWorkState>,
@@ -391,6 +392,7 @@ fn apply_cargo_job_results(
         if board.take_completed(id, result.claim).is_err() {
             continue;
         }
+        super::work_trace::applied(&mut commands, result);
         completed.write(CargoJobCompleted {
             worker: result.agent,
             kind: kind_id,

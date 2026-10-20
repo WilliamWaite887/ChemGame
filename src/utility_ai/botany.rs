@@ -1529,6 +1529,7 @@ fn apply_botany_job_results(
             }
             entity
         });
+        super::work_trace::applied(&mut commands, result);
         completed.write(BotanyJobCompleted {
             worker: result.agent,
             plot_id,

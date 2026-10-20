@@ -1017,6 +1017,7 @@ fn publish_assessment_tickets(
 /// A department that got desperate while the batch sat there decides
 /// differently, which is the behaviour the whole system is for.
 fn apply_assessment_results(
+    mut commands: Commands,
     mut results: MessageReader<super::UtilityActionResolved>,
     mut intakes: ResMut<AidIntakes>,
     mut board: ResMut<super::jobs::JobBoard>,
@@ -1070,7 +1071,9 @@ fn apply_assessment_results(
         let verdict = assess_offer(claimed.as_deref(), standing, condition, contraband);
         // Only fails if someone else judged it between the checks above, which
         // the `AwaitingAssessment` guard already excludes.
-        let _ = intakes.assess(batch_id, verdict);
+        if intakes.assess(batch_id, verdict).is_ok() {
+            super::work_trace::applied(&mut commands, result);
+        }
     }
 }
 

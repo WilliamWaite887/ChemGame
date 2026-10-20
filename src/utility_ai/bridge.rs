@@ -226,6 +226,7 @@ fn activate_bridge_workers(
 /// The Bridge had the same missing half as Security: see
 /// [`take_completed_standing_posts`].
 fn apply_bridge_post_results(
+    mut commands: Commands,
     time: Res<Time>,
     mut results: MessageReader<UtilityActionResolved>,
     mut board: ResMut<JobBoard>,
@@ -239,13 +240,27 @@ fn apply_bridge_post_results(
         })
         .map(|result| (JobTicketId(result.key.target_key), result.claim))
         .collect();
-    take_completed_standing_posts(
+    let committed = take_completed_standing_posts(
         JobDomain::Bridge,
         &completed,
         &mut board,
         &mut cooldowns,
         time.elapsed_secs(),
     );
+    for (id, claim) in committed {
+        super::work_trace::applied(
+            &mut commands,
+            &UtilityActionResolved {
+                agent: claim.agent,
+                key: super::ActionKey {
+                    action: UtilityActionId::PerformJob,
+                    target_key: id.0,
+                },
+                claim,
+                result: ActionResult::Completed,
+            },
+        );
+    }
 }
 
 fn reset_bridge_work(

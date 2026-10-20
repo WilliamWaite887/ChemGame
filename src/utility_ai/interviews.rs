@@ -338,6 +338,7 @@ pub(super) fn publish_interview_tickets(
 /// Records what a witness said once an interview finishes.
 #[allow(clippy::type_complexity)]
 fn record_testimony(
+    mut commands: Commands,
     time: Res<Time>,
     mut results: MessageReader<UtilityActionResolved>,
     mut board: ResMut<JobBoard>,
@@ -416,6 +417,7 @@ fn record_testimony(
         }
 
         case.interviewed.push(witness);
+        super::work_trace::applied(&mut commands, result);
 
         // Read only this witness's own memory. This is the whole point: the
         // investigator learns what one person holds, not what the world knows.

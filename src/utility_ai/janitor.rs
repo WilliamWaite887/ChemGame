@@ -486,6 +486,21 @@ fn apply_cleanup(
         }
         let outcome = (|| {
             if result.result != ActionResult::Completed {
+                // The shared executor can now stop displaced work before its
+                // timer finishes. Retain the physical reason in the outcome.
+                if result.result == ActionResult::Unreachable {
+                    if let ActionTarget::Entity(target) = ticket.target {
+                        if let (Ok((at, ..)), Ok((target_at, ..))) =
+                            (actors.get(result.agent), dirt.get(target))
+                        {
+                            if !super::in_handling_reach(at.translation, target_at.translation) {
+                                return ConsequenceResult::Prevented(
+                                    ConsequenceFailure::OutOfReach,
+                                );
+                            }
+                        }
+                    }
+                }
                 return ConsequenceResult::Prevented(ConsequenceFailure::Execution(result.result));
             }
             if ticket.state != JobTicketState::Completed(result.claim) {

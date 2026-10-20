@@ -2,7 +2,11 @@
 
 Status: Living implementation plan
 
-Last updated: 2026-10-02
+Last updated: 2026-10-17
+
+October 17 work visibility: see [implementation and validation](npc-work-visibility.md)
+for stable standby, public work animation, authored equipment approaches and
+correlated department consequence evidence across all seven departments.
 
 Current checkpoint: all seven department adapters, the opportunity buffer,
 needs/social, perception, covert reference actions and Cult integration exist.

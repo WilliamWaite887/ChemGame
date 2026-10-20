@@ -105,15 +105,18 @@ pub(super) fn populate_fluff_posts(
     existing: Query<&CrewMember, With<StationResident>>,
 ) {
     for (name, role) in FLUFF_CREW {
-        // Bridge support uses communal duty posts. Department support starts at
-        // its department point until utility selection sends it to real work.
-        // Falling back rather than skipping keeps the station populated even
-        // in a build whose map authors no duty posts yet, exactly as
-        // `populate_departments` falls back from a work post.
+        // The initial route must agree with department placement's named post.
+        // Sending support to the shared home instead can leave them walking
+        // into a colleague forever, before utility selection can claim a job.
+        // Unposted residents retain the communal/department fallback.
         let duty = (*role == "Bridge")
             .then(|| crew_posts.random_duty())
             .flatten();
-        let Some(home) = duty.or_else(|| departments.home(role)) else {
+        let Some(home) = crew_posts
+            .work(name)
+            .or(duty)
+            .or_else(|| departments.home(role))
+        else {
             continue;
         };
         if existing.iter().any(|member| member.name == *name) {
@@ -145,6 +148,74 @@ mod tests {
     //! inhabitants of the station, and nothing else.
 
     use super::*;
+
+    #[test]
+    fn support_spawn_routes_and_placement_use_each_named_standby_post() {
+        let mut app = App::new();
+        let mut posts = CrewPosts::default();
+        let mut departments = Departments::default();
+        for (index, (name, role)) in FLUFF_CREW.iter().enumerate() {
+            departments.set((*role).into(), Vec3::ZERO);
+            posts.set_work(
+                (*name).into(),
+                Vec3::new(index as f32 * 2.0 + 2.0, 0.0, 4.0),
+            );
+        }
+        // A communal duty point must not override Bridge's named posts either.
+        posts.add_duty(Vec3::ZERO, Quat::IDENTITY);
+        app.insert_resource(posts)
+            .insert_resource(departments)
+            .add_systems(
+                Update,
+                (
+                    populate_fluff_posts,
+                    ApplyDeferred,
+                    super::super::start_crew_at_their_department,
+                )
+                    .chain(),
+            );
+        app.update();
+        let mut count = 0;
+        for (member, route, at) in app
+            .world_mut()
+            .query::<(&CrewMember, &CrewRoute, &Transform)>()
+            .iter(app.world())
+        {
+            let post = app
+                .world()
+                .resource::<CrewPosts>()
+                .work(&member.name)
+                .unwrap();
+            assert_eq!(
+                route.pending,
+                Some(post),
+                "{} inherited the shared anchor",
+                member.name
+            );
+            assert_eq!(at.translation.xz(), post.xz());
+            count += 1;
+        }
+        assert_eq!(count, FLUFF_CREW.len());
+    }
+
+    #[test]
+    fn old_home_routes_reconstruct_at_named_posts_and_other_travel_keeps_its_goal() {
+        let home = Vec3::ZERO;
+        let post = Vec3::X * 3.0;
+        for (goal, counter_bound, expected) in [
+            (home, false, post),
+            (home, true, home),
+            (Vec3::Z * 5.0, false, Vec3::Z * 5.0),
+        ] {
+            let mut route = CrewRoute::to(goal);
+            route.counter_bound = counter_bound;
+            let restored = route
+                .save()
+                .restore_resident(Vec3::X, Some(home), Some(post));
+            assert_eq!(restored.pending, Some(expected));
+            assert_eq!(restored.counter_bound, counter_bound);
+        }
+    }
 
     #[test]
     fn no_fluff_officer_is_on_the_customer_roster() {

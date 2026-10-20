@@ -551,6 +551,7 @@ fn publish_engineering_tickets(
 }
 
 fn apply_engineering_job_results(
+    mut commands: Commands,
     mut results: MessageReader<UtilityActionResolved>,
     mut completed: MessageWriter<EngineeringJobCompleted>,
     mut incident_resolved: MessageWriter<IncidentResolved>,
@@ -626,6 +627,7 @@ fn apply_engineering_job_results(
             state.assets[asset_index].state = EngineeringAssetState::Operational;
         }
         state.completed_jobs = state.completed_jobs.saturating_add(1);
+        super::work_trace::applied(&mut commands, result);
         completed.write(EngineeringJobCompleted {
             worker: result.agent,
             asset_id: state.assets[asset_index].id.clone(),

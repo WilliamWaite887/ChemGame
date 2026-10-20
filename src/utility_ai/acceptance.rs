@@ -1112,4 +1112,5 @@ mod tests {
             "an ordinary poisoning must be investigable, culprit or not"
         );
     }
+    include!("work_acceptance.rs");
 }

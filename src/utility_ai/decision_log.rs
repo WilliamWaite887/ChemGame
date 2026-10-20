@@ -210,7 +210,7 @@ fn open_log(mut commands: Commands, time: Res<Time>) {
          ReservationUnavailable can strand a worker.",
     );
     log.write(
-        "EFFECT = a covert adapter acknowledged the world consequence: \
+        "EFFECT = a department or covert adapter acknowledged the world consequence: \
          Applied, Partial, or Prevented(reason), correlated by action instance.",
     );
     log.write(
@@ -330,6 +330,27 @@ fn log_resolutions(
             message.result,
         );
         log.write_collapsed(message.agent, now, line);
+    }
+}
+
+fn log_work_progress(
+    mut events: MessageReader<super::work_trace::WorkProgress>,
+    names: Query<&CrewMember>,
+    log: Option<Res<AiLog>>,
+) {
+    for event in events.read() {
+        if let Some(log) = log.as_deref() {
+            log.write(&format!(
+                "{} {:<22} {} instance={} at=({:.2},{:.2},{:.2})",
+                event.phase,
+                name_of(&names, event.agent),
+                event.kind,
+                event.instance,
+                event.destination.x,
+                event.destination.y,
+                event.destination.z
+            ));
+        }
     }
 }
 
@@ -550,6 +571,7 @@ pub(super) fn register(app: &mut App) {
             log_decisions,
             log_resolutions,
             log_consequences,
+            log_work_progress,
             log_incidents,
             log_station_snapshot,
         )

@@ -14,20 +14,20 @@ use bevy_replicon::prelude::*;
 use chem_sim::{Kelvin, Solution, Units};
 use serde::{Deserialize, Serialize};
 
-use crate::AppState;
 use crate::chem_data::ChemDb;
 use crate::containers::{
-    ActiveHand, BACKPACK_SLOTS, CarrySlot, Container, ContainerKind, Hand, HeldBy, InSlot, InSlotB,
-    InSlotC, InventorySlot, Stored, all_carry_slots,
+    all_carry_slots, ActiveHand, CarrySlot, Container, ContainerKind, Hand, HeldBy, InSlot,
+    InSlotB, InSlotC, InventorySlot, Stored, BACKPACK_SLOTS,
 };
 use crate::labels::Label;
 use crate::machines::{Machine, MachineKind, Overclock};
-use crate::net::{AccountId, is_authority};
+use crate::net::{is_authority, AccountId};
 use crate::player::{Chemist, Look, PlayerAccount};
 use crate::produce::{Produce, ProduceId};
 use crate::rogue_security::Deterrent;
 use crate::saves::SaveSlot;
 use crate::social::{EvidenceItem, ParcelPayload, SocialParcel};
+use crate::AppState;
 
 const WORLD_FORMAT_VERSION: u32 = 11;
 const AUTOSAVE_SECONDS: f32 = 2.0;
@@ -790,6 +790,8 @@ fn restore_physical_world(
         &mut crate::containers::ArmedCharge,
     )>,
     mut loaders: Query<(Entity, &mut SavedLoaders, &Container)>,
+    posts: Option<Res<crate::crew::CrewPosts>>,
+    departments: Option<Res<crate::crew::Departments>>,
     mut crew: Query<(Entity, &crate::crew::CrewMember, &mut Transform), Without<Machine>>,
     mut machines: Query<
         (
@@ -821,7 +823,7 @@ fn restore_physical_world(
         }
     }
     pending.crew.retain(|saved| {
-        let Some((entity, _, mut transform)) = crew
+        let Some((entity, member, mut transform)) = crew
             .iter_mut()
             .find(|(_, member, _)| member.name == saved.name)
         else {
@@ -832,9 +834,11 @@ fn restore_physical_world(
             commands.entity(entity).insert(appearance);
         }
         if let Some(route) = &saved.route {
-            commands
-                .entity(entity)
-                .insert(route.restore(transform.translation));
+            commands.entity(entity).insert(route.restore_resident(
+                transform.translation,
+                departments.as_deref().and_then(|d| d.home(&member.role)),
+                posts.as_deref().and_then(|p| p.work(&member.name)),
+            ));
         } else {
             commands.entity(entity).remove::<crate::crew::CrewRoute>();
         }
@@ -2128,11 +2132,9 @@ mod tests {
             restored.get::<Transform>(crew).unwrap().translation,
             Vec3::new(10.0, 0.93, 12.0)
         );
-        assert!(
-            restored
-                .get::<crate::crew::NeedsDepartmentPlacement>(crew)
-                .is_none()
-        );
+        assert!(restored
+            .get::<crate::crew::NeedsDepartmentPlacement>(crew)
+            .is_none());
         assert_eq!(restored.get::<crate::body::Bloodstream>(crew), Some(&blood));
         assert_eq!(
             restored.get::<crate::crew::CrewAppearance>(crew),
@@ -2590,12 +2592,10 @@ mod tests {
         world.run_system_once(capture_world_cache).unwrap();
         let captured = world.resource::<CachedWorldState>().0.as_ref().unwrap();
         assert_eq!(captured.security, saved.security);
-        assert!(
-            captured
-                .placed
-                .iter()
-                .any(|item| matches!(item.placement, PlacementSave::ReportOutput { .. }))
-        );
+        assert!(captured
+            .placed
+            .iter()
+            .any(|item| matches!(item.placement, PlacementSave::ReportOutput { .. })));
         assert!(captured.placed.iter().any(|item| matches!(
             item.item,
             ItemSave::Annotated {
@@ -2916,11 +2916,9 @@ mod tests {
             accepted: saved.accepted,
             ..default()
         });
-        assert!(
-            restored
-                .resource::<PendingWorldState>()
-                .has_medical_stock_orders()
-        );
+        assert!(restored
+            .resource::<PendingWorldState>()
+            .has_medical_stock_orders());
         restored.run_system_once(restore_accepted_orders).unwrap();
         let (actual, actual_context) = restored
             .query::<(&crate::orders::Order, &crate::order_intake::RequestContext)>()
@@ -2930,11 +2928,9 @@ mod tests {
         assert_eq!(actual.amount, Units::whole(30));
         assert_eq!(actual.waited, 41.0);
         assert_eq!(*actual_context, context);
-        assert!(
-            !restored
-                .resource::<PendingWorldState>()
-                .has_medical_stock_orders()
-        );
+        assert!(!restored
+            .resource::<PendingWorldState>()
+            .has_medical_stock_orders());
     }
 
     #[test]
@@ -3264,13 +3260,11 @@ mod tests {
         world.flush();
         let captured = world.resource::<Captured>();
         assert_eq!(captured.0.players.len(), 2);
-        assert!(
-            captured
-                .0
-                .players
-                .iter()
-                .all(|player| player.items.len() == 1)
-        );
+        assert!(captured
+            .0
+            .players
+            .iter()
+            .all(|player| player.items.len() == 1));
         // Where each item was carried has to survive the round trip, or a
         // stowed item would come back in a hand for everyone to see.
         let mut carried: Vec<_> = captured

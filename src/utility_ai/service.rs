@@ -1040,6 +1040,7 @@ fn apply_service_job_results(
         };
 
         if applied {
+            super::work_trace::applied(&mut commands, result);
             completed.write(ServiceJobCompleted {
                 worker: result.agent,
                 kind: kind.id().into(),

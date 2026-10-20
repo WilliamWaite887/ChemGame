@@ -5,10 +5,10 @@ use bevy::{
     asset::RenderAssetUsages,
     camera::RenderTarget,
     render::{
-        RenderPlugin,
         render_resource::{Extent3d, PollType, TextureDimension, TextureFormat, TextureUsages},
         renderer::RenderDevice,
-        view::screenshot::{Screenshot, save_to_disk},
+        view::screenshot::{save_to_disk, Screenshot},
+        RenderPlugin,
     },
     window::ExitCondition,
     winit::WinitPlugin,
@@ -589,6 +589,7 @@ fn directory_fixture(world: &mut World, player: Entity, case: &str) {
                 CrewMember { name: name.into(), role: dept.label().into() },
                 PublicCrewStatus { activity: if empty { PublicActivity::OnBreak } else { PublicActivity::Working },
                     visibly_hurt: false,
+                    work_animation: None,
                     assignment: (!empty && (person < 2 || case == "crew-busy")).then(|| PublicAssignment {
                         department: dept, task: task.into(), phase: if person == 0 { PublicWorkPhase::Working } else { PublicWorkPhase::Traveling },
                     }),
