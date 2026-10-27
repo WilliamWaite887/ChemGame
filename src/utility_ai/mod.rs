@@ -156,6 +156,7 @@ impl Plugin for UtilityAiPlugin {
             .init_resource::<UtilityOpportunityBuffer>()
             .add_message::<UtilityActionResolved>()
             .add_message::<UtilityConsequenceResolved>()
+            .add_message::<UtilitySwitchRejected>()
             .add_message::<work_trace::WorkProgress>()
             .add_message::<IncidentCreated>()
             .add_message::<IncidentResolved>()
@@ -1404,6 +1405,12 @@ pub enum ConsequenceFailure {
     Unauthorized,
     SupplyUnavailable,
     Incapacitated,
+    /// The consequence depends on a shared queue (the Chemistry counter) that
+    /// had no room. Retried later rather than by the next worker at once.
+    QueueFull,
+    /// The actor could not be handed on to the next stage of the work (for
+    /// example, recalled to the Chemistry counter).
+    HandoffFailed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1420,6 +1427,35 @@ pub struct UtilityConsequenceResolved {
     pub key: ActionKey,
     pub claim: ReservationOwner,
     pub result: ConsequenceResult,
+}
+
+/// Why reconsideration refused a switch that would otherwise have won.
+///
+/// Only the refusals that can strand a worker are reported. Minimum commitment
+/// and the same-tier job rule are deliberate and would only add noise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchRejection {
+    /// The worker does not know about the job's subject.
+    Unaware,
+    /// Every place at the reservation is taken by someone else.
+    ReservationFull,
+    /// The reservation slot was created with a different capacity than the
+    /// replacement asks for, so the claim could never succeed.
+    ReservationCapacityMismatch,
+    /// Selection chose it, but the transactional claim failed.
+    ClaimFailed,
+}
+
+/// Authority-only diagnostic: the best mid-action alternative an actor was
+/// refused this reconsideration, with the reason. Read by the decision log.
+#[derive(Message, Clone, Copy, Debug, PartialEq)]
+pub struct UtilitySwitchRejected {
+    pub agent: Entity,
+    pub current: ActionKey,
+    pub candidate: ActionKey,
+    pub bucket: UtilityBucket,
+    pub score: Normalized,
+    pub reason: SwitchRejection,
 }
 
 /// Bounded acknowledgement history. Providers use it to prevent duplicate
@@ -2263,7 +2299,7 @@ fn replacement_reservation_available(
     entity: Entity,
     current: &CurrentAction,
     replacement: &CurrentAction,
-) -> bool {
+) -> Result<(), SwitchRejection> {
     let synthesized;
     let key = match replacement.reservation.as_ref() {
         Some(key) => key,
@@ -2274,19 +2310,27 @@ fn replacement_reservation_available(
             ));
             &synthesized
         }
-        None => return true,
+        None => return Ok(()),
     };
-    world.get_resource::<ReservationBook>().is_some_and(|book| {
-        book.slots.get(key).is_none_or(|slot| {
-            slot.capacity == replacement.reservation_capacity.max(1)
-                && (slot.owners.len() < slot.capacity
-                    || (current.reservation.as_ref() == Some(key)
-                        && slot.owners.contains(&ReservationOwner {
-                            agent: entity,
-                            action_instance: current.instance,
-                        })))
-        })
-    })
+    let Some(book) = world.get_resource::<ReservationBook>() else {
+        return Err(SwitchRejection::ReservationFull);
+    };
+    let Some(slot) = book.slots.get(key) else {
+        return Ok(());
+    };
+    if slot.capacity != replacement.reservation_capacity.max(1) {
+        return Err(SwitchRejection::ReservationCapacityMismatch);
+    }
+    let held_by_current = current.reservation.as_ref() == Some(key)
+        && slot.owners.contains(&ReservationOwner {
+            agent: entity,
+            action_instance: current.instance,
+        });
+    if slot.owners.len() < slot.capacity || held_by_current {
+        Ok(())
+    } else {
+        Err(SwitchRejection::ReservationFull)
+    }
 }
 
 /// Bounded reconsideration. Commitment and the ordinary hysteresis policy apply
@@ -2389,6 +2433,36 @@ fn reconsider_active_actions(world: &mut World, mut next_at: Local<HashMap<Entit
             considerations: Vec::new(),
         }];
         let mut replacements = Vec::new();
+        // The best alternative that would have won but was refused for a
+        // reason that can strand a worker. Reported once per reconsideration
+        // so a silent stall leaves a reason in the log.
+        let mut refused: Option<UtilitySwitchRejected> = None;
+        let mut note_refusal =
+            |candidate: ActionKey, bucket: UtilityBucket, score: Normalized, reason| {
+                let would_win = bucket > current.bucket
+                    || score.get()
+                        > held_score.get() * SelectionPolicy::default().current_action_bonus;
+                let better_than_noted = refused.is_none_or(|noted: UtilitySwitchRejected| {
+                    (bucket, score.get()) > (noted.bucket, noted.score.get())
+                });
+                if would_win && better_than_noted {
+                    refused = Some(UtilitySwitchRejected {
+                        agent: entity,
+                        current: current.key,
+                        candidate,
+                        bucket,
+                        score,
+                        reason,
+                    });
+                }
+            };
+        // A worker already doing a job finishes it before taking another job
+        // of the same tier. Without this, Security and Bridge tickets sit
+        // 0.05 apart, every step clears the hysteresis margin, and officers
+        // were seen walking 0.30 -> 0.40 -> 0.45 back and forth across the
+        // station without finishing anything. A higher tier still interrupts,
+        // as do personal offers, and standby (`MaintainPost`) yields to any job.
+        let finishes_same_tier_jobs = current.key.action == UtilityActionId::PerformJob;
         if let (Some(jobs), Some(profile)) = (
             world.get_resource::<JobBoard>(),
             world.get::<NpcJobProfile>(entity),
@@ -2396,14 +2470,22 @@ fn reconsider_active_actions(world: &mut World, mut next_at: Local<HashMap<Entit
             for ticket in jobs.available_for(profile).filter(|ticket| {
                 ticket.bucket >= current.bucket
                     && current.may_interrupt_for(ticket.bucket)
-                    && perception::may_respond_to(
-                        world.get::<NpcMemory>(entity),
-                        ticket.subject,
-                        now,
-                    )
+                    && !(finishes_same_tier_jobs && ticket.bucket == current.bucket)
             }) {
+                let key = ActionKey {
+                    action: UtilityActionId::PerformJob,
+                    target_key: ticket.id.0,
+                };
+                if !perception::may_respond_to(world.get::<NpcMemory>(entity), ticket.subject, now)
+                {
+                    note_refusal(key, ticket.bucket, ticket.urgency, SwitchRejection::Unaware);
+                    continue;
+                }
                 let replacement = action_for_ticket(ticket);
-                if !replacement_reservation_available(world, entity, &current, &replacement) {
+                if let Err(reason) =
+                    replacement_reservation_available(world, entity, &current, &replacement)
+                {
+                    note_refusal(key, ticket.bucket, ticket.urgency, reason);
                     continue;
                 }
                 candidates.push(UtilityCandidate {
@@ -2423,20 +2505,24 @@ fn reconsider_active_actions(world: &mut World, mut next_at: Local<HashMap<Entit
             {
                 continue;
             }
-            let replacement = action_for_offer(offer);
-            if !replacement_reservation_available(world, entity, &current, &replacement) {
-                continue;
-            }
-            candidates.push(UtilityCandidate {
+            let candidate = UtilityCandidate {
                 action: offer.action,
                 bucket: offer.bucket,
                 target_key: offer.target_key,
                 base_weight: offer.base_weight,
                 considerations: offer.considerations.clone(),
-            });
+            };
+            let replacement = action_for_offer(offer);
+            if let Err(reason) =
+                replacement_reservation_available(world, entity, &current, &replacement)
+            {
+                note_refusal(offer.key(), offer.bucket, candidate.score(&facts), reason);
+                continue;
+            }
+            candidates.push(candidate);
             replacements.push((replacement, None));
         }
-        let Some(selection) = select_candidate(
+        let selection = select_candidate(
             &candidates,
             &facts,
             SelectionPolicy::default(),
@@ -2445,32 +2531,45 @@ fn reconsider_active_actions(world: &mut World, mut next_at: Local<HashMap<Entit
                 key: current.key,
                 may_switch: true,
             }),
-        ) else {
-            continue;
-        };
-        if selection.index == 0 {
-            continue;
-        }
-        let score = selection.scores[selection.index].score;
-        let (replacement, ticket) = replacements.swap_remove(selection.index - 1);
-        let committed = try_commit_replacement(
-            world,
-            entity,
-            current.key,
-            current.instance,
-            replacement,
-            ticket.as_ref(),
-            score,
         );
-        if committed {
-            if let Some(mut log) = world.get_resource_mut::<UtilityDecisionLog>() {
-                if let Some(record) = log
-                    .per_agent
-                    .get_mut(&entity)
-                    .and_then(|entries| entries.back_mut())
-                {
-                    record.scores = selection.scores;
+        if let Some(selection) = selection.filter(|selection| selection.index != 0) {
+            let chosen = selection.scores[selection.index].clone();
+            let (replacement, ticket) = replacements.swap_remove(selection.index - 1);
+            let committed = try_commit_replacement(
+                world,
+                entity,
+                current.key,
+                current.instance,
+                replacement,
+                ticket.as_ref(),
+                chosen.score,
+            );
+            if committed {
+                // A refusal of a lesser alternative is moot once the actor
+                // switched to something better.
+                refused = None;
+                if let Some(mut log) = world.get_resource_mut::<UtilityDecisionLog>() {
+                    if let Some(record) = log
+                        .per_agent
+                        .get_mut(&entity)
+                        .and_then(|entries| entries.back_mut())
+                    {
+                        record.scores = selection.scores;
+                    }
                 }
+            } else {
+                note_refusal(
+                    chosen.key,
+                    chosen.bucket,
+                    chosen.score,
+                    SwitchRejection::ClaimFailed,
+                );
+            }
+        }
+        if let Some(rejection) = refused {
+            if let Some(mut messages) = world.get_resource_mut::<Messages<UtilitySwitchRejected>>()
+            {
+                messages.write(rejection);
             }
         }
     }
@@ -4220,6 +4319,7 @@ mod tests {
             .init_resource::<UtilityDecisionLog>()
             .init_resource::<UtilityOpportunityBuffer>()
             .add_message::<UtilityActionResolved>()
+            .add_message::<UtilitySwitchRejected>()
             .add_systems(
                 Update,
                 (
@@ -4525,6 +4625,176 @@ mod tests {
                 agent: actor,
                 action_instance: action.instance
             })
+        );
+    }
+
+    /// Puts the reconsideration actor on a claimed Routine job (ticket 1) of
+    /// the given urgency, as a Security officer at a desk would be.
+    fn working_a_routine_job(app: &mut App, actor: Entity, urgency: f32) -> JobCapability {
+        let capability = JobCapability::new("security.work");
+        app.world_mut().entity_mut(actor).insert(NpcJobProfile::new(
+            JobDomain::Security,
+            NarrativeTier::Support,
+            [capability.clone()],
+        ));
+        let mut current = scale_ticket(1, JobDomain::Security, &capability);
+        current.urgency = Normalized::new(urgency).unwrap();
+        let claim = ReservationOwner {
+            agent: actor,
+            action_instance: 1,
+        };
+        let mut board = app.world_mut().resource_mut::<JobBoard>();
+        board.publish(current).unwrap();
+        board.claim(JobTicketId(1), claim).unwrap();
+        let mut action = app.world_mut().get_mut::<CurrentAction>(actor).unwrap();
+        action.key = ActionKey {
+            action: UtilityActionId::PerformJob,
+            target_key: 1,
+        };
+        capability
+    }
+
+    fn publish_alternative(
+        app: &mut App,
+        id: u64,
+        capability: &JobCapability,
+        bucket: UtilityBucket,
+        urgency: f32,
+    ) {
+        let mut ticket = scale_ticket(id, JobDomain::Security, capability);
+        ticket.bucket = bucket;
+        ticket.urgency = Normalized::new(urgency).unwrap();
+        app.world_mut()
+            .resource_mut::<JobBoard>()
+            .publish(ticket)
+            .unwrap();
+    }
+
+    fn current_target(app: &App, actor: Entity) -> u64 {
+        app.world()
+            .get::<CurrentAction>(actor)
+            .unwrap()
+            .key
+            .target_key
+    }
+
+    /// From a live run: Security tickets sit 0.05 apart, every step cleared the
+    /// 8% hysteresis margin, and officers walked desk -> patrol -> dispatch
+    /// back and forth across the station without finishing anything. A worker
+    /// on a job now finishes it before taking another job of the same tier.
+    ///
+    /// Falsified by removing the same-tier rule in `reconsider_active_actions`:
+    /// the officer switches to ticket 2.
+    #[test]
+    fn a_worker_finishes_a_job_before_taking_a_better_one_of_the_same_tier() {
+        let (mut app, actor) = reconsideration_app();
+        let capability = working_a_routine_job(&mut app, actor, 0.30);
+        publish_alternative(&mut app, 2, &capability, UtilityBucket::Routine, 0.45);
+
+        tick_for(&mut app, 2.0);
+
+        assert_eq!(
+            current_target(&app, actor),
+            1,
+            "the desk job is finished first"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<JobBoard>()
+                .ticket(JobTicketId(2))
+                .unwrap()
+                .state,
+            JobTicketState::Available,
+            "the better ticket stays free for someone else"
+        );
+    }
+
+    /// The positive control for the rule above: a higher tier still interrupts.
+    #[test]
+    fn a_higher_tier_job_still_interrupts_a_routine_job() {
+        let (mut app, actor) = reconsideration_app();
+        let capability = working_a_routine_job(&mut app, actor, 0.30);
+        publish_alternative(&mut app, 2, &capability, UtilityBucket::Important, 0.45);
+
+        tick_for(&mut app, 2.0);
+
+        assert_eq!(current_target(&app, actor), 2);
+    }
+
+    /// Standby is not a job: someone holding a post takes any real work.
+    #[test]
+    fn standby_still_yields_to_a_routine_job() {
+        let (mut app, actor) = reconsideration_app();
+        let capability = JobCapability::new("security.work");
+        app.world_mut().entity_mut(actor).insert(NpcJobProfile::new(
+            JobDomain::Security,
+            NarrativeTier::Support,
+            [capability.clone()],
+        ));
+        {
+            let mut action = app.world_mut().get_mut::<CurrentAction>(actor).unwrap();
+            action.key = ActionKey {
+                action: UtilityActionId::MaintainPost,
+                target_key: 1,
+            };
+            action.perform_for = MAINTAIN_POST_SECONDS;
+        }
+        publish_alternative(&mut app, 2, &capability, UtilityBucket::Routine, 0.30);
+
+        tick_for(&mut app, 2.0);
+
+        assert_eq!(
+            app.world().get::<CurrentAction>(actor).unwrap().key,
+            ActionKey {
+                action: UtilityActionId::PerformJob,
+                target_key: 2
+            }
+        );
+    }
+
+    /// A refused switch that would have won leaves a reason behind. This is
+    /// the trace that explains a worker standing at a post beside free work.
+    #[test]
+    fn a_refused_winning_switch_reports_why() {
+        let (mut app, actor) = reconsideration_app();
+        let capability = JobCapability::new("security.work");
+        app.world_mut().entity_mut(actor).insert(NpcJobProfile::new(
+            JobDomain::Security,
+            NarrativeTier::Support,
+            [capability.clone()],
+        ));
+        {
+            let mut action = app.world_mut().get_mut::<CurrentAction>(actor).unwrap();
+            action.key = ActionKey {
+                action: UtilityActionId::MaintainPost,
+                target_key: 1,
+            };
+            action.perform_for = MAINTAIN_POST_SECONDS;
+        }
+        // Someone once reserved the ticket's spot at a different capacity.
+        // The slot outlives its owner, so the claim can never succeed.
+        let stale = ReservationOwner {
+            agent: actor,
+            action_instance: 999,
+        };
+        let mut book = app.world_mut().resource_mut::<ReservationBook>();
+        book.reserve(ReservationKey("scale.2".into()), 3, stale)
+            .unwrap();
+        book.release_owner(stale);
+        publish_alternative(&mut app, 2, &capability, UtilityBucket::Routine, 0.30);
+
+        app.update();
+
+        let rejections: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<UtilitySwitchRejected>>()
+            .drain()
+            .collect();
+        assert!(
+            rejections.iter().any(|rejection| rejection.agent == actor
+                && rejection.candidate.target_key == 2
+                && rejection.reason == SwitchRejection::ReservationCapacityMismatch),
+            "expected a capacity-mismatch refusal, got {rejections:?}"
         );
     }
 

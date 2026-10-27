@@ -3,6 +3,14 @@ mod visible_work {
     use crate::utility_ai::*;
     use std::collections::{HashMap, HashSet};
 
+    pub(super) fn authored_station_for_stall() -> App {
+        authored_station()
+    }
+
+    pub(super) fn spawn_roster_for_stall(app: &mut App) -> Vec<Entity> {
+        spawn_roster(app)
+    }
+
     fn authored_station() -> App {
         let mut app = station();
         let data = chem();
@@ -104,9 +112,8 @@ mod visible_work {
         app
     }
 
-    #[test]
-    fn all_departments_execute_visible_work_on_the_authored_map_for_300_seconds() {
-        let mut app = authored_station();
+    /// Every authored and support resident, standing at their own work post.
+    fn spawn_roster(app: &mut App) -> Vec<Entity> {
         let roster: Vec<crate::crew::CrewDef> =
             ron::from_str(include_str!("../../assets/data/station.crew.ron")).unwrap();
         let names: Vec<_> = roster
@@ -139,6 +146,13 @@ mod visible_work {
                     .id(),
             );
         }
+        workers
+    }
+
+    #[test]
+    fn all_departments_execute_visible_work_on_the_authored_map_for_300_seconds() {
+        let mut app = authored_station();
+        let workers = spawn_roster(&mut app);
         // A real injured body and incident, not an injected completion.
         let at = Vec3::new(-29.0, crate::crew::BODY_OFFSET, 4.0);
         let mut body = crate::body::Body::default();
@@ -242,5 +256,97 @@ mod visible_work {
         }
         assert_eq!(seen_animation.len(), 4);
         assert!(travelled > 100.0);
+    }
+}
+
+mod engineering_stall {
+    use super::*;
+    use crate::utility_ai::*;
+    use std::collections::HashMap;
+
+    /// From a live run: four engineers finished their opening jobs, went to
+    /// standby, and an Engineering ticket then sat `Available` for over a
+    /// minute beside them. Investigated with this test: the waiting tickets
+    /// needed a specialist the others are not qualified to stand in for, which
+    /// is authored staffing. The kernel invariant that remains is that a
+    /// *qualified* engineer on standby claims new work within a few
+    /// reconsiderations.
+    #[test]
+    fn engineering_work_is_claimed_promptly_on_the_authored_map() {
+        let mut app = visible_work::authored_station_for_stall();
+        let workers = visible_work::spawn_roster_for_stall(&mut app);
+        let engineers: Vec<Entity> = workers
+            .iter()
+            .copied()
+            .filter(|worker| {
+                app.world()
+                    .get::<CrewMember>(*worker)
+                    .is_some_and(|member| member.role == "Engineering")
+            })
+            .collect();
+        assert!(!engineers.is_empty(), "the roster has engineers");
+
+        let mut rejections =
+            bevy::ecs::message::MessageCursor::<UtilitySwitchRejected>::default();
+        let mut refusals: HashMap<String, usize> = HashMap::new();
+        // Seconds each Engineering ticket spent `Available` while an engineer
+        // qualified for it stood on standby.
+        let mut idle_wait: HashMap<JobTicketId, f32> = HashMap::new();
+        let mut worst = (0.0f32, String::new());
+        for _ in 0..2_400 {
+            tick(&mut app, 0.1);
+            for rejection in rejections.read(
+                app.world()
+                    .resource::<Messages<UtilitySwitchRejected>>(),
+            ) {
+                if engineers.contains(&rejection.agent) {
+                    *refusals
+                        .entry(format!("{:?}", rejection.reason))
+                        .or_default() += 1;
+                }
+            }
+            let board = app.world().resource::<JobBoard>();
+            // Engineering staff are specialists (`engineering_profile`), so a
+            // ticket only counts as stalled while someone *qualified* for it
+            // stands idle. Waiting for the one specialist to finish other work
+            // is the department's authored staffing, not a kernel stall.
+            let available: Vec<(JobTicketId, String, bool)> = board
+                .iter()
+                .filter(|ticket| {
+                    ticket.domain == JobDomain::Engineering
+                        && ticket.state == JobTicketState::Available
+                })
+                .map(|ticket| {
+                    let qualified_on_standby = engineers.iter().any(|engineer| {
+                        app.world().get::<NpcJobProfile>(*engineer).is_some_and(|profile| {
+                            ticket.available_to(profile)
+                        }) && app.world().get::<CurrentAction>(*engineer).is_some_and(
+                            |action| action.key.action == UtilityActionId::MaintainPost,
+                        )
+                    });
+                    (ticket.id, ticket.kind.clone(), qualified_on_standby)
+                })
+                .collect();
+            idle_wait.retain(|id, _| available.iter().any(|(open, _, _)| open == id));
+            for (id, kind, standby) in available {
+                let wait = idle_wait.entry(id).or_default();
+                if standby {
+                    *wait += 0.1;
+                }
+                if *wait > worst.0 {
+                    worst = (*wait, kind);
+                }
+            }
+        }
+        println!(
+            "engineering stall scenario: worst idle wait {:.1}s on {}, engineer refusals {refusals:?}",
+            worst.0, worst.1
+        );
+        assert!(
+            worst.0 < 10.0,
+            "{} sat available for {:.1}s while a qualified engineer stood on standby; refusals {refusals:?}",
+            worst.1,
+            worst.0
+        );
     }
 }

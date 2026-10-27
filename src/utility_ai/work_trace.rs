@@ -41,7 +41,23 @@ pub(super) fn progress(
 /// Called by adapters only after their consequence has actually committed.
 /// Queued just like stagecraft cues so small domain tests need no log resources.
 pub(super) fn applied(commands: &mut Commands, result: &UtilityActionResolved) {
-    let outcome = result.consequence(ConsequenceResult::Applied);
+    acknowledge(commands, result.consequence(ConsequenceResult::Applied));
+}
+
+/// Called by adapters when a completed action's consequence could not commit,
+/// so the log says why instead of leaving a bare `Completed`.
+pub(super) fn prevented(
+    commands: &mut Commands,
+    result: &UtilityActionResolved,
+    reason: ConsequenceFailure,
+) {
+    acknowledge(
+        commands,
+        result.consequence(ConsequenceResult::Prevented(reason)),
+    );
+}
+
+fn acknowledge(commands: &mut Commands, outcome: UtilityConsequenceResolved) {
     commands.queue(move |world: &mut World| {
         let Some(mut ledger) = world.get_resource_mut::<UtilityConsequenceLedger>() else {
             return;

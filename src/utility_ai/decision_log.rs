@@ -202,8 +202,11 @@ fn open_log(mut commands: Commands, time: Res<Time>) {
     log.write("=== ChemGame utility-AI decision log ===");
     log.write(
         "PICK = a decision. '->' is the winner; 'vs' lists the nearest \
-         rejected candidates and their scores.",
+         rejected candidates and their scores. [tier] is the priority class: \
+         only the highest tier with a live candidate competes, so a lower-tier \
+         1.00 never beat the winner.",
     );
+    log.write("SKIP = a mid-action switch that would have won but was refused, and why.");
     log.write(
         "EXEC = travel/work resolved. Completed means the interval finished; \
          it does not prove a domain effect committed. Unreachable and \
@@ -258,16 +261,21 @@ fn log_decisions(
             .map(|record| {
                 newest = newest.max(record.decision_serial);
                 let mut ranked: Vec<_> = record.scores.iter().collect();
-                ranked.sort_by(|a, b| b.score.get().total_cmp(&a.score.get()));
+                // Tier first, because that is the order the selector compares
+                // in; a score only means something against its own tier.
+                ranked.sort_by(|a, b| {
+                    b.bucket
+                        .cmp(&a.bucket)
+                        .then_with(|| b.score.get().total_cmp(&a.score.get()))
+                });
                 let chosen = match record.selected {
                     Some(key) => {
-                        let score = record
-                            .scores
-                            .iter()
-                            .find(|candidate| candidate.key == key)
-                            .map(|candidate| candidate.score.get())
-                            .unwrap_or(0.0);
-                        format!("{:?}/{} score={score:.2}", key.action, key.target_key)
+                        let winner = record.scores.iter().find(|candidate| candidate.key == key);
+                        let score = winner.map_or(0.0, |candidate| candidate.score.get());
+                        let tier = winner.map_or(String::new(), |candidate| {
+                            format!("[{:?}]", candidate.bucket)
+                        });
+                        format!("{:?}/{}{tier} score={score:.2}", key.action, key.target_key)
                     }
                     // Every candidate was vetoed. On its own this is normal;
                     // repeated forever it is the signature of a worker who can
@@ -279,7 +287,12 @@ fn log_decisions(
                     .filter(|candidate| Some(candidate.key) != record.selected)
                     .take(RUNNERS_UP)
                     .map(|candidate| {
-                        format!("{:?} {:.2}", candidate.key.action, candidate.score.get())
+                        format!(
+                            "{:?}[{:?}] {:.2}",
+                            candidate.key.action,
+                            candidate.bucket,
+                            candidate.score.get()
+                        )
                     })
                     .collect();
                 let tail = if others.is_empty() {
@@ -330,6 +343,33 @@ fn log_resolutions(
             message.result,
         );
         log.write_collapsed(message.agent, now, line);
+    }
+}
+
+/// Mid-action switches that would have won but were refused. Collapsed per
+/// agent, so a worker refused the same job every reconsideration shows up as
+/// one line with a repeat count rather than a flood.
+fn log_switch_rejections(
+    time: Res<Time>,
+    mut rejections: MessageReader<super::UtilitySwitchRejected>,
+    names: Query<&CrewMember>,
+    log: Option<ResMut<AiLog>>,
+) {
+    let Some(mut log) = log else { return };
+    let now = time.elapsed_secs();
+    for rejection in rejections.read() {
+        let line = format!(
+            "SKIP {:<22} kept {:?}/{}; refused {:?}/{}[{:?}] score={:.2} = {:?}",
+            name_of(&names, rejection.agent),
+            rejection.current.action,
+            rejection.current.target_key,
+            rejection.candidate.action,
+            rejection.candidate.target_key,
+            rejection.bucket,
+            rejection.score.get(),
+            rejection.reason,
+        );
+        log.write_collapsed(rejection.agent, now, line);
     }
 }
 
@@ -570,6 +610,7 @@ pub(super) fn register(app: &mut App) {
         (
             log_decisions,
             log_resolutions,
+            log_switch_rejections,
             log_consequences,
             log_work_progress,
             log_incidents,
