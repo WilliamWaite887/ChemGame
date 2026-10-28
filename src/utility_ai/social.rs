@@ -264,6 +264,12 @@ fn offer_rest(
         let scaled = needs.fatigue * room.service * super::social_disposition(blood);
         let appeal = Normalized::new(scaled.clamp(0.0, 1.0))
             .expect("the scaled value is clamped to the normalized range");
+        // Past the urgent threshold rest outranks ordinary work outright.
+        let bucket = if needs.fatigue >= tuning.thresholds.urgent_fatigue {
+            UtilityBucket::Important
+        } else {
+            UtilityBucket::Routine
+        };
         for seat in LOUNGE_SEATS {
             let Some(spot) = spots.get(seat) else {
                 continue;
@@ -276,7 +282,7 @@ fn offer_rest(
                     // so an Idle break could never outrank `IdleObserve`, and
                     // an exhausted resident would stand around instead of
                     // sitting down. A break is a legitimate use of a shift.
-                    UtilityBucket::Routine,
+                    bucket,
                     stable_text_key(seat),
                     appeal,
                 )
@@ -666,6 +672,46 @@ mod tests {
                 .all(|offer| offer.action != UtilityActionId::Rest),
             "rest was offered to a resident who is not tired"
         );
+    }
+
+    /// Past the urgent threshold rest outranks ordinary work outright; below
+    /// it, it still competes in `Routine`.
+    #[test]
+    fn an_exhausted_resident_is_offered_rest_as_important() {
+        let mut app = social_app();
+        let urgent = super::super::NeedsTuning::authored()
+            .thresholds
+            .urgent_fatigue;
+        let exhausted = spawn_resident(
+            &mut app,
+            "Cook Navarro",
+            5,
+            NpcNeeds {
+                fatigue: urgent + 0.05,
+                ..NpcNeeds::default()
+            },
+            Vec3::new(-2.0, crate::crew::BODY_OFFSET, 0.0),
+        );
+        let tired = spawn_resident(
+            &mut app,
+            "Cook Ilse",
+            6,
+            NpcNeeds {
+                fatigue: urgent - 0.2,
+                ..NpcNeeds::default()
+            },
+            Vec3::new(-3.0, crate::crew::BODY_OFFSET, 0.0),
+        );
+        app.update();
+        let bucket_for = |resident| {
+            app.world()
+                .resource::<UtilityOpportunityBuffer>()
+                .for_agent(resident)
+                .find(|offer| offer.action == UtilityActionId::Rest)
+                .map(|offer| offer.bucket)
+        };
+        assert_eq!(bucket_for(exhausted), Some(UtilityBucket::Important));
+        assert_eq!(bucket_for(tired), Some(UtilityBucket::Routine));
     }
 
     /// Two lonely residents meet, both recover, and both gain a little

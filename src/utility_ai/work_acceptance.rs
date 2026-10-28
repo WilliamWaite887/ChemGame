@@ -286,8 +286,7 @@ mod engineering_stall {
             .collect();
         assert!(!engineers.is_empty(), "the roster has engineers");
 
-        let mut rejections =
-            bevy::ecs::message::MessageCursor::<UtilitySwitchRejected>::default();
+        let mut rejections = bevy::ecs::message::MessageCursor::<UtilitySwitchRejected>::default();
         let mut refusals: HashMap<String, usize> = HashMap::new();
         // Seconds each Engineering ticket spent `Available` while an engineer
         // qualified for it stood on standby.
@@ -295,10 +294,9 @@ mod engineering_stall {
         let mut worst = (0.0f32, String::new());
         for _ in 0..2_400 {
             tick(&mut app, 0.1);
-            for rejection in rejections.read(
-                app.world()
-                    .resource::<Messages<UtilitySwitchRejected>>(),
-            ) {
+            for rejection in
+                rejections.read(app.world().resource::<Messages<UtilitySwitchRejected>>())
+            {
                 if engineers.contains(&rejection.agent) {
                     *refusals
                         .entry(format!("{:?}", rejection.reason))
@@ -317,13 +315,15 @@ mod engineering_stall {
                         && ticket.state == JobTicketState::Available
                 })
                 .map(|ticket| {
-                    let qualified_on_standby = engineers.iter().any(|engineer| {
-                        app.world().get::<NpcJobProfile>(*engineer).is_some_and(|profile| {
-                            ticket.available_to(profile)
-                        }) && app.world().get::<CurrentAction>(*engineer).is_some_and(
-                            |action| action.key.action == UtilityActionId::MaintainPost,
-                        )
-                    });
+                    let qualified_on_standby =
+                        engineers.iter().any(|engineer| {
+                            app.world()
+                                .get::<NpcJobProfile>(*engineer)
+                                .is_some_and(|profile| ticket.available_to(profile))
+                                && app.world().get::<CurrentAction>(*engineer).is_some_and(
+                                    |action| action.key.action == UtilityActionId::MaintainPost,
+                                )
+                        });
                     (ticket.id, ticket.kind.clone(), qualified_on_standby)
                 })
                 .collect();
@@ -348,5 +348,81 @@ mod engineering_stall {
             worst.1,
             worst.0
         );
+    }
+}
+
+mod shared_scale {
+    use super::*;
+    use crate::utility_ai::*;
+    use std::collections::HashMap;
+
+    /// No department is kept from its breaks by its own work: on the authored
+    /// map every department chooses to eat or rest at a moderate pressure,
+    /// well short of the urgent threshold.
+    ///
+    /// Measured as the need's value at the moment the break is *chosen*. Needs
+    /// are sped up so a ten-minute shift covers several breaks; thresholds and
+    /// the selector are untouched.
+    ///
+    /// What this does and does not show, measured when the shared urgency
+    /// scale was introduced: with the old 0.92-1.0 tables restored, this map
+    /// still gave 0.59-0.69 here, against 0.52-0.65 on the shared scale. Most
+    /// of these departments' tickets are already claimed by a colleague, so an
+    /// idle resident weighs a break against standing at a post, not against
+    /// near-maximal work. This is a guard against a department being starved
+    /// of breaks, not proof of the rescale, which only matters while a board
+    /// has unclaimed work.
+    #[test]
+    fn every_department_takes_breaks_at_a_moderate_pressure_on_the_authored_map() {
+        let mut app = visible_work::authored_station_for_stall();
+        {
+            let mut tuning = app.world_mut().resource_mut::<NeedsTuning>();
+            tuning.rates.hunger_per_second *= 4.0;
+            tuning.rates.fatigue_per_second *= 4.0;
+        }
+        let workers = visible_work::spawn_roster_for_stall(&mut app);
+
+        // Pressure at the moment each break is chosen, per department.
+        let mut pressure: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut breaking: HashMap<Entity, u64> = HashMap::new();
+        for _ in 0..6_000 {
+            tick(&mut app, 0.1);
+            for worker in &workers {
+                let world = app.world();
+                let Some(action) = world.get::<CurrentAction>(*worker) else {
+                    breaking.remove(worker);
+                    continue;
+                };
+                let need = match action.key.action {
+                    UtilityActionId::EatFood => world.get::<NpcNeeds>(*worker).map(|n| n.hunger),
+                    UtilityActionId::Rest => world.get::<NpcNeeds>(*worker).map(|n| n.fatigue),
+                    _ => {
+                        breaking.remove(worker);
+                        continue;
+                    }
+                };
+                if breaking.insert(*worker, action.instance) == Some(action.instance) {
+                    continue;
+                }
+                let role = world.get::<CrewMember>(*worker).unwrap().role.clone();
+                pressure.entry(role).or_default().extend(need);
+            }
+        }
+        let mean = |values: &Vec<f32>| values.iter().sum::<f32>() / values.len() as f32;
+        let summary: Vec<String> = pressure
+            .iter()
+            .map(|(role, values)| format!("{role} {:.2} (n={})", mean(values), values.len()))
+            .collect();
+        println!("shared scale scenario: mean need when a break is chosen: {summary:?}");
+        for role in ["Engineering", "Botany", "Cargo", "Service"] {
+            let values = pressure
+                .get(role)
+                .unwrap_or_else(|| panic!("nobody in {role} took a break: {summary:?}"));
+            assert!(
+                mean(values) < 0.75,
+                "{role} only breaks at {:.2} pressure: {summary:?}",
+                mean(values)
+            );
+        }
     }
 }

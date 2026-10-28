@@ -44,9 +44,17 @@
     // The pressure at which a resident will consider the matching break. Not a
     // command: an offer at threshold still has to outscore the work in front of
     // them, and `Idle`/`Routine` bucketing means a casualty always wins.
+    //
+    // The `urgent_*` values escalate a meal or a rest from `Routine` to
+    // `Important`: past them a resident leaves ordinary work to eat or sit
+    // down, though a casualty still comes first. Each must sit above its
+    // ordinary threshold, which `validate` checks.
     thresholds: (
+        hungry_enough_to_eat: 0.4,
         tired_enough_to_rest: 0.45,
         lonely_enough_to_talk: 0.5,
+        urgent_hunger: 0.85,
+        urgent_fatigue: 0.85,
     ),
 
     // How long each action occupies the body, in seconds, and how much pressure

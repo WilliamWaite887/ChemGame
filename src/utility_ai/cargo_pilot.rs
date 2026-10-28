@@ -95,12 +95,17 @@ impl CargoJobKind {
     }
 
     fn urgency(self) -> f32 {
+        // One shared scale with Security and Bridge (0.30-0.60). These used to
+        // sit at 0.92-1.0, which priced every break and every antagonist act
+        // against near-maximal work in this department alone, so who ate,
+        // rested or acted depended on their department rather than their
+        // state. Order within the department is unchanged.
         match self {
-            Self::DispatchFreight => 1.0,
-            Self::ClearRequisition => 0.98,
-            Self::SortFreight => 0.96,
-            Self::WeighFreight => 0.94,
-            Self::ReviewManifest => 0.92,
+            Self::DispatchFreight => 0.60,
+            Self::ClearRequisition => 0.57,
+            Self::SortFreight => 0.54,
+            Self::WeighFreight => 0.51,
+            Self::ReviewManifest => 0.48,
         }
     }
 

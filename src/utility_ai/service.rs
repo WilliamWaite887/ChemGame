@@ -213,12 +213,17 @@ impl ServiceJobKind {
     }
 
     fn urgency(self) -> Normalized {
+        // One shared scale with Security and Bridge (0.30-0.60). These used to
+        // sit at 0.92-1.0, which priced every break and every antagonist act
+        // against near-maximal work in this department alone, so who ate,
+        // rested or acted depended on their department rather than their
+        // state. Order within the department is unchanged.
         let value = match self {
-            Self::IntakeIngredient => 0.98,
-            Self::PrepareMeal => 0.99,
-            Self::ServeMeal => 1.0,
-            Self::HostTable => 0.94,
-            Self::CleanBatch => 0.97,
+            Self::IntakeIngredient => 0.56,
+            Self::PrepareMeal => 0.58,
+            Self::ServeMeal => 0.60,
+            Self::HostTable => 0.48,
+            Self::CleanBatch => 0.53,
         };
         Normalized::new(value).expect("Service urgency is normalized")
     }
@@ -391,7 +396,6 @@ fn spoil_stale_meals(time: Res<Time>, mut meals: Query<(&mut MealBatch, &MealChe
 /// How much hunger one serving relieves.
 const SERVING_SATIETY: f32 = 0.45;
 /// Below this, a resident would rather keep working than break for a meal.
-const HUNGRY_ENOUGH_TO_EAT: f32 = 0.4;
 const EAT_SECONDS: f32 = 3.0;
 
 /// Offers every served meal to every hungry resident as a personal action.
@@ -402,6 +406,7 @@ const EAT_SECONDS: f32 = 3.0;
 /// being claimed off a shared board.
 fn offer_meals_to_hungry_residents(
     mut buffer: ResMut<super::UtilityOpportunityBuffer>,
+    tuning: Res<super::NeedsTuning>,
     meals: Query<(Entity, &MealBatch, &Transform)>,
     diners: Query<
         (Entity, &super::NpcNeeds, &crate::body::Bloodstream),
@@ -420,9 +425,16 @@ fn offer_meals_to_hungry_residents(
     served.sort_by_key(|(_, batch, _)| batch.id);
 
     for (diner, needs, blood) in &diners {
-        if needs.hunger < HUNGRY_ENOUGH_TO_EAT || !super::fit_for_leisure(blood) {
+        if needs.hunger < tuning.thresholds.hungry_enough_to_eat || !super::fit_for_leisure(blood) {
             continue;
         }
+        // Past the urgent threshold a meal outranks ordinary work outright,
+        // so nobody goes without food because their department is busy.
+        let bucket = if needs.hunger >= tuning.thresholds.urgent_hunger {
+            UtilityBucket::Important
+        } else {
+            UtilityBucket::Routine
+        };
         for (meal, batch, transform) in &served {
             // Hunger drives the appeal directly, so a starving resident
             // outbids routine work while a peckish one does not.
@@ -436,7 +448,7 @@ fn offer_meals_to_hungry_residents(
                 super::UtilityOpportunity::new(
                     diner,
                     UtilityActionId::EatFood,
-                    UtilityBucket::Routine,
+                    bucket,
                     stable_text_key(&format!("service.meal.{}", batch.id)),
                     appeal,
                 )
@@ -1705,6 +1717,47 @@ mod tests {
             ReservationKey(format!("service.batch.{:016x}", batch.to_bits()))
         );
         assert_eq!(cleanup.reservation_capacity, 1);
+    }
+
+    /// Past the urgent threshold a meal outranks ordinary work outright, so a
+    /// busy department cannot keep someone from eating indefinitely.
+    #[test]
+    fn a_starving_resident_is_offered_a_meal_as_important() {
+        let tuning = super::super::NeedsTuning::authored().clone();
+        let mut app = App::new();
+        app.insert_resource(tuning.clone())
+            .init_resource::<crate::utility_ai::UtilityOpportunityBuffer>()
+            .add_systems(Update, offer_meals_to_hungry_residents);
+        app.world_mut().spawn((
+            MealBatch {
+                id: 3,
+                recipe: ServiceRecipe::GardenPlate,
+                stage: MealStage::Served,
+                servings_remaining: 4,
+                hosted: true,
+                quality_percent: 100,
+            },
+            Transform::default(),
+        ));
+        let diner = |app: &mut App, seed: u64, hunger: f32| {
+            let mut bundle = UtilityControlBundle::new(UtilityAgent::new(seed, 0));
+            bundle.needs.hunger = hunger;
+            app.world_mut()
+                .spawn((bundle, Body::default(), Bloodstream::default()))
+                .id()
+        };
+        let starving = diner(&mut app, 1, tuning.thresholds.urgent_hunger + 0.05);
+        let peckish = diner(&mut app, 2, tuning.thresholds.hungry_enough_to_eat + 0.05);
+        app.update();
+        let bucket_for = |resident| {
+            app.world()
+                .resource::<crate::utility_ai::UtilityOpportunityBuffer>()
+                .for_agent(resident)
+                .find(|offer| offer.action == UtilityActionId::EatFood)
+                .map(|offer| offer.bucket)
+        };
+        assert_eq!(bucket_for(starving), Some(UtilityBucket::Important));
+        assert_eq!(bucket_for(peckish), Some(UtilityBucket::Routine));
     }
 
     /// The opportunity seam's first end-to-end proof: hunger, not a job ticket,

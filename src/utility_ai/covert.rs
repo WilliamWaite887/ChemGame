@@ -411,6 +411,9 @@ const TAMPER_WINDOW_SECONDS: f32 = 120.0;
 /// the 0.30-0.50 band that Security and Bridge tickets occupy, so it needed no
 /// adjustment. Anything at or below 0.25 makes this action unreachable in
 /// practice — an antagonist armed, unobserved, and permanently inert.
+///
+/// Offered in `Routine`, so it is scaled by `ROUTINE_ANTAGONIST_SCALE` to 0.39:
+/// still clear of standing at a post, now inside the shared work band.
 const TAMPER_APPEAL: f32 = 0.65;
 
 /// One bounded licence to adulterate one container.
@@ -722,8 +725,7 @@ fn offer_food_poisoning(
         // casualty. An antagonist who abandons a dying colleague to poison
         // soup is a worse antagonist and a worse simulation.
         let reward = (servings as f32 / 6.0).clamp(0.0, 1.0);
-        let appeal = Normalized::new((reward * goal.nerve).clamp(0.0, 1.0))
-            .expect("both factors are clamped to 0..1");
+        let appeal = super::antagonist_appeal(UtilityBucket::Routine, reward * goal.nerve);
         buffer.offer(
             UtilityOpportunity::new(
                 actor,
@@ -955,7 +957,7 @@ fn offer_container_tampering(
                 UtilityActionId::TamperContainer,
                 UtilityBucket::Routine,
                 stable_text_key(&format!("covert.tamper.{:016x}", beaker.to_bits())),
-                Normalized::new(TAMPER_APPEAL).expect("the authored appeal is normalized"),
+                super::antagonist_appeal(UtilityBucket::Routine, TAMPER_APPEAL),
             )
             .with_target(ActionTarget::Point(beaker_at))
             // Exclusive: two actors must not converge on the same beaker.

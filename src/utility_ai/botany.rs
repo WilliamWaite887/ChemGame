@@ -606,13 +606,18 @@ impl BotanyJobKind {
     }
 
     fn urgency(self) -> f32 {
+        // One shared scale with Security and Bridge (0.30-0.60). These used to
+        // sit at 0.92-1.0, which priced every break and every antagonist act
+        // against near-maximal work in this department alone, so who ate,
+        // rested or acted depended on their department rather than their
+        // state. Order within the department is unchanged.
         match self {
-            Self::ProcessHarvest => 1.0,
-            Self::HarvestPlot => 0.99,
-            Self::CleanQuarantine => 0.98,
-            Self::InspectPlot => 0.975,
-            Self::FeedPlot => 0.97,
-            Self::IrrigatePlot => 0.95,
+            Self::ProcessHarvest => 0.60,
+            Self::HarvestPlot => 0.58,
+            Self::CleanQuarantine => 0.56,
+            Self::InspectPlot => 0.55,
+            Self::FeedPlot => 0.54,
+            Self::IrrigatePlot => 0.50,
         }
     }
 
