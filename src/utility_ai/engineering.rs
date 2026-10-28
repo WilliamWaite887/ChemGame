@@ -289,13 +289,20 @@ impl EngineeringJobKind {
     }
 
     fn urgency(self) -> f32 {
+        // One shared scale with Security and Bridge (0.30-0.60). These used to
+        // sit at 0.92-1.0, which priced every break and every antagonist act
+        // against near-maximal work in this department alone, so who ate,
+        // rested or acted depended on their department rather than their
+        // state. Order within the department is unchanged.
+        // `RepairFault` is published `Important`, so it is compared only
+        // against other Important work and keeps its full weight.
         match self {
             Self::RepairFault => 1.0,
-            Self::MaintainBreaker => 0.98,
-            Self::CheckPower => 0.96,
-            Self::CheckCoolant => 0.95,
-            Self::ServiceAirHandler => 0.94,
-            Self::InspectMachinery => 0.93,
+            Self::MaintainBreaker => 0.58,
+            Self::CheckPower => 0.55,
+            Self::CheckCoolant => 0.53,
+            Self::ServiceAirHandler => 0.50,
+            Self::InspectMachinery => 0.48,
         }
     }
 
@@ -400,11 +407,20 @@ fn reset_engineering_work(
 
 fn engineering_profile(name: &str) -> Option<NpcJobProfile> {
     let tier = ENGINEERING_ROSTER.profile_for(name)?.narrative_tier;
+    // Specialists, but every task has a second pair of hands. With one
+    // qualified person per task, a live run left an inspection ticket open for
+    // over a minute while three engineers stood idle: the only inspector had
+    // been called away to the counter.
     let capabilities: &[&str] = match name {
         "Tech Lindqvist" => &[INSPECT_CAPABILITY, REPAIR_CAPABILITY],
-        ENGINEERING_SECOND_CORE => &[POWER_CAPABILITY],
-        "Mechanic Torres" => &[MAINTAIN_CAPABILITY, REPAIR_CAPABILITY, ATMOS_CAPABILITY],
-        "Systems Tech Adeyemi" => &[COOLANT_CAPABILITY, ATMOS_CAPABILITY],
+        ENGINEERING_SECOND_CORE => &[POWER_CAPABILITY, INSPECT_CAPABILITY, MAINTAIN_CAPABILITY],
+        "Mechanic Torres" => &[
+            MAINTAIN_CAPABILITY,
+            REPAIR_CAPABILITY,
+            ATMOS_CAPABILITY,
+            COOLANT_CAPABILITY,
+        ],
+        "Systems Tech Adeyemi" => &[COOLANT_CAPABILITY, ATMOS_CAPABILITY, POWER_CAPABILITY],
         _ => return None,
     };
     // Core staff also judge what the player leaves at the department's intake.
@@ -1044,6 +1060,25 @@ mod tests {
         assert!(torres.can_do(&JobCapability::new(MAINTAIN_CAPABILITY)));
         assert!(torres.can_do(&JobCapability::new(REPAIR_CAPABILITY)));
         assert!(adeyemi.can_do(&JobCapability::new(COOLANT_CAPABILITY)));
+        // No task depends on one person: every kind of Engineering work has a
+        // second qualified engineer to cover for an absent specialist.
+        for capability in [
+            INSPECT_CAPABILITY,
+            MAINTAIN_CAPABILITY,
+            COOLANT_CAPABILITY,
+            POWER_CAPABILITY,
+            REPAIR_CAPABILITY,
+            ATMOS_CAPABILITY,
+        ] {
+            let qualified = [&lindqvist, &morrow, &torres, &adeyemi]
+                .into_iter()
+                .filter(|profile| profile.can_do(&JobCapability::new(capability)))
+                .count();
+            assert!(
+                qualified >= 2,
+                "{capability} has only {qualified} qualified engineer"
+            );
+        }
         // The roster listing the capability is not enough: the profile is what
         // the aid ticket is matched against.
         let assess = JobCapability::new(super::super::aid::assessment_capability(

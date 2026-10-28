@@ -33,7 +33,8 @@ const RECRUIT_RANGE: f32 = 3.0;
 /// should build over a shift, not in one sitting.
 const RECRUIT_PAIR_COOLDOWN: f32 = 150.0;
 /// Base appeal before the listener's own mood scales it. Below ordinary work
-/// on a busy department, above standing around.
+/// on a busy department, above standing around. Offered in `Routine`, so it is
+/// scaled by `ROUTINE_ANTAGONIST_SCALE`.
 const RECRUIT_APPEAL: f32 = 0.45;
 /// Where a rite is attended. Authored `utility_spot`s behind the front pews,
 /// capacity one each, so a congregation fills the rows instead of stacking.
@@ -48,7 +49,8 @@ const PEWS: [&str; 6] = [
 /// How long a convert must sit through the rite to count as present.
 const ATTEND_SECONDS: f32 = 20.0;
 /// How strongly a convert wants to answer the call. High: this is what they
-/// have been waiting for.
+/// have been waiting for. A hidden convert's `Routine` offer is scaled by
+/// `ROUTINE_ANTAGONIST_SCALE`; an open one's `Important` offer is not.
 const ATTEND_APPEAL: f32 = 0.85;
 /// One stretch of vigil. Short enough that a Masked convert gets up to recruit
 /// or deface between stretches rather than sitting forever.
@@ -59,7 +61,7 @@ const VIGIL_APPEAL: f32 = 0.4;
 /// Long enough at the wall that a passer-by has a real chance to see it.
 const DEFACE_SECONDS: f32 = 6.0;
 /// Above a vigil, so a Masked convert gets up to do it; a Sympathizer weighs
-/// it against their job like any Routine act.
+/// it against their job like any Routine act, at `ROUTINE_ANTAGONIST_SCALE`.
 const DEFACE_APPEAL: f32 = 0.6;
 
 pub(super) fn register(app: &mut App) {
@@ -247,9 +249,10 @@ fn offer_recruitment(
         let Some((target, _, _, blood)) = nearest else {
             continue;
         };
-        let appeal =
-            Normalized::new((RECRUIT_APPEAL * super::social_disposition(blood)).clamp(0.0, 1.0))
-                .expect("clamped to the normalized range");
+        let appeal = super::antagonist_appeal(
+            UtilityBucket::Routine,
+            RECRUIT_APPEAL * super::social_disposition(blood),
+        );
         buffer.offer(
             UtilityOpportunity::new(
                 actor,
@@ -391,7 +394,7 @@ fn offer_rite_attendance(
                     UtilityActionId::AttendRite,
                     bucket,
                     super::stable_text_key(pew),
-                    Normalized::new(ATTEND_APPEAL).expect("a literal in range"),
+                    super::antagonist_appeal(bucket, ATTEND_APPEAL),
                 )
                 .with_target(ActionTarget::Point(spot.at))
                 .with_reservation(ReservationKey(format!("utility.spot.{pew}")), spot.capacity)
@@ -528,7 +531,7 @@ fn offer_defacement(
                     UtilityActionId::Deface,
                     bucket,
                     super::stable_text_key(spot),
-                    Normalized::new(DEFACE_APPEAL).expect("a literal in range"),
+                    super::antagonist_appeal(bucket, DEFACE_APPEAL),
                 )
                 .with_target(ActionTarget::Point(*site))
                 .with_reservation(ReservationKey(format!("cult.deface.{spot}")), 1)

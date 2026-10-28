@@ -16,10 +16,10 @@ use super::jobs::{
 };
 use super::{
     interrupt_utility_action, stable_text_key, try_handoff, ActionResult, ActionTarget,
-    ControlOwner, CurrentAction, IncidentCreated, IncidentKind, IncidentLedger, IncidentResolved,
-    LocomotionOwner, Normalized, NpcActivity, NpcPosture, ReservationBook, ReservationKey,
-    ReservationOwner, SuspendedUtilityControl, UtilityActionId, UtilityActionResolved,
-    UtilityAgent, UtilityBucket, UtilityControlBundle,
+    ConsequenceFailure, ControlOwner, CurrentAction, IncidentCreated, IncidentKind, IncidentLedger,
+    IncidentResolved, LocomotionOwner, Normalized, NpcActivity, NpcPosture, ReservationBook,
+    ReservationKey, ReservationOwner, SuspendedUtilityControl, UtilityActionId,
+    UtilityActionResolved, UtilityAgent, UtilityBucket, UtilityControlBundle,
 };
 use crate::crew::{
     recall_resident_for_order, send_on_errand_with_reach, Ambient, AvailableResidents, CrewMember,
@@ -61,6 +61,12 @@ const MEDICAL_BEDS: [&str; 2] = ["medical.bed.1", "medical.bed.2"];
 const RESPONSE_SECONDS: f32 = 2.0;
 const ASSESSMENT_SECONDS: f32 = 12.0;
 const TREATMENT_REQUEST_RETRY_SECONDS: f32 = 5.0;
+/// How long a treatment request waits after the medic who walked it over could
+/// not hand it to the counter (queue full, or the handoff failed).
+///
+/// Reopening the ticket at once sent the next medic on the same walk into the
+/// same full queue: four medics in 25 s in one live run, none of them useful.
+const COUNTER_BUSY_RETRY_SECONDS: f32 = 10.0;
 const TREATMENT_OBSERVATION_SECONDS: f32 = 45.0;
 const TREATMENT_ORDER_AMOUNT: i32 = 10;
 const TREATMENT_DOSE: i32 = 5;
@@ -149,6 +155,19 @@ impl MedicalCaseLedger {
         self.cases
             .values()
             .filter(|case| case.status != MedicalCaseStatus::Resolved)
+    }
+
+    /// Whether help for this casualty is already under way: a responder has
+    /// claimed the response, or the case has moved past awaiting one. Used to
+    /// stop crew walking around retelling an alarm that has been answered.
+    pub fn attended(&self, patient: Entity, board: &JobBoard) -> bool {
+        self.active().any(|case| {
+            case.patient == patient
+                && (case.status != MedicalCaseStatus::AwaitingResponder
+                    || board
+                        .ticket(case.response_ticket)
+                        .is_some_and(|ticket| ticket.state != JobTicketState::Available))
+        })
     }
 
     fn contains_incident(&self, incident: super::IncidentId) -> bool {
@@ -2003,10 +2022,15 @@ fn start_pending_medical_requests(
             continue;
         };
         let Ok((_, requester_member, ..)) = residents.get_mut(selected_requester) else {
-            let _ = board.reopen_completed(start.ticket, start.claim);
-            commands
-                .entity(selected_requester)
-                .remove::<PendingMedicalRequestStart>();
+            defer_treatment_request(
+                &mut commands,
+                &mut board,
+                &mut cases,
+                selected_requester,
+                start,
+                time.elapsed_secs(),
+                ConsequenceFailure::HandoffFailed,
+            );
             continue;
         };
         let requester_name = requester_member.name.clone();
@@ -2019,15 +2043,15 @@ fn start_pending_medical_requests(
             &mut retry,
             false,
         ) else {
-            let _ = board.reopen_completed(start.ticket, start.claim);
-            let active_case = cases
-                .cases
-                .get_mut(&start.case)
-                .expect("the treatment case still exists");
-            active_case.next_request_at = time.elapsed_secs() + 0.5;
-            commands
-                .entity(selected_requester)
-                .remove::<PendingMedicalRequestStart>();
+            defer_treatment_request(
+                &mut commands,
+                &mut board,
+                &mut cases,
+                selected_requester,
+                start,
+                time.elapsed_secs(),
+                ConsequenceFailure::QueueFull,
+            );
             continue;
         };
         let recalled = recall_resident_for_order(
@@ -2039,10 +2063,15 @@ fn start_pending_medical_requests(
         );
         if recalled != Some(selected_requester) {
             intake.cancel_admission(&requester_name);
-            let _ = board.reopen_completed(start.ticket, start.claim);
-            commands
-                .entity(selected_requester)
-                .remove::<PendingMedicalRequestStart>();
+            defer_treatment_request(
+                &mut commands,
+                &mut board,
+                &mut cases,
+                selected_requester,
+                start,
+                time.elapsed_secs(),
+                ConsequenceFailure::HandoffFailed,
+            );
             continue;
         }
         if board.take_completed(start.ticket, start.claim).is_err() {
@@ -2142,6 +2171,41 @@ fn start_pending_medical_requests(
         };
         active_case.treatment_attempts = active_case.treatment_attempts.saturating_add(1);
     }
+}
+
+/// The completed request could not reach the counter. Withdraw the ticket and
+/// let `publish_treatment_request_jobs` post a fresh one after a backoff,
+/// rather than reopening it for the next medic to walk into the same wall.
+/// The case itself is untouched and stays `NeedsTreatment`.
+fn defer_treatment_request(
+    commands: &mut Commands,
+    board: &mut JobBoard,
+    cases: &mut MedicalCaseLedger,
+    requester: Entity,
+    start: &PendingMedicalRequestStart,
+    now: f32,
+    reason: ConsequenceFailure,
+) {
+    let _ = board.take_completed(start.ticket, start.claim);
+    if let Some(case) = cases.cases.get_mut(&start.case) {
+        case.next_request_at = now + COUNTER_BUSY_RETRY_SECONDS;
+    }
+    super::work_trace::prevented(
+        commands,
+        &UtilityActionResolved {
+            agent: requester,
+            key: super::ActionKey {
+                action: UtilityActionId::PerformJob,
+                target_key: start.ticket.0,
+            },
+            claim: start.claim,
+            result: ActionResult::Completed,
+        },
+        reason,
+    );
+    commands
+        .entity(requester)
+        .remove::<PendingMedicalRequestStart>();
 }
 
 /// Converts arrival-side chemistry facts into Medical state. A merely accepted
@@ -2998,6 +3062,300 @@ mod tests {
                 .status,
             super::super::IncidentStatus::Active,
         );
+    }
+
+    #[test]
+    fn a_full_counter_withdraws_the_request_and_backs_off_instead_of_reopening_it() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<MedicalCaseLedger>()
+            .init_resource::<JobBoard>()
+            .add_message::<UtilityActionResolved>()
+            .add_message::<super::super::UtilityConsequenceResolved>()
+            .init_resource::<super::super::UtilityConsequenceLedger>()
+            .init_resource::<crate::order_intake::IntakeState>()
+            .insert_resource(crate::chem_data::ChemDb(
+                chem_sim::ChemData::from_ron(
+                    include_str!("../../assets/data/chem.reagents.ron"),
+                    include_str!("../../assets/data/chem.reactions.ron"),
+                )
+                .unwrap(),
+            ))
+            .add_systems(
+                Update,
+                (
+                    publish_treatment_request_jobs,
+                    capture_completed_treatment_request,
+                    ApplyDeferred,
+                    start_pending_medical_requests,
+                    ApplyDeferred,
+                )
+                    .chain(),
+            );
+
+        let patient = app
+            .world_mut()
+            .spawn((
+                CrewMember {
+                    name: "Miner Sato".into(),
+                    role: "Cargo".into(),
+                },
+                Transform::from_xyz(4.0, crate::crew::BODY_OFFSET, 2.0),
+                MedicalPatient {
+                    case: MedicalCaseId(41),
+                },
+            ))
+            .id();
+        let source = app
+            .world_mut()
+            .spawn(MedicalCaseSource(MedicalCaseId(41)))
+            .id();
+        let requester = app
+            .world_mut()
+            .spawn((
+                CrewMember {
+                    name: "Loader Bell".into(),
+                    role: "Cargo".into(),
+                },
+                Body::default(),
+                Bloodstream::default(),
+                Ambient::new(30.0),
+                StationResident,
+                CrewRoute::standing(),
+                UtilityControlBundle::new(UtilityAgent::new(99, 0)),
+                NpcJobProfile::new(
+                    JobDomain::Cargo,
+                    super::super::NarrativeTier::Support,
+                    [
+                        JobCapability::new("cargo.operations"),
+                        JobCapability::new(MEDICAL_REQUEST_CAPABILITY),
+                    ],
+                )
+                .with_cross_training([JobDomain::Medical]),
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<MedicalCaseLedger>()
+            .cases
+            .insert(
+                MedicalCaseId(41),
+                MedicalCase {
+                    id: MedicalCaseId(41),
+                    incident: super::super::IncidentId(41),
+                    related_incidents: Vec::new(),
+                    patient,
+                    kind: IncidentKind::Burn,
+                    severity: Normalized::new(0.65).unwrap(),
+                    opened_at: 0.0,
+                    response_ticket: JobTicketId(401),
+                    request_ticket: JobTicketId(402),
+                    status: MedicalCaseStatus::NeedsTreatment,
+                    source_entity: source,
+                    bed_claim: None,
+                    next_request_at: 0.0,
+                    treatment_attempts: 0,
+                    treatment_observation_elapsed: 0.0,
+                    treatment_baseline_damage: None,
+                },
+            );
+
+        // Two customers already wait at the counter, which is the intake's
+        // limit. This is what the live run hit: every medic who walked the
+        // request over found the queue full.
+        let db = app.world().resource::<crate::chem_data::ChemDb>();
+        let waiting_order = Order {
+            reagent: db.reagent("dermaline"),
+            specific: false,
+            minimum_purity: 0.0,
+            amount: Units::whole(5),
+            plea: "waiting".into(),
+            patience: 600.0,
+            waited: 0.0,
+            remedy: None,
+        };
+        for (index, name) in ["Waiting One", "Waiting Two"].into_iter().enumerate() {
+            app.world_mut().spawn((
+                CrewMember {
+                    name: name.into(),
+                    role: "Service".into(),
+                },
+                PendingOrder::new(
+                    waiting_order.clone(),
+                    RequestContext {
+                        id: index as u64 + 1,
+                        source: RequestSource::MedicalCase,
+                        campaign: None,
+                        greeting: crate::order_intake::GreetingKind::Ordinary,
+                        step: None,
+                    },
+                ),
+            ));
+        }
+
+        app.update();
+        let claim = ReservationOwner {
+            agent: requester,
+            action_instance: 55,
+        };
+        app.world_mut()
+            .resource_mut::<JobBoard>()
+            .claim(JobTicketId(402), claim)
+            .unwrap();
+        app.world_mut()
+            .resource_mut::<JobBoard>()
+            .resolve(JobTicketId(402), claim, ActionResult::Completed)
+            .unwrap();
+        app.world_mut().write_message(UtilityActionResolved {
+            agent: requester,
+            key: super::super::ActionKey {
+                action: UtilityActionId::PerformJob,
+                target_key: 402,
+            },
+            claim,
+            result: ActionResult::Completed,
+        });
+        app.update();
+
+        assert!(
+            app.world().get::<PendingOrder>(requester).is_none(),
+            "a full counter cannot take the request"
+        );
+        assert!(
+            app.world()
+                .resource::<JobBoard>()
+                .ticket(JobTicketId(402))
+                .is_none(),
+            "the request is withdrawn, not reopened for the next medic to walk into the same queue"
+        );
+        let acknowledged: Vec<_> = app
+            .world()
+            .resource::<super::super::UtilityConsequenceLedger>()
+            .entries(requester)
+            .map(|entry| entry.result)
+            .collect();
+        assert_eq!(
+            acknowledged,
+            vec![super::super::ConsequenceResult::Prevented(
+                ConsequenceFailure::QueueFull
+            )],
+            "the log must say why the walk achieved nothing"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<MedicalCaseLedger>()
+                .get(MedicalCaseId(41))
+                .unwrap()
+                .status,
+            MedicalCaseStatus::NeedsTreatment,
+            "the patient still needs treatment"
+        );
+
+        // Not reposted before the backoff...
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(
+                COUNTER_BUSY_RETRY_SECONDS * 0.5,
+            ));
+        app.update();
+        assert!(app
+            .world()
+            .resource::<JobBoard>()
+            .ticket(JobTicketId(402))
+            .is_none());
+
+        // ...and reposted once it has passed.
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(
+                COUNTER_BUSY_RETRY_SECONDS,
+            ));
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<JobBoard>()
+                .ticket(JobTicketId(402))
+                .map(|ticket| ticket.state),
+            Some(JobTicketState::Available),
+        );
+    }
+
+    /// An answered casualty is not worth reporting. `attended` is what the
+    /// report provider asks.
+    #[test]
+    fn a_casualty_is_attended_once_a_responder_claims_it_or_the_case_moves_on() {
+        let mut cases = MedicalCaseLedger::default();
+        let mut board = JobBoard::default();
+        let mut world = World::new();
+        let patient = world.spawn_empty().id();
+        let source = world.spawn_empty().id();
+        let case = |status| MedicalCase {
+            id: MedicalCaseId(7),
+            incident: super::super::IncidentId(7),
+            related_incidents: Vec::new(),
+            patient,
+            kind: IncidentKind::Burn,
+            severity: Normalized::new(0.5).unwrap(),
+            opened_at: 0.0,
+            response_ticket: JobTicketId(71),
+            request_ticket: JobTicketId(72),
+            status,
+            source_entity: source,
+            bed_claim: None,
+            next_request_at: 0.0,
+            treatment_attempts: 0,
+            treatment_observation_elapsed: 0.0,
+            treatment_baseline_damage: None,
+        };
+        cases
+            .cases
+            .insert(MedicalCaseId(7), case(MedicalCaseStatus::AwaitingResponder));
+        board
+            .publish(JobTicket {
+                id: JobTicketId(71),
+                domain: JobDomain::Medical,
+                kind: "medical.respond.7".into(),
+                target: ActionTarget::Entity(patient),
+                subject: Some(patient),
+                reservation: ReservationKey("medical.respond.7".into()),
+                reservation_capacity: 1,
+                bucket: UtilityBucket::Emergency,
+                urgency: Normalized::ONE,
+                required_capability: JobCapability::new("medical.respond"),
+                created_at: 0.0,
+                deadline: None,
+                risk: Normalized::ZERO,
+                perform_seconds: 1.0,
+                state: JobTicketState::Available,
+            })
+            .unwrap();
+        assert!(
+            !cases.attended(patient, &board),
+            "nobody has answered yet; the alarm still needs raising"
+        );
+
+        let responder = world.spawn_empty().id();
+        board
+            .claim(
+                JobTicketId(71),
+                ReservationOwner {
+                    agent: responder,
+                    action_instance: 1,
+                },
+            )
+            .unwrap();
+        assert!(cases.attended(patient, &board), "a responder is on the way");
+
+        board.cancel(JobTicketId(71));
+        cases
+            .cases
+            .insert(MedicalCaseId(7), case(MedicalCaseStatus::NeedsTreatment));
+        assert!(
+            cases.attended(patient, &board),
+            "the patient is in Medical's hands"
+        );
+
+        let stranger = world.spawn_empty().id();
+        assert!(!cases.attended(stranger, &board));
     }
 
     #[test]

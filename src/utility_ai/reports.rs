@@ -25,6 +25,8 @@
 
 use bevy::prelude::*;
 
+use super::jobs::{JobBoard, JobTicketState, NpcJobProfile};
+use super::medical::MedicalCaseLedger;
 use super::perception::{MemoryFact, Modality, NpcMemory, StimulusKind};
 use super::{
     stable_text_key, ActionResult, ActionTarget, Normalized, ReservationKey, UtilityActionId,
@@ -94,23 +96,44 @@ fn worth_reporting(kind: StimulusKind) -> bool {
 ///
 /// The offer is `Important`, not `Emergency`: raising the alarm matters more
 /// than routine work but must never outrank actually treating the casualty. A
-/// responder who can reach the patient should go to the patient.
+/// responder who can reach the patient should go to the patient. Hearsay passed
+/// to a bystander who cannot act is only `Routine`, and an answered casualty is
+/// not reported at all.
 #[allow(clippy::type_complexity)]
 fn offer_reports(
     time: Res<Time>,
     mut buffer: ResMut<UtilityOpportunityBuffer>,
-    crew: Query<(Entity, &CrewMember, &Transform, &NpcMemory), With<UtilityAgent>>,
+    crew: Query<
+        (
+            Entity,
+            &CrewMember,
+            &Transform,
+            &NpcMemory,
+            Option<&NpcJobProfile>,
+        ),
+        With<UtilityAgent>,
+    >,
+    jobs: Option<Res<JobBoard>>,
+    cases: Option<Res<MedicalCaseLedger>>,
 ) {
     let now = time.elapsed_secs();
 
     // Collected first so a reporter can be matched against listeners without
     // holding two borrows of the same query.
-    let everyone: Vec<(Entity, &CrewMember, Vec3, &NpcMemory)> = crew
+    let everyone: Vec<(
+        Entity,
+        &CrewMember,
+        Vec3,
+        &NpcMemory,
+        Option<&NpcJobProfile>,
+    )> = crew
         .iter()
-        .map(|(entity, member, transform, memory)| (entity, member, transform.translation, memory))
+        .map(|(entity, member, transform, memory, profile)| {
+            (entity, member, transform.translation, memory, profile)
+        })
         .collect();
 
-    for (reporter, _, at, memory) in &everyone {
+    for (reporter, _, at, memory, _) in &everyone {
         // Sorted by confidence so the most certain fact is the one carried,
         // and so a fixed world produces a stable offer order.
         let mut worth: Vec<&MemoryFact> = memory
@@ -128,15 +151,47 @@ fn offer_reports(
             let Some(subject) = fact.subject else {
                 continue;
             };
+            // An answered alarm is not worth carrying any further. Without
+            // this, a medic who had already reached the patient spent the next
+            // minute walking to everyone in range to tell them about it, and
+            // each of them then did the same.
+            if fact.kind == StimulusKind::Casualty
+                && cases
+                    .as_deref()
+                    .zip(jobs.as_deref())
+                    .is_some_and(|(cases, jobs)| cases.attended(subject, jobs))
+            {
+                continue;
+            }
             let certainty = fact.confidence_at(now);
 
-            // Find the nearest crew member who does not already know this, is
-            // not the subject of it, and is not the reporter itself. Ties break
-            // on name so the choice is reproducible.
-            let mut listeners: Vec<(Entity, &CrewMember, Vec3)> = everyone
+            // Open work about this subject, if the station already has any.
+            // Someone who could take it is the person worth telling.
+            let open_work: Vec<_> = jobs
+                .as_deref()
+                .map(|jobs| {
+                    jobs.iter()
+                        .filter(|ticket| {
+                            ticket.subject == Some(subject)
+                                && ticket.state == JobTicketState::Available
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let can_act = |profile: Option<&NpcJobProfile>| {
+                profile.is_some_and(|profile| {
+                    open_work.iter().any(|ticket| ticket.available_to(profile))
+                })
+            };
+
+            // Find a crew member who does not already know this, is not the
+            // subject of it, and is not the reporter itself. Someone who can
+            // act on it comes first, then the nearest; ties break on name so
+            // the choice is reproducible.
+            let mut listeners: Vec<(Entity, &CrewMember, Vec3, bool)> = everyone
                 .iter()
-                .filter(|(other, _, _, _)| other != reporter && *other != subject)
-                .filter(|(_, _, _, their_memory)| {
+                .filter(|(other, _, _, _, _)| other != reporter && *other != subject)
+                .filter(|(_, _, _, their_memory, _)| {
                     would_learn(
                         their_memory
                             .best_about(subject, fact.kind, now)
@@ -144,18 +199,32 @@ fn offer_reports(
                         certainty,
                     )
                 })
-                .filter(|(_, _, their_at, _)| their_at.distance(*at) <= REPORT_RANGE)
-                .map(|(entity, other, their_at, _)| (*entity, *other, *their_at))
+                .filter(|(_, _, their_at, _, _)| their_at.distance(*at) <= REPORT_RANGE)
+                .map(|(entity, other, their_at, _, profile)| {
+                    (*entity, *other, *their_at, can_act(*profile))
+                })
                 .collect();
             if listeners.is_empty() {
                 continue;
             }
-            listeners.sort_by(|(_, a, a_at), (_, b, b_at)| {
-                a_at.distance(*at)
-                    .total_cmp(&b_at.distance(*at))
+            listeners.sort_by(|(_, a, a_at, a_acts), (_, b, b_at, b_acts)| {
+                b_acts
+                    .cmp(a_acts)
+                    .then_with(|| a_at.distance(*at).total_cmp(&b_at.distance(*at)))
                     .then_with(|| a.name.cmp(&b.name))
             });
-            let (listener, _, listener_at) = listeners[0];
+            let (listener, _, listener_at, listener_acts) = listeners[0];
+
+            // Raising the alarm outranks routine work when it reaches someone
+            // who can answer it, or when it is the witness's own first-hand
+            // account. Passing hearsay on to another bystander is still worth
+            // doing, but not worth dropping a job for: that is what turned one
+            // casualty into a station-wide chain of retellings.
+            let bucket = if listener_acts || fact.modality != Modality::Told {
+                UtilityBucket::Important
+            } else {
+                UtilityBucket::Routine
+            };
 
             // Urgency is the reporter's own certainty. Someone who barely heard
             // a bang is less driven to raise the alarm than an eyewitness.
@@ -165,7 +234,7 @@ fn offer_reports(
                 UtilityOpportunity::new(
                     *reporter,
                     UtilityActionId::ReportIncident,
-                    UtilityBucket::Important,
+                    bucket,
                     stable_text_key(&format!(
                         "report.{:016x}.{:016x}",
                         listener.to_bits(),
@@ -830,6 +899,129 @@ mod tests {
             UtilityBucket::Important,
             "raising the alarm must lose to actually treating the patient"
         );
+    }
+
+    fn offer_app() -> App {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<UtilityOpportunityBuffer>()
+            .init_resource::<JobBoard>()
+            .add_systems(Update, offer_reports);
+        app
+    }
+
+    /// An open Medical response about `victim`, takeable by `medic_capability`.
+    fn respond_ticket(app: &mut App, victim: Entity) -> super::super::jobs::JobCapability {
+        use super::super::jobs::{JobCapability, JobDomain, JobTicket, JobTicketId};
+        let capability = JobCapability::new("medical.respond");
+        app.world_mut()
+            .resource_mut::<JobBoard>()
+            .publish(JobTicket {
+                id: JobTicketId(1),
+                domain: JobDomain::Medical,
+                kind: "medical.respond.1".into(),
+                target: ActionTarget::Entity(victim),
+                subject: Some(victim),
+                reservation: ReservationKey("medical.respond.1".into()),
+                reservation_capacity: 1,
+                bucket: UtilityBucket::Emergency,
+                urgency: Normalized::ONE,
+                required_capability: capability.clone(),
+                created_at: 0.0,
+                deadline: None,
+                risk: Normalized::ZERO,
+                perform_seconds: 1.0,
+                state: JobTicketState::Available,
+            })
+            .unwrap();
+        capability
+    }
+
+    fn offered_report(app: &App, reporter: Entity) -> Option<UtilityOpportunity> {
+        app.world()
+            .resource::<UtilityOpportunityBuffer>()
+            .for_agent(reporter)
+            .find(|offer| offer.action == UtilityActionId::ReportIncident)
+            .cloned()
+    }
+
+    fn told(subject: Entity, confidence: f32, at: f32) -> MemoryFact {
+        MemoryFact {
+            modality: Modality::Told,
+            ..seen(subject, confidence, at)
+        }
+    }
+
+    /// The alarm goes to someone who can answer it before a closer bystander.
+    #[test]
+    fn a_responder_is_told_before_a_closer_bystander() {
+        use super::super::jobs::{JobDomain, NarrativeTier};
+        let mut app = offer_app();
+        let victim = app.world_mut().spawn(Transform::default()).id();
+        let capability = respond_ticket(&mut app, victim);
+        let witness = crew_at(&mut app, 1, 0.0);
+        crew_at(&mut app, 2, 1.0);
+        let medic = crew_at(&mut app, 3, 8.0);
+        app.world_mut().entity_mut(medic).insert(NpcJobProfile::new(
+            JobDomain::Medical,
+            NarrativeTier::Support,
+            [capability],
+        ));
+        app.world_mut()
+            .get_mut::<NpcMemory>(witness)
+            .unwrap()
+            .remember(told(victim, 1.0, 0.0));
+        app.update();
+
+        let offer = offered_report(&app, witness).expect("the witness should report");
+        assert_eq!(
+            offer.reservation,
+            Some(ReservationKey(format!(
+                "report.listener.{:016x}",
+                medic.to_bits()
+            ))),
+            "the medic, not the nearer bystander, is the one worth walking to"
+        );
+        assert_eq!(offer.bucket, UtilityBucket::Important);
+    }
+
+    /// From a live run: hearsay passed bystander to bystander pulled a Cargo
+    /// clerk off a 0.94 job. Retelling to someone who cannot act is still worth
+    /// doing, but only instead of idling.
+    #[test]
+    fn hearsay_to_a_bystander_does_not_outrank_work() {
+        let mut app = offer_app();
+        let victim = app.world_mut().spawn(Transform::default()).id();
+        respond_ticket(&mut app, victim);
+        let witness = crew_at(&mut app, 1, 0.0);
+        crew_at(&mut app, 2, 1.0);
+        app.world_mut()
+            .get_mut::<NpcMemory>(witness)
+            .unwrap()
+            .remember(told(victim, 1.0, 0.0));
+        app.update();
+
+        let offer = offered_report(&app, witness).expect("hearsay is still passed on");
+        assert_eq!(offer.bucket, UtilityBucket::Routine);
+    }
+
+    /// A first-hand witness still raises the alarm urgently, to anyone: that
+    /// is how a casualty nobody has recorded reaches the books at all.
+    #[test]
+    fn a_first_hand_witness_still_raises_the_alarm_to_a_bystander() {
+        let mut app = offer_app();
+        let victim = app.world_mut().spawn(Transform::default()).id();
+        respond_ticket(&mut app, victim);
+        let witness = crew_at(&mut app, 1, 0.0);
+        crew_at(&mut app, 2, 1.0);
+        app.world_mut()
+            .get_mut::<NpcMemory>(witness)
+            .unwrap()
+            .remember(seen(victim, 1.0, 0.0));
+        app.update();
+
+        let offer = offered_report(&app, witness).expect("the eyewitness reports");
+        assert_eq!(offer.bucket, UtilityBucket::Important);
     }
 
     /// Only urgent knowledge is worth crossing a room for. In particular

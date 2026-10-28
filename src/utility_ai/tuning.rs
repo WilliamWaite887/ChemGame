@@ -56,8 +56,14 @@ pub struct StartingNeeds {
 /// The pressure at which a resident will *consider* the matching break.
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct BreakThresholds {
+    pub hungry_enough_to_eat: f32,
     pub tired_enough_to_rest: f32,
     pub lonely_enough_to_talk: f32,
+    /// At or past this, a meal is offered `Important` rather than `Routine`:
+    /// it outranks any ordinary work, though never a casualty.
+    pub urgent_hunger: f32,
+    /// The same for rest.
+    pub urgent_fatigue: f32,
 }
 
 /// How long each break takes and what it is worth.
@@ -98,6 +104,9 @@ pub enum TuningError {
     /// Recovery that does not actually relieve anything, which would leave a
     /// resident looping the same action forever.
     NoRecovery(&'static str),
+    /// An urgent threshold at or below the ordinary one it escalates, so a
+    /// break would be urgent before it was ever wanted.
+    UrgentBelowThreshold(&'static str),
 }
 
 fn positive_rate(value: f32, name: &'static str) -> Result<(), TuningError> {
@@ -154,7 +163,10 @@ impl NeedsTuning {
         unit_range(self.starting.fatigue, "starting.fatigue")?;
         unit_range(self.starting.social, "starting.social")?;
 
+        unit_range(self.thresholds.hungry_enough_to_eat, "hungry_enough_to_eat")?;
         unit_range(self.thresholds.tired_enough_to_rest, "tired_enough_to_rest")?;
+        unit_range(self.thresholds.urgent_hunger, "urgent_hunger")?;
+        unit_range(self.thresholds.urgent_fatigue, "urgent_fatigue")?;
         unit_range(
             self.thresholds.lonely_enough_to_talk,
             "lonely_enough_to_talk",
@@ -179,6 +191,15 @@ impl NeedsTuning {
         unit_range(self.appeal.crowded_penalty, "crowded_penalty")?;
 
         // The cross-field checks — the ones a per-value range test cannot see.
+        if self.starting.hunger >= self.thresholds.hungry_enough_to_eat {
+            return Err(TuningError::StartsPastThreshold("hunger"));
+        }
+        if self.thresholds.urgent_hunger <= self.thresholds.hungry_enough_to_eat {
+            return Err(TuningError::UrgentBelowThreshold("urgent_hunger"));
+        }
+        if self.thresholds.urgent_fatigue <= self.thresholds.tired_enough_to_rest {
+            return Err(TuningError::UrgentBelowThreshold("urgent_fatigue"));
+        }
         if self.starting.fatigue >= self.thresholds.tired_enough_to_rest {
             return Err(TuningError::StartsPastThreshold("fatigue"));
         }
@@ -228,6 +249,25 @@ mod tests {
         assert_eq!(
             tuning.validate(),
             Err(TuningError::BadRate("social_per_second"))
+        );
+    }
+
+    /// An urgent threshold must escalate a break that is already wanted, so it
+    /// has to sit above the ordinary threshold for the same need.
+    #[test]
+    fn an_urgent_threshold_below_its_ordinary_one_is_rejected() {
+        let mut tuning = NeedsTuning::authored().clone();
+        tuning.thresholds.urgent_hunger = tuning.thresholds.hungry_enough_to_eat;
+        assert_eq!(
+            tuning.validate(),
+            Err(TuningError::UrgentBelowThreshold("urgent_hunger"))
+        );
+
+        tuning = NeedsTuning::authored().clone();
+        tuning.thresholds.urgent_fatigue = tuning.thresholds.tired_enough_to_rest - 0.1;
+        assert_eq!(
+            tuning.validate(),
+            Err(TuningError::UrgentBelowThreshold("urgent_fatigue"))
         );
     }
 

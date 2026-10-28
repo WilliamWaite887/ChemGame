@@ -131,7 +131,7 @@ const WORTH_MENTIONING: f32 = 0.2;
 
 /// Hunger at which someone at work starts mentioning it.
 ///
-/// Well past `service::HUNGRY_ENOUGH_TO_EAT` (0.4) on purpose: a resident who
+/// Well past `hungry_enough_to_eat` (0.4, `station.needs.ron`) on purpose: a resident who
 /// is merely due a meal goes and gets one, and saying so would fire on every
 /// walk to the mess. This is someone who wanted to and could not.
 const OVERDUE_A_MEAL: f32 = 0.75;
