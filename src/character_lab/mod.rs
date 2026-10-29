@@ -3,7 +3,9 @@
 //! A real [`Body`] using the ordinary injection/metabolism path is more useful
 //! than a pose viewer: if a status looks wrong here, it will look wrong on a
 //! crew member for the same reason. The subject and its pre-filled samples are
-//! spawned only in debug builds, keeping test shortcuts out of a release.
+//! spawned only in debug builds launched with `--character-lab` (or
+//! `--effect-tour`, which drives the subject), so an ordinary debug run's
+//! Analysis room holds no dummies or test bottles.
 
 use bevy::gltf::GltfAssetLabel;
 use bevy::prelude::*;
@@ -53,7 +55,7 @@ pub struct CharacterLabPlugin;
 
 impl Plugin for CharacterLabPlugin {
     fn build(&self, app: &mut App) {
-        if !cfg!(debug_assertions) {
+        if !enabled(cfg!(debug_assertions), std::env::args()) {
             return;
         }
 
@@ -79,6 +81,11 @@ impl Plugin for CharacterLabPlugin {
                 .run_if(in_state(AppState::Playing)),
         );
     }
+}
+
+/// Whether this run spawns the lab: debug builds asked for it by flag only.
+fn enabled(debug: bool, mut args: impl Iterator<Item = String>) -> bool {
+    debug && args.any(|arg| arg == "--character-lab" || arg == "--effect-tour")
 }
 
 /// Replicated identity for a development body. The mesh remains local
@@ -898,6 +905,24 @@ mod tests {
                 "exported +Z model forward must follow lane velocity"
             );
         }
+    }
+
+    #[test]
+    fn the_lab_spawns_only_when_a_debug_run_asks_for_it() {
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert!(!enabled(true, args(&["chemgame", "--solo"]).into_iter()));
+        assert!(enabled(
+            true,
+            args(&["chemgame", "--character-lab"]).into_iter()
+        ));
+        assert!(enabled(
+            true,
+            args(&["chemgame", "--effect-tour"]).into_iter()
+        ));
+        assert!(!enabled(
+            false,
+            args(&["chemgame", "--character-lab"]).into_iter()
+        ));
     }
 
     #[test]

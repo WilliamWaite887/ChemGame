@@ -44,6 +44,7 @@ pub(crate) mod tb_map;
 pub mod tb;
 
 mod ceiling;
+mod hatch;
 #[cfg(feature = "trenchbroom")]
 mod installations;
 
@@ -294,6 +295,14 @@ impl DeliveryStation {
         point
     }
 
+    /// A metre in front of the chemist's side of the hatch, inside the lab:
+    /// the mirror of [`Self::queue_position`].
+    pub fn staff_position(&self) -> Vec3 {
+        let mut point = self.transform.translation + self.transform.rotation * Vec3::Z;
+        point.y = 0.0;
+        point
+    }
+
     pub fn drop_position(&self, height: f32) -> Vec3 {
         Vec3::new(
             self.transform.translation.x,
@@ -323,6 +332,14 @@ impl DeliveryStations {
                 ))
                 .with_rotation(Quat::from_rotation_y(std::f32::consts::PI)),
             })
+    }
+
+    /// Which lane's window stands at `at`, if any.
+    pub fn lane_at(&self, at: Vec3) -> Option<DeliveryLane> {
+        self.stations
+            .iter()
+            .find(|(_, station)| station.transform.translation.xz().distance(at.xz()) < 0.5)
+            .map(|(lane, _)| *lane)
     }
 
     fn rebuild_from(&mut self, spots: &MachineSpots) {
@@ -377,8 +394,10 @@ pub(crate) const DOOR_WIDTH: f32 = 1.8;
 /// `not(feature = "trenchbroom")` a short header still fills the difference.
 pub(crate) const DOOR_HEIGHT: f32 = 3.0;
 
-/// Centre of the crew door, in world x. Crew come in here and turn left to the
-/// hatch in the lobby's north wall; the chemist leaves the same way.
+/// Centre of the crew door, in world x. Crew come in here and walk straight
+/// across the lobby to the hatch facing it. Chemists have their own ways out,
+/// through Medical or the maintenance corridor; the lobby only meets the lab
+/// at the hatch.
 pub const CREW_DOOR_X: f32 = 4.0;
 /// The crew door's opening, for anything that needs to stand in or near it.
 pub const DOOR_MIN_X: f32 = CREW_DOOR_X - DOOR_WIDTH * 0.5;
@@ -386,7 +405,16 @@ pub const DOOR_MAX_X: f32 = CREW_DOOR_X + DOOR_WIDTH * 0.5;
 
 /// Where crew queue up to collect an order: a metre into the lobby from the
 /// hatch in the wall it shares with the mixing hall.
-pub const COUNTER_SPOT: Vec3 = Vec3::new(2.3, 0.0, 3.0);
+pub const COUNTER_SPOT: Vec3 = Vec3::new(CREW_DOOR_X, 0.0, 3.0);
+
+/// Width of a delivery hatch: the wall opening `lab.map` cuts for it, and the
+/// model that fills it.
+pub(crate) const HATCH_WIDTH: f32 = 2.6;
+
+/// Clear sill either side of the hatch's centre, inside the model's 0.12 m
+/// jambs (`generate_delivery_window.py`). Anything laid along the counter has
+/// to fit in here, or it lands in the frame.
+pub(crate) const HATCH_SILL_HALF: f32 = HATCH_WIDTH * 0.5 - 0.12;
 
 /// The counter's worktop height, and the middle of it in z.
 ///
@@ -552,7 +580,10 @@ pub(crate) struct WallRun {
 
 /// The x span of the public delivery window where it fills the hall/lobby wall:
 /// the counter is the wall there, so chemist and crew face each other across it.
-const PUBLIC_HATCH: (f32, f32) = (COUNTER_SPOT.x - 1.7, COUNTER_SPOT.x + 1.7);
+const PUBLIC_HATCH: (f32, f32) = (
+    COUNTER_SPOT.x - HATCH_WIDTH * 0.5,
+    COUNTER_SPOT.x + HATCH_WIDTH * 0.5,
+);
 
 #[rustfmt::skip]
 const WALLS: [WallRun; 13] = [
@@ -564,10 +595,10 @@ const WALLS: [WallRun; 13] = [
     // Analysis' south face.
     WallRun { along_x: true, fixed: -0.5, from: 7.5, to: 13.5, doors: &[] },
     // Hall's south face, entirely internal: prep behind the west half, lobby
-    // behind the east half, one door into each. Broken where the public
-    // delivery hatch fills it (see `PUBLIC_HATCH`).
+    // behind the east half. A door into prep; the lobby meets the hall only at
+    // the public delivery hatch (see `PUBLIC_HATCH`).
     WallRun { along_x: true, fixed: 2.0, from: -7.5, to: PUBLIC_HATCH.0, doors: &[-4.0] },
-    WallRun { along_x: true, fixed: 2.0, from: PUBLIC_HATCH.1, to: 7.5, doors: &[5.0] },
+    WallRun { along_x: true, fixed: 2.0, from: PUBLIC_HATCH.1, to: 7.5, doors: &[] },
     // Prep's south face.
     WallRun { along_x: true, fixed: 6.0, from: -7.5, to: 0.5, doors: &[] },
     // Lobby's south face, and the only way in from the rest of the station.
@@ -658,6 +689,7 @@ impl Plugin for LabPlugin {
         app.add_plugins(tb::LabTrenchBroomPlugin);
 
         app.add_plugins(ceiling::CeilingPlugin);
+        hatch::register(app);
         #[cfg(feature = "trenchbroom")]
         app.add_plugins(installations::InstallationsPlugin);
 
@@ -1531,7 +1563,7 @@ fn machine_local_size(kind: MachineKind) -> Vec3 {
         | MachineKind::StandingBoard => CABINET,
         MachineKind::MedicalSupplyIntake => Vec3::new(1.08, 0.74, 0.38),
         MachineKind::ReactionChamber => Vec3::new(1.4, 1.5, 1.0),
-        MachineKind::DeliveryWindow => Vec3::new(3.4, COUNTER_TOP, 0.7),
+        MachineKind::DeliveryWindow => Vec3::new(HATCH_WIDTH, COUNTER_TOP, 0.7),
     }
 }
 

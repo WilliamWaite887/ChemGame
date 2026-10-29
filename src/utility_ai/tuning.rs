@@ -51,6 +51,11 @@ pub struct StartingNeeds {
     pub hunger: f32,
     pub fatigue: f32,
     pub social: f32,
+    /// How far either side of those values each resident actually opens,
+    /// fixed per resident by their seed. Zero makes everyone start level, and
+    /// since everyone climbs at the same rates the whole station then crosses
+    /// each break threshold in the same second.
+    pub spread: f32,
 }
 
 /// The pressure at which a resident will *consider* the matching break.
@@ -84,6 +89,11 @@ pub struct AppealWeights {
     pub no_food_penalty: f32,
     pub dirty_penalty: f32,
     pub crowded_penalty: f32,
+    /// Multiplier on every conversation offer, setting what company is worth
+    /// against work. Department work sits at 0.30-0.60, and unscaled a lonely
+    /// resident's offer started at 0.68 and climbed past 0.9, so whoever got a
+    /// lounge seat dropped the job in their hands to take it.
+    pub conversation_weight: f32,
 }
 
 /// Why an authored tuning file was rejected.
@@ -162,6 +172,7 @@ impl NeedsTuning {
         unit_range(self.starting.hunger, "starting.hunger")?;
         unit_range(self.starting.fatigue, "starting.fatigue")?;
         unit_range(self.starting.social, "starting.social")?;
+        unit_range(self.starting.spread, "starting.spread")?;
 
         unit_range(self.thresholds.hungry_enough_to_eat, "hungry_enough_to_eat")?;
         unit_range(self.thresholds.tired_enough_to_rest, "tired_enough_to_rest")?;
@@ -189,9 +200,13 @@ impl NeedsTuning {
         unit_range(self.appeal.no_food_penalty, "no_food_penalty")?;
         unit_range(self.appeal.dirty_penalty, "dirty_penalty")?;
         unit_range(self.appeal.crowded_penalty, "crowded_penalty")?;
+        unit_range(self.appeal.conversation_weight, "conversation_weight")?;
 
         // The cross-field checks — the ones a per-value range test cannot see.
-        if self.starting.hunger >= self.thresholds.hungry_enough_to_eat {
+        // Against the top of the spread, because that is where the resident
+        // who opens hungriest actually starts.
+        let spread = self.starting.spread;
+        if self.starting.hunger + spread >= self.thresholds.hungry_enough_to_eat {
             return Err(TuningError::StartsPastThreshold("hunger"));
         }
         if self.thresholds.urgent_hunger <= self.thresholds.hungry_enough_to_eat {
@@ -200,10 +215,10 @@ impl NeedsTuning {
         if self.thresholds.urgent_fatigue <= self.thresholds.tired_enough_to_rest {
             return Err(TuningError::UrgentBelowThreshold("urgent_fatigue"));
         }
-        if self.starting.fatigue >= self.thresholds.tired_enough_to_rest {
+        if self.starting.fatigue + spread >= self.thresholds.tired_enough_to_rest {
             return Err(TuningError::StartsPastThreshold("fatigue"));
         }
-        if self.starting.social >= self.thresholds.lonely_enough_to_talk {
+        if self.starting.social + spread >= self.thresholds.lonely_enough_to_talk {
             return Err(TuningError::StartsPastThreshold("social"));
         }
         Ok(())
@@ -288,6 +303,16 @@ mod tests {
         assert_eq!(
             tuning.validate(),
             Err(TuningError::StartsPastThreshold("social"))
+        );
+
+        // A centre value below threshold is not enough when the spread lifts
+        // the hungriest resident's opening over it.
+        tuning = NeedsTuning::authored().clone();
+        tuning.starting.hunger = tuning.thresholds.hungry_enough_to_eat - 0.05;
+        tuning.starting.spread = 0.1;
+        assert_eq!(
+            tuning.validate(),
+            Err(TuningError::StartsPastThreshold("hunger"))
         );
     }
 

@@ -2,7 +2,7 @@
 //! acceptance. Only installed by --medical-playtest; uses isolated appdata.
 use super::*;
 use crate::{
-    containers::{ActiveHand, CarrySlot, Container, ContainerKind, Hand, HeldBy, InventorySlot},
+    containers::{ActiveHand, CarrySlot, Container, ContainerKind, Hand, InventorySlot},
     interaction::{InteractRequested, InteractionMode},
     net::LaunchMode,
     player::{Chemist, LocalPlayer},
@@ -104,7 +104,7 @@ fn seed(world: &mut World) -> Option<Checkpoint> {
     assert!(
         stocked
             .iter()
-            .all(|reading| reading.remaining == Units::whole(10)),
+            .all(|reading| reading.remaining == super::DOSE),
         "fresh career starter stock"
     );
     let old: Vec<_> = world
@@ -133,11 +133,9 @@ fn seed(world: &mut World) -> Option<Checkpoint> {
             solution: contents,
         },
         Transform::from_translation(at),
-        HeldBy(worker),
-        InventorySlot {
-            owner: worker,
-            slot: CarrySlot::Hand(Hand::Right),
-        },
+        // Already loaded into the donation box, so the worker's interact
+        // opens its panel rather than loading.
+        crate::containers::Stored(intake),
         crate::labels::Label("Kelotane".into()),
         crate::analysis_reports::SampleId(901),
         crate::analysis_reports::ClippedReport(report),

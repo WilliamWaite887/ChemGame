@@ -1108,6 +1108,46 @@ fn bex_switches_between_blood_and_clamp_and_rejects_the_other_samples_report() {
         .is_none());
 }
 
+/// The spy operation a trace belongs to, still running unless `resolved`.
+fn spy_operation(resolved: bool) -> crate::spy::SpyState {
+    let script: crate::spy::SpyScript =
+        ron::from_str(include_str!("../../assets/data/station.spy.ron")).unwrap();
+    let mut op = crate::spy::SpyOperation::new(clamp_case().campaign, &script);
+    if resolved {
+        op.phase = crate::spy::SpyPhase::Resolved;
+    }
+    crate::spy::SpyState(Some(op))
+}
+
+/// A delivered trace holds Bex at her post only while its operation runs.
+/// `delivered` never clears, so before this a single delivered trace kept her
+/// out of the utility AI for the rest of the session.
+#[test]
+fn a_resolved_operation_releases_the_warden() {
+    use bevy::ecs::system::RunSystemOnce;
+    let mut f = fixture();
+    let state = &mut *f.app.world_mut().resource_mut::<SecurityCaseState>();
+    state.active = None;
+    state.traces.push(clamp_case());
+    // A recalled warden walks to her post on a route, as `reconcile` sends her.
+    f.app
+        .world_mut()
+        .entity_mut(f.warden)
+        .insert(CrewRoute::standing());
+    f.app
+        .insert_resource(crate::crew::CrewPosts::default())
+        .insert_resource(spy_operation(false));
+    f.app.world_mut().run_system_once(reconcile).unwrap();
+    assert!(
+        f.app.world().get::<CaseWarden>(f.warden).is_some(),
+        "a live operation keeps her at her post"
+    );
+
+    f.app.insert_resource(spy_operation(true));
+    f.app.world_mut().run_system_once(reconcile).unwrap();
+    assert!(f.app.world().get::<CaseWarden>(f.warden).is_none());
+}
+
 #[test]
 fn trace_assignment_recalls_the_existing_utility_warden_to_security() {
     use bevy::ecs::system::RunSystemOnce;
@@ -1115,6 +1155,7 @@ fn trace_assignment_recalls_the_existing_utility_warden_to_security() {
     let state = &mut *f.app.world_mut().resource_mut::<SecurityCaseState>();
     state.active = None;
     state.traces.push(clamp_case());
+    f.app.insert_resource(spy_operation(false));
     let post = Vec3::new(20.0, crate::crew::BODY_OFFSET, 0.0);
     let mut posts = crate::crew::CrewPosts::default();
     posts.set_work(BEX.into(), post);

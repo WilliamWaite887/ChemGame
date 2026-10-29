@@ -129,7 +129,7 @@ fn drive(world: &mut World) {
             let interaction = if world.resource::<Run>().lesson.is_multiple_of(2) {
                 InteractionMode::UsingMachine(machine)
             } else {
-                InteractionMode::OrderConversation(machine, 7)
+                InteractionMode::OrderConversation(machine, 7, None)
             };
             world.entity_mut(player).insert(interaction);
             world

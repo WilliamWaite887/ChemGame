@@ -358,7 +358,12 @@ fn offer_conversation(
         }
         // A withdrawn resident, or an unwelcoming room, makes company less
         // attractive without ever forbidding it.
-        let scaled = needs.social * room.service * super::social_disposition(blood);
+        // `conversation_weight` sets what company is worth against work; see
+        // the authored file.
+        let scaled = needs.social
+            * room.service
+            * super::social_disposition(blood)
+            * tuning.appeal.conversation_weight;
         let appeal = Normalized::new(scaled.clamp(0.0, 1.0))
             .expect("the scaled value is clamped to the normalized range");
         buffer.offer(

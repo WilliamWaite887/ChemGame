@@ -478,7 +478,7 @@ pub struct SpyOperation {
 }
 
 impl SpyOperation {
-    fn new(campaign: CampaignId, script: &SpyScript) -> Self {
+    pub(crate) fn new(campaign: CampaignId, script: &SpyScript) -> Self {
         Self {
             campaign,
             phase: SpyPhase::Cover,

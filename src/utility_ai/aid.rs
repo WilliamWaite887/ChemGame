@@ -124,6 +124,15 @@ pub struct AidBatch {
     pub contributor_account: Option<crate::net::AccountId>,
 }
 
+impl AidBatch {
+    /// A player's donation still in the box, waiting for a medic. Stock a
+    /// medic carried over for a paid order is not one: it was settled at the
+    /// counter, so it never holds the box shut.
+    fn awaiting_collection(&self) -> bool {
+        self.state == AidState::AwaitingAssessment && !self.consequences_applied
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct AidBatchId(pub u64);
 
@@ -134,8 +143,6 @@ pub enum AidError {
     NotInState,
     /// A terminal batch cannot be acted on again.
     AlreadyFinished,
-    /// The intake for this department already holds a batch.
-    IntakeOccupied,
     /// Nothing usable was offered.
     Empty,
     /// This outcome has already paid out.
@@ -144,24 +151,23 @@ pub enum AidError {
 
 /// Every department's intake, authority-only.
 ///
-/// One slot per department, which is what makes the same-frame double-consume
-/// impossible: two interaction handlers racing on one frame both try to fill
-/// the same occupied slot and the second is refused.
+/// An intake holds every batch of a donation at once: a chemist sends up to
+/// [`crate::machines::DONATION_BOX_CAPACITY`] bottles together and one staff
+/// visit judges all of them. The box stays shut until that visit (see
+/// `seal_donation_boxes`). The same-frame double-offer guard lives in
+/// `handle_aid_offers`.
 #[derive(Resource, Default)]
 pub struct AidIntakes {
     batches: std::collections::HashMap<AidBatchId, AidBatch>,
-    /// The batch currently sitting in each department's intake, if any.
-    occupied: std::collections::HashMap<JobDomain, AidBatchId>,
+    /// The batches sitting in each department's intake, oldest first.
+    occupied: std::collections::HashMap<JobDomain, Vec<AidBatchId>>,
     next_id: u64,
     feedback: std::collections::HashMap<JobDomain, String>,
 }
 
 impl AidIntakes {
-    /// Accepts a physical offer into a department intake.
-    ///
-    /// Returns `IntakeOccupied` rather than queueing. The intake is a real
-    /// surface with a real container on it; a second offer has nowhere to go
-    /// until staff clear the first. That is also the same-frame guard.
+    /// Accepts a physical offer into a department intake, beside anything
+    /// already waiting there.
     pub fn offer(
         &mut self,
         domain: JobDomain,
@@ -170,9 +176,6 @@ impl AidIntakes {
     ) -> Result<AidBatchId, AidError> {
         if contents.total_volume() <= chem_sim::Units::ZERO {
             return Err(AidError::Empty);
-        }
-        if self.occupied.contains_key(&domain) {
-            return Err(AidError::IntakeOccupied);
         }
         self.feedback.remove(&domain);
         self.next_id += 1;
@@ -190,7 +193,7 @@ impl AidIntakes {
                 contributor_account: None,
             },
         );
-        self.occupied.insert(domain, id);
+        self.occupied.entry(domain).or_default().push(id);
         Ok(id)
     }
 
@@ -234,10 +237,23 @@ impl AidIntakes {
         self.batches.values()
     }
 
+    /// The oldest batch still in a department's intake.
     pub fn in_intake(&self, domain: JobDomain) -> Option<&AidBatch> {
+        self.on_counter(domain).next()
+    }
+
+    /// Whether a sent donation is still waiting for staff to collect it.
+    pub fn awaiting_collection(&self, domain: JobDomain) -> bool {
+        self.on_counter(domain).any(AidBatch::awaiting_collection)
+    }
+
+    /// Every batch still in a department's intake, oldest first.
+    pub fn on_counter(&self, domain: JobDomain) -> impl Iterator<Item = &AidBatch> {
         self.occupied
             .get(&domain)
-            .and_then(|id| self.batches.get(id))
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.batches.get(id))
     }
 
     /// Records a department's assessment verdict.
@@ -345,9 +361,8 @@ impl AidIntakes {
     /// frees its department's intake for the next offer.
     ///
     /// Without this nothing in the game ever moved a batch past `Accepted`, so
-    /// the first donation a department took sat in its one intake slot for the
-    /// rest of the career and every later offer failed with `IntakeOccupied`.
-    /// You could help Medical exactly once.
+    /// the first donation a department took sat in its intake for the rest of
+    /// the career. You could help Medical exactly once.
     ///
     /// Waits for `consequences_applied` so the payout — which reads the
     /// `Accepted` state — is never skipped by shelving in the same frame.
@@ -356,25 +371,28 @@ impl AidIntakes {
             .batches
             .values()
             .filter(|batch| batch.state == AidState::Accepted && batch.consequences_applied)
-            .map(|batch| (batch.id, batch.provenance.domain))
+            .map(|batch| batch.id)
             .collect();
-        for (id, domain) in &settled {
+        for id in &settled {
             self.batches
                 .get_mut(id)
                 .expect("settled batch exists")
                 .state = AidState::Stored;
-            if self.occupied.get(domain) == Some(id) {
-                self.occupied.remove(domain);
-            }
         }
-        // A confiscated Medical bottle is retained as evidence, rather than
-        // occupying the sole working intake for the rest of the career.
-        self.occupied.retain(|domain, id| {
-            !(*domain == JobDomain::Medical
-                && self.batches.get(id).is_some_and(|batch| {
-                    batch.state == AidState::Quarantined && batch.consequences_applied
-                }))
-        });
+        let batches = &self.batches;
+        for (domain, ids) in &mut self.occupied {
+            ids.retain(|id| {
+                batches.get(id).is_some_and(|batch| {
+                    batch.state != AidState::Stored
+                        // A confiscated Medical bottle is retained as evidence,
+                        // not left in the intake for the rest of the career.
+                        && !(*domain == JobDomain::Medical
+                            && batch.state == AidState::Quarantined
+                            && batch.consequences_applied)
+                })
+            });
+        }
+        self.occupied.retain(|_, ids| !ids.is_empty());
         settled.len()
     }
 
@@ -420,18 +438,15 @@ impl AidIntakes {
         Ok(())
     }
 
-    /// Clears a finished batch out of the intake slot so the next offer fits.
+    /// Takes the oldest finished batch out of a department's intake.
     pub fn clear_intake(&mut self, domain: JobDomain) -> Option<AidBatchId> {
-        let id = *self.occupied.get(&domain)?;
-        let finished = self
-            .batches
-            .get(&id)
-            .is_some_and(|batch| batch.state.is_terminal() || batch.state == AidState::Stored);
-        if !finished {
-            return None;
-        }
-        self.occupied.remove(&domain);
-        Some(id)
+        let ids = self.occupied.get_mut(&domain)?;
+        let at = ids.iter().position(|id| {
+            self.batches
+                .get(id)
+                .is_some_and(|batch| batch.state.is_terminal() || batch.state == AidState::Stored)
+        })?;
+        Some(ids.remove(at))
     }
 
     pub fn len(&self) -> usize {
@@ -509,22 +524,13 @@ impl AidIntakes {
     ///
     /// Replaces rather than appends, so loading twice cannot double a
     /// department's stock — the same trap `IllicitCustody::restore` avoids.
-    /// A record whose department already has an occupant is dropped: the
-    /// intake is one physical counter, and a save that somehow holds two for
-    /// one department describes a station that cannot exist.
     pub fn restore(&mut self, records: &[AidRecord], contributor: Entity) -> usize {
         *self = AidIntakes::default();
         for record in records {
-            // Shelved stock is not on the counter, so any number of batches
-            // can come back. Only something still at the intake competes for
-            // the one physical slot.
             let on_shelf = record.state == AidState::Stored
                 || (record.domain == JobDomain::Medical
                     && record.state == AidState::Quarantined
                     && record.consequences_applied);
-            if !on_shelf && self.occupied.contains_key(&record.domain) {
-                continue;
-            }
             self.next_id += 1;
             let id = AidBatchId(self.next_id);
             self.batches.insert(
@@ -546,7 +552,7 @@ impl AidIntakes {
                 },
             );
             if !on_shelf {
-                self.occupied.insert(record.domain, id);
+                self.occupied.entry(record.domain).or_default().push(id);
             }
         }
         self.batches.len()
@@ -685,7 +691,16 @@ struct AidOfferContext<'w, 's> {
         ),
     >,
     accounts: Query<'w, 's, &'static crate::player::PlayerAccount>,
-    machines: Query<'w, 's, (&'static crate::machines::Machine, &'static Transform)>,
+    machines: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static crate::machines::Machine,
+            &'static Transform,
+        ),
+    >,
+    stored: Query<'w, 's, (Entity, &'static crate::containers::Stored)>,
     session: Option<Res<'w, crate::session::SessionKind>>,
     physical: Query<
         'w,
@@ -717,9 +732,13 @@ fn handle_aid_offers(
         evidence,
         accounts,
         machines,
+        stored,
         session,
         physical,
     } = context;
+    // The despawn below is deferred, so a second offer this frame would still
+    // find the same containers and donate them twice.
+    let mut taken = std::collections::HashSet::new();
     for request in requests.read() {
         let Some(player) = crate::machines::chemist_entity(&chemists, request.client_id) else {
             continue;
@@ -743,23 +762,27 @@ fn handle_aid_offers(
         let Ok(at) = positions.get(player).map(|at| at.translation) else {
             continue;
         };
-        // A staff work spot can be beside the cabinet. Players interact with
-        // the cabinet itself, so use its physical position for their reach.
-        let handoff_at = if domain == JobDomain::Medical {
-            machines
-                .iter()
-                .filter(|(machine, _)| {
-                    machine.kind == crate::machines::MachineKind::MedicalSupplyIntake
-                })
-                .min_by(|(_, left), (_, right)| {
-                    left.translation
-                        .distance_squared(spot.at)
-                        .total_cmp(&right.translation.distance_squared(spot.at))
-                })
-                .map_or(spot.at, |(_, transform)| transform.translation)
-        } else {
-            spot.at
-        };
+        // Medical's donation is whatever was loaded into its box, so find the
+        // box nearest the staff spot. Players reach for the box itself, not
+        // the spot beside it.
+        let intake_box = (domain == JobDomain::Medical)
+            .then(|| {
+                machines
+                    .iter()
+                    .filter(|(_, machine, _)| {
+                        machine.kind == crate::machines::MachineKind::MedicalSupplyIntake
+                    })
+                    .min_by(|(_, _, left), (_, _, right)| {
+                        left.translation
+                            .distance_squared(spot.at)
+                            .total_cmp(&right.translation.distance_squared(spot.at))
+                    })
+            })
+            .flatten();
+        if domain == JobDomain::Medical && intake_box.is_none() {
+            continue;
+        }
+        let handoff_at = intake_box.map_or(spot.at, |(_, _, transform)| transform.translation);
         if !crate::interaction::authority_target_in_reach(at, handoff_at, crate::interaction::REACH)
         {
             if domain == JobDomain::Medical {
@@ -767,80 +790,146 @@ fn handle_aid_offers(
             }
             continue;
         }
-        let Some(container) = crate::containers::active_hand_item(player, &active, &inventory)
-        else {
-            intakes.feedback(domain, "Hold labelled medicine to donate it.");
-            continue;
-        };
-        let Ok(contents) = containers
-            .get(container)
-            .map(|container| container.solution.clone())
-        else {
-            continue;
-        };
-
-        if domain == JobDomain::Medical {
-            let claim = labels.get(container).ok().map(|label| label.0.as_str());
-            if claim.is_none() {
-                intakes.feedback(domain, "Label the medicine before donating it.");
-                continue;
+        let items = match intake_box {
+            Some((intake, ..)) => {
+                if intakes.awaiting_collection(domain) {
+                    intakes.feedback(domain, "Medical has not collected the last donation yet.");
+                    continue;
+                }
+                crate::machines::stored_in(intake, &stored)
             }
-            if let Some(db) = db.as_deref() {
-                if chem_sim::is_reacting(&contents, &db.reactions) {
-                    intakes.feedback(domain, "Wait for the batch to finish reacting.");
-                    continue;
-                }
-                if !super::medical_stock::CLASSES.iter().any(|(_, kind, ..)| {
-                    super::medical::label_treats(db, claim.unwrap_or_default(), *kind)
-                }) {
-                    intakes.feedback(
-                        domain,
-                        "This label does not name a treatment Medical can stock.",
-                    );
-                    continue;
-                }
+            None => crate::containers::active_hand_item(player, &active, &inventory)
+                .into_iter()
+                .collect(),
+        };
+        if items.is_empty() {
+            intakes.feedback(domain, "Nothing to donate.");
+            continue;
+        }
+        // Someone else already sent this box this frame.
+        if items.iter().any(|item| taken.contains(item)) {
+            continue;
+        }
+        // Every bottle passes or none is sent: a half-sent box would leave the
+        // player guessing which bottles went.
+        if domain == JobDomain::Medical {
+            if let Some(reason) = items
+                .iter()
+                .find_map(|item| medical_refusal(*item, &containers, &labels, db.as_deref()))
+            {
+                intakes.feedback(domain, reason);
+                continue;
             }
         }
-        let provenance = AidProvenance {
-            contributor: player,
-            // The claim is whatever they wrote on it, including nothing. An
-            // unlabelled offer is not a lie, but it is also not a reassurance.
-            claimed_label: labels.get(container).ok().map(|label| label.0.clone()),
-            offered_at: time.elapsed_secs(),
-            domain,
-        };
-        let id = match intakes.offer(domain, provenance, contents) {
-            Ok(id) => id,
-            Err(AidError::IntakeOccupied) => {
-                intakes.feedback(domain, "Staff are assessing the previous batch. Keep this medicine and try again shortly.");
+
+        for container in items {
+            let Ok(contents) = containers
+                .get(container)
+                .map(|container| container.solution.clone())
+            else {
                 continue;
-            }
-            Err(_) => {
+            };
+            let provenance = AidProvenance {
+                contributor: player,
+                // The claim is whatever they wrote on it, including nothing. An
+                // unlabelled offer is not a lie, but it is also not a reassurance.
+                claimed_label: labels.get(container).ok().map(|label| label.0.clone()),
+                offered_at: time.elapsed_secs(),
+                domain,
+            };
+            let Ok(id) = intakes.offer(domain, provenance, contents) else {
                 intakes.feedback(domain, "The container has no medicine to donate.");
                 continue;
+            };
+            taken.insert(container);
+            if let Some(db) = db.as_deref() {
+                let report = evidence
+                    .get(container)
+                    .ok()
+                    .filter(|(report, sample)| report.0.sample == sample.0)
+                    .map(|(report, _)| &report.0);
+                intakes.note_evidence(
+                    id,
+                    report,
+                    accounts.get(player).ok().map(|account| account.0),
+                    db,
+                );
             }
-        };
-        if let Some(db) = db.as_deref() {
-            let report = evidence
-                .get(container)
-                .ok()
-                .filter(|(report, sample)| report.0.sample == sample.0)
-                .map(|(report, _)| &report.0);
-            intakes.note_evidence(
-                id,
-                report,
-                accounts.get(player).ok().map(|account| account.0),
-                db,
-            );
-        }
 
-        // The container leaves the hand exactly once. Despawning rather than
-        // emptying is what makes a second offer of the same beaker impossible.
-        commands.entity(container).despawn();
-        offered.write(AidOffered {
-            contributor: player,
-            at: spot.at,
-        });
+            // The container leaves exactly once. Despawning rather than
+            // emptying is what makes a second offer of the same beaker impossible.
+            commands.entity(container).despawn();
+            offered.write(AidOffered {
+                contributor: player,
+                at: spot.at,
+            });
+        }
+    }
+}
+
+/// Why Medical would refuse one bottle from its box, if it would.
+fn medical_refusal(
+    item: Entity,
+    containers: &Query<&crate::containers::Container>,
+    labels: &Query<&crate::labels::Label>,
+    db: Option<&crate::chem_data::ChemDb>,
+) -> Option<&'static str> {
+    let Ok(container) = containers.get(item) else {
+        return Some("Only medicine containers can be donated.");
+    };
+    if container.solution.is_empty() {
+        return Some("A bottle in the box is empty.");
+    }
+    let Ok(claim) = labels.get(item) else {
+        return Some("Label every bottle before donating.");
+    };
+    let db = db?;
+    if chem_sim::is_reacting(&container.solution, &db.reactions) {
+        return Some("Wait for the batch to finish reacting.");
+    }
+    if !super::medical_stock::CLASSES
+        .iter()
+        .any(|(_, kind, ..)| super::medical::label_treats(db, &claim.0, *kind))
+    {
+        return Some("A label in the box does not name a treatment Medical can stock.");
+    }
+    None
+}
+
+/// Holds Medical's box shut, listing what went in, from the moment a donation
+/// is sent until a medic has collected and judged it.
+fn seal_donation_boxes(
+    mut commands: Commands,
+    intakes: Res<AidIntakes>,
+    boxes: Query<(
+        Entity,
+        &crate::machines::Machine,
+        Option<&crate::machines::DonationSealed>,
+    )>,
+) {
+    let sent: Vec<String> = intakes
+        .on_counter(JobDomain::Medical)
+        .filter(|batch| batch.awaiting_collection())
+        .map(|batch| batch.provenance.claimed_label.clone().unwrap_or_default())
+        .collect();
+    for (entity, machine, sealed) in &boxes {
+        if machine.kind != crate::machines::MachineKind::MedicalSupplyIntake {
+            continue;
+        }
+        match sealed {
+            Some(_) if sent.is_empty() => {
+                commands
+                    .entity(entity)
+                    .remove::<crate::machines::DonationSealed>();
+            }
+            Some(sealed) if sealed.0 == sent => {}
+            _ if sent.is_empty() => {}
+            _ => {
+                commands
+                    .entity(entity)
+                    .insert(crate::machines::DonationSealed(sent.clone()));
+            }
+        }
     }
 }
 
@@ -966,8 +1055,8 @@ fn publish_assessment_tickets(
     for domain in JobDomain::ALL {
         let id = assess_ticket_id(domain);
         let waiting = intakes
-            .in_intake(domain)
-            .is_some_and(|batch| batch.state == AidState::AwaitingAssessment);
+            .on_counter(domain)
+            .any(|batch| batch.state == AidState::AwaitingAssessment);
 
         if !waiting {
             // Only withdraw work nobody has started. A worker already walking
@@ -1045,18 +1134,6 @@ fn apply_assessment_results(
         board.cancel(id);
 
         let domain = ticket.domain;
-        let Some(batch) = intakes.in_intake(domain) else {
-            continue;
-        };
-        if batch.state != AidState::AwaitingAssessment {
-            continue;
-        }
-        let batch_id = batch.id;
-        let claimed = batch.provenance.claimed_label.clone();
-
-        let contraband = db
-            .as_deref()
-            .is_some_and(|db| claim_reads_as_contraband(db, claimed.as_deref()));
         let department = domain.department();
         let standing = shift
             .as_deref()
@@ -1068,10 +1145,22 @@ fn apply_assessment_results(
                 public.condition
             });
 
-        let verdict = assess_offer(claimed.as_deref(), standing, condition, contraband);
-        // Only fails if someone else judged it between the checks above, which
-        // the `AwaitingAssessment` guard already excludes.
-        if intakes.assess(batch_id, verdict).is_ok() {
+        // One visit judges everything in the box, so a chemist dropping off a
+        // row of bottles waits for one walk over, not one per bottle.
+        let waiting: Vec<_> = intakes
+            .on_counter(domain)
+            .filter(|batch| batch.state == AidState::AwaitingAssessment)
+            .map(|batch| (batch.id, batch.provenance.claimed_label.clone()))
+            .collect();
+        let mut judged = false;
+        for (batch_id, claimed) in waiting {
+            let contraband = db
+                .as_deref()
+                .is_some_and(|db| claim_reads_as_contraband(db, claimed.as_deref()));
+            let verdict = assess_offer(claimed.as_deref(), standing, condition, contraband);
+            judged |= intakes.assess(batch_id, verdict).is_ok();
+        }
+        if judged {
             super::work_trace::applied(&mut commands, result);
         }
     }
@@ -1206,10 +1295,9 @@ fn publish_aid_status(
                 }
             }
         }
-        // The intake empties the moment an accepted batch is shelved, so fall
-        // back to the newest batch. Otherwise a donation's "Stored" outcome
-        // would vanish from the menu the frame it happened.
-        let batch = intakes.in_intake(domain).or_else(|| intakes.latest(domain));
+        // The newest batch, wherever it is now. Reading only the intake would
+        // make a donation's "Stored" outcome vanish the frame it was shelved.
+        let batch = intakes.latest(domain);
         let next = PublicAidStatus {
             department: row.0,
             state: batch.map(|batch| batch.state),
@@ -1262,6 +1350,7 @@ pub(super) fn register(app: &mut App) {
                 pay_out_aid_outcomes,
                 shelve_accepted_aid,
                 publish_assessment_tickets,
+                seal_donation_boxes,
             )
                 .chain()
                 .run_if(crate::net::is_authority)
@@ -1653,6 +1742,7 @@ mod tests {
                     pay_out_aid_outcomes,
                     shelve_accepted_aid,
                     publish_assessment_tickets,
+                    seal_donation_boxes,
                 )
                     .chain(),
             );
@@ -1859,12 +1949,12 @@ mod tests {
     /// Medical's intake forever and every later offer failed silently with
     /// `IntakeOccupied`. It now lets the real chain shelve the batch.
     ///
-    /// Falsified by removing `shelve_accepted_aid` from the chain: the second
-    /// offer is refused and `len()` stays at 1.
+    /// Falsified by holding the box shut on anything but an uncollected
+    /// donation: the second offer is refused and `len()` stays at 1.
     #[test]
     fn a_second_donation_fits_once_the_first_is_shelved() {
         let mut app = end_to_end_app();
-        let (player, container) = spawn_player(&mut app, SPOT);
+        let (_, container) = spawn_player(&mut app, SPOT);
         // Labelled, so the department accepts it — an unmarked container from
         // a stranger is rejected, and a rejected batch is returned or disposed
         // of rather than stored.
@@ -1884,23 +1974,8 @@ mod tests {
             assert_eq!(intakes.shelf(JobDomain::Medical).count(), 1);
         }
 
-        // A fresh container in the same hand.
-        let mut container = crate::containers::Container {
-            kind: crate::containers::ContainerKind::Beaker,
-            solution: chem_sim::Solution::unbounded(),
-        };
-        let _ = container
-            .solution
-            .add(chem_sim::ReagentId(1), chem_sim::Units::whole(5));
-        app.world_mut().spawn((
-            container,
-            crate::labels::Label("saline".into()),
-            crate::containers::HeldBy(player),
-            crate::containers::InventorySlot {
-                owner: player,
-                slot: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
-            },
-        ));
+        // A fresh bottle in the reopened box.
+        load_bottle(&mut app, 5);
         request_offer(&mut app);
 
         let intakes = app.world().resource::<AidIntakes>();
@@ -2219,10 +2294,7 @@ mod tests {
     }
 
     #[test]
-    fn a_save_naming_one_department_twice_still_leaves_one_counter() {
-        // The intake is one physical surface. A corrupt or hand-edited save
-        // describing two batches for one department must not produce a station
-        // that cannot exist.
+    fn a_save_with_two_batches_waiting_restores_both_into_the_box() {
         let record = AidRecord {
             domain: JobDomain::Medical,
             contents: solution(5),
@@ -2237,7 +2309,7 @@ mod tests {
         };
         let mut intakes = AidIntakes::default();
         intakes.restore(&[record.clone(), record], Entity::PLACEHOLDER);
-        assert_eq!(intakes.len(), 1);
+        assert_eq!(intakes.on_counter(JobDomain::Medical).count(), 2);
     }
 
     #[test]
@@ -2292,20 +2364,78 @@ mod tests {
     }
 
     #[test]
-    fn one_intake_holds_one_batch_so_a_same_frame_double_offer_is_refused() {
-        // Two interaction handlers racing on one frame. The second must not
-        // land, or one container has been donated twice.
-        let (mut intakes, _) = offered();
-        assert_eq!(
-            intakes.offer(JobDomain::Medical, provenance(None), solution(5)),
-            Err(AidError::IntakeOccupied),
-        );
-        assert_eq!(intakes.len(), 1);
+    fn a_same_frame_double_offer_sends_the_box_once() {
+        // Two offers racing on one frame both find the same bottle in the
+        // box, because its despawn is deferred. The second must not land.
+        let mut app = offer_app();
+        spawn_player(&mut app, SPOT);
+        for _ in 0..2 {
+            app.world_mut().write_message(FromClient {
+                client_id: ClientId::Server,
+                message: OfferAidRequested {
+                    department: crate::orders::Department::Medical,
+                },
+            });
+        }
+        app.update();
+        assert_eq!(app.world().resource::<AidIntakes>().len(), 1);
+    }
 
-        // A different department is a different physical surface.
-        assert!(intakes
-            .offer(JobDomain::Cargo, provenance(None), solution(5))
-            .is_ok());
+    /// The box's whole cycle: load several bottles, send them together, stay
+    /// shut until a medic has collected them, then open for the next lot.
+    ///
+    /// Falsified by sending only one bottle per press, by leaving the box open
+    /// after sending, or by judging only the oldest batch per visit.
+    #[test]
+    fn the_box_sends_its_bottles_together_and_stays_shut_until_collected() {
+        let mut app = end_to_end_app();
+        let (_, first) = spawn_player(&mut app, SPOT);
+        let second = load_bottle(&mut app, 5);
+        let third = load_bottle(&mut app, 7);
+        request_offer(&mut app);
+        assert_eq!(
+            app.world()
+                .resource::<AidIntakes>()
+                .on_counter(JobDomain::Medical)
+                .count(),
+            3,
+            "one press sent every bottle in the box",
+        );
+        for bottle in [first, second, third] {
+            assert!(app.world().get_entity(bottle).is_err());
+        }
+        let intake = intake_box(&mut app);
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<crate::machines::DonationSealed>(intake)
+                .map(|sealed| sealed.0.len()),
+            Some(3),
+            "the box is shut and lists what went",
+        );
+
+        // Shut: a bottle that somehow got in is not sent.
+        let late = load_bottle(&mut app, 5);
+        request_offer(&mut app);
+        assert_eq!(app.world().resource::<AidIntakes>().len(), 3);
+        assert!(app.world().get_entity(late).is_ok());
+
+        let worker = app.world_mut().spawn_empty().id();
+        worker_finishes_assessment(&mut app, worker);
+        app.update();
+        {
+            let intakes = app.world().resource::<AidIntakes>();
+            assert_eq!(intakes.shelf(JobDomain::Medical).count(), 3);
+            assert!(intakes.in_intake(JobDomain::Medical).is_none());
+        }
+        assert!(
+            app.world()
+                .get::<crate::machines::DonationSealed>(intake)
+                .is_none(),
+            "collected, so the box is open again",
+        );
+        request_offer(&mut app);
+        assert!(app.world().get_entity(late).is_err(), "and sends again");
     }
 
     #[test]
@@ -2446,6 +2576,46 @@ mod tests {
         app
     }
 
+    /// Medical's donation box at the intake spot, spawned on first use.
+    fn intake_box(app: &mut App) -> Entity {
+        let existing = app
+            .world_mut()
+            .query::<(Entity, &crate::machines::Machine)>()
+            .iter(app.world())
+            .find(|(_, machine)| machine.kind == crate::machines::MachineKind::MedicalSupplyIntake)
+            .map(|(entity, _)| entity);
+        existing.unwrap_or_else(|| {
+            app.world_mut()
+                .spawn((
+                    crate::machines::Machine::new(
+                        crate::machines::MachineKind::MedicalSupplyIntake,
+                    ),
+                    Transform::from_translation(SPOT),
+                ))
+                .id()
+        })
+    }
+
+    /// A labelled bottle loaded into the donation box.
+    fn load_bottle(app: &mut App, units: i32) -> Entity {
+        let intake = intake_box(app);
+        let mut container = crate::containers::Container {
+            kind: crate::containers::ContainerKind::Beaker,
+            solution: chem_sim::Solution::unbounded(),
+        };
+        let _ = container
+            .solution
+            .add(chem_sim::ReagentId(1), chem_sim::Units::whole(units));
+        app.world_mut()
+            .spawn((
+                container,
+                crate::labels::Label("saline".into()),
+                crate::containers::Stored(intake),
+            ))
+            .id()
+    }
+
+    /// A chemist at `at`, and a bottle they loaded into the donation box.
     fn spawn_player(app: &mut App, at: Vec3) -> (Entity, Entity) {
         let player = app
             .world_mut()
@@ -2457,26 +2627,7 @@ mod tests {
                 Transform::from_translation(at),
             ))
             .id();
-        let mut container = crate::containers::Container {
-            kind: crate::containers::ContainerKind::Beaker,
-            solution: chem_sim::Solution::unbounded(),
-        };
-        let _ = container
-            .solution
-            .add(chem_sim::ReagentId(1), chem_sim::Units::whole(20));
-        let held = app
-            .world_mut()
-            .spawn((
-                container,
-                crate::labels::Label("saline".into()),
-                crate::containers::HeldBy(player),
-                crate::containers::InventorySlot {
-                    owner: player,
-                    slot: crate::containers::CarrySlot::Hand(crate::containers::Hand::Right),
-                },
-            ))
-            .id();
-        (player, held)
+        (player, load_bottle(app, 20))
     }
 
     fn request_offer(app: &mut App) {
@@ -2851,14 +3002,19 @@ mod tests {
     }
 
     #[test]
-    fn medical_keeps_an_unlabelled_bottle_in_the_players_hand_with_feedback() {
+    fn one_unlabelled_bottle_holds_back_the_whole_box_with_feedback() {
         let mut app = offer_app();
-        let (_, bottle) = spawn_player(&mut app, SPOT);
+        let (_, labelled) = spawn_player(&mut app, SPOT);
+        let bottle = load_bottle(&mut app, 5);
         app.world_mut()
             .entity_mut(bottle)
             .remove::<crate::labels::Label>();
         request_offer(&mut app);
         assert!(app.world().get_entity(bottle).is_ok());
+        assert!(
+            app.world().get_entity(labelled).is_ok(),
+            "nothing is sent, not even the good bottle",
+        );
         let intakes = app.world().resource::<AidIntakes>();
         assert!(intakes.is_empty());
         assert!(intakes
@@ -2869,7 +3025,9 @@ mod tests {
     }
 
     #[test]
-    fn simultaneous_coop_donations_commit_one_batch_and_leave_the_other_in_hand() {
+    fn two_chemists_pressing_donate_together_send_the_box_once() {
+        // Both loaded a bottle into the one box. Whoever's press lands first
+        // sends both; the second press finds the box already sent.
         let mut app = offer_app();
         let (host, host_bottle) = spawn_player(&mut app, SPOT);
         let (guest, guest_bottle) = spawn_player(&mut app, SPOT);
@@ -2888,30 +3046,12 @@ mod tests {
         }
         app.update();
         let intakes = app.world().resource::<AidIntakes>();
-        assert_eq!(intakes.len(), 1);
-        let batch = intakes.in_intake(JobDomain::Medical).unwrap();
-        assert_eq!(batch.provenance.contributor, host);
-        assert_eq!(batch.contents.total_volume(), chem_sim::Units::whole(20));
+        let contributors: Vec<_> = intakes
+            .on_counter(JobDomain::Medical)
+            .map(|batch| batch.provenance.contributor)
+            .collect();
+        assert_eq!(contributors, vec![host, host]);
         assert!(app.world().get_entity(host_bottle).is_err());
-        assert_eq!(
-            app.world()
-                .get::<crate::containers::HeldBy>(guest_bottle)
-                .unwrap()
-                .0,
-            guest
-        );
-        assert_eq!(
-            app.world()
-                .get::<crate::containers::Container>(guest_bottle)
-                .unwrap()
-                .solution
-                .total_volume(),
-            chem_sim::Units::whole(20)
-        );
-        assert!(intakes
-            .feedback
-            .get(&JobDomain::Medical)
-            .unwrap()
-            .contains("previous batch"));
+        assert!(app.world().get_entity(guest_bottle).is_err());
     }
 }

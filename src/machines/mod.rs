@@ -456,6 +456,15 @@ pub struct Facing(pub Vec3);
 /// of UI this game has deliberately avoided everywhere else.
 pub const LOCKER_CAPACITY: usize = 12;
 
+/// How many bottles the Medical supply intake takes in one donation.
+pub const DONATION_BOX_CAPACITY: usize = 4;
+
+/// The Medical supply intake after a donation was sent: the labels of what
+/// went in, until a medic has collected and judged it. Nothing can be loaded
+/// while it is present. Kept in step with the intake by `utility_ai::aid`.
+#[derive(Component, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DonationSealed(pub Vec<String>);
+
 /// The Mixing Chamber's internal buffer, shared by both of its beaker slots.
 #[derive(Component, Serialize, Deserialize)]
 pub struct Buffer(pub Solution);
@@ -804,6 +813,7 @@ type MachineSockets<'w, 's> = Query<
         Option<&'static ContainerSlotB>,
         Option<&'static ContainerSlotC>,
         &'static Transform,
+        Has<DonationSealed>,
     ),
 >;
 
@@ -835,6 +845,8 @@ fn handle_machine_interact(
     ),
 ) {
     let mut reserved_slots = HashSet::new();
+    // Stores are deferred, so two this frame would both see the same free room.
+    let mut stored_now: std::collections::HashMap<Entity, usize> = default();
     for request in requests.read() {
         // The sender's identity comes from the connection, never from the
         // message. A client that could name its own player entity could act as
@@ -852,7 +864,8 @@ fn handle_machine_interact(
         {
             continue;
         }
-        let Ok((mut machine, slot, slot_b, slot_c, transform)) = machines.get_mut(request.target)
+        let Ok((mut machine, slot, slot_b, slot_c, transform, sealed)) =
+            machines.get_mut(request.target)
         else {
             continue;
         };
@@ -862,15 +875,30 @@ fn handle_machine_interact(
         // A locker takes whatever is in hand and asks nothing about it. That
         // is deliberately unlike the two branches below, which both key off
         // *what* the player is carrying: storage is the one thing in the lab
-        // that should keep working for items that do not exist yet.
-        if machine.kind == MachineKind::Locker {
-            if let Some(item) = carrying {
+        // that should keep working for items that do not exist yet. The
+        // Medical donation box is a small locker for glassware that shuts
+        // once its contents are sent.
+        let capacity = match machine.kind {
+            MachineKind::Locker => Some(LOCKER_CAPACITY),
+            MachineKind::MedicalSupplyIntake if !sealed => Some(DONATION_BOX_CAPACITY),
+            _ => None,
+        };
+        if let Some(capacity) = capacity {
+            if let Some(item) = carrying.filter(|item| {
+                machine.kind == MachineKind::Locker
+                    || carried
+                        .get(*item)
+                        .is_ok_and(|(_, vessel, _)| vessel.is_some())
+            }) {
+                let pending = stored_now.entry(request.target).or_default();
                 let room = stored
                     .iter()
                     .filter(|(_, shut_in)| shut_in.0 == request.target)
                     .count()
-                    < LOCKER_CAPACITY;
+                    + *pending
+                    < capacity;
                 if room {
+                    *pending += 1;
                     commands
                         .entity(item)
                         .remove::<HeldBy>()
@@ -2896,7 +2924,7 @@ fn handle_take(
         let Some(player) = authorized_machine_actor(
             request.client_id,
             Some(machine),
-            &[MachineKind::Locker],
+            &[MachineKind::Locker, MachineKind::MedicalSupplyIntake],
             &chemists,
             &bodies,
             &bloodstreams,
@@ -5737,6 +5765,64 @@ pub(crate) mod tests {
             InteractionMode::UsingMachine(locker),
             "the panel is what tells the player the locker is full"
         );
+    }
+
+    #[test]
+    fn the_donation_box_takes_four_bottles_and_nothing_once_sent() {
+        let mut app = test_app();
+        let (client, chemist) = chemist(&mut app);
+        let intake = app
+            .world_mut()
+            .spawn((
+                Machine::new(MachineKind::MedicalSupplyIntake),
+                Transform::default(),
+                Solid {
+                    half_extents: Vec3::splat(0.5),
+                },
+            ))
+            .id();
+        let hold = |app: &mut App, item: Option<Container>| {
+            let held = app.world_mut().spawn(HeldBy(chemist)).id();
+            if let Some(container) = item {
+                app.world_mut().entity_mut(held).insert(container);
+            }
+            held
+        };
+
+        // A wrench is not medicine.
+        let tool = hold(&mut app, None);
+        press_e(&mut app, client, intake);
+        assert!(app.world().get::<Stored>(tool).is_none());
+        app.world_mut().entity_mut(tool).despawn();
+
+        for _ in 0..DONATION_BOX_CAPACITY {
+            let bottle = hold(&mut app, Some(Container::new(ContainerKind::Bottle)));
+            press_e(&mut app, client, intake);
+            assert_eq!(app.world().get::<Stored>(bottle).map(|s| s.0), Some(intake));
+        }
+        let fifth = hold(&mut app, Some(Container::new(ContainerKind::Bottle)));
+        press_e(&mut app, client, intake);
+        assert!(
+            app.world().get::<Stored>(fifth).is_none(),
+            "a fifth bottle does not fit"
+        );
+
+        // Sent and not yet collected: even an empty box takes nothing.
+        let loaded: Vec<Entity> = app
+            .world_mut()
+            .query::<(Entity, &Stored)>()
+            .iter(app.world())
+            .map(|(item, _)| item)
+            .collect();
+        for item in loaded {
+            app.world_mut().entity_mut(item).despawn();
+        }
+        app.world_mut()
+            .entity_mut(intake)
+            .insert(DonationSealed(vec!["Kelotane".into()]));
+        press_e(&mut app, client, intake);
+        assert!(app.world().get::<Stored>(fifth).is_none());
+        assert_eq!(app.world().get::<HeldBy>(fifth).map(|h| h.0), Some(chemist));
     }
 
     #[test]

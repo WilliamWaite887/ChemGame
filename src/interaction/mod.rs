@@ -422,7 +422,8 @@ pub(crate) fn panel_input(
                     panel_open = !mode.is_roaming();
                     continue;
                 }
-                InteractionMode::ReadingBook(Some(machine)) => {
+                InteractionMode::ReadingBook(Some(machine))
+                | InteractionMode::OrderConversation(_, _, Some(machine)) => {
                     *mode = InteractionMode::UsingMachine(machine);
                     panel_open = true;
                     continue;
@@ -513,7 +514,11 @@ pub enum InteractionMode {
         item: Entity,
         machine: Option<Entity>,
     },
-    OrderConversation(Entity, u64),
+    /// Hearing a visitor's request: who, which request, and the delivery
+    /// window it was heard through, if any. A window's claim is held for the
+    /// whole conversation and the chemist goes back to its panel afterwards,
+    /// like the book and inspection opened over a machine.
+    OrderConversation(Entity, u64, Option<Entity>),
     SecurityConversation,
     /// At a JOYEUSE terminal or the command core. See `rogue_ai`.
     AiConsole,
@@ -590,6 +595,17 @@ impl InteractionMode {
         }
     }
 
+    /// Where a finished conversation leaves the chemist: back at the window
+    /// it was heard through, or on the floor.
+    pub fn after_conversation(self) -> InteractionMode {
+        match self {
+            InteractionMode::OrderConversation(_, _, Some(window)) => {
+                InteractionMode::UsingMachine(window)
+            }
+            _ => InteractionMode::Roaming,
+        }
+    }
+
     /// The machine this chemist is holding, whether they are working it or
     /// reading over the top of it.
     ///
@@ -603,11 +619,11 @@ impl InteractionMode {
             InteractionMode::ReadingBook(machine) => machine,
             InteractionMode::Inspecting { machine, .. } => machine,
             InteractionMode::Social { machine, .. } => machine,
+            InteractionMode::OrderConversation(_, _, window) => window,
             // A container, not a machine, and nothing to release.
             InteractionMode::Roaming
             | InteractionMode::Labelling(_)
             | InteractionMode::SecurityConversation
-            | InteractionMode::OrderConversation(..)
             | InteractionMode::AiConsole => None,
         }
     }

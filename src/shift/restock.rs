@@ -23,11 +23,11 @@ use crate::radio::{channel_for, RadioEntry, RadioLog};
 use crate::shift::{crate_contents, restock_order};
 use crate::AppState;
 
-/// Gap between pieces laid out on the counter.
-const ITEM_SPACING: f32 = 0.24;
+/// Gap between pieces laid out on the counter: a large beaker is 0.14 m across.
+const ITEM_SPACING: f32 = 0.15;
 /// Kept clear of the sample-vial drop at x = `COUNTER_SPOT.x`, so a crate never
-/// lands inside a vial, and inside the half of the counter west of it.
-const CRATE_X_OFFSET: f32 = -0.9;
+/// lands inside a vial, and inside the half of the hatch's sill west of it.
+const CRATE_X_OFFSET: f32 = -0.63;
 
 /// How often the lab's glassware deficit is rechecked.
 ///
@@ -577,11 +577,12 @@ mod tests {
             nearest < -0.15,
             "the crate reaches to {nearest} of the vial drop"
         );
-        // And it stays on the hatch's 3.4 m counter: past the end is wall.
+        // And it stays on the hatch's sill: past the jamb is frame and wall.
         let farthest = CRATE_X_OFFSET - span * 0.5;
+        let (large_radius, _) = crate::containers::ContainerKind::LargeBeaker.dimensions();
         assert!(
-            farthest >= -1.7,
-            "the crate runs off the counter at {farthest} from the drop"
+            farthest - large_radius >= -crate::lab::HATCH_SILL_HALF,
+            "the crate runs off the sill at {farthest} from the drop"
         );
     }
 }

@@ -168,7 +168,7 @@ type Script = threat::Authored<SecurityScript>;
 /// happened, before they arrived.
 #[derive(Component)]
 struct RaidOfficer {
-    /// Seconds left standing at the counter before the sweep fires, once
+    /// Seconds left standing inside the lab before the sweep fires, once
     /// they arrive — a beat of "something is happening" before it does.
     dwell: f32,
     target: Option<Entity>,
@@ -236,6 +236,10 @@ fn schedule_raid(
     mut radio: ResMut<RadioLog>,
     officers: Query<(), With<RaidOfficer>>,
     mut supplies: Option<ResMut<crate::utility_ai::DepartmentSupplies>>,
+    (stations, nav): (
+        Option<Res<crate::lab::DeliveryStations>>,
+        Option<Res<crate::nav::NavGraph>>,
+    ),
 ) {
     let Some(script) = script else {
         return;
@@ -274,6 +278,19 @@ fn schedule_raid(
                 color: [0.80, 0.18, 0.18],
             };
             let officer = spawn_crew_member(&mut commands, &officer_def, 0.0);
+            // Into the lab itself, not the public counter: the lobby only
+            // meets the lab at the hatch, so the officer comes in through the
+            // staff entrance in Medical (`nav::STAFF_ONLY_BRIDGES` prices the
+            // maintenance back door out) and stands on the chemist's side.
+            if let Some(stations) = stations.as_deref() {
+                let inside = stations
+                    .station(crate::lab::DeliveryLane::Public)
+                    .staff_position();
+                commands.entity(officer).insert(CrewRoute::to(
+                    nav.as_deref()
+                        .map_or(inside, |nav| nav.standable_goal(inside)),
+                ));
+            }
             commands.entity(officer).insert(RaidOfficer {
                 dwell: script.dwell_seconds,
                 target: None,

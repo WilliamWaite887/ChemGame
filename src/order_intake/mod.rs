@@ -618,6 +618,7 @@ pub(crate) struct ConversationAccess<'w, 's> {
         Without<Chemist>,
     >,
     solids: Query<'w, 's, (&'static Transform, &'static crate::lab::Solid)>,
+    windows: Query<'w, 's, (&'static crate::machines::Machine, &'static Transform)>,
 }
 impl ConversationAccess<'_, '_> {
     pub(crate) fn player(&self, client: ClientId, target: Entity) -> Option<Entity> {
@@ -628,24 +629,45 @@ impl ConversationAccess<'_, '_> {
             || blood.0.incapacitated()
             || target_body.is_some_and(|b| b.0.collapsed)
             || target_blood.is_some_and(|b| b.0.incapacitated())
-            || !crate::interaction::authority_target_in_reach(
+        {
+            return None;
+        }
+        // Through the glass: the chemist is working the delivery window this
+        // visitor is standing at, so reach and line of sight do not apply.
+        let through_window = self.windows.iter().any(|(machine, window)| {
+            machine.kind == crate::machines::MachineKind::DeliveryWindow
+                && machine.in_use_by == Some(entity)
+                && at_window_front(window, target.translation)
+        });
+        if !through_window
+            && (!crate::interaction::authority_target_in_reach(
                 at.translation,
                 target.translation,
                 crate::interaction::REACH,
-            )
-            || self.solids.iter().any(|(t, s)| {
+            ) || self.solids.iter().any(|(t, s)| {
                 crate::interaction::authority_segment_blocked(
                     at.translation + Vec3::Y * 0.65,
                     target.translation + Vec3::Y * 0.65,
                     t.translation,
                     s.half_extents,
                 )
-            })
+            }))
         {
             return None;
         }
         Some(entity)
     }
+}
+
+/// How far from a delivery window's public front someone can stand and still
+/// be served through it: both greeting spots, a metre apart.
+const WINDOW_FRONT_RADIUS: f32 = 2.0;
+
+/// Whether someone at `visitor` is standing at the public front of the delivery
+/// window rooted at `window`, a metre out along its local `-Z`.
+pub(crate) fn at_window_front(window: &Transform, visitor: Vec3) -> bool {
+    let front = window.translation - window.rotation * Vec3::Z;
+    front.xz().distance(visitor.xz()) <= WINDOW_FRONT_RADIUS
 }
 
 pub(crate) fn open_conversations(

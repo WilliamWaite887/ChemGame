@@ -100,9 +100,10 @@ pub use jobs::{
 };
 #[cfg(test)]
 pub(crate) use medical::grounded_treatments;
+pub(crate) use medical::needs_treatment;
 pub(crate) use medical::CONFIDENT_ENOUGH_TO_FILE;
 pub use medical::{
-    Discharged, MedicalCase, MedicalCaseId, MedicalCaseLedger, MedicalCaseStatus,
+    BroughtInCustody, Discharged, MedicalCase, MedicalCaseId, MedicalCaseLedger, MedicalCaseStatus,
     ReturnedOnDischarge,
 };
 pub use perception::{
@@ -411,13 +412,14 @@ pub struct UtilityControlBundle {
 
 impl UtilityControlBundle {
     pub fn new(agent: UtilityAgent) -> Self {
+        let needs = NpcNeeds::staggered(NeedsTuning::authored().starting, agent.seed);
         Self {
             agent,
             control: ControlOwner::UtilityAction,
             locomotion: LocomotionOwner::None,
             activity: NpcActivity::Idle,
             posture: NpcPosture::Standing,
-            needs: NpcNeeds::default(),
+            needs,
             memory: perception::NpcMemory::default(),
         }
     }
@@ -497,6 +499,25 @@ impl NpcNeeds {
             hunger: starting.hunger,
             fatigue: starting.fatigue,
             social: starting.social,
+        }
+    }
+
+    /// One resident's opening values: the authored ones, each moved up to
+    /// `starting.spread` either way by the resident's seed, so the same
+    /// person opens the same way every shift.
+    ///
+    /// Everyone opening level was a live problem. All residents climb at the
+    /// same rates, so they all crossed each threshold in the same second and
+    /// the whole station queued for a meal, then a chat, then a rest, at once.
+    pub fn staggered(starting: StartingNeeds, seed: u64) -> Self {
+        let offset = |salt: u64| {
+            let unit = (mix64(seed ^ salt) >> 40) as f32 / (1u64 << 24) as f32;
+            starting.spread * (2.0 * unit - 1.0)
+        };
+        Self {
+            hunger: (starting.hunger + offset(1)).clamp(0.0, 1.0),
+            fatigue: (starting.fatigue + offset(2)).clamp(0.0, 1.0),
+            social: (starting.social + offset(3)).clamp(0.0, 1.0),
         }
     }
 
@@ -689,6 +710,16 @@ fn legal_handoff(from: ControlOwner, to: ControlOwner) -> bool {
         return false;
     }
     if to == ControlOwner::Incapacitated {
+        return true;
+    }
+    // Security lends a prisoner to Medical and takes him back directly, never
+    // through the utility AI, whose free decision would let him walk away.
+    // Only `medical::BroughtInCustody` takes these.
+    if matches!(
+        (from, to),
+        (ControlOwner::ScriptedErrand, ControlOwner::MedicalTransport)
+            | (ControlOwner::MedicalTransport, ControlOwner::ScriptedErrand)
+    ) {
         return true;
     }
     match from {
@@ -3751,6 +3782,58 @@ mod tests {
 
     fn normalized(value: f32) -> Normalized {
         Normalized::new(value).unwrap()
+    }
+
+    /// The authored crew, built through the real migration path, must not
+    /// open level. Everyone climbs at the same rates, so identical openings put
+    /// the whole station on the same break in the same second: a 2026-10-28
+    /// run queued all thirty for four meal seats at 300 s. Nobody may open
+    /// already past a threshold either.
+    #[test]
+    fn the_authored_crew_opens_staggered_and_below_every_threshold() {
+        let tuning = NeedsTuning::authored();
+        let mut first_meal = Vec::new();
+        for domain in JobDomain::ALL {
+            let roster = roster_of(domain);
+            for name in roster.core.iter().chain(roster.support) {
+                let (control, _) = department::control_for_resident(name, None, None, roster)
+                    .expect("an authored resident migrates");
+                let needs = control.needs;
+                assert!(
+                    needs.hunger < tuning.thresholds.hungry_enough_to_eat,
+                    "{name}"
+                );
+                assert!(
+                    needs.fatigue < tuning.thresholds.tired_enough_to_rest,
+                    "{name}"
+                );
+                assert!(
+                    needs.social < tuning.thresholds.lonely_enough_to_talk,
+                    "{name}"
+                );
+                first_meal.push(
+                    (tuning.thresholds.hungry_enough_to_eat - needs.hunger)
+                        / tuning.rates.hunger_per_second,
+                );
+            }
+        }
+        let earliest = first_meal.iter().copied().fold(f32::INFINITY, f32::min);
+        let latest = first_meal.iter().copied().fold(0.0, f32::max);
+        assert!(
+            latest - earliest > 180.0,
+            "first meals span only {:.0} s",
+            latest - earliest
+        );
+
+        // The control: without a spread the same crew opens level.
+        let level = StartingNeeds {
+            spread: 0.0,
+            ..tuning.starting
+        };
+        assert_eq!(
+            NpcNeeds::staggered(level, stable_text_key("Loader Bell")),
+            NpcNeeds::from_starting(level)
+        );
     }
 
     fn candidate(

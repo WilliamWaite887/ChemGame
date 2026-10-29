@@ -555,6 +555,7 @@ fn advance(
 #[derive(SystemParam)]
 struct ReconcileWorld<'w, 's> {
     posts: Res<'w, crate::crew::CrewPosts>,
+    spy: Option<Res<'w, crate::spy::SpyState>>,
     lockers: Query<'w, 's, (Entity, &'static Transform), With<CaseLocker>>,
     custody: Query<'w, 's, (Entity, &'static CaseCustody, Option<&'static Stored>)>,
     officers: Query<'w, 's, (Entity, &'static mut CrewRoute), With<CaseOfficer>>,
@@ -591,7 +592,21 @@ fn reconcile(
     let case = state.active.as_ref();
     let custody_phase =
         case.is_some_and(|case| matches!(case.stage, Stage::Custody | Stage::Released));
-    let trace_ready = state.traces.iter().any(|t| t.delivered);
+    // A delivered trace holds Bex at her post to take each new report, but only
+    // while its operation is still running. `delivered` never clears, so
+    // counting every delivered trace kept her as warden, out of the utility AI,
+    // for the rest of the session: a 2026-10-28 run lost her at 143 s, thirty
+    // seconds after the spy she was investigating had been cuffed.
+    let live = |trace: &evidence::TraceCase| {
+        world
+            .spy
+            .as_deref()
+            .and_then(|spy| spy.0.as_ref())
+            .is_some_and(|op| {
+                op.campaign == trace.campaign && op.phase != crate::spy::SpyPhase::Resolved
+            })
+    };
+    let trace_ready = state.traces.iter().any(|t| t.delivered && live(t));
     if (case.is_some() || trace_ready) && world.wardens.is_empty() {
         if let Some((entity, ..)) = world.available.iter().find(|(_, member, body, blood)| {
             member.name == BEX && !body.0.collapsed && !blood.0.incapacitated()

@@ -1154,6 +1154,18 @@ mod tests {
             UtilityBucket::Important,
             "an interview outranks routine Security work"
         );
+        // Qualified is not enough. A live officer carries an `NpcMemory` and is
+        // perception-gated; this officer has none, so it never is. That is how
+        // this test passed while every real officer refused the interview as
+        // `Unaware` for a whole session. Ask as an officer who saw nothing.
+        assert!(
+            super::super::perception::may_respond_to(
+                Some(&super::super::perception::NpcMemory::default()),
+                claimable[0].subject,
+                0.0,
+            ),
+            "an officer who witnessed nothing must still be able to take the case's interview"
+        );
     }
 
     #[test]

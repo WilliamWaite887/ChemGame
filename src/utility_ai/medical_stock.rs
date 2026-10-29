@@ -79,9 +79,11 @@ pub(crate) fn route(need: Need) -> Route {
 
 pub(crate) fn seed_starter_stock(intakes: &mut AidIntakes, db: &ChemDb) {
     // Called only on the no-progress-file path, never on restore or reset.
+    // One dose a class: a fresh career opens with Medical's shelf low, so
+    // stocking it is the first job before the first shift.
     for (_, _, _, key) in CLASSES {
         let mut contents = Solution::unbounded();
-        let _ = contents.add(db.reagent(key), Units::whole(10));
+        let _ = contents.add(db.reagent(key), DOSE);
         let Ok(id) = intakes.offer(
             JobDomain::Medical,
             AidProvenance {
@@ -161,7 +163,7 @@ fn update_incoming(
             }
         }
     }
-    if let Some(batch) = intakes.in_intake(JobDomain::Medical).filter(|batch| {
+    for batch in intakes.on_counter(JobDomain::Medical).filter(|batch| {
         matches!(
             batch.state,
             AidState::AwaitingAssessment | AidState::Accepted
@@ -413,9 +415,12 @@ mod tests {
         seed_starter_stock(&mut stock, &db);
         let readings = super::super::medical::shelf_readiness(&stock, &db);
         assert_eq!(readings.len(), 5);
-        assert!(readings
-            .iter()
-            .all(|reading| reading.doses == 2 && reading.remaining == Units::whole(10)));
+        assert!(
+            readings
+                .iter()
+                .all(|reading| reading.doses == 1 && reading.level == StockLevel::Low),
+            "a fresh career opens with every class one casualty from empty"
+        );
         let kelotane = stock
             .shelf(JobDomain::Medical)
             .find(|batch| batch.provenance.claimed_label.as_deref() == Some("Kelotane"))
@@ -435,10 +440,11 @@ mod tests {
             &ron::from_str::<Vec<super::super::AidRecord>>(&saved).unwrap(),
             Entity::PLACEHOLDER,
         );
+        // The used-up Kelotane bottle is finished, so it is not saved.
         let readings = super::super::medical::shelf_readiness(&restored, &db);
-        assert_eq!(restored.shelf(JobDomain::Medical).count(), 5);
-        assert_eq!(readings[0].remaining, DOSE);
-        assert_eq!(readings[0].doses, 1);
+        assert_eq!(restored.shelf(JobDomain::Medical).count(), 4);
+        assert_eq!(readings[0].injury, "Burns");
+        assert_eq!(readings[0].level, StockLevel::Out);
     }
 
     #[test]
@@ -519,6 +525,8 @@ mod tests {
         let mut app = App::new();
         let db = db();
         let mut stock = AidIntakes::default();
+        // Two doses a class: a stocked shelf, which asks for nothing.
+        seed_starter_stock(&mut stock, &db);
         seed_starter_stock(&mut stock, &db);
         app.insert_resource(db)
             .insert_resource(stock)

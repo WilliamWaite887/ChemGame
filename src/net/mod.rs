@@ -925,6 +925,8 @@ fn register_replication(app: &mut App) {
         // guest's copy is what hides a stored beaker and what fills the panel
         // when they open the locker themselves.
         .replicate::<Stored>()
+        // The Medical donation box's lock, which both ends' panels draw.
+        .replicate::<crate::machines::DonationSealed>()
         .replicate::<Machine>()
         .replicate::<Buffer>()
         // Carries the Mixing Chamber's otherwise non-derivable preparation

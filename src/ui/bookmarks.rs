@@ -857,7 +857,7 @@ mod tests {
         for mode in [
             InteractionMode::Labelling(machine),
             InteractionMode::SecurityConversation,
-            InteractionMode::OrderConversation(machine, 1),
+            InteractionMode::OrderConversation(machine, 1, None),
             InteractionMode::Inspecting {
                 item: machine,
                 machine: None,

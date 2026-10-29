@@ -543,6 +543,7 @@ pub(super) fn open_cases_from_incidents(
             Option<&MedicalTransportTask>,
             Option<&CarryingFulfillment>,
             Option<&Transform>,
+            Has<BroughtInCustody>,
         ),
         With<UtilityAgent>,
     >,
@@ -589,6 +590,7 @@ pub(super) fn open_cases_from_incidents(
             transport,
             carrying,
             transform,
+            in_custody,
         )) = patients.get_mut(incident.subject)
         else {
             continue;
@@ -616,6 +618,18 @@ pub(super) fn open_cases_from_incidents(
                 result.is_ok()
             }
             ControlOwner::MedicalTransport => true,
+            // Brought in by his guard. See `BroughtInCustody`.
+            ControlOwner::ScriptedErrand if in_custody => {
+                let result = try_handoff(
+                    &mut owner,
+                    ControlOwner::ScriptedErrand,
+                    ControlOwner::MedicalTransport,
+                );
+                if result.is_ok() {
+                    *locomotion = LocomotionOwner::None;
+                }
+                result.is_ok()
+            }
             _ => false,
         };
         if !accepted {
@@ -1202,6 +1216,24 @@ pub struct ReturnedOnDischarge;
 #[derive(Component)]
 pub struct Discharged;
 
+/// A prisoner Security has walked in for treatment, still in custody.
+///
+/// Medical takes him from his escort's scripted walk, which it refuses for any
+/// other scripted walker, and on discharge hands him back to custody rather
+/// than to the utility AI. A free decision would let him walk off. Without
+/// this, a cuffed operative hurt in his arrest was refused every frame for the
+/// rest of the session, and his open injury stopped every further accident in
+/// the department he had posed as working for.
+#[derive(Component)]
+pub struct BroughtInCustody;
+
+/// Whether `patient` has an open injury Medical would treat.
+pub(crate) fn needs_treatment(incidents: &IncidentLedger, patient: Entity) -> bool {
+    incidents
+        .active_for(patient)
+        .any(|incident| medical_incident(incident.kind))
+}
+
 /// Hands a treated patient back: to the utility AI, or to whichever system
 /// lent them to Medical.
 #[allow(clippy::too_many_arguments)]
@@ -1210,6 +1242,7 @@ fn discharge(
     entity: Entity,
     member: Option<&CrewMember>,
     returned: bool,
+    in_custody: bool,
     owner: &mut ControlOwner,
     locomotion: &mut LocomotionOwner,
     activity: &mut NpcActivity,
@@ -1225,6 +1258,24 @@ fn discharge(
             .entity(entity)
             .remove::<(UtilityControlBundle, ReturnedOnDischarge)>()
             .insert(Discharged);
+        return;
+    }
+    // Back to custody, standing by the bed until his guard walks him on.
+    if in_custody
+        && try_handoff(
+            owner,
+            ControlOwner::MedicalTransport,
+            ControlOwner::ScriptedErrand,
+        )
+        .is_ok()
+    {
+        *locomotion = LocomotionOwner::CrewRoute;
+        *activity = NpcActivity::Idle;
+        *posture = NpcPosture::Standing;
+        commands
+            .entity(entity)
+            .remove::<BroughtInCustody>()
+            .insert(CrewRoute::standing());
         return;
     }
     if *owner == ControlOwner::MedicalTransport {
@@ -2314,6 +2365,7 @@ fn recover_linked_treatments(
         &mut NpcActivity,
         &mut NpcPosture,
         Has<ReturnedOnDischarge>,
+        Has<BroughtInCustody>,
     )>,
 ) {
     for (
@@ -2328,6 +2380,7 @@ fn recover_linked_treatments(
         mut activity,
         mut posture,
         returned,
+        in_custody,
     ) in &mut patients
     {
         let Some(snapshot) = cases.get(patient.case).cloned() else {
@@ -2393,6 +2446,7 @@ fn recover_linked_treatments(
             entity,
             member,
             returned,
+            in_custody,
             &mut owner,
             &mut locomotion,
             &mut activity,
@@ -3561,6 +3615,58 @@ mod tests {
         );
     }
 
+    /// A prisoner his guard has brought in is taken from that scripted walk;
+    /// any other scripted walker is still left alone. The control matters: a
+    /// cuffed operative was refused under exactly this owner for a whole
+    /// live session.
+    #[test]
+    fn medical_takes_a_prisoner_from_his_guard_and_no_other_scripted_walker() {
+        for brought in [true, false] {
+            let mut app = App::new();
+            app.init_resource::<IncidentLedger>()
+                .init_resource::<MedicalCaseLedger>()
+                .init_resource::<ReservationBook>()
+                .add_message::<crate::utility_ai::Stimulus>()
+                .add_systems(Update, (open_cases_from_incidents, ApplyDeferred).chain());
+            let mut control = UtilityControlBundle::new(UtilityAgent::new(46, 0));
+            control.control = ControlOwner::ScriptedErrand;
+            control.locomotion = LocomotionOwner::CrewRoute;
+            let patient = app.world_mut().spawn((control, CrewRoute::standing())).id();
+            if brought {
+                app.world_mut().entity_mut(patient).insert(BroughtInCustody);
+            }
+            app.world_mut()
+                .resource_mut::<IncidentLedger>()
+                .create(
+                    IncidentKind::BruteInjury,
+                    JobDomain::Engineering,
+                    patient,
+                    None,
+                    Vec3::ZERO,
+                    Normalized::new(0.15).unwrap(),
+                    0.0,
+                )
+                .unwrap();
+
+            app.update();
+
+            let world = app.world();
+            assert_eq!(
+                world.get::<MedicalPatient>(patient).is_some(),
+                brought,
+                "brought in: {brought}"
+            );
+            assert_eq!(
+                world.get::<ControlOwner>(patient),
+                Some(if brought {
+                    &ControlOwner::MedicalTransport
+                } else {
+                    &ControlOwner::ScriptedErrand
+                })
+            );
+        }
+    }
+
     /// A hunter that goes down keeps its `Pursuit` through incapacity so it can
     /// resume. Admission is where that hunt ends: a Medical patient carrying
     /// one trips `invariants`' "Medical-owned actor carries unrelated action
@@ -4155,6 +4261,51 @@ mod tests {
             "no resident's route"
         );
         assert!(world.get::<Interactable>(patient).is_none());
+    }
+
+    /// A prisoner goes back to custody's scripted control, standing, keeping
+    /// his resident components, and never via the utility AI, whose free
+    /// decision would let him walk off.
+    #[test]
+    fn a_treated_prisoner_goes_back_to_custody_not_to_the_utility_ai() {
+        let (mut app, patient, requester, source, _) = treatment_outcome_app(1);
+        app.world_mut().entity_mut(patient).insert(BroughtInCustody);
+        app.world_mut().write_message(FulfillmentApplied {
+            carrier: requester,
+            beneficiary: patient,
+            source: Some(source),
+            container: Entity::from_bits(503),
+            result: FulfillmentApplicationResult::Applied,
+            helpful: true,
+            harmful: false,
+            illicit: false,
+            overdose: false,
+        });
+        app.update();
+        app.world_mut()
+            .get_mut::<Body>(patient)
+            .unwrap()
+            .0
+            .damage
+            .burn = Units::whole(29);
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(0.1));
+        app.update();
+
+        let world = app.world();
+        assert!(world.get::<MedicalPatient>(patient).is_none());
+        assert!(world.get::<BroughtInCustody>(patient).is_none());
+        assert_eq!(
+            world.get::<ControlOwner>(patient),
+            Some(&ControlOwner::ScriptedErrand)
+        );
+        assert_eq!(
+            world.get::<LocomotionOwner>(patient),
+            Some(&LocomotionOwner::CrewRoute),
+            "a scripted errand must own a route"
+        );
+        assert!(world.get::<CrewRoute>(patient).is_some());
     }
 
     #[test]

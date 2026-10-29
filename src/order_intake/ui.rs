@@ -39,13 +39,24 @@ fn opened(
     mut messages: MessageReader<OrderConversationOpened>,
     mut view: ResMut<ConversationView>,
     mut modes: Query<&mut InteractionMode, With<LocalPlayer>>,
+    machines: Query<&crate::machines::Machine>,
 ) {
     for message in messages.read() {
         for mut mode in &mut modes {
-            if mode.is_roaming() {
-                *mode = InteractionMode::OrderConversation(message.target, message.id);
-                view.0 = Some(message.clone());
-            }
+            // Heard face to face, or through the delivery window being worked.
+            let window = match *mode {
+                InteractionMode::UsingMachine(machine)
+                    if machines
+                        .get(machine)
+                        .is_ok_and(|m| m.kind == crate::machines::MachineKind::DeliveryWindow) =>
+                {
+                    Some(machine)
+                }
+                _ if mode.is_roaming() => None,
+                _ => continue,
+            };
+            *mode = InteractionMode::OrderConversation(message.target, message.id, window);
+            view.0 = Some(message.clone());
         }
     }
 }
@@ -63,25 +74,23 @@ fn buttons(
         }
         for mut mode in &mut modes {
             match action {
-                Action::Accept(target, id)
-                    if *mode == InteractionMode::OrderConversation(*target, *id) =>
+                Action::Accept(target, id) if matches!(*mode, InteractionMode::OrderConversation(t, i, _) if t == *target && i == *id) =>
                 {
                     accepts.write(AcceptOrder {
                         target: *target,
                         id: *id,
                     });
-                    *mode = InteractionMode::Roaming;
+                    *mode = mode.after_conversation();
                 }
-                Action::Reject(target, id)
-                    if *mode == InteractionMode::OrderConversation(*target, *id) =>
+                Action::Reject(target, id) if matches!(*mode, InteractionMode::OrderConversation(t, i, _) if t == *target && i == *id) =>
                 {
                     rejects.write(RejectOrder {
                         target: *target,
                         id: *id,
                     });
-                    *mode = InteractionMode::Roaming;
+                    *mode = mode.after_conversation();
                 }
-                Action::Close => *mode = InteractionMode::Roaming,
+                Action::Close => *mode = mode.after_conversation(),
                 _ => {}
             }
         }
@@ -124,12 +133,12 @@ fn draw(
     let Some(mut mode) = modes.iter_mut().next() else {
         return;
     };
-    if let InteractionMode::OrderConversation(target, id) = *mode {
+    if let InteractionMode::OrderConversation(target, id, _) = *mode {
         if !pending.get(target).is_ok_and(|p| p.id == id && p.arrived) {
-            *mode = InteractionMode::Roaming;
+            *mode = mode.after_conversation();
         }
     }
-    let InteractionMode::OrderConversation(target, id) = *mode else {
+    let InteractionMode::OrderConversation(target, id, _) = *mode else {
         if signature.0.take().is_some() {
             for panel in &panels {
                 commands.entity(panel).despawn();

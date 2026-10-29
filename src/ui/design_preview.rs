@@ -172,10 +172,14 @@ fn medical_intake_fixture(world: &mut World, player: Entity, case: &str) {
         InteractionMode::UsingMachine(intake),
         crate::containers::ActiveHand(Hand::Right),
     ));
-    if !matches!(
-        case,
-        "medical-intake-empty" | "medical-intake-assessment" | "medical-intake-stored"
-    ) {
+    // A full box is the layout's worst case; the unlabelled case shows one
+    // bottle with a problem; the busy case is a box that was sent.
+    let loaded = match case {
+        "medical-intake" => crate::machines::DONATION_BOX_CAPACITY,
+        "medical-intake-unlabelled" => 1,
+        _ => 0,
+    };
+    for _ in 0..loaded {
         let mut medicine = Container::new(ContainerKind::Bottle);
         assert_eq!(
             medicine.solution.add(
@@ -185,20 +189,27 @@ fn medical_intake_fixture(world: &mut World, player: Entity, case: &str) {
             Units::ZERO
         );
         let item = world
-            .spawn((
-                Fixture,
-                medicine,
-                InventorySlot {
-                    owner: player,
-                    slot: CarrySlot::Hand(Hand::Right),
-                },
-            ))
+            .spawn((Fixture, medicine, crate::containers::Stored(intake)))
             .id();
         if case != "medical-intake-unlabelled" {
             world.entity_mut(item).insert(crate::labels::Label(
                 "Kelotane / burn medicine for Medical".into(),
             ));
         }
+    }
+    // A donation awaiting assessment is a sent box.
+    let sent = match case {
+        "medical-intake-assessment" => 1,
+        "medical-intake-busy" => crate::machines::DONATION_BOX_CAPACITY,
+        _ => 0,
+    };
+    if sent > 0 {
+        world
+            .entity_mut(intake)
+            .insert(crate::machines::DonationSealed(vec![
+                "Kelotane / burn medicine for Medical".into();
+                sent
+            ]));
     }
     let stored = state == Some(AidState::Stored);
     world.spawn((
@@ -208,10 +219,7 @@ fn medical_intake_fixture(world: &mut World, player: Entity, case: &str) {
             department: Department::Medical,
             state,
             claimed_label: state.map(|_| "Kelotane / burn medicine for Medical".into()),
-            notice: (case == "medical-intake-busy").then(|| {
-                "Staff are assessing the previous batch. Keep your medicine and try again soon."
-                    .into()
-            }),
+            notice: None,
             stock: [
                 (
                     "Burns",
@@ -390,6 +398,52 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                         .insert(Container::new(ContainerKind::Beaker));
                 }
             }
+        }
+        "delivery-window" => {
+            let window = world
+                .spawn((
+                    Fixture,
+                    Machine::new(MachineKind::DeliveryWindow),
+                    Transform::default(),
+                ))
+                .id();
+            world
+                .entity_mut(player)
+                .insert(InteractionMode::UsingMachine(window));
+            let db = world.resource::<ChemDb>();
+            let (kelotane, dylovene) = (db.reagent("kelotane"), db.reagent("dylovene"));
+            let mut labelled = Container::new(ContainerKind::Bottle);
+            assert_eq!(
+                labelled.solution.add(kelotane, Units::whole(20)),
+                Units::ZERO
+            );
+            world.spawn((
+                Fixture,
+                labelled,
+                crate::labels::Label("Kelotane for Okafor".into()),
+                InSlot(window),
+            ));
+            let mut plain = Container::new(ContainerKind::Beaker);
+            assert_eq!(plain.solution.add(dylovene, Units::whole(10)), Units::ZERO);
+            world.spawn((Fixture, plain, crate::containers::InSlotC(window)));
+            // One at the hatch waiting to be heard, one waiting on an order.
+            world.spawn((
+                Fixture,
+                CrewMember {
+                    name: "Engineer Okafor".into(),
+                    role: "Engineering".into(),
+                },
+                crate::order_intake::AwaitingConversation {
+                    id: 3,
+                    arrived: true,
+                },
+                Transform::from_xyz(0.0, 0.93, -1.0),
+            ));
+            let waiting = request(world, "Grower Chen", "Botany", 140.0);
+            world
+                .entity_mut(waiting)
+                .insert(Transform::from_xyz(-1.5, 0.93, -2.5));
+            carried(world, player);
         }
         "reaction-chamber" => {
             let chamber = world
@@ -1180,6 +1234,7 @@ fn render_ui_design_previews() {
         "locker-full",
         "order-hud",
         "order-hud-busy",
+        "delivery-window",
         "reaction-chamber",
         "hotbar",
         "recipe-book",
@@ -1245,6 +1300,7 @@ fn render_ui_design_previews() {
         "medical-intake-assessment",
         "medical-intake-stored",
         "locker-full",
+        "delivery-window",
         "reaction-chamber",
         "recipe-book",
         "recipe-book-fertiliser",
@@ -1278,6 +1334,7 @@ fn render_ui_design_previews() {
             "medical-intake-busy",
             "standing-board",
             "locker-full",
+            "delivery-window",
             "reaction-chamber",
             "recipe-book-fertiliser",
             "recipe-book-fertiliser-late",

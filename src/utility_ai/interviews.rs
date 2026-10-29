@@ -314,11 +314,18 @@ pub(super) fn publish_interview_tickets(
             domain: JobDomain::Security,
             kind: format!("security.interview.{}", incident.0),
             // Walking to the witness, who moves; the interview happens
-            // wherever they are.
+            // wherever they are. The target is also how `record_testimony`
+            // knows whose account this is.
             target: ActionTarget::Entity(witness),
-            // Naming the witness gates this on the investigator having some
-            // reason to talk to them, and marks whose account this is.
-            subject: Some(witness),
+            // Not perception-gated. `subject` gates a ticket on the responder
+            // remembering something *about* that entity, and memories are
+            // about events — a casualty, a meal, a clamp — never about a
+            // witness. Naming the witness here made the interview unclaimable
+            // in live play: every officer refused it as `Unaware` for the
+            // whole session, the incident never closed, and its open-incident
+            // cap stopped every further Security accident. The canvass is an
+            // assignment from the case, not something an officer must witness.
+            subject: None,
             reservation: ReservationKey(format!("security.witness.{:016x}", witness.to_bits())),
             reservation_capacity: 1,
             // Important, not Emergency: an investigation never outranks
@@ -364,7 +371,7 @@ fn record_testimony(
         let Some(incident) = incident_from_interview_ticket(&ticket.kind) else {
             continue;
         };
-        let Some(witness) = ticket.subject else {
+        let ActionTarget::Entity(witness) = ticket.target else {
             continue;
         };
 

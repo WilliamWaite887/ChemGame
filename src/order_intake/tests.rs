@@ -265,6 +265,60 @@ fn a_body_collapsed_before_acceptance_is_withdrawn_from_intake() {
     );
 }
 
+/// The hatch's glass is between a chemist and the visitor, so working the
+/// window they stand at is what lets them be heard. Falsified by dropping the
+/// window route from `ConversationAccess::player`, or by letting any held
+/// window count.
+#[test]
+fn a_request_is_heard_and_accepted_through_the_window_being_worked() {
+    let mut app = app();
+    let player = actor(&mut app, ClientId::Server);
+    app.world_mut()
+        .get_mut::<Transform>(player)
+        .unwrap()
+        .translation
+        .x = 20.0;
+    let npc = visitor(&mut app, 1);
+    // Its public front is a metre out along -Z: where the visitor stands.
+    let window = app
+        .world_mut()
+        .spawn((
+            crate::machines::Machine::new(crate::machines::MachineKind::DeliveryWindow),
+            Transform::from_xyz(1.0, 0.575, 1.0),
+        ))
+        .id();
+    let elsewhere = app
+        .world_mut()
+        .spawn((
+            crate::machines::Machine::new(crate::machines::MachineKind::DeliveryWindow),
+            Transform::from_xyz(30.0, 0.575, 1.0),
+        ))
+        .id();
+
+    talk(&mut app, ClientId::Server, npc, 1);
+    assert!(
+        app.world().get::<HeardRequests>(player).is_none(),
+        "out of reach and not at the window"
+    );
+    app.world_mut()
+        .get_mut::<crate::machines::Machine>(elsewhere)
+        .unwrap()
+        .in_use_by = Some(player);
+    talk(&mut app, ClientId::Server, npc, 1);
+    assert!(
+        app.world().get::<HeardRequests>(player).is_none(),
+        "working some other window"
+    );
+
+    app.world_mut()
+        .get_mut::<crate::machines::Machine>(window)
+        .unwrap()
+        .in_use_by = Some(player);
+    talk(&mut app, ClientId::Server, npc, 1);
+    accept(&mut app, ClientId::Server, npc, 1);
+    assert!(app.world().get::<Order>(npc).is_some());
+}
+
 #[test]
 fn acceptance_requires_hearing_current_request_in_reach_and_clear_sight() {
     let mut app = app();

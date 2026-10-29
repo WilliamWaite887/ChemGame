@@ -35,10 +35,19 @@
     // rather than machines fresh off a rack, but each must sit below its own
     // threshold below — otherwise the station opens with everyone already
     // abandoning their posts, which `validate` refuses.
+    //
+    // `spread` opens each resident up to that far either side of these, fixed
+    // per resident. Everyone level at the same rates means everyone crosses a
+    // threshold in the same second: a 2026-10-28 run had all thirty queue for
+    // four meal seats at 300 s, for a two-person lounge at 540 s, and lie down
+    // together at 840 s. At 0.15, first meals now fall across 120-480 s,
+    // first chats across 270-810 s and first rests across 480-1080 s.
+    // `validate` checks the top of the spread against each threshold.
     starting: (
         hunger: 0.15,
         fatigue: 0.1,
         social: 0.2,
+        spread: 0.15,
     ),
 
     // The pressure at which a resident will consider the matching break. Not a
@@ -87,5 +96,12 @@
         // Every seat taken. Also small: crowded is a reason to go elsewhere,
         // not a reason to stay at a workbench indefinitely.
         crowded_penalty: 0.3,
+        // What a conversation is worth against work, as a multiplier on
+        // loneliness and the room above. Department work sits at 0.30-0.60;
+        // unscaled, a lonely resident's offer opened at 0.68 and climbed past
+        // 0.9, so whoever got a lounge seat dropped the job in their hands.
+        // At 0.6 it opens inside the work band, beats standing at a post, and
+        // still overtakes ordinary work once someone has been lonely a while.
+        conversation_weight: 0.6,
     ),
 )

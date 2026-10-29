@@ -2,62 +2,160 @@
 //! the normal manual, scoring and chemical simulation.
 use super::*;
 
+/// What is in the Medical donation box, as the panel draws it.
+///
 /// Only visible container information belongs here. A plausible label does
 /// not certify the chemistry, and this readout must not identify its contents.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(super) struct DonationHand {
-    hand: Hand,
-    name: Option<String>,
-    vessel: Option<String>,
-    amount: Units,
-    labelled: bool,
-    reacting: bool,
+pub(super) struct DonationBox {
+    loaded: Vec<BoxedBottle>,
+    /// The labels of a sent donation still waiting for a medic.
+    sealed: Option<Vec<String>>,
 }
 
-impl DonationHand {
-    pub(super) fn read(view: &StorageView, containers: &SlotContents) -> Self {
-        let Some(player) = view.local.iter().next() else {
-            return Self::default();
-        };
-        let hand = view.active_hand.get(player).copied().unwrap_or_default().0;
-        let mut held = Self { hand, ..default() };
-        let Some((item, _)) = view
-            .carried
-            .iter()
-            .find(|(_, slot)| slot.owner == player && slot.slot == CarrySlot::Hand(hand))
-        else {
-            return held;
-        };
-        let marked = view
-            .written
-            .get(item)
-            .ok()
-            .filter(|label| !label.0.trim().is_empty());
-        held.labelled = marked.is_some();
-        held.name = Some(describe_item(item, view, containers).name);
-        if let Ok((container, _)) = containers.get(item) {
-            held.vessel = Some(container.kind.label().to_string());
-            held.amount = container.solution.total_volume();
-            held.reacting = chem_sim::is_reacting(&container.solution, &view.db.reactions);
+#[derive(Clone, PartialEq, Eq)]
+struct BoxedBottle {
+    item: StoredItem,
+    amount: Units,
+    /// Why Medical would refuse it. The server judges the same things again.
+    problem: Option<&'static str>,
+}
+
+/// What one of the box's positions shows.
+enum Tile<'a> {
+    Loaded(&'a BoxedBottle),
+    Sent(&'a str),
+    Empty,
+}
+
+impl DonationBox {
+    pub(super) fn read(intake: Entity, view: &StorageView, containers: &SlotContents) -> Self {
+        let loaded = stored_in(intake, &view.stored)
+            .into_iter()
+            .map(|item| {
+                let container = containers.get(item).ok().map(|(container, _)| container);
+                let labelled = view
+                    .written
+                    .get(item)
+                    .is_ok_and(|label| !label.0.trim().is_empty());
+                let amount = container.map_or(Units::ZERO, |c| c.solution.total_volume());
+                let problem = if !amount.is_positive() {
+                    Some("Empty")
+                } else if !labelled {
+                    Some("No label")
+                } else if container
+                    .is_some_and(|c| chem_sim::is_reacting(&c.solution, &view.db.reactions))
+                {
+                    Some("Still reacting")
+                } else {
+                    None
+                };
+                BoxedBottle {
+                    item: describe_item(item, view, containers),
+                    amount,
+                    problem,
+                }
+            })
+            .collect();
+        Self {
+            loaded,
+            sealed: view.sealed.get(intake).ok().map(|sealed| sealed.0.clone()),
         }
-        held
     }
 
-    fn unavailable(&self) -> Option<&'static str> {
-        if self.name.is_none() {
-            Some("Hold labelled medicine to donate.")
-        } else if self.vessel.is_none() {
-            Some("Hold a medicine container to donate.")
-        } else if !self.amount.is_positive() {
-            Some("This container is empty.")
-        } else if !self.labelled {
-            Some("Label the medicine before donating.")
-        } else if self.reacting {
-            Some("Wait for the batch to finish reacting.")
-        } else {
-            None
-        }
+    fn can_donate(&self) -> bool {
+        self.sealed.is_none()
+            && !self.loaded.is_empty()
+            && self.loaded.iter().all(|bottle| bottle.problem.is_none())
     }
+}
+
+/// One position in the box, drawn like a carry slot: a loaded bottle shows its
+/// liquid and is pressed to take it back.
+fn box_tile(row: &mut ChildSpawnerCommands, icons: &BookIconAssets, tile: Tile, warning: Color) {
+    const WIDTH: f32 = 112.0;
+    const TILE_HEIGHT: f32 = 76.0;
+    let mut cell = match &tile {
+        Tile::Loaded(bottle) => row.spawn(icon_control(
+            PanelAction::Take(bottle.item.item),
+            format!("Take {}", bottle.item.name),
+            bottle.item.detail.clone(),
+            WIDTH,
+            TILE_HEIGHT,
+        )),
+        _ => row.spawn(BackgroundColor(SECTION_BG)),
+    };
+    // A second insert, not a `Node` in the spawn: `icon_control` already
+    // carries one, and a duplicate in one bundle panics when drawn.
+    cell.insert(Node {
+        width: px(WIDTH),
+        min_height: px(TILE_HEIGHT),
+        padding: UiRect::all(px(6)),
+        flex_direction: FlexDirection::Column,
+        justify_content: JustifyContent::SpaceBetween,
+        align_items: AlignItems::Center,
+        row_gap: px(2),
+        border: UiRect::all(px(1)),
+        border_radius: BorderRadius::all(px(6)),
+        overflow: Overflow::clip(),
+        ..default()
+    });
+    let (caption, caption_color) = match &tile {
+        Tile::Loaded(bottle) => match bottle.problem {
+            Some(problem) => (problem.to_string(), warning),
+            None => (bottle.amount.to_string(), TEXT_DIM),
+        },
+        Tile::Sent(_) => ("Sent".to_string(), warning),
+        Tile::Empty => (String::new(), TEXT_DIM),
+    };
+    let name_chars = ((WIDTH - 14.0) / 7.2) as usize;
+    cell.with_children(|cell| {
+        cell.spawn(label(caption, 11.0, caption_color));
+        cell.spawn(Node {
+            width: percent(100),
+            height: px(SLOT_ICON_ROW),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::End,
+            ..default()
+        })
+        .with_children(|icon| match &tile {
+            Tile::Loaded(bottle) => match bottle.item.icon {
+                ItemIcon::Glass => {
+                    icon.spawn(slot_glass()).with_children(|glass| {
+                        glass.spawn(slot_fill(bottle.item.liquid));
+                    });
+                }
+                ItemIcon::Glyph(glyph) => {
+                    icon.spawn(icon_image(
+                        icons,
+                        glyph,
+                        SLOT_GLYPH_SIZE,
+                        glyph_tint(bottle.item.liquid),
+                    ));
+                }
+            },
+            Tile::Sent(_) => {
+                icon.spawn(slot_glass());
+            }
+            Tile::Empty => {}
+        });
+        let (text, color) = match &tile {
+            Tile::Loaded(bottle) if bottle.item.name.starts_with('"') => {
+                (bottle.item.name.clone(), LABEL_INK)
+            }
+            Tile::Loaded(bottle) => (bottle.item.name.clone(), TEXT),
+            Tile::Sent("") => ("Unlabelled".to_string(), TEXT_DIM),
+            Tile::Sent(claim) => (format!("\"{claim}\""), LABEL_INK),
+            Tile::Empty => ("Empty".to_string(), TEXT_DIM.with_alpha(0.6)),
+        };
+        cell.spawn((
+            label(clip_chars(text, name_chars), 12.0, color),
+            TextLayout {
+                justify: Justify::Center,
+                linebreak: LineBreak::NoWrap,
+            },
+        ));
+    });
 }
 
 fn stock_columns() -> Node {
@@ -78,23 +176,23 @@ fn stock_columns() -> Node {
 
 pub(super) fn intake_body(
     panel: &mut ChildSpawnerCommands,
+    icons: &BookIconAssets,
     status: &StationStatusSnapshot,
-    held: &DonationHand,
+    donation: &DonationBox,
 ) {
+    use crate::machines::DONATION_BOX_CAPACITY;
     use crate::utility_ai::{AidState, StockLevel};
     let accent = machine_accent(MachineKind::MedicalSupplyIntake);
     let warning = Color::srgb(0.96, 0.77, 0.42);
-    let unavailable = held.unavailable();
     panel
         .spawn((
             Node {
                 width: percent(100),
-                padding: UiRect::all(px(12)),
+                padding: UiRect::all(px(10)),
                 align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
                 flex_wrap: FlexWrap::Wrap,
-                column_gap: px(16),
-                row_gap: px(10),
+                column_gap: px(6),
+                row_gap: px(6),
                 border_radius: BorderRadius::all(px(6)),
                 flex_shrink: 0.0,
                 ..default()
@@ -105,40 +203,40 @@ pub(super) fn intake_body(
             handoff
                 .spawn(Node {
                     flex_direction: FlexDirection::Column,
-                    flex_grow: 1.0,
-                    flex_basis: px(260),
-                    min_width: px(0),
-                    row_gap: px(5),
+                    min_width: px(128),
+                    row_gap: px(4),
                     ..default()
                 })
-                .with_children(|item| {
-                    item.spawn(Node {
-                        flex_wrap: FlexWrap::Wrap, column_gap: px(16), row_gap: px(4),
-                        align_items: AlignItems::Center, ..default()
-                    }).with_children(|meta| {
-                        meta.spawn(label(format!("DONATE / ACTIVE {}", held.hand.label().to_uppercase()), 12.0, accent));
-                        if let Some(vessel) = &held.vessel {
-                            meta.spawn(label(format!("{vessel} / {}", held.amount), 13.0, TEXT_SECONDARY));
-                        }
-                    });
-                    item.spawn(label(
-                        held.name.as_deref().unwrap_or("Nothing held"),
-                        17.0,
-                        TEXT,
-                    ));
-                    if let Some(reason) = unavailable {
-                        item.spawn(label(reason, 12.0, TEXT_SECONDARY));
-                    }
+                .with_children(|header| {
+                    header.spawn(label("DONATION BOX", 12.0, accent));
+                    match &donation.sealed {
+                        Some(_) => header.spawn(label("Waiting for Medical", 13.0, warning)),
+                        None => header.spawn(label(
+                            format!("{} / {DONATION_BOX_CAPACITY}", donation.loaded.len()),
+                            13.0,
+                            TEXT_SECONDARY,
+                        )),
+                    };
                 });
-            handoff.spawn(styled_button(
-                "Donate held medicine",
-                PanelAction::DonateMedicalMedicine,
-                if unavailable.is_some() {
-                    ButtonTone::Disabled
-                } else {
-                    ButtonTone::Primary
-                },
-            )).insert(TooltipSource::new("Donate held medicine", "Staff assess labelled medicine before shelving. Incoming medicine becomes available after assessment."));
+            for index in 0..DONATION_BOX_CAPACITY {
+                let tile = match &donation.sealed {
+                    Some(sent) => sent.get(index).map_or(Tile::Empty, |c| Tile::Sent(c)),
+                    None => donation.loaded.get(index).map_or(Tile::Empty, Tile::Loaded),
+                };
+                box_tile(handoff, icons, tile, warning);
+            }
+            // A sent box has nothing to press until Medical collects it.
+            if donation.sealed.is_none() {
+                handoff.spawn(styled_button(
+                    "Donate",
+                    PanelAction::DonateMedicalMedicine,
+                    if donation.can_donate() {
+                        ButtonTone::Primary
+                    } else {
+                        ButtonTone::Disabled
+                    },
+                ));
+            }
         });
 
     let aid = status
@@ -160,7 +258,8 @@ pub(super) fn intake_body(
                     notice_box.spawn(label(notice, 13.0, warning));
                 });
         }
-        if let Some(state) = aid.state {
+        // While the box is shut it already says the donation is waiting.
+        if let Some(state) = aid.state.filter(|_| donation.sealed.is_none()) {
             let (title, detail, color) = match state {
                 AidState::AwaitingAssessment => (
                     "Received / Awaiting assessment",
@@ -459,27 +558,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn donation_readout_follows_the_active_hand_and_keeps_labels_authoritative() {
+    fn donation_box_lists_its_bottles_by_label_and_locks_once_sent() {
         let mut app = App::new();
         super::super::design_preview::resources(&mut app);
-        super::super::design_preview::prepare(&mut app, "medical-intake");
-        let player = app
+        super::super::design_preview::prepare(&mut app, "medical-intake-empty");
+        let intake = app
             .world_mut()
-            .query_filtered::<Entity, With<LocalPlayer>>()
-            .single(app.world())
-            .unwrap();
-        let right = app
-            .world_mut()
-            .query::<(Entity, &InventorySlot)>()
+            .query::<(Entity, &Machine)>()
             .iter(app.world())
-            .find(|(_, slot)| slot.owner == player)
+            .find(|(_, machine)| machine.kind == MachineKind::MedicalSupplyIntake)
             .unwrap()
             .0;
-        let water = app.world().resource::<ChemDb>().reagent("water");
-        let mut disguised = Container::new(ContainerKind::Bottle);
-        assert_eq!(disguised.solution.add(water, Units::whole(30)), Units::ZERO);
-        app.world_mut().entity_mut(right).insert(disguised);
-        app.update();
         let text = |app: &mut App| -> Vec<String> {
             app.world_mut()
                 .query::<&Text>()
@@ -487,61 +576,64 @@ mod tests {
                 .map(|text| text.0.clone())
                 .collect()
         };
-        let shown = text(&mut app);
-        assert!(
-            shown
-                .iter()
-                .any(|line| line.contains("Kelotane / burn medicine for Medical"))
+        let donate_tone = |app: &mut App| {
+            app.world_mut()
+                .query::<(&PanelAction, &ButtonTone)>()
+                .iter(app.world())
+                .find(|(action, _)| matches!(action, PanelAction::DonateMedicalMedicine))
+                .map(|(_, tone)| *tone)
+        };
+        app.update();
+        assert_eq!(
+            donate_tone(&mut app),
+            Some(ButtonTone::Disabled),
+            "an empty box"
         );
-        assert!(shown.iter().any(|line| line == "Bottle / 30u"));
-        assert!(!shown.iter().any(|line| line.contains("Water")));
 
-        let mut left = Container::new(ContainerKind::Bottle);
-        assert_eq!(left.solution.add(water, Units::whole(5)), Units::ZERO);
+        // Water labelled as medicine reads as its label, never its contents.
+        let water = app.world().resource::<ChemDb>().reagent("water");
+        let mut disguised = Container::new(ContainerKind::Bottle);
+        assert_eq!(disguised.solution.add(water, Units::whole(30)), Units::ZERO);
         app.world_mut().spawn((
-            left,
-            crate::labels::Label("Mannitol".into()),
-            InventorySlot {
-                owner: player,
-                slot: CarrySlot::Hand(Hand::Left),
-            },
+            disguised,
+            crate::labels::Label("Kelotane".into()),
+            crate::containers::Stored(intake),
         ));
-        app.world_mut()
-            .entity_mut(player)
-            .insert(crate::containers::ActiveHand(Hand::Left));
         app.update();
         let shown = text(&mut app);
-        assert!(shown.iter().any(|line| line == "DONATE / ACTIVE LEFT HAND"));
-        assert!(shown.iter().any(|line| line == "\"Mannitol\""));
-        assert!(shown.iter().any(|line| line == "Bottle / 5u"));
-        assert!(
-            !shown
-                .iter()
-                .any(|line| line.contains("Kelotane / burn medicine"))
-        );
+        assert!(shown.iter().any(|line| line == "\"Kelotane\""));
+        assert!(shown.iter().any(|line| line == "30u"));
+        assert!(shown.iter().any(|line| line == "1 / 4"));
+        assert!(!shown.iter().any(|line| line.contains("Water")));
+        assert_eq!(donate_tone(&mut app), Some(ButtonTone::Primary));
 
-        // Both hands still hold their original items; only the selected hand
-        // changes. A missing signature field would leave the old readout here.
+        // One bottle Medical would refuse holds back the whole box.
+        let mut unmarked = Container::new(ContainerKind::Bottle);
+        assert_eq!(unmarked.solution.add(water, Units::whole(5)), Units::ZERO);
         app.world_mut()
-            .entity_mut(player)
-            .insert(crate::containers::ActiveHand(Hand::Right));
+            .spawn((unmarked, crate::containers::Stored(intake)));
         app.update();
-        assert!(text(&mut app).iter().any(|line| line == "Bottle / 30u"));
-        app.world_mut().entity_mut(right).remove::<InventorySlot>();
-        app.update();
-        assert!(text(&mut app).iter().any(|line| line == "Nothing held"));
-        let disabled = app
+        assert!(text(&mut app).iter().any(|line| line == "No label"));
+        assert_eq!(donate_tone(&mut app), Some(ButtonTone::Disabled));
+
+        // Sent: the box lists what went and offers nothing to press.
+        let loaded: Vec<Entity> = app
             .world_mut()
-            .query::<(&PanelAction, &ButtonTone)>()
+            .query_filtered::<Entity, With<crate::containers::Stored>>()
             .iter(app.world())
-            .any(|(action, tone)| {
-                matches!(action, PanelAction::DonateMedicalMedicine)
-                    && *tone == ButtonTone::Disabled
-            });
-        assert!(
-            disabled,
-            "an empty active hand must not offer another donation"
-        );
+            .collect();
+        for bottle in loaded {
+            app.world_mut().entity_mut(bottle).despawn();
+        }
+        app.world_mut()
+            .entity_mut(intake)
+            .insert(crate::machines::DonationSealed(vec!["Kelotane".into()]));
+        app.update();
+        let shown = text(&mut app);
+        assert!(shown.iter().any(|line| line == "Waiting for Medical"));
+        assert!(shown.iter().any(|line| line == "\"Kelotane\""));
+        assert!(shown.iter().any(|line| line == "Sent"));
+        assert_eq!(donate_tone(&mut app), None);
     }
 
     #[test]

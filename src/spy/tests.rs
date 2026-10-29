@@ -1868,24 +1868,39 @@ fn a_canvass_attribution_does_not_replace_lab_identification() {
 
 #[test]
 fn a_finished_operation_closes_its_cases() {
-    let mut app = cases_app();
-    to_theft(&mut app);
-    bystander(
-        &mut app,
-        "Engineer Petrov",
-        "Engineering",
-        TAMPER + Vec3::new(0.5, 0.0, 0.0),
-    );
-    step(&mut app, 1.0);
-    assert!(!spy_incidents(&app).is_empty());
-    app.world_mut()
-        .resource_mut::<SpyState>()
-        .0
-        .as_mut()
-        .unwrap()
-        .phase = SpyPhase::Resolved;
-    step(&mut app, 0.25);
-    assert!(spy_incidents(&app).is_empty());
+    // Ended as the live game ends it: the arc's outcome lands on the same tick
+    // as `Resolved`, which switches `spy_active` off. Setting only the phase
+    // once passed here while, live, the clamp's case stayed open all session.
+    // A retired arc never reaches `Resolved` at all.
+    for retired_from_outside in [false, true] {
+        let mut app = cases_app();
+        to_theft(&mut app);
+        bystander(
+            &mut app,
+            "Engineer Petrov",
+            "Engineering",
+            TAMPER + Vec3::new(0.5, 0.0, 0.0),
+        );
+        step(&mut app, 1.0);
+        assert!(!spy_incidents(&app).is_empty());
+        if !retired_from_outside {
+            app.world_mut()
+                .resource_mut::<SpyState>()
+                .0
+                .as_mut()
+                .unwrap()
+                .phase = SpyPhase::Resolved;
+        }
+        app.world_mut()
+            .resource_mut::<Campaign>()
+            .sole_mut()
+            .outcome = Some(ArcOutcome::StoppedByDepartments);
+        step(&mut app, 0.25);
+        assert!(
+            spy_incidents(&app).is_empty(),
+            "retired from outside: {retired_from_outside}"
+        );
+    }
 }
 
 // -- Evidence chain and public case line ------------------------------------
@@ -3181,6 +3196,133 @@ fn a_cuffed_operative_is_walked_through_booking_into_a_cell() {
         app.world().get::<CrewRoute>(spy).is_some(),
         "and stays there"
     );
+}
+
+/// Beaten into surrendering is hurt, and live the crew pipeline files that as
+/// an injury. The officer walks him to Medical, stands by while he is treated,
+/// follows him to the bed, and only then walks him on to booking. Before
+/// this, Medical refused him for the whole session.
+#[test]
+fn a_hurt_prisoner_is_guarded_through_medical_before_booking() {
+    let mut app = support_app(1.0);
+    let booking = Vec3::new(-96.0, 0.0, -6.5);
+    let cell = Vec3::new(-103.0, 0.0, -6.125);
+    let medical = Vec3::new(-60.0, 0.0, 10.0);
+    let mut spots = crate::utility_ai::UtilitySpots::default();
+    let desk = booking + Vec3::new(0.0, 0.0, -2.9);
+    spots.insert("security.booking", booking, 1);
+    spots.insert("security.booking.officer", desk, 1);
+    spots.insert("security.cell.1", cell, 1);
+    spots.insert("security.cell.2", cell + Vec3::new(-4.0, 0.0, 0.0), 1);
+    let mut departments = crate::crew::Departments::default();
+    departments.set("Medical".into(), medical);
+    app.insert_resource(spots)
+        .insert_resource(departments)
+        .init_resource::<crate::utility_ai::IncidentLedger>()
+        .add_systems(
+            Update,
+            custody::escort_prisoners.after(case::return_walkers),
+        );
+    to_carrying(&mut app);
+    let reyes = officer(&mut app, "Officer Reyes", LOCKER + Vec3::new(5.0, 0.0, 0.0));
+    expose(&mut app);
+    step(&mut app, 0.25);
+
+    let spy = operative(&mut app).unwrap();
+    let at = app.world().get::<Transform>(spy).unwrap().translation;
+    app.world_mut()
+        .get_mut::<Transform>(reyes)
+        .unwrap()
+        .translation = at + Vec3::X;
+    app.world_mut()
+        .get_mut::<Body>(spy)
+        .unwrap()
+        .0
+        .apply(Damage::of(
+            chem_sim::DamageKind::Brute,
+            chem_sim::Units::whole(script().surrender_damage as i32 + 5),
+        ));
+    let injury = app
+        .world_mut()
+        .resource_mut::<crate::utility_ai::IncidentLedger>()
+        .create(
+            crate::utility_ai::IncidentKind::BruteInjury,
+            crate::utility_ai::JobDomain::Engineering,
+            spy,
+            None,
+            at,
+            crate::utility_ai::Normalized::new(0.15).unwrap(),
+            0.0,
+        )
+        .unwrap();
+    step(&mut app, 0.5);
+    assert_eq!(op(&app).custody, OperativeCustody::Secured);
+
+    let goal = |app: &App, who: Entity| app.world().get::<Errand>(who).map(|errand| errand.goal());
+    let to = |at: Vec3| {
+        Some(crate::crew::ErrandGoal::Point(Vec3::new(
+            at.x,
+            crate::crew::BODY_OFFSET,
+            at.z,
+        )))
+    };
+    let owner_of = |app: &App, who: Entity| app.world().get::<ControlOwner>(who).copied().unwrap();
+    step(&mut app, 0.25);
+    assert_eq!(goal(&app, spy), to(medical), "hurt: Medical first");
+    assert_eq!(
+        goal(&app, reyes),
+        to(medical),
+        "with the officer beside him"
+    );
+    assert!(
+        !walking(&app, reyes),
+        "a guard must not be handed back to their own work on arrival"
+    );
+
+    arrive(&mut app, spy, medical);
+    arrive(&mut app, reyes, medical + Vec3::X);
+    step(&mut app, 0.25);
+    assert!(app
+        .world()
+        .get::<crate::utility_ai::BroughtInCustody>(spy)
+        .is_some());
+    assert_eq!(owner_of(&app, reyes), ControlOwner::ScriptedErrand);
+    assert!(
+        app.world().get::<CrewRoute>(reyes).is_some(),
+        "standing by, which a scripted errand must own"
+    );
+
+    // Medical takes him and lays him on a bed across the room.
+    let bed = medical + Vec3::new(6.0, 0.0, 0.0);
+    *app.world_mut().get_mut::<ControlOwner>(spy).unwrap() = ControlOwner::MedicalTransport;
+    app.world_mut()
+        .get_mut::<Transform>(spy)
+        .unwrap()
+        .translation = Vec3::new(bed.x, crate::crew::BODY_OFFSET, bed.z);
+    step(&mut app, 0.25);
+    assert_eq!(
+        goal(&app, reyes),
+        to(bed),
+        "his guard follows him to the bed"
+    );
+    arrive(&mut app, reyes, bed + Vec3::X);
+    step(&mut app, 5.0);
+    assert_eq!(
+        owner_of(&app, reyes),
+        ControlOwner::ScriptedErrand,
+        "and stays through treatment"
+    );
+
+    // Discharged: the injury is closed and custody has him back.
+    app.world_mut()
+        .resource_mut::<crate::utility_ai::IncidentLedger>()
+        .resolve(injury)
+        .unwrap();
+    *app.world_mut().get_mut::<ControlOwner>(spy).unwrap() = ControlOwner::ScriptedErrand;
+    step(&mut app, 0.25);
+    assert_eq!(goal(&app, spy), to(booking), "then on to booking");
+    assert_eq!(goal(&app, reyes), to(desk), "by the same officer");
+    assert!(walking(&app, reyes), "who is handed back once he is booked");
 }
 
 #[test]

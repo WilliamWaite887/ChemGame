@@ -450,6 +450,8 @@ pub(crate) enum PanelAction {
     Package(ContainerKind),
     FinishPackage,
     DonateMedicalMedicine,
+    /// Hear a visitor's request through the delivery window being worked.
+    HearRequest(Entity, u64),
     FocusPackageLabel,
     /// Start typing a custom transfer amount - see [`mixing::AmountDraft`].
     FocusAmount,
@@ -1235,9 +1237,10 @@ struct PanelSignature {
     /// authority a frame later, so nothing else in this signature has changed
     /// by the time the click is handled.
     carried: Vec<(CarrySlot, StoredItem)>,
-    /// The intake acts on the active hand, including its visible volume and
-    /// label. Changing hands must refresh this readout even if neither moves.
-    donation_hand: Option<medical::DonationHand>,
+    /// What is loaded in the Medical donation box, and whether it is sealed.
+    donation_box: Option<medical::DonationBox>,
+    /// Who is at the delivery window being worked.
+    window_visitors: Vec<WindowVisitor>,
     book_filter: BookFilter,
     book_page: usize,
     /// The recipe whose tree screen is open, if any - same rationale as
@@ -1359,7 +1362,8 @@ impl Default for PanelSignature {
             book_tab: BookTab::Recipes,
             book_held_slot: None,
             carried: Vec::new(),
-            donation_hand: None,
+            donation_box: None,
+            window_visitors: Vec::new(),
             book_filter: BookFilter::All,
             book_page: 0,
             book_recipe: None,
@@ -1611,6 +1615,23 @@ type MachineParts<'w, 's> = Query<
 /// `sync_panel` parameter, which Bevy's sixteen-parameter ceiling has no room
 /// for - and it belongs here anyway: a container's label is part of reading
 /// the container, not a separate lookup.
+/// Everyone a delivery window might list: who they are, whether they are
+/// waiting to be heard or on an order, which counter they reached, and where
+/// they stand.
+type WindowCrowd<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static CrewMember,
+        Option<&'static crate::order_intake::AwaitingConversation>,
+        Option<&'static Order>,
+        Option<&'static crate::crew::AtCounter>,
+        &'static Transform,
+    ),
+    Or<(With<crate::order_intake::AwaitingConversation>, With<Order>)>,
+>;
+
 type SlotContents<'w, 's> =
     Query<'w, 's, (&'static Container, Option<&'static crate::labels::Label>)>;
 
@@ -1629,6 +1650,8 @@ struct SlottedView<'w, 's> {
 #[derive(SystemParam)]
 struct StorageView<'w, 's> {
     stored: Query<'w, 's, (Entity, &'static Stored)>,
+    /// The Medical donation box's lock.
+    sealed: Query<'w, 's, &'static crate::machines::DonationSealed>,
     /// The crosshair label every pickable thing already carries. Reading the
     /// name from here rather than matching on the item's type is what lets a
     /// locker list something this module has never heard of.
@@ -1641,10 +1664,15 @@ struct StorageView<'w, 's> {
     /// already do for the locker.
     carried: Query<'w, 's, (Entity, &'static InventorySlot)>,
     local: Query<'w, 's, Entity, With<LocalPlayer>>,
-    active_hand: Query<'w, 's, &'static crate::containers::ActiveHand, With<LocalPlayer>>,
     /// Beakers the local chemist filled, whose contents they remember.
     loaded: Query<'w, 's, &'static crate::containers::LoadedBy>,
     db: Res<'w, ChemDb>,
+    /// Everyone waiting on the chemist, to be heard or for an order: what the
+    /// delivery window lists. Here for the same ceiling as `carried`.
+    crowd: WindowCrowd<'w, 's>,
+    /// Where each machine stands, for a delivery window's public front.
+    placed: Query<'w, 's, &'static Transform, With<Machine>>,
+    stations: Option<Res<'w, crate::lab::DeliveryStations>>,
 }
 
 /// What the standing board reads on top of [`Shift`] itself.
@@ -2221,9 +2249,18 @@ fn sync_panel(
         _ => Vec::new(),
     };
 
-    let donation_hand = machine_parts
-        .filter(|(machine, ..)| machine.kind == MachineKind::MedicalSupplyIntake)
-        .map(|_| medical::DonationHand::read(&storage, &containers));
+    let donation_box = match (open_machine, machine_parts) {
+        (Some(intake), Some((machine, ..))) if machine.kind == MachineKind::MedicalSupplyIntake => {
+            Some(medical::DonationBox::read(intake, &storage, &containers))
+        }
+        _ => None,
+    };
+    let window_visitors = match (open_machine, machine_parts) {
+        (Some(window), Some((machine, ..))) if machine.kind == MachineKind::DeliveryWindow => {
+            window_visitors(window, &storage, &db)
+        }
+        _ => Vec::new(),
+    };
 
     let signature = PanelSignature {
         packaging: views.packaging.clone(),
@@ -2305,7 +2342,8 @@ fn sync_panel(
         book_tab: views.book.tab,
         book_held_slot: views.book.held_slot,
         carried: carried.clone(),
-        donation_hand: donation_hand.clone(),
+        donation_box: donation_box.clone(),
+        window_visitors: window_visitors.clone(),
         book_filter: views.book.filter,
         book_page: views.book.page,
         book_recipe: views.book.open_recipe,
@@ -2697,6 +2735,7 @@ fn sync_panel(
                                                         reacting_c,
                                                     ),
                                                 ],
+                                                &window_visitors,
                                             );
                                         }
                                         MachineKind::StandingBoard => {
@@ -2734,8 +2773,9 @@ fn sync_panel(
                                         MachineKind::MedicalSupplyIntake => {
                                             medical::intake_body(
                                                 body,
+                                                &views.icons,
                                                 &board.station_snapshot(Department::Medical),
-                                                donation_hand.as_ref().expect("intake hand snapshot"),
+                                                donation_box.as_ref().expect("intake box snapshot"),
                                             );
                                         }
                                         MachineKind::Locker => {
@@ -6041,26 +6081,188 @@ type DeliverySlotView<'a> = (
     bool,
 );
 
+/// One person at the delivery window being worked, as its panel lists them.
+#[derive(Clone, PartialEq)]
+struct WindowVisitor {
+    entity: Entity,
+    name: String,
+    role: String,
+    /// Waiting to be heard at the hatch, with the request to ask for.
+    request: Option<u64>,
+    /// What their accepted order asks for.
+    wants: Option<String>,
+}
+
+/// Everyone at `window`'s lane who is waiting on the chemist, people to hear
+/// first. The hatch's glass is between them, so this list is how they are
+/// reached.
+fn window_visitors(window: Entity, view: &StorageView, db: &ChemDb) -> Vec<WindowVisitor> {
+    let Ok(at) = view.placed.get(window) else {
+        return Vec::new();
+    };
+    let lane = view
+        .stations
+        .as_deref()
+        .and_then(|stations| stations.lane_at(at.translation))
+        .unwrap_or(crate::lab::DeliveryLane::Public);
+    let mut visitors: Vec<_> = view
+        .crowd
+        .iter()
+        .filter(|(_, member, waiting, _, counter, _)| {
+            // The order HUD's rule where the counter has not said.
+            let theirs = counter.map_or(
+                if member.role == "Medical" {
+                    crate::lab::DeliveryLane::Medical
+                } else {
+                    crate::lab::DeliveryLane::Public
+                },
+                |counter| counter.0,
+            );
+            theirs == lane && waiting.is_none_or(|waiting| waiting.arrived)
+        })
+        .map(
+            |(entity, member, waiting, order, _, standing)| WindowVisitor {
+                entity,
+                name: member.name.clone(),
+                role: member.role.clone(),
+                request: waiting
+                    .filter(|_| crate::order_intake::at_window_front(at, standing.translation))
+                    .map(|waiting| waiting.id),
+                wants: order.map(|order| crate::order_intake::requirements(order, db)),
+            },
+        )
+        .collect();
+    visitors.sort_by(|a, b| {
+        b.request
+            .is_some()
+            .cmp(&a.request.is_some())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    visitors
+}
+
+/// A small status tag, the reaction monitor's style.
+fn status_badge(parent: &mut ChildSpawnerCommands, text: &str, tone: Color) {
+    parent
+        .spawn((
+            Node {
+                padding: UiRect::axes(px(8), px(4)),
+                border_radius: BorderRadius::all(px(4)),
+                ..default()
+            },
+            BackgroundColor(tone.with_alpha(0.10)),
+        ))
+        .with_children(|badge| {
+            badge.spawn(label(text, 12.0, tone));
+        });
+}
+
+/// The hatch: who is at it, then the three trays on its sill.
 fn delivery_window_body(
     panel: &mut ChildSpawnerCommands,
     db: &ChemDb,
     slots: [DeliverySlotView<'_>; 3],
+    visitors: &[WindowVisitor],
 ) {
-    panel.spawn(label(
-        "INPUT  ·  THREE-POSITION DELIVERY TRAY",
-        11.0,
-        BOOK_ACCENT,
-    ));
-    panel.spawn(label(
-        "Finished batches route automatically. Hover a control for details.",
-        13.0,
-        TEXT_DIM,
-    ));
+    let accent = machine_accent(MachineKind::DeliveryWindow);
+    let title = section_title_color(MachineKind::DeliveryWindow);
+    let waiting_tone = Color::srgb(0.96, 0.77, 0.42);
+    panel.spawn(label("AT THE WINDOW", 13.0, title));
+    if visitors.is_empty() {
+        panel
+            .spawn((
+                Node {
+                    width: percent(100),
+                    padding: UiRect::axes(px(12), px(10)),
+                    border_radius: BorderRadius::all(px(6)),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                BackgroundColor(INSET_BG),
+            ))
+            .with_children(|row| {
+                row.spawn(label("Nobody waiting", 14.0, TEXT_DIM));
+            });
+    }
+    for visitor in visitors {
+        panel
+            .spawn((
+                Node {
+                    width: percent(100),
+                    flex_shrink: 0.0,
+                    align_items: AlignItems::Center,
+                    padding: UiRect::axes(px(12), px(9)),
+                    column_gap: px(14),
+                    border: UiRect::left(px(3)),
+                    border_radius: BorderRadius::all(px(6)),
+                    ..default()
+                },
+                BackgroundColor(INSET_BG),
+                BorderColor::all(if visitor.request.is_some() {
+                    waiting_tone
+                } else {
+                    accent.with_alpha(0.4)
+                }),
+            ))
+            .with_children(|row| {
+                row.spawn(Node {
+                    flex_direction: FlexDirection::Column,
+                    flex_grow: 1.0,
+                    flex_basis: px(0),
+                    min_width: px(0),
+                    row_gap: px(4),
+                    ..default()
+                })
+                .with_children(|copy| {
+                    copy.spawn(Node {
+                        column_gap: px(10),
+                        align_items: AlignItems::Center,
+                        ..default()
+                    })
+                    .with_children(|name| {
+                        name.spawn(label(&visitor.name, 16.0, TEXT));
+                        name.spawn(label(&visitor.role, 13.0, TEXT_SECONDARY));
+                    });
+                    match (&visitor.request, &visitor.wants) {
+                        (Some(_), _) => {
+                            copy.spawn(label("Waiting to speak", 13.0, waiting_tone));
+                        }
+                        (None, Some(wants)) => {
+                            copy.spawn(Node {
+                                column_gap: px(10),
+                                flex_wrap: FlexWrap::Wrap,
+                                ..default()
+                            })
+                            .with_children(|order| {
+                                order.spawn(label(wants, 13.0, TEXT));
+                                order.spawn((
+                                    label("", 13.0, accent),
+                                    crate::order_intake::ui::Countdown(visitor.entity),
+                                ));
+                            });
+                        }
+                        (None, None) => {
+                            copy.spawn(label("Waiting", 13.0, TEXT_DIM));
+                        }
+                    }
+                });
+                if let Some(id) = visitor.request {
+                    row.spawn(styled_button(
+                        "Hear request",
+                        PanelAction::HearRequest(visitor.entity, id),
+                        ButtonTone::Primary,
+                    ));
+                }
+            });
+    }
+
+    panel.spawn(label("TRAYS", 13.0, title));
     panel
         .spawn(Node {
             width: percent(100),
             column_gap: px(8),
             align_items: AlignItems::Stretch,
+            flex_shrink: 0.0,
             ..default()
         })
         .with_children(|tray| {
@@ -6084,66 +6286,77 @@ fn delivery_slot_card(
         MachineSlot::B => "B",
         MachineSlot::C => "C",
     };
+    let (status, tone) = match loaded {
+        None => ("EMPTY", TEXT_DIM),
+        Some(container) if container.solution.is_empty() => ("NOTHING IN IT", TEXT_DIM),
+        Some(_) if reacting => ("REACTING", Color::srgb(0.95, 0.88, 0.45)),
+        Some(_) => ("AWAITING MATCH", GOOD_TEXT),
+    };
     tray.spawn((
         Node {
-            width: percent(32),
-            min_height: px(190),
+            flex_grow: 1.0,
+            flex_basis: px(0),
+            min_width: px(0),
             flex_direction: FlexDirection::Column,
-            padding: UiRect::all(px(9)),
-            row_gap: px(5),
-            border: UiRect::all(px(1)),
+            padding: UiRect::all(px(12)),
+            row_gap: px(8),
             border_radius: BorderRadius::all(px(6)),
             ..default()
         },
-        BackgroundColor(SECTION_BG),
-        BorderColor::all(Color::srgb(0.20, 0.27, 0.32)),
+        BackgroundColor(INSET_BG),
     ))
     .with_children(|card| {
-        card.spawn(label(
-            format!("TRAY {slot_name}"),
-            13.0,
-            section_title_color(MachineKind::DeliveryWindow),
-        ));
-        beaker_preview(card, container_entity);
+        card.spawn(Node {
+            width: percent(100),
+            justify_content: JustifyContent::SpaceBetween,
+            align_items: AlignItems::Center,
+            column_gap: px(8),
+            ..default()
+        })
+        .with_children(|header| {
+            header.spawn(label(
+                format!("TRAY {slot_name}"),
+                13.0,
+                section_title_color(MachineKind::DeliveryWindow),
+            ));
+            status_badge(header, status, tone);
+        });
+        card.spawn(Node {
+            column_gap: px(10),
+            align_items: AlignItems::Center,
+            ..default()
+        })
+        .with_children(|item| {
+            beaker_preview(item, container_entity);
+            item.spawn(Node {
+                flex_direction: FlexDirection::Column,
+                min_width: px(0),
+                row_gap: px(3),
+                ..default()
+            })
+            .with_children(|copy| {
+                let Some(container) = loaded else {
+                    copy.spawn(label("Empty", 14.0, TEXT_DIM));
+                    return;
+                };
+                match marked.filter(|marked| !marked.0.trim().is_empty()) {
+                    Some(marked) => copy.spawn(label(format!("\"{}\"", marked.0), 15.0, LABEL_INK)),
+                    None => copy.spawn(label(container.kind.label(), 15.0, TEXT)),
+                };
+                copy.spawn(label(
+                    format!(
+                        "{} / {}",
+                        container.solution.total_volume(),
+                        container.kind.capacity()
+                    ),
+                    13.0,
+                    TEXT_SECONDARY,
+                ));
+            });
+        });
         let Some(container) = loaded else {
-            card.spawn(label("READY", 13.0, TEXT_DIM));
-            card.spawn(label("Carry container + E", 12.0, TEXT_DIM));
             return;
         };
-
-        card.spawn(label(
-            format!(
-                "{}  {} / {}",
-                container.kind.label(),
-                container.solution.total_volume(),
-                container.kind.capacity()
-            ),
-            13.0,
-            TEXT,
-        ));
-        if let Some(marked) = marked.filter(|marked| !marked.0.trim().is_empty()) {
-            card.spawn(label(format!("Marked \"{}\"", marked.0), 13.0, LABEL_INK));
-        }
-        if !container.solution.is_empty() {
-            card.spawn(label(
-                format!(
-                    "pH {:.2}  ·  {:.0}% pure",
-                    container.solution.ph(),
-                    container.solution.average_purity() * 100.0
-                ),
-                13.0,
-                Color::srgb(0.66, 0.78, 0.92),
-            ));
-        }
-        let (status, color) = if container.solution.is_empty() {
-            ("EMPTY", TEXT_DIM)
-        } else if reacting {
-            ("REACTING · HELD", Color::srgb(0.95, 0.88, 0.45))
-        } else {
-            ("WAITING FOR MATCH", GOOD_TEXT)
-        };
-        card.spawn(label(status, 13.0, color));
-
         let contents = container
             .solution
             .iter()
@@ -6152,6 +6365,15 @@ fn delivery_slot_card(
             .join(" · ");
         if !contents.is_empty() {
             card.spawn(label(contents, 13.0, TEXT));
+            card.spawn(label(
+                format!(
+                    "pH {:.2}  ·  {:.0}% pure",
+                    container.solution.ph(),
+                    container.solution.average_purity() * 100.0
+                ),
+                12.0,
+                Color::srgb(0.66, 0.78, 0.92),
+            ));
         }
         card.spawn(styled_button(
             "Eject",
@@ -12966,6 +13188,7 @@ struct PanelMessages<'w> {
     load: MessageWriter<'w, LoadRequested>,
     take: MessageWriter<'w, TakeRequested>,
     donate: MessageWriter<'w, crate::utility_ai::OfferAidRequested>,
+    hear: MessageWriter<'w, crate::order_intake::OpenOrderConversation>,
     transfer: MessageWriter<'w, BufferTransferRequested>,
     package: MessageWriter<'w, PackageRequested>,
     print: MessageWriter<'w, crate::analysis_reports::PrintReportRequested>,
@@ -13261,6 +13484,12 @@ fn handle_panel_clicks(
                         from,
                     });
                 }
+            }
+            PanelAction::HearRequest(target, id) => {
+                out.hear.write(crate::order_intake::OpenOrderConversation {
+                    target: *target,
+                    id: *id,
+                });
             }
             PanelAction::DonateMedicalMedicine => {
                 out.donate.write(crate::utility_ai::OfferAidRequested { department: Department::Medical });
@@ -13900,6 +14129,7 @@ mod tests {
             .add_message::<LoadRequested>()
             .add_message::<TakeRequested>()
             .add_message::<crate::utility_ai::OfferAidRequested>()
+            .add_message::<crate::order_intake::OpenOrderConversation>()
             .add_message::<EmptyRequested>()
             .add_message::<BufferTransferRequested>()
             .add_message::<PackageRequested>()
@@ -15488,5 +15718,47 @@ mod tests {
         let notices = board_notices(&roster, None, &[]);
         assert_eq!(notices.len(), 1, "the cleanup rides on the real notice");
         assert!(!notices[0].cleanup_only && notices[0].cult_sites > 0);
+    }
+
+    #[test]
+    fn the_delivery_window_lists_who_is_waiting_and_offers_to_hear_them() {
+        let mut app = App::new();
+        design_preview::resources(&mut app);
+        design_preview::prepare(&mut app, "delivery-window");
+        app.update();
+        let shown: Vec<String> = app
+            .world_mut()
+            .query::<&Text>()
+            .iter(app.world())
+            .map(|text| text.0.clone())
+            .collect();
+        for line in [
+            "Engineer Okafor",
+            "Waiting to speak",
+            "Grower Chen",
+            "EMPTY",
+        ] {
+            assert!(shown.iter().any(|shown| shown == line), "missing {line:?}");
+        }
+        assert!(shown.iter().any(|line| line.contains("to treat poisoning")));
+        assert_eq!(
+            shown
+                .iter()
+                .filter(|line| *line == "AWAITING MATCH")
+                .count(),
+            2
+        );
+        // Only the visitor waiting at the hatch can be heard; the one already
+        // holding an order is waiting for the delivery instead.
+        let hear: Vec<u64> = app
+            .world_mut()
+            .query::<&PanelAction>()
+            .iter(app.world())
+            .filter_map(|action| match action {
+                PanelAction::HearRequest(_, id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hear, [3]);
     }
 }

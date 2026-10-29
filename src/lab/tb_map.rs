@@ -2578,7 +2578,8 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "chem.analysis_panel",
-            origin: "104 -536 0",
+            // West of the maintenance door, which takes x 124..196.
+            origin: "60 -536 0",
             angles: "0 -90 0",
             mount: Mount::Wall,
             room: Bounds {
@@ -7287,6 +7288,13 @@ fn maintenance_opens_only_onto_public_hallways() {
             .iter()
             .filter(|name| !name.starts_with("Maintenance"))
             .collect();
+        // The one department back door: Chemistry's staff exit from Analysis.
+        // The Blob only crosses doors its script names, and crew pay
+        // `nav::STAFF_ONLY_TOLL` to use it, so neither cuts through here.
+        if id == "chemistry.maintenance" {
+            assert_eq!(others, [&"Analysis"], "Chemistry's back door moved");
+            continue;
+        }
         assert!(
             others.iter().all(|name| **name == "Public Loop"),
             "bridge `{id}` opens maintenance onto {others:?}; maintenance may only open onto the Public Loop",
@@ -7431,6 +7439,11 @@ fn training_markers_sit_inside_the_sealed_chemistry_department() {
     let areas = authored_walkable_areas();
     let nav = NavGraph::build(&areas, NAV_RADIUS);
     for id in crate::tutorial::REQUIRED_SPOTS {
+        // The practice customer is the one marker on the public side of the
+        // hatch, which the lab no longer opens onto; its walk is checked below.
+        if *id == "customer" {
+            continue;
+        }
         let markers: Vec<_> = map
             .iter()
             .filter(|e| {
@@ -7468,30 +7481,51 @@ fn training_markers_sit_inside_the_sealed_chemistry_department() {
         );
     }
 
-    // The practice customer appears at its marker but is served at the public
-    // hatch, so that is where the walk has to stay inside the department too.
-    let hatch = nav.standable_goal(
-        authored_delivery_stations()
-            .station(crate::lab::DeliveryLane::Public)
-            .queue_position(0.0),
-    );
-    let route = nav
-        .path(crate::lab::SPAWN_SPOT, hatch)
-        .expect("the public hatch can be walked to");
-    for step in route.iter().chain([&hatch]) {
-        assert!(
-            areas
-                .room_at(*step)
-                .is_some_and(|room| CHEMISTRY.contains(&room)),
-            "the walk to the public hatch leaves the department at {step}",
-        );
+    // The practice customer appears at its marker and is served at the public
+    // hatch; the chemist serves them from the lab side. Both walks have to stay
+    // inside the department, the customer's within the lobby itself.
+    let station = authored_delivery_stations().station(crate::lab::DeliveryLane::Public);
+    let customer = map
+        .iter()
+        .find(|e| {
+            classname(e).as_deref() == Some("training_spot")
+                && property(e, "id").as_deref() == Some("customer")
+        })
+        .and_then(origin_xz)
+        .map(|(x, z)| nav.standable_goal(Vec3::new(x, 0.0, z)))
+        .expect("one training_spot `customer`");
+    for (who, from, to, rooms) in [
+        (
+            "customer",
+            customer,
+            station.queue_position(0.0),
+            &["Lobby"][..],
+        ),
+        (
+            "chemist",
+            crate::lab::SPAWN_SPOT,
+            station.staff_position(),
+            CHEMISTRY,
+        ),
+    ] {
+        let goal = nav.standable_goal(to);
+        let route = nav
+            .path(from, goal)
+            .unwrap_or_else(|| panic!("the {who} cannot walk to the public hatch"));
+        for step in route.iter().chain([&goal]) {
+            assert!(
+                areas
+                    .room_at(*step)
+                    .is_some_and(|room| rooms.contains(&room)),
+                "the {who}'s walk to the public hatch leaves {rooms:?} at {step}",
+            );
+        }
     }
 }
 
-/// Shared Storage opens onto Medical and onto Prep. Neither crew nor the
-/// chemist's tutorial should treat it as a corridor, but medics must use it.
-/// Falsified by emptying `nav::STAFF_ONLY_BRIDGES`: the first route then cuts
-/// through Shared Storage and Prep.
+/// Shared Storage opens onto Medical and onto Prep: the lab's main staff
+/// entrance. Crew passing by should not treat the lab as a corridor, medics
+/// must still reach their intake, and crew bound for the lab come in this way.
 #[test]
 fn shared_storage_is_a_destination_not_a_shortcut() {
     let areas = authored_walkable_areas();
@@ -7523,6 +7557,85 @@ fn shared_storage_is_a_destination_not_a_shortcut() {
             .all(|step| areas.room_at(*step) != Some("Prep & Storage")),
         "a medic should not walk round through the lab to reach Shared Storage",
     );
+
+    // Crew coming into the lab from the station (a Security raid, say) use the
+    // main staff entrance through Medical, not the back door from maintenance.
+    // Falsified by emptying `nav::STAFF_ONLY_BRIDGES`.
+    let inside = nav.standable_goal(
+        authored_delivery_stations()
+            .station(crate::lab::DeliveryLane::Public)
+            .staff_position(),
+    );
+    let route = nav
+        .path(Vec3::new(crate::lab::CREW_DOOR_X, 0.0, 9.5), inside)
+        .expect("the station reaches the inside of the lab");
+    let rooms: Vec<_> = route
+        .iter()
+        .filter_map(|step| areas.room_at(*step))
+        .collect();
+    assert!(
+        rooms.contains(&"Shared Storage"),
+        "the walk into the lab skipped Medical's door: {rooms:?}"
+    );
+    assert!(
+        !rooms.iter().any(|room| room.starts_with("Maintenance")),
+        "the walk into the lab came through maintenance: {rooms:?}"
+    );
+}
+
+/// The lobby is public: its floor meets nothing but the station's corridor, so
+/// visitors reach the lab only across the hatch. Chemists leave by the staff
+/// entrances instead: through Shared Storage into Medical, or out of Analysis
+/// onto the maintenance corridor.
+#[test]
+fn the_lobby_is_public_and_the_lab_has_two_staff_ways_out() {
+    let mut lobby = Vec::new();
+    let mut bridges = Vec::new();
+    for entity in parse()
+        .iter()
+        .filter(|entity| classname(entity).as_deref() == Some("func_walkable"))
+    {
+        let room = property(entity, "room").unwrap_or_default();
+        for brush in &entity.brushes {
+            if room == "Lobby" {
+                lobby.push(footprint(brush));
+            } else if room.is_empty() {
+                bridges.push((
+                    footprint(brush),
+                    property(entity, "bridge_id").unwrap_or_default(),
+                ));
+            }
+        }
+    }
+    let touching: std::collections::BTreeSet<&str> = bridges
+        .iter()
+        .filter(|(bridge, _)| lobby.iter().any(|floor| floor.overlaps(bridge)))
+        .map(|(_, id)| id.as_str())
+        .collect();
+    assert_eq!(touching, std::collections::BTreeSet::from(["lab_entrance"]));
+
+    let areas = authored_walkable_areas();
+    let nav = NavGraph::build(&areas, NAV_RADIUS);
+    let rooms = |from: Vec3, to: Vec3| -> Vec<&str> {
+        nav.path(from, nav.standable_goal(to))
+            .unwrap_or_else(|| panic!("no way from {from} to {to}"))
+            .iter()
+            .filter_map(|step| areas.room_at(*step))
+            .collect()
+    };
+    let through_medical = rooms(crate::lab::SPAWN_SPOT, Vec3::new(-20.0, 0.0, 0.0));
+    assert!(
+        through_medical.contains(&"Shared Storage"),
+        "{through_medical:?}"
+    );
+    assert!(!through_medical.contains(&"Lobby"), "{through_medical:?}");
+    // From Analysis to the corridor just beyond its south wall.
+    let out_back = rooms(Vec3::new(12.0, 0.0, -4.0), Vec3::new(15.0, 0.0, -4.0));
+    assert!(
+        out_back.iter().any(|room| room.starts_with("Maintenance")),
+        "{out_back:?}"
+    );
+    assert!(!out_back.contains(&"Lobby"), "{out_back:?}");
 }
 
 #[test]
@@ -8099,7 +8212,7 @@ fn the_map_still_places_every_machine() {
         (
             "delivery.public",
             MachineKind::DeliveryWindow,
-            Vec3::new(2.3, 0.0, 2.0),
+            Vec3::new(4.0, 0.0, 2.0),
         ),
         (
             "delivery.medical",

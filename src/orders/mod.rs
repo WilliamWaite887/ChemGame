@@ -4021,11 +4021,11 @@ const VIAL_SPACING: f32 = 0.24;
 
 /// How many lanes there are before the layout gives up and stacks.
 ///
-/// The drop is the middle of a 3.4 m counter set into a wall, so eight lanes
-/// at [`VIAL_SPACING`] (1.68 m) are as far as it goes before the next vial
-/// lands in the wall beyond the hatch. Lanes run **east**, away from the
-/// glassware crate, which `restock::CRATE_X_OFFSET` puts to the west.
-const VIAL_LANES: usize = 8;
+/// The drop is the middle of the hatch's sill, so lanes at [`VIAL_SPACING`]
+/// stop where a bottle would reach the jamb (`lab::HATCH_SILL_HALF`). Lanes
+/// run **east**, away from the glassware crate, which
+/// `restock::CRATE_X_OFFSET` puts to the west.
+const VIAL_LANES: usize = ((crate::lab::HATCH_SILL_HALF - 0.035) / VIAL_SPACING) as usize + 1;
 
 /// How close in z something has to be to count as sitting at the drop rather
 /// than somewhere else in the lab entirely.
@@ -6099,9 +6099,9 @@ mod tests {
             taken.push(free_vial_lane(&taken));
         }
 
-        // The hatch's counter is 3.4 m wide and set into a wall: past its end
-        // is wall, not floor.
-        let counter_end = COUNTER_SPOT.x + 1.7;
+        // The hatch's sill is set into a wall: past the jamb is frame and
+        // wall, not counter.
+        let counter_end = COUNTER_SPOT.x + crate::lab::HATCH_SILL_HALF;
         for spot in &taken {
             assert!(
                 spot.x <= counter_end,

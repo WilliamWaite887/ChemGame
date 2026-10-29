@@ -838,7 +838,7 @@ fn observe(world: &mut World) {
         {
             evidence.set(Goal::Book)
         }
-        InteractionMode::OrderConversation(customer, _)
+        InteractionMode::OrderConversation(customer, ..)
             if world.get::<Actor>(customer) == Some(&Actor::Customer) =>
         {
             evidence.set(Goal::Converse)

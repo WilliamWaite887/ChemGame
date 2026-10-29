@@ -41,7 +41,13 @@ pub(super) fn register(app: &mut App) {
     app.init_resource::<SpyCases>().add_systems(
         Update,
         (
-            (update_case, run_panel_check, open_cases).run_if(spy_active),
+            (update_case, run_panel_check).run_if(spy_active),
+            // Ungated: the arc ending is what closes its cases, and
+            // `spy_active` turns false on that same tick. Gated, the closing
+            // branch never ran, the clamp's Tampering incident stayed open for
+            // the rest of the session, and its open-incident cap stopped every
+            // further Security accident.
+            open_cases,
             // Ungated: a checker still walking when the arc ends goes back to
             // work all the same.
             return_walkers.after(crate::utility_ai::UtilityAiSet::Navigate),
@@ -443,6 +449,7 @@ pub(super) struct SpyCases {
 pub(super) fn open_cases(
     time: Res<Time>,
     script: Option<Res<Script>>,
+    campaign: Option<Res<Campaign>>,
     mut state: ResMut<SpyState>,
     incidents: Option<ResMut<crate::utility_ai::IncidentLedger>>,
     mut created: Option<ResMut<Messages<crate::utility_ai::IncidentCreated>>>,
@@ -460,7 +467,9 @@ pub(super) fn open_cases(
             ..default()
         };
     }
-    if op.phase == SpyPhase::Resolved {
+    // Every ending the operation reaches itself sets `Resolved`; an arc the
+    // director retires from outside does not, and its cases must close too.
+    if op.phase == SpyPhase::Resolved || !super::spy_active(campaign) {
         for id in [cases.clamp.take(), cases.locker.take()]
             .into_iter()
             .flatten()
