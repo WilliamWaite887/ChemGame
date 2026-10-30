@@ -194,6 +194,7 @@ pub(crate) fn machine_accent(kind: MachineKind) -> Color {
         MachineKind::StandingBoard => Color::srgb(0.40, 0.66, 0.98),
         MachineKind::Locker => Color::srgb(0.62, 0.70, 0.80),
         MachineKind::MedicalSupplyIntake => Color::srgb(0.38, 0.80, 0.69),
+        MachineKind::Mailbox => Color::srgb(0.90, 0.58, 0.38),
     }
 }
 
@@ -333,8 +334,7 @@ impl Plugin for UiPlugin {
                 scroll_active_pane,
                 announce_discoveries,
                 announce_accepting_toggle,
-                show_toasts,
-                expire_toasts,
+                (announce_mailbox_full, show_toasts, expire_toasts).chain(),
                 tooltip::update_tooltips,
             )
                 .chain()
@@ -1241,6 +1241,9 @@ struct PanelSignature {
     donation_box: Option<medical::DonationBox>,
     /// Who is at the delivery window being worked.
     window_visitors: Vec<WindowVisitor>,
+    /// The mailbox's fill and who is on the way to it, for the window and the
+    /// mailbox itself.
+    deliveries: Deliveries,
     book_filter: BookFilter,
     book_page: usize,
     /// The recipe whose tree screen is open, if any - same rationale as
@@ -1364,6 +1367,7 @@ impl Default for PanelSignature {
             carried: Vec::new(),
             donation_box: None,
             window_visitors: Vec::new(),
+            deliveries: Deliveries::default(),
             book_filter: BookFilter::All,
             book_page: 0,
             book_recipe: None,
@@ -1673,6 +1677,11 @@ struct StorageView<'w, 's> {
     /// Where each machine stands, for a delivery window's public front.
     placed: Query<'w, 's, &'static Transform, With<Machine>>,
     stations: Option<Res<'w, crate::lab::DeliveryStations>>,
+    /// Which machine is the mailbox, and who is bringing what to it.
+    kinds: Query<'w, 's, (Entity, &'static Machine)>,
+    parcels: Query<'w, 's, (&'static CrewMember, &'static crate::mailbox::Parcel)>,
+    /// What each item would stack as on a shelf.
+    parts: crate::containers::StackParts<'w, 's>,
 }
 
 /// What the standing board reads on top of [`Shift`] itself.
@@ -1995,6 +2004,8 @@ struct StoredItem {
     detail: String,
     /// What a carried slot draws for it.
     icon: ItemIcon,
+    /// What it shares a locker or mailbox space with, if anything.
+    stack: Option<crate::containers::StackKey>,
     /// Colour and level of whatever is in it, for that icon.
     liquid: Option<Liquid>,
 }
@@ -2053,7 +2064,27 @@ fn describe_item(item: Entity, view: &StorageView, containers: &SlotContents) ->
         detail,
         icon: ItemIcon::of(container),
         liquid,
+        stack: crate::containers::stack_key_of(&view.parts, item),
     }
+}
+
+/// A shelf's items as the stacks it holds them in: each stack's first item
+/// and how many it holds. Same chunking as `containers::spaces`, so there are
+/// exactly as many of these as spaces taken.
+fn stacks(items: &[StoredItem]) -> Vec<(&StoredItem, usize)> {
+    let mut stacks: Vec<(&StoredItem, usize)> = Vec::new();
+    for item in items {
+        let open = item.stack.and_then(|key| {
+            stacks.iter_mut().find(|(head, count)| {
+                head.stack == Some(key) && *count < crate::containers::STACK_LIMIT
+            })
+        });
+        match open {
+            Some((_, count)) => *count += 1,
+            None => stacks.push((item, 1)),
+        }
+    }
+    stacks
 }
 
 /// What the local chemist is carrying, in `all_carry_slots` order.
@@ -2203,10 +2234,23 @@ fn sync_panel(
     // stored item on every frame of every other panel would be a scan of the
     // whole lab's contents to produce an empty vector.
     let stored = match (open_machine, machine_parts) {
-        (Some(locker), Some((machine, ..))) if machine.kind == MachineKind::Locker => {
+        (Some(locker), Some((machine, ..)))
+            if matches!(machine.kind, MachineKind::Locker | MachineKind::Mailbox) =>
+        {
             stored_items(locker, &db, &storage, &containers)
         }
         _ => Vec::new(),
+    };
+    let deliveries = match machine_parts {
+        Some((machine, ..))
+            if matches!(
+                machine.kind,
+                MachineKind::DeliveryWindow | MachineKind::Mailbox
+            ) =>
+        {
+            deliveries(&storage)
+        }
+        _ => Deliveries::default(),
     };
 
     // Only while the backpack tab is open, for the same reason `stored` is
@@ -2344,6 +2388,7 @@ fn sync_panel(
         carried: carried.clone(),
         donation_box: donation_box.clone(),
         window_visitors: window_visitors.clone(),
+        deliveries: deliveries.clone(),
         book_filter: views.book.filter,
         book_page: views.book.page,
         book_recipe: views.book.open_recipe,
@@ -2736,6 +2781,7 @@ fn sync_panel(
                                                     ),
                                                 ],
                                                 &window_visitors,
+                                                &deliveries,
                                             );
                                         }
                                         MachineKind::StandingBoard => {
@@ -2791,6 +2837,9 @@ fn sync_panel(
                                                     views.instructions.as_deref(),
                                                 );
                                             locker_body(body, &stored, &store_key);
+                                        }
+                                        MachineKind::Mailbox => {
+                                            mailbox_body(body, &stored, &deliveries);
                                         }
                                     }
                                 });
@@ -5945,7 +5994,7 @@ fn grinder_body(
 /// goes in, by carrying them over and pressing E, and a panel button for it
 /// would be a second way to do the thing the walk-up already does.
 fn locker_body(panel: &mut ChildSpawnerCommands, stored: &[StoredItem], store_key: &str) {
-    let occupied = stored.len();
+    let occupied = stacks(stored).len();
     let free = LOCKER_CAPACITY.saturating_sub(occupied);
     let accent = machine_accent(MachineKind::Locker);
     panel
@@ -6042,7 +6091,17 @@ fn locker_body(panel: &mut ChildSpawnerCommands, stored: &[StoredItem], store_ke
                 ));
             });
     }
-    for (index, item) in stored.iter().enumerate() {
+    stored_item_rows(panel, stored, accent);
+    panel.spawn(label(
+        "Take returns items to a free hand or backpack slot.",
+        13.0,
+        TEXT_SECONDARY,
+    ));
+}
+
+/// One row per stored item, each with a button to take it back.
+fn stored_item_rows(panel: &mut ChildSpawnerCommands, stored: &[StoredItem], accent: Color) {
+    for (index, (item, count)) in stacks(stored).into_iter().enumerate() {
         panel.spawn((Node {
             width: percent(100), flex_shrink: 0.0, align_items: AlignItems::Center,
             padding: UiRect::all(px(12)), column_gap: px(14),
@@ -6054,18 +6113,197 @@ fn locker_body(panel: &mut ChildSpawnerCommands, stored: &[StoredItem], store_ke
                 flex_direction: FlexDirection::Column, flex_grow: 1.0, flex_basis: px(0),
                 min_width: px(0), row_gap: px(6), ..default()
             }).with_children(|copy| {
-                copy.spawn(label(&item.name, 17.0, TEXT));
+                copy.spawn(Node { column_gap: px(8), align_items: AlignItems::Center, ..default() })
+                    .with_children(|name| {
+                        name.spawn(label(&item.name, 17.0, TEXT));
+                        if count > 1 { name.spawn(label(format!("×{count}"), 17.0, accent)); }
+                    });
                 if !item.detail.is_empty() { copy.spawn(label(&item.detail, 14.0, TEXT_SECONDARY)); }
             });
             row.spawn(styled_button("Take", PanelAction::Take(item.item), ButtonTone::Primary))
-                .insert(TooltipSource::new(format!("Take {}", item.name), "Moves this item into a free carry slot, or sets it beside the locker if you are full."));
+                .insert(TooltipSource::new(format!("Take {}", item.name), "Moves this item into a free carry slot, or sets it down beside you if you are full."));
         });
     }
+}
+
+/// How full the mailbox is and who is on the way to it.
+#[derive(Clone, Default, PartialEq)]
+struct Deliveries {
+    /// Spaces taken by what is already in.
+    in_box: usize,
+    /// Further spaces what is on the way will take, once it stacks.
+    arriving: usize,
+    /// Courier and what they are bringing.
+    coming: Vec<(String, String)>,
+}
+
+fn deliveries(view: &StorageView) -> Deliveries {
+    use crate::containers::{spaces, stack_key_of};
+    let held: Vec<_> = view
+        .kinds
+        .iter()
+        .filter(|(_, machine)| machine.kind == MachineKind::Mailbox)
+        .map(|(entity, _)| entity)
+        .min()
+        .map_or_else(Vec::new, |mailbox| stored_in(mailbox, &view.stored))
+        .into_iter()
+        .map(|item| stack_key_of(&view.parts, item))
+        .collect();
+    let on_the_way = view
+        .parcels
+        .iter()
+        .flat_map(|(_, parcel)| parcel.items.iter().copied());
+    let in_box = spaces(held.iter().copied());
+    let mut coming: Vec<_> = view
+        .parcels
+        .iter()
+        .map(|(member, parcel)| (member.name.clone(), parcel.contents.clone()))
+        .collect();
+    coming.sort();
+    Deliveries {
+        in_box,
+        arriving: spaces(held.into_iter().chain(on_the_way)) - in_box,
+        coming,
+    }
+}
+
+/// The mailbox: how full it is, then what is in it.
+///
+/// Spaces a courier is still walking over with show on the bar, dimmer, so a
+/// box that looks half empty never surprises anyone by being full.
+fn mailbox_body(panel: &mut ChildSpawnerCommands, stored: &[StoredItem], deliveries: &Deliveries) {
+    let accent = machine_accent(MachineKind::Mailbox);
+    let title = section_title_color(MachineKind::Mailbox);
+    mailbox_gauge(panel, deliveries);
+    panel.spawn(label("IN THE BOX", 13.0, title));
+    if stored.is_empty() {
+        panel
+            .spawn((
+                Node {
+                    width: percent(100),
+                    padding: UiRect::axes(px(12), px(10)),
+                    border_radius: BorderRadius::all(px(6)),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                BackgroundColor(INSET_BG),
+            ))
+            .with_children(|row| {
+                row.spawn(label("Empty", 14.0, TEXT_DIM));
+            });
+    }
+    stored_item_rows(panel, stored, accent);
+}
+
+/// "7 / 12" over a bar: posted spaces solid, spaces on the way dim.
+fn mailbox_gauge(panel: &mut ChildSpawnerCommands, deliveries: &Deliveries) {
+    use crate::mailbox::MAILBOX_CAPACITY;
+    let accent = machine_accent(MachineKind::Mailbox);
+    let coming = deliveries.arriving;
+    panel
+        .spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(10),
+                padding: UiRect::all(px(14)),
+                border_radius: BorderRadius::all(px(6)),
+                flex_shrink: 0.0,
+                ..default()
+            },
+            BackgroundColor(INSET_BG),
+        ))
+        .with_children(|gauge| {
+            gauge
+                .spawn(Node {
+                    width: percent(100),
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    ..default()
+                })
+                .with_children(|header| {
+                    header.spawn(label(
+                        "MAILBOX",
+                        13.0,
+                        section_title_color(MachineKind::Mailbox),
+                    ));
+                    header.spawn(label(
+                        format!("{} / {MAILBOX_CAPACITY}", deliveries.in_box),
+                        17.0,
+                        if deliveries.in_box + coming >= MAILBOX_CAPACITY {
+                            Color::srgb(1.0, 0.68, 0.54)
+                        } else {
+                            TEXT
+                        },
+                    ));
+                });
+            gauge
+                .spawn(Node {
+                    width: percent(100),
+                    column_gap: px(4),
+                    ..default()
+                })
+                .with_children(|bar| {
+                    for slot in 0..MAILBOX_CAPACITY {
+                        bar.spawn((
+                            Node {
+                                flex_grow: 1.0,
+                                height: px(7),
+                                border_radius: BorderRadius::all(px(2)),
+                                ..default()
+                            },
+                            BackgroundColor(if slot < deliveries.in_box {
+                                accent
+                            } else if slot < deliveries.in_box + coming {
+                                accent.with_alpha(0.35)
+                            } else {
+                                SECTION_BG
+                            }),
+                        ));
+                    }
+                });
+        });
+}
+
+/// The window's view of incoming mail: how full the box is, then each courier
+/// on the way.
+fn deliveries_section(panel: &mut ChildSpawnerCommands, deliveries: &Deliveries) {
+    let accent = machine_accent(MachineKind::Mailbox);
     panel.spawn(label(
-        "Take returns items to a free hand or backpack slot.",
+        "DELIVERIES",
         13.0,
-        TEXT_SECONDARY,
+        section_title_color(MachineKind::DeliveryWindow),
     ));
+    mailbox_gauge(panel, deliveries);
+    for (courier, contents) in &deliveries.coming {
+        panel
+            .spawn((
+                Node {
+                    width: percent(100),
+                    flex_shrink: 0.0,
+                    flex_direction: FlexDirection::Column,
+                    padding: UiRect::axes(px(12), px(9)),
+                    row_gap: px(4),
+                    border: UiRect::left(px(3)),
+                    border_radius: BorderRadius::all(px(6)),
+                    ..default()
+                },
+                BackgroundColor(INSET_BG),
+                BorderColor::all(accent.with_alpha(0.5)),
+            ))
+            .with_children(|row| {
+                row.spawn(Node {
+                    column_gap: px(10),
+                    align_items: AlignItems::Center,
+                    ..default()
+                })
+                .with_children(|name| {
+                    name.spawn(label(courier, 16.0, TEXT));
+                    name.spawn(label("On the way", 13.0, TEXT_SECONDARY));
+                });
+                row.spawn(label(contents, 13.0, TEXT));
+            });
+    }
 }
 
 /// The counter tray.
@@ -6163,6 +6401,7 @@ fn delivery_window_body(
     db: &ChemDb,
     slots: [DeliverySlotView<'_>; 3],
     visitors: &[WindowVisitor],
+    deliveries: &Deliveries,
 ) {
     let accent = machine_accent(MachineKind::DeliveryWindow);
     let title = section_title_color(MachineKind::DeliveryWindow);
@@ -6270,6 +6509,8 @@ fn delivery_window_body(
                 delivery_slot_card(tray, db, slot, entity, loaded, marked, reacting);
             }
         });
+
+    deliveries_section(panel, deliveries);
 }
 
 fn delivery_slot_card(
@@ -7239,9 +7480,10 @@ fn carried_footer(
         | MachineKind::Grinder
         | MachineKind::Analyzer
         | MachineKind::ReactionChamber => 1,
-        MachineKind::StandingBoard | MachineKind::Locker | MachineKind::MedicalSupplyIntake => {
-            return
-        }
+        MachineKind::StandingBoard
+        | MachineKind::Locker
+        | MachineKind::MedicalSupplyIntake
+        | MachineKind::Mailbox => return,
     };
     let item_in = |slot: CarrySlot| {
         carried
@@ -10380,6 +10622,21 @@ fn update_ai_request_slot(
 // ---------------------------------------------------------------------------
 // Discovery toast
 // ---------------------------------------------------------------------------
+
+/// A purchase the mailbox had no room for.
+fn announce_mailbox_full(
+    mut refused: MessageReader<crate::mailbox::MailboxFull>,
+    mut toasts: MessageWriter<ShowToast>,
+) {
+    if refused.read().last().is_some() {
+        toasts.write(ShowToast {
+            kicker: "",
+            title: "Mailbox full".to_string(),
+            subtitle: String::new(),
+            background: Color::srgba(0.24, 0.12, 0.09, 0.94),
+        });
+    }
+}
 
 #[derive(Component)]
 struct Toast(Timer);
@@ -15226,6 +15483,7 @@ mod tests {
                 rgb: [200, 60, 60],
                 percent: 60,
             }),
+            stack: None,
         };
         let bare = StoredItem {
             item: Entity::PLACEHOLDER,
@@ -15233,6 +15491,7 @@ mod tests {
             detail: String::new(),
             icon: ItemIcon::Glyph(BookIcon::Inject),
             liquid: None,
+            stack: None,
         };
         // Through `Commands`, because that is what the panel itself uses -
         // `World::spawn` hands out a different spawner type, and the point of
@@ -15303,6 +15562,7 @@ mod tests {
                     detail: "30u water".into(),
                     icon: ItemIcon::Glass,
                     liquid: None,
+                    stack: None,
                 },
             )
         };

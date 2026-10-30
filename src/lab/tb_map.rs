@@ -8244,6 +8244,11 @@ fn the_map_still_places_every_machine() {
             MachineKind::MedicalSupplyIntake,
             Vec3::new(-11.75, 1.0, -1.15),
         ),
+        (
+            "mailbox.main",
+            MachineKind::Mailbox,
+            Vec3::new(0.5, 1.0, 4.0),
+        ),
     ];
 
     let fallback = super::legacy_machine_spots();
@@ -8267,6 +8272,18 @@ fn the_map_still_places_every_machine() {
                     .distance(Vec3::new(-6.0, 1.0, 2.25))
                     < 0.001
             );
+            continue;
+        }
+        if *id == "mailbox.main" {
+            // The fallback still has a Prep doorway where the map walls it up.
+            assert!(
+                placement
+                    .transform
+                    .translation
+                    .distance(Vec3::new(0.5, 1.0, 5.3))
+                    < 0.001
+            );
+            assert!((placement.transform.rotation * Vec3::Z).distance(Vec3::NEG_X) < 0.000_01);
             continue;
         }
         assert!(
@@ -8318,7 +8335,7 @@ fn the_map_still_places_every_machine() {
         );
         let expected_angles = match *id {
             "grinder.main" | "delivery.public" => "0 180 0",
-            "board.main" => "0 -90 0",
+            "board.main" | "mailbox.main" => "0 -90 0",
             "delivery.medical" | "reactor.main" => "0 90 0",
             _ => "0 0 0",
         };
@@ -8443,6 +8460,48 @@ fn medical_storage_is_against_the_ward_wall_and_the_mailbox_has_delivery_room_ac
         nav.path(crate::lab::SPAWN_SPOT, standing).is_some(),
         "the chemist must reach the mailbox"
     );
+}
+
+#[test]
+fn the_lab_mailbox_goes_through_the_lobby_wall_into_the_storeroom() {
+    let map = parse();
+    let areas = authored_walkable_areas();
+    let marker = map
+        .iter()
+        .find(|entity| property(entity, "id").as_deref() == Some("mailbox.main"))
+        .unwrap();
+    let (x, z) = origin_xz(marker).unwrap();
+    let yaw: f32 = property(marker, "angles")
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mailbox = bevy::prelude::Transform::from_xyz(x, 1.0, z)
+        .with_rotation(bevy::prelude::Quat::from_rotation_y(yaw.to_radians()));
+    let chemist_face = mailbox.rotation * Vec3::Z;
+    let storeroom = Vec3::new(x, 0.0, z) + chemist_face * 0.8;
+    let lobby = Vec3::new(x, 0.0, z) - chemist_face * 0.8;
+    assert_eq!(areas.room_at(storeroom), Some("Prep & Storage"));
+    assert_eq!(areas.room_at(lobby), Some("Lobby"));
+    assert!(crate::mailbox::on_chemist_side(&mailbox, storeroom));
+    assert!(!crate::mailbox::on_chemist_side(&mailbox, lobby));
+
+    let nav = NavGraph::build(&areas, NAV_RADIUS);
+    assert!(
+        nav.path(crate::lab::COUNTER_SPOT, lobby).is_some(),
+        "couriers must reach the mailbox's lobby face"
+    );
+    assert!(
+        nav.path(crate::lab::SPAWN_SPOT, storeroom).is_some(),
+        "the chemist must reach the mailbox's storeroom face"
+    );
+    assert!(crate::interaction::authority_target_in_reach(
+        storeroom.with_y(crate::player::EYE_HEIGHT),
+        mailbox.translation,
+        crate::interaction::REACH
+    ));
 }
 
 #[test]

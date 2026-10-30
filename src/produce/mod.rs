@@ -14,7 +14,7 @@
 //! (`shift::RequisitionKind::ProduceCrate`, spent against Cargo's). Both
 //! routes end here, at [`spawn_named_delivery`], which is everything a
 //! scheduled haul used to do on its own timer, now driven by a purchase
-//! instead.
+//! instead. The haul is posted into the lab's [`crate::mailbox`].
 
 use bevy::prelude::*;
 use bevy_common_assets::ron::RonAssetPlugin;
@@ -24,17 +24,13 @@ use rand::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::chem_data::ChemDb;
+use crate::containers::StackKey;
 use crate::crew::{CrewMember, CrewPhase, CrewRoute};
-use crate::lab::{DeliveryLane, DeliveryStations, COUNTER_TOP};
+use crate::mailbox::{Mail, Parcel};
 use crate::net::is_authority;
 use crate::orders::StationData;
 use crate::radio::{channel_for, RadioEntry, RadioLog};
 use crate::AppState;
-
-/// Radius of a produce item, in metres.
-const ITEM_RADIUS: f32 = 0.07;
-/// Gap between items laid out on the counter.
-const ITEM_SPACING: f32 = 0.26;
 
 pub struct ProducePlugin;
 
@@ -265,6 +261,11 @@ impl ProduceCatalog {
         self.kinds.iter()
     }
 
+    /// The most items one balanced crate can hold.
+    pub fn max_per_delivery(&self) -> usize {
+        self.items_per_delivery.1 as usize
+    }
+
     pub fn packs(&self) -> &[ProducePack] {
         &self.packs
     }
@@ -279,6 +280,9 @@ impl ProduceCatalog {
         &self.courier
     }
 }
+
+/// Radius of a produce item, in metres.
+const ITEM_RADIUS: f32 = 0.07;
 
 /// Shared mesh, and one material per kind so a poppy reads as a poppy across
 /// the room.
@@ -455,35 +459,59 @@ pub fn courier_present(
     present_crew.iter().any(|member| member.name == name)
 }
 
-/// Spawns `name` (looked up in the roster) carrying `items`, in her own lane
-/// at the counter, clear of whoever is queuing for an order — the same
-/// mechanics a scheduled haul used to drive off its own timer, now driven by
-/// a purchase instead.
+/// Sends `name` (looked up in the roster) to the mailbox's lobby face
+/// carrying `items`, with their space in it reserved from now on.
 ///
 /// Ivy also lives in Botany, so the resident walks over when she can, and a
 /// second Ivy is spawned only when the station has none.
 ///
-/// Returns whether anyone is bringing it: a name not found on the roster, or
-/// a resident who is down or busy, and the caller refunds the purchase.
+/// Returns whether anyone is bringing it: no room for the whole haul, a name
+/// not found on the roster, or a resident who is down or busy, and the caller
+/// refunds the purchase. `owed` is what is already paid for and not yet on its
+/// way; see [`Mail::fits`].
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_named_delivery(
     commands: &mut Commands,
     residents: &mut crate::crew::AvailableResidents,
     station: &StationData,
+    catalog: &ProduceCatalog,
+    mail: &mut Mail,
+    owed: &[Option<StackKey>],
     name: &str,
     items: Vec<ProduceId>,
 ) -> bool {
     if items.is_empty() {
         return false;
     }
+    let Some(spot) = mail.posting_spot() else {
+        return false;
+    };
     let Some(def) = station.crew.iter().find(|member| member.name == name) else {
         warn!("no crew member named '{name}' to deliver produce");
         return false;
     };
-    let Some(courier) = crate::crew::recall_or_spawn_crew_member(commands, residents, def, -1.1)
+    // Reserved before anyone is sent, so a courier never walks over with
+    // something that will not fit. Recalling can still fail after this; the
+    // claim then lapses at the end of the frame.
+    let keys: Vec<_> = items
+        .iter()
+        .map(|kind| Some(StackKey::Produce(*kind)))
+        .collect();
+    if mail.reserve(&keys, owed).is_none() {
+        return false;
+    }
+    let Some(courier) = crate::crew::recall_or_spawn_crew_member(commands, residents, def, 0.0)
     else {
         return false;
     };
-    commands.entity(courier).insert(ProduceDelivery { items });
+    commands.entity(courier).insert((
+        Parcel {
+            items: keys,
+            contents: describe(catalog, &items),
+        },
+        ProduceDelivery { items },
+        CrewRoute::to(spot),
+    ));
     true
 }
 
@@ -502,47 +530,49 @@ pub fn balanced_crate(
     balanced_delivery_items(catalog, present, count, rng)
 }
 
-/// Puts the delivery down once she reaches the counter, then sends her out.
+/// Posts the delivery once she reaches the mailbox, then sends her out.
 ///
-/// No hand-off: she leaves it on the counter and goes, so collecting produce
-/// never competes with a crew member waiting on an order.
+/// No hand-off: she posts it and goes, so collecting produce never competes
+/// with a crew member waiting on an order. Its space was reserved when she was
+/// sent, and moves from her [`Parcel`] to the box in the same flush.
 fn unload_produce(
     mut commands: Commands,
     // Still needed, but only to name the haul over the radio — the items
     // themselves are dressed from the catalog on each end.
     catalog: Option<Res<ProduceCatalog>>,
     mut radio: ResMut<RadioLog>,
-    stations: Option<Res<DeliveryStations>>,
-    mut couriers: Query<(Entity, &CrewMember, &ProduceDelivery, &mut CrewRoute)>,
+    mail: Mail,
+    mut couriers: Query<(
+        Entity,
+        &CrewMember,
+        &ProduceDelivery,
+        &mut CrewRoute,
+        &Transform,
+    )>,
 ) {
     let Some(catalog) = catalog else {
         return;
     };
 
-    for (entity, member, delivery, mut route) in &mut couriers {
+    for (entity, member, delivery, mut route, at) in &mut couriers {
         if route.phase != CrewPhase::Waiting {
             continue;
         }
 
-        // Laid out in a row so several items do not stack in one spot.
-        let station = stations
-            .as_deref()
-            .cloned()
-            .unwrap_or_default()
-            .station(DeliveryLane::Public);
-        let base = station.drop_position(COUNTER_TOP + ITEM_RADIUS);
-        let across = station.transform.rotation * Vec3::X;
-        let span = (delivery.items.len() as f32 - 1.0) * ITEM_SPACING;
-        for (index, kind) in delivery.items.iter().enumerate() {
-            let offset = -span * 0.5 + index as f32 * ITEM_SPACING;
-            spawn_produce(&mut commands, *kind, base + across * offset);
+        // No mailbox left to post into: she leaves it at her feet.
+        let target = mail.delivery_target();
+        for kind in &delivery.items {
+            let item = spawn_produce(&mut commands, *kind, at.translation);
+            if let Some((mailbox, box_at)) = target {
+                crate::mailbox::put_in(&mut commands, item, mailbox, box_at);
+            }
         }
 
         radio.push(
             RadioEntry::new(
                 channel_for(&member.role),
                 format!(
-                    "Dropped {} off at the window. Grinder's all yours.",
+                    "Posted {} in your mailbox. Grinder's all yours.",
                     describe(&catalog, &delivery.items)
                 ),
             )
@@ -551,7 +581,9 @@ fn unload_produce(
         );
         info!("{} delivered {} produce", member.name, delivery.items.len());
 
-        commands.entity(entity).remove::<ProduceDelivery>();
+        commands
+            .entity(entity)
+            .remove::<(ProduceDelivery, Parcel)>();
         route.leave();
     }
 }

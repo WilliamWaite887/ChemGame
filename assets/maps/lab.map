@@ -2736,6 +2736,15 @@
 "kind" "MedicalSupplyIntake"
 "angles" "0 0 0"
 }
+// The lab's mailbox, through the walled-up Prep doorway: couriers post from
+// the lobby, the chemist opens it from the storeroom.
+{
+"classname" "machine_spot"
+"origin" "-160 -20 40"
+"id" "mailbox.main"
+"kind" "Mailbox"
+"angles" "0 -90 0"
+}
 // Medical's way into Shared Storage. Training keeps it shut like every door.
 {
 "classname" "door_spot"

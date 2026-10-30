@@ -47,6 +47,8 @@ mod labels;
 mod legal;
 mod local_input;
 mod machines;
+/// Where every delivery to the lab is posted.
+mod mailbox;
 mod menu;
 mod nav;
 mod net;
@@ -201,7 +203,7 @@ fn main() {
             // which owns the sign it watches.
             shift::ImpatiencePlugin,
         ),
-        produce::ProducePlugin,
+        (produce::ProducePlugin, mailbox::MailboxPlugin),
         // The station's two talking channels, nested together to stay inside
         // Bevy's 16-plugin tuple limit. `speech` is the radio's sibling: what
         // the crew say out loud where they are standing, rather than what the

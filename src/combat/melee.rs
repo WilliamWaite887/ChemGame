@@ -19,7 +19,7 @@ use crate::audio::{EmitWorldSfx, Sfx};
 use crate::body::{ApplyHeldRequested, Bloodstream, Body};
 use crate::containers::{item_in_hand, InventorySlot};
 use crate::hazards::{HazardFelt, HazardKind};
-use crate::lab::{DeliveryStation, Solid};
+use crate::lab::Solid;
 use crate::machines::chemist_entity;
 use crate::player::Chemist;
 use crate::stagecraft::{ActionCue, ActionKind};
@@ -377,23 +377,16 @@ pub(crate) fn handle_melee(
     }
 }
 
-/// A bought weapon, on the counter — the melee counterpart of
-/// `shift::spawn_purchased_item`. `sideways` keeps two purchases apart.
-pub fn spawn_melee_weapon(
-    commands: &mut Commands,
-    kind: MeleeKind,
-    station: DeliveryStation,
-    sideways: f32,
-) {
-    commands.spawn((
-        MeleeWeapon(kind),
-        Transform::from_translation(
-            station.drop_position(crate::lab::COUNTER_TOP + kind.size().y * 0.5)
-                - (station.transform.rotation * Vec3::X) * sideways,
-        ),
-        Replicated,
-        crate::until_we_leave_the_lab(),
-    ));
+/// A bought weapon, for the caller to post in the mailbox.
+pub fn spawn_melee_weapon(commands: &mut Commands, kind: MeleeKind) -> Entity {
+    commands
+        .spawn((
+            MeleeWeapon(kind),
+            Transform::default(),
+            Replicated,
+            crate::until_we_leave_the_lab(),
+        ))
+        .id()
 }
 
 /// Builds the mesh wherever one appears: spawn on the authority, dress

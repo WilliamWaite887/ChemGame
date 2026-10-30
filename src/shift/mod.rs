@@ -24,11 +24,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::antagonist::SecuritySuspicion;
 use crate::chem_data::ChemDb;
-use crate::containers::{spawn_container, Container, ContainerKind};
+use crate::containers::{spawn_container, Container, ContainerKind, StackKey};
 use crate::crew::{CrewMember, NotResident};
 use crate::knowledge::Knowledge;
-use crate::lab::{DeliveryLane, DeliveryStation, DeliveryStations, COUNTER_DROP_Z, COUNTER_TOP};
 use crate::machines::{self, Machine, MachineKind, Overclock};
+use crate::mailbox::{Mail, MailboxFull};
 use crate::net::is_authority;
 use crate::orders::{
     Department, ForecastDef, GlasswarePackId, OrderConfig, RampDef, RequestDef, Requisition, Shift,
@@ -589,6 +589,21 @@ impl RequisitionKind {
         }
     }
 
+    /// What this posts in the mailbox, as it stacks, which has to fit before
+    /// it can be bought. A produce crate's contents are rolled later, so it
+    /// asks for the most it could be with nothing stacking.
+    pub fn mail_items(self, catalog: Option<&ProduceCatalog>) -> Vec<Option<StackKey>> {
+        match self {
+            RequisitionKind::ProduceCrate => {
+                vec![None; catalog.map_or(0, ProduceCatalog::max_per_delivery)]
+            }
+            // Filled bottles: never a stack.
+            RequisitionKind::AntitoxinCrate | RequisitionKind::KitchenCarePackage => vec![None],
+            // The restock waits for room on its own; the rest deliver nothing.
+            _ => Vec::new(),
+        }
+    }
+
     /// Which department's standing this draws from.
     ///
     /// A content call, not an architectural one: Cargo fits glassware and
@@ -646,7 +661,8 @@ pub fn apply_requisition(
     rng: &mut impl Rng,
     db: &ChemDb,
     suspicion: Option<&mut SecuritySuspicion>,
-    delivery_station: DeliveryStation,
+    mail: &mut Mail,
+    owed: &[Option<StackKey>],
     kind: RequisitionKind,
 ) -> bool {
     // A crate with no courier to bring it would be money for nothing.
@@ -674,6 +690,9 @@ pub fn apply_requisition(
                     commands,
                     residents,
                     station,
+                    catalog,
+                    mail,
+                    owed,
                     catalog.courier_name(),
                     items,
                 ) {
@@ -687,10 +706,10 @@ pub fn apply_requisition(
             knowledge.award_research(RESEARCH_GRANT);
         }
         RequisitionKind::AntitoxinCrate => {
-            gift_container(commands, db, delivery_station, "dylovene");
+            gift_container(commands, db, mail, "dylovene");
         }
         RequisitionKind::KitchenCarePackage => {
-            gift_container(commands, db, delivery_station, "saline_glucose");
+            gift_container(commands, db, mail, "saline_glucose");
         }
         RequisitionKind::SecondOpinion => {
             shift.requisition.quack_wards += 1;
@@ -719,31 +738,21 @@ pub fn apply_requisition(
 /// What a research grant is worth.
 pub const RESEARCH_GRANT: u32 = 2;
 
-/// Drops a filled bottle at the counter's vial-drop spot, as an instant
-/// requisition's whole effect.
+/// Posts a filled bottle in the mailbox, as an instant requisition's whole
+/// effect.
 ///
 /// Reuses the exact "gift a filled container" idiom `obsessed::leaves_token`
 /// already uses: `spawn_container` for the empty vessel, then a queued
 /// command to fill it once it exists (`Container` isn't available to write
 /// synchronously from a plain `&mut Commands`). Filled to the bottle's full
 /// capacity rather than a token amount — this is a real crate, not a nudge.
-fn gift_container(
-    commands: &mut Commands,
-    db: &ChemDb,
-    station: DeliveryStation,
-    reagent_key: &str,
-) {
+fn gift_container(commands: &mut Commands, db: &ChemDb, mail: &mut Mail, reagent_key: &str) {
     let Some(reagent) = db.reagents.id_of(reagent_key) else {
         warn!("requisition gifts unknown reagent '{reagent_key}'");
         return;
     };
-    let (_, height) = ContainerKind::Bottle.dimensions();
-    let token = spawn_container(
-        commands,
-        ContainerKind::Bottle,
-        station.drop_position(COUNTER_TOP + height * 0.5)
-            - (station.transform.rotation * Vec3::X) * 0.6,
-    );
+    let token = spawn_container(commands, ContainerKind::Bottle, Vec3::ZERO);
+    post(commands, mail, token, None);
     let amount = ContainerKind::Bottle.capacity();
     let ph = db.reagents.get(reagent).ph;
     commands.queue(move |world: &mut World| {
@@ -876,6 +885,46 @@ impl NpcRequisitionKind {
         })
     }
 
+    /// What this posts in the mailbox, as it stacks, which has to fit before
+    /// it can be bought. An Overclock that only tops up the one already in
+    /// the lab posts nothing.
+    pub fn mail_items(
+        self,
+        station: &StationData,
+        catalog: Option<&ProduceCatalog>,
+        overclock_exists: bool,
+    ) -> Vec<Option<StackKey>> {
+        let empty = |kind| vec![Some(StackKey::Empty(kind))];
+        match self {
+            NpcRequisitionKind::IvyPack(id) => catalog
+                .and_then(|catalog| catalog.pack(id))
+                .map_or_else(Vec::new, |pack| {
+                    pack.expand_items()
+                        .into_iter()
+                        .map(|kind| Some(StackKey::Produce(kind)))
+                        .collect()
+                }),
+            NpcRequisitionKind::SatoPack(id) => station
+                .config
+                .supply
+                .pack(id)
+                .map_or_else(Vec::new, |pack| {
+                    restock::glassware(pack.beakers, pack.large)
+                }),
+            NpcRequisitionKind::IvyCrop(_) => Vec::new(),
+            NpcRequisitionKind::LindqvistOverclock if overclock_exists => Vec::new(),
+            NpcRequisitionKind::LindqvistSyringeGun => empty(ContainerKind::SyringeGun),
+            NpcRequisitionKind::LindqvistPressureSprayer => empty(ContainerKind::PressureSprayer),
+            NpcRequisitionKind::SatoWaterGun => empty(ContainerKind::WaterGun),
+            NpcRequisitionKind::LindqvistChemicalJet => empty(ContainerKind::ChemicalJet),
+            NpcRequisitionKind::LindqvistOverclock
+            | NpcRequisitionKind::LindqvistWrench
+            | NpcRequisitionKind::BexBaton
+            | NpcRequisitionKind::BexStaff
+            | NpcRequisitionKind::LindqvistAxe => vec![None],
+        }
+    }
+
     /// In credits, at the seller's own standing.
     pub fn price(
         self,
@@ -908,7 +957,7 @@ pub fn apply_npc_requisition(
     catalog: Option<&ProduceCatalog>,
     pending: &mut PendingRestock,
     overclocks: &mut Query<&mut Overclock>,
-    delivery_station: DeliveryStation,
+    mail: &mut Mail,
     estranged: &crate::estrangement::Estranged,
     already_present: bool,
     botany: Option<&mut crate::utility_ai::BotanyWorkState>,
@@ -955,6 +1004,9 @@ pub fn apply_npc_requisition(
                 commands,
                 residents,
                 station,
+                catalog,
+                mail,
+                &pending.owed(),
                 owner,
                 pack.expand_items(),
             ) {
@@ -975,34 +1027,27 @@ pub fn apply_npc_requisition(
             if let Some(mut existing) = overclocks.iter_mut().next() {
                 existing.charges += machines::OVERCLOCK_CHARGES;
             } else {
-                machines::spawn_overclock(commands, delivery_station);
+                let tool = machines::spawn_overclock(commands);
+                post(commands, mail, tool, None);
             }
             true
         }
         NpcRequisitionKind::LindqvistSyringeGun => {
-            spawn_purchased_item(commands, ContainerKind::SyringeGun, delivery_station, 0.6);
+            spawn_purchased_item(commands, mail, ContainerKind::SyringeGun);
             true
         }
         NpcRequisitionKind::LindqvistPressureSprayer => {
-            spawn_purchased_item(
-                commands,
-                ContainerKind::PressureSprayer,
-                delivery_station,
-                0.9,
-            );
+            spawn_purchased_item(commands, mail, ContainerKind::PressureSprayer);
             true
         }
         NpcRequisitionKind::SatoWaterGun => {
-            spawn_purchased_item(commands, ContainerKind::WaterGun, delivery_station, 0.6);
+            spawn_purchased_item(commands, mail, ContainerKind::WaterGun);
             true
         }
         NpcRequisitionKind::LindqvistWrench => {
-            crate::combat::spawn_melee_weapon(
-                commands,
-                crate::combat::MeleeKind::Wrench,
-                delivery_station,
-                0.3,
-            );
+            let weapon =
+                crate::combat::spawn_melee_weapon(commands, crate::combat::MeleeKind::Wrench);
+            post(commands, mail, weapon, None);
             true
         }
         NpcRequisitionKind::BexStaff | NpcRequisitionKind::LindqvistAxe => {
@@ -1011,20 +1056,18 @@ pub fn apply_npc_requisition(
             } else {
                 crate::combat::MeleeKind::Axe
             };
-            crate::combat::spawn_melee_weapon(commands, weapon, delivery_station, 0.45);
+            let weapon = crate::combat::spawn_melee_weapon(commands, weapon);
+            post(commands, mail, weapon, None);
             true
         }
         NpcRequisitionKind::LindqvistChemicalJet => {
-            spawn_purchased_item(commands, ContainerKind::ChemicalJet, delivery_station, 0.75);
+            spawn_purchased_item(commands, mail, ContainerKind::ChemicalJet);
             true
         }
         NpcRequisitionKind::BexBaton => {
-            crate::combat::spawn_melee_weapon(
-                commands,
-                crate::combat::MeleeKind::Baton,
-                delivery_station,
-                0.3,
-            );
+            let weapon =
+                crate::combat::spawn_melee_weapon(commands, crate::combat::MeleeKind::Baton);
+            post(commands, mail, weapon, None);
             true
         }
     }
@@ -1033,22 +1076,18 @@ pub fn apply_npc_requisition(
 /// Materializes a bought confrontation item at the counter, empty and ready
 /// to load — the `Container`-item counterpart of `machines::spawn_overclock`
 /// ("arrives instantly, no courier"), reusing `gift_container`'s own
-/// positioning idiom below it. `sideways` keeps two items bought close
-/// together (or the same item bought twice) from spawning exactly on top of
-/// one another.
-fn spawn_purchased_item(
-    commands: &mut Commands,
-    kind: ContainerKind,
-    station: DeliveryStation,
-    sideways: f32,
-) {
-    let (_, height) = kind.dimensions();
-    spawn_container(
-        commands,
-        kind,
-        station.drop_position(COUNTER_TOP + height * 0.5)
-            - (station.transform.rotation * Vec3::X) * sideways,
-    );
+/// mailbox idiom below it.
+fn spawn_purchased_item(commands: &mut Commands, mail: &mut Mail, kind: ContainerKind) {
+    let item = spawn_container(commands, kind, Vec3::ZERO);
+    post(commands, mail, item, Some(StackKey::Empty(kind)));
+}
+
+/// Posts something just bought. The handler checked for room before taking
+/// the money, so this cannot fail while there is a mailbox at all.
+fn post(commands: &mut Commands, mail: &mut Mail, item: Entity, key: Option<StackKey>) {
+    if !mail.post(commands, item, key) {
+        warn!("a purchase found no room in the mailbox after being paid for");
+    }
 }
 
 /// Spend standing on a department's supplies, any time affordability holds.
@@ -1089,7 +1128,11 @@ fn handle_requisition(
     db: Res<ChemDb>,
     mut suspicion: Option<ResMut<SecuritySuspicion>>,
     mut radio: ResMut<RadioLog>,
-    delivery_stations: Option<Res<DeliveryStations>>,
+    (mut mail, pending, mut full): (
+        Mail,
+        Res<PendingRestock>,
+        MessageWriter<ToClients<MailboxFull>>,
+    ),
 ) {
     let Some(station) = station else {
         return;
@@ -1099,11 +1142,6 @@ fn handle_requisition(
         if !is_board(request.board, &boards) {
             continue;
         }
-        let delivery_station = delivery_stations
-            .as_deref()
-            .cloned()
-            .unwrap_or_default()
-            .station(DeliveryLane::Public);
         let already_present = catalog
             .as_deref()
             .is_some_and(|catalog| produce::courier_present(catalog.courier_name(), &present_crew));
@@ -1114,6 +1152,16 @@ fn handle_requisition(
             .requisition_unlocks_at(request.kind)
             .is_some_and(|at| knowledge.known_count() < at)
         {
+            continue;
+        }
+        if !mail.fits(
+            &request.kind.mail_items(catalog.as_deref()),
+            &pending.owed(),
+        ) {
+            full.write(ToClients {
+                targets: SendTargets::Single(request.client_id),
+                message: MailboxFull,
+            });
             continue;
         }
         if !apply_requisition(
@@ -1128,7 +1176,8 @@ fn handle_requisition(
             &mut rng,
             &db,
             suspicion.as_deref_mut(),
-            delivery_station,
+            &mut mail,
+            &pending.owed(),
             request.kind,
         ) {
             continue;
@@ -1157,7 +1206,7 @@ fn handle_npc_requisition(
     mut shift: ResMut<Shift>,
     mut pending: ResMut<PendingRestock>,
     mut overclocks: Query<&mut Overclock>,
-    delivery_stations: Option<Res<DeliveryStations>>,
+    (mut mail, mut full): (Mail, MessageWriter<ToClients<MailboxFull>>),
     estranged: Option<Res<crate::estrangement::Estranged>>,
     present_crew: Query<&CrewMember, NotResident>,
     mut residents: crate::crew::AvailableResidents,
@@ -1177,12 +1226,17 @@ fn handle_npc_requisition(
         if !is_board(request.board, &boards) {
             continue;
         }
-        let delivery_station = delivery_stations
-            .as_deref()
-            .cloned()
-            .unwrap_or_default()
-            .station(DeliveryLane::Public);
         let already_present = produce::courier_present(request.kind.owner(), &present_crew);
+        let needs = request
+            .kind
+            .mail_items(&station, catalog.as_deref(), !overclocks.is_empty());
+        if !mail.fits(&needs, &pending.owed()) {
+            full.write(ToClients {
+                targets: SendTargets::Single(request.client_id),
+                message: MailboxFull,
+            });
+            continue;
+        }
         if !apply_npc_requisition(
             &mut commands,
             &mut residents,
@@ -1191,7 +1245,7 @@ fn handle_npc_requisition(
             catalog.as_deref(),
             &mut pending,
             &mut overclocks,
-            delivery_station,
+            &mut mail,
             estranged,
             already_present,
             botany.as_deref_mut(),
@@ -3014,7 +3068,7 @@ mod tests {
             RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
         ))
         .init_state::<AppState>()
-        .add_plugins(ShiftPlugin)
+        .add_plugins((ShiftPlugin, crate::mailbox::MailboxPlugin))
         .init_resource::<Shift>()
         .init_resource::<RadioLog>()
         .init_resource::<PendingRestock>()
@@ -3022,6 +3076,8 @@ mod tests {
         .insert_resource(ChemDb(chemistry()))
         .insert_resource(station());
         app.finish();
+        app.world_mut()
+            .spawn((Machine::new(MachineKind::Mailbox), Transform::default()));
         app.world_mut()
             .resource_mut::<NextState<AppState>>()
             .set(AppState::Playing);
@@ -3493,23 +3549,52 @@ mod tests {
     }
 
     #[test]
-    fn an_instant_gift_drops_a_filled_bottle_at_the_counter() {
+    fn an_instant_gift_posts_a_filled_bottle_in_the_mailbox() {
         let (mut app, board) = with_standing(Department::Medical, 10);
         requisition(&mut app, board, RequisitionKind::AntitoxinCrate);
 
         let world = app.world_mut();
-        let mut query = world.query::<(&Container, &Transform)>();
-        let (container, transform) = query
+        let mut query = world.query::<(&Container, Option<&crate::containers::Stored>)>();
+        let (container, stored) = query
             .iter(world)
             .find(|(container, _)| container.kind == ContainerKind::Bottle)
-            .expect("an Antitoxin Crate should drop a bottle");
+            .expect("an Antitoxin Crate should post a bottle");
         assert!(
             !container.solution.is_empty(),
             "the bottle should arrive already filled, not just spawned"
         );
+        assert!(stored.is_some(), "should be posted in the mailbox");
+    }
+
+    #[test]
+    fn a_purchase_that_will_not_fit_is_refused_before_it_is_paid_for() {
+        let (mut app, board) = with_standing(Department::Medical, 10);
+        let mailbox = app
+            .world_mut()
+            .query::<(Entity, &Machine)>()
+            .iter(app.world())
+            .find(|(_, machine)| machine.kind == MachineKind::Mailbox)
+            .unwrap()
+            .0;
+        for _ in 0..crate::mailbox::MAILBOX_CAPACITY {
+            app.world_mut().spawn(crate::containers::Stored(mailbox));
+        }
+        let before = app.world().resource::<Shift>().credits;
+        requisition(&mut app, board, RequisitionKind::AntitoxinCrate);
+
+        assert_eq!(app.world().resource::<Shift>().credits, before);
+        assert!(
+            app.world_mut()
+                .query::<&Container>()
+                .iter(app.world())
+                .next()
+                .is_none(),
+            "nothing may be delivered into a full mailbox"
+        );
         assert_eq!(
-            transform.translation.z, COUNTER_DROP_Z,
-            "should land at the counter's drop spot"
+            app.world().resource::<Messages<MailboxFull>>().len(),
+            1,
+            "the buyer is told why"
         );
     }
 

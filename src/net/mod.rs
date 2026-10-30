@@ -925,6 +925,8 @@ fn register_replication(app: &mut App) {
         // guest's copy is what hides a stored beaker and what fills the panel
         // when they open the locker themselves.
         .replicate::<Stored>()
+        // Couriers on their way to the mailbox, for the delivery window's list.
+        .replicate::<crate::mailbox::Parcel>()
         // The Medical donation box's lock, which both ends' panels draw.
         .replicate::<crate::machines::DonationSealed>()
         .replicate::<Machine>()

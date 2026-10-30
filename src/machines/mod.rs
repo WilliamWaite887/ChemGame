@@ -19,14 +19,15 @@ use crate::chem_data::ChemDb;
 #[cfg(test)]
 use crate::containers::Hand;
 use crate::containers::{
-    active_hand_item, free_carry_slot, item_in_hand, set_down_lift, spawn_container, ActiveHand,
-    CarrySlot, Container, ContainerKind, HeldBy, InSlot, InSlotB, InSlotC, InventorySlot, Stored,
+    active_hand_item, free_carry_slot, item_in_hand, set_down_lift, spaces, spawn_container,
+    stack_key_of, ActiveHand, CarrySlot, Container, ContainerKind, HeldBy, InSlot, InSlotB,
+    InSlotC, InventorySlot, StackKey, StackParts, Stored,
 };
 use crate::interaction::{
     InteractRequested, InteractionMode, LeaveMachineRequested, MachineOpened,
 };
 use crate::knowledge::Knowledge;
-use crate::lab::{DeliveryStation, Solid};
+use crate::lab::Solid;
 use crate::net::is_authority;
 use crate::player::Chemist;
 use crate::produce::{Produce, ProduceCatalog, ProduceId};
@@ -143,13 +144,16 @@ pub enum MachineKind {
     Locker,
     /// A deliberate medicine donation, assessed by Medical staff.
     MedicalSupplyIntake,
+    /// Where deliveries to the lab are posted. A locker nothing can be put
+    /// into by hand; see [`crate::mailbox`].
+    Mailbox,
 }
 
 impl MachineKind {
     /// Every equipment kind. Authored map spots may repeat a kind (the paired
     /// ChemMaster 5000/mixer lanes do); this list is the code-owned catalogue used
     /// for geometry, fittings and legacy placement coverage.
-    pub const ALL: [MachineKind; 9] = [
+    pub const ALL: [MachineKind; 10] = [
         MachineKind::ChemMaster5000,
         MachineKind::MixingChamber,
         MachineKind::Grinder,
@@ -159,6 +163,7 @@ impl MachineKind {
         MachineKind::ReactionChamber,
         MachineKind::Locker,
         MachineKind::MedicalSupplyIntake,
+        MachineKind::Mailbox,
     ];
 
     pub fn label(self) -> &'static str {
@@ -172,6 +177,7 @@ impl MachineKind {
             MachineKind::ReactionChamber => "Reaction Chamber",
             MachineKind::Locker => "Storage Locker",
             MachineKind::MedicalSupplyIntake => "Medical supply intake",
+            MachineKind::Mailbox => "Mailbox",
         }
     }
 }
@@ -374,22 +380,21 @@ fn handle_overclock_use(
     }
 }
 
-/// Spawns a fresh [`Overclock`] tool at the counter, full charges. Only
-/// called when none exists anywhere yet — see `shift::
+/// Spawns a fresh [`Overclock`] tool, full charges, for the caller to post in
+/// the mailbox. Only called when none exists anywhere yet — see `shift::
 /// apply_npc_requisition`'s `LindqvistOverclock` arm, which tops an existing
 /// one up instead of calling this a second time.
-pub fn spawn_overclock(commands: &mut Commands, station: DeliveryStation) {
-    commands.spawn((
-        Overclock {
-            charges: OVERCLOCK_CHARGES,
-        },
-        Transform::from_translation(
-            station.drop_position(crate::lab::COUNTER_TOP)
-                - (station.transform.rotation * Vec3::X) * 0.4,
-        ),
-        Replicated,
-        crate::until_we_leave_the_lab(),
-    ));
+pub fn spawn_overclock(commands: &mut Commands) -> Entity {
+    commands
+        .spawn((
+            Overclock {
+                charges: OVERCLOCK_CHARGES,
+            },
+            Transform::default(),
+            Replicated,
+            crate::until_we_leave_the_lab(),
+        ))
+        .id()
 }
 
 /// Builds the tool's mesh wherever it appears — the same
@@ -817,7 +822,7 @@ type MachineSockets<'w, 's> = Query<
     ),
 >;
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn handle_machine_interact(
     mut commands: Commands,
     mut requests: MessageReader<FromClient<InteractRequested>>,
@@ -839,14 +844,16 @@ fn handle_machine_interact(
     stored: Query<(Entity, &Stored)>,
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
-    (mut opened, mut sounds): (
+    (mut opened, mut sounds, players, parts): (
         MessageWriter<ToClients<MachineOpened>>,
         Option<ResMut<Messages<EmitWorldSfx>>>,
+        Query<&Transform, With<Chemist>>,
+        StackParts,
     ),
 ) {
     let mut reserved_slots = HashSet::new();
     // Stores are deferred, so two this frame would both see the same free room.
-    let mut stored_now: std::collections::HashMap<Entity, usize> = default();
+    let mut stored_now: std::collections::HashMap<Entity, Vec<Option<StackKey>>> = default();
     for request in requests.read() {
         // The sender's identity comes from the connection, never from the
         // message. A client that could name its own player entity could act as
@@ -891,14 +898,24 @@ fn handle_machine_interact(
                         .is_ok_and(|(_, vessel, _)| vessel.is_some())
             }) {
                 let pending = stored_now.entry(request.target).or_default();
-                let room = stored
+                let key = stack_key_of(&parts, item);
+                let inside = stored
                     .iter()
                     .filter(|(_, shut_in)| shut_in.0 == request.target)
-                    .count()
-                    + *pending
-                    < capacity;
+                    .map(|(inside, _)| inside);
+                // Only the locker stacks; the donation box counts bottles.
+                let room = if machine.kind == MachineKind::Locker {
+                    spaces(
+                        inside
+                            .map(|inside| stack_key_of(&parts, inside))
+                            .chain(pending.iter().copied())
+                            .chain([key]),
+                    ) <= capacity
+                } else {
+                    inside.count() + pending.len() < capacity
+                };
                 if room {
-                    *pending += 1;
+                    pending.push(key);
                     commands
                         .entity(item)
                         .remove::<HeldBy>()
@@ -1013,6 +1030,14 @@ fn handle_machine_interact(
             }
             _ => {
                 if !machine.available_to(player) {
+                    continue;
+                }
+                // Couriers post from the lobby; only the storeroom face opens.
+                if machine.kind == MachineKind::Mailbox
+                    && !players
+                        .get(player)
+                        .is_ok_and(|at| crate::mailbox::on_chemist_side(transform, at.translation))
+                {
                     continue;
                 }
                 machine.in_use_by = Some(player);
@@ -2924,7 +2949,11 @@ fn handle_take(
         let Some(player) = authorized_machine_actor(
             request.client_id,
             Some(machine),
-            &[MachineKind::Locker, MachineKind::MedicalSupplyIntake],
+            &[
+                MachineKind::Locker,
+                MachineKind::MedicalSupplyIntake,
+                MachineKind::Mailbox,
+            ],
             &chemists,
             &bodies,
             &bloodstreams,
@@ -5740,9 +5769,9 @@ pub(crate) mod tests {
         let mut app = test_app();
         let (client, chemist) = chemist(&mut app);
         let locker = locker(&mut app);
+        // Nothing that stacks: every one takes its own space.
         for _ in 0..LOCKER_CAPACITY {
-            app.world_mut()
-                .spawn((Container::new(ContainerKind::Beaker), Stored(locker)));
+            app.world_mut().spawn(Stored(locker));
         }
         let beaker = app
             .world_mut()
@@ -5764,6 +5793,35 @@ pub(crate) mod tests {
             *app.world().get::<InteractionMode>(chemist).unwrap(),
             InteractionMode::UsingMachine(locker),
             "the panel is what tells the player the locker is full"
+        );
+    }
+
+    #[test]
+    fn a_full_locker_still_takes_one_more_for_a_stack_with_room() {
+        let stores = |held: Option<crate::labels::Label>| {
+            let mut app = test_app();
+            let (client, chemist) = chemist(&mut app);
+            let locker = locker(&mut app);
+            for _ in 0..LOCKER_CAPACITY - 1 {
+                app.world_mut().spawn(Stored(locker));
+            }
+            // The last space: a stack of one empty beaker.
+            app.world_mut()
+                .spawn((Container::new(ContainerKind::Beaker), Stored(locker)));
+            let beaker = app
+                .world_mut()
+                .spawn((Container::new(ContainerKind::Beaker), HeldBy(chemist)))
+                .id();
+            if let Some(label) = held {
+                app.world_mut().entity_mut(beaker).insert(label);
+            }
+            press_e(&mut app, client, locker);
+            app.world().get::<Stored>(beaker).is_some()
+        };
+        assert!(stores(None), "a matching empty beaker joins the stack");
+        assert!(
+            !stores(Some(crate::labels::Label("acid".into()))),
+            "a labelled one is its own thing and needs a space of its own"
         );
     }
 

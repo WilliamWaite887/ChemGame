@@ -418,8 +418,9 @@ pub(crate) const HATCH_SILL_HALF: f32 = HATCH_WIDTH * 0.5 - 0.12;
 
 /// The counter's worktop height, and the middle of it in z.
 ///
-/// Everything that arrives or leaves is set down here — incoming crates, produce,
-/// sample vials — so the two live next to [`COUNTER_SPOT`] rather than being
+/// Whatever is handed over the hatch is set down here — sample vials, a token
+/// left by a visitor; deliveries go to [`crate::mailbox`] instead — so the two
+/// live next to [`COUNTER_SPOT`] rather than being
 /// re-derived. Three modules each hardcoded the height and offset from the queue
 /// spot, all of which had to agree with the delivery window's own size and with
 /// nothing holding them to it; moving the counter left a vial hovering in mid-air
@@ -1562,10 +1563,16 @@ fn machine_local_size(kind: MachineKind) -> Vec3 {
         | MachineKind::Locker
         | MachineKind::StandingBoard => CABINET,
         MachineKind::MedicalSupplyIntake => Vec3::new(1.08, 0.74, 0.38),
+        // Straight through the 0.25 m wall, a face proud on each side.
+        MachineKind::Mailbox => MAILBOX_SIZE,
         MachineKind::ReactionChamber => Vec3::new(1.4, 1.5, 1.0),
         MachineKind::DeliveryWindow => Vec3::new(HATCH_WIDTH, COUNTER_TOP, 0.7),
     }
 }
+
+/// The mailbox, through the wall between the lobby and the storeroom: the
+/// collider and `generate_mailbox.py` agree on these.
+const MAILBOX_SIZE: Vec3 = Vec3::new(0.64, 0.52, 0.65);
 
 fn placement_transform(base: Vec3, facing: Vec3) -> Transform {
     Transform::from_translation(base).with_rotation(Quat::from_rotation_y(facing.x.atan2(facing.z)))
@@ -1634,6 +1641,13 @@ fn legacy_machine_spots() -> MachineSpots {
             "medical.supply_intake",
             MachineKind::MedicalSupplyIntake,
             placement_transform(Vec3::new(-6.0, 1.0, ROOMS[PREP].min_z + 0.25), Vec3::Z),
+        ),
+        // In the lobby wall, opening into the storeroom. lab.map has it at
+        // z = 4.0, where this layout still has its Prep doorway.
+        (
+            "mailbox.main",
+            MachineKind::Mailbox,
+            placement_transform(Vec3::new(0.5, 1.0, 5.3), Vec3::NEG_X),
         ),
     ] {
         spots.insert(id, kind, transform);
@@ -1725,9 +1739,10 @@ fn authored_container_sockets(kind: MachineKind) -> (Option<Vec3>, Option<Vec3>,
             Some(Vec3::new(0.0, 1.27, 0.14)),
             Some(Vec3::new(0.65, 1.27, 0.14)),
         ),
-        MachineKind::StandingBoard | MachineKind::Locker | MachineKind::MedicalSupplyIntake => {
-            (None, None, None)
-        }
+        MachineKind::StandingBoard
+        | MachineKind::Locker
+        | MachineKind::MedicalSupplyIntake
+        | MachineKind::Mailbox => (None, None, None),
     }
 }
 
@@ -1755,6 +1770,7 @@ pub(crate) struct MachineAssets {
     reaction_chamber: Handle<WorldAsset>,
     locker: Handle<WorldAsset>,
     medical_intake: Handle<WorldAsset>,
+    mailbox: Handle<WorldAsset>,
 }
 
 impl MachineAssets {
@@ -1769,6 +1785,7 @@ impl MachineAssets {
             MachineKind::ReactionChamber => self.reaction_chamber.clone(),
             MachineKind::Locker => self.locker.clone(),
             MachineKind::MedicalSupplyIntake => self.medical_intake.clone(),
+            MachineKind::Mailbox => self.mailbox.clone(),
         }
     }
 }
@@ -1800,6 +1817,7 @@ pub(crate) fn load_machine_assets(
         reaction_chamber: model("machine_reaction_chamber.glb"),
         locker: model("machine_storage_locker.glb"),
         medical_intake: model("machine_medical_intake.glb"),
+        mailbox: model("machine_mailbox.glb"),
     });
 }
 
@@ -1896,7 +1914,8 @@ fn spawn_machine_at(commands: &mut Commands, id: &str, placement: &MachinePlacem
         MachineKind::DeliveryWindow
         | MachineKind::StandingBoard
         | MachineKind::Locker
-        | MachineKind::MedicalSupplyIntake => {}
+        | MachineKind::MedicalSupplyIntake
+        | MachineKind::Mailbox => {}
     }
     machine
 }
@@ -2276,6 +2295,7 @@ mod tests {
             MachineKind::StandingBoard,
             MachineKind::Locker,
             MachineKind::MedicalSupplyIntake,
+            MachineKind::Mailbox,
         ]
         .into_iter()
         .map(|kind| app.world_mut().spawn(Machine::new(kind)).id())
@@ -2503,7 +2523,7 @@ mod tests {
     #[test]
     fn the_fallback_registry_spawns_two_independent_core_lanes() {
         let spots = legacy_machine_spots();
-        assert_eq!(spots.len(), 11);
+        assert_eq!(spots.len(), 12);
 
         let mut app = App::new();
         app.insert_resource(spots)
@@ -2519,7 +2539,7 @@ mod tests {
                 (entity, id.0.clone(), machine.kind, *transform)
             })
             .collect();
-        assert_eq!(placed.len(), 11);
+        assert_eq!(placed.len(), 12);
         for kind in MachineKind::ALL {
             let expected = if matches!(
                 kind,
@@ -2583,6 +2603,17 @@ mod tests {
                 fit.base + Vec3::new(fit.size.x, 0.0, -fit.size.z) * 0.5,
                 fit.base + Vec3::new(-fit.size.x, 0.0, fit.size.z) * 0.5,
             ];
+            // The mailbox goes through the storeroom/lobby wall the same way.
+            if id == "mailbox.main" {
+                let sides: Vec<_> = corners.iter().map(|corner| room_name(*corner)).collect();
+                assert!(
+                    sides
+                        .iter()
+                        .all(|side| matches!(side, Some("Prep & Storage" | "Lobby"))),
+                    "the mailbox must sit in the storeroom/lobby wall, found {sides:?}"
+                );
+                continue;
+            }
             // The public hatch fills the hall/lobby wall by design: chemist
             // side in the hall, crew side in the lobby.
             if id == "delivery.public" {

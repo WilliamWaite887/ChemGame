@@ -731,6 +731,78 @@ pub struct InSlotC(#[entities] pub Entity);
 #[derive(Component, Serialize, Deserialize)]
 pub struct Stored(#[entities] pub Entity);
 
+/// How many matching items share one space in a locker or the mailbox.
+pub const STACK_LIMIT: usize = 10;
+
+/// What makes two stored items interchangeable, so they can share a space.
+///
+/// A stack is still that many real items: each keeps its own entity, and
+/// taking one out hands back one. Only storage capacity and its panels know
+/// stacks exist, so nothing that fills, pours, loads or counts an item has to.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+pub enum StackKey {
+    /// A plant of this kind. Soil residue is server-only and invisible, so it
+    /// does not split a stack.
+    Produce(crate::produce::ProduceId),
+    /// An empty, unlabelled container of this kind.
+    Empty(ContainerKind),
+}
+
+/// The stack an item joins, or `None` for one that always takes its own space.
+pub fn stack_key(
+    produce: Option<&Produce>,
+    container: Option<&Container>,
+    label: Option<&crate::labels::Label>,
+    armed: bool,
+) -> Option<StackKey> {
+    if armed {
+        return None;
+    }
+    if let Some(produce) = produce {
+        return Some(StackKey::Produce(produce.0));
+    }
+    let container = container?;
+    let labelled = label.is_some_and(|label| !label.0.trim().is_empty());
+    (container.solution.is_empty() && !labelled).then_some(StackKey::Empty(container.kind))
+}
+
+/// Every part [`stack_key`] reads, for any entity.
+pub type StackParts<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Option<&'static Produce>,
+        Option<&'static Container>,
+        Option<&'static crate::labels::Label>,
+        Has<ArmedCharge>,
+    ),
+>;
+
+/// The stack `item` would join, read from [`StackParts`].
+pub fn stack_key_of(parts: &StackParts, item: Entity) -> Option<StackKey> {
+    parts
+        .get(item)
+        .ok()
+        .and_then(|(produce, container, label, armed)| stack_key(produce, container, label, armed))
+}
+
+/// Spaces `items` take once matching ones are stacked [`STACK_LIMIT`] deep.
+pub fn spaces(items: impl IntoIterator<Item = Option<StackKey>>) -> usize {
+    let mut stacks = std::collections::HashMap::<StackKey, usize>::new();
+    let mut loose = 0;
+    for key in items {
+        match key {
+            Some(key) => *stacks.entry(key).or_default() += 1,
+            None => loose += 1,
+        }
+    }
+    loose
+        + stacks
+            .values()
+            .map(|count| count.div_ceil(STACK_LIMIT))
+            .sum::<usize>()
+}
+
 /// How far above a surface an item's origin sits when it is set down.
 ///
 /// Glassware is a cylinder centred on its origin, so half its height. Anything
@@ -1618,6 +1690,52 @@ fn update_liquid_visuals(
             let [r, g, b] = container.solution.color(&db.reagents);
             material.base_color = Color::srgb(r, g, b);
         }
+    }
+}
+
+#[cfg(test)]
+mod stack_tests {
+    use super::*;
+    use crate::produce::ProduceId;
+
+    #[test]
+    fn plants_stack_by_kind_and_glass_only_when_empty_and_unlabelled() {
+        let poppy = Produce(ProduceId(0));
+        let aloe = Produce(ProduceId(1));
+        let empty = Container::new(ContainerKind::Beaker);
+        let label = crate::labels::Label("mine".into());
+        let blank = crate::labels::Label("  ".into());
+
+        assert_eq!(
+            stack_key(Some(&poppy), None, None, false),
+            Some(StackKey::Produce(ProduceId(0)))
+        );
+        assert_ne!(
+            stack_key(Some(&poppy), None, None, false),
+            stack_key(Some(&aloe), None, None, false)
+        );
+        assert_eq!(
+            stack_key(None, Some(&empty), None, false),
+            Some(StackKey::Empty(ContainerKind::Beaker))
+        );
+        assert_eq!(stack_key(None, Some(&empty), Some(&label), false), None);
+        assert_eq!(
+            stack_key(None, Some(&empty), Some(&blank), false),
+            Some(StackKey::Empty(ContainerKind::Beaker)),
+            "a label with nothing written on it is no label"
+        );
+        assert_eq!(stack_key(None, Some(&empty), None, true), None, "armed");
+        assert_eq!(stack_key(None, None, None, false), None);
+    }
+
+    #[test]
+    fn spaces_stack_ten_deep_per_kind() {
+        let beaker = Some(StackKey::Empty(ContainerKind::Beaker));
+        let large = Some(StackKey::Empty(ContainerKind::LargeBeaker));
+        assert_eq!(spaces([beaker; STACK_LIMIT]), 1);
+        assert_eq!(spaces([beaker; STACK_LIMIT + 1]), 2);
+        assert_eq!(spaces([beaker, large]), 2, "sizes stack separately");
+        assert_eq!(spaces([None, None, beaker, beaker]), 3);
     }
 }
 

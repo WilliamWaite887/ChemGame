@@ -6,28 +6,23 @@
 //! its buffer, but getting anything *into* the buffer needs a beaker, so
 //! without a supply line the lab is bricked after five deliveries.
 //!
-//! Supply arrives the way everything else in this lab does: someone walks in on
-//! a timer, puts it on the counter, and goes. The courier is lifted almost
-//! wholesale from [`crate::produce`], which already solved this shape.
+//! Supply arrives the way everything else in this lab does: someone walks over
+//! on a timer, posts it in the [`crate::mailbox`], and goes. The courier is
+//! lifted almost wholesale from [`crate::produce`], which already solved this
+//! shape.
 
 use bevy::prelude::*;
 
-use crate::containers::{spawn_container, Container, ContainerKind};
+use crate::containers::{spawn_container, Container, ContainerKind, StackKey};
 use crate::crew::{
     recall_or_spawn_crew_member, AvailableResidents, CrewMember, CrewPhase, CrewRoute,
 };
-use crate::lab::{DeliveryLane, DeliveryStations, COUNTER_TOP};
+use crate::mailbox::{Mail, Parcel};
 use crate::net::is_authority;
 use crate::orders::{Shift, StationData};
 use crate::radio::{channel_for, RadioEntry, RadioLog};
 use crate::shift::{crate_contents, restock_order};
 use crate::AppState;
-
-/// Gap between pieces laid out on the counter: a large beaker is 0.14 m across.
-const ITEM_SPACING: f32 = 0.15;
-/// Kept clear of the sample-vial drop at x = `COUNTER_SPOT.x`, so a crate never
-/// lands inside a vial, and inside the half of the hatch's sill west of it.
-const CRATE_X_OFFSET: f32 = -0.63;
 
 /// How often the lab's glassware deficit is rechecked.
 ///
@@ -67,12 +62,6 @@ struct GlasswareDelivery {
     large: usize,
 }
 
-impl GlasswareDelivery {
-    fn total(&self) -> usize {
-        self.beakers + self.large
-    }
-}
-
 /// Revokes a courier payload before another controller takes the NPC.
 ///
 /// Kept as a queued world command so callers such as Medical can invoke it
@@ -93,7 +82,7 @@ pub(crate) fn cancel_glassware_delivery(commands: &mut Commands, entity: Entity)
             warn!("could not requeue canceled glassware delivery: PendingRestock is unavailable");
         }
         if let Ok(mut courier) = world.get_entity_mut(entity) {
-            courier.remove::<GlasswareDelivery>();
+            courier.remove::<(GlasswareDelivery, Parcel)>();
         }
     });
 }
@@ -130,6 +119,21 @@ impl PendingRestock {
     fn is_empty(&self) -> bool {
         self.deficit == 0 && self.purchased_beakers == 0 && self.purchased_large == 0
     }
+
+    /// Paid-for glassware no courier is carrying yet: mailbox space every
+    /// other purchase has to leave free. See [`Mail::fits`].
+    pub fn owed(&self) -> Vec<Option<StackKey>> {
+        glassware(self.purchased_beakers, self.purchased_large)
+    }
+}
+
+/// What a crate of glassware stacks as in the mailbox.
+pub(super) fn glassware(beakers: usize, large: usize) -> Vec<Option<StackKey>> {
+    let beaker = Some(StackKey::Empty(ContainerKind::Beaker));
+    let large_one = Some(StackKey::Empty(ContainerKind::LargeBeaker));
+    std::iter::repeat_n(beaker, beakers)
+        .chain(std::iter::repeat_n(large_one, large))
+        .collect()
 }
 
 /// Banks a personal purchase from Miner Sato's own shop onto the one pending
@@ -213,18 +217,22 @@ fn order_glassware(
     // Only spent once it has bought something. Zeroed above the early return it
     // could be consumed by a check that delivered nothing at all.
     shift.requisition.glassware = 0;
-    // Adds rather than overwrites — a personal purchase already queued this
-    // same tick must not be clobbered. See `PendingRestock`'s doc comment.
-    pending.deficit += needed;
+    // The larger of the two rather than a sum: a crate waiting on mailbox room
+    // is rechecked every interval, and the shortfall it answers has not grown
+    // just because it is still waiting. Purchases live in their own fields, so
+    // nothing queued this tick is clobbered. See `PendingRestock`.
+    pending.deficit = pending.deficit.max(needed);
 }
 
-/// Sends cargo in as soon as there is a courier free to come.
+/// Sends cargo over as soon as there is a courier free to come and room in the
+/// mailbox for the whole crate.
 fn dispatch_glassware(
     mut commands: Commands,
     mut pending: ResMut<PendingRestock>,
     station: Option<Res<StationData>>,
     present: Query<&CrewMember, crate::crew::NotResident>,
     mut residents: AvailableResidents,
+    mut mail: Mail,
 ) {
     if pending.is_empty() {
         return;
@@ -257,28 +265,48 @@ fn dispatch_glassware(
     let (deficit_beakers, deficit_large) = crate_contents(pending.deficit, supply.large_every);
     let beakers = deficit_beakers + pending.purchased_beakers;
     let large = deficit_large + pending.purchased_large;
-    // His own lane at the counter, clear of whoever is queuing for an order.
-    let Some(courier) = recall_or_spawn_crew_member(&mut commands, &mut residents, def, -1.1)
-    else {
+    let delivery = GlasswareDelivery { beakers, large };
+    let Some(spot) = mail.posting_spot() else {
+        return;
+    };
+    // Held, not dropped, until the whole crate fits: rechecked every frame.
+    let keys = glassware(delivery.beakers, delivery.large);
+    if mail.reserve(&keys, &[]).is_none() {
+        return;
+    }
+    let Some(courier) = recall_or_spawn_crew_member(&mut commands, &mut residents, def, 0.0) else {
         // This identity exists, but its current owner has not released it.
         // Keep the exact crate contents queued until Sato is free instead of
         // manufacturing a second body or silently losing a paid requisition.
         return;
     };
-    commands
-        .entity(courier)
-        .insert(GlasswareDelivery { beakers, large });
+    commands.entity(courier).insert((
+        Parcel {
+            items: keys,
+            contents: describe(&delivery),
+        },
+        delivery,
+        CrewRoute::to(spot),
+    ));
     *pending = PendingRestock::default();
 }
 
-/// Puts the crate down once he reaches the counter, then sends him out.
+/// Posts the crate once he reaches the mailbox, then sends him out. Its space
+/// was reserved when he was sent, and moves from his [`Parcel`] to the box in
+/// the same flush.
 fn unload_glassware(
     mut commands: Commands,
     mut radio: ResMut<RadioLog>,
-    stations: Option<Res<DeliveryStations>>,
-    mut couriers: Query<(Entity, &CrewMember, &GlasswareDelivery, &mut CrewRoute)>,
+    mail: Mail,
+    mut couriers: Query<(
+        Entity,
+        &CrewMember,
+        &GlasswareDelivery,
+        &mut CrewRoute,
+        &Transform,
+    )>,
 ) {
-    for (entity, member, delivery, mut route) in &mut couriers {
+    for (entity, member, delivery, mut route, at) in &mut couriers {
         if route.phase != CrewPhase::Waiting {
             continue;
         }
@@ -286,30 +314,20 @@ fn unload_glassware(
         let kinds = std::iter::repeat_n(ContainerKind::Beaker, delivery.beakers).chain(
             std::iter::repeat_n(ContainerKind::LargeBeaker, delivery.large),
         );
-        let station = stations
-            .as_deref()
-            .cloned()
-            .unwrap_or_default()
-            .station(DeliveryLane::Public);
-        // The same "across" the vial lanes use (`orders::free_vial_lane_at`),
-        // so a negative offset really is the other side of the drop from them.
-        let across = -(station.transform.rotation * Vec3::X);
-        let span = (delivery.total() as f32 - 1.0) * ITEM_SPACING;
-        for (index, kind) in kinds.enumerate() {
-            let offset = CRATE_X_OFFSET - span * 0.5 + index as f32 * ITEM_SPACING;
-            let (_, height) = kind.dimensions();
-            spawn_container(
-                &mut commands,
-                kind,
-                station.drop_position(COUNTER_TOP + height * 0.5) + across * offset,
-            );
+        // No mailbox left to post into: he leaves it at his feet.
+        let target = mail.delivery_target();
+        for kind in kinds {
+            let item = spawn_container(&mut commands, kind, at.translation);
+            if let Some((mailbox, box_at)) = target {
+                crate::mailbox::put_in(&mut commands, item, mailbox, box_at);
+            }
         }
 
         radio.push(
             RadioEntry::new(
                 channel_for(&member.role),
                 format!(
-                    "Dropped {} off at the window. Try to hang on to them this time.",
+                    "Posted {} in your mailbox. Try to hang on to them this time.",
                     describe(delivery)
                 ),
             )
@@ -318,7 +336,9 @@ fn unload_glassware(
         );
         info!("{} delivered {}", member.name, describe(delivery));
 
-        commands.entity(entity).remove::<GlasswareDelivery>();
+        commands
+            .entity(entity)
+            .remove::<(GlasswareDelivery, Parcel)>();
         route.leave();
     }
 }
@@ -376,12 +396,26 @@ mod tests {
             .init_resource::<Shift>()
             .init_resource::<RadioLog>()
             .init_resource::<PendingRestock>()
+            .init_resource::<crate::mailbox::MailClaims>()
             .init_resource::<Time>()
             .add_systems(
                 Update,
                 (order_glassware, dispatch_glassware, unload_glassware).chain(),
             );
+        app.world_mut().spawn((
+            crate::machines::Machine::new(crate::machines::MachineKind::Mailbox),
+            Transform::default(),
+        ));
         app
+    }
+
+    fn mailbox(app: &mut App) -> Entity {
+        app.world_mut()
+            .query::<(Entity, &crate::machines::Machine)>()
+            .iter(app.world())
+            .find(|(_, machine)| machine.kind == crate::machines::MachineKind::Mailbox)
+            .unwrap()
+            .0
     }
 
     #[test]
@@ -566,23 +600,41 @@ mod tests {
     }
 
     #[test]
-    fn a_crate_never_lands_on_top_of_a_sample_vial() {
-        // Vials drop at COUNTER_SPOT.x; the crate is laid out around
-        // COUNTER_SPOT.x + CRATE_X_OFFSET. A crate wide enough to reach back
-        // across would hide the vial inside a beaker.
-        let widest = crate_contents(4, 3);
-        let span = ((widest.0 + widest.1) as f32 - 1.0) * ITEM_SPACING;
-        let nearest = CRATE_X_OFFSET + span * 0.5;
+    fn a_crate_waits_for_room_in_the_mailbox() {
+        let mut app = restock_app();
+        let mailbox = mailbox(&mut app);
+        // Full of something that is not glassware, so the lab is still short.
+        let filler: Vec<Entity> = (0..crate::mailbox::MAILBOX_CAPACITY)
+            .map(|_| {
+                app.world_mut()
+                    .spawn(crate::containers::Stored(mailbox))
+                    .id()
+            })
+            .collect();
+        app.update();
+        app.update();
         assert!(
-            nearest < -0.15,
-            "the crate reaches to {nearest} of the vial drop"
+            app.world_mut()
+                .query::<&GlasswareDelivery>()
+                .iter(app.world())
+                .next()
+                .is_none(),
+            "nobody may set out with a crate that will not fit"
         );
-        // And it stays on the hatch's sill: past the jamb is frame and wall.
-        let farthest = CRATE_X_OFFSET - span * 0.5;
-        let (large_radius, _) = crate::containers::ContainerKind::LargeBeaker.dimensions();
         assert!(
-            farthest - large_radius >= -crate::lab::HATCH_SILL_HALF,
-            "the crate runs off the sill at {farthest} from the drop"
+            !app.world().resource::<PendingRestock>().is_empty(),
+            "the crate is held, not dropped"
         );
+
+        for item in filler {
+            app.world_mut().despawn(item);
+        }
+        app.update();
+        let mut couriers = app.world_mut().query::<(&GlasswareDelivery, &Parcel)>();
+        let (delivery, parcel) = couriers
+            .iter(app.world())
+            .next()
+            .expect("the crate goes out once the box is emptied");
+        assert_eq!(parcel.items.len(), delivery.beakers + delivery.large);
     }
 }
