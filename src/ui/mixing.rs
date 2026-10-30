@@ -574,11 +574,8 @@ fn chamber_contents(
         .filter(|slot| options.contains(slot))
         .or(options.first().copied());
     if !locked {
-        match to {
-            Some(to) => send_to(parent, MachineSlot::C, to, &options),
-            None => {
-                parent.spawn(label("Load a beaker to pour out of the chamber.", 12.0, TEXT_DIM));
-            }
+        if let Some(to) = to {
+            send_to(parent, MachineSlot::C, to, &options);
         }
     }
     parent
@@ -693,11 +690,6 @@ pub(super) fn body(
                 None => format!("Invalid: {}", amount.text),
             };
             amount_field(line, amount, idle, custom.is_some());
-            line.spawn(label(
-                "Exact to 0.01u - then press its button on any card.",
-                12.0,
-                TEXT_DIM,
-            ));
         });
     }
     panel
@@ -810,12 +802,6 @@ pub(super) fn body(
             13.0,
             GOOD_TEXT,
         ));
-    } else if preparations.is_none() {
-        panel.spawn(label(
-            "Prepare both recipe sides separately to agitate.",
-            12.0,
-            TEXT_DIM,
-        ));
     }
     panel
         .spawn((
@@ -899,7 +885,7 @@ pub(super) fn body(
                 });
                 let shown = if draft.text.is_empty() {
                     if auto.is_empty() {
-                        "Move chemicals into the chamber".into()
+                        "Unlabelled".into()
                     } else {
                         auto
                     }

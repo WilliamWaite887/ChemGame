@@ -251,7 +251,9 @@ fn place_service_spots(
 }
 
 /// Settles what each filter caught this second, from the smoke and from its
-/// department's own work, and fouls the full ones.
+/// department's own work, and fouls the full ones. A full filter only fouls
+/// once Chemistry could wash it (`Knowledge::within_reach`); until then it
+/// keeps catching and fouls the moment a wash comes within reach.
 #[allow(clippy::too_many_arguments)]
 fn load_filters(
     time: Res<Time>,
@@ -264,6 +266,7 @@ fn load_filters(
     mut loads: ResMut<FilterLoads>,
     mut work: Option<ResMut<EngineeringWorkState>>,
     mut radio: Option<ResMut<RadioLog>>,
+    knowledge: Option<Res<crate::knowledge::Knowledge>>,
 ) {
     *clock += time.delta_secs();
     if *clock < SETTLE_SECONDS {
@@ -306,6 +309,12 @@ fn load_filters(
             continue;
         }
         let residue = loads.dominant(&scrubber.id).unwrap_or(Residue::Grime);
+        if knowledge
+            .as_deref()
+            .is_some_and(|known| !known.within_reach(&db, crate::orders::Remedy::Wash(residue)))
+        {
+            continue;
+        }
         scrubber.fouled = Some(residue);
         let place = title(&scrubber.id);
         if is_chemistry(&scrubber.id) {
@@ -324,8 +333,7 @@ fn load_filters(
             }
             continue;
         }
-        // Engineering's board shows it the moment it fouls; nobody is sent
-        // until there is something to clean it with.
+        // Engineering's board shows it the moment it fouls.
         if let Some(work) = work.as_deref_mut() {
             work.assets
                 .retain(|asset| asset.id != asset_id(&scrubber.id));

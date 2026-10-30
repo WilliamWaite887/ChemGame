@@ -131,7 +131,6 @@ pub(crate) fn clear_session_state(world: &mut World) {
     // because a `Local` cannot be reached from here. See each type's own doc.
     reset::<crate::shift::PersistedProgress>(world);
     reset::<crate::shift::ForecastClock>(world);
-    reset::<crate::hazards::IncidentGrace>(world);
     reset::<crate::ui::LastPanel>(world);
     reset::<crate::ui::mixing::PackagingDraft>(world);
     reset::<crate::ui::LastSignState>(world);

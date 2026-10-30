@@ -394,7 +394,7 @@ fn generate_antagonist_orders(
     // The same sign that stops a legitimate visitor stops this one — a raid
     // and an antagonist visit are both "new traffic" in the sense the sign
     // controls, unlike an order already in progress.
-    if !shift.accepting_orders {
+    if crate::threat::visits_held(&shift) {
         return;
     }
     if !spawner.timer.tick(time.delta()).just_finished() {
@@ -1023,6 +1023,7 @@ mod tests {
             })
             .insert_resource(Shift {
                 accepting_orders: true,
+                station_age_seconds: crate::arc::director::GRACE_MAX_AGE_SECONDS,
                 ..Default::default()
             })
             .init_resource::<Time>()

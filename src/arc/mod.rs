@@ -980,7 +980,8 @@ pub fn pick_antag(
 /// Rolls this save's campaign, once, when there isn't one.
 ///
 /// A save loaded from disk already inserted its `Campaign` in
-/// `shift::load_progress`, so this only ever fires for a genuinely new one.
+/// `shift::load_progress`, so this only ever fires for a new one, or one saved
+/// before its [`director::opening`] ended.
 #[allow(clippy::too_many_arguments)]
 fn assign_campaign(
     mut commands: Commands,
@@ -992,11 +993,16 @@ fn assign_campaign(
     spy: Option<Res<crate::spy::Script>>,
     spots: Option<Res<crate::lab::CrisisSpots>>,
     ai_ready: Option<Res<crate::rogue_ai::AiReady>>,
+    shift: Option<Res<crate::orders::Shift>>,
 ) {
     let (Some(script), None) = (script, campaign) else {
         return;
     };
     let choice = choice.map(|c| *c);
+    // The director's opening holds the story back; a forced debug save skips it.
+    if choice.and_then(|c| c.antag).is_none() && shift.as_deref().is_some_and(director::opening) {
+        return;
+    }
     let second = choice.and_then(|c| c.with);
     // A forced pair is judged against both antagonists' authored sites, so
     // it waits for their scripts rather than passing on missing claims.
@@ -2981,6 +2987,27 @@ mod tests {
             AntagId::ALL,
             "every build rolls all five"
         );
+    }
+
+    #[test]
+    fn a_new_save_rolls_its_story_only_after_the_directors_opening() {
+        let mut app = App::new();
+        app.insert_resource(threat::Authored(script()))
+            .init_resource::<ThwartedAntags>()
+            .insert_resource(crate::orders::Shift {
+                accepting_orders: true,
+                station_age_seconds: 10 * 60,
+                ..default()
+            })
+            .add_systems(Update, assign_campaign);
+        app.update();
+        assert!(app.world().get_resource::<Campaign>().is_none());
+
+        let mut shift = app.world_mut().resource_mut::<crate::orders::Shift>();
+        shift.station_age_seconds = director::GRACE_AGE_SECONDS;
+        shift.succeeded = director::GRACE_DELIVERIES;
+        app.update();
+        assert!(app.world().get_resource::<Campaign>().is_some());
     }
 
     #[test]

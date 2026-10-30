@@ -60,6 +60,7 @@ pub(crate) mod design_preview;
 pub(crate) mod icons;
 mod medical;
 pub(crate) mod mixing;
+mod reference;
 
 #[cfg(debug_assertions)]
 pub(crate) fn show_medical_playtest_status(world: &mut World, player: Entity) {
@@ -498,6 +499,7 @@ pub(crate) enum PanelAction {
     /// [`PanelAction::ShowCategory`], which also clears the book's open recipe
     /// and would drop whatever the chemist has propped up.
     ShowRailCategory(Option<Category>),
+    ToggleRailCategories,
     /// The rail's way into the full manual. The same toggle as the book key,
     /// so the machine claim survives and closing the book returns here.
     OpenBook,
@@ -594,7 +596,7 @@ impl BookTab {
 
     fn explanation(self) -> &'static str {
         match self {
-            Self::Recipes => "Every recorded and discoverable method in the manual.",
+            Self::Recipes => "Browse recipes and research clues.",
             Self::Backpack => {
                 "What you are carrying. Move things between your hands and your pack."
             }
@@ -648,11 +650,11 @@ impl BookFilter {
 
     fn explanation(self) -> &'static str {
         match self {
-            Self::All => "Every method in the selected chemistry category.",
-            Self::Recorded => "The complete formula and handling record is in your notebook.",
-            Self::Ready => "Every required material is obtainable with your current knowledge.",
-            Self::Frontier => "One nearby precursor discovery will bring this within reach.",
-            Self::Locked => "The dependency chain has not reached your research frontier.",
+            Self::All => "All recipes in this category.",
+            Self::Recorded => "Recipes you have recorded.",
+            Self::Ready => "You can obtain every ingredient with your recorded recipes.",
+            Self::Frontier => "Missing ingredient recipes can be discovered now.",
+            Self::Locked => "Requires ingredients from further recipe discoveries.",
         }
     }
 }
@@ -698,14 +700,10 @@ impl RecipeState {
 
     fn explanation(self) -> &'static str {
         match self {
-            Self::Recorded => {
-                "Complete method recorded. Formula, process and handling data are available."
-            }
-            Self::Ready => {
-                "All inputs can be obtained now. Experiment or spend research to reveal the method."
-            }
-            Self::Frontier => "Discover one nearby precursor to bring this method within reach.",
-            Self::Locked => "This method remains beyond the current dependency frontier.",
+            Self::Recorded => "Formula, preparation and effects recorded.",
+            Self::Ready => "You can obtain every ingredient.",
+            Self::Frontier => "Discover the missing ingredient recipes first.",
+            Self::Locked => "Requires ingredients from further recipe discoveries.",
         }
     }
 }
@@ -1051,6 +1049,7 @@ struct BookView {
     /// save knows three methods, filed under three different headings, so any
     /// default but this one opens on an empty list.
     rail_category: Option<Category>,
+    rail_categories_open: bool,
 }
 
 pub(crate) fn visible_recipe(world: &World) -> Option<ReactionId> {
@@ -1254,6 +1253,7 @@ struct PanelSignature {
     /// is browsing. Same rationale again: both change what the panel shows.
     rail_recipe: Option<ReactionId>,
     rail_category: Option<Category>,
+    rail_categories_open: bool,
     /// The standing board draws entirely from these, so without them its
     /// panel would freeze on whatever it happened to show first.
     department_standing: Vec<(Department, i32)>,
@@ -1374,6 +1374,7 @@ impl Default for PanelSignature {
             book_tree_open: Vec::new(),
             rail_recipe: None,
             rail_category: None,
+            rail_categories_open: false,
             department_standing: Vec::new(),
             ivy_standing: i32::MIN,
             shop_tab: ShopTab::default(),
@@ -2395,6 +2396,7 @@ fn sync_panel(
         book_tree_open: views.book.tree_open.clone(),
         rail_recipe: views.book.rail_recipe,
         rail_category: views.book.rail_category,
+        rail_categories_open: views.book.rail_categories_open,
         department_standing: Department::ALL
             .into_iter()
             .map(|dept| (dept, shift.standing(dept)))
@@ -2460,6 +2462,7 @@ fn sync_panel(
         && previous.0.book_recipe == signature.book_recipe
         && previous.0.rail_recipe == signature.rail_recipe
         && previous.0.rail_category == signature.rail_category
+        && previous.0.rail_categories_open == signature.rail_categories_open
         && previous.0.social_view.department == signature.social_view.department
         && previous.0.social_view.compact == signature.social_view.compact
         && previous.0.shop_tab == signature.shop_tab
@@ -2494,10 +2497,6 @@ fn sync_panel(
             at_machine.is_some(),
             career_stage,
             board.shift.succeeded,
-            board
-                .station
-                .as_deref()
-                .and_then(|station| station.config.next_milestone(knowledge.known_count())),
             &views.icons,
             entrance,
             &carried,
@@ -2866,7 +2865,7 @@ fn sync_panel(
                                 .map_or(KeyCode::KeyB, |settings| settings.bindings.book),
                             views.instructions.as_deref(),
                         );
-                        machine_reference_rail(
+                        reference::rail(
                             screen,
                             &db,
                             &knowledge,
@@ -4251,7 +4250,7 @@ fn chemmaster5000_body(
                         icons,
                         BookIcon::Research,
                         "METHOD ARCHIVE",
-                        "Research controls remain secondary to live compounding.",
+                        "Research available to study new methods in the full book.",
                         |section| {
                             section.spawn(label(
                                 format!("{} research banked", knowledge.research_points),
@@ -4330,7 +4329,6 @@ fn instrument_card(
                 12.0,
                 section_title_color(MachineKind::ChemMaster5000),
             ));
-            heading.spawn(label(explanation, 12.0, TEXT_DIM));
         });
     panel
         .spawn((
@@ -4364,7 +4362,7 @@ fn chemmaster_sample_card(
         icons,
         BookIcon::MixingChamber,
         "LIVE SAMPLE",
-        "The vessel is the primary ChemMaster 5000 instrument.",
+        "Contents and live measurements of the loaded container.",
         |section| {
             section
                 .spawn(Node {
@@ -4379,11 +4377,6 @@ fn chemmaster_sample_card(
 
             let Some(container) = loaded else {
                 section.spawn(label("NO VESSEL LOADED", 14.0, TEXT_DIM));
-                section.spawn(label(
-                    "Carry a beaker to the ChemMaster 5000 and press E.",
-                    11.0,
-                    TEXT_DIM,
-                ));
                 return;
             };
 
@@ -5036,7 +5029,6 @@ fn heater_body(
                     } else {
                         quality.spawn(label("pH  -       purity  -", 15.0, TEXT_DIM));
                         ph_gauge(quality, 7.0, None);
-                        quality.spawn(label("Load a beaker to begin monitoring.", 13.0, TEXT_DIM));
                     }
                 });
         });
@@ -5197,11 +5189,7 @@ fn heater_body(
                 }
             }
             None => {
-                monitor.spawn(label(
-                    "Load a sample to forecast known methods.",
-                    14.0,
-                    TEXT_SECONDARY,
-                ));
+                monitor.spawn(label("No sample loaded", 14.0, TEXT_SECONDARY));
             }
         });
 
@@ -5263,7 +5251,7 @@ fn heater_body(
                                 });
                             }
                         } else {
-                            beaker.spawn(label("Carry a beaker over and press E.", 12.0, TEXT_DIM));
+                            beaker.spawn(label("No beaker loaded", 12.0, TEXT_DIM));
                         }
                         if reacting {
                             beaker.spawn(label("◌ Reaction in progress", 13.0, GOOD_TEXT));
@@ -5673,7 +5661,7 @@ fn analyzer_body(
         .with_children(|section| {
             let Some(container) = loaded else {
                 section.spawn(label(
-                    "INPUT SAMPLE   -   no container loaded. Carry one over and press E.",
+                    "INPUT SAMPLE   -   no container loaded",
                     14.0,
                     TEXT_DIM,
                 ));
@@ -5905,13 +5893,6 @@ fn analyzer_body(
                     }
                 });
             }
-            if loaded.is_none() && !chamber.0.is_empty() {
-                section.spawn(label(
-                    "Load a beaker to pour from the chamber.",
-                    12.0,
-                    TEXT_DIM,
-                ));
-            }
         });
 }
 
@@ -5926,14 +5907,12 @@ fn grinder_body(
     marked: Option<&crate::labels::Label>,
     reacting: bool,
 ) {
-    panel.spawn(label(
-        "Extracts produce straight into the beaker. Fast, and never clean \
-         what comes out still has to go through the Mixing Chamber.",
-        13.0,
-        TEXT_DIM,
-    ));
-
-    panel.spawn(label("Hopper", 13.0, TEXT_DIM));
+    panel
+        .spawn(label("Hopper", 13.0, TEXT_DIM))
+        .insert(TooltipSource::new(
+            "Raw extraction",
+            "Grinder output contains impurities. Purify it in the Mixing Chamber.",
+        ));
     panel
         .spawn((section(), BackgroundColor(SECTION_BG)))
         .with_children(|section| {
@@ -5941,11 +5920,7 @@ fn grinder_body(
                 return;
             };
             if hopper.0.is_empty() {
-                section.spawn(label(
-                    "Empty. Carry produce over from the counter and press E.",
-                    14.0,
-                    TEXT_DIM,
-                ));
+                section.spawn(label("Empty", 14.0, TEXT_DIM));
                 return;
             }
 
@@ -6050,15 +6025,18 @@ fn locker_body(panel: &mut ChildSpawnerCommands, stored: &[StoredItem], store_ke
                         ));
                     }
                 });
-            capacity.spawn(label(if free == 0 {
-            "Shelf full. Take an item to make room.".to_string()
-        } else {
-            format!("{free} spaces free  |  Store your held item with {store_key} at the locker.")
-        }, 13.0, if free == 0 { Color::srgb(1.0, 0.68, 0.54) } else { TEXT_SECONDARY }));
             capacity.spawn(label(
-                "Medical donations go to the Medical supply intake.",
+                if free == 0 {
+                    "Shelf full".to_string()
+                } else {
+                    format!("{free} spaces free  |  Store · {store_key}")
+                },
                 13.0,
-                machine_accent(MachineKind::MedicalSupplyIntake),
+                if free == 0 {
+                    Color::srgb(1.0, 0.68, 0.54)
+                } else {
+                    TEXT_SECONDARY
+                },
             ));
         });
     panel.spawn(label(
@@ -6083,20 +6061,10 @@ fn locker_body(panel: &mut ChildSpawnerCommands, stored: &[StoredItem], store_ke
                 BackgroundColor(INSET_BG),
             ))
             .with_children(|empty| {
-                empty.spawn(label("Ready for your supplies", 18.0, TEXT));
-                empty.spawn(label(
-                    "Glassware, tools and produce share this shelf.",
-                    14.0,
-                    TEXT_SECONDARY,
-                ));
+                empty.spawn(label("Empty", 18.0, TEXT_DIM));
             });
     }
     stored_item_rows(panel, stored, accent);
-    panel.spawn(label(
-        "Take returns items to a free hand or backpack slot.",
-        13.0,
-        TEXT_SECONDARY,
-    ));
 }
 
 /// One row per stored item, each with a button to take it back.
@@ -6651,11 +6619,7 @@ fn container_readout(
                 })
                 .with_children(|column| {
                     let Some(container) = loaded else {
-                        column.spawn(label(
-                            "No container loaded. Carry a beaker over and press E.",
-                            14.0,
-                            TEXT_DIM,
-                        ));
+                        column.spawn(label("No container loaded", 14.0, TEXT_DIM));
                         return;
                     };
 
@@ -6882,9 +6846,6 @@ fn spawn_reference_book(
     at_machine: bool,
     career_stage: CareerStage,
     successes: u32,
-    // The next rung of the discovery ladder, so the book says what the next
-    // few recipes are worth.
-    next_milestone: Option<&crate::orders::MilestoneDef>,
     icons: &BookIconAssets,
     // Fades and settles the shell when a bookmark tab just handed off to it;
     // `settled` for an ordinary rebuild, which must not replay the entrance.
@@ -6942,7 +6903,6 @@ fn spawn_reference_book(
                         header.spawn(row()).with_children(|title| {
                             title.spawn(icon_image(icons, BookIcon::Book, 30.0, BOOK_ACCENT));
                             title.spawn(heading("CHEMISTRY FIELD MANUAL"));
-                            title.spawn(label("LAB COPY", 12.0, TEXT_DIM));
                         });
                         // The two halves of the manual. `NavigationTab(0, _)`
                         // puts them on the controller's first tab row, ahead
@@ -7026,8 +6986,8 @@ fn spawn_reference_book(
                                 knowledge.known_count(),
                                 db.reactions.recipe_count()
                             ),
-                            "Methods recorded",
-                            "Complete methods currently written in this career's notebook.",
+                            "Recipes recorded",
+                            "Recipes recorded in this career.",
                             GOOD_TEXT,
                         );
                         fact_chip(
@@ -7036,44 +6996,10 @@ fn spawn_reference_book(
                             BookIcon::Research,
                             knowledge.research_points.to_string(),
                             "Research",
-                            "Spend research on a locked method to reveal its next authored hint.",
+                            "Spend research to reveal the next recipe hint.",
                             Color::srgb(0.76, 0.68, 0.96),
                         );
-                        fact_chip(
-                            strip,
-                            icons,
-                            BookIcon::Key,
-                            "B / ESC",
-                            "Close manual",
-                            if at_machine {
-                                "Return to the machine panel without releasing your claim."
-                            } else {
-                                "Close the manual and return to the lab."
-                            },
-                            TEXT_DIM,
-                        );
                     });
-                    let stage_progress = career_stage
-                        .next_success_threshold()
-                        .map(|next| format!(" Next stage at {next} successful orders."))
-                        .unwrap_or_default();
-                    let milestone_progress = next_milestone
-                        .map(|milestone| {
-                            format!(
-                                " At {} recipes: {}.",
-                                milestone.recipes_known,
-                                milestone.summary()
-                            )
-                        })
-                        .unwrap_or_default();
-                    book.spawn(label(
-                        format!(
-                            "CURRENT FOCUS  /  {}.{stage_progress}{milestone_progress}",
-                            career_stage.expectation()
-                        ),
-                        12.0,
-                        Color::srgb(0.70, 0.81, 0.96),
-                    ));
                     if view.tab == BookTab::Recipes && !orders.is_empty() {
                         order_strip(book, orders, focused.map(|order| order.entity));
                     }
@@ -7155,23 +7081,6 @@ fn order_strip(book: &mut ChildSpawnerCommands, orders: &[BookOrder], focused: O
                 entity.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
             }
         }
-        strip.spawn(label(
-            if orders.iter().any(|order| {
-                Some(order.entity) == focused
-                    && matches!(
-                        order.wanted,
-                        crate::orders::Wanted::Remedy(crate::orders::Remedy::Stock(_))
-                    )
-            }) {
-                "Choose a treatment below. Any matching medicine can fill this stock order."
-            } else if focused.is_some() {
-                "Frames match the reward tier: bronze, silver, or gold; best rewards first."
-            } else {
-                "Pick an order to mark the methods that can fill it."
-            },
-            12.0,
-            TEXT_DIM,
-        ));
     });
 }
 
@@ -7404,23 +7313,16 @@ fn backpack_body(
                 "CARRIED",
                 "Your hands are visible to everyone in the lab. Your pack is not.",
             );
-            pane.spawn(label(
-                match held {
-                    Some(slot) => match item_in(slot) {
-                        Some(item) => format!(
-                            "Holding {}. Pick a slot to move it to, or click it again to put it back.",
-                            item.name
-                        ),
-                        // The item moved or vanished while picked up - another
-                        // chemist took it, or it was consumed. Say so rather
-                        // than leaving a selection pointing at nothing.
-                        None => "That slot is empty now. Pick another.".to_string(),
-                    },
-                    None => "Click a slot to pick it up, then click where it should go.".to_string(),
-                },
-                13.0,
-                if held.is_some() { BOOK_ACCENT } else { TEXT_DIM },
-            ));
+            if let Some(slot) = held {
+                pane.spawn(label(
+                    item_in(slot).map_or_else(
+                        || "Item no longer available".to_string(),
+                        |item| format!("Selected: {}", item.name),
+                    ),
+                    13.0,
+                    BOOK_ACCENT,
+                ));
+            }
 
             let pack: Vec<_> = (0..BACKPACK_SLOTS).map(CarrySlot::Pack).collect();
             for (title, blurb, slots) in [
@@ -7867,12 +7769,11 @@ fn book_entries(
                         heading_row.spawn(label(title, 20.0, view.category.color()));
                     });
                     pane.spawn(accent_rule(view.category.color()));
-                    pane.spawn(label(blurb, 14.0, TEXT_DIM));
 
                     if let Some((state, reaction)) = progress.recommendation(db, knowledge) {
                         let guidance = match state {
                             RecipeState::Ready => "all inputs are obtainable now",
-                            RecipeState::Frontier => "one precursor discovery away",
+                            RecipeState::Frontier => "discover ingredient recipes first",
                             _ => unreachable!("recommendations only use actionable states"),
                         };
                         pane.spawn((
@@ -8328,9 +8229,9 @@ fn rail_recipes<'a>(
 /// mid-batch means closing the machine, reading, and reopening - the loop this
 /// replaces.
 ///
-/// It keeps the book's own shape - headings across the top, methods under them,
-/// one open at a time - so there is nothing new to learn. What it drops is
-/// everything with no formula to show: see [`rail_recipes`].
+/// A category picker and bounded list leave room for the selected formula.
+/// Orders scroll separately. Only recorded formulas are shown; see
+/// [`rail_recipes`] and [`reference::rail`].
 ///
 /// Spoiler discipline comes free from that filter, but is still asserted
 /// rather than assumed: [`formula_strip`] carries no gate of its own - the
@@ -8339,298 +8240,6 @@ fn rail_recipes<'a>(
 /// list's filter ever loosens again.
 #[derive(Component)]
 pub(crate) struct MachineReferenceRail;
-
-fn machine_reference_rail(
-    parent: &mut ChildSpawnerCommands,
-    db: &ChemDb,
-    knowledge: &Knowledge,
-    view: &BookView,
-    icons: &BookIconAssets,
-    book_key: &str,
-    orders: &[BookOrder],
-) {
-    let subject = rail_subject(view);
-    // The same focus the manual has: what satisfies it glows and comes first.
-    let focused = view
-        .focused_order
-        .and_then(|entity| orders.iter().find(|order| order.entity == entity));
-    let tier =
-        |reaction: &chem_sim::Reaction| focused.and_then(|order| order.tier_of(db, reaction));
-
-    parent
-        .spawn((
-            Node {
-                // A reference box, not a second panel: roughly half the
-                // machine card's width. Fixed height, so switching category or
-                // picking a method never resizes it - an auto-height rail
-                // re-centred on every tab click and walked its own tabs out
-                // from under the pointer. `align_self` overrides the row's
-                // `Stretch`; `cult::sync_hud` owns it (and `max_height`) from
-                // here on.
-                width: percent(38),
-                max_width: px(430),
-                min_width: px(0),
-                height: vh(66),
-                align_self: AlignSelf::Center,
-                // A sibling of the machine card rather than part of it, so the
-                // formula stays put while the machine's own body scrolls -
-                // which is the entire point. The method list and the formula
-                // below it each scroll on their own, so this root does not.
-                flex_direction: FlexDirection::Column,
-                row_gap: px(6),
-                padding: UiRect::all(px(12)),
-                border: UiRect::all(px(2)),
-                border_radius: BorderRadius::all(px(8)),
-                overflow: Overflow::clip(),
-                ..default()
-            },
-            BackgroundColor(PANEL_BG),
-            shell_chrome(category_color(view.rail_category)),
-            MachineReferenceRail,
-        ))
-        .with_children(|rail| {
-            // Wraps so the button drops under the title on a narrow rail
-            // rather than being clipped off its edge.
-            rail.spawn(Node {
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                align_items: AlignItems::Center,
-                column_gap: px(4),
-                flex_shrink: 0.0,
-                ..default()
-            })
-            .with_children(|header| {
-                header.spawn(icon_image(icons, BookIcon::Book, 20.0, BOOK_ACCENT));
-                header.spawn(label(
-                    "BENCH REFERENCE",
-                    15.0,
-                    Color::srgb(0.90, 0.94, 0.96),
-                ));
-                header.spawn(Node {
-                    flex_grow: 1.0,
-                    ..default()
-                });
-                // The rail only shows recorded methods; the full manual is
-                // one press away, and the button names the key that also
-                // opens it from here.
-                header.spawn(button(
-                    format!("Full book  ·  {book_key}"),
-                    PanelAction::OpenBook,
-                ));
-            });
-            if !orders.is_empty() {
-                order_strip(rail, orders, focused.map(|order| order.entity));
-            }
-
-            // Headings, as the book has them, in one wrapped strip across the
-            // top of the column.
-            rail.spawn(Node {
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: px(4),
-                row_gap: px(4),
-                flex_shrink: 0.0,
-                ..default()
-            })
-            .with_children(|tabs| {
-                for tab in std::iter::once(None).chain(Category::ALL.map(Some)) {
-                    let name = match tab {
-                        Some(category) => category.label(),
-                        None => "All recipes",
-                    };
-                    let recorded = rail_recipes(db, knowledge, tab).len();
-                    let mut entity = tabs.spawn(icon_control(
-                        PanelAction::ShowRailCategory(tab),
-                        name,
-                        match tab {
-                            Some(category) => category.blurb(),
-                            None => "Every method you have recorded.",
-                        },
-                        38.0,
-                        32.0,
-                    ));
-                    entity.with_children(|control| {
-                        control.spawn(icon_image(
-                            icons,
-                            BookIcon::category(tab),
-                            16.0,
-                            if tab == view.rail_category {
-                                category_color(tab)
-                            } else if recorded == 0 {
-                                // Nothing recorded under this heading yet;
-                                // still reachable, just not advertised.
-                                Color::srgb(0.38, 0.43, 0.48)
-                            } else {
-                                category_color_muted(tab)
-                            },
-                        ));
-                    });
-                    if tab == view.rail_category {
-                        entity.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
-                    }
-                }
-            });
-
-            let mut listed = rail_recipes(db, knowledge, view.rail_category);
-            // Stable, so the alphabetical order holds within each half.
-            listed.sort_by_key(|reaction| std::cmp::Reverse(tier(reaction)));
-            rail.spawn(label(
-                match view.rail_category {
-                    Some(category) => category.label().to_string(),
-                    None => "All recipes".to_string(),
-                },
-                13.0,
-                category_color(view.rail_category),
-            ));
-            // The list scrolls inside its own part of the column so that
-            // picking a long-listed method does not push its own formula off
-            // the bottom - the formula is what the chemist is here to read.
-            //
-            // Grown into the fixed-height rail when nothing is picked, and
-            // capped so a picked method's formula still gets its share.
-            rail.spawn((
-                Node {
-                    width: percent(100),
-                    flex_direction: FlexDirection::Column,
-                    row_gap: px(2),
-                    flex_grow: 1.0,
-                    flex_shrink: 1.0,
-                    min_height: px(0),
-                    max_height: if subject.is_some() { vh(26) } else { Val::Auto },
-                    overflow: Overflow::scroll_y(),
-                    ..default()
-                },
-                ScrollPosition::default(),
-                ScrollPane,
-            ))
-            .with_children(|list| {
-                if listed.is_empty() {
-                    list.spawn(label(
-                        "Nothing recorded under this heading yet. The manual (B) has the rest.",
-                        12.0,
-                        TEXT_DIM,
-                    ));
-                }
-                for reaction in &listed {
-                    let picked = subject == Some(reaction.id);
-                    let mut option = list.spawn((
-                        Button,
-                        Node {
-                            width: percent(100),
-                            align_items: AlignItems::Center,
-                            flex_wrap: FlexWrap::Wrap,
-                            column_gap: px(6),
-                            padding: UiRect::axes(px(6), px(3)),
-                            border_radius: BorderRadius::all(px(4)),
-                            ..default()
-                        },
-                        BackgroundColor(SECTION_BG),
-                        accessibility_label(
-                            format!("Show {}", product_name(db, reaction.id)),
-                            Role::Button,
-                        ),
-                        PanelAction::ShowRailRecipe(reaction.id),
-                    ));
-                    option.with_children(|row| {
-                        // No status marker: every method here is recorded, so
-                        // a seal on each row would say the same thing twelve
-                        // times. The product's own colour is the thing that
-                        // actually distinguishes one row from the next.
-                        if let Some((product, _)) = reaction.products.first() {
-                            let [r, g, b] = db.reagents.get(*product).color;
-                            row.spawn(swatch_chip(Color::srgb(r, g, b)));
-                        }
-                        row.spawn(label(product_name(db, reaction.id), 13.0, TEXT));
-                    });
-                    // The same marker the book's category tabs use, so
-                    // `button_feedback` highlights the open one for free.
-                    if picked {
-                        option.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
-                    }
-                    if let Some(reward) = tier(reaction) {
-                        option.insert(Node {
-                            width: percent(100),
-                            align_items: AlignItems::Center,
-                            flex_wrap: FlexWrap::Wrap,
-                            column_gap: px(6),
-                            padding: UiRect::axes(px(9), px(7)),
-                            border_radius: BorderRadius::all(px(4)),
-                            ..default()
-                        });
-                        option.with_children(|row| {
-                            order_match_outline(row, reward);
-                        });
-                    }
-                }
-            });
-
-            let Some(reaction) = subject.map(|id| db.reactions.get(id)) else {
-                return;
-            };
-            rail.spawn(Node {
-                width: percent(100),
-                height: px(1),
-                margin: UiRect::vertical(px(2)),
-                flex_shrink: 0.0,
-                ..default()
-            })
-            .insert(BackgroundColor(Color::srgba(0.30, 0.40, 0.48, 0.55)));
-            rail.spawn(row()).with_children(|title| {
-                if let Some((product, _)) = reaction.products.first() {
-                    let [r, g, b] = db.reagents.get(*product).color;
-                    title.spawn(swatch_chip(Color::srgb(r, g, b)));
-                }
-                title.spawn(label(product_name(db, reaction.id), 16.0, TEXT));
-            });
-
-            // The open method's own pane. Bounded and scrolling for the same
-            // reason the list above is: a formula with several inputs plus its
-            // conditions is taller than the space left over, and the half it
-            // would push off is the half being read.
-            rail.spawn((
-                Node {
-                    width: percent(100),
-                    flex_direction: FlexDirection::Column,
-                    row_gap: px(5),
-                    flex_shrink: 1.0,
-                    min_height: px(0),
-                    max_height: vh(34),
-                    overflow: Overflow::scroll_y(),
-                    ..default()
-                },
-                ScrollPosition::default(),
-                ScrollPane,
-            ))
-            .with_children(|detail| {
-                // The list can only offer recorded methods, but `subject` also
-                // accepts the book's pin, and that one can be anything the
-                // chemist opened in the manual. `formula_strip` has no gate of
-                // its own, so this is the one that matters.
-                if !knowledge.is_known(reaction.id) {
-                    detail.spawn(label(
-                        "Not recorded yet. The manual (B) has its hints and what it would \
-                         cost to study.",
-                        12.0,
-                        TEXT_DIM,
-                    ));
-                    return;
-                }
-                formula_strip(detail, db, reaction, icons);
-                let presentation = RecipePresentation::new(reaction, None);
-                let mut conditions = vec![presentation.processing, presentation.temperature];
-                conditions.extend(presentation.ph);
-                conditions.extend(presentation.minimum_purity);
-                detail.spawn(label(conditions.join("  ·  "), 12.0, TEXT_DIM));
-                detail.spawn(label(preparation_line(db, reaction), 12.0, TEXT_DIM));
-            });
-
-            rail.spawn(styled_button(
-                "Clear",
-                PanelAction::CloseRailRecipe,
-                ButtonTone::Utility,
-            ));
-        });
-}
 
 fn formula_strip(
     parent: &mut ChildSpawnerCommands,
@@ -8907,19 +8516,17 @@ fn effects_dashboard(
                     Color::srgb(0.55, 0.82, 0.90),
                 );
             }
-            profile_fact(
-                facts,
-                icons,
-                BookIcon::Overdose,
-                "OVERDOSE EFFECTS",
-                if coverage.overdose_effects == 0 {
-                    "none".to_string()
-                } else {
-                    effect_list(&product.overdose_effects)
-                },
-                "Effects applied while the bloodstream quantity exceeds its overdose threshold.",
-                Color::srgb(0.93, 0.58, 0.36),
-            );
+            if coverage.overdose_effects > 0 {
+                profile_fact(
+                    facts,
+                    icons,
+                    BookIcon::Overdose,
+                    "OVERDOSE EFFECTS",
+                    effect_list(&product.overdose_effects),
+                    "Effects applied above the overdose threshold.",
+                    Color::srgb(0.93, 0.58, 0.36),
+                );
+            }
             if coverage.critical_effects > 0 {
                 profile_fact(
                     facts,
@@ -8931,19 +8538,17 @@ fn effects_dashboard(
                     Color::srgb(0.96, 0.34, 0.31),
                 );
             }
-            profile_fact(
-                facts,
-                icons,
-                BookIcon::Aftereffect,
-                "AFTEREFFECTS",
-                if coverage.after_effects == 0 {
-                    "none".to_string()
-                } else {
-                    effect_list(&product.after_effects)
-                },
-                "Effects applied when the reagent finally clears from the body.",
-                Color::srgb(0.78, 0.68, 0.92),
-            );
+            if coverage.after_effects > 0 {
+                profile_fact(
+                    facts,
+                    icons,
+                    BookIcon::Aftereffect,
+                    "AFTEREFFECTS",
+                    effect_list(&product.after_effects),
+                    "Effects when the chemical clears from the body.",
+                    Color::srgb(0.78, 0.68, 0.92),
+                );
+            }
         });
 
         effects.spawn(label(
@@ -9006,19 +8611,9 @@ fn effects_dashboard(
             }
         });
 
-        effects.spawn(label("WORLD BEHAVIOR", 13.0, Color::srgb(0.60, 0.74, 0.92)));
-        effects.spawn(wrap_row()).with_children(|world| {
-            if coverage.world_effects == 0 {
-                fact_chip(
-                    world,
-                    icons,
-                    BookIcon::Utility,
-                    "none",
-                    "World behavior",
-                    "No direct environmental effect.",
-                    TEXT_DIM,
-                );
-            } else {
+        if coverage.world_effects > 0 {
+            effects.spawn(label("WORLD BEHAVIOR", 13.0, Color::srgb(0.60, 0.74, 0.92)));
+            effects.spawn(wrap_row()).with_children(|world| {
                 for effect in &product.world_effects {
                     let (icon, title, color) = world_effect_icon(effect);
                     fact_chip(
@@ -9031,8 +8626,8 @@ fn effects_dashboard(
                         color,
                     );
                 }
-            }
-        });
+            });
+        }
     });
 }
 
@@ -9550,12 +9145,12 @@ fn recipe_detail(
             entry.spawn(row()).with_children(|row| {
                 if affordable {
                     row.spawn(button(
-                        format!("Study further  ({HINT_COST} research)"),
+                        format!("Reveal hint · {HINT_COST} research"),
                         PanelAction::BuyHint(reaction.id),
                     ));
                 } else {
                     row.spawn(label(
-                        format!("Needs {HINT_COST} research to study further."),
+                        format!("{HINT_COST} research required to reveal a hint."),
                         12.0,
                         TEXT_DIM,
                     ));
@@ -9757,90 +9352,6 @@ fn condition_line(reaction: &chem_sim::Reaction) -> String {
         .map(|minimum| format!("  Minimum purity: {:.0}%.", minimum * 100.0))
         .unwrap_or_default();
     format!("{temperature}{overheat}.  {processing}.{quality}{purity}")
-}
-
-/// Body, crash, route and station behavior for the product of a known recipe.
-#[cfg(test)]
-fn reagent_profile_lines(reagent: &chem_sim::Reagent) -> Vec<String> {
-    let body = effect_list(&reagent.effects);
-    let overdose = effect_list(&reagent.overdose_effects);
-    let critical = effect_list(&reagent.critical_effects);
-    let after = effect_list(&reagent.after_effects);
-    let world = reagent
-        .world_effects
-        .iter()
-        .map(world_effect_text)
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let mut lines = Vec::new();
-    lines.push(format!(
-        "Chemical profile: pH {:.1}, {}.",
-        reagent.ph,
-        if reagent.controlled {
-            "controlled substance"
-        } else {
-            "unrestricted"
-        }
-    ));
-    if let Some(explosive) = reagent.explosive {
-        lines.push(format!(
-            "Energetic hazard: activates at {:.0} K (strength {:.1}, modifier {:.1}).",
-            explosive.activation_temp.0, explosive.strength, explosive.modifier
-        ));
-    }
-    lines.push(format!(
-        "Bodily effects: {}",
-        if body.is_empty() {
-            if reagent.intentionally_inert {
-                "intentionally inert".to_string()
-            } else {
-                "no direct bloodstream effect".to_string()
-            }
-        } else {
-            body
-        }
-    ));
-    if !reagent.targeted_purges.is_empty() {
-        let targets = reagent
-            .targeted_purges
-            .iter()
-            .map(|(target, amount)| format!("{} {amount}/tick", target.replace('_', " ")))
-            .collect::<Vec<_>>()
-            .join(", ");
-        lines.push(format!("Targeted bloodstream purge: {targets}."));
-    }
-    lines.push(format!(
-        "Overdose effects: {}",
-        if overdose.is_empty() {
-            "none"
-        } else {
-            &overdose
-        }
-    ));
-    if !critical.is_empty() {
-        lines.push(format!("Critical overdose: {critical}"));
-    }
-    lines.push(format!(
-        "Aftereffects when cleared: {}",
-        if after.is_empty() { "none" } else { &after }
-    ));
-    lines.push(if reagent.effects.is_empty() && reagent.overdose_effects.is_empty() {
-        "Application routes: environmental release; no therapeutic body route."
-            .to_string()
-    } else {
-        "Application routes: inject (full/fast), ingest (slow/60%), patch (full/topical), aimed spray (35% topical), splash or puddle contact (15%), smoke inhalation (40% direct)."
-            .to_string()
-    });
-    lines.push(format!(
-        "World behavior: {}",
-        if world.is_empty() {
-            "none".to_string()
-        } else {
-            world
-        }
-    ));
-    lines
 }
 
 fn effect_list(effects: &[chem_sim::ReagentEffect]) -> String {
@@ -13611,6 +13122,7 @@ fn handle_panel_clicks(
             // goes out before the machine guard too.
             PanelAction::ShowRailRecipe(reaction) => {
                 book.rail_recipe = Some(*reaction);
+                book.rail_categories_open = false;
                 continue;
             }
             PanelAction::CloseRailRecipe => {
@@ -13619,9 +13131,15 @@ fn handle_panel_clicks(
             }
             PanelAction::ShowRailCategory(category) => {
                 book.rail_category = *category;
+                book.rail_categories_open = false;
+                continue;
+            }
+            PanelAction::ToggleRailCategories => {
+                book.rail_categories_open = !book.rail_categories_open;
                 continue;
             }
             PanelAction::OpenBook | PanelAction::CloseBook => {
+                book.rail_categories_open = false;
                 *mode = mode.toggled_book();
                 return;
             }
@@ -13872,6 +13390,7 @@ fn handle_panel_clicks(
             | PanelAction::ShowRailRecipe(_)
             | PanelAction::CloseRailRecipe
             | PanelAction::ShowRailCategory(_)
+            | PanelAction::ToggleRailCategories
             | PanelAction::OpenBook
             | PanelAction::CloseBook
             | PanelAction::ShowSocialDepartment(_)
@@ -15732,36 +15251,88 @@ mod tests {
     #[test]
     fn the_known_profile_lists_body_crash_routes_and_world_behavior() {
         let (db, _) = book_fixture();
+        let mut app = App::new();
+        design_preview::resources(&mut app);
         let meth = db.reagents.get(db.reagent("methamphetamine"));
-        let meth_lines = reagent_profile_lines(meth).join("\n");
-        assert!(meth_lines.contains("Bodily effects"));
-        assert!(meth_lines.contains("Aftereffects"));
-        assert!(meth_lines.contains("Application routes"));
+        let meth_lines = rendered_effects(app.world_mut(), meth);
+        assert!(meth_lines.contains("BODILY EFFECTS"));
+        assert!(meth_lines.contains("AFTEREFFECTS"));
+        assert!(meth_lines.contains("APPLICATION ROUTES"));
 
         let napalm = db.reagents.get(db.reagent("napalm"));
-        let napalm_lines = reagent_profile_lines(napalm).join("\n");
-        assert!(napalm_lines.contains("World behavior"));
+        let napalm_lines = rendered_effects(app.world_mut(), napalm);
+        assert!(napalm_lines.contains("WORLD BEHAVIOR"));
         assert!(napalm_lines.contains("flammable"));
         assert!(napalm_lines.contains("slippery"));
     }
 
+    /// Read the production UI entities, rather than a parallel text-only profile.
+    fn rendered_effects(world: &mut World, reagent: &chem_sim::Reagent) -> String {
+        let root = world.resource_scope(|world, icons: Mut<BookIconAssets>| {
+            world
+                .commands()
+                .spawn(Node::default())
+                .with_children(|parent| effects_dashboard(parent, reagent, &icons))
+                .id()
+        });
+        world.flush();
+        let text = world
+            .query::<&Text>()
+            .iter(world)
+            .map(|text| text.0.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        world.despawn(root);
+        text
+    }
+
     #[test]
-    fn every_crafted_profile_explicitly_covers_the_reference_book_audit_fields() {
+    fn every_crafted_profile_shows_populated_effects_and_omits_empty_sections() {
         let (db, _) = book_fixture();
+        let mut app = App::new();
+        design_preview::resources(&mut app);
         for reaction in db.reactions.iter() {
             for product in reaction.product_ids() {
                 let reagent = db.reagents.get(product);
-                let lines = reagent_profile_lines(reagent).join("\n");
-                for heading in [
-                    "Bodily effects:",
-                    "Overdose effects:",
-                    "Aftereffects when cleared:",
-                    "Application routes:",
-                    "World behavior:",
-                ] {
+                let lines = rendered_effects(app.world_mut(), reagent);
+                for heading in ["CHEMICAL PROFILE", "BODILY EFFECTS", "APPLICATION ROUTES"] {
                     assert!(
                         lines.contains(heading),
                         "{} has no {heading} reference-book line",
+                        reagent.key
+                    );
+                }
+                for (heading, present) in [
+                    ("OVERDOSE EFFECTS", !reagent.overdose_effects.is_empty()),
+                    ("CRITICAL OVERDOSE", !reagent.critical_effects.is_empty()),
+                    ("AFTEREFFECTS", !reagent.after_effects.is_empty()),
+                    ("WORLD BEHAVIOR", !reagent.world_effects.is_empty()),
+                ] {
+                    assert_eq!(
+                        lines.contains(heading),
+                        present,
+                        "{}: {heading}",
+                        reagent.key
+                    );
+                }
+                for effects in [
+                    &reagent.effects,
+                    &reagent.overdose_effects,
+                    &reagent.critical_effects,
+                    &reagent.after_effects,
+                ] {
+                    if !effects.is_empty() {
+                        assert!(
+                            lines.contains(&effect_list(effects)),
+                            "{} lost effect details",
+                            reagent.key
+                        );
+                    }
+                }
+                for effect in &reagent.world_effects {
+                    assert!(
+                        lines.contains(&world_effect_text(effect)),
+                        "{} lost world behavior",
                         reagent.key
                     );
                 }

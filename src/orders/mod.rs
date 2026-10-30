@@ -177,21 +177,6 @@ pub struct MilestoneDef {
     pub radio: String,
 }
 
-impl MilestoneDef {
-    /// What this rung pays, as a short phrase for the book.
-    pub fn summary(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        if self.research > 0 {
-            parts.push(format!("{} research", self.research));
-        }
-        if self.recalibration {
-            parts.push("a free ChemMaster recalibration".into());
-        }
-        parts.extend(self.unlocks.iter().map(|kind| kind.label().to_string()));
-        parts.join(", ")
-    }
-}
-
 impl OrderConfig {
     /// The recipe count a requisition waits for, or `None` if it is always
     /// on the board.
@@ -200,13 +185,6 @@ impl OrderConfig {
             .iter()
             .find(|milestone| milestone.unlocks.contains(&kind))
             .map(|milestone| milestone.recipes_known)
-    }
-
-    /// The next rung above `known`, for the book's progress line.
-    pub fn next_milestone(&self, known: usize) -> Option<&MilestoneDef> {
-        self.milestones
-            .iter()
-            .find(|milestone| milestone.recipes_known > known)
     }
 }
 
@@ -276,13 +254,11 @@ fn default_request_patience_scale() -> f32 {
 /// How the difficulty tightens as the career goes on.
 ///
 /// There is no shift boundary any more — crew arrive continuously — so the
-/// tier that drives every field below comes from successful deliveries divided
-/// by `orders_per_tier`, computed fresh wherever it is needed. Failures cost
-/// standing but never accelerate difficulty. See [`current_rules`].
+/// tier that drives every field below comes from station age, computed fresh
+/// wherever it is needed. Failures cost standing but never accelerate the
+/// ramp. See `shift::current_rules`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct RampDef {
-    /// Orders resolved before the difficulty steps up once.
-    pub orders_per_tier: u32,
     /// Multiplied into the gap between orders, once per tier elapsed.
     pub gap_scale: f32,
     pub gap_floor: f32,
@@ -316,27 +292,12 @@ pub struct RampDef {
     /// unless someone else is actually in the lab.
     #[serde(default = "default_chemist_gap_scale")]
     pub chemist_gap_scale: f32,
-    /// Multiplied into the gap between orders once per antagonist the career
-    /// has already thwarted (`Shift::defeated_count`), same shape as
-    /// `gap_scale`'s tier decay and `chemist_gap_scale`'s headcount decay —
-    /// see `shift::current_rules`. `1.0` at zero defeats by construction, so
-    /// this is inert until the career's first win.
-    #[serde(default = "default_defeated_gap_scale")]
-    pub defeated_gap_scale: f32,
 }
 
 /// Matches `station.orders.ron`'s own default — see
 /// `RampDef::chemist_gap_scale`.
 fn default_chemist_gap_scale() -> f32 {
     0.60
-}
-
-/// Matches `station.orders.ron`'s own default — see
-/// `RampDef::defeated_gap_scale`. Gentler than `chemist_gap_scale`'s 0.60:
-/// a career's first few wins should tighten things, not immediately double
-/// the pace of everything else.
-fn default_defeated_gap_scale() -> f32 {
-    0.90
 }
 
 fn default_stretch_after_successes() -> u32 {
@@ -354,7 +315,6 @@ fn default_stretch_expiry_standing() -> i32 {
 impl Default for RampDef {
     fn default() -> Self {
         RampDef {
-            orders_per_tier: 5,
             gap_scale: 0.92,
             gap_floor: 18.0,
             patience_scale: 0.95,
@@ -367,7 +327,6 @@ impl Default for RampDef {
             stretch_expiry_standing: default_stretch_expiry_standing(),
             forecast_boost: 2.0,
             chemist_gap_scale: default_chemist_gap_scale(),
-            defeated_gap_scale: default_defeated_gap_scale(),
         }
     }
 }
@@ -1381,14 +1340,6 @@ pub struct Shift {
     /// shift the player has already closed. The board reconstructs the
     /// debrief from the opening snapshot and career totals.
     pub called: bool,
-    /// Antagonists thwarted this career, across however many re-arcs
-    /// `arc::reroll_campaign` has produced. Bumped by `shift::record_thwarting`
-    /// at the exact moment a win is recorded — the same condition that feeds
-    /// `arc::ThwartedAntags`' own draw-bias. Read by `current_rules`'s own
-    /// internal scaling pass, the third wrapping layer after tier and
-    /// chemist-count — every one of its ~12 call sites already takes `&shift`,
-    /// so none of them need to change.
-    pub defeated_count: u32,
     /// Director inputs mirrored from authority-owned station stability. The
     /// band is qualitative; the hidden exact value never rides `ShiftSync`.
     #[serde(default)]
@@ -1421,12 +1372,16 @@ pub struct Shift {
     /// defense-in-depth even if that dimming were somehow bypassed.
     pub evacuated: bool,
     /// Unresolved antagonist arcs, mirrored by `arc::director` on change.
-    /// Each one past the first stretches the gap between ordinary orders, so
-    /// a second emergency takes the place of some counter traffic instead
-    /// of stacking on top of it. Not persisted; last field, because the
-    /// wire format is positional.
+    /// More of them stretch the gap between ordinary orders and none shortens
+    /// it (`arc::director::load_gap`), so an emergency takes the place of
+    /// some counter traffic instead of stacking on top of it. Not persisted.
     #[serde(default)]
     pub concurrent_arcs: u8,
+    /// The director's intensity cycle, mirrored by `arc::director` on change
+    /// for the host's spawners (`threat::due_visit`). Host-only: never on the
+    /// wire, never saved.
+    #[serde(skip)]
+    pub director_phase: crate::arc::director::DirectorPhase,
     /// The shop's currency, one wallet shared by every chemist. Only ever
     /// grows on payday — see [`Shift::paycheck`].
     #[serde(default = "starting_credits")]
@@ -1499,12 +1454,12 @@ impl Default for Shift {
             shift_number: 1,
             opened_at: None,
             called: false,
-            defeated_count: 0,
             stability_band: crate::instability::StabilityBand::Stable,
             station_age_seconds: 0,
             closure_pressure: 0,
             evacuated: false,
             concurrent_arcs: 0,
+            director_phase: Default::default(),
             credits: STARTING_CREDITS,
             paycheck: BTreeMap::new(),
             underworld_open: false,
@@ -6376,7 +6331,6 @@ mod tests {
         let mut app = generate_orders_app();
         {
             let mut station = app.world_mut().resource_mut::<StationData>();
-            station.config.ramp.orders_per_tier = 100;
             station.config.ramp.stretch_base = 1.0;
             station.config.ramp.stretch_cap = 1.0;
             station.config.ramp.stretch_after_successes = 5;

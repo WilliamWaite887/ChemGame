@@ -670,8 +670,15 @@ fn apply_engineering_workplace_risk(
         &mut crate::body::Body,
         Option<&mut crate::body::Bloodstream>,
     )>,
+    knowledge: Option<Res<crate::knowledge::Knowledge>>,
+    db: Option<Res<crate::chem_data::ChemDb>>,
 ) {
     problems.ensure_policy(ENGINEERING_PROBLEM_POLICY);
+    // A fault Chemistry could not yet answer does not happen.
+    let reachable = |remedy| match (knowledge.as_deref(), db.as_deref()) {
+        (Some(knowledge), Some(db)) => knowledge.within_reach(db, remedy),
+        _ => true,
+    };
 
     struct PreparedEngineeringProblem {
         candidate: DepartmentProblemCandidate,
@@ -753,7 +760,8 @@ fn apply_engineering_workplace_risk(
             problems.abort(permit);
             continue;
         };
-        if asset.state != EngineeringAssetState::Operational {
+        let remedy = remedy_for(&asset.spot, id);
+        if asset.state != EngineeringAssetState::Operational || !reachable(remedy) {
             incidents
                 .resolve(id)
                 .expect("the just-created Engineering incident is active");
@@ -763,7 +771,7 @@ fn apply_engineering_workplace_risk(
         asset.state = EngineeringAssetState::AwaitingRemedy {
             incident: id,
             severity,
-            remedy: remedy_for(&asset.spot, id),
+            remedy,
             since: time.elapsed_secs(),
         };
         problems.commit(permit);

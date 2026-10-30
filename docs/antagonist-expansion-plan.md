@@ -988,6 +988,15 @@ This is the 2026-09-26 snapshot. Section 17 supersedes its selection, map, Blob 
 
 ## 18. Stability-directed simultaneous antagonists (target, 2026-09-29)
 
+> **Update 2026-10-30, the station director (plan `~/.claude/plans/i-want-to-do-dynamic-teacup.md`).** The band ceilings below stay as the *consequence* of falling stability: mistakes make the station harder until it recovers, and the director never eases off because of failure. What changed:
+> - **Opening.** `director::opening` means no arc is rolled (`assign_campaign`), no minor visit happens (`threat::visits_held`), and no lab hazard fires until 12 min of open-lab station time **and** 4 deliveries, or 30 min regardless.
+> - **Ceiling.** It is now `ceiling(band, CareerStage)`: Stable grows from 1 to 2 to 3 with career stage, and a worse band adds 1, 2 or 4 on top (capped at 5).
+> - **Room from load, not from failure.** `load_drain`/`load_gap` thin routine resupply as live arcs rise (and quicken it with none). `shift::current_rules` clamps that relief so a struggling station is never calmer than a healthy one.
+> - **Phases.** Stock pacing became the public `DirectorPhase` (Peak/Relax/Busy/Comfort/Routine).
+>   - Relax only follows a peak that cost no stability, and it closes `PressureLeases` and arrivals to newcomers.
+>   - Comfort on a Stable station raises accident risk ×1.5 and doubles minor-visit pace.
+> - **Retired.** `EXTRA_ARC_GAP`, the hazard script's own `grace_seconds`, and the dead `scale_for_defeated`/`defeated_count` path.
+
 **User decision:** In the finished chemist career, any of the five major antagonist types may coexist, with *more* simultaneous arcs permitted as station stability falls. This supersedes the earlier one-at-a-time design limit for this future phase. It does not authorize spawning unfinished AI/Changeling replacements in ordinary careers, altering Cult's current mechanics to fill slots, or immediately changing the existing single-arc selector. Ship the first overlapping pair only after both arcs can run independently through saves, outcomes and co-op.
 
 **Evidence prompting the change:** The preserved `Chemist 5` Blob session is `target/antag-playtests/20260929-222442-blob-9e4ae1.zip`. It begins with a previously stopped Blob campaign #1, then the existing 180-second re-roll starts campaign #2 at game time 182.5. The second colony grew to eleven active/budding sites by t=782.6. Between t=824.7 and t=861.7 the player made eight effective chemical applications and fourteen effective melee hits, leaving three active sites; the core remained active at the last t=902.7 snapshot. `gamelog.txt` records stability reaching 100 by the intervention and remaining there, with ordinary deliveries and incidents continuing. This demonstrates a playable long encounter and sequential re-rolling, **not** simultaneous arcs or a stability-driven director. It also shows that a successful chemist may stay in the one-arc `Stable` tier for a long time; do not secretly add a second arc at 100 merely to showcase the feature.
@@ -1027,7 +1036,7 @@ Implementation packets for another agent, in order:
   - **Freed slots:** a resolved arc beside a live one is retired after the 90 s quiet. The antagonist that just left cannot return through a freed slot for `SAME_TYPE_RETURN_SECONDS` (300). That is saved as `Admission.last_resolved`.
   - **Re-roll:** when every arc has ended, the re-roll still replaces the roster with one arc. It now skips the antagonists that just ended, unless nothing else is left.
   - **Recovery:** stability recovering never removes a live arc.
-  - **Order pacing:** `Shift.concurrent_arcs` is mirrored on change. Each arc beyond the first multiplies the ordinary-order gap by 1 + `EXTRA_ARC_GAP` (0.25). At `Strained` that is roughly back to `Stable` pace. Spy work already scales with the chemist count. Protocol revision 35.
+  - **Order pacing:** `Shift.concurrent_arcs` is mirrored on change. Each arc beyond the first multiplies the ordinary-order gap by 1 + `EXTRA_ARC_GAP` (0.25); superseded 2026-10-30 by `director::load_gap` (see the update at the top of §18). Spy work already scales with the chemist count. Protocol revision 35.
   - **Pressure budget:** `director::PressureLeases` allows one urgent phase at a time solo and two in co-op. Two phases count as urgent:
     - the Spy's relay transmitting (a 150 s countdown to a loss);
     - the Blob budding through a *department* door (60 s). The maintenance-to-hallway gate doesn't count.

@@ -1,6 +1,7 @@
-//! Private stock policy and request collection for the station director.
-//! There is no observer of director state: `update_director` invokes this
-//! while deciding, then pushes its rate directly into department supplies.
+//! The director's intensity cycle (the Left 4 Dead build-up, peak and relax)
+//! and the department stock rate it sets. There is no observer of director
+//! state: `update_director` invokes this while deciding, then pushes its rate
+//! directly into department supplies.
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
@@ -9,37 +10,45 @@ use std::collections::HashMap;
 use crate::order_intake::{PendingOrder, RequestContext, RequestSource};
 use crate::orders::{CrisisOrder, DevelopmentOrder, HostileOrder, IllicitOrder, Order};
 
-const QUIET_SECONDS: f32 = 90.0;
-const RECOVERY_SECONDS: f32 = 90.0;
+const COMFORT_SECONDS: f32 = 90.0;
+const RELAX_SECONDS: f32 = 90.0;
 const RATE_DOWN_PER_SECOND: f32 = 0.15;
 const RATE_UP_PER_SECOND: f32 = 0.025;
 
+/// Where the station is in the director's cycle. Host-only, not saved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Mode {
-    Urgent,
-    Recovery,
+pub enum DirectorPhase {
+    /// Something urgent is on the counter or an arc holds a pressure lease.
+    Peak,
+    /// A peak the players resolved without a mistake earns a breather: no new
+    /// pressure for [`RELAX_SECONDS`]. A peak that cost stability earns none.
+    Relax,
+    /// Build-up, with a backlog of routine work.
     Busy,
-    Quiet,
+    /// Nothing on the counter for a while, with the lab open and the
+    /// opening over: the station is cruising, so the director pushes.
+    Comfort,
+    /// Build-up.
     #[default]
     Routine,
 }
 
-impl Mode {
+impl DirectorPhase {
     fn target(self) -> f32 {
         match self {
-            Self::Urgent => 0.5,
-            Self::Recovery | Self::Busy => 0.75,
-            Self::Quiet => 2.0,
+            Self::Peak => 0.5,
+            Self::Relax | Self::Busy => 0.75,
+            Self::Comfort => 2.0,
             Self::Routine => 1.0,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Urgent => "urgent",
-            Self::Recovery => "recovery",
+            Self::Peak => "peak",
+            Self::Relax => "relax",
             Self::Busy => "busy",
-            Self::Quiet => "quiet",
+            Self::Comfort => "comfort",
             Self::Routine => "routine",
         }
     }
@@ -50,8 +59,11 @@ impl Mode {
 pub(super) struct StockPacing {
     multiplier: f32,
     quiet_for: f32,
-    recovery_left: f32,
-    mode: Mode,
+    relax_left: f32,
+    in_peak: bool,
+    /// The current peak cost stability, so it ends without a breather.
+    peak_stumbled: bool,
+    mode: DirectorPhase,
 }
 
 impl Default for StockPacing {
@@ -59,47 +71,66 @@ impl Default for StockPacing {
         Self {
             multiplier: 1.0,
             quiet_for: 0.0,
-            recovery_left: 0.0,
-            mode: Mode::Routine,
+            relax_left: 0.0,
+            in_peak: false,
+            peak_stumbled: false,
+            mode: DirectorPhase::Routine,
         }
     }
 }
 
 impl StockPacing {
+    /// `can_idle`: the lab is open and the director's opening is over, so
+    /// an empty counter counts toward Comfort. `stumbled`: stability fell
+    /// this frame. That forfeits the current peak's breather and ends a
+    /// running one, because a mistake must not buy the player a rest.
     pub(super) fn advance(
         &mut self,
         dt: f32,
         work: Workload,
         urgent_lease: bool,
         chemists: usize,
+        can_idle: bool,
+        stumbled: bool,
     ) -> f32 {
-        // Virtual time gives zero while paused. Do not start recovery or
+        // Virtual time gives zero while paused. Do not start a relax or
         // change a rate from a new observation until station time resumes.
         if dt <= 0.0 || !dt.is_finite() {
             return self.multiplier;
         }
+        if stumbled {
+            self.peak_stumbled |= self.in_peak;
+            self.relax_left = 0.0;
+        }
         let urgent = work.urgent || urgent_lease;
         if urgent {
             self.quiet_for = 0.0;
-            self.recovery_left = RECOVERY_SECONDS;
+            self.in_peak = true;
         } else {
-            self.quiet_for = if work.routine == 0 {
+            if std::mem::take(&mut self.in_peak) {
+                self.relax_left = if std::mem::take(&mut self.peak_stumbled) {
+                    0.0
+                } else {
+                    RELAX_SECONDS
+                };
+            }
+            self.quiet_for = if work.routine == 0 && can_idle {
                 self.quiet_for + dt
             } else {
                 0.0
             };
-            self.recovery_left = (self.recovery_left - dt).max(0.0);
+            self.relax_left = (self.relax_left - dt).max(0.0);
         }
         self.mode = if urgent {
-            Mode::Urgent
-        } else if self.recovery_left > 0.0 {
-            Mode::Recovery
+            DirectorPhase::Peak
+        } else if self.relax_left > 0.0 {
+            DirectorPhase::Relax
         } else if work.routine >= chemists.max(1).saturating_mul(2) {
-            Mode::Busy
-        } else if self.quiet_for >= QUIET_SECONDS {
-            Mode::Quiet
+            DirectorPhase::Busy
+        } else if self.quiet_for >= COMFORT_SECONDS {
+            DirectorPhase::Comfort
         } else {
-            Mode::Routine
+            DirectorPhase::Routine
         };
         let target = self.mode.target();
         self.multiplier = if target < self.multiplier {
@@ -108,6 +139,10 @@ impl StockPacing {
             (self.multiplier + RATE_UP_PER_SECOND * dt).min(target)
         };
         self.multiplier
+    }
+
+    pub(super) fn phase(&self) -> DirectorPhase {
+        self.mode
     }
 
     pub(super) fn mode(&self) -> &'static str {
@@ -223,7 +258,13 @@ mod tests {
                 Duration::from_secs(1),
             ))
             .insert_resource(time)
-            .init_resource::<Shift>()
+            // Open and past the director's opening, so an empty counter can
+            // count toward Comfort.
+            .insert_resource(Shift {
+                accepting_orders: true,
+                station_age_seconds: crate::arc::director::GRACE_MAX_AGE_SECONDS,
+                ..default()
+            })
             .init_resource::<DepartmentSupplies>()
             .init_resource::<DepartmentProblemDirector>()
             .init_resource::<Charges>()
@@ -280,7 +321,7 @@ mod tests {
         app.world().resource::<StockPacing>().multiplier()
     }
 
-    fn mode(app: &App) -> Mode {
+    fn mode(app: &App) -> DirectorPhase {
         app.world().resource::<StockPacing>().mode
     }
 
@@ -324,8 +365,14 @@ mod tests {
                 .world()
                 .resource::<DepartmentSupplies>()
                 .level(Department::Cargo);
+            // No live arc: routine resupply fills the space, within the
+            // supply clamp.
+            let rate = (multiplier * crate::arc::director::load_drain(0)).clamp(0.5, 2.0);
             // Thirteen ten-second draws from the end of the opening grace.
-            assert!((level - (1.0 - 130.0 * multiplier / 2400.0)).abs() < 1e-5);
+            assert!(
+                (level - (1.0 - 130.0 * rate / 2400.0)).abs() < 1e-5,
+                "{multiplier}: {level}"
+            );
         }
     }
 
@@ -342,17 +389,49 @@ mod tests {
         assert_rate(&app, 0.5);
         app.world_mut().despawn(crisis);
         run_for(&mut app, 10);
-        assert_eq!(mode(&app), Mode::Recovery);
+        assert_eq!(mode(&app), DirectorPhase::Relax);
         assert_rate(&app, 0.75);
         run_for(&mut app, 79);
-        assert_eq!(mode(&app), Mode::Recovery);
+        assert_eq!(mode(&app), DirectorPhase::Relax);
         run_for(&mut app, 1);
-        assert_eq!(mode(&app), Mode::Quiet);
+        assert_eq!(mode(&app), DirectorPhase::Comfort);
         assert!((rate(&app) - 0.775).abs() < 1e-5);
         run_for(&mut app, 48);
         assert!(rate(&app) < 2.0);
         run_for(&mut app, 200);
         assert_eq!(rate(&app), 2.0);
+    }
+
+    #[test]
+    fn a_peak_that_cost_stability_earns_no_relax_and_a_mistake_ends_one() {
+        let mut app = app();
+        let crisis = pending(&mut app, 1, RequestSource::Ordinary);
+        app.world_mut().entity_mut(crisis).insert(CrisisOrder);
+        run_for(&mut app, 10);
+        assert_eq!(mode(&app), DirectorPhase::Peak);
+        app.world_mut()
+            .write_message(StabilityEvent::HostileSucceeded(
+                crate::instability::HostileSeverity::Minor,
+            ));
+        run_for(&mut app, 1);
+        app.world_mut().despawn(crisis);
+        run_for(&mut app, 1);
+        assert_eq!(
+            mode(&app),
+            DirectorPhase::Routine,
+            "no breather after a lost peak"
+        );
+
+        let crisis = pending(&mut app, 2, RequestSource::Ordinary);
+        app.world_mut().entity_mut(crisis).insert(CrisisOrder);
+        run_for(&mut app, 10);
+        app.world_mut().despawn(crisis);
+        run_for(&mut app, 1);
+        assert_eq!(mode(&app), DirectorPhase::Relax, "a clean peak earns one");
+        app.world_mut()
+            .write_message(StabilityEvent::SupplyShortage);
+        run_for(&mut app, 1);
+        assert_ne!(mode(&app), DirectorPhase::Relax, "a mistake ends it");
     }
 
     #[test]
@@ -380,23 +459,23 @@ mod tests {
         let hostile = pending(&mut app, 6, RequestSource::Cult);
         app.world_mut().entity_mut(hostile).insert(HostileOrder);
         run_for(&mut app, 120);
-        assert_eq!(mode(&app), Mode::Routine);
+        assert_eq!(mode(&app), DirectorPhase::Routine);
         assert_rate(&app, 1.0);
         pending(&mut app, 7, RequestSource::Engineering);
         run_for(&mut app, 5);
-        assert_eq!(mode(&app), Mode::Busy);
+        assert_eq!(mode(&app), DirectorPhase::Busy);
         assert_rate(&app, 0.75);
         // Two routine orders are below the two-chemist backlog threshold.
         app.world_mut().spawn(Chemist {
             client: ClientId::Server,
         });
         run_for(&mut app, 10);
-        assert_eq!(mode(&app), Mode::Routine);
+        assert_eq!(mode(&app), DirectorPhase::Routine);
         assert_rate(&app, 1.0);
         pending(&mut app, 8, RequestSource::Counter);
         pending(&mut app, 9, RequestSource::Security);
         run_for(&mut app, 5);
-        assert_eq!(mode(&app), Mode::Busy);
+        assert_eq!(mode(&app), DirectorPhase::Busy);
     }
 
     #[test]
@@ -404,19 +483,19 @@ mod tests {
         let mut app = app();
         let medic = pending(&mut app, 1, RequestSource::MedicalCase);
         run_for(&mut app, 10);
-        assert_eq!(mode(&app), Mode::Urgent);
+        assert_eq!(mode(&app), DirectorPhase::Peak);
         app.world_mut()
             .entity_mut(medic)
             .remove::<PendingOrder>()
             .insert((order(), context(1, RequestSource::MedicalCase)));
         run_for(&mut app, 10);
-        assert_eq!(mode(&app), Mode::Urgent);
+        assert_eq!(mode(&app), DirectorPhase::Peak);
         app.world_mut()
             .entity_mut(medic)
             .remove::<(Order, RequestContext)>()
             .insert(CrisisOrder);
         run_for(&mut app, 1);
-        assert_eq!(mode(&app), Mode::Recovery);
+        assert_eq!(mode(&app), DirectorPhase::Relax);
     }
 
     #[test]
@@ -468,12 +547,12 @@ mod tests {
             .resource_mut::<PressureLeases>()
             .set(CampaignId(99), true);
         app.world_mut().run_system_once(reset).unwrap();
-        assert!(app.world().resource::<PressureLeases>().0.is_empty());
+        assert!(app.world().resource::<PressureLeases>().held.is_empty());
         let pacing = app.world().resource::<StockPacing>();
         assert_eq!(pacing.multiplier, 1.0);
         assert_eq!(pacing.quiet_for, 0.0);
-        assert_eq!(pacing.recovery_left, 0.0);
-        assert_eq!(pacing.mode, Mode::Routine);
+        assert_eq!(pacing.relax_left, 0.0);
+        assert_eq!(pacing.mode, DirectorPhase::Routine);
         // Stock snapshots still consist of levels alone.
         let saved = app.world().resource::<DepartmentSupplies>().snapshot();
         let mut restored = DepartmentSupplies::default();
@@ -527,7 +606,7 @@ mod tests {
             })
             .id();
         run_for(&mut app, 150);
-        assert_eq!(mode(&app), Mode::Routine);
+        assert_eq!(mode(&app), DirectorPhase::Routine);
         assert_rate(&app, 1.0);
         assert_eq!(
             app.world_mut().query::<&Order>().iter(app.world()).count(),
@@ -537,8 +616,8 @@ mod tests {
             .entity_mut(core)
             .remove::<crate::rogue_ai::AiRequestCard>();
         run_for(&mut app, 89);
-        assert_eq!(mode(&app), Mode::Routine);
+        assert_eq!(mode(&app), DirectorPhase::Routine);
         run_for(&mut app, 1);
-        assert_eq!(mode(&app), Mode::Quiet);
+        assert_eq!(mode(&app), DirectorPhase::Comfort);
     }
 }

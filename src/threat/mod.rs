@@ -443,7 +443,22 @@ pub fn ward_absorbed(
     true
 }
 
-/// The prefix every recurring-identity spawner shares: gated on the sign, due
+/// Whether new visitor traffic is held: the sign is down, the station
+/// director is still in its opening, or the station is relaxing after a peak
+/// the players resolved.
+pub fn visits_held(shift: &Shift) -> bool {
+    !shift.accepting_orders
+        || crate::arc::director::opening(shift)
+        || shift.director_phase == crate::arc::director::DirectorPhase::Relax
+}
+
+/// How much sooner the next visitor comes while a Stable station is
+/// cruising (the director's Comfort).
+// ponytail: untuned.
+const COMFORT_VISIT_PACE: u32 = 2;
+
+/// The prefix every recurring-identity spawner shares: gated on
+/// [`visits_held`], brought forward while the station cruises, due
 /// on its own clock, re-armed off the live difficulty, and pointed at the
 /// chain entry that is live now.
 ///
@@ -461,10 +476,13 @@ pub fn due_visit<'a, T>(
     progress: ChainProgress,
     chain: &'a [T],
 ) -> Option<&'a T> {
-    if !shift.accepting_orders {
+    if visits_held(shift) {
         return None;
     }
-    if !spawner.tick(time.delta()).just_finished() {
+    let cruising = shift.director_phase == crate::arc::director::DirectorPhase::Comfort
+        && shift.stability_band == crate::instability::StabilityBand::Stable;
+    let pace = if cruising { COMFORT_VISIT_PACE } else { 1 };
+    if !spawner.tick(time.delta() * pace).just_finished() {
         return None;
     }
     *spawner = roll_next_gap(rng, rules, multiplier);

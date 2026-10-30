@@ -75,7 +75,6 @@ impl Plugin for HazardPlugin {
             .add_message::<EmitWorldSfx>()
             .add_server_message::<HazardFelt>(Channel::Ordered)
             .init_resource::<IncidentSchedule>()
-            .init_resource::<IncidentGrace>()
             .add_systems(Startup, start_loading_hazards)
             .add_systems(
                 Update,
@@ -97,10 +96,8 @@ impl Plugin for HazardPlugin {
                     )
                         .chain()
                         .run_if(is_authority),
-                    // A grace period on session start, not a phase: there is
-                    // no "prep" any more for this to be the safe alternative
-                    // to, just a short window so a brand new chemist is not
-                    // hit by an incident before they have found the door.
+                    // Held through the station director's opening; see
+                    // `schedule_incidents`.
                     (schedule_incidents, run_incidents)
                         .chain()
                         .run_if(crate::session::career_session)
@@ -123,10 +120,6 @@ impl Plugin for HazardPlugin {
 /// `assets/data/station.hazards.ron`, as written.
 #[derive(Asset, TypePath, Deserialize)]
 pub struct HazardScript {
-    /// Seconds after entering the lab before the first incident can be
-    /// scheduled — long enough for a new chemist to find the door before
-    /// anything goes wrong.
-    pub grace_seconds: f32,
     pub gap_seconds: (f32, f32),
     pub warning_seconds: f32,
     pub incidents: Vec<IncidentDef>,
@@ -169,15 +162,6 @@ fn default_hazard_color() -> (f32, f32, f32) {
 #[derive(Resource)]
 struct PendingHazardScript(Handle<HazardScript>);
 
-/// Seconds this session has been running, for the opening grace period.
-///
-/// A resource rather than the `Local<f32>` it was, so `crate::session` can put
-/// it back to zero: left as a `Local` it carried over, and the second save
-/// opened in a process started with its grace period already spent — a brand
-/// new chemist could be hit by an incident before finding the door.
-#[derive(Resource, Default)]
-pub struct IncidentGrace(pub f32);
-
 /// When the next incident is due, and which one is running.
 #[derive(Resource, Default)]
 pub struct IncidentSchedule {
@@ -215,11 +199,9 @@ fn start_loading_hazards(mut commands: Commands, assets: Res<AssetServer>) {
 fn schedule_incidents(
     mut commands: Commands,
     time: Res<Time>,
-    // Time actually spent in the lab, not wall-clock time since the process
-    // started — the grace period should not burn away while a player sits at
-    // the menu. See [`IncidentGrace`] for why it is a resource and not the
-    // `Local` it reads like.
-    mut elapsed: ResMut<IncidentGrace>,
+    // Nothing goes wrong on its own during the director's opening: that is
+    // where a player learns the loop.
+    shift: Option<Res<crate::orders::Shift>>,
     scripts: Res<Assets<HazardScript>>,
     pending: Option<Res<PendingHazardScript>>,
     mut schedule: ResMut<IncidentSchedule>,
@@ -229,15 +211,14 @@ fn schedule_incidents(
     let Some(script) = pending.and_then(|handle| scripts.get(&handle.0)) else {
         return;
     };
-    let dt = time.delta_secs();
-    elapsed.0 += dt;
-    if elapsed.0 < script.grace_seconds {
+    if shift.as_deref().is_some_and(crate::arc::director::opening) {
         return;
     }
+    let dt = time.delta_secs();
 
     let mut rng = rand::rng();
 
-    // First call past the grace period: put one on the clock.
+    // First call past the opening: put one on the clock.
     if schedule.next_in.is_none() {
         schedule.next_in = Some(rng.random_range(script.gap_seconds.0..=script.gap_seconds.1));
         return;
@@ -2405,7 +2386,6 @@ mod tests {
             .resource_mut::<Assets<HazardScript>>()
             .add(script);
         app.insert_resource(PendingHazardScript(handle))
-            .insert_resource(IncidentGrace(f32::MAX))
             .insert_resource(IncidentSchedule {
                 next_in: Some(0.0),
                 warning_in: Some(0.0),

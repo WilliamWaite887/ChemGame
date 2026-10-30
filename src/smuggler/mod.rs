@@ -196,7 +196,7 @@ fn loiter_smuggler(
     {
         return;
     }
-    if !shift.accepting_orders {
+    if crate::threat::visits_held(&shift) {
         return;
     }
     if !spawner.timer.tick(time.delta()).just_finished() {
@@ -525,6 +525,7 @@ mod tests {
         app.insert_resource(threat::Authored(script()))
             .insert_resource(Shift {
                 accepting_orders: true,
+                station_age_seconds: crate::arc::director::GRACE_MAX_AGE_SECONDS,
                 ..Default::default()
             })
             .insert_resource(posts)

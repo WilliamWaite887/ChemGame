@@ -1106,8 +1106,8 @@ fn director_soak_restores_routine_demand_and_eases_scripted_emergencies() {
         "quiet-period demand: adaptive {quiet_adaptive} <= constant {quiet_constant}"
     );
     assert_eq!(adaptive.emergency_seconds, 420.0);
-    assert_eq!(adaptive.modes["urgent"], 420.0);
-    assert!(adaptive.modes["recovery"] >= 149.0); // The run ends a minute into the second recovery.
+    assert_eq!(adaptive.modes["peak"], 420.0);
+    assert!(adaptive.modes["relax"] >= 149.0); // The run ends a minute into the second relax.
     assert!(adaptive.emergency_multiplier_seconds / adaptive.emergency_seconds < 0.55);
     assert_eq!(
         constant.emergency_multiplier_seconds / constant.emergency_seconds,

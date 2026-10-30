@@ -28,8 +28,9 @@
         (role: Departure, spot: "changeling.departure"),
         (role: Case, spot: "changeling.case"),
     ],
-    // The courier turns up at Service this long after the arc opens.
-    begin_after_seconds: 30.0,
+    // The courier turns up at Service this long after the arc opens, so a new
+    // arc opens on clues rather than action.
+    begin_after_seconds: 150.0,
     // Then waits out its cover this long before making for the dock.
     escape_after_seconds: 360.0,
     // Work at the dock hatch before it is gone. Pauses, never resets, when it

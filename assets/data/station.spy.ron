@@ -66,9 +66,10 @@
         ),
     ],
 
-    // Quiet time after the arc starts before the operative walks on. This is
-    // short so a test run reveals its first actionable clue early.
-    begin_after_seconds: 45.0,
+    // Quiet time after the arc starts before the operative walks on, so a new
+    // arc opens on clues rather than action. The station director already
+    // holds the first arc back through its opening (`arc::director::opening`).
+    begin_after_seconds: 150.0,
 
     // Seconds of visible work at each site, solo. Co-op shortens them (rule
     // 4G.3 in the plan), sampled when each step starts.

@@ -610,6 +610,18 @@ impl Knowledge {
         development
     }
 
+    /// Whether something that does `remedy`'s job is makeable now or one
+    /// unknown recipe away (the development frontier). A station event that
+    /// would ask Chemistry for a remedy waits until this holds, so nobody asks
+    /// for an answer the player has no way yet to discover.
+    pub fn within_reach(&self, data: &ChemData, remedy: crate::orders::Remedy) -> bool {
+        let development = self.development_reagents(data);
+        self.available_reagents(data)
+            .iter()
+            .chain(&development)
+            .any(|&reagent| remedy.accepts(data.reagents.get(reagent)))
+    }
+
     /// Locked recipes whose ingredients the chemist can already obtain.
     ///
     /// This is the set worth asking for: reachable with one experiment, but
@@ -1122,6 +1134,27 @@ mod tests {
             .reagents
             .dispensable()
             .all(|reagent| knowledge.is_reagent_unlocked(&data, reagent.id)));
+    }
+
+    #[test]
+    fn a_remedy_is_within_reach_only_once_its_answer_is_one_experiment_away() {
+        use crate::orders::{Need, Remedy};
+        let data = data();
+        let mut knowledge = Knowledge::new(&data);
+        // Diphenhydramine sits behind ammonia, diethylamine and oil.
+        assert!(!knowledge.within_reach(&data, Remedy::Treat(Need::Allergy)));
+        assert!(
+            knowledge.within_reach(&data, Remedy::Pesticide),
+            "sulfur is stock"
+        );
+        assert!(
+            knowledge.within_reach(&data, Remedy::Treat(Need::Breathing)),
+            "dexalin is one catalysed step"
+        );
+        for key in ["ammonia", "diethylamine", "oil"] {
+            knowledge.learn(data.reactions.find(key).unwrap().id);
+        }
+        assert!(knowledge.within_reach(&data, Remedy::Treat(Need::Allergy)));
     }
 
     #[test]

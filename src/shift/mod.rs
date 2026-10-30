@@ -104,8 +104,9 @@ pub struct ShiftRules {
 /// Order difficulty itself remains continuous through [`ShiftRules`]. These
 /// broad bands make that curve legible in the research book and give data
 /// audits stable save milestones to simulate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CareerStage {
+    #[default]
     Fundamentals,
     Intermediate,
     Advanced,
@@ -154,15 +155,6 @@ impl CareerStage {
             }
         }
     }
-
-    pub fn next_success_threshold(self) -> Option<u32> {
-        match self {
-            CareerStage::Fundamentals => Some(10),
-            CareerStage::Intermediate => Some(30),
-            CareerStage::Advanced => Some(60),
-            CareerStage::Expert | CareerStage::Mastery => None,
-        }
-    }
 }
 
 impl Default for ShiftRules {
@@ -207,13 +199,11 @@ impl ShiftRules {
     }
 }
 
-/// How much longer the gap between ordinary orders gets for each antagonist
-/// arc running beside the first. At `Strained` (0.85) one extra arc brings the
-/// gap back to about the `Stable` pace. A starting value; not playtested.
-pub const EXTRA_ARC_GAP: f32 = 0.25;
-
 /// Live order pressure: capped station age supplies the baseline tier, co-op
 /// scales shared capacity, and the qualitative stability band compresses gaps.
+/// Live antagonist arcs widen them again to give the player room
+/// (`arc::director::load_gap`), but never past a healthy station's pace while
+/// stability is down: a mistake keeps costing until it is recovered.
 /// Stability never shortens patience on its own. How many are at the counter
 /// is the departments' need, not a rule: see `orders::Demand`.
 pub fn current_rules(config: &OrderConfig, shift: &Shift, chemist_count: usize) -> ShiftRules {
@@ -223,9 +213,11 @@ pub fn current_rules(config: &OrderConfig, shift: &Shift, chemist_count: usize) 
     let base = ShiftRules::for_tier(config, &config.ramp, tier);
     let scaled = scale_for_chemists(base, chemist_count, &config.ramp);
     let team_floor = config.ramp.gap_floor / chemist_count.max(1) as f32;
-    let extra_arcs = shift.concurrent_arcs.saturating_sub(1) as f32;
-    let multiplier =
-        shift.stability_band.order_gap_multiplier() * (1.0 + EXTRA_ARC_GAP * extra_arcs);
+    let mut multiplier = shift.stability_band.order_gap_multiplier()
+        * crate::arc::director::load_gap(shift.concurrent_arcs);
+    if shift.stability_band != crate::instability::StabilityBand::Stable {
+        multiplier = multiplier.min(1.0);
+    }
     let rules = ShiftRules {
         gap_seconds: (
             (scaled.gap_seconds.0 * multiplier).max(team_floor),
@@ -256,36 +248,6 @@ fn rush_patience(rules: ShiftRules) -> ShiftRules {
         patience_seconds: (
             rules.patience_seconds.0 / divisor,
             rules.patience_seconds.1 / divisor,
-        ),
-        ..rules
-    }
-}
-
-/// Tightens arrival gaps once per antagonist this career has already
-/// thwarted — the third wrapping layer, after tier and chemist-count.
-/// `Shift::defeated_count` only ever rises on a genuine chemist-mode win
-/// (`shift::record_thwarting`), never on a loss, so failing an arc can never
-/// make the lab harder the way failing an order already cannot (see
-/// `failing_never_makes_the_lab_harder`).
-///
-/// Zero defeats reproduces the input unchanged, the same "solo/first-win is
-/// a no-op" property `scale_for_chemists` already guarantees for its own
-/// dimension. `chemist_count` is threaded through only to recompute the same
-/// team-divided floor `scale_for_chemists` already applied — clamping
-/// against the *undivided* `gap_floor` here would silently undo that team
-/// floor's own division for a full table, since this pass runs after it.
-fn scale_for_defeated(
-    rules: ShiftRules,
-    defeated_count: u32,
-    chemist_count: usize,
-    ramp: &RampDef,
-) -> ShiftRules {
-    let decay = ramp.defeated_gap_scale.powi(defeated_count as i32);
-    let team_floor = ramp.gap_floor / chemist_count.max(1) as f32;
-    ShiftRules {
-        gap_seconds: (
-            (rules.gap_seconds.0 * decay).max(team_floor),
-            (rules.gap_seconds.1 * decay).max(team_floor),
         ),
         ..rules
     }
@@ -1735,9 +1697,6 @@ struct ProgressSave {
     /// `estrangement::Estranged`.
     #[serde(default)]
     estranged: std::collections::HashSet<String>,
-    /// Antagonists thwarted this career. See `orders::Shift::defeated_count`.
-    #[serde(default)]
-    defeated_count: u32,
     /// Legacy danger-increasing meter, retained only to migrate older saves.
     #[serde(default)]
     instability: LegacyInstability,
@@ -1988,7 +1947,6 @@ fn load_progress(
 
     shift.succeeded = save.succeeded;
     shift.botched = save.botched;
-    shift.defeated_count = save.defeated_count;
     shift.evacuated = save.evacuated;
     if let Some(mut stability) = instability {
         *stability = restored_station_stability(&save);
@@ -2317,7 +2275,6 @@ fn persist_progress(
             .unwrap_or_default(),
         addictions: addictions.clone(),
         estranged: estranged.map(|e| e.0.clone()).unwrap_or_default(),
-        defeated_count: shift.defeated_count,
         instability: LegacyInstability::default(),
         station_stability: instability.map(|i| i.clone()).unwrap_or_default(),
         evacuated: shift.evacuated,
@@ -2373,14 +2330,11 @@ fn persist_progress(
 /// session-global resource — a global bool meant a career that re-rolled its
 /// arc (`arc::reroll_campaign`) could only ever have its *first* win recorded
 /// in the same process's lifetime, silently dropping every later one. Also
-/// pushes straight into the live [`crate::arc::ThwartedAntags`] and bumps
-/// [`Shift::defeated_count`] at the exact moment a win is recorded — the
-/// correct, single condition both a same-session re-roll's draw-bias and the
-/// career's own difficulty scaling should react to.
+/// pushes straight into the live [`crate::arc::ThwartedAntags`] at the exact
+/// moment a win is recorded, which a same-session re-roll's draw-bias reads.
 fn record_thwarting(
     campaign: Option<ResMut<crate::arc::Campaign>>,
     mut thwarted: ResMut<crate::arc::ThwartedAntags>,
-    mut shift: ResMut<Shift>,
 ) {
     let Some(mut campaign) = campaign else {
         return;
@@ -2396,7 +2350,6 @@ fn record_thwarting(
         if !thwarted.0.contains(&antag) {
             thwarted.0.push(antag);
         }
-        shift.defeated_count += 1;
         if let Some(arc) = campaign.active_by_id_mut(id) {
             arc.thwarting_recorded = true;
         }
@@ -2537,27 +2490,13 @@ mod tests {
         let base = config();
         let shift = Shift {
             station_age_seconds: 20 * 60,
+            concurrent_arcs: 1,
             ..Shift::default()
         };
 
         let rules = current_rules(&base, &shift, 1);
         let expected = ShiftRules::for_tier(&base, &base.ramp, 2);
         assert_eq!(rules, expected);
-    }
-
-    #[test]
-    fn defeating_antagonists_no_longer_accelerates_station_difficulty() {
-        let base = config();
-        let solo_zero = current_rules(&base, &Shift::default(), 1);
-        let solo_three = current_rules(
-            &base,
-            &Shift {
-                defeated_count: 3,
-                ..Shift::default()
-            },
-            1,
-        );
-        assert_eq!(solo_three, solo_zero);
     }
 
     #[test]
@@ -2600,25 +2539,6 @@ mod tests {
     }
 
     #[test]
-    fn zero_defeats_is_a_true_no_op_for_current_rules() {
-        // Regression guard for the bug this test caught during development:
-        // `scale_for_defeated`'s own floor clamp must not silently redo
-        // `scale_for_chemists`' team-divided floor with the full, undivided
-        // one — which would have widened a full table's gap back up even at
-        // `defeated_count == 0`.
-        let base = config();
-        let shift = Shift::default();
-        assert_eq!(
-            current_rules(&base, &shift, 1),
-            scale_for_chemists(ShiftRules::for_tier(&base, &base.ramp, 0), 1, &base.ramp)
-        );
-        assert_eq!(
-            current_rules(&base, &shift, 4),
-            scale_for_chemists(ShiftRules::for_tier(&base, &base.ramp, 0), 4, &base.ramp)
-        );
-    }
-
-    #[test]
     fn failing_never_makes_the_lab_harder() {
         // The ramp used to read `succeeded + botched`, which meant a chemist
         // who was already drowning got shorter gaps and less patience for it,
@@ -2626,7 +2546,8 @@ mod tests {
         let base = config();
         let drowning = Shift {
             succeeded: 0,
-            botched: base.ramp.orders_per_tier * 20,
+            botched: 100,
+            concurrent_arcs: 1,
             ..Shift::default()
         };
 
@@ -2641,7 +2562,7 @@ mod tests {
     fn botching_alongside_success_does_not_accelerate_the_ramp() {
         let base = config();
         let clean = Shift {
-            succeeded: base.ramp.orders_per_tier * 3,
+            succeeded: 15,
             ..Shift::default()
         };
         let messy = Shift {
@@ -2661,7 +2582,10 @@ mod tests {
         // single second or slot for this feature, by construction rather
         // than by a separate tuning pass.
         let base = config();
-        let shift = Shift::default();
+        let shift = Shift {
+            concurrent_arcs: 1,
+            ..Shift::default()
+        };
 
         assert_eq!(
             current_rules(&base, &shift, 1),
@@ -2701,7 +2625,7 @@ mod tests {
         // capacity across its live headcount, but the decay may not push it
         // below that per-person share.
         let shift = Shift {
-            succeeded: base.ramp.orders_per_tier * 50,
+            succeeded: 250,
             ..Shift::default()
         };
 

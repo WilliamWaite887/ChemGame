@@ -4,11 +4,10 @@
 // needed. Without them the only way to get hurt is to make a mistake, and a
 // careful player would never touch a medicine they made.
 //
-// `grace_seconds` keeps the opening minutes clear: that is where a player
-// learns the loop, and a radiation alarm during it reads as the game being
-// broken rather than as a hazard.
+// Nothing here fires during the station director's opening
+// (`arc::director::opening`): that is where a player learns the loop, and a
+// radiation alarm during it reads as the game being broken.
 (
-    grace_seconds: 300.0,
     // Never twice at once.
     gap_seconds: (95.0, 190.0),
     // Seconds of radio warning before it starts. Long enough to dose up, short

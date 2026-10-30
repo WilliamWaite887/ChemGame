@@ -446,9 +446,16 @@ impl BotanyWorkState {
     }
 
     /// Advances every bed by `dt`, drawing `roll` (uniform in `0..1`) for
-    /// outbreaks. A bed that comes out of rest takes the oldest crop
-    /// Chemistry asked for, or goes back to its own.
-    fn step(&mut self, dt: f32, roll: &mut impl FnMut() -> f64) -> Vec<BedEvent> {
+    /// outbreaks. An outbreak only starts once Chemistry could answer it
+    /// (`reachable`, see `Knowledge::within_reach`). A bed that comes out of
+    /// rest takes the oldest crop Chemistry asked for, or goes back to its
+    /// own.
+    fn step(
+        &mut self,
+        dt: f32,
+        roll: &mut impl FnMut() -> f64,
+        reachable: impl Fn(Remedy) -> bool,
+    ) -> Vec<BedEvent> {
         let mut troubled = self
             .plots
             .iter()
@@ -459,14 +466,17 @@ impl BotanyWorkState {
             let resting = plot.state == BotanyPlotState::Fallow;
             if let Some(stressed) = plot.exposure() {
                 if troubled < MAX_OUTBREAKS && outbreak(stressed, roll()) {
-                    troubled += 1;
                     // Rot takes a standing crop; pests prefer it growing.
                     let rot = plot.state != BotanyPlotState::Growing || roll() < 1.0 / 3.0;
-                    *(if rot {
-                        &mut plot.blight
+                    let (trouble, remedy) = if rot {
+                        (&mut plot.blight, Remedy::Sterilant)
                     } else {
-                        &mut plot.pests
-                    }) = f32::EPSILON;
+                        (&mut plot.pests, Remedy::Pesticide)
+                    };
+                    if reachable(remedy) {
+                        troubled += 1;
+                        *trouble = f32::EPSILON;
+                    }
                 }
             }
             if plot.step(dt) {
@@ -908,20 +918,32 @@ fn tick_botany_beds(
     mut state: ResMut<BotanyWorkState>,
     catalog: Option<Res<ProduceCatalog>>,
     db: Option<Res<ChemDb>>,
+    knowledge: Option<Res<crate::knowledge::Knowledge>>,
     spots: Option<Res<UtilitySpots>>,
     mut radio: Option<ResMut<RadioLog>>,
 ) {
     use rand::prelude::*;
     *since += time.delta_secs();
     let mut rng = rand::rng();
+    // Nothing goes wrong in Botany until Chemistry could put it right.
+    let reachable = |remedy| match (knowledge.as_deref(), db.as_deref()) {
+        (Some(knowledge), Some(db)) => knowledge.within_reach(db, remedy),
+        _ => true,
+    };
     while *since >= STEP_SECONDS {
         *since -= STEP_SECONDS;
         // A ripe crop is in flower, and sheds pollen into the room's air as
         // ordinary smoke. Breathing it is hay fever, not harm, so nobody flees
-        // it or calls it in (`air::threat::harmful`).
-        if let (Some(spots), Some(pollen)) = (
+        // it or calls it in (`air::threat::harmful`). Flowering waits for a
+        // lab that could treat the hay fever it brings.
+        if let (Some(spots), Some(pollen), true) = (
             spots.as_deref(),
             db.as_deref().and_then(|db| db.reagents.id_of("pollen")),
+            state
+                .plots
+                .iter()
+                .any(|plot| plot.state == BotanyPlotState::Ripe)
+                && reachable(Remedy::Treat(crate::orders::Need::Allergy)),
         ) {
             for plot in &state.plots {
                 if plot.state != BotanyPlotState::Ripe || rng.random::<f64>() >= POLLEN_CHANCE {
@@ -944,7 +966,7 @@ fn tick_botany_beds(
                 }
             }
         }
-        for event in state.step(STEP_SECONDS, &mut || rng.random()) {
+        for event in state.step(STEP_SECONDS, &mut || rng.random(), &reachable) {
             let Some(radio) = radio.as_deref_mut() else {
                 continue;
             };
@@ -2072,7 +2094,7 @@ mod tests {
         let crop = state.plots[0].crop;
         let mut elapsed = 0.0;
         while state.plots[0].state == BotanyPlotState::Fallow {
-            state.step(STEP_SECONDS, &mut || 1.0);
+            state.step(STEP_SECONDS, &mut || 1.0, |_| true);
             elapsed += STEP_SECONDS;
             assert!(elapsed <= REGROW_SECONDS, "a resting bed never came back");
         }
@@ -2452,7 +2474,7 @@ mod tests {
     #[test]
     fn no_more_than_two_beds_are_in_trouble_at_once() {
         let mut state = BotanyWorkState::default();
-        state.step(STEP_SECONDS, &mut || 0.0);
+        state.step(STEP_SECONDS, &mut || 0.0, |_| true);
         let troubled = state
             .plots
             .iter()
@@ -2508,7 +2530,7 @@ mod tests {
         let mut lost = Vec::new();
         let mut elapsed = 0.0;
         while lost.is_empty() {
-            lost = state.step(STEP_SECONDS, &mut quiet());
+            lost = state.step(STEP_SECONDS, &mut quiet(), |_| true);
             lost.retain(|event| matches!(event, BedEvent::Lost(_)));
             elapsed += STEP_SECONDS;
             assert!(elapsed < 1.0 / TROUBLE_PER_SECOND, "never lost");
@@ -2675,7 +2697,7 @@ mod tests {
         assert!(state.complete(4, BotanyJobKind::ProcessHarvest));
         let mut events = Vec::new();
         while state.plots[4].state == BotanyPlotState::Fallow {
-            events.extend(state.step(STEP_SECONDS, &mut quiet()));
+            events.extend(state.step(STEP_SECONDS, &mut quiet(), |_| true));
         }
         assert_eq!(events, vec![BedEvent::Planted(4)]);
         assert_eq!(state.plots[4].crop, ProduceId(12));
@@ -2686,7 +2708,7 @@ mod tests {
         state.plots[4].state = BotanyPlotState::Harvested;
         assert!(state.complete(4, BotanyJobKind::ProcessHarvest));
         while state.plots[4].state == BotanyPlotState::Fallow {
-            state.step(STEP_SECONDS, &mut quiet());
+            state.step(STEP_SECONDS, &mut quiet(), |_| true);
         }
         assert_eq!(state.plots[4].crop, BEDS[4].1);
         assert!(!state.plots[4].for_chemistry);

@@ -281,7 +281,7 @@
         id: "inaprovaline",
         name: "Inaprovaline",
         color: (0.85, 0.85, 0.60),
-        treats: Some("Asphyxiation. Stabilises the critically injured."),
+        treats: Some("Stabilizes critically injured patients."),
         categories: [Airloss],
         // General stabiliser rather than airloss-specific, so it's the weak
         // end of the category for order-favor purposes too.
@@ -295,7 +295,7 @@
         name: "Dylovene",
         color: (0.42, 0.70, 0.36),
         overdose: Some(20),
-        treats: Some("Poisoning and toxin damage."),
+        treats: Some("Treats poisoning and removes harmful chemicals from the blood."),
         categories: [Antitoxins],
         potency: 2,
         // In addition to repairing toxin damage, strips a little of every
@@ -308,7 +308,7 @@
         name: "Kelotane",
         color: (0.80, 0.50, 0.20),
         overdose: Some(15),
-        treats: Some("Burns."),
+        treats: Some("Treats burns."),
         categories: [Burns],
         potency: 1,
         effects: [Heal(Burn, 2)],
@@ -319,7 +319,7 @@
         name: "Bicaridine",
         color: (0.85, 0.25, 0.25),
         overdose: Some(15),
-        treats: Some("Brute force trauma."),
+        treats: Some("Treats physical injuries."),
         categories: [Trauma],
         potency: 2,
         effects: [Heal(Brute, 2)],
@@ -330,7 +330,7 @@
         name: "Dermaline",
         color: (0.95, 0.62, 0.20),
         overdose: Some(10),
-        treats: Some("Severe burns. Stronger than kelotane."),
+        treats: Some("Treats severe burns."),
         categories: [Burns],
         potency: 2,
         // Heals harder than kelotane and overdoses sooner. That trade is the
@@ -342,7 +342,7 @@
         id: "tricordrazine",
         name: "Tricordrazine",
         color: (0.30, 0.75, 0.65),
-        treats: Some("All basic damage types, slowly. A good all-rounder."),
+        treats: Some("Treats physical injuries, burns, poisoning, and oxygen deprivation."),
         // The one reagent that earns a place under every medical heading.
         categories: [Trauma, Burns, Antitoxins, Airloss],
         // The weak end of all four categories it belongs to — versatile, not
@@ -356,7 +356,7 @@
         name: "Dexalin",
         color: (0.40, 0.65, 0.95),
         overdose: Some(20),
-        treats: Some("Airloss and oxygen deprivation."),
+        treats: Some("Treats oxygen deprivation."),
         categories: [Airloss],
         potency: 2,
         effects: [
@@ -370,7 +370,7 @@
         name: "Hyronalin",
         color: (0.55, 0.80, 0.40),
         overdose: Some(30),
-        treats: Some("Mild radiation exposure."),
+        treats: Some("Treats mild radiation exposure."),
         categories: [Radiation],
         potency: 1,
         effects: [Heal(Toxin, 1), Counter(kind: Irradiated, seconds: 2.0, intensity: 1.0)],
@@ -380,7 +380,7 @@
         id: "arithrazine",
         name: "Arithrazine",
         color: (0.70, 0.90, 0.45),
-        treats: Some("Severe radiation poisoning."),
+        treats: Some("Treats severe radiation poisoning."),
         categories: [Radiation],
         // The strongest treatment in its category, and the hardest to make —
         // the three-step chain earns its favor bonus.
@@ -399,7 +399,7 @@
         name: "Potassium Iodide",
         color: (0.72, 0.66, 0.86),
         overdose: Some(30),
-        treats: Some("Radiation, before you get it rather than after."),
+        treats: Some("Protects against radiation exposure."),
         categories: [Radiation],
         potency: 1,
         // Primarily prophylactic. It blocks most new radiation while active
@@ -415,7 +415,7 @@
         name: "Mannitol",
         color: (0.86, 0.90, 0.94),
         overdose: Some(15),
-        treats: Some("Concussion. Clears a rung head."),
+        treats: Some("Treats concussion, blurred vision, and unsteadiness."),
         categories: [Stimulants],
         // The one genuinely medical member of its category.
         potency: 2,
@@ -436,7 +436,7 @@
         // half the healing rate, but a dose you can hand over without doing
         // arithmetic first.
         overdose: Some(60),
-        treats: Some("Trauma and burns together, slowly. Safe in bulk."),
+        treats: Some("Slowly treats physical injuries and burns."),
         categories: [Trauma, Burns],
         potency: 1,
         effects: [Heal(Brute, 0.5), Heal(Burn, 0.5)],
@@ -454,7 +454,7 @@
         name: "Sulphuric Acid",
         color: (0.86, 0.82, 0.30),
         ph: 1.0,
-        treats: Some("Nothing. It dissolves things, including you."),
+        treats: Some("Corrodes structures and burns on contact."),
         categories: [Poisons],
         // The only reagent whose route really matters: a needle drives it past
         // the skin that a mouthful mostly does not.
@@ -466,7 +466,7 @@
         name: "Chloral Hydrate",
         color: (0.92, 0.94, 0.88),
         overdose: Some(15),
-        treats: Some("Puts people out. Past 15u it does rather more than that."),
+        treats: Some("Sedates people."),
         categories: [Stimulants],
         effects: [
             Status(kind: Sedated, seconds: 7.0, intensity: 1.5),
@@ -482,7 +482,7 @@
         id: "phlogiston",
         name: "Phlogiston",
         color: (0.98, 0.42, 0.18),
-        treats: Some("Nothing. It burns, and it does not stop."),
+        treats: Some("Sets people and surfaces on fire."),
         categories: [Pyrotechnics],
         effects: [
             Status(kind: Burning, seconds: 8.0, intensity: 2.0),
@@ -494,7 +494,7 @@
         id: "unstable_mutagen",
         name: "Unstable Mutagen",
         color: (0.36, 0.86, 0.30),
-        treats: Some("Nothing. It rewrites you, and it is not careful about it."),
+        treats: Some("Causes mutations and radiation exposure."),
         categories: [Poisons],
         effects: [
             Harm(Toxin, 1),
@@ -507,7 +507,7 @@
         id: "cyanide",
         name: "Cyanide",
         color: (0.30, 0.34, 0.30),
-        treats: Some("Nothing. It stops you breathing from the inside."),
+        treats: Some("Causes poisoning and choking."),
         categories: [Poisons],
         // Choking keeps adding oxygen debt after the direct dose lands;
         // dexalin can slow that spiral, but does not simply counter the status.
@@ -528,7 +528,7 @@
         name: "Hyperzine",
         color: (0.95, 0.35, 0.62),
         overdose: Some(10),
-        treats: Some("Nothing at all, but you will move like it does."),
+        treats: Some("Increases movement speed."),
         categories: [Stimulants],
         effects: [Status(kind: Hastened, seconds: 4.0, intensity: 1.0)],
         overdose_effects: [Harm(Toxin, 1)],
@@ -539,7 +539,7 @@
         name: "Synaptizine",
         color: (0.68, 0.42, 0.78),
         overdose: Some(5),
-        treats: Some("Clears your head. Takes a little out of you every time."),
+        treats: Some("Improves focus and counters sedation and confusion."),
         categories: [Stimulants],
         // The antidote to your own bad decisions, at a price. Note the low
         // overdose threshold: five units is not much of a margin.
@@ -564,7 +564,7 @@
         name: "Hooch",
         color: (0.62, 0.42, 0.20),
         overdose: Some(30),
-        treats: Some("Nothing good. Cheap, nasty, and strong."),
+        treats: Some("Causes drunkenness and unsteadiness."),
         categories: [Utility],
         effects: [
             Status(kind: Drunk, seconds: 6.0, intensity: 1.6),
@@ -584,7 +584,7 @@
         name: "Ammonia",
         color: (0.72, 0.86, 0.78),
         ph: 11.5,
-        treats: Some("Nothing. A fertiliser, and the way in to three other recipes."),
+        treats: Some("Fertilizes crops."),
         categories: [Precursors],
         effects: [
             Harm(Toxin, 0.5),
@@ -596,7 +596,7 @@
         id: "sodium_chloride",
         name: "Table Salt",
         color: (0.96, 0.96, 0.94),
-        treats: Some("Nothing. Salt. The first thing sodium has ever been good for."),
+        treats: Some("Used to make saline solutions and medicines."),
         categories: [Precursors],
         intentionally_inert: true,
     ),
@@ -604,7 +604,7 @@
         id: "saltwater",
         name: "Saltwater",
         color: (0.68, 0.80, 0.90),
-        treats: Some("Nothing on its own. Half of a saline drip."),
+        treats: Some("Used to make saline medicine."),
         categories: [Precursors],
         world_effects: [Slippery(seconds: 20.0, strength: 0.5)],
     ),
@@ -612,7 +612,7 @@
         id: "ice",
         name: "Ice",
         color: (0.80, 0.92, 0.98),
-        treats: Some("Nothing. Water that had a hard time. Keeps its cool."),
+        treats: Some("Cools chemical mixtures and surfaces."),
         categories: [Precursors],
         effects: [Status(kind: Chilled, seconds: 5.0, intensity: 0.8)],
         world_effects: [Chill(kelvin_per_unit: 0.8), Slippery(seconds: 60.0, strength: 2.0)],
@@ -621,7 +621,7 @@
         id: "stabilizing_agent",
         name: "Stabilizing Agent",
         color: (0.62, 0.64, 0.60),
-        treats: Some("Nothing. Present at a reaction, it stops the reaction going off."),
+        treats: Some("Stabilizes dangerous reactions without being consumed."),
         categories: [Precursors],
         effects: [Counter(kind: Burning, seconds: 5.0, intensity: 1.0)],
     ),
@@ -629,7 +629,7 @@
         id: "oil", material: (fuel: Some((product: "ash", activation_temp: 480.0, rate: Some(4.0), energy: 3.0))),
         name: "Oil",
         color: (0.20, 0.18, 0.16),
-        treats: Some("Nothing. Flammable, and the base of two worse things."),
+        treats: Some("Provides a flammable base for medicines, poisons, and fire mixtures."),
         categories: [Precursors],
         effects: [Harm(Toxin, 0.5)],
         world_effects: [
@@ -642,7 +642,7 @@
         name: "Hydrogen Peroxide",
         color: (0.88, 0.94, 0.98),
         ph: 6.0,
-        treats: Some("Nothing. It bleaches whatever it lands on, skin included."),
+        treats: Some("Bleaches surfaces and provides an ingredient for explosives."),
         // Files under both: it is a precursor by intent and corrosive by
         // accident, and a chemist looking under either heading should find it.
         categories: [Poisons, Precursors],
@@ -662,7 +662,7 @@
         material: (fuel: Some((product: "slag", activation_temp: 750.0, rate: Some(3.0), energy: 10.0))),
         name: "Thermite",
         color: (0.52, 0.36, 0.22),
-        treats: Some("Nothing until it is lit. Then it burns through a bulkhead, and through you."),
+        treats: Some("Burns through walls when ignited."),
         categories: [Pyrotechnics],
         effects: [Contact(Burn, 1)],
     ),
@@ -680,7 +680,7 @@
         id: "flash_powder",
         name: "Flash Powder",
         color: (0.94, 0.94, 0.86),
-        treats: Some("Nothing. A bright, blinding nuisance."),
+        treats: Some("Blinds nearby people when released."),
         categories: [Pyrotechnics],
         effects: [Status(kind: Blurred, seconds: 6.0, intensity: 2.0), Contact(Burn, 1)],
         world_effects: [Flash(radius: 4.0, seconds: 5.0)],
@@ -689,7 +689,7 @@
         id: "smoke",
         name: "Smoke",
         color: (0.60, 0.60, 0.62),
-        treats: Some("Nothing. It fills the room the instant it is made."),
+        treats: Some("Creates a smoke cloud as soon as it forms."),
         categories: [Pyrotechnics],
         effects: [
             Status(kind: Choking, seconds: 4.0, intensity: 0.8),
@@ -701,7 +701,7 @@
         id: "smoke_powder",
         name: "Smoke Powder",
         color: (0.72, 0.70, 0.66),
-        treats: Some("Nothing. The same cloud, held in the beaker until you want it."),
+        treats: Some("Creates a smoke cloud when released."),
         categories: [Pyrotechnics],
         effects: [
             Status(kind: Choking, seconds: 3.0, intensity: 0.5),
@@ -713,7 +713,7 @@
         id: "chlorine_trifluoride",
         name: "Chlorine Trifluoride",
         color: (0.94, 0.78, 0.30),
-        treats: Some("Nothing. It sets fire to things that have already burned."),
+        treats: Some("Ignites surfaces and causes severe chemical burns."),
         categories: [Pyrotechnics, Poisons],
         // Metabolises out ten times faster than anything else, which is the
         // only reason a dose is survivable at all.
@@ -731,7 +731,7 @@
         id: "cryostylane",
         name: "Cryostylane",
         color: (0.62, 0.86, 0.96),
-        treats: Some("Nothing. Cold enough to slow a body down and keep it that way."),
+        treats: Some("Cools surfaces and extinguishes burning people."),
         categories: [Pyrotechnics],
         effects: [
             Status(kind: Chilled, seconds: 8.0, intensity: 2.0),
@@ -744,7 +744,7 @@
         id: "napalm",
         name: "Napalm",
         color: (0.68, 0.30, 0.12),
-        treats: Some("Nothing. It burns slowly, and it sticks."),
+        treats: Some("Creates persistent fires on people and surfaces."),
         categories: [Pyrotechnics],
         effects: [
             Status(kind: Burning, seconds: 12.0, intensity: 1.2),
@@ -762,7 +762,7 @@
         id: "space_cleaner",
         name: "Space Cleaner",
         color: (0.56, 0.82, 0.76),
-        treats: Some("Nothing. The janitor will thank you. Do not drink it."),
+        treats: Some("Cleans chemical spills and residue."),
         categories: [Utility],
         effects: [Harm(Toxin, 1)],
         world_effects: [Clean(strength: 2.0)],
@@ -773,7 +773,7 @@
         id: "absorbent_powder",
         name: "Absorbent Powder",
         color: (0.78, 0.70, 0.52),
-        treats: Some("Nothing. Throw it on a spill, or on a fire."),
+        treats: Some("Absorbs chemical spills."),
         categories: [Utility],
         world_effects: [Clean(strength: 3.0)],
     ),
@@ -826,7 +826,7 @@
         name: "Space Drugs",
         color: (0.72, 0.30, 0.86),
         overdose: Some(20),
-        treats: Some("Nothing anyone orders. A euphoric with a nasty comedown."),
+        treats: Some("Causes euphoria and hallucinations."),
         categories: [Illicit],
         effects: [
             Status(kind: Euphoric, seconds: 8.0, intensity: 2.0),
@@ -848,7 +848,7 @@
         name: "Bath Salts",
         color: (0.90, 0.42, 0.58),
         overdose: Some(15),
-        treats: Some("Nothing. A jittery, paranoid stimulant."),
+        treats: Some("Increases movement speed while causing paranoia and unsteadiness."),
         categories: [Illicit, Stimulants],
         effects: [
             Status(kind: Hastened, seconds: 5.0, intensity: 1.5),
@@ -866,7 +866,7 @@
         name: "Krokodil",
         color: (0.52, 0.62, 0.40),
         overdose: Some(15),
-        treats: Some("Nothing. Numbs injury while it rots you from the inside."),
+        treats: Some("Numbs pain while causing poisoning and burns."),
         categories: [Illicit, Trauma],
         effects: [
             Status(kind: Analgesic, seconds: 8.0, intensity: 1.0),
@@ -886,7 +886,7 @@
         // habit attached. So it genuinely *is* a stimulant, and a stimulant
         // order filled with it satisfies the person who asked — see the
         // double-life note at the top of this shelf.
-        treats: Some("Nothing. A hard, grinding burst of speed."),
+        treats: Some("Strongly increases movement speed."),
         categories: [Illicit, Stimulants],
         effects: [
             Status(kind: Hastened, seconds: 6.0, intensity: 2.5),
@@ -904,7 +904,7 @@
         name: "Mindbreaker Toxin",
         color: (0.58, 0.30, 0.68),
         overdose: Some(12),
-        treats: Some("Nothing. A hallucinogen that unsteadies as much as it blurs."),
+        treats: Some("Causes hallucinations and unsteadiness."),
         categories: [Illicit],
         effects: [
             Status(kind: Hallucinating, seconds: 10.0, intensity: 3.0),
@@ -925,7 +925,7 @@
         // holds what alters your state, not only what speeds you up, and the
         // legitimate shelf already files a sedative there. This is the
         // illicit chloral hydrate.
-        treats: Some("Nothing. Enough of it and you barely move at all."),
+        treats: Some("Causes deep sedation and poisoning."),
         categories: [Illicit, Stimulants],
         effects: [
             Harm(Toxin, 2),
@@ -947,11 +947,11 @@
 
     // ---- Dangerous chemistry backbone ----------------------------------
     (id: "corn_oil", material: (fuel: Some((product: "ash", activation_temp: 500.0, rate: Some(4.0), energy: 2.0))), name: "Corn Oil", color: (0.86, 0.72, 0.24), from_produce: true, world_effects: [Slippery(seconds: 24.0), Flammable(intensity: 0.8, seconds: 20.0)]),
-    (id: "ash", material: (residue: true), name: "Ash", color: (0.28, 0.28, 0.28), ph: 10.5, treats: Some("A basic industrial precursor left by extreme heat."), categories: [Precursors], intentionally_inert: true),
-    (id: "saltpetre", name: "Saltpetre", color: (0.90, 0.90, 0.84), treats: Some("An oxidizing precursor used in propellants, and a clean fertiliser."), categories: [Precursors], world_effects: [Nourish(strength: 1.0)]),
+    (id: "ash", material: (residue: true), name: "Ash", color: (0.28, 0.28, 0.28), ph: 10.5, treats: Some("Used to make antitoxins."), categories: [Precursors], intentionally_inert: true),
+    (id: "saltpetre", name: "Saltpetre", color: (0.90, 0.90, 0.84), treats: Some("Fertilizes crops and provides an ingredient for explosives."), categories: [Precursors], world_effects: [Nourish(strength: 1.0)]),
     (
         id: "multiver", name: "Multiver", color: (0.42, 0.78, 0.62), ph: 9.0,
-        overdose: Some(20), treats: Some("A powerful purge that trades a little breath for rapid detoxification."),
+        overdose: Some(20), treats: Some("Treats poisoning and purges harmful chemicals from the blood."),
         categories: [Antitoxins], potency: 3,
         effects: [Heal(Toxin, 3), Purge(1.5), Harm(Oxygen, 0.3)],
         overdose_effects: [Harm(Oxygen, 2)],
@@ -959,61 +959,61 @@
     (
         id: "gunpowder", name: "Gunpowder", color: (0.20, 0.20, 0.18), controlled: true,
         explosive: Some((strength: 0.1, modifier: 5.0, activation_temp: (474.0))),
-        treats: Some("A low explosive that initiates when heated to 474K."), categories: [Pyrotechnics],
+        treats: Some("Produces an explosion when heated."), categories: [Pyrotechnics],
         effects: [Harm(Toxin, 0.5)],
         world_effects: [Flammable(intensity: 1.0, seconds: 10.0)],
     ),
-    (id: "acetone", material: (fuel: Some((product: "ash", activation_temp: 550.0, rate: Some(4.0), energy: 3.0))), name: "Acetone", color: (0.82, 0.82, 0.76), treats: Some("A volatile solvent and explosive precursor."), categories: [Precursors], world_effects: [Flammable(intensity: 1.0, seconds: 15.0)]),
-    (id: "phenol", name: "Phenol", color: (0.72, 0.68, 0.56), ph: 5.5, treats: Some("A toxic aromatic precursor."), categories: [Precursors, Poisons], effects: [Harm(Toxin, 1), Contact(Burn, 1)], world_effects: [Corrode(strength: 0.5)]),
-    (id: "fluorosulfuric_acid", name: "Fluorosulfuric Acid", color: (0.82, 0.90, 0.44), ph: 0.2, treats: Some("A superacid used in advanced energetic chemistry."), categories: [Precursors, Poisons], effects: [Harm(Toxin, 2), Contact(Burn, 4)], world_effects: [Corrode(strength: 3.5)]),
-    (id: "nitric_acid", material: (acid_base: 1.0, neutral_product: Some("neutralized_salts")), name: "Nitric Acid", color: (0.90, 0.82, 0.42), ph: 0.5, treats: Some("A strong oxidizing acid used in nitration."), categories: [Precursors, Poisons], effects: [Harm(Toxin, 1), Contact(Burn, 3)], world_effects: [Corrode(strength: 2.5)]),
-    (id: "glycerol", name: "Glycerol", color: (0.76, 0.72, 0.62), treats: Some("A viscous component for advanced explosives."), categories: [Precursors], world_effects: [Slippery(seconds: 30.0)]),
-    (id: "acetone_oxide", name: "Acetone Oxide", color: (0.92, 0.88, 0.72), treats: Some("A shock-sensitive peroxide intermediate."), categories: [Precursors, Pyrotechnics], effects: [Contact(Burn, 4)], world_effects: [Flammable(intensity: 1.0, seconds: 10.0)]),
+    (id: "acetone", material: (fuel: Some((product: "ash", activation_temp: 550.0, rate: Some(4.0), energy: 3.0))), name: "Acetone", color: (0.82, 0.82, 0.76), treats: Some("Provides a solvent ingredient for medicines and explosives."), categories: [Precursors], world_effects: [Flammable(intensity: 1.0, seconds: 15.0)]),
+    (id: "phenol", name: "Phenol", color: (0.72, 0.68, 0.56), ph: 5.5, treats: Some("Used to make medicines and explosives."), categories: [Precursors, Poisons], effects: [Harm(Toxin, 1), Contact(Burn, 1)], world_effects: [Corrode(strength: 0.5)]),
+    (id: "fluorosulfuric_acid", name: "Fluorosulfuric Acid", color: (0.82, 0.90, 0.44), ph: 0.2, treats: Some("Corrodes structures and provides an ingredient for explosives."), categories: [Precursors, Poisons], effects: [Harm(Toxin, 2), Contact(Burn, 4)], world_effects: [Corrode(strength: 3.5)]),
+    (id: "nitric_acid", material: (acid_base: 1.0, neutral_product: Some("neutralized_salts")), name: "Nitric Acid", color: (0.90, 0.82, 0.42), ph: 0.5, treats: Some("Used to make explosives and concentrated maintenance drugs."), categories: [Precursors, Poisons], effects: [Harm(Toxin, 1), Contact(Burn, 3)], world_effects: [Corrode(strength: 2.5)]),
+    (id: "glycerol", name: "Glycerol", color: (0.76, 0.72, 0.62), treats: Some("Used to make liquid explosives."), categories: [Precursors], world_effects: [Slippery(seconds: 30.0)]),
+    (id: "acetone_oxide", name: "Acetone Oxide", color: (0.92, 0.88, 0.72), treats: Some("Provides an explosive ingredient and a catalyst for refining maintenance drugs."), categories: [Precursors, Pyrotechnics], effects: [Contact(Burn, 4)], world_effects: [Flammable(intensity: 1.0, seconds: 10.0)]),
     (
         id: "nitroglycerin", name: "Nitroglycerin", color: (0.86, 0.78, 0.36), controlled: true,
         explosive: Some((strength: 0.5, modifier: 0.0, activation_temp: (474.0))),
-        treats: Some("A powerful stabilized liquid explosive that initiates at 474K."), categories: [Pyrotechnics],
+        treats: Some("Produces a powerful explosion when heated."), categories: [Pyrotechnics],
         effects: [Contact(Burn, 4)], world_effects: [Slippery(seconds: 20.0)],
     ),
     (
         id: "rdx", name: "RDX", color: (0.92, 0.92, 0.82), controlled: true,
         explosive: Some((strength: 0.25, modifier: 4.0, activation_temp: (474.0))),
-        treats: Some("A compact high explosive intended for controlled demolition."), categories: [Pyrotechnics],
+        treats: Some("Provides a powerful explosive for demolition."), categories: [Pyrotechnics],
         effects: [Harm(Toxin, 1)],
         world_effects: [Flammable(intensity: 0.8, seconds: 10.0)],
     ),
 
     // ---- Component and medicine expansion -------------------------------
-    (id: "lye", material: (acid_base: -1.0, neutral_product: Some("neutralized_salts")), name: "Lye", color: (0.80, 0.82, 0.72), ph: 13.0, treats: Some("A caustic base used by medicines and cleaners."), categories: [Precursors, Poisons], effects: [Contact(Burn, 2)], world_effects: [Corrode(strength: 1.0)]),
-    (id: "formaldehyde", name: "Formaldehyde", color: (0.76, 0.72, 0.70), ph: 4.0, treats: Some("A preservative and specialized synthesis component."), categories: [Precursors, Poisons], effects: [Harm(Toxin, 1)], world_effects: [Aura(status: Choking, radius: 1.2, intensity: 0.3)]),
-    (id: "diethylamine", name: "Diethylamine", color: (0.72, 0.76, 0.58), ph: 11.0, treats: Some("An alkaline component used throughout advanced medicine."), categories: [Precursors], effects: [Harm(Toxin, 0.5)], world_effects: [Aura(status: Choking, radius: 1.0, intensity: 0.3)]),
-    (id: "salicylic_acid", name: "Salicylic Acid", color: (0.92, 0.86, 0.82), ph: 3.0, overdose: Some(25), treats: Some("Reliable treatment for moderate physical trauma."), categories: [Trauma], potency: 2, effects: [Heal(Brute, 2)], overdose_effects: [Harm(Toxin, 1)]),
-    (id: "oxandrolone", name: "Oxandrolone", color: (0.90, 0.64, 0.40), overdose: Some(15), treats: Some("Superior treatment for severe burns."), categories: [Burns], potency: 3, effects: [Heal(Burn, 4)], overdose_effects: [Harm(Toxin, 2)]),
-    (id: "salbutamol", name: "Salbutamol", color: (0.60, 0.82, 0.94), overdose: Some(20), treats: Some("Rapid treatment for oxygen deprivation."), categories: [Airloss], potency: 3, effects: [Heal(Oxygen, 4), Counter(kind: Choking, seconds: 3.0, intensity: 1.0)], overdose_effects: [Harm(Toxin, 1)]),
-    (id: "epinephrine", name: "Epinephrine", color: (0.88, 0.88, 0.72), overdose: Some(20), treats: Some("Emergency stabilization across several damage types; also rapidly clears Lexorin."), categories: [Trauma, Burns, Airloss, Stimulants], potency: 2, effects: [Heal(Brute, 1), Heal(Burn, 1), Heal(Oxygen, 2), Status(kind: Stabilized, seconds: 8.0, intensity: 2.0)], overdose_effects: [Harm(Toxin, 2), Status(kind: Unsteady, seconds: 5.0, intensity: 1.0)], targeted_purges: [("lexorin", 2)]),
-    (id: "atropine", name: "Atropine", color: (0.76, 0.82, 0.62), overdose: Some(15), treats: Some("Critical-care antitoxin and stabilizer."), categories: [Antitoxins, Airloss], potency: 3, effects: [Heal(Toxin, 2), Heal(Oxygen, 2), Purge(0.5), Status(kind: Stabilized, seconds: 6.0, intensity: 1.5)], overdose_effects: [Harm(Toxin, 2)]),
-    (id: "pentetic_acid", name: "Pentetic Acid", color: (0.62, 0.86, 0.64), ph: 3.5, overdose: Some(20), treats: Some("Aggressive toxin and radiation chelation."), categories: [Antitoxins, Radiation], potency: 3, effects: [Heal(Toxin, 3), Purge(2), Counter(kind: Irradiated, seconds: 4.0, intensity: 2.0)], overdose_effects: [Harm(Brute, 1)]),
-    (id: "cryoxadone", name: "Cryoxadone", color: (0.66, 0.88, 0.98), overdose: Some(25), treats: Some("Broad recovery medicine associated with controlled cooling."), categories: [Trauma, Burns, Airloss], potency: 2, effects: [Heal(Brute, 2), Heal(Burn, 2), Heal(Oxygen, 2), Status(kind: Chilled, seconds: 3.0, intensity: 0.4)], overdose_effects: [Status(kind: Chilled, seconds: 8.0, intensity: 2.0)]),
-    (id: "synthflesh", name: "Synthflesh", color: (0.86, 0.48, 0.42), treats: Some("Topical repair for trauma and burns."), categories: [Trauma, Burns], potency: 3, effects: [Heal(Brute, 3), Heal(Burn, 3)], world_effects: [Sticky(strength: 0.8)]),
+    (id: "lye", material: (acid_base: -1.0, neutral_product: Some("neutralized_salts")), name: "Lye", color: (0.80, 0.82, 0.72), ph: 13.0, treats: Some("Provides an alkaline ingredient for medicines and poisons."), categories: [Precursors, Poisons], effects: [Contact(Burn, 2)], world_effects: [Corrode(strength: 1.0)]),
+    (id: "formaldehyde", name: "Formaldehyde", color: (0.76, 0.72, 0.70), ph: 4.0, treats: Some("Used to make medicines and poisons."), categories: [Precursors, Poisons], effects: [Harm(Toxin, 1)], world_effects: [Aura(status: Choking, radius: 1.2, intensity: 0.3)]),
+    (id: "diethylamine", name: "Diethylamine", color: (0.72, 0.76, 0.58), ph: 11.0, treats: Some("Used to make medicines and stimulants."), categories: [Precursors], effects: [Harm(Toxin, 0.5)], world_effects: [Aura(status: Choking, radius: 1.0, intensity: 0.3)]),
+    (id: "salicylic_acid", name: "Salicylic Acid", color: (0.92, 0.86, 0.82), ph: 3.0, overdose: Some(25), treats: Some("Treats physical injuries."), categories: [Trauma], potency: 2, effects: [Heal(Brute, 2)], overdose_effects: [Harm(Toxin, 1)]),
+    (id: "oxandrolone", name: "Oxandrolone", color: (0.90, 0.64, 0.40), overdose: Some(15), treats: Some("Treats severe burns."), categories: [Burns], potency: 3, effects: [Heal(Burn, 4)], overdose_effects: [Harm(Toxin, 2)]),
+    (id: "salbutamol", name: "Salbutamol", color: (0.60, 0.82, 0.94), overdose: Some(20), treats: Some("Rapidly treats oxygen deprivation and choking."), categories: [Airloss], potency: 3, effects: [Heal(Oxygen, 4), Counter(kind: Choking, seconds: 3.0, intensity: 1.0)], overdose_effects: [Harm(Toxin, 1)]),
+    (id: "epinephrine", name: "Epinephrine", color: (0.88, 0.88, 0.72), overdose: Some(20), treats: Some("Stabilizes injured patients and clears Lexorin poisoning."), categories: [Trauma, Burns, Airloss, Stimulants], potency: 2, effects: [Heal(Brute, 1), Heal(Burn, 1), Heal(Oxygen, 2), Status(kind: Stabilized, seconds: 8.0, intensity: 2.0)], overdose_effects: [Harm(Toxin, 2), Status(kind: Unsteady, seconds: 5.0, intensity: 1.0)], targeted_purges: [("lexorin", 2)]),
+    (id: "atropine", name: "Atropine", color: (0.76, 0.82, 0.62), overdose: Some(15), treats: Some("Treats poisoning and oxygen deprivation while stabilizing the patient."), categories: [Antitoxins, Airloss], potency: 3, effects: [Heal(Toxin, 2), Heal(Oxygen, 2), Purge(0.5), Status(kind: Stabilized, seconds: 6.0, intensity: 1.5)], overdose_effects: [Harm(Toxin, 2)]),
+    (id: "pentetic_acid", name: "Pentetic Acid", color: (0.62, 0.86, 0.64), ph: 3.5, overdose: Some(20), treats: Some("Treats poisoning and radiation exposure."), categories: [Antitoxins, Radiation], potency: 3, effects: [Heal(Toxin, 3), Purge(2), Counter(kind: Irradiated, seconds: 4.0, intensity: 2.0)], overdose_effects: [Harm(Brute, 1)]),
+    (id: "cryoxadone", name: "Cryoxadone", color: (0.66, 0.88, 0.98), overdose: Some(25), treats: Some("Treats physical injuries, burns, and oxygen deprivation."), categories: [Trauma, Burns, Airloss], potency: 2, effects: [Heal(Brute, 2), Heal(Burn, 2), Heal(Oxygen, 2), Status(kind: Chilled, seconds: 3.0, intensity: 0.4)], overdose_effects: [Status(kind: Chilled, seconds: 8.0, intensity: 2.0)]),
+    (id: "synthflesh", name: "Synthflesh", color: (0.86, 0.48, 0.42), treats: Some("Treats physical injuries and burns."), categories: [Trauma, Burns], potency: 3, effects: [Heal(Brute, 3), Heal(Burn, 3)], world_effects: [Sticky(strength: 0.8)]),
 
     // ---- Additional narcotics, controls and utility ---------------------
-    (id: "morphine", name: "Morphine", color: (0.76, 0.74, 0.82), controlled: true, addictive: 0.8, overdose: Some(20), treats: Some("A medical analgesic and sedative with serious overdose risk."), categories: [Stimulants], potency: 1, effects: [Status(kind: Analgesic, seconds: 8.0, intensity: 1.5), Status(kind: Sedated, seconds: 4.0, intensity: 0.8)], overdose_effects: [Harm(Oxygen, 3), Status(kind: Sedated, seconds: 10.0, intensity: 3.0)]),
-    (id: "ephedrine", name: "Ephedrine", color: (0.86, 0.84, 0.70), controlled: true, addictive: 0.4, overdose: Some(20), treats: Some("A rough stimulant used in emergency synthesis."), categories: [Stimulants], potency: 1, effects: [Status(kind: Hastened, seconds: 5.0, intensity: 1.0), Status(kind: Focused, seconds: 4.0, intensity: 0.8)], overdose_effects: [Harm(Toxin, 2)]),
-    (id: "haloperidol", name: "Haloperidol", color: (0.80, 0.86, 0.88), overdose: Some(20), treats: Some("Suppresses hallucination, paranoia, and severe stimulation."), categories: [Antitoxins, Stimulants], potency: 2, effects: [Counter(kind: Hallucinating, seconds: 5.0, intensity: 3.0), Counter(kind: Paranoid, seconds: 5.0, intensity: 3.0), Counter(kind: Hastened, seconds: 3.0, intensity: 1.0)], overdose_effects: [Status(kind: Sedated, seconds: 8.0, intensity: 2.0)]),
-    (id: "space_lube", name: "Space Lube", color: (0.58, 0.72, 0.90), treats: Some("A persistent industrial lubricant."), categories: [Utility], world_effects: [Slippery(seconds: 180.0, strength: 2.5)]),
-    (id: "sterilizine", name: "Sterilizine", color: (0.68, 0.88, 0.88), treats: Some("A strong surface sterilizer."), categories: [Utility], effects: [Harm(Toxin, 0.5)], world_effects: [Clean(strength: 4.0)]),
-    (id: "foaming_agent", name: "Foaming Agent", color: (0.88, 0.90, 0.92), treats: Some("A lightweight precursor used to form temporary metal-foam barriers."), categories: [Utility, Precursors], world_effects: [Slippery(seconds: 40.0, strength: 1.2)]),
-    (id: "fluorosurfactant", name: "Fluorosurfactant", color: (0.76, 0.92, 0.95), ph: 5.5, treats: Some("A concentrated surfactant that becomes a mixture-carrying chemical foam when combined with Water."), categories: [Utility, Precursors], world_effects: [Slippery(seconds: 40.0, strength: 1.2)]),
-    (id: "chemical_foam", name: "Chemical Foam", color: (0.82, 0.94, 0.96), ph: 6.5, treats: Some("An expanding slippery carrier that spreads its complete mixture, purity, and ownership across a broad area when released."), categories: [Utility], world_effects: [ExpandFoam(radius: 3.0, seconds: 24.0, solid: false), Slippery(seconds: 18.0)]),
-    (id: "metal_foam", name: "Metal Foam", color: (0.62, 0.67, 0.70), ph: 7.0, treats: Some("An expanding lightweight metal foam that forms a temporary movement barrier and carries the rest of its mixture."), categories: [Utility], world_effects: [ExpandFoam(radius: 2.2, seconds: 36.0, solid: true)]),
-    (id: "firefighting_foam", name: "Firefighting Foam", color: (0.76, 0.88, 0.94), treats: Some("Expands without becoming slippery, cools fires, and suppresses burning on contact."), categories: [Utility], effects: [Counter(kind: Burning, seconds: 8.0, intensity: 3.0)], world_effects: [Chill(kelvin_per_unit: 4.0), ExpandFoam(radius: 2.8, seconds: 20.0, solid: false)]),
-    (id: "drying_agent", name: "Drying Agent", color: (0.84, 0.80, 0.70), treats: Some("A utility powder that neutralizes slippery residue."), categories: [Utility], world_effects: [Clean(strength: 1.0)]),
+    (id: "morphine", name: "Morphine", color: (0.76, 0.74, 0.82), controlled: true, addictive: 0.8, overdose: Some(20), treats: Some("Relieves pain and sedates the patient."), categories: [Stimulants], potency: 1, effects: [Status(kind: Analgesic, seconds: 8.0, intensity: 1.5), Status(kind: Sedated, seconds: 4.0, intensity: 0.8)], overdose_effects: [Harm(Oxygen, 3), Status(kind: Sedated, seconds: 10.0, intensity: 3.0)]),
+    (id: "ephedrine", name: "Ephedrine", color: (0.86, 0.84, 0.70), controlled: true, addictive: 0.4, overdose: Some(20), treats: Some("Increases movement speed and focus."), categories: [Stimulants], potency: 1, effects: [Status(kind: Hastened, seconds: 5.0, intensity: 1.0), Status(kind: Focused, seconds: 4.0, intensity: 0.8)], overdose_effects: [Harm(Toxin, 2)]),
+    (id: "haloperidol", name: "Haloperidol", color: (0.80, 0.86, 0.88), overdose: Some(20), treats: Some("Suppresses hallucinations, paranoia, and excessive stimulation."), categories: [Antitoxins, Stimulants], potency: 2, effects: [Counter(kind: Hallucinating, seconds: 5.0, intensity: 3.0), Counter(kind: Paranoid, seconds: 5.0, intensity: 3.0), Counter(kind: Hastened, seconds: 3.0, intensity: 1.0)], overdose_effects: [Status(kind: Sedated, seconds: 8.0, intensity: 2.0)]),
+    (id: "space_lube", name: "Space Lube", color: (0.58, 0.72, 0.90), treats: Some("Makes floors slippery."), categories: [Utility], world_effects: [Slippery(seconds: 180.0, strength: 2.5)]),
+    (id: "sterilizine", name: "Sterilizine", color: (0.68, 0.88, 0.88), treats: Some("Cleans surfaces and chemical residue."), categories: [Utility], effects: [Harm(Toxin, 0.5)], world_effects: [Clean(strength: 4.0)]),
+    (id: "foaming_agent", name: "Foaming Agent", color: (0.88, 0.90, 0.92), treats: Some("Used to make temporary metal barriers and firefighting foam."), categories: [Utility, Precursors], world_effects: [Slippery(seconds: 40.0, strength: 1.2)]),
+    (id: "fluorosurfactant", name: "Fluorosurfactant", color: (0.76, 0.92, 0.95), ph: 5.5, treats: Some("Used to make foam that spreads chemical mixtures."), categories: [Utility, Precursors], world_effects: [Slippery(seconds: 40.0, strength: 1.2)]),
+    (id: "chemical_foam", name: "Chemical Foam", color: (0.82, 0.94, 0.96), ph: 6.5, treats: Some("Spreads its chemical mixture over a wide area."), categories: [Utility], world_effects: [ExpandFoam(radius: 3.0, seconds: 24.0, solid: false), Slippery(seconds: 18.0)]),
+    (id: "metal_foam", name: "Metal Foam", color: (0.62, 0.67, 0.70), ph: 7.0, treats: Some("Creates temporary barriers and spreads its chemical mixture."), categories: [Utility], world_effects: [ExpandFoam(radius: 2.2, seconds: 36.0, solid: true)]),
+    (id: "firefighting_foam", name: "Firefighting Foam", color: (0.76, 0.88, 0.94), treats: Some("Spreads cooling foam to fight fires without making floors slippery."), categories: [Utility], effects: [Counter(kind: Burning, seconds: 8.0, intensity: 3.0)], world_effects: [Chill(kelvin_per_unit: 4.0), ExpandFoam(radius: 2.8, seconds: 20.0, solid: false)]),
+    (id: "drying_agent", name: "Drying Agent", color: (0.84, 0.80, 0.70), treats: Some("Removes slippery residue."), categories: [Utility], world_effects: [Clean(strength: 1.0)]),
 
     // ---- Purity medicine and authored inverse ---------------------------
     (
         id: "libital", name: "Libital", color: (0.93, 0.93, 0.55), ph: 8.2,
         inverse: Some("libitoil"), overdose: Some(25),
-        treats: Some("An efficient trauma medicine whose synthesis rewards tight pH control."),
+        treats: Some("Treats physical injuries."),
         categories: [Trauma], potency: 3, metabolism: Some(0.2),
         effects: [Heal(Brute, 3), Harm(Toxin, 0.3)],
         overdose_effects: [Harm(Toxin, 2)],
@@ -1021,41 +1021,41 @@
     (
         id: "libitoil", name: "Libitoil", color: (0.50, 0.46, 0.18), ph: 8.2,
         inverse: Some("libital"), recovers_to: Some("libital"),
-        treats: Some("Nothing. A failed Libital inversion recoverable through HPLC separation."),
+        treats: Some("Causes physical injury, poisoning, and unsteadiness."),
         categories: [Poisons],
         effects: [Harm(Brute, 2), Harm(Toxin, 1), Status(kind: Unsteady, seconds: 4.0, intensity: 1.0)],
     ),
     (
         id: "helbital", name: "Helbital", color: (0.58, 0.00, 0.83), ph: 8.0,
-        overdose: Some(35), treats: Some("Critical trauma treatment that trades breathing capacity for rapid repair."),
+        overdose: Some(35), treats: Some("Rapidly treats critical injuries but impairs breathing."),
         categories: [Trauma], potency: 4, metabolism: Some(0.2),
         effects: [Heal(Brute, 4), Harm(Oxygen, 1), Status(kind: Stabilized, seconds: 4.0, intensity: 1.0)],
         overdose_effects: [Harm(Burn, 1), Status(kind: Blurred, seconds: 5.0, intensity: 1.0)],
     ),
     (
         id: "probital", name: "Probital", color: (1.00, 1.00, 0.42), ph: 5.5,
-        overdose: Some(20), treats: Some("Strong trauma medicine whose accumulating fatigue limits repeated dosing."),
+        overdose: Some(20), treats: Some("Treats physical injuries but slows the patient."),
         categories: [Trauma], potency: 3, metabolism: Some(0.2),
         effects: [Heal(Brute, 3), Status(kind: Sluggish, seconds: 2.0, intensity: 0.25)],
         overdose_effects: [Status(kind: Sedated, seconds: 8.0, intensity: 2.0)],
     ),
     (
         id: "aiuri", name: "Aiuri", color: (0.55, 0.58, 1.00), ph: 4.0,
-        overdose: Some(25), treats: Some("Efficient burn treatment that must be synthesized below its flash point."),
+        overdose: Some(25), treats: Some("Treats burns."),
         categories: [Burns], potency: 3, metabolism: Some(0.2),
         effects: [Heal(Burn, 3), Harm(Toxin, 0.2)],
         overdose_effects: [Status(kind: Blurred, seconds: 6.0, intensity: 1.5)],
     ),
     (
         id: "lenturi", name: "Lenturi", color: (0.38, 0.44, 1.00), ph: 4.7,
-        overdose: Some(25), treats: Some("Superior burn medicine assembled from a demanding multi-component batch."),
+        overdose: Some(25), treats: Some("Treats severe burns."),
         categories: [Burns], potency: 4, metabolism: Some(0.2),
         effects: [Heal(Burn, 4), Harm(Toxin, 0.4)],
         overdose_effects: [Harm(Toxin, 2), Status(kind: Burning, seconds: 3.0, intensity: 0.5)],
     ),
     (
         id: "tirimol", name: "Tirimol", color: (1.00, 0.39, 0.39), ph: 5.6,
-        overdose: Some(25), treats: Some("Emergency oxygen medicine that leaves the patient profoundly tired."),
+        overdose: Some(25), treats: Some("Rapidly treats oxygen deprivation but causes fatigue."),
         categories: [Airloss], potency: 4, metabolism: Some(0.2),
         effects: [Heal(Oxygen, 5), Status(kind: Sluggish, seconds: 3.0, intensity: 0.5)],
         overdose_effects: [Status(kind: Sedated, seconds: 10.0, intensity: 3.0)],
@@ -1063,7 +1063,7 @@
     ),
     (
         id: "convermol", name: "Convermol", color: (1.00, 0.39, 0.39), ph: 5.6,
-        overdose: Some(35), treats: Some("Rapidly exchanges oxygen debt for a smaller toxin burden."),
+        overdose: Some(35), treats: Some("Treats oxygen deprivation but mildly poisons the patient."),
         categories: [Airloss], potency: 3, metabolism: Some(0.2),
         effects: [Heal(Oxygen, 3), Harm(Toxin, 0.5)],
         overdose_effects: [Harm(Toxin, 3)],
@@ -1072,47 +1072,47 @@
     // ---- Detoxification and neurological medicine ----------------------
     (
         id: "calomel", name: "Calomel", color: (0.90, 0.88, 0.82), ph: 1.5,
-        overdose: Some(20), treats: Some("An aggressive heated purge whose mercury burden also harms the patient."),
+        overdose: Some(20), treats: Some("Rapidly purges harmful chemicals but also poisons the patient."),
         categories: [Antitoxins], potency: 3, metabolism: Some(0.4),
         effects: [Purge(3), Harm(Toxin, 1)],
         overdose_effects: [Harm(Toxin, 3)],
     ),
     (
         id: "ammoniated_mercury", name: "Ammoniated Mercury", color: (0.74, 0.82, 0.72), ph: 7.0,
-        overdose: Some(10), treats: Some("A powerful toxin treatment and purge made from Calomel."),
+        overdose: Some(10), treats: Some("Treats poisoning and purges harmful chemicals from the blood."),
         categories: [Antitoxins], potency: 4, metabolism: Some(0.1),
         effects: [Heal(Toxin, 3), Purge(2.5)],
         overdose_effects: [Harm(Toxin, 3)],
     ),
     (
         id: "granibitaluri", name: "Granibitaluri", color: (0.88, 0.88, 0.88),
-        overdose: Some(50), treats: Some("Steady combined treatment for physical trauma and burns."),
+        overdose: Some(50), treats: Some("Treats physical injuries and burns."),
         categories: [Trauma, Burns], potency: 2, metabolism: Some(0.2),
         effects: [Heal(Brute, 1.5), Heal(Burn, 1.5)],
         overdose_effects: [Harm(Toxin, 1)],
     ),
     (
         id: "seiver", name: "Seiver", color: (0.16, 0.18, 0.20), ph: 3.7,
-        treats: Some("Temperature-sensitive radiation and toxin medicine adapted to station emergency care."),
+        treats: Some("Treats poisoning and protects against radiation."),
         categories: [Radiation, Antitoxins], potency: 4, metabolism: Some(0.2),
         effects: [Heal(Toxin, 3), Counter(kind: Irradiated, seconds: 7.0, intensity: 3.0), Status(kind: RadiationShield, seconds: 5.0, intensity: 1.0)],
     ),
     (
         id: "neurine", name: "Neurine", color: (0.76, 0.76, 0.76), ph: 7.0,
-        treats: Some("Reforms damaged neural connections, clearing sensory and motor impairment."),
+        treats: Some("Treats concussion, blurred vision, and unsteadiness while improving focus."),
         categories: [Stimulants, Antitoxins], potency: 3, metabolism: Some(0.2),
         effects: [Counter(kind: Blurred, seconds: 6.0, intensity: 3.0), Counter(kind: Unsteady, seconds: 5.0, intensity: 2.0), Counter(kind: Concussed, seconds: 30.0, intensity: 0.25), Status(kind: Focused, seconds: 6.0, intensity: 1.5)],
     ),
     (
         id: "diphenhydramine", name: "Diphenhydramine", color: (0.39, 1.00, 0.90),
-        overdose: Some(25), treats: Some("A sedating counteragent for stimulant-driven motor and perception symptoms, and for hay fever."),
+        overdose: Some(25), treats: Some("Treats hay fever and counters excessive stimulation."),
         categories: [Antitoxins, Stimulants], potency: 2, metabolism: Some(0.2),
         effects: [Counter(kind: Hastened, seconds: 5.0, intensity: 2.0), Counter(kind: Unsteady, seconds: 4.0, intensity: 1.5), Counter(kind: Allergic, seconds: 20.0, intensity: 2.0), Status(kind: Sedated, seconds: 3.0, intensity: 0.4)],
         overdose_effects: [Status(kind: Sedated, seconds: 10.0, intensity: 2.5)],
     ),
     (
         id: "oculine", name: "Oculine", color: (0.25, 0.25, 0.25), ph: 10.0,
-        treats: Some("Restores chemical visual impairment and improves perception."),
+        treats: Some("Clears blurred vision and improves focus."),
         categories: [Antitoxins, Stimulants], potency: 2, metabolism: Some(0.1),
         effects: [Counter(kind: Blurred, seconds: 8.0, intensity: 4.0), Status(kind: Focused, seconds: 6.0, intensity: 1.0)],
     ),
@@ -1130,21 +1130,21 @@
     ),
     (
         id: "cryptobiolin", name: "Cryptobiolin", color: (0.68, 0.71, 0.86), ph: 8.0,
-        treats: Some("A disorienting intermediate used in advanced restorative medicine."),
+        treats: Some("Provides an ingredient for restorative medicine."),
         categories: [Precursors, Poisons], metabolism: Some(0.6),
         effects: [Status(kind: Unsteady, seconds: 5.0, intensity: 1.5), Status(kind: Blurred, seconds: 4.0, intensity: 1.0)],
     ),
     (
         id: "rezadone", name: "Rezadone", color: (0.40, 0.60, 0.00), ph: 12.2,
         overdose: Some(30),
-        treats: Some("Superior combined repair for severe physical trauma and burns."),
+        treats: Some("Treats severe physical injuries and burns."),
         categories: [Trauma, Burns], potency: 4, metabolism: Some(0.4),
         effects: [Heal(Brute, 2), Heal(Burn, 2)],
         overdose_effects: [Harm(Toxin, 1), Status(kind: Unsteady, seconds: 6.0, intensity: 1.5)],
     ),
     (
         id: "antihol", name: "Antihol", color: (0.00, 0.71, 0.78), ph: 4.0,
-        treats: Some("Rapidly clears alcohol, drunkenness, and the lingering motor impairment they cause."),
+        treats: Some("Clears alcohol, drunkenness, and related unsteadiness."),
         categories: [Antitoxins], potency: 3, metabolism: Some(0.4),
         effects: [Heal(Toxin, 0.5), Purge(3), Counter(kind: Drunk, seconds: 8.0, intensity: 4.0), Counter(kind: Unsteady, seconds: 3.0, intensity: 1.0)],
     ),
@@ -1155,7 +1155,7 @@
         // an opaque random overdose threshold.
         id: "modafinil", name: "Modafinil", color: (0.75, 0.97, 0.85), ph: 7.4,
         overdose: Some(20), critical_overdose: Some(40),
-        treats: Some("A slow specialist medicine that clears chemical sedation, cold impairment, and dizziness."),
+        treats: Some("Counters sedation, chilling, and unsteadiness while improving focus."),
         categories: [Stimulants], potency: 3, metabolism: Some(0.1),
         effects: [
             Counter(kind: Sedated, seconds: 7.0, intensity: 3.0),
@@ -1170,7 +1170,7 @@
         // The body effects clear the immediate overdose; `src/addiction`
         // separately reduces persistent opioid habits while this is present.
         id: "naloxone", name: "Naloxone", color: (0.96, 0.95, 0.84), ph: 4.0,
-        treats: Some("An opioid antagonist that clears sedative overdose, breath loss, and persistent opioid dependence."),
+        treats: Some("Treats opioid poisoning, sedation, breathing difficulty, and dependence."),
         categories: [Antitoxins, Airloss], potency: 3, metabolism: Some(0.2),
         effects: [
             Heal(Oxygen, 1),
@@ -1186,7 +1186,7 @@
         // near its 8.9 optimum.
         id: "hercuri", name: "Hercuri", color: (0.78, 0.93, 0.98), ph: 8.9,
         inverse: Some("herignis"), overdose: Some(25),
-        treats: Some("A cold-synthesized burn medicine that also suppresses active flames and cools surfaces."),
+        treats: Some("Treats burns, extinguishes burning people, and cools surfaces."),
         categories: [Burns], potency: 3, metabolism: Some(0.2),
         effects: [
             Heal(Burn, 3),
@@ -1199,14 +1199,14 @@
     (
         id: "herignis", name: "Herignis", color: (0.96, 0.33, 0.12), ph: 8.9,
         inverse: Some("hercuri"), recovers_to: Some("hercuri"),
-        treats: Some("Nothing. Hercuri's acidic inverse, recoverable through careful HPLC separation."),
+        treats: Some("Ignites surfaces and causes burns."),
         categories: [Poisons], metabolism: Some(0.2),
         effects: [Harm(Burn, 2), Status(kind: Burning, seconds: 6.0, intensity: 1.5)],
         world_effects: [Ignite(intensity: 1.5, seconds: 8.0)],
     ),
     (
         id: "nitrous_oxide", name: "Nitrous Oxide", color: (0.50, 0.50, 0.50), ph: 7.0,
-        treats: Some("A volatile sedative gas and advanced medicine intermediate."),
+        treats: Some("Sedates people and provides an ingredient for medicines."),
         categories: [Precursors, Poisons], metabolism: Some(0.6),
         effects: [
             Status(kind: Sedated, seconds: 4.0, intensity: 1.0),
@@ -1222,7 +1222,7 @@
         // the source medicine's dilution puzzle across every delivery route.
         id: "syriniver", name: "Syriniver", color: (0.55, 0.87, 0.14), ph: 8.6,
         overdose: Some(6),
-        treats: Some("An aggressive toxin treatment and blood purge that must be heavily diluted."),
+        treats: Some("Treats poisoning and purges harmful chemicals from the blood."),
         categories: [Antitoxins], potency: 4, metabolism: Some(0.3),
         effects: [Heal(Toxin, 3), Purge(2), Harm(Brute, 0.5)],
         overdose_effects: [
@@ -1233,7 +1233,7 @@
     ),
     (
         id: "miners_salve", name: "Miner's Salve", color: (0.43, 0.39, 0.46), ph: 7.0,
-        treats: Some("An improvised trauma-and-burn salve whose full repair is delivered by chemical patches."),
+        treats: Some("Treats physical injuries and burns most effectively through patches."),
         categories: [Trauma, Burns], potency: 2, metabolism: Some(1.0),
         effects: [
             Heal(Brute, 0.5), Heal(Burn, 0.5),
@@ -1245,7 +1245,7 @@
         // Persistent body temperature is not simulated, so the source
         // medicine's heat threshold becomes an explicit Burning requirement.
         id: "pyroxadone", name: "Pyroxadone", color: (0.86, 0.27, 0.12), ph: 12.0,
-        treats: Some("A powerful four-damage emergency medicine that functions only while its patient is actively burning."),
+        treats: Some("Treats injuries, burns, poisoning, and oxygen deprivation while the patient burns."),
         categories: [Trauma, Burns, Antitoxins, Airloss], potency: 5, metabolism: Some(0.4),
         effects: [
             ConditionalHeal(required: Burning, kind: Brute, amount: 2),
@@ -1274,21 +1274,21 @@
     ),
     (
         id: "regenerative_jelly", name: "Regenerative Jelly", color: (0.80, 0.14, 1.00), ph: 7.0,
-        treats: Some("A purified biological medicine that repairs all four basic damage types."),
+        treats: Some("Treats physical injuries, burns, poisoning, and oxygen deprivation."),
         categories: [Trauma, Burns, Antitoxins, Airloss], potency: 4, metabolism: Some(0.4),
         effects: [Heal(Brute, 1.5), Heal(Burn, 1.5), Heal(Toxin, 1.5), Heal(Oxygen, 1.5)],
         world_effects: [Sticky(strength: 0.6), Glow(radius: 1.5, intensity: 0.3)],
     ),
     (
         id: "acetaldehyde", name: "Acetaldehyde", color: (0.82, 0.79, 0.68), ph: 7.0,
-        treats: Some("A volatile expert intermediate used to build Pentaerythritol."),
+        treats: Some("Provides an ingredient for explosive medicine."),
         categories: [Precursors, Poisons], metabolism: Some(0.5),
         effects: [Harm(Toxin, 0.5)],
         world_effects: [Flammable(intensity: 0.8, seconds: 10.0)],
     ),
     (
         id: "pentaerythritol", name: "Pentaerythritol", color: (0.94, 0.94, 0.90), ph: 7.0,
-        treats: Some("A purified expert nitrate scaffold used for Penthrite synthesis."),
+        treats: Some("Provides an ingredient for medicines and explosives."),
         categories: [Precursors], intentionally_inert: true,
     ),
     (
@@ -1299,7 +1299,7 @@
         id: "penthrite", name: "Penthrite", color: (0.92, 0.84, 0.63), ph: 7.0,
         controlled: true, overdose: Some(50),
         explosive: Some((strength: 0.2, modifier: 1.5, activation_temp: (450.0))),
-        treats: Some("A controlled critical-care explosive that repairs severe mixed trauma and stabilizes the patient."),
+        treats: Some("Treats critically injured patients and stabilizes them."),
         categories: [Trauma, Burns, Antitoxins, Airloss, Pyrotechnics], potency: 5, metabolism: Some(0.2),
         effects: [
             CriticalHeal(Brute, 2), CriticalHeal(Burn, 2),
@@ -1316,7 +1316,7 @@
         // becomes sedation, unsteadiness, and a small toxin cost.
         id: "impedrezene", name: "Impedrezene", color: (0.88, 0.49, 0.87), ph: 7.0,
         controlled: true, addictive: 0.55,
-        treats: Some("A cognitively impairing opiate and the dangerous precursor to Psicodine."),
+        treats: Some("Causes sedation and unsteadiness and provides an ingredient for psychiatric medicine."),
         categories: [Illicit, Poisons, Precursors], metabolism: Some(0.4),
         effects: [
             Harm(Toxin, 1),
@@ -1327,7 +1327,7 @@
     (
         id: "psicodine", name: "Psicodine", color: (0.03, 0.91, 0.62), ph: 7.0,
         overdose: Some(30),
-        treats: Some("A psychiatric stabilizer that suppresses hallucination, paranoia and motor confusion."),
+        treats: Some("Suppresses hallucinations, paranoia, and unsteadiness."),
         categories: [Antitoxins, Stimulants], potency: 3, metabolism: Some(0.1),
         effects: [
             Counter(kind: Hallucinating, seconds: 6.0, intensity: 3.0),
@@ -1343,7 +1343,7 @@
     (
         id: "sulfonal", name: "Sulfonal", color: (0.49, 0.76, 0.63), ph: 6.0,
         controlled: true,
-        treats: Some("A slow, delayed sedative poison that incapacitates after prolonged bloodstream exposure."),
+        treats: Some("Causes poisoning and delayed sedation."),
         categories: [Poisons], metabolism: Some(0.05),
         effects: [
             Harm(Toxin, 0.5),
@@ -1355,7 +1355,7 @@
         // source toxin's defining medicine purge is preserved directly.
         id: "anacea", name: "Anacea", color: (0.24, 0.32, 0.20), ph: 8.0,
         controlled: true,
-        treats: Some("A counter-medicine toxin that slowly harms its victim while stripping therapeutic reagents from their blood."),
+        treats: Some("Poisons the patient and strips medicines from their blood."),
         categories: [Poisons], metabolism: Some(0.03),
         effects: [Harm(Toxin, 0.15), MedicinePurge(5)],
     ),
@@ -1378,7 +1378,7 @@
         // the danger can be planned around rather than hidden behind a roll.
         id: "aranesp", name: "Aranesp", color: (0.47, 1.00, 0.94), ph: 7.0,
         inverse: Some("epoetin_alfa"), controlled: true, addictive: 0.65,
-        treats: Some("A highly addictive illicit stimulant that boosts movement and focus while steadily damaging respiration and toxin health."),
+        treats: Some("Increases speed and focus while damaging breathing and causing poisoning."),
         categories: [Illicit, Poisons, Stimulants], metabolism: Some(0.2),
         effects: [
             Status(kind: Hastened, seconds: 6.0, intensity: 1.5),
@@ -1392,7 +1392,7 @@
         // the delayed-effect clock for TG's escalating long-exposure risks.
         id: "epoetin_alfa", name: "Epoetin Alfa", color: (0.87, 0.89, 1.00), ph: 6.1,
         inverse: Some("aranesp"), recovers_to: Some("aranesp"), overdose: Some(20),
-        treats: Some("A low-purity Aranesp inverse that supports oxygen recovery but develops escalating neurological side effects during long exposure."),
+        treats: Some("Treats oxygen deprivation but causes delayed side effects."),
         categories: [Airloss], potency: 2, metabolism: Some(0.25),
         effects: [
             Heal(Oxygen, 1),
@@ -1413,7 +1413,7 @@
         // the promised mood swings affect both players and station residents.
         id: "happiness", name: "Happiness", color: (0.00, 0.00, 0.78), ph: 7.0,
         inverse: Some("sadness"), controlled: true, addictive: 0.90, overdose: Some(20),
-        treats: Some("A highly addictive hallucinogen that suppresses fear and confusion while producing a conspicuous positive mood."),
+        treats: Some("Improves mood and suppresses paranoia and unsteadiness."),
         categories: [Illicit, Poisons], metabolism: Some(0.2),
         effects: [
             Status(kind: Happiness, seconds: 7.0, intensity: 1.5),
@@ -1435,7 +1435,7 @@
         // than approximated as a broad medicine or poison purge.
         id: "sadness", name: "Sadness", color: (0.00, 0.02, 1.00), ph: 12.0,
         inverse: Some("happiness"), recovers_to: Some("happiness"), controlled: true,
-        treats: Some("Happiness's low-purity inverse: a withdrawn mood toxin that specifically strips Happiness and Psicodine from the bloodstream."),
+        treats: Some("Causes sadness and removes Happiness and Psicodine from the blood."),
         categories: [Poisons], metabolism: Some(0.1),
         effects: [
             Status(kind: Sadness, seconds: 7.0, intensity: 1.3),
@@ -1465,7 +1465,7 @@
         // breath-loss rolls. It remains dangerous rather than free speed.
         id: "pump_up", name: "Pump-Up", color: (0.78, 0.43, 0.12), ph: 7.0,
         controlled: true, addictive: 0.60, overdose: Some(30),
-        treats: Some("An illicit endurance stimulant that temporarily resists collapse and sharpens focus at a respiratory cost."),
+        treats: Some("Resists collapse and improves focus but impairs breathing."),
         categories: [Illicit, Poisons, Stimulants], metabolism: Some(0.64),
         effects: [
             Status(kind: Stabilized, seconds: 6.0, intensity: 1.0),
@@ -1515,7 +1515,7 @@
         // Dead-animal dipping is outside the station simulation. Agitated
         // Plant Fibre and fuel preserve the same dirty organic preparation.
         id: "organic_slurry", name: "Organic Slurry", color: (0.33, 0.31, 0.00), ph: 5.5,
-        treats: Some("A foul maintenance precursor produced by fuel-treating plant waste."),
+        treats: Some("Provides an ingredient for maintenance drugs."),
         categories: [Precursors],
         world_effects: [Sticky(strength: 0.6)],
     ),
@@ -1524,7 +1524,7 @@
         // sedation counter preserve its rough anti-stun escape niche.
         id: "maintenance_tar", name: "Maintenance Tar", color: (0.03, 0.03, 0.03), ph: 7.0,
         controlled: true, addictive: 0.50, overdose: Some(30),
-        treats: Some("A crude escape drug that resists sedation and collapse while steadily poisoning its user."),
+        treats: Some("Resists sedation and collapse while causing poisoning."),
         categories: [Illicit, Poisons], metabolism: Some(0.2),
         effects: [
             Status(kind: Stabilized, seconds: 4.0, intensity: 0.4),
@@ -1540,7 +1540,7 @@
         // into one predictable consequence.
         id: "maintenance_sludge", name: "Maintenance Sludge", color: (0.13, 0.24, 0.17), ph: 7.0,
         controlled: true, addictive: 0.80, overdose: Some(25),
-        treats: Some("A concentrated maintenance drug that masks serious injury while toxin damage accumulates."),
+        treats: Some("Numbs pain while causing poisoning."),
         categories: [Illicit, Poisons], metabolism: Some(0.8),
         effects: [
             Status(kind: Analgesic, seconds: 7.0, intensity: 1.2),
@@ -1555,7 +1555,7 @@
         // synthesis loss remains its progression and economy identity.
         id: "maintenance_powder", name: "Maintenance Powder", color: (0.94, 0.94, 0.90), ph: 7.0,
         controlled: true, addictive: 1.40, overdose: Some(15),
-        treats: Some("An expert maintenance stimulant that produces exceptional focus at a low overdose threshold."),
+        treats: Some("Strongly improves focus and reduces unsteadiness."),
         categories: [Illicit, Poisons], metabolism: Some(0.2),
         effects: [
             Status(kind: Focused, seconds: 8.0, intensity: 2.0),
@@ -1579,7 +1579,7 @@
         // heart damage becomes predictable toxin/respiratory risk.
         id: "kronkaine", name: "Kronkaine", color: (0.74, 0.30, 0.86), ph: 8.0,
         controlled: true, addictive: 1.10, overdose: Some(20),
-        treats: Some("A rare, intensely addictive speed drug that sharpens movement and action while straining the body."),
+        treats: Some("Increases speed and focus while straining the body."),
         categories: [Illicit, Poisons, Stimulants], metabolism: Some(0.4),
         effects: [
             Status(kind: Hastened, seconds: 8.0, intensity: 1.8),
@@ -1599,7 +1599,7 @@
         // control away from the player.
         id: "blastoff", name: "bLaSToFF", color: (0.96, 0.32, 0.10), ph: 10.0,
         controlled: true, addictive: 0.85, overdose: Some(30),
-        treats: Some("A caustic dissociative that causes violent, predictable motor surges and visual distortion."),
+        treats: Some("Causes hallucinations and unsteadiness."),
         categories: [Illicit, Poisons], metabolism: Some(0.4),
         effects: [
             Status(kind: Hallucinating, seconds: 7.0, intensity: 1.0),
@@ -1627,7 +1627,7 @@
         // hostile visual detection while keeping them readable and targetable.
         id: "saturn_x", name: "SaturnX", color: (0.12, 0.04, 0.22), ph: 7.0,
         controlled: true, addictive: 0.80, overdose: Some(25),
-        treats: Some("A maintenance-derived stealth narcotic that chemically suppresses the wearer's outline at a steady toxin cost."),
+        treats: Some("Conceals the user while causing poisoning."),
         categories: [Illicit, Poisons], metabolism: Some(0.2),
         effects: [
             Status(kind: Obscured, seconds: 8.0, intensity: 1.5),
@@ -1644,7 +1644,7 @@
         // witness to report the assault, giving the toxin real counterplay.
         id: "mute_toxin", name: "Mute Toxin", color: (0.47, 0.58, 0.68), ph: 12.2,
         controlled: true,
-        treats: Some("A strongly alkaline communication suppressant that prevents an isolated victim from reporting chemical abuse."),
+        treats: Some("Suppresses calls for help."),
         categories: [Poisons], metabolism: Some(0.4),
         effects: [Status(kind: Muted, seconds: 6.0, intensity: 1.5)],
     ),
@@ -1654,7 +1654,7 @@
         // an unhurt patient is unaffected, while an injured one deteriorates.
         id: "heparin", name: "Heparin", color: (0.77, 0.16, 0.18), ph: 11.6,
         controlled: true,
-        treats: Some("An anticoagulant poison that worsens existing physical trauma and blood-loss symptoms without harming an uninjured patient."),
+        treats: Some("Worsens existing physical injuries and related breathing difficulty."),
         categories: [Poisons], metabolism: Some(0.08),
         effects: [
             ConditionalHarm(existing: Brute, kind: Brute, amount: 2),
@@ -1691,7 +1691,7 @@
         // magic antidote.
         id: "lexorin", name: "Lexorin", color: (0.28, 0.67, 0.70), ph: 1.2,
         controlled: true,
-        treats: Some("An acidic respiratory poison that rapidly causes air loss and choking; Epinephrine clears it at an accelerated rate."),
+        treats: Some("Rapidly causes oxygen deprivation and choking."),
         categories: [Poisons], metabolism: Some(0.4),
         effects: [
             Harm(Oxygen, 5),
@@ -1704,7 +1704,7 @@
         // follows, and prolonged exposure ends in deep incapacitation.
         id: "initropidril", name: "Initropidril", color: (0.50, 0.06, 0.75), ph: 5.5,
         controlled: true,
-        treats: Some("An expert cardiac-style poison that rapidly escalates from toxin damage into respiratory collapse and incapacitation."),
+        treats: Some("Causes poisoning followed by respiratory collapse and incapacitation."),
         categories: [Poisons], metabolism: Some(0.2),
         effects: [
             Harm(Toxin, 2.5),
@@ -1729,7 +1729,7 @@
         // to grow into lethal damage or permanent loss of control.
         id: "tiring_solution", name: "Tiring Solution", color: (0.35, 0.19, 0.19), ph: 7.0,
         controlled: true,
-        treats: Some("A nonlethal restraint solution that maintains a capped movement slowdown and is countered by Synaptizine."),
+        treats: Some("Slows movement without directly injuring the patient."),
         categories: [Poisons], metabolism: Some(0.6),
         effects: [Status(kind: Sluggish, seconds: 4.0, intensity: 1.2)],
     ),
@@ -1760,7 +1760,7 @@
         // ten active cycles while continuing to threaten oxygen.
         id: "pancuronium", name: "Pancuronium", color: (0.10, 0.31, 0.59), ph: 6.7,
         controlled: true,
-        treats: Some("A refined paralytic with no early warning that causes respiratory distress and deep sedation after ten metabolism cycles."),
+        treats: Some("Causes delayed incapacitation and breathing difficulty."),
         categories: [Poisons], metabolism: Some(0.1),
         effects: [
             DelayedHarm(after_ticks: 10, kind: Oxygen, amount: 1),
@@ -1774,7 +1774,7 @@
         // nonlethal interrogation identity; Modafinil counters the sedation.
         id: "sodium_thiopental", name: "Sodium Thiopental", color: (0.39, 0.59, 0.98), ph: 7.5,
         controlled: true,
-        treats: Some("A nonlethal interrogation sedative that slows immediately and causes a long knockout after ten active cycles."),
+        treats: Some("Slows movement before causing prolonged unconsciousness."),
         categories: [Poisons], metabolism: Some(0.3),
         effects: [
             Status(kind: Sluggish, seconds: 3.0, intensity: 0.7),
@@ -1828,7 +1828,7 @@
         // specialist counteragents, so no bespoke radiation damage is needed.
         id: "polonium", name: "Polonium", color: (0.27, 0.88, 0.20), ph: 7.0,
         controlled: true,
-        treats: Some("A slow-clearing radiological poison that creates intense persistent irradiation countered by radiation medicines."),
+        treats: Some("Causes intense, persistent radiation exposure."),
         categories: [Poisons], metabolism: Some(0.05),
         effects: [Status(kind: Irradiated, seconds: 8.0, intensity: 4.0)],
         world_effects: [Aura(status: Irradiated, radius: 3.0, intensity: 1.0)],
@@ -1841,7 +1841,7 @@
         controlled: true, addictive: 1.2,
         // An opiate, so it files under `Trauma` beside krokodil: it reads as
         // pain relief right up until the delayed sedation lands.
-        treats: Some("A dangerously concentrated synthesized opiate that impairs coordination and causes delayed unconsciousness after eighteen cycles."),
+        treats: Some("Causes poisoning and delayed unconsciousness."),
         categories: [Illicit, Poisons, Trauma], metabolism: Some(0.2),
         effects: [
             Harm(Toxin, 2.5),
@@ -1869,7 +1869,7 @@
         // preserves a readable, treatable neurological heavy-metal poison.
         id: "lead_acetate", name: "Lead Acetate", color: (0.82, 0.87, 0.75), ph: 6.5,
         controlled: true,
-        treats: Some("A synthesized heavy-metal neurotoxin that steadily causes physical and toxin damage with subtle sensory confusion."),
+        treats: Some("Causes physical injury, poisoning, and blurred vision."),
         categories: [Poisons], metabolism: Some(0.4),
         effects: [
             Harm(Brute, 1), Harm(Toxin, 1),
@@ -1895,7 +1895,7 @@
         // model rather than a reagent-specific exception.
         id: "itching_powder", name: "Itching Powder", color: (0.78, 0.78, 0.78), ph: 7.0,
         controlled: true,
-        treats: Some("A contact-active irritant that causes repeated scratching trauma and mild motor distraction even after a splash."),
+        treats: Some("Causes irritation and unsteadiness, including through splashes."),
         categories: [Poisons], metabolism: Some(0.2),
         effects: [
             Harm(Brute, 0.2),
@@ -1909,7 +1909,7 @@
         // arc, while Rotatium still consumes it as an expert precursor.
         id: "teslium", name: "Teslium", color: (0.24, 0.78, 0.93), ph: 7.2,
         controlled: true, metabolism: Some(0.2),
-        treats: Some("A volatile energetic intermediate that shocks exposed bodies, feeds Rotatium, and arcs through nearby people and machinery when mixed with Water or heated to 474K."),
+        treats: Some("Shocks people and disables nearby machinery when activated."),
         categories: [Precursors, Pyrotechnics],
         effects: [
             Harm(Burn, 1),
@@ -1923,7 +1923,7 @@
         // exact twenty-cycle onset and slow direct toxin harm are retained.
         id: "rotatium", name: "Rotatium", color: (0.67, 0.53, 0.79), ph: 6.2,
         controlled: true,
-        treats: Some("An expert perception toxin that causes steady toxin damage before severe rocking visual and motor distortion after twenty cycles."),
+        treats: Some("Causes poisoning followed by blurred vision and unsteadiness."),
         categories: [Poisons], metabolism: Some(0.24),
         effects: [
             Harm(Toxin, 0.5),
@@ -1938,7 +1938,7 @@
         // number.
         id: "pyrosium", name: "Pyrosium", color: (0.94, 0.31, 0.12), ph: 7.0,
         controlled: true,
-        treats: Some("A reusable thermal catalyst: it consumes liquid Oxygen to heat its container without consuming the Pyrosium."),
+        treats: Some("Heats its container by consuming oxygen without being consumed."),
         categories: [Utility, Pyrotechnics],
         effects: [
             Status(kind: Choking, seconds: 4.0, intensity: 1.0),
@@ -1948,28 +1948,28 @@
     ),
     (
         id: "depleted_oxygen", name: "Depleted Oxygen", color: (0.42, 0.47, 0.51), ph: 7.0,
-        treats: Some("An inert spent oxidizer left after Pyrosium converts liquid Oxygen into heat; HPLC can remove it."),
+        treats: Some("Waste left when Pyrosium consumes oxygen."),
         categories: [Utility],
         world_effects: [Aura(status: Choking, radius: 2.5, intensity: 0.8)],
     ),
     (
         id: "sonic_powder", name: "Sonic Powder", color: (0.86, 0.78, 0.26), ph: 7.0,
         controlled: true,
-        treats: Some("A stabilized concussive powder that deafens and disorients nearby people when heated to 374K."),
+        treats: Some("Disorients nearby people when heated."),
         categories: [Pyrotechnics],
         world_effects: [Aura(status: Unsteady, radius: 2.0, intensity: 0.6)],
     ),
     (
         id: "sorium", name: "Sorium", color: (0.55, 0.80, 0.94), ph: 7.0,
         controlled: true,
-        treats: Some("A stabilized reaction agent that throws nearby people away when heated to 474K."),
+        treats: Some("Pushes nearby people away when heated."),
         categories: [Utility, Pyrotechnics],
         world_effects: [Aura(status: Unsteady, radius: 1.5, intensity: 0.6)],
     ),
     (
         id: "liquid_dark_matter", name: "Liquid Dark Matter", color: (0.18, 0.07, 0.29), ph: 7.0,
         controlled: true,
-        treats: Some("A stabilized reaction agent that pulls nearby people inward when heated to 474K."),
+        treats: Some("Pulls nearby people inward when heated."),
         categories: [Utility, Pyrotechnics],
         world_effects: [Glow(radius: 2.5, intensity: 0.5)],
     ),
@@ -1983,7 +1983,7 @@
     ),
     (
         id: "exotic_stabilizer", name: "Exotic Stabilizer", color: (0.58, 0.24, 0.72), ph: 6.5,
-        treats: Some("An expert catalyst that makes TaTP portable through its first reaction window without being consumed."),
+        treats: Some("Stabilizes sensitive explosives without being consumed."),
         categories: [Precursors, Pyrotechnics], intentionally_inert: true,
     ),
     (
@@ -1992,19 +1992,19 @@
         id: "tatp", name: "TaTP", color: (0.94, 0.92, 0.84), ph: 2.0,
         controlled: true,
         explosive: Some((strength: 0.30, modifier: 3.0, activation_temp: (550.0))),
-        treats: Some("An exceptionally sensitive expert explosive stabilized during synthesis and detonated at 550K."),
+        treats: Some("Produces a powerful explosion when heated."),
         categories: [Pyrotechnics],
         effects: [Harm(Burn, 5)],
         world_effects: [Flammable(intensity: 0.6, seconds: 8.0)],
     ),
     (
         id: "emp_residue", name: "EMP Residue", color: (0.33, 0.38, 0.32), ph: 7.0,
-        treats: Some("An inert calibration residue left after an electromagnetic pulse consumes its metal charge."),
+        treats: Some("Residue left after an electromagnetic pulse."),
         categories: [Utility, Pyrotechnics], intentionally_inert: true,
     ),
     (
         id: "tesla_residue", name: "Tesla Residue", color: (0.33, 0.59, 0.70), ph: 7.0,
-        treats: Some("An inert conductive residue left when Teslium releases its electrical charge."),
+        treats: Some("Residue left after Teslium releases its electrical charge."),
         categories: [Utility, Pyrotechnics], intentionally_inert: true,
     ),
     (
@@ -2012,7 +2012,7 @@
         // species. Released CO2 instead performs its defining station job
         // directly: suppressing nearby chemical fires and Burning status.
         id: "carbon_dioxide", name: "Carbon Dioxide", color: (0.69, 0.69, 0.69), ph: 6.1,
-        treats: Some("A hot-synthesized atmospheric utility that extinguishes nearby chemical fires when released but causes choking in the bloodstream."),
+        treats: Some("Extinguishes nearby chemical fires when released."),
         categories: [Utility], metabolism: Some(0.4),
         effects: [Status(kind: Choking, seconds: 3.0, intensity: 0.75)],
         world_effects: [Extinguish(radius: 3.0, seconds: 8.0)],
@@ -2023,7 +2023,7 @@
         // sedating, or taking normal controls from a player.
         id: "pax", name: "Pax", color: (0.67, 0.67, 0.67), ph: 7.0,
         controlled: true,
-        treats: Some("A controlled pacification drug that calms paranoia and temporarily prevents hostile NPC pursuit without sedating the subject."),
+        treats: Some("Calms paranoia and temporarily prevents hostile pursuit."),
         categories: [Utility, Poisons], metabolism: Some(0.1),
         effects: [
             Counter(kind: Paranoid, seconds: 4.0, intensity: 2.0),
@@ -2050,7 +2050,7 @@
         player_only: true,
         dispensable: false,
         tier: 3,
-        treats: Some("Nothing. It sits in food and waits."),
+        treats: Some("Poisons food and drinks."),
         // Poisons, NOT Illicit. `Illicit` means "recreational, and someone
         // comes back for it" — `every_illicit_reagent_can_actually_hook_someone`
         // enforces that, and caught this tag being wrong. Nobody gets hooked on

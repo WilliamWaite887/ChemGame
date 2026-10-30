@@ -294,6 +294,16 @@ pub(super) fn prepare(app: &mut App, case: &str) {
     *world.resource_mut::<ShopView>() = default();
     *world.resource_mut::<SocialView>() = default();
     *world.resource_mut::<Shift>() = default();
+    let db = world.resource::<ChemDb>();
+    let mut knowledge = Knowledge::new(&db.0);
+    if !matches!(
+        case,
+        "mixing-unknown-order" | "mixing-botany-pests" | "mixing-botany-allergy"
+    ) && !case.starts_with("recipe-copy-")
+    {
+        knowledge.unlock_all(&db.0);
+    }
+    world.insert_resource(knowledge);
     world.remove_resource::<Campaign>();
     world.remove_resource::<crate::security_case::SecurityCaseSummary>();
     if world.contains_resource::<crate::local_input::ActionWheelState>() {
@@ -445,6 +455,107 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                 .insert(Transform::from_xyz(-1.5, 0.93, -2.5));
             carried(world, player);
         }
+        "chemmaster-empty"
+        | "mixing-empty"
+        | "mixing-orders"
+        | "mixing-busy"
+        | "mixing-unknown-order"
+        | "mixing-botany-pests"
+        | "mixing-botany-allergy"
+        | "mixing-category-picker" => {
+            let kind = if case == "chemmaster-empty" {
+                MachineKind::ChemMaster5000
+            } else {
+                MachineKind::MixingChamber
+            };
+            let machine = world.spawn((Fixture, Machine::new(kind))).id();
+            world
+                .entity_mut(player)
+                .insert(InteractionMode::UsingMachine(machine));
+            if kind == MachineKind::MixingChamber {
+                world
+                    .entity_mut(machine)
+                    .insert(Buffer(chem_sim::Solution::new(Units::whole(300))));
+            }
+            let db = world.resource::<ChemDb>();
+            let mannitol = db.reagent("mannitol");
+            let recipe = db
+                .reactions
+                .iter()
+                .find(|r| r.products.iter().any(|(id, _)| *id == mannitol))
+                .unwrap()
+                .id;
+            let mut view = world.resource_mut::<BookView>();
+            view.rail_recipe = Some(recipe);
+            view.rail_category = Some(Category::Trauma);
+            view.rail_categories_open = case == "mixing-category-picker";
+            if case.starts_with("mixing-botany-") {
+                view.rail_recipe = None;
+                view.rail_category = None;
+                for (name, remedy) in [
+                    (
+                        "Grower Chen",
+                        crate::orders::Remedy::Treat(crate::orders::Need::Allergy),
+                    ),
+                    ("Agronomist Vale", crate::orders::Remedy::Pesticide),
+                ] {
+                    let accepted = request(world, name, "Botany", 200.0);
+                    let reagent = world.resource::<ChemDb>().reagent(remedy.reference());
+                    let mut order = world.get_mut::<Order>(accepted).unwrap();
+                    order.reagent = reagent;
+                    order.remedy = Some(remedy);
+                    order.amount = Units::whole(10);
+                    if (case == "mixing-botany-pests")
+                        == (remedy == crate::orders::Remedy::Pesticide)
+                    {
+                        world.resource_mut::<BookView>().focused_order = Some(accepted);
+                    }
+                }
+            } else if case == "mixing-unknown-order" {
+                view.rail_recipe = None;
+                view.rail_category = None;
+                let accepted = request(world, "Dr. Vance", "Medical", 200.0);
+                let dermaline = world.resource::<ChemDb>().reagent("dermaline");
+                let mut order = world.get_mut::<Order>(accepted).unwrap();
+                order.reagent = dermaline;
+                order.specific = true;
+                order.remedy = None;
+                world.resource_mut::<BookView>().focused_order = Some(accepted);
+            } else if case == "mixing-orders" || case == "mixing-busy" {
+                let mut first = None;
+                for (index, (name, role)) in [
+                    ("Dr. Vance", "Medical"),
+                    ("Grower Chen", "Botany"),
+                    ("Engineer Okafor", "Engineering"),
+                    ("Warden Bex", "Security"),
+                    ("Cook Mira", "Service"),
+                    ("Miner Sato", "Cargo"),
+                    ("Command Liaison", "Bridge"),
+                ]
+                .into_iter()
+                .take(if case == "mixing-busy" {
+                    ORDER_SLOTS
+                } else {
+                    2
+                })
+                .enumerate()
+                {
+                    let accepted = request(world, name, role, 60.0 + index as f32 * 20.0);
+                    if index == 0 {
+                        first = Some(accepted);
+                        let mut order = world.get_mut::<Order>(accepted).unwrap();
+                        order.reagent = mannitol;
+                        order.remedy = Some(crate::orders::Remedy::Stock(
+                            crate::orders::Need::Concussion,
+                        ));
+                    }
+                }
+                let mut view = world.resource_mut::<BookView>();
+                view.focused_order = first;
+                view.rail_category = None;
+                carried(world, player);
+            }
+        }
         "reaction-chamber" => {
             let chamber = world
                 .spawn((
@@ -481,6 +592,42 @@ pub(super) fn prepare(app: &mut App, case: &str) {
             world.spawn((Fixture, sample, InSlot(chamber)));
             world.resource_mut::<BookView>().rail_recipe = Some(recipe);
             carried(world, player);
+        }
+        case if case.starts_with("recipe-copy-") => {
+            let subject = case
+                .strip_prefix("recipe-copy-")
+                .unwrap()
+                .trim_end_matches("-effects");
+            world
+                .entity_mut(player)
+                .insert(InteractionMode::ReadingBook(None));
+            if subject == "main" {
+                return;
+            }
+            if subject == "ammonia-list" {
+                let mut view = world.resource_mut::<BookView>();
+                view.category = BookSection::Heading(Category::Precursors);
+                view.filter = BookFilter::Ready;
+                return;
+            }
+            let hint = subject.starts_with("hint-");
+            let key = if hint { "bicaridine" } else { subject };
+            let reaction = world.resource::<ChemDb>().reactions.find(key).unwrap().id;
+            world.resource_mut::<BookView>().open_recipe = Some(reaction);
+            world.resource_scope(|world, mut knowledge: Mut<Knowledge>| {
+                if !hint {
+                    knowledge.learn(reaction);
+                } else if subject != "hint-poor" {
+                    knowledge.award_research(6);
+                    let db = world.resource::<ChemDb>();
+                    if matches!(subject, "hint-paid" | "hint-final") {
+                        assert!(knowledge.buy_hint(db, reaction));
+                    }
+                    if subject == "hint-final" {
+                        assert!(knowledge.buy_hint(db, reaction));
+                    }
+                }
+            });
         }
         "recipe-book" | "recipe-book-fertiliser" | "recipe-book-fertiliser-late" => {
             let fertiliser = case.starts_with("recipe-book-fertiliser");
@@ -1107,6 +1254,49 @@ fn render_ui_design_previews() {
             visible_text >= 10,
             "{case}: the production UI has no measured content"
         );
+        if case.starts_with("mixing-") || case == "chemmaster-empty" {
+            let (node, transform) = world
+                .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<MachineReferenceRail>>()
+                .single(world)
+                .unwrap();
+            let rail = Rect::from_center_size(transform.translation, node.size());
+            assert!(
+                rail.min.cmpge(Vec2::ZERO).all() && rail.max.cmple(viewport + Vec2::ONE).all(),
+                "{case}: reference outside viewport: {rail:?}"
+            );
+            let detail = world.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<reference::RecipeDetail>>().iter(world).next().map(|(node, transform)| Rect::from_center_size(transform.translation, node.size()));
+            let orders = world
+                .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<reference::OrderList>>()
+                .iter(world)
+                .next()
+                .map(|(node, transform)| {
+                    Rect::from_center_size(transform.translation, node.size())
+                });
+            if let Some(detail) = detail {
+                assert!(
+                    detail.height() >= 100.0,
+                    "{case}: orders squeezed out the recipe: {detail:?}"
+                );
+                if let Some(orders) = orders {
+                    assert!(
+                        detail.max.y <= orders.min.y + 1.0 && orders.max.y <= rail.max.y,
+                        "{case}: recipe and orders overlap or clip"
+                    );
+                }
+            }
+            let attention = world
+                .query_filtered::<Entity, With<reference::FullBookAttention>>()
+                .iter(world)
+                .count();
+            assert_eq!(
+                attention,
+                usize::from(matches!(
+                    case,
+                    "mixing-unknown-order" | "mixing-botany-pests" | "mixing-botany-allergy"
+                )),
+                "{case}: wrong full-book highlight"
+            );
+        }
         if case.starts_with("medical-intake") {
             for (_, node, transform) in world
                 .query::<(&PanelAction, &ComputedNode, &UiGlobalTransform)>()
@@ -1216,6 +1406,7 @@ fn render_ui_design_previews() {
         }
     }
     let mut shop_tab_anchor: Option<Vec2> = None;
+    let mut bench_category_anchor: Option<Vec2> = None;
     for case in [
         "menus",
         "backpack",
@@ -1235,17 +1426,68 @@ fn render_ui_design_previews() {
         "order-hud",
         "order-hud-busy",
         "delivery-window",
+        "chemmaster-empty",
+        "mixing-empty",
+        "mixing-orders",
+        "mixing-busy",
+        "mixing-unknown-order",
+        "mixing-botany-pests",
+        "mixing-botany-allergy",
+        "mixing-category-picker",
         "reaction-chamber",
         "hotbar",
         "recipe-book",
         "recipe-book-fertiliser",
         "recipe-book-fertiliser-late",
+        "recipe-copy-main",
+        "recipe-copy-ammonia-list",
+        "recipe-copy-ammonia",
+        "recipe-copy-ammonia-effects",
+        "recipe-copy-kelotane-effects",
+        "recipe-copy-bicaridine",
+        "recipe-copy-dexalin",
+        "recipe-copy-phlogiston",
+        "recipe-copy-phlogiston-effects",
+        "recipe-copy-methamphetamine-effects",
+        "recipe-copy-hint-free",
+        "recipe-copy-hint-paid",
+        "recipe-copy-hint-final",
+        "recipe-copy-hint-poor",
     ] {
         prepare(&mut app, case);
         for _ in 0..25 {
             frame(&mut app);
         }
+        if case.starts_with("recipe-copy-") && case.ends_with("-effects") {
+            let world = app.world_mut();
+            for (node, mut position) in world
+                .query::<(&Node, &mut ScrollPosition)>()
+                .iter_mut(world)
+            {
+                if node.overflow.y == OverflowAxis::Scroll {
+                    position.y = 100_000.0;
+                }
+            }
+            for _ in 0..3 {
+                frame(&mut app);
+            }
+        }
         layout(&mut app, case, Vec2::new(1366.0, 768.0));
+        if case.starts_with("mixing-") || case == "chemmaster-empty" {
+            let world = app.world_mut();
+            let position = world
+                .query::<(&PanelAction, &UiGlobalTransform)>()
+                .iter(world)
+                .find(|(action, _)| matches!(action, PanelAction::ToggleRailCategories))
+                .unwrap()
+                .1
+                .translation;
+            let anchor = *bench_category_anchor.get_or_insert(position);
+            assert!(
+                position.distance(anchor) < 0.5,
+                "{case}: reference category picker moved: {position:?} vs {anchor:?}"
+            );
+        }
         if case.ends_with("-board") || case.ends_with("-shop") {
             // Sweeping across the tabs must not mean re-aiming at each one.
             let world = app.world_mut();
@@ -1301,6 +1543,9 @@ fn render_ui_design_previews() {
         "medical-intake-stored",
         "locker-full",
         "delivery-window",
+        "mixing-empty",
+        "mixing-busy",
+        "mixing-unknown-order",
         "reaction-chamber",
         "recipe-book",
         "recipe-book-fertiliser",
@@ -1335,6 +1580,8 @@ fn render_ui_design_previews() {
             "standing-board",
             "locker-full",
             "delivery-window",
+            "mixing-busy",
+            "mixing-unknown-order",
             "reaction-chamber",
             "recipe-book-fertiliser",
             "recipe-book-fertiliser-late",

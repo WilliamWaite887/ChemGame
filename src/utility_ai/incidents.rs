@@ -320,6 +320,9 @@ pub struct DepartmentProblemDirector {
     /// risk says. Written by `supply` from how short of Chemistry supplies the
     /// department is; missing means 1.
     risk_scale: HashMap<JobDomain, f32>,
+    /// Station-wide multiplier the station director sets while the players
+    /// are cruising: `arc::director`'s Comfort.
+    comfort_risk: f32,
 }
 
 impl Default for DepartmentProblemDirector {
@@ -332,6 +335,7 @@ impl Default for DepartmentProblemDirector {
             next_permit: 1,
             outcomes: HashMap::new(),
             risk_scale: HashMap::new(),
+            comfort_risk: 1.0,
         }
     }
 }
@@ -387,6 +391,10 @@ impl DepartmentProblemDirector {
         self.risk_scale.insert(domain, scale.max(0.0));
     }
 
+    pub fn set_comfort_risk(&mut self, scale: f32) {
+        self.comfort_risk = scale.max(0.0);
+    }
+
     /// This session's accident count and suppressions for one department,
     /// suppressions sorted by reason so the log line is stable.
     pub fn outcomes(&self, domain: JobDomain) -> (u32, Vec<(ProblemSuppression, u32)>) {
@@ -437,7 +445,8 @@ impl DepartmentProblemDirector {
             .risk_scale
             .get(&candidate.domain)
             .copied()
-            .unwrap_or(1.0);
+            .unwrap_or(1.0)
+            * self.comfort_risk;
         let risk = Normalized::new((candidate.base_risk.get() * scale).min(1.0))
             .unwrap_or(candidate.base_risk);
         let snapshot = ProblemStabilitySnapshot::capture(risk, stability);
