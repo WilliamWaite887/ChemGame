@@ -6789,9 +6789,10 @@
 "angles" "0 0 0"
 }
 {
-"classname" "decoration_spot"
+"classname" "machine_spot"
 "origin" "88 -80 0"
-"kind" "chem.clean_workbench"
+"kind" "SynthesisBench"
+"id" "bench.main"
 "angles" "0 0 0"
 }
 {

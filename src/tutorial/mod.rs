@@ -128,6 +128,9 @@ enum Goal {
     Puddle,
     Residue,
     Clean,
+    BenchOpened,
+    ControlledBenchBatch,
+    BenchCollection,
 }
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -541,7 +544,12 @@ fn prepare(world: &mut World) {
         .iter(world)
         .map(|(e, m)| (e, m.kind))
         .collect();
-    if machines.len() < 7 {
+    if machines.len() < 7
+        || (runner.lesson == "bench"
+            && !machines
+                .iter()
+                .any(|(_, k)| *k == MachineKind::SynthesisBench))
+    {
         world.insert_resource(runner);
         return;
     }
@@ -612,6 +620,45 @@ fn prepare(world: &mut World) {
         crate::until_we_leave_the_lab(),
     ));
     match runner.lesson.as_str() {
+        "bench" => {
+            let bench = machines
+                .iter()
+                .find(|(_, k)| *k == MachineKind::SynthesisBench)
+                .unwrap()
+                .0;
+            let at = world.get::<Transform>(bench).copied().unwrap_or_default();
+            world
+                .entity_mut(bench)
+                .insert(crate::bench::BenchState::default());
+            for (socket, parts, name) in [
+                (
+                    crate::bench::BenchSocket::FeedA,
+                    vec![("sugar", 10)],
+                    "Sugar feed",
+                ),
+                (
+                    crate::bench::BenchSocket::Reaction,
+                    vec![("saltwater", 20), ("water", 10)],
+                    "Saline base",
+                ),
+                (
+                    crate::bench::BenchSocket::Collection,
+                    vec![],
+                    "Collection beaker",
+                ),
+            ] {
+                let id = fixture(
+                    world,
+                    ContainerKind::LargeBeaker,
+                    at.translation + at.rotation * socket.offset(),
+                    &parts,
+                    Some(name),
+                );
+                world
+                    .entity_mut(id)
+                    .insert(crate::bench::InBench { bench, socket });
+            }
+        }
         "request" => spawn_customer(world, &runner, false),
         "batch" => spawn_customer(world, &runner, true),
         "delivery" => {
@@ -832,6 +879,13 @@ fn observe(world: &mut World) {
         evidence.set(Goal::TwoBeakers);
     }
     match mode {
+        InteractionMode::UsingMachine(e)
+            if world
+                .get::<Machine>(e)
+                .is_some_and(|m| m.kind == MachineKind::SynthesisBench) =>
+        {
+            evidence.set(Goal::BenchOpened);
+        }
         InteractionMode::ReadingBook(_)
             if crate::ui::visible_recipe(world)
                 .is_some_and(|id| db.reactions.get(id).key == "kelotane") =>
@@ -890,6 +944,17 @@ fn observe(world: &mut World) {
     let mut feedback = None;
     for (id, c, held, slot) in &containers {
         let sol = &c.solution;
+        if let Some(socket) = world.get::<crate::bench::InBench>(*id) {
+            let saline = db.reagent("saline_glucose");
+            if sol.volume_of(saline) >= Units::whole(10) && sol.purity_of(saline) >= 0.7 {
+                if socket.socket == crate::bench::BenchSocket::Reaction {
+                    evidence.set(Goal::ControlledBenchBatch);
+                }
+                if socket.socket == crate::bench::BenchSocket::Collection {
+                    evidence.set(Goal::BenchCollection);
+                }
+            }
+        }
         if *held == Some(player)
             && matches!(c.kind, ContainerKind::Beaker | ContainerKind::LargeBeaker)
         {

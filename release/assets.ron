@@ -93,6 +93,8 @@
     // These machine, character and antagonist visuals are loaded by name at runtime. Directory rules
     // above pack them, while this list makes a missing export fail the build.
     required_files: [
+        "data/lab.bench.ron",
+        "3dassets/station_starter_kit/glb/decor_chem_clean_workbench.glb",
         "3dassets/station_starter_kit/glb/machine_medical_intake.glb",
         "3dassets/glb/npc_crew_human_masculine.glb",
         "3dassets/glb/npc_crew_human_feminine.glb",

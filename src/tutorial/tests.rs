@@ -24,7 +24,7 @@ fn training_content_links_and_goals_are_valid() {
     let book = crate::textbook::Textbook::default();
     // Every focus names a machine or training marker the station map authors.
     let map = std::fs::read_to_string("assets/maps/lab.map").expect("station map");
-    assert_eq!(lessons.0.len(), 13);
+    assert_eq!(lessons.0.len(), 14);
     assert_eq!(lessons.0.iter().filter(|l| l.core).count(), 6);
     let mut ids = HashSet::new();
     for l in &lessons.0 {
@@ -1173,4 +1173,67 @@ fn independent_batch_is_made_in_a_beaker() {
         .resource::<Runner>()
         .evidence
         .has(Goal::InaprovalineBatch));
+}
+
+#[test]
+fn optional_bench_lesson_advances_only_from_observed_finished_liquid() {
+    let (mut app, worker, bench, beaker) = app();
+    app.world_mut().get_mut::<Machine>(bench).unwrap().kind = MachineKind::SynthesisBench;
+    app.world_mut()
+        .entity_mut(worker)
+        .insert(InteractionMode::UsingMachine(bench));
+    app.world_mut()
+        .entity_mut(beaker)
+        .remove::<InSlot>()
+        .insert(crate::bench::InBench {
+            bench,
+            socket: crate::bench::BenchSocket::Reaction,
+        });
+    let wip = app
+        .world()
+        .resource::<crate::chem_data::ChemDb>()
+        .reagent("saline_glucose_unfinished");
+    let saline = app
+        .world()
+        .resource::<crate::chem_data::ChemDb>()
+        .reagent("saline_glucose");
+    let _ = app
+        .world_mut()
+        .get_mut::<Container>(beaker)
+        .unwrap()
+        .solution
+        .add(wip, Units::whole(40));
+    app.update();
+    assert!(app
+        .world()
+        .resource::<Runner>()
+        .evidence
+        .has(Goal::BenchOpened));
+    assert!(!app
+        .world()
+        .resource::<Runner>()
+        .evidence
+        .has(Goal::ControlledBenchBatch));
+    {
+        let mut c = app.world_mut().get_mut::<Container>(beaker).unwrap();
+        c.solution.clear();
+        let _ = c.solution.add(saline, Units::whole(40));
+    }
+    app.update();
+    assert!(app
+        .world()
+        .resource::<Runner>()
+        .evidence
+        .has(Goal::ControlledBenchBatch));
+    app.world_mut()
+        .get_mut::<crate::bench::InBench>(beaker)
+        .unwrap()
+        .socket = crate::bench::BenchSocket::Collection;
+    app.update();
+    assert!(app
+        .world()
+        .resource::<Runner>()
+        .evidence
+        .has(Goal::BenchCollection));
+    assert!(!app.world().contains_resource::<crate::saves::SaveSlot>());
 }

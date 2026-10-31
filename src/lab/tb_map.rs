@@ -2535,20 +2535,6 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
             depth: 0.90,
         },
         Placement {
-            kind: "chem.clean_workbench",
-            origin: "88 -80 0",
-            angles: "0 0 0",
-            mount: Mount::Floor,
-            room: Bounds {
-                min_x: -7.5,
-                max_x: 7.5,
-                min_z: -5.5,
-                max_z: 2.0,
-            },
-            width: 2.60,
-            depth: 0.90,
-        },
-        Placement {
             kind: "chem.sample_bench",
             origin: "56 -360 0",
             angles: "0 0 0",
@@ -8179,6 +8165,11 @@ fn common_area_wayfinding_marks_the_crossroads_and_every_department() {
 #[test]
 fn the_map_still_places_every_machine() {
     const EXPECTED: &[(&str, MachineKind, Vec3)] = &[
+        (
+            "bench.main",
+            MachineKind::SynthesisBench,
+            Vec3::new(2.0, 0.0, -2.2),
+        ),
         (
             "chemmaster5000.a",
             MachineKind::ChemMaster5000,

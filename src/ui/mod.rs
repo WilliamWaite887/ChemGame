@@ -9,6 +9,7 @@
 
 use std::collections::{HashSet, VecDeque};
 
+use bevy::ecs::system::EntityCommands;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use chem_sim::{Category, ChemFamily, DamageKind, Kelvin, ReactionId, ReagentId, Units};
@@ -195,6 +196,7 @@ pub(crate) fn machine_accent(kind: MachineKind) -> Color {
         MachineKind::StandingBoard => Color::srgb(0.40, 0.66, 0.98),
         MachineKind::Locker => Color::srgb(0.62, 0.70, 0.80),
         MachineKind::MedicalSupplyIntake => Color::srgb(0.38, 0.80, 0.69),
+        MachineKind::SynthesisBench => Color::srgb(0.3, 0.8, 0.8),
         MachineKind::Mailbox => Color::srgb(0.90, 0.58, 0.38),
     }
 }
@@ -1008,12 +1010,12 @@ fn update_reward_bars(
 }
 
 #[derive(Resource, Default)]
-struct BookView {
+pub(crate) struct BookView {
     tab: BookTab,
     /// The slot a chemist has picked up from, waiting for somewhere to put it.
     /// Click-to-select then click-to-place rather than drag-and-drop: it is
     /// less code, and it works on a controller without a cursor.
-    held_slot: Option<CarrySlot>,
+    pub(crate) held_slot: Option<CarrySlot>,
     category: BookSection,
     /// The accepted order the chemist is working toward, by the crew member
     /// carrying it. Every method that would satisfy it glows. Stale once that
@@ -1288,6 +1290,7 @@ struct PanelSignature {
     /// stale readout this signature exists to prevent.
     board: BoardStage,
     research_points: u32,
+    mastery: crate::knowledge::mastery::Mastery,
     /// The ChemMaster's purity tier. Without it the stock-purity readout and
     /// the recalibrate button would both freeze at whatever they showed when
     /// the panel opened - the upgrade lands in `Knowledge`, which nothing else
@@ -1393,6 +1396,7 @@ impl Default for PanelSignature {
             radio_sequence: None,
             board: BoardStage::Open,
             research_points: u32::MAX,
+            mastery: crate::knowledge::mastery::Mastery::default(),
             dispenser_tier: u32::MAX,
             arcs: Vec::new(),
             temperature: Some(i32::MAX),
@@ -2420,6 +2424,7 @@ fn sync_panel(
         radio_sequence: board.radio.entries.back().map(|entry| entry.sequence),
         board: stage.clone(),
         research_points: knowledge.research_points,
+        mastery: knowledge.mastery.clone(),
         dispenser_tier: knowledge.dispenser_tier(),
         arcs: arcs.clone(),
         // Only tracked while a chamber panel is open, so no other machine pays
@@ -2526,6 +2531,9 @@ fn sync_panel(
         return;
     };
 
+    if machine.kind == MachineKind::SynthesisBench {
+        return;
+    }
     // Only the machines that actually run a recipe. A grinder, an analyzer, a
     // locker, a delivery window and the standing board have nothing to read a
     // formula against.
@@ -2795,6 +2803,7 @@ fn sync_panel(
                                                 board.station.as_deref(),
                                                 catalog.as_deref(),
                                                 knowledge.known_count(),
+                                                &knowledge.mastery,
                                                 &views.shop,
                                                 &views.icons,
                                                 board
@@ -2837,6 +2846,7 @@ fn sync_panel(
                                                 );
                                             locker_body(body, &stored, &store_key);
                                         }
+                                        MachineKind::SynthesisBench => {}
                                         MachineKind::Mailbox => {
                                             mailbox_body(body, &stored, &deliveries);
                                         }
@@ -2896,6 +2906,7 @@ fn standing_board_body(
     station: Option<&StationData>,
     catalog: Option<&ProduceCatalog>,
     recipes_known: usize,
+    mastery: &crate::knowledge::mastery::Mastery,
     shop_view: &ShopView,
     icons: &BookIconAssets,
     security_text: &str,
@@ -2989,6 +3000,7 @@ fn standing_board_body(
                         station,
                         catalog,
                         recipes_known,
+                        mastery,
                     );
                 });
         });
@@ -4242,6 +4254,29 @@ fn chemmaster5000_body(
                         "Select a reagent by swatch and name; it enters the loaded vessel.",
                         |section| {
                             chip_grid(section, BASE_STOCK_CHIP_WIDTH, base_stock_groups(db));
+                            let mut stock: Vec<_> = db
+                                .reagents
+                                .iter()
+                                .filter(|r| knowledge.mastery.is_mastered(&r.key))
+                                .collect();
+                            stock.sort_by(|a, b| a.name.cmp(&b.name));
+                            if !stock.is_empty() {
+                                section.spawn(label("MASTERED INGREDIENTS", 13.0, GOOD_TEXT));
+                                let chips = stock
+                                    .into_iter()
+                                    .map(|r| GridChip {
+                                        label: r.name.clone(),
+                                        swatch: Color::srgb(r.color[0], r.color[1], r.color[2]),
+                                        action: PanelAction::Dispense(r.id),
+                                        selected: false,
+                                    })
+                                    .collect();
+                                chip_grid(
+                                    section,
+                                    BASE_STOCK_CHIP_WIDTH,
+                                    vec![("Automatic stock", chips)],
+                                );
+                            }
                         },
                     );
 
@@ -6789,6 +6824,7 @@ fn reaction_process_icon(reaction: &chem_sim::Reaction) -> BookIcon {
                 BookIcon::DirectMix
             }
         }
+        chem_sim::ReactionProcess::Staged => BookIcon::Agitate,
         chem_sim::ReactionProcess::Agitated { .. } => BookIcon::MixingChamber,
     }
 }
@@ -6812,6 +6848,7 @@ fn reaction_process_label(reaction: &chem_sim::Reaction) -> &'static str {
                 "Direct mixture"
             }
         }
+        chem_sim::ReactionProcess::Staged => "Synthesis bench / lab equipment",
         chem_sim::ReactionProcess::Agitated { .. } => "Mixing Chamber",
     }
 }
@@ -7385,13 +7422,8 @@ fn carried_footer(
         MachineKind::StandingBoard
         | MachineKind::Locker
         | MachineKind::MedicalSupplyIntake
-        | MachineKind::Mailbox => return,
-    };
-    let item_in = |slot: CarrySlot| {
-        carried
-            .iter()
-            .find(|(carried_slot, _)| *carried_slot == slot)
-            .map(|(_, item)| item)
+        | MachineKind::Mailbox
+        | MachineKind::SynthesisBench => return,
     };
     panel.spawn(accent_rule(machine_accent(kind)));
     // No heading or how-to line: the cells explain themselves on hover, and
@@ -7411,24 +7443,35 @@ fn carried_footer(
                     .take(trays)
                     .enumerate()
                 {
-                    let verb = if occupied[index] {
-                        "Swap into"
-                    } else {
-                        "Load into"
-                    };
+                    let verb = if occupied[index] { "Swap" } else { "Load" };
                     let target = if trays == 1 {
                         "machine".to_string()
                     } else {
                         format!("tray {}", ["A", "B", "C"][index])
                     };
                     row.spawn(styled_button(
-                        format!("{verb} {target}"),
+                        format!("{verb} into {target}"),
                         PanelAction::LoadSlot(slot),
                         ButtonTone::Primary,
                     ));
                 }
             });
     }
+    carried_grid(panel, icons, held, carried);
+}
+
+fn carried_grid(
+    panel: &mut ChildSpawnerCommands,
+    icons: &BookIconAssets,
+    held: Option<CarrySlot>,
+    carried: &[(CarrySlot, StoredItem)],
+) {
+    let item_in = |slot: CarrySlot| {
+        carried
+            .iter()
+            .find(|(s, _)| *s == slot)
+            .map(|(_, item)| item)
+    };
     panel
         .spawn(Node {
             width: percent(100),
@@ -7456,9 +7499,177 @@ fn carried_footer(
         });
 }
 
+/// The bench uses the same inventory cells, selection, tooltips and two-click
+/// move/swap path as every enclosed chemistry machine.
+pub(crate) struct BenchInventoryPlugin;
+impl Plugin for BenchInventoryPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(
+            Update,
+            sync_bench_inventory
+                .after(crate::bench::ui::BenchUiUpdate)
+                .run_if(in_state(AppState::Playing)),
+        );
+    }
+}
+
+#[derive(Component, Default)]
+struct BenchInventoryFooter {
+    shown: Option<BenchInventoryReading>,
+}
+#[derive(Clone, PartialEq, Eq)]
+struct BenchInventoryReading {
+    selected: Option<CarrySlot>,
+    active: Hand,
+    cell_width: u16,
+    items: Vec<(CarrySlot, StoredItem)>,
+}
+
+pub(crate) fn bench_inventory_footer() -> impl Bundle {
+    (
+        BenchInventoryFooter::default(),
+        Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(5),
+            ..default()
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_bench_inventory(
+    mut commands: Commands,
+    icons: Option<Res<BookIconAssets>>,
+    book: Res<BookView>,
+    storage: StorageView,
+    containers: SlotContents,
+    mut footers: Query<(
+        Entity,
+        &mut BenchInventoryFooter,
+        Option<&Children>,
+        &ComputedNode,
+    )>,
+    active: Query<&crate::containers::ActiveHand, With<LocalPlayer>>,
+    cells: Query<(Entity, &CarryCell, Option<&Children>, &Interaction)>,
+    parents: Query<&ChildOf>,
+) {
+    if footers.is_empty() {
+        return;
+    }
+    let Some(icons) = icons else { return };
+    let carried = carried_items(&storage, &containers);
+    let available = footers.iter().next().map_or(0.0, |(_, _, _, node)| {
+        node.size().x * node.inverse_scale_factor()
+    });
+    let cell_width = if available > 0.0 {
+        ((available - 46.0) / 6.0).clamp(80.0, 108.0).floor() as u16
+    } else {
+        108
+    };
+    let next = BenchInventoryReading {
+        selected: book.held_slot,
+        active: active.iter().next().map_or(Hand::Right, |h| h.0),
+        cell_width,
+        items: carried,
+    };
+    for (entity, mut footer, children, _) in &mut footers {
+        if footer.shown.as_ref() == Some(&next) {
+            continue;
+        }
+        if let Some(previous) = &footer.shown {
+            let selected = next.selected.or(Some(CarrySlot::Hand(next.active)));
+            for (cell, slot, children, interaction) in &cells {
+                let mut ancestor = cell;
+                let mut belongs = false;
+                for _ in 0..8 {
+                    let Ok(parent) = parents.get(ancestor) else {
+                        break;
+                    };
+                    ancestor = parent.parent();
+                    if ancestor == entity {
+                        belongs = true;
+                        break;
+                    }
+                }
+                if !belongs {
+                    continue;
+                }
+                let item = next
+                    .items
+                    .iter()
+                    .find(|(s, _)| *s == slot.0)
+                    .map(|(_, i)| i);
+                let old = previous
+                    .items
+                    .iter()
+                    .find(|(s, _)| *s == slot.0)
+                    .map(|(_, i)| i);
+                if item != old || previous.cell_width != next.cell_width {
+                    // Only non-interactive icon/name children are replaced.
+                    // The focused slot, its hover state and navigation survive.
+                    if let Some(children) = children {
+                        for child in children {
+                            commands.entity(*child).despawn();
+                        }
+                    }
+                    paint_carry_cell(
+                        &mut commands.entity(cell),
+                        &icons,
+                        slot.0,
+                        item,
+                        selected,
+                        next.cell_width as f32,
+                    );
+                } else {
+                    carry_cell_tone(
+                        &mut commands.entity(cell),
+                        item.is_some(),
+                        selected == Some(slot.0),
+                        *interaction,
+                    );
+                }
+            }
+        } else {
+            // The initial grid is built once. Its six button entities remain
+            // alive until the bench closes, even as items change or move.
+            if let Some(children) = children {
+                for child in children {
+                    commands.entity(*child).despawn();
+                }
+            }
+            commands.entity(entity).with_children(|panel| {
+                panel.spawn(accent_rule(machine_accent(MachineKind::SynthesisBench)));
+                carried_grid(
+                    panel,
+                    &icons,
+                    next.selected.or(Some(CarrySlot::Hand(next.active))),
+                    &next.items,
+                );
+            });
+        }
+        footer.shown = Some(next.clone());
+    }
+}
+
 /// One slot of the backpack screen.
 fn carry_slot_cell(
     grid: &mut ChildSpawnerCommands,
+    icons: &BookIconAssets,
+    slot: CarrySlot,
+    item: Option<&StoredItem>,
+    held: Option<CarrySlot>,
+    width: f32,
+) {
+    let mut entity = grid.spawn((CarryCell(slot), Button));
+    paint_carry_cell(&mut entity, icons, slot, item, held, width);
+}
+
+#[derive(Component)]
+struct CarryCell(CarrySlot);
+
+fn paint_carry_cell(
+    entity: &mut EntityCommands,
     icons: &BookIconAssets,
     slot: CarrySlot,
     item: Option<&StoredItem>,
@@ -7475,7 +7686,7 @@ fn carry_slot_cell(
     let contents = item
         .filter(|item| !item.detail.is_empty())
         .map(|item| format!("{}: {}", item.name, item.detail));
-    let mut entity = grid.spawn(icon_control(
+    entity.insert(icon_control(
         PanelAction::CarrySlotClicked(slot, item.is_some()),
         name.clone(),
         contents.clone().unwrap_or_default(),
@@ -7510,26 +7721,12 @@ fn carry_slot_cell(
     // Filled slots stand forward on the ordinary button face; empty ones sink
     // to the darker utility face, so the row reads as "what I have" at a glance
     // instead of six identical grey boxes.
-    let selected = held == Some(slot);
-    let tone = if item.is_some() {
-        ButtonTone::Choice
-    } else {
-        ButtonTone::Utility
-    };
-    let (face, edge) = button_colors(tone, Interaction::None, selected);
-    entity.insert((tone, BackgroundColor(face), BorderColor::all(edge)));
-    if selected {
-        entity.insert((
-            Selected,
-            BoxShadow(vec![ShadowStyle {
-                color: BUTTON_ACTIVE_BORDER.with_alpha(0.35),
-                x_offset: px(0),
-                y_offset: px(0),
-                spread_radius: px(0),
-                blur_radius: px(12),
-            }]),
-        ));
-    }
+    carry_cell_tone(
+        entity,
+        item.is_some(),
+        held == Some(slot),
+        Interaction::None,
+    );
     let caption = match slot {
         CarrySlot::Hand(_) => HAND_ACCENT.mix(&TEXT_DIM, 0.35),
         CarrySlot::Pack(_) => TEXT_DIM,
@@ -7584,6 +7781,35 @@ fn carry_slot_cell(
             },
         ));
     });
+}
+
+fn carry_cell_tone(
+    entity: &mut EntityCommands,
+    occupied: bool,
+    selected: bool,
+    interaction: Interaction,
+) {
+    let tone = if occupied {
+        ButtonTone::Choice
+    } else {
+        ButtonTone::Utility
+    };
+    let (face, edge) = button_colors(tone, interaction, selected);
+    entity.insert((tone, BackgroundColor(face), BorderColor::all(edge)));
+    if selected {
+        entity.insert((
+            Selected,
+            BoxShadow(vec![ShadowStyle {
+                color: BUTTON_ACTIVE_BORDER.with_alpha(0.35),
+                x_offset: px(0),
+                y_offset: px(0),
+                spread_radius: px(0),
+                blur_radius: px(12),
+            }]),
+        ));
+    } else {
+        entity.remove::<(Selected, BoxShadow)>();
+    }
 }
 
 /// The browse screen: category navigation stays fixed at the left while the
@@ -8071,6 +8297,9 @@ fn book_entry(
 }
 
 fn temperature_value(reaction: &chem_sim::Reaction) -> String {
+    if matches!(reaction.process, chem_sim::ReactionProcess::Staged) {
+        return "See each process stage".to_string();
+    }
     match (reaction.min_temp, reaction.max_temp) {
         (Some(min), Some(max)) => format!("{min}–{max}"),
         (Some(min), None) => format!("≥{min}"),
@@ -8121,6 +8350,7 @@ fn recipe_complexity_line(reaction: &chem_sim::Reaction) -> String {
                 "direct mixture".to_string()
             }
         }
+        chem_sim::ReactionProcess::Staged => "staged synthesis".to_string(),
         chem_sim::ReactionProcess::Agitated { .. } => "staged mixing".to_string(),
     });
     if !reaction.catalysts.is_empty() {
@@ -8310,10 +8540,11 @@ fn process_dashboard(
                 facts,
                 icons,
                 match reaction.process {
-                    chem_sim::ReactionProcess::Agitated { .. } => BookIcon::Agitate,
+                    chem_sim::ReactionProcess::Staged | chem_sim::ReactionProcess::Agitated { .. } => BookIcon::Agitate,
                     chem_sim::ReactionProcess::Ambient => BookIcon::DirectMix,
                 },
                 match reaction.process {
+                    chem_sim::ReactionProcess::Staged => "feed / condition / finish",
                     chem_sim::ReactionProcess::Agitated { .. } => "staged agitation",
                     chem_sim::ReactionProcess::Ambient => "combine",
                 },
@@ -8376,6 +8607,9 @@ fn process_dashboard(
             }
         });
 
+        if matches!(reaction.process, chem_sim::ReactionProcess::Staged) {
+            process.spawn(label(preparation_line(db, reaction), 13.0, TEXT_SECONDARY));
+        }
         if let chem_sim::ReactionProcess::Agitated { side_a, side_b } = &reaction.process {
             process.spawn(label("PREPARE SEPARATELY", 12.0, TEXT_DIM));
             process.spawn(wrap_row()).with_children(|sides| {
@@ -8394,6 +8628,7 @@ fn process_dashboard(
 
 fn processing_value(reaction: &chem_sim::Reaction) -> String {
     match (&reaction.process, reaction.rate) {
+        (chem_sim::ReactionProcess::Staged, _) => "Feed, condition, then finish".to_string(),
         (chem_sim::ReactionProcess::Agitated { .. }, Some(rate)) => {
             format!("4–8s  /  {rate}u·s⁻¹")
         }
@@ -9106,6 +9341,12 @@ fn recipe_detail(
         if known {
             formula_strip(entry, db, reaction, icons);
             process_dashboard(entry, db, reaction, icons);
+            if let Some((product,_)) = reaction.products.first() {
+                if crate::knowledge::mastery::candidate(db,*product) {
+                    let key=&db.reagents.get(*product).key;
+                    entry.spawn(label(if knowledge.mastery.is_mastered(key) {"Mastered — available at the ChemMaster 5000".to_string()}else{format!("Ingredient mastery: {}/3 successful downstream batches",knowledge.mastery.progress(key))},13.0,GOOD_TEXT));
+                }
+            }
             if let Some(overdose) = product.and_then(|p| p.overdose) {
                 entry.spawn(wrap_row()).with_children(|warning| {
                     fact_chip(
@@ -9295,6 +9536,18 @@ fn preparation_line(db: &ChemDb, reaction: &chem_sim::Reaction) -> String {
             .join(" + ")
     };
     match &reaction.process {
+        chem_sim::ReactionProcess::Staged => db.reactions.stages(reaction.id).map(|stage| {
+            let meta = stage.stage.as_ref().unwrap();
+            let mut line = format!("{}. {}: {}", meta.ordinal + 1, meta.title, ingredients(&stage.reactants));
+            if let Some(t) = stage.min_temp { line.push_str(&format!("; at least {t}")); }
+            if let Some(t) = stage.max_temp { line.push_str(&format!("; no more than {t}")); }
+            if let Some(ph) = stage.min_ph { line.push_str(&format!("; pH {ph:.1}–{:.1}", stage.max_ph.unwrap_or(14.0))); }
+            if let Some(q) = stage.min_purity { line.push_str(&format!("; input purity ≥{:.0}%", q * 100.0)); }
+            if let Some(g) = &meta.feed_guard { line.push_str(&format!("; feed {} slowly (free feed ≤{:.0}% of liquid)", db.reagents.get(g.reagent).name, g.maximum_fraction*100.0)); }
+            if let Some(rate)=stage.rate { let yield_u:f32=stage.products.iter().map(|(_,u)|u.as_f32()).sum(); line.push_str(&format!("; {:.2}u/s",rate.as_f32()*yield_u)); }
+            if meta.warm_tradeoff { line.push_str("; warmer matures faster and loses more yield"); }
+            line
+        }).chain(db.reactions.faults(reaction.id).map(|fault| format!("{}: {}",fault.min_temp.map_or("Process failure".to_string(),|t|format!("Above {t}")),if matches!(fault.overheat,chem_sim::Overheat::Detonate{..}){"batch detonates"}else{"material becomes inactive"}))).collect::<Vec<_>>().join("\n"),
         chem_sim::ReactionProcess::Ambient => {
             if reaction.min_temp.is_some() || reaction.max_temp.is_some() {
                 "Workstation: Reaction Chamber; ordinary container mixing is allowed once the temperature is valid."
@@ -9599,7 +9852,7 @@ type BannerText<'w, 's> = Single<
 /// The queue shows a live countdown, so rebuilding it on change would mean
 /// rebuilding every frame. Writing into pre-spawned rows keeps it to a couple
 /// of string comparisons instead.
-fn spawn_order_queue(mut commands: Commands, icons: Res<BookIconAssets>) {
+pub(crate) fn spawn_order_queue(mut commands: Commands, icons: Res<BookIconAssets>) {
     commands
         .spawn((
             Node {
@@ -12713,23 +12966,38 @@ pub(crate) fn styled_button<A: Component>(
     action: A,
     tone: ButtonTone,
 ) -> impl Bundle {
+    styled_button_with_node(text, action, tone, machine_button_node())
+}
+
+pub(crate) fn machine_button_node() -> Node {
+    Node {
+        padding: UiRect::axes(px(11), px(6)),
+        margin: UiRect::all(px(3)),
+        justify_content: JustifyContent::Center,
+        align_items: AlignItems::Center,
+        border: UiRect {
+            left: px(1),
+            right: px(1),
+            top: px(1),
+            bottom: px(2),
+        },
+        border_radius: BorderRadius::all(px(4)),
+        ..default()
+    }
+}
+
+/// Lets a spatial instrument panel tighten spacing without replacing the
+/// shared font, feedback, accessible button role or semantic colours.
+pub(crate) fn styled_button_with_node<A: Component>(
+    text: impl Into<String>,
+    action: A,
+    tone: ButtonTone,
+    node: Node,
+) -> impl Bundle {
     let (background, border) = button_colors(tone, Interaction::None, false);
     (
         Button,
-        Node {
-            padding: UiRect::axes(px(11), px(6)),
-            margin: UiRect::all(px(3)),
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-            border: UiRect {
-                left: px(1),
-                right: px(1),
-                top: px(1),
-                bottom: px(2),
-            },
-            border_radius: BorderRadius::all(px(4)),
-            ..default()
-        },
+        node,
         BackgroundColor(background),
         BorderColor::all(border),
         tone,
@@ -12748,7 +13016,7 @@ pub(crate) fn styled_button<A: Component>(
 /// than left bare, because a near-black reagent's true colour (carbon's is
 /// barely lighter than the panel background) would otherwise vanish into
 /// whatever it sits on instead of reading as a discrete swatch.
-fn swatch_chip(color: Color) -> impl Bundle {
+pub(crate) fn swatch_chip(color: Color) -> impl Bundle {
     (
         Node {
             width: px(12),
@@ -12886,7 +13154,7 @@ pub(crate) type ChangedButtons<'w, 's> = Query<
         Option<&'static ButtonTone>,
     ),
     (
-        Changed<Interaction>,
+        Or<(Changed<Interaction>, Changed<ButtonTone>)>,
         With<Button>,
         Without<PreserveButtonBackground>,
     ),
@@ -13405,6 +13673,47 @@ fn handle_panel_clicks(
             | PanelAction::Underworld(_)
             | PanelAction::Close => {}
         }
+    }
+}
+
+fn draw_bench_shop(
+    panel: &mut ChildSpawnerCommands,
+    mastery: &crate::knowledge::mastery::Mastery,
+    shift: &Shift,
+    station: Option<&StationData>,
+) {
+    let Some(station) = station else { return };
+    panel.spawn(label("SYNTHESIS BENCH MODULES", 14.0, TEXT));
+    for module in crate::bench::BenchModuleKind::ALL {
+        let owned = mastery.purchased_modules.contains(&module.index());
+        let available = mastery.module_available(module);
+        let requirement = match module {
+            crate::bench::BenchModuleKind::HeatPlate => {
+                "Two 10u Saline-Glucose or Stabilizing Agent batches at 70% purity"
+            }
+            crate::bench::BenchModuleKind::DosingPump => "Master one manufactured ingredient",
+            crate::bench::BenchModuleKind::CoolingCoil => "Two heated staged batches at 70% purity",
+            crate::bench::BenchModuleKind::DualFeed => {
+                "Master three ingredients and complete two staged methods"
+            }
+        };
+        let kind = NpcRequisitionKind::LindqvistBench(module);
+        let price = kind.price(shift, station, None).unwrap_or(0);
+        panel.spawn(styled_button(
+            if owned {
+                format!("{} · owned", module.label())
+            } else if available {
+                format!("{} · {price} cr", module.label())
+            } else {
+                format!("{} · {requirement}", module.label())
+            },
+            PanelAction::NpcPack(kind),
+            if owned || !available || price > shift.credits {
+                ButtonTone::Disabled
+            } else {
+                ButtonTone::Choice
+            },
+        ));
     }
 }
 
@@ -15113,6 +15422,90 @@ mod tests {
                     Some(CarrySlot::Pack(1)),
                 ),
             "picking a slot up has to repaint it as selected"
+        );
+    }
+
+    #[test]
+    fn bench_inventory_keeps_focused_cells_when_selection_contents_and_items_move() {
+        let mut app = App::new();
+        let db = ChemDb(
+            chem_sim::ChemData::from_ron(
+                include_str!("../../assets/data/chem.reagents.ron"),
+                include_str!("../../assets/data/chem.reactions.ron"),
+            )
+            .unwrap(),
+        );
+        let water = db.reagent("water");
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            ImagePlugin::default(),
+        ))
+        .insert_resource(db)
+        .init_resource::<BookView>()
+        .init_resource::<BookIconAssets>()
+        .init_resource::<bevy::input_focus::InputFocus>()
+        .add_systems(Update, sync_bench_inventory);
+        let actor = app
+            .world_mut()
+            .spawn((LocalPlayer, crate::containers::ActiveHand(Hand::Right)))
+            .id();
+        let item = app
+            .world_mut()
+            .spawn((
+                Container::new(crate::containers::ContainerKind::LargeBeaker),
+                InventorySlot {
+                    owner: actor,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+                crate::containers::LoadedBy(vec![actor]),
+            ))
+            .id();
+        app.world_mut().spawn(bench_inventory_footer());
+        app.update();
+        let cells: Vec<_> = app
+            .world_mut()
+            .query::<(Entity, &CarryCell)>()
+            .iter(app.world())
+            .map(|(e, s)| (e, s.0))
+            .collect();
+        assert_eq!(cells.len(), 6);
+        let pack = cells
+            .iter()
+            .find(|(_, s)| *s == CarrySlot::Pack(0))
+            .unwrap()
+            .0;
+        app.world_mut()
+            .resource_mut::<bevy::input_focus::InputFocus>()
+            .set(pack, bevy::input_focus::FocusCause::Navigated);
+        app.world_mut().resource_mut::<BookView>().held_slot = Some(CarrySlot::Hand(Hand::Right));
+        app.update();
+        let _ = app
+            .world_mut()
+            .get_mut::<Container>(item)
+            .unwrap()
+            .solution
+            .add(water, Units::whole(10));
+        app.update();
+        app.world_mut().get_mut::<InventorySlot>(item).unwrap().slot = CarrySlot::Pack(0);
+        app.world_mut().resource_mut::<BookView>().held_slot = None;
+        app.update();
+        for (entity, slot) in cells {
+            assert_eq!(app.world().get::<CarryCell>(entity).unwrap().0, slot);
+        }
+        assert_eq!(
+            app.world()
+                .resource::<bevy::input_focus::InputFocus>()
+                .get(),
+            Some(pack)
+        );
+        assert!(matches!(
+            app.world().get::<PanelAction>(pack),
+            Some(PanelAction::CarrySlotClicked(CarrySlot::Pack(0), true))
+        ));
+        assert!(
+            app.world().get::<TooltipSource>(pack).is_some(),
+            "known moved contents retain their tooltip"
         );
     }
 

@@ -27,11 +27,13 @@
 pub mod body;
 pub mod effect;
 pub mod material;
+pub mod process;
 pub mod reaction;
 pub mod reagent;
 pub mod resolver;
 pub mod solution;
 pub mod thermal;
+pub mod transfer;
 pub mod units;
 
 use std::collections::{HashMap, HashSet};
@@ -45,6 +47,7 @@ pub use effect::{Damage, DamageKind, ReagentEffect, Route, StatusKind, WorldEffe
 pub use material::{
     MaterialEvent, MaterialFamily, MaterialProperties, MaterialReaction, ReactionEnvironment,
 };
+pub use process::{ProcessStageDef, ProductionEvent, StageEvent, StageRole};
 pub use reaction::{
     ChemDataError, PulseKind, Reaction, ReactionActivation, ReactionDef, ReactionEffect,
     ReactionId, ReactionProcess, ReactionProcessDef, ReactionSet,
@@ -60,6 +63,7 @@ pub use resolver::{
 };
 pub use solution::{Solution, ACID_PH, BASE_PH};
 pub use thermal::{approach, boil_off, Overheat};
+pub use transfer::MeteredFlow;
 pub use units::{Kelvin, Units};
 
 /// Every reagent and reaction in the game, loaded from data.

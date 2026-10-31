@@ -203,6 +203,8 @@ mod tests {
             .unwrap()
             .id;
         app.world_mut().write_message(ReactionsFired {
+            chime: true,
+            manufacture: Vec::new(),
             source: None,
             container: stock,
             reactions: vec![reaction],
@@ -212,6 +214,8 @@ mod tests {
         app.update();
         assert!(app.world().resource::<PreparedBatches>().0.is_empty());
         app.world_mut().write_message(ReactionsFired {
+            chime: true,
+            manufacture: Vec::new(),
             source: None,
             container: fresh,
             reactions: vec![reaction],

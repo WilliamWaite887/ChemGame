@@ -451,4 +451,33 @@
     hints: ("You can also use {pause}, open Training help, and choose Clear spills.", "Check that the floor is clear. To also restore health and supplies, use Restart exercise.", "If you are still stuck, Pause > Training help > Restart exercise restores this lesson and its supplies."),
 )],
 )
+,
+(
+    id: "bench",
+    title: "Visible synthesis and measured feeding",
+    recap: "Control the liquid feed, watch the reaction, and collect the finished batch. The bench is useful before any modules are installed.",
+    core: false,
+    stages: [(
+        goal: BenchOpened,
+        objective: "Open the Synthesis bench.",
+        next_action: "Approach the Synthesis bench and press {interact}. The sugar feed and collection beaker are loaded; the fixed reaction vessel holds the saline base.",
+        explanation: "The focused view keeps the actual apparatus visible. Other chemists can see the vessels and flowing liquid, and can operate different controls alongside you.",
+        marker: "Synthesis bench · {interact}", focus: "bench.main", article: "bench",
+        hints: ("Follow the marker to the former clean workbench in Chemistry.", "Use {interact} on the table to open its instruments.", "Restart exercise restores the prepared beakers."),
+    ), (
+        goal: ControlledBenchBatch,
+        objective: "Make Saline-Glucose by feeding Sugar gradually.",
+        next_action: "Open Feed A at 2u/s. Watch the liquid move into the reaction vessel. The 10u Sugar feed stops when empty; wait for the reaction to finish.",
+        explanation: "The supplied base contains 20u Saltwater and 10u Water. Feeding its 10u Sugar gradually preserves quality. Dumping the feed all at once makes some off-spec product.",
+        marker: "Feed A → reaction", focus: "bench.main", article: "bench",
+        hints: ("Use Feed A · open / close. Keep the rate at 2u/s.", "Watch Feed A empty and the reaction vessel reach 40u. The liquid and instruments show the real batch.", "Restart exercise restores the supplied quantities if a beaker was emptied or removed."),
+    ), (
+        goal: BenchCollection,
+        objective: "Collect 10u of the finished batch.",
+        next_action: "Set the collection amount to 10u and press Collect. Watch it travel into the collection beaker.",
+        explanation: "Collection transfers the actual mixture. Collecting an unfinished batch moves its unfinished material too; it does not complete the chemistry.",
+        marker: "Reaction → collection", focus: "bench.main", article: "bench",
+        hints: ("The collection amount starts at 10u.", "Press Collect / stop and allow the measured transfer to finish.", "The Collection readout must contain at least 10u of finished Saline-Glucose."),
+    )],
+)
 ]

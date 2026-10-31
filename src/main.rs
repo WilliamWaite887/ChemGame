@@ -9,6 +9,7 @@ mod arc;
 #[cfg(feature = "packed-assets")]
 mod asset_pack_format;
 mod audio;
+mod bench;
 mod bent_guard;
 mod blob;
 mod body;
@@ -174,7 +175,7 @@ fn main() {
         lab::LabPlugin,
         // After the lab: it rebuilds off `WalkableAreas`, which the lab owns.
         nav::NavPlugin,
-        machines::MachinePlugin,
+        (machines::MachinePlugin, bench::BenchPlugin),
         (
             containers::ContainerPlugin,
             inspection::InspectionPlugin,

@@ -573,6 +573,7 @@ fn container_context(
 #[derive(SystemParam)]
 struct ReactionSolutions<'w, 's> {
     containers: Query<'w, 's, &'static mut Container>,
+    bench_slots: Query<'w, 's, &'static crate::bench::InBench>,
     buffers: Query<'w, 's, &'static mut crate::machines::Buffer>,
     puddles: Query<'w, 's, (Entity, &'static mut crate::chem_world::ChemicalPuddle)>,
     solids: Query<'w, 's, (&'static Transform, &'static crate::lab::Solid)>,
@@ -827,8 +828,10 @@ fn spawn_hazards(
                         &solutions.solids,
                     );
                 }
-                if let Ok(mut entity) = commands.get_entity(report.container) {
-                    entity.despawn();
+                if !crate::bench::fixed_reaction(solutions.bench_slots.get(report.container).ok()) {
+                    if let Ok(mut entity) = commands.get_entity(report.container) {
+                        entity.despawn();
+                    }
                 }
             }
 
@@ -1452,6 +1455,8 @@ mod tests {
             ))
             .id();
         app.world_mut().write_message(ReactionsFired {
+            chime: true,
+            manufacture: Vec::new(),
             source: Some(ReactionOrigin {
                 kind: ReactionSource::Puddle,
                 position: Vec3::ZERO,
@@ -1525,6 +1530,8 @@ mod tests {
 
     fn report(app: &mut App, container: Entity, effects: Vec<ReactionEffect>) {
         app.world_mut().write_message(ReactionsFired {
+            chime: true,
+            manufacture: Vec::new(),
             source: None,
             reactions: Vec::new(),
             container,
@@ -1532,6 +1539,27 @@ mod tests {
             distinct_reagents: 0,
         });
         app.update();
+    }
+
+    #[test]
+    fn an_open_bench_blast_empties_the_fixed_vessel_without_removing_it() {
+        let mut app = test_app();
+        let bench = app.world_mut().spawn_empty().id();
+        let fixed = beaker_at(&mut app, Vec3::ZERO, &[("water", 10)]);
+        app.world_mut()
+            .entity_mut(fixed)
+            .insert(crate::bench::InBench {
+                bench,
+                socket: crate::bench::BenchSocket::Reaction,
+            });
+        report(&mut app, fixed, vec![ReactionEffect::Explosion(2.0)]);
+        assert!(app
+            .world()
+            .get::<Container>(fixed)
+            .unwrap()
+            .solution
+            .is_empty());
+        assert!(app.world().get::<crate::bench::InBench>(fixed).is_some());
     }
 
     fn clouds(app: &mut App) -> usize {

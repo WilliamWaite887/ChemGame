@@ -350,11 +350,12 @@
         reactants: [("iron", 1), ("oxygen", 1), ("hydrogen", 1)],
         products: [("stabilizing_agent", 3)],
         priority: 10,
-        hints: [
-            "Equal parts of three base reagents; not a medicine.",
-            "Uses a helpful metal.",
-            "Equal parts iron, oxygen and hydrogen.",
-        ],
+        hints: ["A gradual feed combines three base reagents into a useful stabilizer.", "Prepare a metal and oxygen together, then add the light gas slowly.", "Equal Iron, Oxygen and Hydrogen; feed Hydrogen with no more than 20% free Hydrogen in the liquid. Excess feed becomes spent medium."],
+
+        process: Staged(stages: [
+            (title: "Controlled formation", role: Formation, reaction: (id: "stabilizing_agent.formation.controlled_formation", reactants: [("iron", 1.0), ("oxygen", 1.0), ("hydrogen", 1.0)], products: [("stabilizing_agent_unfinished", 3.0)], rate: Some(1.0), priority: 10, hints: []), feed_guard: Some((reagent: "hydrogen", maximum_fraction: 0.2, waste: Some("spent_medium")))),
+            (title: "Finish", role: Finish, reaction: (id: "stabilizing_agent.finish.finish", reactants: [("stabilizing_agent_unfinished", 3.0)], products: [("stabilizing_agent", 3.0)], rate: Some(26.666666666666668), priority: 10, hints: []))
+        ]),
     ),
     (
         id: "oil",
@@ -418,18 +419,16 @@
         id: "saline_glucose",
         reactants: [("saltwater", 2), ("water", 1), ("sugar", 1)],
         products: [("saline_glucose", 4)],
-        process: Agitated(
-            side_a: [("saltwater", 2), ("water", 1)],
-            side_b: [("sugar", 1)],
-        ),
+
         // The ordered 40–50u range takes 5–6.25 seconds.
         rate: Some(2),
         priority: 20,
-        hints: [
-            "One compound and two base reagents; use twice as much compound.",
-            "Combine salt water and sugar water.",
-            "Two parts saltwater to one each of water and sugar.",
-        ],
+        hints: ["Combine saline and sugar water with a controlled feed.", "Prepare the saltwater and water first, then introduce sugar gradually.", "Two Saltwater and one Water; feed one Sugar with free Sugar no more than 15% of the liquid. Finish at room temperature."],
+
+        process: Staged(stages: [
+            (title: "Controlled formation", role: Formation, reaction: (id: "saline_glucose.formation.controlled_formation", reactants: [("saltwater", 2.0), ("water", 1.0), ("sugar", 1.0)], products: [("saline_glucose_unfinished", 4.0)], rate: Some(2.0), priority: 20, hints: []), feed_guard: Some((reagent: "sugar", maximum_fraction: 0.15))),
+            (title: "Finish", role: Finish, reaction: (id: "saline_glucose.finish.finish", reactants: [("saline_glucose_unfinished", 4.0)], products: [("saline_glucose", 4.0)], rate: Some(20.0), priority: 20, hints: []))
+        ]),
     ),
 
     // ---- Pyrotechnics -----------------------------------------------------
@@ -730,10 +729,19 @@
     (
         id: "rdx", reactants: [("phenol", 2), ("acetone_oxide", 1), ("nitric_acid", 1)], catalysts: [("stabilizing_agent", 1)], products: [("rdx", 1)],
         min_temp: Some((404.0)), min_ph: Some(0.0), optimal_ph: Some(2.0), max_ph: Some(5.0), min_purity: Some(0.7), priority: 34,
-        hints: ["Needs heat, a stabilizer, and ingredients from two advanced recipe chains.", "Two phenol, one acetone oxide, and one nitric acid over stabilizer above 404K."],
+        hints: ["Heat and a stabilizer support a measured acid feed, followed by conditioning and cooling.", "Two Phenol, one Acetone Oxide and one Nitric Acid over 1u Stabilizing Agent: feed acid at 404–440K, pH 0–5 and at least 70% input purity (free acid at most 12%); condition at 315–330K and finish at 300K or below. Unfinished material detonates above 474K."],
+
+        process: Staged(stages: [
+            (title: "Controlled formation", role: Formation, reaction: (id: "rdx.formation.controlled_formation", competition_group: Some("rdx_route"), reactants: [("phenol", 2.0), ("acetone_oxide", 1.0), ("nitric_acid", 1.0)], products: [("rdx_unfinished", 1.0)], rate: Some(1.0), priority: 34, catalysts: [("stabilizing_agent", 1.0)], min_ph: Some(0.0), optimal_ph: Some(2.0), max_ph: Some(5.0), min_purity: Some(0.699999988079071), min_temp: Some((404.0)), max_temp: Some((440.0)), effects: [Heat(2.0)], hints: []), feed_guard: Some((reagent: "nitric_acid", maximum_fraction: 0.12, waste: Some("spent_medium")))),
+            (title: "Condition the batch", role: Maturation, reaction: (id: "rdx.maturation.condition_the_batch", reactants: [("rdx_unfinished", 1.0)], products: [("rdx_conditioned", 1.0)], rate: Some(1.0), priority: 34, min_temp: Some((315.0)), max_temp: Some((330.0)), hints: [])),
+            (title: "Cool to finish", role: Finish, reaction: (id: "rdx.finish.cool_to_finish", reactants: [("rdx_conditioned", 1.0)], products: [("rdx", 1.0)], rate: Some(80.0), priority: 34, max_temp: Some((300.0)), hints: []))
+        ], faults: [
+            (id: "rdx_unfinished overheated", reactants: [("rdx_unfinished", 1)], products: [("spent_medium", 1)], min_temp: Some((474.01)), overheat_temp: Some((474.0)), overheat: Detonate(power: 5.0), priority: 150),
+            (id: "rdx_conditioned overheated", reactants: [("rdx_conditioned", 1)], products: [("spent_medium", 1)], min_temp: Some((474.01)), overheat_temp: Some((474.0)), overheat: Detonate(power: 5.0), priority: 150)
+        ]),
     ),
     (
-        id: "unstable_rdx", reactants: [("phenol", 2), ("acetone_oxide", 1), ("nitric_acid", 1)], products: [("ash", 1)],
+        id: "unstable_rdx", competition_group: Some("rdx_route"), reactants: [("phenol", 2), ("acetone_oxide", 1), ("nitric_acid", 1)], products: [("ash", 1)],
         min_temp: Some((404.0)), effects: [ExplosionProfile(strength: 0.25, modifier: 4.0)], priority: 33,
         hints: ["This is the consequence of heating the RDX chain without stabilizer."],
     ),
@@ -773,7 +781,16 @@
         min_temp: Some((255.0)), min_ph: Some(5.0), optimal_ph: Some(7.0), max_ph: Some(9.0),
         min_purity: Some(0.80), overheat_temp: Some((450.0)), overheat: Detonate(power: 3.0),
         effects: [Heat(0.5)], priority: 36,
-        hints: ["A purified nitrate ingredient needs a stabilizing catalyst; overheating causes an explosion.", "Pentaerythritol, nitric acid, and acetone over Stabilizing Agent at pH 5 to 9; stay below 450K."],
+        hints: ["A controlled acid feed forms a hot intermediate that needs conditioning and cooling.", "Equal Pentaerythritol, Nitric Acid and Acetone over 1u Stabilizing Agent: feed Nitric Acid at 330–440K, pH 5–9 and at least 80% purity (free acid at most 12%); condition at 315–330K, finish at 300K or below. The unfinished batch detonates above 450K."],
+
+        process: Staged(stages: [
+            (title: "Controlled formation", role: Formation, reaction: (id: "penthrite.formation.controlled_formation", reactants: [("pentaerythritol", 1.0), ("nitric_acid", 1.0), ("acetone", 1.0)], products: [("penthrite_unfinished", 3.0)], rate: Some(0.6666666666666666), priority: 36, catalysts: [("stabilizing_agent", 1.0)], min_ph: Some(5.0), optimal_ph: Some(7.0), max_ph: Some(9.0), min_purity: Some(0.800000011920929), min_temp: Some((330.0)), max_temp: Some((440.0)), effects: [Heat(12.0)], hints: []), feed_guard: Some((reagent: "nitric_acid", maximum_fraction: 0.12, waste: Some("spent_medium")))),
+            (title: "Condition the batch", role: Maturation, reaction: (id: "penthrite.maturation.condition_the_batch", reactants: [("penthrite_unfinished", 3.0)], products: [("penthrite_conditioned", 3.0)], rate: Some(0.5), priority: 36, min_temp: Some((315.0)), max_temp: Some((330.0)), hints: [])),
+            (title: "Cool to finish", role: Finish, reaction: (id: "penthrite.finish.cool_to_finish", reactants: [("penthrite_conditioned", 3.0)], products: [("penthrite", 3.0)], rate: Some(26.666666666666668), priority: 36, max_temp: Some((300.0)), hints: []))
+        ], faults: [
+            (id: "penthrite_unfinished overheated", reactants: [("penthrite_unfinished", 1)], products: [("spent_medium", 1)], min_temp: Some((450.01)), overheat_temp: Some((450.0)), overheat: Detonate(power: 4.0), priority: 150),
+            (id: "penthrite_conditioned overheated", reactants: [("penthrite_conditioned", 1)], products: [("spent_medium", 1)], min_temp: Some((450.01)), overheat_temp: Some((450.0)), overheat: Detonate(power: 4.0), priority: 150)
+        ]),
     ),
     (
         id: "penthrite_epinephrine_incompatibility", reactants: [("penthrite", 1), ("epinephrine", 1)], products: [("ash", 1)],
@@ -806,11 +823,29 @@
     (id: "salicylic_acid", reactants: [("phenol", 1), ("sodium", 1), ("carbon", 1)], products: [("salicylic_acid", 3)], min_temp: Some((350.0)), min_ph: Some(2.0), optimal_ph: Some(4.0), max_ph: Some(7.0), rate: Some(1), priority: 22, hints: ["An aromatic ingredient forms trauma medicine under heat and controlled pH.", "Phenol, sodium, and carbon above 350K."]),
     (id: "oxandrolone", reactants: [("carbon", 1), ("phenol", 1), ("hydrogen", 1)], products: [("oxandrolone", 2)], min_temp: Some((390.0)), min_ph: Some(4.0), optimal_ph: Some(6.0), max_ph: Some(8.0), rate: Some(0.8), priority: 22, hints: ["A phenol-based burn medicine needs heat.", "Carbon, phenol, and hydrogen above 390K."]),
     (id: "salbutamol", reactants: [("salicylic_acid", 1), ("lithium", 1), ("bromine", 1)], products: [("salbutamol", 2)], min_ph: Some(5.0), optimal_ph: Some(7.0), max_ph: Some(9.0), rate: Some(1), priority: 23, hints: ["Add two base elements to a trauma medicine to treat breathing.", "Salicylic acid, lithium, and bromine near neutral pH."]),
-    (id: "epinephrine", reactants: [("phenol", 1), ("acetone", 1), ("diethylamine", 1), ("oxygen", 1)], products: [("epinephrine", 4)], process: Agitated(side_a: [("phenol", 1), ("acetone", 1)], side_b: [("diethylamine", 1), ("oxygen", 1)]), min_ph: Some(6.0), optimal_ph: Some(7.5), max_ph: Some(9.0), rate: Some(1), priority: 26, hints: ["Prepare two organic mixtures separately.", "Phenol and acetone on one side; diethylamine and oxygen on the other."]),
+    (id: "epinephrine", reactants: [("phenol", 1), ("acetone", 1), ("diethylamine", 1), ("oxygen", 1)], products: [("epinephrine", 4)],  min_ph: Some(6.0), optimal_ph: Some(7.5), max_ph: Some(9.0), rate: Some(1), priority: 26, hints: ["Two organic preparations need a controlled feed, warm conditioning, and a cool finish.", "Equal Phenol, Acetone, Diethylamine and Oxygen. Feed Oxygen below 315K with free Oxygen at most 15%, at pH 6–9; condition at 315–335K, then cool to 310K or below. Warmer conditioning loses more yield."],
+        process: Staged(stages: [
+            (title: "Controlled formation", role: Formation, reaction: (id: "epinephrine.formation.controlled_formation", reactants: [("phenol", 1.0), ("acetone", 1.0), ("diethylamine", 1.0), ("oxygen", 1.0)], products: [("epinephrine_unfinished", 4.0)], rate: Some(1.0), priority: 26, min_ph: Some(6.0), optimal_ph: Some(7.5), max_ph: Some(9.0), max_temp: Some((315.0)), hints: []), feed_guard: Some((reagent: "oxygen", maximum_fraction: 0.15))),
+            (title: "Condition the batch", role: Maturation, reaction: (id: "epinephrine.maturation.condition_the_batch", reactants: [("epinephrine_unfinished", 4.0)], products: [("epinephrine_conditioned", 4.0)], rate: Some(0.25), priority: 26, min_temp: Some((315.0)), max_temp: Some((335.0)), hints: []), warm_tradeoff: true),
+            (title: "Cool to finish", role: Finish, reaction: (id: "epinephrine.finish.cool_to_finish", reactants: [("epinephrine_conditioned", 4.0)], products: [("epinephrine", 4.0)], rate: Some(20.0), priority: 26, max_temp: Some((310.0)), hints: []))
+        ]),
+    ),
     (id: "atropine", reactants: [("ethanol", 1), ("acetone", 1), ("diethylamine", 1)], products: [("atropine", 2)], min_ph: Some(7.0), optimal_ph: Some(9.0), max_ph: Some(11.5), rate: Some(0.8), priority: 23, hints: ["An amine forms critical-care medicine under alkaline conditions.", "Ethanol, acetone, and diethylamine." ]),
-    (id: "pentetic_acid", reactants: [("formaldehyde", 1), ("sodium", 1), ("cyanide", 1), ("diethylamine", 1)], products: [("pentetic_acid", 4)], process: Agitated(side_a: [("formaldehyde", 1), ("sodium", 1)], side_b: [("cyanide", 1), ("diethylamine", 1)]), min_ph: Some(2.0), optimal_ph: Some(4.0), max_ph: Some(7.0), min_purity: Some(0.65), rate: Some(0.5), priority: 27, hints: ["Prepare four chelating ingredients in two separate mixtures.", "Formaldehyde and sodium on one side; cyanide and diethylamine on the other."]),
+    (id: "pentetic_acid", reactants: [("formaldehyde", 1), ("sodium", 1), ("cyanide", 1), ("diethylamine", 1)], products: [("pentetic_acid", 4)],  min_ph: Some(2.0), optimal_ph: Some(4.0), max_ph: Some(7.0), min_purity: Some(0.65), rate: Some(0.5), priority: 27, hints: ["A chelating mixture needs controlled formation, acid activation, then neutralization.", "Equal Formaldehyde, Sodium, Cyanide and Diethylamine: form at pH 5–7 with at least 65% input purity, feed Cyanide (free Cyanide at most 15%); activate at pH 3.5–4.5, then finish at pH 5.5–6.5."],
+        process: Staged(stages: [
+            (title: "Controlled formation", role: Formation, reaction: (id: "pentetic_acid.formation.controlled_formation", reactants: [("formaldehyde", 1.0), ("sodium", 1.0), ("cyanide", 1.0), ("diethylamine", 1.0)], products: [("pentetic_acid_unfinished", 4.0)], rate: Some(0.5), priority: 27, min_ph: Some(5.0), optimal_ph: Some(6.0), max_ph: Some(7.0), min_purity: Some(0.6499999761581421), hints: []), feed_guard: Some((reagent: "cyanide", maximum_fraction: 0.15))),
+            (title: "Acid activation", role: Maturation, reaction: (id: "pentetic_acid.maturation.acid_activation", reactants: [("pentetic_acid_unfinished", 4.0)], products: [("pentetic_acid_conditioned", 4.0)], rate: Some(0.5), priority: 27, min_ph: Some(3.5), max_ph: Some(4.5), hints: [])),
+            (title: "Neutralize to finish", role: Finish, reaction: (id: "pentetic_acid.finish.neutralize_to_finish", reactants: [("pentetic_acid_conditioned", 4.0)], products: [("pentetic_acid", 4.0)], rate: Some(20.0), priority: 27, min_ph: Some(5.5), max_ph: Some(6.5), hints: []))
+        ]),
+    ),
     (id: "cryoxadone", reactants: [("dexalin", 1), ("water", 1), ("ice", 1)], products: [("cryoxadone", 3)], max_temp: Some((285.0)), rate: Some(1), priority: 22, hints: ["A broad treatment that only forms when cold.", "Dexalin, water, and ice below 285K."]),
-    (id: "synthflesh", reactants: [("bicaridine", 1), ("kelotane", 1), ("carbon", 1)], products: [("synthflesh", 3)], priority: 22, hints: ["Basic trauma medicine, burn medicine, and an organic ingredient.", "Bicaridine, kelotane, and carbon."]),
+    (id: "synthflesh", reactants: [("bicaridine", 1), ("kelotane", 1), ("carbon", 1)], products: [("synthflesh", 3)], priority: 22, hints: ["Combine two basic medicines with a gradual organic feed, warm the unfinished material, then cool it.", "Equal Bicaridine, Kelotane and Carbon: feed Carbon below 310K (free Carbon at most 12%), condition at 320–340K, then cool to 310K or below. Warmer conditioning is faster and loses yield."],
+        process: Staged(stages: [
+            (title: "Controlled formation", role: Formation, reaction: (id: "synthflesh.formation.controlled_formation", reactants: [("bicaridine", 1.0), ("kelotane", 1.0), ("carbon", 1.0)], products: [("synthflesh_unfinished", 3.0)], rate: Some(1.0), priority: 22, max_temp: Some((310.0)), hints: []), feed_guard: Some((reagent: "carbon", maximum_fraction: 0.12))),
+            (title: "Condition the batch", role: Maturation, reaction: (id: "synthflesh.maturation.condition_the_batch", reactants: [("synthflesh_unfinished", 3.0)], products: [("synthflesh_conditioned", 3.0)], rate: Some(0.3333333333333333), priority: 22, min_temp: Some((320.0)), max_temp: Some((340.0)), hints: []), warm_tradeoff: true),
+            (title: "Cool to finish", role: Finish, reaction: (id: "synthflesh.finish.cool_to_finish", reactants: [("synthflesh_conditioned", 3.0)], products: [("synthflesh", 3.0)], rate: Some(26.666666666666668), priority: 22, max_temp: Some((310.0)), hints: []))
+        ]),
+    ),
 
     // ---- Narcotic control and utility -----------------------------------
     (id: "morphine", reactants: [("carbon", 2), ("hydrogen", 2), ("ethanol", 1), ("oxygen", 1)], products: [("morphine", 3)], min_ph: Some(6.0), optimal_ph: Some(8.0), max_ph: Some(10.0), rate: Some(1), priority: 18, hints: ["Four ingredients form a painkiller.", "Carbon, hydrogen, ethanol, and oxygen in a 2:2:1:1 ratio."]),
@@ -1039,11 +1074,16 @@
         min_temp: Some((374.0)), max_temp: Some((420.0)),
         min_ph: Some(5.0), optimal_ph: Some(8.0), max_ph: Some(10.0), min_purity: Some(0.40),
         priority: 34,
-        hints: [
-            "An advanced emergency medicine combines a known cold treatment, plasma, and a self-heating fire compound.",
-            "Equal parts Cryoxadone, plasma, and Phlogiston from 374K to 420K at pH 5 to 10.",
-            "Only heals while the patient is Burning; prepare a way to extinguish them afterward.",
-        ],
+        hints: ["A cold-treatment ingredient and a fire compound form an unfinished medicine that must be activated warm and finished cool.", "Equal Cryoxadone, Plasma and Phlogiston. Feed Phlogiston at 374–390K, pH 5–10, at least 40% input purity (free feed at most 12%); activate at 390–410K, then cool to 320K or below. Unfinished material spoils above 420K.", "Only heals while the patient is Burning; prepare a way to extinguish them afterward."],
+
+        process: Staged(stages: [
+            (title: "Controlled formation", role: Formation, reaction: (id: "pyroxadone.formation.controlled_formation", reactants: [("cryoxadone", 1.0), ("plasma", 1.0), ("phlogiston", 1.0)], products: [("pyroxadone_unfinished", 3.0)], rate: Some(1.0), priority: 34, min_ph: Some(5.0), optimal_ph: Some(8.0), max_ph: Some(10.0), min_purity: Some(0.4000000059604645), min_temp: Some((374.0)), max_temp: Some((390.0)), effects: [Heat(3.0)], hints: []), feed_guard: Some((reagent: "phlogiston", maximum_fraction: 0.12, waste: Some("spent_medium")))),
+            (title: "Condition the batch", role: Maturation, reaction: (id: "pyroxadone.maturation.condition_the_batch", reactants: [("pyroxadone_unfinished", 3.0)], products: [("pyroxadone_conditioned", 3.0)], rate: Some(0.6666667), priority: 34, min_temp: Some((390.0)), max_temp: Some((410.0)), hints: [])),
+            (title: "Cool to finish", role: Finish, reaction: (id: "pyroxadone.finish.cool_to_finish", reactants: [("pyroxadone_conditioned", 3.0)], products: [("pyroxadone", 3.0)], rate: Some(26.666666666666668), priority: 34, max_temp: Some((320.0)), hints: []))
+        ], faults: [
+            (id: "pyroxadone_unfinished overheated", reactants: [("pyroxadone_unfinished", 1)], products: [("spent_medium", 1)], min_temp: Some((420.01)), overheat_temp: Some((420.0)), overheat: Ruin, priority: 150),
+            (id: "pyroxadone_conditioned overheated", reactants: [("pyroxadone_conditioned", 1)], products: [("spent_medium", 1)], min_temp: Some((420.01)), overheat_temp: Some((420.0)), overheat: Ruin, priority: 150)
+        ]),
     ),
     (
         id: "regenerative_jelly",
@@ -1052,10 +1092,13 @@
         min_temp: Some((173.0)), max_temp: Some((600.0)),
         min_ph: Some(5.0), optimal_ph: Some(7.0), max_ph: Some(10.0), min_purity: Some(0.50),
         ph_shift: 0.02, priority: 35,
-        hints: [
-            "Two rare biological extracts from separate Botany deliveries form a broad restorative; purify both after grinding.",
-            "Equal parts purified Omnizine and Slime Jelly at pH 5 to 10.",
-        ],
+        hints: ["Purified botanical extracts need gradual combination, warm maturation, then cooling.", "Equal Omnizine and Slime Jelly: feed Slime Jelly below 310K, pH 5–10 and at least 50% input purity, with free feed at most 15%; mature at 310–325K, then finish at 300K or below. Warmer maturation sacrifices yield."],
+
+        process: Staged(stages: [
+            (title: "Controlled formation", role: Formation, reaction: (id: "regenerative_jelly.formation.controlled_formation", reactants: [("omnizine", 1.0), ("slime_jelly", 1.0)], products: [("regenerative_jelly_unfinished", 2.0)], rate: Some(1.0), priority: 35, min_ph: Some(5.0), optimal_ph: Some(7.0), max_ph: Some(10.0), min_purity: Some(0.5), max_temp: Some((310.0)), hints: []), feed_guard: Some((reagent: "slime_jelly", maximum_fraction: 0.15))),
+            (title: "Condition the batch", role: Maturation, reaction: (id: "regenerative_jelly.maturation.condition_the_batch", reactants: [("regenerative_jelly_unfinished", 2.0)], products: [("regenerative_jelly_conditioned", 2.0)], rate: Some(0.5), priority: 35, min_temp: Some((310.0)), max_temp: Some((325.0)), hints: []), warm_tradeoff: true),
+            (title: "Cool to finish", role: Finish, reaction: (id: "regenerative_jelly.finish.cool_to_finish", reactants: [("regenerative_jelly_conditioned", 2.0)], products: [("regenerative_jelly", 2.0)], rate: Some(40.0), priority: 35, max_temp: Some((300.0)), hints: []))
+        ]),
     ),
     (
         id: "sulfonal",
@@ -1082,7 +1125,7 @@
         ],
     ),
     (
-        id: "aranesp",
+        id: "aranesp", competition_group: Some("epoetin_route"),
         reactants: [("epinephrine", 1), ("diethylamine", 1), ("phenol", 1), ("atropine", 1), ("morphine", 1)],
         products: [("aranesp", 5)],
         min_temp: Some((100.0)), max_temp: Some((900.0)),
@@ -1097,7 +1140,7 @@
         // This lower-priority route is eligible at every purity, but Aranesp
         // wins whenever its 50% minimum is met. Below that line, the inverse
         // forms from exactly the same batch without a bespoke max-purity field.
-        id: "epoetin_alfa",
+        id: "epoetin_alfa", competition_group: Some("epoetin_route"),
         reactants: [("epinephrine", 1), ("diethylamine", 1), ("phenol", 1), ("atropine", 1), ("morphine", 1)],
         products: [("epoetin_alfa", 5)],
         min_temp: Some((100.0)), max_temp: Some((900.0)),
@@ -1109,7 +1152,7 @@
         ],
     ),
     (
-        id: "happiness",
+        id: "happiness", competition_group: Some("happiness_route"),
         reactants: [("nitrous_oxide", 2), ("epinephrine", 1), ("ethanol", 1)],
         catalysts: [("plasma", 5)], products: [("happiness", 4)],
         min_temp: Some((100.0)), max_temp: Some((900.0)),
@@ -1123,7 +1166,7 @@
     (
         // Happiness wins at 40% purity and above. Below that threshold this
         // lower-priority route preserves the snapshot's Sadness inverse.
-        id: "sadness",
+        id: "sadness", competition_group: Some("happiness_route"),
         reactants: [("nitrous_oxide", 2), ("epinephrine", 1), ("ethanol", 1)],
         catalysts: [("plasma", 5)], products: [("sadness", 4)],
         min_temp: Some((100.0)), max_temp: Some((900.0)),
@@ -1196,10 +1239,15 @@
         min_temp: Some((100.0)), max_temp: Some((900.0)),
         min_ph: Some(5.0), optimal_ph: Some(7.0), max_ph: Some(9.0), min_purity: Some(0.30),
         ph_shift: 0.02, rate: Some(0.2), priority: 37,
-        hints: [
-            "Six units of concentrate react with a hot-acid ingredient and cultured enzyme over a peroxide catalyst.",
-            "Six Maintenance Sludge, one Nitric Acid, and one Universal Enzyme over 5u Acetone Oxide at pH 5 to 9 yield one Maintenance Powder.",
-        ],
+        hints: ["Digest sludge with acid while hot, then cool it before adding enzyme.", "Six Maintenance Sludge and one Nitric Acid over 5u Acetone Oxide at 350–380K, pH 5–9 and at least 30% purity; cool to 293–310K and add one Universal Enzyme. Finish at 300K or below. Enzyme becomes inactive at 330K. Net yield: one Maintenance Powder."],
+
+        process: Staged(stages: [
+            (title: "Hot acid digestion", role: Formation, reaction: (id: "maintenance_powder.formation.hot_acid_digestion", reactants: [("maintenance_sludge", 6), ("nitric_acid", 1)], products: [("maintenance_digest", 7)], rate: Some(0.5), priority: 37, catalysts: [("acetone_oxide", 5.0)], min_ph: Some(5.0), optimal_ph: Some(7.0), max_ph: Some(9.0), min_purity: Some(0.30000001192092896), min_temp: Some((350.0)), max_temp: Some((380.0)), hints: [])),
+            (title: "Enzyme finishing", role: Maturation, reaction: (id: "maintenance_powder.maturation.enzyme_finishing", reactants: [("maintenance_digest", 7), ("universal_enzyme", 1)], products: [("maintenance_conditioned", 1)], rate: Some(0.3), priority: 37, min_temp: Some((293.0)), max_temp: Some((310.0)), hints: [])),
+            (title: "Cool to finish", role: Finish, reaction: (id: "maintenance_powder.finish.cool_to_finish", reactants: [("maintenance_conditioned", 1)], products: [("maintenance_powder", 1.0)], rate: Some(80), priority: 37, max_temp: Some((300.0)), hints: []))
+        ], faults: [
+            (id: "enzyme heat inactivation", reactants: [("universal_enzyme", 1)], products: [("spent_medium", 1)], min_temp: Some((330.0)), priority: 150)
+        ]),
     ),
     (
         id: "kronkaine",
@@ -1526,17 +1574,23 @@
         min_temp: Some((401.0)), max_temp: Some((499.0)),
         min_ph: Some(0.0), optimal_ph: Some(2.5), max_ph: Some(6.0), min_purity: Some(0.80),
         priority: 58,
-        hints: [
-            "Three advanced organic and acid ingredients form a sensitive explosive over an exotic catalyst.",
-            "Equal parts Acetone Oxide, Nitric Acid, and Pentaerythritol over Exotic Stabilizer at 401K to 499K, pH 0 to 6, and at least 80% input purity.",
-        ],
+        hints: ["A sensitive synthesis needs a controlled acid feed, an exotic catalyst, conditioning, and a cool finish.", "Equal Acetone Oxide, Nitric Acid and Pentaerythritol over 1u Exotic Stabilizer: feed acid at 401–450K, pH 0–6 and at least 80% input purity (free acid at most 12%); condition at 315–330K, finish at 300K or below. Missing stabilization or poor formation conditions detonate the raw batch; unfinished material detonates above 550K."],
+
+        process: Staged(stages: [
+            (title: "Controlled formation", role: Formation, reaction: (id: "tatp.formation.controlled_formation", reactants: [("acetone_oxide", 1.0), ("nitric_acid", 1.0), ("pentaerythritol", 1.0)], products: [("tatp_unfinished", 1.0)], rate: Some(0.75), priority: 58, catalysts: [("exotic_stabilizer", 1.0)], competition_group: Some("tatp_route"), min_ph: Some(0.0), optimal_ph: Some(2.5), max_ph: Some(6.0), min_purity: Some(0.800000011920929), min_temp: Some((401.0)), max_temp: Some((450.0)), effects: [Heat(2.0)], hints: []), feed_guard: Some((reagent: "nitric_acid", maximum_fraction: 0.12, waste: Some("spent_medium")))),
+            (title: "Condition the batch", role: Maturation, reaction: (id: "tatp.maturation.condition_the_batch", reactants: [("tatp_unfinished", 1.0)], products: [("tatp_conditioned", 1.0)], rate: Some(0.75), priority: 58, min_temp: Some((315.0)), max_temp: Some((330.0)), hints: [])),
+            (title: "Cool to finish", role: Finish, reaction: (id: "tatp.finish.cool_to_finish", reactants: [("tatp_conditioned", 1.0)], products: [("tatp", 1.0)], rate: Some(80.0), priority: 58, max_temp: Some((300.0)), hints: []))
+        ], faults: [
+            (id: "tatp_unfinished overheated", reactants: [("tatp_unfinished", 1)], products: [("spent_medium", 1)], min_temp: Some((550.01)), overheat_temp: Some((550.0)), overheat: Detonate(power: 5.0), priority: 150),
+            (id: "tatp_conditioned overheated", reactants: [("tatp_conditioned", 1)], products: [("spent_medium", 1)], min_temp: Some((550.01)), overheat_temp: Some((550.0)), overheat: Detonate(power: 5.0), priority: 150)
+        ]),
     ),
     (
-        id: "unstable_tatp",
+        id: "unstable_tatp", competition_group: Some("tatp_route"),
         reactants: [("acetone_oxide", 1), ("nitric_acid", 1), ("pentaerythritol", 1)],
         products: [("ash", 1)], min_temp: Some((401.0)), max_temp: Some((499.0)),
         effects: [ExplosionProfile(strength: 0.30, modifier: 3.0)], priority: 57,
-        hints: ["Heating the TaTP ingredients through their reaction window without Exotic Stabilizer detonates the batch immediately."],
+        hints: ["Heating the TaTP ingredients through their reaction window without Exotic Stabilizer or sufficient input purity detonates the batch immediately."],
     ),
     (
         id: "detonate_tatp", reactants: [("tatp", 1)], products: [("ash", 1)],

@@ -238,6 +238,8 @@ fn seed(world: &mut World) -> Option<Fixture> {
         .unwrap()
         .id;
     world.write_message(crate::machines::ReactionsFired {
+        chime: true,
+        manufacture: Vec::new(),
         source: None,
         container: batch,
         reactions: vec![reaction],

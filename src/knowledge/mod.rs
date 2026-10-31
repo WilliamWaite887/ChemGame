@@ -97,8 +97,8 @@ pub const DISPENSER_TIER_COSTS: [u32; 5] = [8, 16, 30, 50, 80];
 ///
 /// This is the raw dispensed reagent only. Reactions never read it directly:
 /// `chem_sim::Reaction::product_purity` inherits `input_purity` and can only
-/// lower it, so impurity compounds down a chain on its own — a two-step build
-/// from tier-0 stock lands near 0.64, a three-step near 0.51.
+/// lower it at non-optimal pH. Multiple synthesis steps do not multiply the
+/// dispenser quality again; purification and operating conditions determine it.
 ///
 /// Tier 0 sits clear of the dense 0.25–0.40 band of authored `min_purity`
 /// gates on purpose. A reaction below its gate refuses to start at all rather
@@ -120,6 +120,8 @@ pub const DISPENSE_PURITY: [f32; 6] = [0.80, 0.85, 0.90, 0.94, 0.97, 1.00];
 pub const CROWD_THRESHOLD: usize = 5;
 
 use crate::saves::SaveSlot;
+
+pub(crate) mod mastery;
 
 pub struct KnowledgePlugin;
 
@@ -146,10 +148,13 @@ impl Plugin for KnowledgePlugin {
                         handle_hint_purchase,
                         handle_dispenser_upgrade,
                         learn_from_experiments,
+                        mastery::record_manufacture,
+                        mastery::clear_empty_batches,
                         persist_knowledge,
                         broadcast_knowledge,
                     )
                         .chain()
+                        .after(crate::machines::tick_reactions)
                         .run_if(is_authority),
                     apply_knowledge.run_if(in_state(ClientState::Connected)),
                 )
@@ -248,6 +253,7 @@ pub struct RecipeDiscovered {
 
 #[derive(Resource, Default)]
 pub struct Knowledge {
+    pub mastery: mastery::Mastery,
     residue_reactions: HashSet<ReactionId>,
     entries: HashMap<ReactionId, Entry>,
     pub research_points: u32,
@@ -274,6 +280,7 @@ impl Knowledge {
             );
         }
         Knowledge {
+            mastery: mastery::Mastery::default(),
             residue_reactions: data
                 .reactions
                 .iter()
@@ -398,7 +405,7 @@ impl Knowledge {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn dispensable(&self, data: &ChemData) -> HashSet<ReagentId> {
         data.reagents
-            .dispensable()
+            .iter()
             .filter(|r| self.is_reagent_unlocked(data, r.id))
             .map(|r| r.id)
             .collect()
@@ -407,6 +414,7 @@ impl Knowledge {
     /// Whether the ChemMaster 5000 will actually hand this over right now.
     pub fn is_reagent_unlocked(&self, data: &ChemData, reagent: ReagentId) -> bool {
         data.reagents.get(reagent).dispensable
+            || self.mastery.is_mastered(&data.reagents.get(reagent).key)
     }
 
     /// Research points to upgrade the ChemMaster 5000 to its next tier, or `None`
@@ -522,6 +530,12 @@ impl Knowledge {
         data: &ChemData,
         mut available: HashSet<ReagentId>,
     ) -> HashSet<ReagentId> {
+        available.extend(
+            data.reagents
+                .iter()
+                .filter(|r| self.mastery.is_mastered(&r.key))
+                .map(|r| r.id),
+        );
         // Known recipes feed each other, so keep going until nothing new
         // appears rather than making a single pass.
         loop {
@@ -675,6 +689,7 @@ impl Knowledge {
             hints,
             research_points: self.research_points,
             dispenser_tier: self.dispenser_tier,
+            mastery: self.mastery.clone(),
         }
     }
 
@@ -696,6 +711,7 @@ impl Knowledge {
             }
         }
         knowledge.dispenser_tier = save.dispenser_tier;
+        knowledge.mastery = save.mastery;
         knowledge
     }
 }
@@ -707,6 +723,8 @@ impl Knowledge {
 /// client can never disagree about what "known" means.
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct SaveData {
+    #[serde(default)]
+    mastery: mastery::Mastery,
     known: Vec<String>,
     #[serde(default)]
     hints: HashMap<String, usize>,
@@ -1251,6 +1269,8 @@ mod tests {
             .id;
 
         app.world_mut().write_message(ReactionsFired {
+            chime: true,
+            manufacture: Vec::new(),
             source: None,
             reactions: vec![bicaridine],
             container: Entity::PLACEHOLDER,
@@ -1264,6 +1284,8 @@ mod tests {
         );
 
         app.world_mut().write_message(ReactionsFired {
+            chime: true,
+            manufacture: Vec::new(),
             source: None,
             reactions: vec![dexalin],
             container: Entity::PLACEHOLDER,

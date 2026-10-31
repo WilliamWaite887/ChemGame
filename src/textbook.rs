@@ -692,7 +692,7 @@ mod tests {
     #[test]
     fn textbook_content_is_short_linked_and_complete() {
         let book = Textbook::default();
-        assert_eq!(book.0.len(), 24);
+        assert_eq!(book.0.len(), 26);
         let ids: std::collections::HashSet<_> = book.0.iter().map(|a| &a.id).collect();
         assert_eq!(ids.len(), book.0.len());
         for a in &book.0 {

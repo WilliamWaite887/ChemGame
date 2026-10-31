@@ -242,8 +242,9 @@ pub(super) fn rail(
                         ingredients(detail, db, "BEAKER A", side_a);
                         ingredients(detail, db, "BEAKER B", side_b);
                     }
-                    chem_sim::ReactionProcess::Ambient => ingredients(detail, db, "INPUTS", &reaction.reactants),
+                    chem_sim::ReactionProcess::Staged | chem_sim::ReactionProcess::Ambient => ingredients(detail, db, "INPUTS", &reaction.reactants),
                 }
+                if matches!(reaction.process, chem_sim::ReactionProcess::Staged) { detail.spawn(label(super::preparation_line(db, reaction), 12.0, TEXT_SECONDARY)); }
                 if !reaction.catalysts.is_empty() { ingredients(detail, db, "CATALYST", &reaction.catalysts); }
                 ingredients(detail, db, "OUTPUT", &reaction.products);
                 let presentation = RecipePresentation::new(reaction, None);

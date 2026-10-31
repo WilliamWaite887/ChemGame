@@ -232,10 +232,10 @@ pub(super) fn reset_shot(world: &mut World) {
             1 => {
                 add(ContainerKind::LargeBeaker, &[("acetone",20)], "Intermediate A", 0);
                 add(ContainerKind::LargeBeaker, &[("hydrogen_peroxide",10),("oxygen",10)], "Intermediate B", 1);
-                // Cooled, stabilized synthesis input. Heating it is a real player action.
-                let mut input = sample(&db, ContainerKind::LargeBeaker, &[("phenol",40),("acetone_oxide",20),("nitric_acid",20),("stabilizing_agent",1)]);
+                // A real unfinished stage: condition, then cool to complete the synthesis.
+                let mut input = sample(&db, ContainerKind::LargeBeaker, &[("rdx_unfinished",20),("stabilizing_agent",1)]);
                 input.solution.shift_ph(2.0 - input.solution.ph());
-                commands.spawn((input, crate::labels::Label("Stabilized RDX input - heat to 410 K".into()),
+                commands.spawn((input, crate::labels::Label("Unfinished RDX - condition at 315-330 K, then cool below 300 K".into()),
                     Transform::from_translation(bench + Vec3::new(0.125,0.085,0.0)), bevy_replicon::prelude::Replicated, crate::until_we_leave_the_lab()));
             }
             2 => { add(ContainerKind::Syringe, &[("hooch",5)], "5u Hooch", 0); }
@@ -374,23 +374,26 @@ mod tests {
         let mut input = sample(
             &db,
             ContainerKind::LargeBeaker,
-            &[
-                ("phenol", 40),
-                ("acetone_oxide", 20),
-                ("nitric_acid", 20),
-                ("stabilizing_agent", 1),
-            ],
+            &[("rdx_unfinished", 20), ("stabilizing_agent", 1)],
         );
-        input.solution.shift_ph(2.0 - input.solution.ph());
-        let (_, cold) = input.mutate(&db, |_| {});
-        assert!(cold.effects.is_empty());
-        let (_, warm) = input.mutate(&db, |s| s.temperature = chem_sim::Kelvin(410.0));
-        assert!(warm.effects.is_empty());
+        assert!(!chem_sim::resolve_step(&mut input.solution, &db.reactions, 0.1).reacted());
+        input.solution.temperature = chem_sim::Kelvin(320.0);
+        for _ in 0..210 {
+            chem_sim::resolve_step(&mut input.solution, &db.reactions, 0.1);
+        }
+        assert_eq!(input.solution.volume_of(db.reagent("rdx")), Units::ZERO);
+        input.solution.temperature = chem_sim::Kelvin(293.15);
+        for _ in 0..5 {
+            chem_sim::resolve_step(&mut input.solution, &db.reactions, 0.1);
+        }
         assert_eq!(
-            input.solution.volume_of(db.reagents.id_of("rdx").unwrap()),
+            input.solution.volume_of(db.reagent("rdx")),
             Units::whole(20)
         );
         let (_, hot) = input.mutate(&db, |s| s.temperature = chem_sim::Kelvin(600.0));
-        assert!(!hot.effects.is_empty());
+        assert!(hot
+            .effects
+            .iter()
+            .any(|e| matches!(e, chem_sim::ReactionEffect::Explosion(_))));
     }
 }

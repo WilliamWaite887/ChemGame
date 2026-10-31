@@ -1,6 +1,7 @@
 //! Tests run against the real `assets/data` chemistry, not fixtures, so a bad
 //! edit to the data files fails here rather than in playtesting.
 
+mod common;
 use std::collections::HashSet;
 
 use chem_sim::{
@@ -17,7 +18,7 @@ const STARTING_RECIPES: [&str; 3] = ["inaprovaline", "dylovene", "kelotane"];
 
 /// The rest of the medicines authored into the ordinary order pool. These are
 /// the staged half of the twelve-recipe service workflow.
-const ADVANCED_ORDER_RECIPES: [&str; 9] = [
+const ADVANCED_ORDER_RECIPES: [&str; 8] = [
     "bicaridine",
     "hyronalin",
     "tricordrazine",
@@ -26,7 +27,6 @@ const ADVANCED_ORDER_RECIPES: [&str; 9] = [
     "arithrazine",
     "potassium_iodide",
     "mannitol",
-    "saline_glucose",
 ];
 
 fn data() -> ChemData {
@@ -896,12 +896,12 @@ fn invalid_numeric_profiles_and_unreachable_cycles_fail_closed() {
 #[test]
 fn agitation_matching_is_ratio_aware_order_independent_and_reversible() {
     let data = data();
-    let saline = data.reactions.find("saline_glucose").unwrap().id;
+    let saline = data.reactions.find("dermaline").unwrap().id;
     // The Solution sorts by reagent id, so this insertion order intentionally
     // differs from the authored side. Matching uses identities and exact
     // fixed-point ratios rather than vector position.
-    let side_a = beaker(&data, 100, &[("water", 5), ("saltwater", 10)]);
-    let side_b = beaker(&data, 100, &[("sugar", 5)]);
+    let side_a = beaker(&data, 100, &[("oxygen", 5), ("phosphorus", 5)]);
+    let side_b = beaker(&data, 100, &[("kelotane", 5)]);
     assert!(data
         .reactions
         .activate_agitation(&side_a, &side_b)
@@ -911,13 +911,17 @@ fn agitation_matching_is_ratio_aware_order_independent_and_reversible() {
         .activate_agitation(&side_b, &side_a)
         .contains(saline));
 
-    let wrong_ratio = beaker(&data, 100, &[("water", 6), ("saltwater", 10)]);
+    let wrong_ratio = beaker(&data, 100, &[("oxygen", 6), ("phosphorus", 5)]);
     assert!(!data
         .reactions
         .activate_agitation(&wrong_ratio, &side_b)
         .contains(saline));
 
-    let everything = beaker(&data, 100, &[("water", 5), ("saltwater", 10), ("sugar", 5)]);
+    let everything = beaker(
+        &data,
+        100,
+        &[("oxygen", 5), ("phosphorus", 5), ("kelotane", 5)],
+    );
     assert!(data
         .reactions
         .activate_agitation(&everything, &Solution::unbounded())
@@ -993,17 +997,10 @@ fn maintenance_drugs_form_a_three_stage_low_yield_refinement_ladder() {
         &[("maintenance_sludge", 6), ("hydrogen_peroxide", 5)],
     );
 
-    let mut powder = beaker(
-        &data,
-        100,
-        &[
-            ("maintenance_sludge", 6),
-            ("nitric_acid", 1),
-            ("universal_enzyme", 1),
-            ("acetone_oxide", 5),
-        ],
-    );
-    resolve(&mut powder, &data.reactions);
+    let (powder, events) = common::process(&data, "maintenance_powder", 1.0);
+    assert!(events
+        .iter()
+        .any(|e| e.reaction == data.reactions.find("maintenance_powder").unwrap().id));
     assert_contents(
         &data,
         &powder,
@@ -1347,7 +1344,6 @@ fn order_medicines_have_the_authored_process_and_four_to_eight_second_batches() 
         ("arithrazine", 20.0, 30.0),
         ("potassium_iodide", 20.0, 30.0),
         ("mannitol", 10.0, 15.0),
-        ("saline_glucose", 40.0, 50.0),
     ];
     for (key, smallest_order, largest_order) in advanced {
         let reaction = data.reactions.find(key).unwrap();
@@ -1381,13 +1377,7 @@ fn every_authored_agitated_recipe_is_accounted_for() {
         .map(|reaction| reaction.key.as_str())
         .collect();
     let mut expected = ADVANCED_ORDER_RECIPES.to_vec();
-    expected.extend([
-        "acetone_oxide",
-        "epinephrine",
-        "glycerol",
-        "organic_slurry",
-        "pentetic_acid",
-    ]);
+    expected.extend(["acetone_oxide", "glycerol", "organic_slurry"]);
     actual.sort_unstable();
     expected.sort_unstable();
     assert_eq!(actual, expected);
@@ -1512,11 +1502,6 @@ fn all_nine_order_medicines_declare_the_expected_preparation_sides() {
             vec![("hydrogen", 2), ("water", 2)],
             vec![("sugar", 2)],
         ),
-        (
-            "saline_glucose",
-            vec![("saltwater", 2), ("water", 1)],
-            vec![("sugar", 1)],
-        ),
     ];
 
     for (key, expected_a, expected_b) in expected {
@@ -1561,7 +1546,7 @@ fn every_medicine_is_reachable_from_the_chemmaster5000() {
         for product in data.material_products_from(&reachable) {
             grew |= reachable.insert(product);
         }
-        for reaction in data.reactions.iter() {
+        for reaction in data.reactions.physical_reactions() {
             let inputs_available = reaction
                 .reactants
                 .iter()
@@ -1658,7 +1643,10 @@ fn medicines_carry_book_entries_and_base_reagents_do_not() {
         // Raw materials explain themselves: nobody needs telling what oxygen
         // is for, or that plant fibre is the part of the plant you did not
         // want. The entry is owed by anything a chemist has to *make*.
-        if reagent.dispensable || reagent.from_produce {
+        if reagent.dispensable
+            || reagent.from_produce
+            || data.reactions.is_process_material(reagent.id)
+        {
             continue;
         }
         assert!(
@@ -2005,31 +1993,27 @@ fn miners_salve_is_a_simple_oil_intermediate_medicine() {
 #[test]
 fn pyroxadone_joins_cold_and_fire_branches_in_a_narrow_hot_window() {
     let data = data();
-    let mut solution = beaker(
-        &data,
-        100,
-        &[("cryoxadone", 3), ("plasma", 3), ("phlogiston", 3)],
-    );
-    solution.temperature = Kelvin(390.0);
-
-    let report = resolve(&mut solution, &data.reactions);
-    assert!(report
-        .fired_reactions()
-        .contains(&data.reactions.find("pyroxadone").unwrap().id));
+    let (solution, events) = common::process(&data, "pyroxadone", 3.0);
+    assert!(events
+        .iter()
+        .any(|e| e.reaction == data.reactions.find("pyroxadone").unwrap().id));
     assert_contents(&data, &solution, &[("pyroxadone", 9)]);
-    assert!(solution.temperature.0 > 390.0);
 }
 
 #[test]
 fn regenerative_jelly_combines_two_purified_botanical_extracts() {
     let data = data();
-    let mut solution = beaker(&data, 100, &[("omnizine", 6), ("slime_jelly", 6)]);
-
-    let report = resolve(&mut solution, &data.reactions);
-    assert!(report
-        .fired_reactions()
-        .contains(&data.reactions.find("regenerative_jelly").unwrap().id));
-    assert_contents(&data, &solution, &[("regenerative_jelly", 12)]);
+    let (solution, events) = common::process(&data, "regenerative_jelly", 6.0);
+    assert!(events
+        .iter()
+        .any(|e| e.reaction == data.reactions.find("regenerative_jelly").unwrap().id));
+    let final_amount = solution.volume_of(data.reagent("regenerative_jelly"));
+    assert!(final_amount > Units::ZERO && final_amount <= Units::whole(12));
+    assert_eq!(
+        solution.total_volume(),
+        Units::whole(12),
+        "finished, spent, and sub-quantum unfinished material conserve the batch"
+    );
 }
 
 #[test]
@@ -2059,21 +2043,10 @@ fn penthrite_chain_builds_two_expert_intermediates_over_a_surviving_stabilizer()
         .contains(&data.reactions.find("pentaerythritol").unwrap().id));
     assert_contents(&data, &scaffold, &[("pentaerythritol", 6)]);
 
-    let mut medicine = beaker(
-        &data,
-        100,
-        &[
-            ("pentaerythritol", 3),
-            ("nitric_acid", 3),
-            ("acetone", 3),
-            ("stabilizing_agent", 1),
-        ],
-    );
-    medicine.temperature = Kelvin(300.0);
-    let report = resolve(&mut medicine, &data.reactions);
-    assert!(report
-        .fired_reactions()
-        .contains(&data.reactions.find("penthrite").unwrap().id));
+    let (medicine, events) = common::process(&data, "penthrite", 3.0);
+    assert!(events
+        .iter()
+        .any(|e| e.reaction == data.reactions.find("penthrite").unwrap().id));
     assert_contents(
         &data,
         &medicine,
@@ -2103,27 +2076,10 @@ fn exotic_stabilizer_separates_portable_tatp_from_an_immediate_failure() {
         ("pentaerythritol", 3),
     ];
 
-    let mut stable = Solution::new(Units::whole(100));
-    for (key, amount) in ingredients
+    let (stable, events) = common::process(&data, "tatp", 3.0);
+    assert!(events
         .iter()
-        .copied()
-        .chain([("exotic_stabilizer", 1)])
-    {
-        let id = data.reagent(key);
-        let definition = data.reagents.get(id);
-        assert!(stable
-            .add_profiled(id, Units::whole(amount), 1.0, definition.ph)
-            .is_zero());
-    }
-    stable.temperature = Kelvin(450.0);
-    let report = resolve(&mut stable, &data.reactions);
-    assert!(
-        report
-            .effects
-            .iter()
-            .all(|effect| !matches!(effect, ReactionEffect::Explosion(_))),
-        "stabilized batch unexpectedly failed: {report:?}"
-    );
+        .any(|e| e.reaction == data.reactions.find("tatp").unwrap().id));
     assert_contents(&data, &stable, &[("tatp", 3), ("exotic_stabilizer", 1)]);
 
     let mut unstable = beaker(&data, 100, &ingredients);
@@ -2567,5 +2523,9 @@ fn synthesis_steps_count_every_reaction_in_the_build_tree() {
     let of = |key| steps.get(&data.reagent(key)).copied();
     assert_eq!(of("carbon"), Some(0), "dispenser stock");
     assert_eq!(of("kelotane"), Some(1), "one reaction from stock");
-    assert_eq!(of("tricordrazine"), Some(3), "inaprovaline + dylovene + its own");
+    assert_eq!(
+        of("tricordrazine"),
+        Some(3),
+        "inaprovaline + dylovene + its own"
+    );
 }

@@ -147,13 +147,14 @@ pub enum MachineKind {
     /// Where deliveries to the lab are posted. A locker nothing can be put
     /// into by hand; see [`crate::mailbox`].
     Mailbox,
+    SynthesisBench,
 }
 
 impl MachineKind {
     /// Every equipment kind. Authored map spots may repeat a kind (the paired
     /// ChemMaster 5000/mixer lanes do); this list is the code-owned catalogue used
     /// for geometry, fittings and legacy placement coverage.
-    pub const ALL: [MachineKind; 10] = [
+    pub const ALL: [MachineKind; 11] = [
         MachineKind::ChemMaster5000,
         MachineKind::MixingChamber,
         MachineKind::Grinder,
@@ -164,6 +165,7 @@ impl MachineKind {
         MachineKind::Locker,
         MachineKind::MedicalSupplyIntake,
         MachineKind::Mailbox,
+        MachineKind::SynthesisBench,
     ];
 
     pub fn label(self) -> &'static str {
@@ -178,6 +180,7 @@ impl MachineKind {
             MachineKind::Locker => "Storage Locker",
             MachineKind::MedicalSupplyIntake => "Medical supply intake",
             MachineKind::Mailbox => "Mailbox",
+            MachineKind::SynthesisBench => "Synthesis bench",
         }
     }
 }
@@ -226,7 +229,7 @@ const CHAMBER_RATE: f32 = 0.18;
 ///
 /// Far slower, so a hot beaker stays useful long enough to carry to the
 /// Mixing Chamber — but not forever. This is the clock a chemist is racing.
-const AMBIENT_RATE: f32 = 0.06;
+pub(crate) const AMBIENT_RATE: f32 = 0.06;
 
 /// A held, rechargeable tool bought from Tech Lindqvist that temporarily
 /// pushes a Reaction Chamber's heating rate. Composes with [`HeldBy`]
@@ -566,6 +569,10 @@ pub const BUFFER_PURITY_COST: f32 = 0.03;
 /// parallel plumbing of their own.
 #[derive(Message)]
 pub struct ReactionsFired {
+    /// Cosmetic feedback is independent of discovery and order provenance.
+    /// A metered batch still publishes every completion, but chimes once.
+    pub chime: bool,
+    pub manufacture: Vec<chem_sim::ProductionEvent>,
     pub source: Option<crate::hazards::ReactionOrigin>,
     pub reactions: Vec<chem_sim::ReactionId>,
     /// Where it happened, so a blast lands in the right part of the room.
@@ -586,10 +593,12 @@ impl ReactionsFired {
     /// happened. Keeps the "did anything happen?" test in one place now that
     /// there are two ways for the answer to be yes.
     pub(crate) fn from_report(container: Entity, report: &chem_sim::ResolveReport) -> Option<Self> {
-        if !report.reacted() && report.effects.is_empty() {
+        if !report.reacted() && report.effects.is_empty() && report.production.is_empty() {
             return None;
         }
         Some(ReactionsFired {
+            chime: true,
+            manufacture: report.production.clone(),
             source: None,
             reactions: report.fired_reactions(),
             container,
@@ -1040,7 +1049,9 @@ fn handle_machine_interact(
                 {
                     continue;
                 }
-                machine.in_use_by = Some(player);
+                if machine.kind != MachineKind::SynthesisBench {
+                    machine.in_use_by = Some(player);
+                }
                 if let Ok(mut mode) = modes.get_mut(player) {
                     *mode = InteractionMode::UsingMachine(request.target);
                 }
@@ -1213,14 +1224,16 @@ fn apply_thermostats(
 /// Without this a beaker heated once stays hot for the rest of the shift, and
 /// the chamber becomes a one-time switch rather than something you have to
 /// work against.
-fn cool_to_ambient(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cool_to_ambient(
     time: Res<Time>,
     db: Res<ChemDb>,
     mut fired: MessageWriter<ReactionsFired>,
     heating: Query<(Entity, &Thermostat)>,
     slotted: Query<(Entity, &InSlot)>,
-    mut containers: Query<(Entity, &mut Container)>,
-    mut buffers: Query<&mut Buffer>,
+    mut containers: Query<(Entity, &mut Container), Without<crate::bench::InBench>>,
+    mut buffers: Query<(Entity, &mut Buffer)>,
+    metered: Option<Res<crate::bench::MeteredPass>>,
 ) {
     let dt = time.delta_secs();
     // Whatever a powered chamber is actively holding is exempt.
@@ -1231,7 +1244,12 @@ fn cool_to_ambient(
         .collect();
 
     for (entity, mut container) in &mut containers {
-        if held_hot.contains(&entity) || container.solution.is_empty() {
+        if metered
+            .as_ref()
+            .is_some_and(|p| p.containers.contains(&entity))
+            || held_hot.contains(&entity)
+            || container.solution.is_empty()
+        {
             continue;
         }
         let current = container.solution.temperature;
@@ -1255,8 +1273,12 @@ fn cool_to_ambient(
             container.set_changed();
         }
     }
-    for mut buffer in &mut buffers {
-        if buffer.0.is_empty() {
+    for (entity, mut buffer) in &mut buffers {
+        if metered
+            .as_ref()
+            .is_some_and(|p| p.buffers.contains(&entity))
+            || buffer.0.is_empty()
+        {
             continue;
         }
         let before = buffer.0.temperature;
@@ -1422,14 +1444,21 @@ fn step_agitation(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tick_reactions(
+pub(crate) fn tick_reactions(
     mut commands: Commands,
     time: Res<Time>,
     db: Res<ChemDb>,
     mut fired: MessageWriter<ReactionsFired>,
     mut agitations: Query<(Entity, &mut AgitationRun)>,
-    mut containers: Query<(Entity, &mut Container, Option<&mut Reacting>)>,
+    mut containers: Query<(
+        Entity,
+        &mut Container,
+        Option<&mut Reacting>,
+        Option<&crate::bench::BenchAgitation>,
+    )>,
+    bench_items: Query<(), With<crate::bench::InBench>>,
     mut buffers: Query<(Entity, &mut Buffer)>,
+    metered: Option<Res<crate::bench::MeteredPass>>,
     mut buffer_clocks: Local<std::collections::HashMap<Entity, f32>>,
 ) {
     let dt = time.delta_secs().min(2.0);
@@ -1464,7 +1493,7 @@ fn tick_reactions(
             containers
                 .get_mut(destination)
                 .ok()
-                .map(|(_, mut container, _)| {
+                .map(|(_, mut container, _, _)| {
                     let result = step_agitation(
                         &mut container.bypass_change_detection().solution,
                         run.bypass_change_detection(),
@@ -1496,6 +1525,8 @@ fn tick_reactions(
         if finished {
             if !run.reactions.is_empty() || !run.effects.is_empty() {
                 fired.write(ReactionsFired {
+                    chime: true,
+                    manufacture: Vec::new(),
                     source: None,
                     reactions: std::mem::take(&mut run.reactions),
                     container: destination,
@@ -1507,10 +1538,23 @@ fn tick_reactions(
         }
     }
 
-    for (entity, mut container, run) in &mut containers {
-        if agitated_destinations.contains(&entity) {
+    for (entity, mut container, run, activation) in &mut containers {
+        if agitated_destinations.contains(&entity)
+            || bench_items.contains(entity)
+            || metered
+                .as_ref()
+                .is_some_and(|p| p.containers.contains(&entity))
+        {
             continue;
         }
+        let active_preparation =
+            activation.filter(|a| db.reactions.activation_pending(&container.solution, &a.0));
+        if activation.is_some() && active_preparation.is_none() {
+            commands
+                .entity(entity)
+                .remove::<crate::bench::BenchAgitation>();
+        }
+        let activation = active_preparation;
         let Some(mut run) = run else {
             if container.solution.is_empty() {
                 continue;
@@ -1520,7 +1564,7 @@ fn tick_reactions(
             // recipe. A raw solution can reach this system in tests/tools;
             // normal gameplay mutations already perform the same zero-step.
             let solution = &mut container.bypass_change_detection().solution;
-            let mut report = chem_sim::resolve_step(solution, &db.reactions, 0.0);
+            let mut report = resolve_prepared(solution, &db.reactions, 0.0, activation);
             let material_changed = dispatch_material_report(entity, &mut report, &mut fired);
             let distinct_reagents = report.distinct_reagents;
             let mut reactions = Vec::new();
@@ -1528,19 +1572,24 @@ fn tick_reactions(
             let mut changed =
                 material_changed | accumulate_reaction_report(&mut reactions, &mut effects, report);
             let mut accumulator = dt;
-            let mut still_reacting = chem_sim::is_reacting(solution, &db.reactions);
+            let mut still_reacting = prepared_is_reacting(solution, &db.reactions, activation);
 
             while still_reacting
                 && accumulator + CHEMISTRY_QUANTUM_EPSILON >= CHEMISTRY_QUANTUM_SECS
             {
                 accumulator = (accumulator - CHEMISTRY_QUANTUM_SECS).max(0.0);
                 let mut report =
-                    chem_sim::resolve_step(solution, &db.reactions, CHEMISTRY_QUANTUM_SECS);
+                    resolve_prepared(solution, &db.reactions, CHEMISTRY_QUANTUM_SECS, activation);
                 changed |= dispatch_material_report(entity, &mut report, &mut fired);
                 changed |= accumulate_reaction_report(&mut reactions, &mut effects, report);
-                still_reacting = chem_sim::is_reacting(solution, &db.reactions);
+                still_reacting = prepared_is_reacting(solution, &db.reactions, activation);
             }
 
+            if activation.is_some_and(|a| !db.reactions.activation_pending(solution, &a.0)) {
+                commands
+                    .entity(entity)
+                    .remove::<crate::bench::BenchAgitation>();
+            }
             if changed {
                 container.set_changed();
             }
@@ -1553,6 +1602,8 @@ fn tick_reactions(
                 });
             } else if !reactions.is_empty() || !effects.is_empty() {
                 fired.write(ReactionsFired {
+                    chime: true,
+                    manufacture: Vec::new(),
                     source: None,
                     reactions,
                     container: entity,
@@ -1569,6 +1620,8 @@ fn tick_reactions(
         if container.solution.is_empty() {
             if !run.reactions.is_empty() || !run.effects.is_empty() {
                 fired.write(ReactionsFired {
+                    chime: true,
+                    manufacture: Vec::new(),
                     source: None,
                     reactions: std::mem::take(&mut run.reactions),
                     container: entity,
@@ -1582,7 +1635,7 @@ fn tick_reactions(
 
         run.chemistry_accumulator_secs += dt;
         let solution = &mut container.bypass_change_detection().solution;
-        let mut still_reacting = chem_sim::is_reacting(solution, &db.reactions);
+        let mut still_reacting = prepared_is_reacting(solution, &db.reactions, activation);
         let mut changed = false;
         while still_reacting
             && run.chemistry_accumulator_secs + CHEMISTRY_QUANTUM_EPSILON >= CHEMISTRY_QUANTUM_SECS
@@ -1590,11 +1643,16 @@ fn tick_reactions(
             run.chemistry_accumulator_secs =
                 (run.chemistry_accumulator_secs - CHEMISTRY_QUANTUM_SECS).max(0.0);
             let mut report =
-                chem_sim::resolve_step(solution, &db.reactions, CHEMISTRY_QUANTUM_SECS);
+                resolve_prepared(solution, &db.reactions, CHEMISTRY_QUANTUM_SECS, activation);
             changed |= dispatch_material_report(entity, &mut report, &mut fired);
             let state: &mut Reacting = &mut run;
             changed |= accumulate_reaction_report(&mut state.reactions, &mut state.effects, report);
-            still_reacting = chem_sim::is_reacting(solution, &db.reactions);
+            still_reacting = prepared_is_reacting(solution, &db.reactions, activation);
+        }
+        if activation.is_some_and(|a| !db.reactions.activation_pending(solution, &a.0)) {
+            commands
+                .entity(entity)
+                .remove::<crate::bench::BenchAgitation>();
         }
         if changed {
             container.set_changed();
@@ -1605,6 +1663,8 @@ fn tick_reactions(
 
         if !run.reactions.is_empty() || !run.effects.is_empty() {
             fired.write(ReactionsFired {
+                chime: true,
+                manufacture: Vec::new(),
                 source: None,
                 reactions: std::mem::take(&mut run.reactions),
                 container: entity,
@@ -1616,6 +1676,9 @@ fn tick_reactions(
     }
     // Keep this in the same pass: even a just-finished agitation already spent
     // this frame's allowance before its deferred component removal.
+    if let Some(pass) = metered.as_ref() {
+        agitated_destinations.extend(pass.buffers.iter().copied());
+    }
     step_idle_buffers(
         dt,
         &db,
@@ -1879,7 +1942,11 @@ fn handle_agitate(
     mut commands: Commands,
     db: Res<ChemDb>,
     mut requests: MessageReader<FromClient<AgitateRequested>>,
-    machines: Query<(&Machine, Option<&AgitationRun>)>,
+    machines: Query<(
+        &Machine,
+        Option<&AgitationRun>,
+        Option<&crate::bench::MixerFeed>,
+    )>,
     chemists: Query<(Entity, &Chemist)>,
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
@@ -1893,7 +1960,7 @@ fn handle_agitate(
         if started.contains(&request.machine) {
             continue;
         }
-        let Ok((machine, active)) = machines.get(request.machine) else {
+        let Ok((machine, active, metered)) = machines.get(request.machine) else {
             continue;
         };
         let Some(actor) = authorized_machine_actor(
@@ -1906,7 +1973,7 @@ fn handle_agitate(
         ) else {
             continue;
         };
-        if active.is_some() {
+        if metered.is_some_and(|f| f.flow.running) || active.is_some() {
             continue;
         }
 
@@ -3101,6 +3168,8 @@ pub(crate) fn handle_analyze(
             // deliberately exempts this from the crowd-threshold check in
             // `learn_from_experiments` — see `ReactionsFired::distinct_reagents`.
             fired.write(ReactionsFired {
+                chime: true,
+                manufacture: Vec::new(),
                 source: None,
                 reactions: identified,
                 container: target,
@@ -3362,6 +3431,8 @@ fn handle_grind(
 
         if !reactions.is_empty() || !effects.is_empty() {
             fired.write(ReactionsFired {
+                chime: true,
+                manufacture: Vec::new(),
                 source: None,
                 reactions,
                 container: target,
@@ -3369,6 +3440,30 @@ fn handle_grind(
                 distinct_reagents,
             });
         }
+    }
+}
+
+fn resolve_prepared(
+    solution: &mut Solution,
+    reactions: &chem_sim::ReactionSet,
+    dt: f32,
+    activation: Option<&crate::bench::BenchAgitation>,
+) -> chem_sim::ResolveReport {
+    if let Some(active) = activation {
+        chem_sim::resolve_step_with_activation(solution, reactions, dt, &active.0)
+    } else {
+        chem_sim::resolve_step(solution, reactions, dt)
+    }
+}
+fn prepared_is_reacting(
+    solution: &Solution,
+    reactions: &chem_sim::ReactionSet,
+    activation: Option<&crate::bench::BenchAgitation>,
+) -> bool {
+    if let Some(active) = activation {
+        chem_sim::is_reacting_with_activation(solution, reactions, &active.0)
+    } else {
+        chem_sim::is_reacting(solution, reactions)
     }
 }
 
@@ -7013,7 +7108,10 @@ pub(crate) mod tests {
                     Kelvin(305.0)
                 );
             }
-            let reports = fired_over(&mut app, duration + 1.0);
+            let reports: Vec<_> = fired_over(&mut app, duration + 1.0)
+                .into_iter()
+                .filter(|r| !r.reactions.is_empty() || !r.effects.is_empty())
+                .collect();
             assert_eq!(
                 reports.len(),
                 1,

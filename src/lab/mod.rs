@@ -24,7 +24,6 @@ use serde::{Deserialize, Serialize};
 
 use chem_sim::{Solution, Units};
 
-use crate::AppState;
 use crate::containers::{Container, InSlot, InSlotB, InSlotC};
 use crate::interaction::Interactable;
 use crate::machines::{
@@ -32,6 +31,7 @@ use crate::machines::{
     MachineKind, Thermostat,
 };
 use crate::net::is_authority;
+use crate::AppState;
 
 /// Checks on the hand-edited TrenchBroom map. Test-only, and unconditional: the
 /// map is in the repo whether or not the feature that loads it is on.
@@ -1565,6 +1565,7 @@ fn machine_local_size(kind: MachineKind) -> Vec3 {
         MachineKind::MedicalSupplyIntake => Vec3::new(1.08, 0.74, 0.38),
         // Straight through the 0.25 m wall, a face proud on each side.
         MachineKind::Mailbox => MAILBOX_SIZE,
+        MachineKind::SynthesisBench => Vec3::new(2.6, 0.95, 0.9),
         MachineKind::ReactionChamber => Vec3::new(1.4, 1.5, 1.0),
         MachineKind::DeliveryWindow => Vec3::new(HATCH_WIDTH, COUNTER_TOP, 0.7),
     }
@@ -1593,6 +1594,11 @@ fn legacy_machine_spots() -> MachineSpots {
             north(hall, -5.4),
         ),
         ("mixer.a", MachineKind::MixingChamber, north(hall, -2.2)),
+        (
+            "bench.main",
+            MachineKind::SynthesisBench,
+            placement_transform(Vec3::new(2.0, 0.0, -2.2), Vec3::Z),
+        ),
         (
             "chemmaster5000.b",
             MachineKind::ChemMaster5000,
@@ -1742,7 +1748,8 @@ fn authored_container_sockets(kind: MachineKind) -> (Option<Vec3>, Option<Vec3>,
         MachineKind::StandingBoard
         | MachineKind::Locker
         | MachineKind::MedicalSupplyIntake
-        | MachineKind::Mailbox => (None, None, None),
+        | MachineKind::Mailbox
+        | MachineKind::SynthesisBench => (None, None, None),
     }
 }
 
@@ -1771,6 +1778,7 @@ pub(crate) struct MachineAssets {
     locker: Handle<WorldAsset>,
     medical_intake: Handle<WorldAsset>,
     mailbox: Handle<WorldAsset>,
+    synthesis_bench: Handle<WorldAsset>,
 }
 
 impl MachineAssets {
@@ -1786,6 +1794,7 @@ impl MachineAssets {
             MachineKind::Locker => self.locker.clone(),
             MachineKind::MedicalSupplyIntake => self.medical_intake.clone(),
             MachineKind::Mailbox => self.mailbox.clone(),
+            MachineKind::SynthesisBench => self.synthesis_bench.clone(),
         }
     }
 }
@@ -1818,6 +1827,7 @@ pub(crate) fn load_machine_assets(
         locker: model("machine_storage_locker.glb"),
         medical_intake: model("machine_medical_intake.glb"),
         mailbox: model("machine_mailbox.glb"),
+        synthesis_bench: model("decor_chem_clean_workbench.glb"),
     });
 }
 
@@ -1829,7 +1839,7 @@ fn spawn_fixtures(mut commands: Commands, assets: Res<MachineAssets>) {
     // An island down the middle of the hall. Standing off the walls is the
     // point: it gives the room a route around it instead of a single lane, and
     // somewhere to put a beaker down that is not on top of a machine.
-    for x in [-3.5f32, 2.0] {
+    for x in [-3.5f32] {
         solid_box(
             &mut commands,
             &assets.cube,
@@ -1900,6 +1910,11 @@ fn spawn_machine_at(commands: &mut Commands, id: &str, placement: &MachinePlacem
             commands
                 .entity(machine)
                 .insert((Hopper::default(), crate::machines::HopperResidue::default()));
+        }
+        MachineKind::SynthesisBench => {
+            commands
+                .entity(machine)
+                .insert(crate::bench::BenchState::default());
         }
         MachineKind::ReactionChamber => {
             commands.entity(machine).insert(Thermostat::default());
@@ -2523,7 +2538,7 @@ mod tests {
     #[test]
     fn the_fallback_registry_spawns_two_independent_core_lanes() {
         let spots = legacy_machine_spots();
-        assert_eq!(spots.len(), 12);
+        assert_eq!(spots.len(), 13);
 
         let mut app = App::new();
         app.insert_resource(spots)
@@ -2539,7 +2554,7 @@ mod tests {
                 (entity, id.0.clone(), machine.kind, *transform)
             })
             .collect();
-        assert_eq!(placed.len(), 12);
+        assert_eq!(placed.len(), 13);
         for kind in MachineKind::ALL {
             let expected = if matches!(
                 kind,
@@ -2898,25 +2913,19 @@ mod tests {
 
         assert!(!world.contains_resource::<MapReady>());
         assert!(world.resource::<WalkableAreas>().regions().is_empty());
-        assert!(
-            world
-                .resource::<CrisisSpots>()
-                .get("old.incident")
-                .is_none()
-        );
+        assert!(world
+            .resource::<CrisisSpots>()
+            .get("old.incident")
+            .is_none());
         assert!(world.resource::<MachineSpots>().is_empty());
-        assert!(
-            world
-                .resource::<crate::crew::Departments>()
-                .home("Engineering")
-                .is_none()
-        );
-        assert!(
-            world
-                .resource::<crate::nav::NavGraph>()
-                .path(Vec3::ZERO, Vec3::ONE)
-                .is_none()
-        );
+        assert!(world
+            .resource::<crate::crew::Departments>()
+            .home("Engineering")
+            .is_none());
+        assert!(world
+            .resource::<crate::nav::NavGraph>()
+            .path(Vec3::ZERO, Vec3::ONE)
+            .is_none());
     }
 
     #[test]

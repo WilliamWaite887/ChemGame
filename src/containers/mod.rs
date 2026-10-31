@@ -995,13 +995,13 @@ pub(crate) fn dress_containers(
     assets: Option<Res<ContainerAssets>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    containers: Query<(Entity, &Container), Added<Container>>,
+    containers: Query<(Entity, &Container, Option<&crate::bench::InBench>), Added<Container>>,
 ) {
     let Some(assets) = assets else {
         return;
     };
 
-    for (entity, container) in &containers {
+    for (entity, container, bench) in &containers {
         let kind = container.kind;
         let (radius, height) = kind.dimensions();
 
@@ -1038,9 +1038,11 @@ pub(crate) fn dress_containers(
         // future authored samples may arrive with a more useful replicated
         // label already, and presentation must not erase gameplay data just
         // because the local mesh was built a frame later.
-        commands
-            .entity(entity)
-            .insert_if_new(Interactable::new(kind.label()));
+        if !crate::bench::fixed_reaction(bench) {
+            commands
+                .entity(entity)
+                .insert_if_new(Interactable::new(kind.label()));
+        }
 
         // The liquid is a child cylinder, scaled down as the container empties.
         // It starts invisible because a fresh container is empty; the first
@@ -1113,16 +1115,15 @@ fn spawn_starting_glassware(
     if restored.is_some_and(|restored| restored.loaded_from_disk()) {
         return;
     }
-    // Authored Chemistry islands: TB (88, -80) and (88, 140) map to
-    // (2, -2.2) and (-3.5, -2.2). Machines sit at z=-5.05; the
-    // north edge is the clear player-facing side of each tabletop.
+    // The clear front edge of the sink island (TB 88, 140) is at world
+    // (-3.5, -2.2). Leave the synthesis bench at (2, -2.2) clear for apparatus.
     for (kind, x) in [
-        (ContainerKind::Beaker, 1.15),
-        (ContainerKind::Beaker, 1.60),
-        (ContainerKind::LargeBeaker, 2.05),
-        (ContainerKind::LargeBeaker, 2.50),
-        (ContainerKind::LargeBeaker, 2.85),
-        (ContainerKind::Syringe, -3.45),
+        (ContainerKind::Beaker, -4.55),
+        (ContainerKind::Beaker, -4.20),
+        (ContainerKind::LargeBeaker, -3.85),
+        (ContainerKind::LargeBeaker, -3.50),
+        (ContainerKind::LargeBeaker, -3.15),
+        (ContainerKind::Syringe, -2.82),
         (ContainerKind::Mop, -2.50),
     ] {
         let height = kind.dimensions().1;
@@ -1148,7 +1149,7 @@ pub struct DropRequested;
 type Pickable<'w, 's> = Query<
     'w,
     's,
-    (),
+    Option<&'static crate::bench::InBench>,
     Or<(
         With<Container>,
         With<Produce>,
@@ -1159,6 +1160,7 @@ type Pickable<'w, 's> = Query<
         With<crate::combat::MeleeWeapon>,
         With<crate::spy::AssayCartridge>,
         With<crate::changeling::ContainmentCase>,
+        With<crate::bench::BenchModuleKit>,
     )>,
 >;
 
@@ -1195,7 +1197,9 @@ fn handle_pickup(
         {
             continue;
         }
-        if !pickable.contains(request.target)
+        if !pickable
+            .get(request.target)
+            .is_ok_and(|slot| !crate::bench::fixed_reaction(slot))
             || held.contains(request.target)
             || inventory.contains(request.target)
         {
@@ -1221,6 +1225,7 @@ fn handle_pickup(
         item.remove::<InSlot>()
             .remove::<InSlotB>()
             .remove::<InSlotC>()
+            .remove::<crate::bench::InBench>()
             .insert(InventorySlot {
                 owner: player,
                 slot,
@@ -1643,7 +1648,7 @@ fn hide_stored_items(
 }
 
 /// Scales and tints the liquid mesh to match its container's contents.
-fn update_liquid_visuals(
+pub(crate) fn update_liquid_visuals(
     db: Option<Res<ChemDb>>,
     containers: Query<&Container, Changed<Container>>,
     mut liquids: Query<(
@@ -1743,6 +1748,38 @@ mod stack_tests {
 mod tests {
     use super::*;
     use bevy::ecs::system::SystemState;
+
+    #[test]
+    fn direct_pickup_cannot_remove_a_fixed_bench_reaction_vessel() {
+        let mut app = App::new();
+        app.add_message::<FromClient<InteractRequested>>()
+            .add_systems(Update, handle_pickup);
+        app.world_mut().spawn((
+            Chemist {
+                client: ClientId::Server,
+            },
+            ActiveHand::default(),
+        ));
+        let bench = app.world_mut().spawn_empty().id();
+        let fixed = app
+            .world_mut()
+            .spawn((
+                Container::new(ContainerKind::LargeBeaker),
+                crate::bench::InBench {
+                    bench,
+                    socket: crate::bench::BenchSocket::Reaction,
+                },
+            ))
+            .id();
+        app.world_mut().write_message(FromClient {
+            client_id: ClientId::Server,
+            message: InteractRequested { target: fixed },
+        });
+        app.update();
+        assert!(app.world().get::<InventorySlot>(fixed).is_none());
+        assert!(app.world().get::<HeldBy>(fixed).is_none());
+        assert!(app.world().get::<crate::bench::InBench>(fixed).is_some());
+    }
 
     /// Picking something up should put it in a hand while one is free, and
     /// only then start filling the pack — a beaker you just picked up is no

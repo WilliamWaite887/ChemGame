@@ -2060,4 +2060,46 @@
         metabolism: Some(0.05),
         effects: [Harm(Toxin, 0.6)],
     ),
+
+    (id: "spent_medium", name: "Spent medium", color: (0.56, 0.64, 0.62), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "saline_glucose_unfinished", name: "Saline Glucose - unfinished", color: (0.760, 0.778, 0.748), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "stabilizing_agent_unfinished", name: "Stabilizing Agent - unfinished", color: (0.592, 0.604, 0.580), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "synthflesh_unfinished", name: "Synthflesh - unfinished", color: (0.736, 0.508, 0.472), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "synthflesh_conditioned", name: "Synthflesh - conditioned", color: (0.781, 0.458, 0.407), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "epinephrine_unfinished", name: "Epinephrine - unfinished", color: (0.748, 0.748, 0.652), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "epinephrine_conditioned", name: "Epinephrine - conditioned", color: (0.798, 0.798, 0.662), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "pentetic_acid_unfinished", name: "Pentetic Acid - unfinished", color: (0.592, 0.736, 0.604), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "pentetic_acid_conditioned", name: "Pentetic Acid - activated", color: (0.577, 0.781, 0.594), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "pyroxadone_unfinished", name: "Pyroxadone - unfinished", color: (0.736, 0.382, 0.292), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "pyroxadone_conditioned", name: "Pyroxadone - conditioned", color: (0.781, 0.280, 0.152), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "penthrite_unfinished", name: "Penthrite - unfinished", color: (0.772, 0.724, 0.598), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "penthrite_conditioned", name: "Penthrite - conditioned", color: (0.832, 0.764, 0.586), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "rdx_unfinished", name: "Rdx - unfinished", color: (0.772, 0.772, 0.712), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "rdx_conditioned", name: "Rdx - conditioned", color: (0.832, 0.832, 0.747), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "tatp_unfinished", name: "Tatp - unfinished", color: (0.784, 0.772, 0.724), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "tatp_conditioned", name: "Tatp - conditioned", color: (0.849, 0.832, 0.764), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "regenerative_jelly_unfinished", name: "Regenerative Jelly - unfinished", color: (0.700, 0.304, 0.820), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "regenerative_jelly_conditioned", name: "Regenerative Jelly - conditioned", color: (0.730, 0.169, 0.900), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "maintenance_digest", name: "Maintenance digest", color: (0.784, 0.784, 0.760), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
+
+    (id: "maintenance_conditioned", name: "Maintenance concentrate", color: (0.849, 0.849, 0.815), treats: Some("Unfinished process material. Follow the recorded method to finish the batch."), intentionally_inert: true, material: (residue: true)),
 ]

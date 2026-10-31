@@ -841,11 +841,17 @@ fn play_reaction_sfx(
 ) {
     last.retain(|entity, _| transforms.contains(*entity));
     for report in fired.read() {
+        if report.reactions.is_empty() && report.effects.is_empty() {
+            continue;
+        }
         // A recipe completing chimes. Material chemistry speaks for itself:
         // burning has its own crackle loop (`sync_machine_loops`), a
         // water-reactive bang is the hazard's explosion, and only
         // neutralization is left to sizzle.
         let sound = if !report.reactions.is_empty() {
+            if !report.chime {
+                continue;
+            }
             Sfx::ReactionOccurred
         } else if report.effects.iter().any(|effect| {
             matches!(

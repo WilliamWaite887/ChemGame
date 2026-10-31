@@ -63,7 +63,7 @@ pub mod steam;
 /// Explicit revision for replicated Rust types that are not represented by
 /// the authored chemistry catalogs below. Bump it when one of those wire
 /// shapes changes incompatibly.
-const PROTOCOL_REVISION: u64 = 59;
+const PROTOCOL_REVISION: u64 = 62;
 
 /// FNV-1a is deliberately small and `const`: the protocol id is derived at
 /// compile time from every catalog whose list position crosses the wire.
@@ -93,6 +93,7 @@ const fn chemistry_protocol_id(
     let hash = fingerprint_bytes(hash, reactions);
     let hash = fingerprint_bytes(hash, produce);
     let hash = fingerprint_bytes(hash, statuses);
+    let hash = fingerprint_bytes(hash, crate::bench::CATALOG_RON.as_bytes());
     fingerprint_bytes(hash, containers)
 }
 
@@ -930,6 +931,11 @@ fn register_replication(app: &mut App) {
         // The Medical donation box's lock, which both ends' panels draw.
         .replicate::<crate::machines::DonationSealed>()
         .replicate::<Machine>()
+        .replicate::<crate::bench::BenchState>()
+        .replicate::<crate::bench::BenchAgitation>()
+        .replicate::<crate::bench::InBench>()
+        .replicate::<crate::bench::BenchModuleKit>()
+        .replicate::<crate::bench::MixerFeed>()
         .replicate::<Buffer>()
         // Carries the Mixing Chamber's otherwise non-derivable preparation
         // provenance plus its visible batch clock.

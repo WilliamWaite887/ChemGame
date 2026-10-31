@@ -757,6 +757,7 @@ pub enum NpcRequisitionKind {
     /// A bed of one crop, grown for Chemistry and left in the Shared Storage
     /// locker. Appended: client messages carry the variant index.
     IvyCrop(produce::ProduceId),
+    LindqvistBench(crate::bench::BenchModuleKind),
 }
 
 impl NpcRequisitionKind {
@@ -771,7 +772,8 @@ impl NpcRequisitionKind {
             | NpcRequisitionKind::LindqvistPressureSprayer
             | NpcRequisitionKind::LindqvistWrench
             | NpcRequisitionKind::LindqvistAxe
-            | NpcRequisitionKind::LindqvistChemicalJet => "Tech Lindqvist",
+            | NpcRequisitionKind::LindqvistChemicalJet
+            | NpcRequisitionKind::LindqvistBench(_) => "Tech Lindqvist",
             NpcRequisitionKind::BexBaton | NpcRequisitionKind::BexStaff => crate::social::BEX,
         }
     }
@@ -837,6 +839,10 @@ impl NpcRequisitionKind {
             NpcRequisitionKind::SatoPack(id) => station.config.supply.pack(id)?.cost,
             NpcRequisitionKind::SatoWaterGun => WATER_GUN_COST,
             NpcRequisitionKind::LindqvistOverclock => OVERCLOCK_COST,
+            NpcRequisitionKind::LindqvistBench(module) => {
+                (crate::bench::BenchCatalog::default().module_prices[module.index()] / PRICE_SCALE)
+                    as i32
+            }
             NpcRequisitionKind::LindqvistSyringeGun => SYRINGE_GUN_COST,
             NpcRequisitionKind::LindqvistPressureSprayer => PRESSURE_SPRAYER_COST,
             NpcRequisitionKind::LindqvistWrench => WRENCH_COST,
@@ -883,7 +889,8 @@ impl NpcRequisitionKind {
             | NpcRequisitionKind::LindqvistWrench
             | NpcRequisitionKind::BexBaton
             | NpcRequisitionKind::BexStaff
-            | NpcRequisitionKind::LindqvistAxe => vec![None],
+            | NpcRequisitionKind::LindqvistAxe
+            | NpcRequisitionKind::LindqvistBench(_) => vec![None],
         }
     }
 
@@ -983,6 +990,11 @@ pub fn apply_npc_requisition(
                 return false;
             };
             restock::queue_glassware_purchase(pending, pack.beakers, pack.large);
+            true
+        }
+        NpcRequisitionKind::LindqvistBench(module) => {
+            let item = crate::bench::spawn_module(commands, module);
+            post(commands, mail, item, None);
             true
         }
         NpcRequisitionKind::LindqvistOverclock => {
@@ -1174,6 +1186,7 @@ fn handle_npc_requisition(
     mut residents: crate::crew::AvailableResidents,
     mut botany: Option<ResMut<crate::utility_ai::BotanyWorkState>>,
     mut radio: ResMut<RadioLog>,
+    mut knowledge: Option<ResMut<Knowledge>>,
 ) {
     // Only `StationData` is unconditionally required — `catalog` is Ivy-only
     // and is threaded through as an `Option`, so Sato's/Lindqvist's own
@@ -1187,6 +1200,14 @@ fn handle_npc_requisition(
     for request in requests.read() {
         if !is_board(request.board, &boards) {
             continue;
+        }
+        if let NpcRequisitionKind::LindqvistBench(module) = request.kind {
+            if !knowledge.as_ref().is_some_and(|k| {
+                k.mastery.module_available(module)
+                    && !k.mastery.purchased_modules.contains(&module.index())
+            }) {
+                continue;
+            }
         }
         let already_present = produce::courier_present(request.kind.owner(), &present_crew);
         let needs = request
@@ -1214,6 +1235,11 @@ fn handle_npc_requisition(
             request.kind,
         ) {
             continue;
+        }
+        if let NpcRequisitionKind::LindqvistBench(module) = request.kind {
+            if let Some(k) = knowledge.as_mut() {
+                k.mastery.purchased_modules.insert(module.index());
+            }
         }
         radio.push(
             RadioEntry::new(

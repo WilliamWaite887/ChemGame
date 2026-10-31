@@ -58,7 +58,11 @@ pub(crate) fn parse_amount(text: &str) -> Option<Units> {
         return None;
     }
     let (whole, decimals) = text.split_once('.').unwrap_or((text, ""));
-    let whole: i32 = if whole.is_empty() { 0 } else { whole.parse().ok()? };
+    let whole: i32 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
     let hundredths: i32 = format!("{decimals:0<2}").parse().ok()?;
     let raw = whole.checked_mul(Units::SCALE)?.checked_add(hundredths)?;
     (raw > 0 && raw <= 10_000 * Units::SCALE).then_some(Units::from_raw(raw))
@@ -432,7 +436,12 @@ fn place_name(slot: MachineSlot) -> &'static str {
 
 /// The Send-to toggle: one lit button per place this side can pour into, so
 /// where a click goes is readable before clicking anything.
-fn send_to(parent: &mut ChildSpawnerCommands, from: MachineSlot, to: MachineSlot, options: &[MachineSlot]) {
+fn send_to(
+    parent: &mut ChildSpawnerCommands,
+    from: MachineSlot,
+    to: MachineSlot,
+    options: &[MachineSlot],
+) {
     parent.spawn(label("SEND TO", 12.0, TEXT_DIM));
     // Never wraps: the choices sit side by side at equal widths.
     parent
@@ -678,6 +687,29 @@ pub(super) fn body(
     let locked = agitation.is_some();
     let custom = amount.units();
     if !locked {
+        panel.spawn(wrap_row()).with_children(|r| {
+            r.spawn(label("METER A → CHAMBER", 12.0, TEXT_SECONDARY));
+            let dose = custom.unwrap_or(Units::whole(10));
+            for rate in [1.0, 2.0, 4.0, 8.0] {
+                r.spawn(button(
+                    format!("{dose} at {rate:.0}u/s"),
+                    crate::bench::ui::MixerControl {
+                        rate,
+                        amount: dose,
+                        running: true,
+                    },
+                ));
+            }
+            r.spawn(button(
+                "Stop feed",
+                crate::bench::ui::MixerControl {
+                    rate: 1.0,
+                    amount: dose,
+                    running: false,
+                },
+            ));
+        });
+
         panel.spawn(wrap_row()).with_children(|line| {
             line.spawn(label(
                 "CUSTOM AMOUNT",
@@ -1040,9 +1072,18 @@ mod tests {
     fn send_to_choices_pour_where_they_say() {
         use MachineSlot::*;
         let (r, n) = (ReagentId(0), Units::ONE);
-        assert!(matches!(transfer(r, n, A, C), PanelAction::ToBuffer(_, _, A)));
-        assert!(matches!(transfer(r, n, B, A), PanelAction::ToOtherBeaker(_, _, B)));
-        assert!(matches!(transfer(r, n, C, B), PanelAction::ToContainer(_, _, B)));
+        assert!(matches!(
+            transfer(r, n, A, C),
+            PanelAction::ToBuffer(_, _, A)
+        ));
+        assert!(matches!(
+            transfer(r, n, B, A),
+            PanelAction::ToOtherBeaker(_, _, B)
+        ));
+        assert!(matches!(
+            transfer(r, n, C, B),
+            PanelAction::ToContainer(_, _, B)
+        ));
     }
 
     #[test]
@@ -1051,7 +1092,9 @@ mod tests {
         assert_eq!(parse_amount(" 2.75 "), Some(Units::from_raw(275)));
         assert_eq!(parse_amount(".5"), Some(Units::from_raw(50)));
         assert_eq!(parse_amount("3."), Some(Units::whole(3)));
-        for bad in ["", ".", "0.00", "0.004", "1.2.3", "-3", "2u", "abc", "99999"] {
+        for bad in [
+            "", ".", "0.00", "0.004", "1.2.3", "-3", "2u", "abc", "99999",
+        ] {
             assert_eq!(parse_amount(bad), None, "{bad}");
         }
     }

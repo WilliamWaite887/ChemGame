@@ -312,4 +312,25 @@
     related: ["ratios", "purity", "catalysts", "dose"],
     source: "docs/chemistry-player-guide.md; current chemistry and machine handlers",
 )
+,
+(
+    id: "bench", group: "Lab equipment", title: "Synthesis bench",
+    keywords: "table gravity feed pump heat cooling staged unfinished condition maturation",
+    summary: "Work on visible mixtures from your first shift; later synthesis adds process stages.",
+    steps: ["Reaction is fixed. Feed and collection beakers are removable. Pour prepared mixtures into Reaction or feed gradually; Agitate combines separately prepared feeds.", "Follow each recorded stage. Temperature and pH controls act on the reaction vessel. Transferring unfinished material never completes it.", "Tech Lindqvist sells modules unlocked through practice and mastery. Collect the kit from the mailbox, hold it, then choose Install at the bench."],
+    watch: "The bench heats more slowly and holds smaller vessels than specialist equipment. Gravity valves need supervision; installed pumps offer exact cutoffs.",
+    experiment: "Try the optional Visible synthesis and measured feeding exercise.",
+    diagram: "Feed A / Feed B → Reaction → Collection",
+    related: ["mixer", "temperature", "purity", "mastery"], source: "Current synthesis bench and chemistry process rules",
+),
+(
+    id: "mastery", group: "Getting started", title: "Ingredient mastery",
+    keywords: "automatic stock dispenser automation precursor ingredient mastery progression modules",
+    summary: "Master familiar preparation by successfully using manufactured ingredients in later recipes.",
+    steps: ["Make at least 5u of an ingredient yourself. Any recipe-produced ingredient can qualify, regardless of its book category.", "Complete three downstream batches: at least 5u finished product at 50% purity, consuming at least 1u of the ingredient. Productive catalysts use their required amount. The same method may repeat.", "Mastered ingredients appear at the ChemMaster 5000 at its current stock purity. Practice also unlocks bench-module purchases from Tech Lindqvist."],
+    watch: "Scanning, packaging, failed reactions, and repeatedly subdividing one production run do not earn extra batch credits.",
+    experiment: "Check a recorded ingredient's mastery progress in the recipe book.",
+    diagram: "Manufacture → three downstream batches → automatic stock",
+    related: ["bench", "chains", "chemmaster5000"], source: "Current ingredient mastery and manufacturing evidence rules",
+)
 ]

@@ -9,6 +9,7 @@ pub(crate) enum Target {
     Packaging(Entity),
     /// A typed transfer amount at the ChemMaster 5000 or Mixing Chamber.
     Amount(Entity),
+    BenchNumber(Entity, u8),
     Search,
     SaveName,
     NewCareerName,
@@ -68,7 +69,12 @@ impl Session {
         match key {
             KeyCode::Enter | KeyCode::NumpadEnter => self.finish(Outcome::Submit),
             KeyCode::Escape => self.finish(Outcome::Cancel),
-            KeyCode::Tab if matches!(self.target, Some(Target::Packaging(_) | Target::Amount(_))) => {
+            KeyCode::Tab
+                if matches!(
+                    self.target,
+                    Some(Target::Packaging(_) | Target::Amount(_) | Target::BenchNumber(..))
+                ) =>
+            {
                 self.finish(Outcome::Cancel)
             }
             KeyCode::Tab => {}
@@ -102,7 +108,10 @@ impl Session {
     /// Amount fields get the numpad, for every input device: a controller
     /// has no keys, and a mouse can click it as easily as type.
     fn numeric(&self) -> bool {
-        matches!(self.target, Some(Target::Amount(_)))
+        matches!(
+            self.target,
+            Some(Target::Amount(_) | Target::BenchNumber(..))
+        )
     }
     fn finish(&mut self, outcome: Outcome) {
         if outcome == Outcome::Cancel {
@@ -186,6 +195,7 @@ fn select_and_edit(
     packaging: Option<Res<crate::ui::mixing::PackagingDraft>>,
     amount: Option<Res<crate::ui::mixing::AmountDraft>>,
     book: Option<Res<crate::textbook::TextbookView>>,
+    bench: Option<Res<crate::bench::ui::BenchNumberDraft>>,
     rename: Option<Res<crate::menu::PendingRename>>,
     new_career: Option<Res<crate::menu::PendingNewCareer>>,
     menu_screen: Option<Res<State<crate::menu::MenuScreen>>>,
@@ -226,21 +236,30 @@ fn select_and_edit(
                 )
             })
         } else {
-            packaging.as_ref().filter(|d| d.editing).and_then(|d| {
-                d.machine.map(|e| {
-                    (
-                        Target::Packaging(e),
-                        d.text.clone(),
-                        crate::labels::MAX_LABEL,
-                    )
+            bench
+                .as_ref()
+                .filter(|d| d.editing)
+                .and_then(|d| {
+                    d.bench
+                        .map(|e| (Target::BenchNumber(e, d.field), d.text.clone(), 8))
                 })
-            })
-            .or_else(|| {
-                amount.as_ref().filter(|d| d.editing).and_then(|d| {
-                    d.machine
-                        .map(|e| (Target::Amount(e), d.text.clone(), 8))
+                .or_else(|| {
+                    packaging.as_ref().filter(|d| d.editing).and_then(|d| {
+                        d.machine.map(|e| {
+                            (
+                                Target::Packaging(e),
+                                d.text.clone(),
+                                crate::labels::MAX_LABEL,
+                            )
+                        })
+                    })
                 })
-            })
+                .or_else(|| {
+                    amount
+                        .as_ref()
+                        .filter(|d| d.editing)
+                        .and_then(|d| d.machine.map(|e| (Target::Amount(e), d.text.clone(), 8)))
+                })
         }
     } else {
         None
@@ -457,10 +476,10 @@ fn draw_keyboard(
     if drawn {
         return;
     }
-    if let Some(Target::Amount(machine)) = editor.session.target {
-        let accent = machines
-            .get(machine)
-            .map_or(crate::ui::BOOK_ACCENT, |m| crate::ui::machine_accent(m.kind));
+    if let Some(Target::Amount(machine) | Target::BenchNumber(machine, _)) = editor.session.target {
+        let accent = machines.get(machine).map_or(crate::ui::BOOK_ACCENT, |m| {
+            crate::ui::machine_accent(m.kind)
+        });
         draw_numpad(&mut commands, caption, accent);
         return;
     }
@@ -525,8 +544,16 @@ fn draw_keyboard(
 /// A calculator-style pad for typing an amount, framed like the machine
 /// panel it opened from: same chrome, accent, readout box and button tones.
 fn draw_numpad(commands: &mut Commands, caption: String, accent: Color) {
-    use crate::ui::{label, styled_button, ButtonTone, LABEL_INK, PANEL_BG, SECTION_BG, TEXT, TEXT_DIM};
-    let key = |text: char| (text.to_string(), KeyboardKey::Character(text), ButtonTone::Choice);
+    use crate::ui::{
+        label, styled_button, ButtonTone, LABEL_INK, PANEL_BG, SECTION_BG, TEXT, TEXT_DIM,
+    };
+    let key = |text: char| {
+        (
+            text.to_string(),
+            KeyboardKey::Character(text),
+            ButtonTone::Choice,
+        )
+    };
     let rows = [
         [key('7'), key('8'), key('9')],
         [key('4'), key('5'), key('6')],
@@ -653,7 +680,10 @@ mod tests {
         session.insert("1a2.-5u");
         assert_eq!(session.text, "12.5");
         session.insert("6.79");
-        assert_eq!(session.text, "12.56", "a third decimal or second point never lands");
+        assert_eq!(
+            session.text, "12.56",
+            "a third decimal or second point never lands"
+        );
     }
 
     #[test]

@@ -1,0 +1,9 @@
+(
+    gravity_rate: 2.0,
+    pump_rate: 4.0,
+    thermal_response: 0.09,
+    ambient_response: 0.06,
+    heating_range: (293.15, 600.0),
+    cooling_range: (173.0, 293.15),
+    module_prices: (40, 60, 80, 120),
+)

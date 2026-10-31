@@ -84,7 +84,7 @@ pub enum ReactionEffect {
 /// Amounts are preparation ratios as well as minimum amounts. Listing them
 /// here, rather than only listing reagent names, makes catalysts such as the
 /// plasma in dexalin explicit in the reference-book data.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 pub enum ReactionProcessDef {
     #[default]
     Ambient,
@@ -92,19 +92,25 @@ pub enum ReactionProcessDef {
         side_a: Vec<(String, Units)>,
         side_b: Vec<(String, Units)>,
     },
+    Staged {
+        stages: Vec<crate::process::ProcessStageDef>,
+        #[serde(default)]
+        faults: Vec<ReactionDef>,
+    },
 }
 
 /// A resolved [`ReactionProcessDef`].
 ///
 /// Reagent names have become ids, so the game can inspect preparation sides
 /// without doing string lookups every frame.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ReactionProcess {
     Ambient,
     Agitated {
         side_a: Vec<(ReagentId, Units)>,
         side_b: Vec<(ReagentId, Units)>,
     },
+    Staged,
 }
 
 impl ReactionProcess {
@@ -139,14 +145,25 @@ impl ReactionActivation {
     pub fn reactions(&self) -> impl Iterator<Item = ReactionId> + '_ {
         self.reactions.iter().copied()
     }
+
+    /// Combines preparation carried by two physical mixtures in this database.
+    pub fn merge(&mut self, other: &Self) {
+        for id in other.reactions() {
+            if !self.contains(id) {
+                self.reactions.push(id);
+            }
+        }
+    }
 }
 
 /// A reaction as written in `assets/data/reactions.ron`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReactionDef {
     /// Legacy recipe identity retained for saved knowledge; material families perform it.
     #[serde(default)]
     pub material_only: bool,
+    #[serde(default)]
+    pub competition_group: Option<String>,
     pub id: String,
     /// Consumed, in ratio. `("oxygen", 1)` means one part oxygen.
     pub reactants: Vec<(String, Units)>,
@@ -213,6 +230,8 @@ pub struct ReactionDef {
 /// A reaction with its reagent names resolved to ids.
 #[derive(Clone, Debug)]
 pub struct Reaction {
+    pub competition_group: Option<String>,
+    pub stage: Option<crate::process::ProcessStage>,
     pub material_only: bool,
     pub residue: bool,
     pub id: ReactionId,
@@ -387,6 +406,16 @@ impl Reaction {
         if !dt.is_finite() || !rate.is_positive() {
             return None;
         }
+        if let Some(stage) = &self.stage {
+            let factor = if stage.warm_tradeoff {
+                2.0_f64
+                    .powf((temperature.0 - self.min_temp.unwrap_or(temperature).0) as f64 / 10.0)
+                    .clamp(1.0, 4.0)
+            } else {
+                1.0
+            };
+            return Some(Units::from_f64(rate.as_f64() * factor * dt.max(0.0) as f64));
+        }
         let thermal_factor = self
             .min_temp
             .map(|minimum| (0.5 + (temperature.0 - minimum.0) / 100.0).clamp(0.5, 2.5))
@@ -403,6 +432,8 @@ impl Reaction {
 #[derive(Clone, Debug, Default)]
 pub struct ReactionSet {
     reactions: Vec<Reaction>,
+    stages: Vec<Reaction>,
+    pub(crate) spent_medium: Option<ReagentId>,
     pub(crate) materials: crate::material::MaterialCatalog,
 }
 
@@ -437,6 +468,7 @@ impl ReactionSet {
         let products = resolve(&def.products)?;
         let process = match &def.process {
             ReactionProcessDef::Ambient => ReactionProcess::Ambient,
+            ReactionProcessDef::Staged { .. } => ReactionProcess::Staged,
             ReactionProcessDef::Agitated { side_a, side_b } => ReactionProcess::Agitated {
                 side_a: resolve(side_a)?,
                 side_b: resolve(side_b)?,
@@ -476,7 +508,17 @@ impl ReactionSet {
             .collect();
 
         let id = ReactionId(self.reactions.len() as u32);
+        let faults = match &def.process {
+            ReactionProcessDef::Staged { faults, .. } => faults.clone(),
+            _ => Vec::new(),
+        };
+        let staged = match &def.process {
+            ReactionProcessDef::Staged { stages, .. } => stages.clone(),
+            _ => Vec::new(),
+        };
         self.reactions.push(Reaction {
+            competition_group: def.competition_group,
+            stage: None,
             material_only: def.material_only,
             residue: products
                 .first()
@@ -502,7 +544,198 @@ impl ReactionSet {
             effects: def.effects,
             hints: def.hints,
         });
+        if !staged.is_empty() {
+            self.insert_stages(id, staged, reagents)?;
+            self.insert_faults(id, faults, reagents)?;
+        } else if matches!(self.get(id).process, ReactionProcess::Staged) {
+            return Err(ChemDataError::InvalidReactionField {
+                reaction: self.get(id).key.clone(),
+                field: "empty staged process",
+            });
+        }
         Ok(id)
+    }
+
+    /// Executable physical chemistry, including private phases and process failures.
+    /// Public knowledge and recipe trees must use `iter` instead.
+    pub fn physical_reactions(&self) -> impl Iterator<Item = &Reaction> {
+        self.reactions.iter().chain(&self.stages)
+    }
+
+    pub fn is_process_material(&self, reagent: ReagentId) -> bool {
+        self.stages.iter().any(|r| {
+            r.products.iter().any(|(id, _)| *id == reagent)
+                && !self.get(r.id).products.iter().any(|(id, _)| *id == reagent)
+        })
+    }
+
+    pub fn stages(&self, parent: ReactionId) -> impl Iterator<Item = &Reaction> {
+        self.stages.iter().filter(move |r| {
+            r.stage
+                .as_ref()
+                .is_some_and(|s| s.parent == parent && !s.fault)
+        })
+    }
+
+    pub fn faults(&self, parent: ReactionId) -> impl Iterator<Item = &Reaction> {
+        self.stages.iter().filter(move |r| {
+            r.stage
+                .as_ref()
+                .is_some_and(|s| s.parent == parent && s.fault)
+        })
+    }
+
+    fn insert_faults(
+        &mut self,
+        parent: ReactionId,
+        defs: Vec<ReactionDef>,
+        reagents: &ReagentRegistry,
+    ) -> Result<(), ChemDataError> {
+        for (ordinal, def) in defs.into_iter().enumerate() {
+            crate::validate_reaction_def(&def)?;
+            if !matches!(def.process, ReactionProcessDef::Ambient) {
+                return Err(ChemDataError::InvalidReactionField {
+                    reaction: def.id,
+                    field: "nested process fault",
+                });
+            }
+            let mut temporary = ReactionSet::new();
+            temporary.insert(def, reagents)?;
+            let mut r = temporary.reactions.remove(0);
+            if !r.residue {
+                return Err(ChemDataError::InvalidReactionField {
+                    reaction: r.key,
+                    field: "fault must produce residue",
+                });
+            }
+            r.id = parent;
+            r.stage = Some(crate::process::ProcessStage {
+                parent,
+                ordinal,
+                title: r.key.clone(),
+                role: crate::StageRole::Formation,
+                feed_guard: None,
+                warm_tradeoff: false,
+                fault: true,
+                public_scale_denominator: Units::ONE,
+            });
+            self.stages.push(r);
+        }
+        Ok(())
+    }
+
+    fn insert_stages(
+        &mut self,
+        parent: ReactionId,
+        defs: Vec<crate::process::ProcessStageDef>,
+        reagents: &ReagentRegistry,
+    ) -> Result<(), ChemDataError> {
+        use crate::process::{FeedGuard, ProcessStage, StageRole};
+        let invalid = || ChemDataError::InvalidReactionField {
+            reaction: self.get(parent).key.clone(),
+            field: "staged process",
+        };
+        // Ordered, acyclic material path: each step may consume original inputs or
+        // material made earlier. The complete net must equal the public formula.
+        let mut balance = BTreeMap::<ReagentId, i64>::new();
+        let mut available: std::collections::HashSet<_> = self
+            .get(parent)
+            .reactants
+            .iter()
+            .chain(&self.get(parent).catalysts)
+            .map(|(id, _)| *id)
+            .collect();
+        if defs.iter().filter(|d| d.role == StageRole::Finish).count() != 1
+            || defs.last().is_none_or(|d| d.role != StageRole::Finish)
+        {
+            return Err(invalid());
+        }
+        let mut compiled = Vec::new();
+        for (ordinal, def) in defs.into_iter().enumerate() {
+            if def.title.trim().is_empty()
+                || !matches!(def.reaction.process, ReactionProcessDef::Ambient)
+            {
+                return Err(invalid());
+            }
+            crate::validate_reaction_def(&def.reaction)?;
+            let mut temporary = ReactionSet::new();
+            temporary.insert(def.reaction, reagents)?;
+            let mut reaction = temporary.reactions.remove(0);
+            if reaction
+                .reactants
+                .iter()
+                .chain(&reaction.catalysts)
+                .any(|(id, _)| !available.contains(id))
+                || reaction.rate.is_none()
+            {
+                return Err(invalid());
+            }
+            for &(id, amount) in &reaction.reactants {
+                *balance.entry(id).or_default() -= amount.raw() as i64;
+            }
+            for &(id, amount) in &reaction.products {
+                *balance.entry(id).or_default() += amount.raw() as i64;
+                available.insert(id);
+            }
+            let guard = if let Some(g) = def.feed_guard {
+                if !g.maximum_fraction.is_finite() || !(0.0..1.0).contains(&g.maximum_fraction) {
+                    return Err(invalid());
+                }
+                Some(FeedGuard {
+                    reagent: reagents.id_of(&g.reagent).ok_or_else(invalid)?,
+                    maximum_fraction: g.maximum_fraction,
+                    waste: g
+                        .waste
+                        .as_deref()
+                        .map(|w| reagents.id_of(w).ok_or_else(invalid))
+                        .transpose()?,
+                })
+            } else {
+                None
+            };
+            // Unary phase changes use 1:1 liquid units. A 4:4 declaration
+            // otherwise strands hundredths after yield loss and rounds a 1u/s
+            // maturation into 1.2u/s at the game's 0.1s quantum.
+            let denominator = if reaction.reactants.len() == 1
+                && reaction.products.len() == 1
+                && reaction.reactants[0].1 == reaction.products[0].1
+            {
+                let denominator = reaction.reactants[0].1;
+                reaction.reactants[0].1 = Units::ONE;
+                reaction.products[0].1 = Units::ONE;
+                reaction.rate = reaction.rate.map(|r| r.scaled(denominator, Units::ONE));
+                denominator
+            } else {
+                Units::ONE
+            };
+            reaction.id = parent;
+            reaction.stage = Some(ProcessStage {
+                parent,
+                ordinal,
+                title: def.title,
+                role: def.role,
+                feed_guard: guard,
+                warm_tradeoff: def.warm_tradeoff,
+                fault: false,
+                public_scale_denominator: denominator,
+            });
+            compiled.push(reaction);
+        }
+        let mut expected = BTreeMap::<ReagentId, i64>::new();
+        for &(id, amount) in &self.get(parent).reactants {
+            *expected.entry(id).or_default() -= amount.raw() as i64;
+        }
+        for &(id, amount) in &self.get(parent).products {
+            *expected.entry(id).or_default() += amount.raw() as i64;
+        }
+        balance.retain(|_, v| *v != 0);
+        expected.retain(|_, v| *v != 0);
+        if balance != expected {
+            return Err(invalid());
+        }
+        self.spent_medium = reagents.id_of("spent_medium");
+        self.stages.extend(compiled);
+        Ok(())
     }
 
     pub fn get(&self, id: ReactionId) -> &Reaction {
@@ -541,6 +774,32 @@ impl ReactionSet {
     /// Call this before transferring either solution. The returned token is
     /// then passed to [`crate::resolve_step_with_activation`] while the
     /// combined batch runs.
+    /// Preparation remains valid while its ingredients remain, even if the
+    /// current temperature or pH pauses progress.
+    pub fn activation_pending(&self, solution: &Solution, activation: &ReactionActivation) -> bool {
+        activation.reactions().any(|id| {
+            self.get(id)
+                .reactants
+                .iter()
+                // A proportional transfer can temporarily leave only one side
+                // of a prepared mixture in a vessel. Retain its proof until
+                // all remaining reactants have left or been consumed.
+                .any(|(r, _)| solution.volume_of(*r).is_positive())
+        })
+    }
+
+    /// Restores authority-saved physical preparation evidence using stable keys.
+    pub fn restore_activation(&self, keys: &[String]) -> ReactionActivation {
+        ReactionActivation {
+            reactions: keys
+                .iter()
+                .filter_map(|key| self.find(key))
+                .filter(|r| matches!(r.process, ReactionProcess::Agitated { .. }))
+                .map(|r| r.id)
+                .collect(),
+        }
+    }
+
     pub fn activate_agitation(&self, first: &Solution, second: &Solution) -> ReactionActivation {
         let reactions = self
             .reactions

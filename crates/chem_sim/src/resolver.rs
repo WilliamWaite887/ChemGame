@@ -24,6 +24,9 @@ pub struct ReactionEvent {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResolveReport {
     pub materials: Vec<crate::MaterialEvent>,
+    pub stages: Vec<crate::StageEvent>,
+    pub production: Vec<crate::ProductionEvent>,
+    pub immediate_effects: Vec<ReactionEffect>,
     pub events: Vec<ReactionEvent>,
     /// True if the resolver stopped at [`MAX_ITERATIONS`] with reactions still
     /// pending — almost always a cycle in the data.
@@ -48,7 +51,12 @@ impl ResolveReport {
     /// actual progress and must be delivered now, not banked until a fuel runs out.
     pub fn take_material_report(&mut self) -> Self {
         let materials = std::mem::take(&mut self.materials);
-        let mut effects = Vec::new();
+        let mut effects = std::mem::take(&mut self.immediate_effects);
+        for effect in &effects {
+            if let Some(i) = self.effects.iter().position(|e| e == effect) {
+                self.effects.remove(i);
+            }
+        }
         for event in &materials {
             for effect in crate::material::effects(event) {
                 if let Some(index) = self.effects.iter().position(|e| *e == effect) {
@@ -58,13 +66,18 @@ impl ResolveReport {
         }
         Self {
             materials,
+            stages: std::mem::take(&mut self.stages),
+            production: std::mem::take(&mut self.production),
             effects,
             distinct_reagents: self.distinct_reagents,
             ..Default::default()
         }
     }
     pub fn reacted(&self) -> bool {
-        !self.events.is_empty() || !self.materials.is_empty()
+        !self.events.is_empty()
+            || !self.materials.is_empty()
+            || !self.stages.is_empty()
+            || !self.production.is_empty()
     }
 
     /// Distinct reactions that fired, in order of first firing. This is the
@@ -174,7 +187,7 @@ pub fn resolve_in_environment(
     // How much of each rated reaction's allowance this call has already used.
     // Without it a rate-capped reaction would simply be picked again on the
     // next pass and run its whole allowance up to `MAX_ITERATIONS` times over.
-    let mut spent: Vec<(ReactionId, Units)> = Vec::new();
+    let mut spent: Vec<(usize, Units)> = Vec::new();
     let mut material_spent = Vec::new();
 
     for _ in 0..MAX_ITERATIONS {
@@ -187,7 +200,8 @@ pub fn resolve_in_environment(
             report.materials.push(event);
             continue;
         }
-        let Some((reaction, scale)) = best_reaction(solution, reactions, dt, &spent, activation)
+        let Some((execution, reaction, scale)) =
+            best_reaction(solution, reactions, dt, &spent, activation)
         else {
             if let Some(event) =
                 reactions
@@ -200,26 +214,106 @@ pub fn resolve_in_environment(
             }
             return report;
         };
-        match spent.iter_mut().find(|(id, _)| *id == reaction.id) {
+        match spent.iter_mut().find(|(id, _)| *id == execution) {
             Some((_, total)) => *total += scale,
-            None => spent.push((reaction.id, scale)),
+            None => spent.push((execution, scale)),
         }
         let overheated = reaction.is_overheated(solution.temperature);
-        let product_purity = reaction.product_purity(solution);
+        let mut product_purity = reaction.product_purity(solution);
+        let off_spec = reaction
+            .stage
+            .as_ref()
+            .and_then(|s| s.feed_guard.as_ref())
+            .is_some_and(|g| {
+                solution.volume_of(g.reagent).as_f32() / solution.total_volume().as_f32().max(0.01)
+                    > g.maximum_fraction
+            });
+        let waste = reaction
+            .stage
+            .as_ref()
+            .and_then(|s| s.feed_guard.as_ref())
+            .and_then(|g| g.waste)
+            .filter(|_| off_spec);
+        if off_spec && waste.is_none() {
+            product_purity *= 0.5;
+        }
+        let before_products: Vec<_> = reaction
+            .products
+            .iter()
+            .map(|(id, _)| (*id, solution.volume_of(*id)))
+            .collect();
+        let effects_start = report.effects.len();
         apply(
             solution,
             reaction,
             scale,
             reaction.yield_factor(solution.temperature),
             product_purity,
+            waste,
         );
         if reaction.ph_shift != 0.0 {
             solution.shift_ph(reaction.ph_shift * scale.as_f32());
         }
-        report.events.push(ReactionEvent {
-            reaction: reaction.id,
-            scale,
-        });
+        let finished = reaction
+            .stage
+            .as_ref()
+            .is_none_or(|s| s.role == crate::StageRole::Finish);
+        if let Some(stage) = &reaction.stage {
+            report.stages.push(crate::StageEvent {
+                reaction: reaction.id,
+                stage: stage.ordinal,
+                scale,
+                off_spec,
+            });
+            if stage.warm_tradeoff {
+                let loss = Units::from_f64(
+                    (0.1 + 0.025
+                        * (solution.temperature.0
+                            - reaction.min_temp.unwrap_or(solution.temperature).0)
+                            .max(0.0)) as f64
+                        * dt.clamp(0.0, 10.0) as f64,
+                );
+                if let (Some(&(input, _)), Some(waste)) =
+                    (reaction.reactants.first(), reactions.spent_medium)
+                {
+                    let purity = solution.purity_of(input);
+                    let removed = solution.remove(input, loss);
+                    let _ = solution.add_profiled(waste, removed, purity, 7.0);
+                }
+            }
+        }
+        if finished {
+            let public_scale = reaction.stage.as_ref().map_or(scale, |s| {
+                scale.scaled(Units::ONE, s.public_scale_denominator)
+            });
+            report.events.push(ReactionEvent {
+                reaction: reaction.id,
+                scale: public_scale,
+            });
+            let public = reactions.get(reaction.id);
+            report.production.push(crate::ProductionEvent {
+                reaction: reaction.id,
+                consumed: public
+                    .reactants
+                    .iter()
+                    .map(|(id, u)| (*id, u.scaled(public_scale, Units::ONE)))
+                    .collect(),
+                catalysts: public.catalysts.clone(),
+                products: before_products
+                    .iter()
+                    .map(|(id, before)| {
+                        (
+                            *id,
+                            (solution.volume_of(*id) - *before).clamp_non_negative(),
+                        )
+                    })
+                    .collect(),
+                purity: product_purity,
+                successful: !off_spec
+                    && !overheated
+                    && reaction.yield_factor(solution.temperature) == Units::ONE,
+            });
+        }
         if overheated && !report.overheated.contains(&reaction.id) {
             report.overheated.push(reaction.id);
         }
@@ -266,6 +360,11 @@ pub fn resolve_in_environment(
             }
         }
 
+        if reaction.stage.is_some() {
+            report
+                .immediate_effects
+                .extend_from_slice(&report.effects[effects_start..]);
+        }
         // A runaway exothermic reaction is the one failure that does not wait
         // for the chemist to notice. Handled after the heat above, so a
         // reaction can cook itself into its own detonation in a single pass.
@@ -273,6 +372,14 @@ pub fn resolve_in_environment(
             match reaction.overheat {
                 Overheat::Detonate { power } => {
                     report.effects.push(ReactionEffect::Explosion(power));
+                    if reaction.stage.is_some() {
+                        report
+                            .immediate_effects
+                            .push(ReactionEffect::Explosion(power));
+                    }
+                    for p in &mut report.production {
+                        p.successful = false;
+                    }
                     solution.clear();
                     return report;
                 }
@@ -323,7 +430,7 @@ fn is_reacting_inner(
     activation: Option<&ReactionActivation>,
 ) -> bool {
     reactions.materials.active(solution)
-        || reactions.iter().any(|reaction| {
+        || reactions.physical_reactions().any(|reaction| {
             process_allows(reaction, activation)
                 && reaction.rate.is_some()
                 && reaction.max_scale(solution).is_some()
@@ -341,22 +448,34 @@ fn best_reaction<'a>(
     solution: &Solution,
     reactions: &'a ReactionSet,
     dt: f32,
-    spent: &[(ReactionId, Units)],
+    spent: &[(usize, Units)],
     activation: Option<&ReactionActivation>,
-) -> Option<(&'a Reaction, Units)> {
-    let mut best: Option<(&Reaction, Units)> = None;
-    for reaction in reactions.iter() {
+) -> Option<(usize, &'a Reaction, Units)> {
+    let mut best: Option<(usize, &Reaction, Units)> = None;
+    for (execution, reaction) in reactions.physical_reactions().enumerate() {
         if !process_allows(reaction, activation) {
             continue;
         }
         let Some(scale) = reaction.max_scale(solution) else {
             continue;
         };
+        // A higher-priority valid route owns this quantum even after spending its
+        // rate allowance. Independent chemistry remains free to proceed.
+        if reaction.competition_group.as_ref().is_some_and(|group| {
+            reactions.physical_reactions().any(|other| {
+                other.priority > reaction.priority
+                    && other.competition_group.as_ref() == Some(group)
+                    && process_allows(other, activation)
+                    && other.max_scale(solution).is_some()
+            })
+        }) {
+            continue;
+        }
         let scale = match reaction.step_limit(dt, solution.temperature) {
             Some(limit) => {
                 let used = spent
                     .iter()
-                    .find(|(id, _)| *id == reaction.id)
+                    .find(|(id, _)| *id == execution)
                     .map(|(_, total)| *total)
                     .unwrap_or(Units::ZERO);
                 scale.min((limit - used).clamp_non_negative())
@@ -367,11 +486,11 @@ fn best_reaction<'a>(
             continue;
         }
         let better = match best {
-            Some((current, _)) => reaction.priority > current.priority,
+            Some((_, current, _)) => reaction.priority > current.priority,
             None => true,
         };
         if better {
-            best = Some((reaction, scale));
+            best = Some((execution, reaction, scale));
         }
     }
     best
@@ -383,6 +502,7 @@ fn process_allows(reaction: &Reaction, activation: Option<&ReactionActivation>) 
     }
     match reaction.process {
         ReactionProcess::Ambient => true,
+        ReactionProcess::Staged => false,
         ReactionProcess::Agitated { .. } => activation.is_some_and(|it| it.contains(reaction.id)),
     }
 }
@@ -398,6 +518,7 @@ fn apply(
     scale: Units,
     yield_factor: Units,
     product_purity: f32,
+    waste: Option<crate::ReagentId>,
 ) {
     for &(id, required) in &reaction.reactants {
         let consumed = required.scaled(scale, Units::ONE);
@@ -414,6 +535,11 @@ fn apply(
         let amount = produced
             .scaled(scale, Units::ONE)
             .scaled(yield_factor, Units::ONE);
-        let _overflow = solution.add_profiled(id, amount, product_purity, reaction.product_ph(id));
+        let _overflow = solution.add_profiled(
+            waste.unwrap_or(id),
+            amount,
+            product_purity,
+            reaction.product_ph(id),
+        );
     }
 }
