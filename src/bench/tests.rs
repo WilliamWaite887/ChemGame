@@ -73,6 +73,180 @@ fn vessel(app: &mut App, bench: Entity, socket: BenchSocket, key: &str, amount: 
         .id()
 }
 
+fn advance(app: &mut App, ticks: usize) {
+    for _ in 0..ticks {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(100));
+        app.update();
+    }
+}
+
+#[test]
+fn concurrent_gravity_feeds_agitate_the_entire_prepared_batch_without_an_instant_transfer() {
+    for collecting in [false, true] {
+        let (mut app, bench, actor) = app();
+        let a = vessel(&mut app, bench, BenchSocket::FeedA, "inaprovaline", 1.2);
+        let b = vessel(&mut app, bench, BenchSocket::FeedB, "carbon", 1.2);
+        let reaction = vessel(&mut app, bench, BenchSocket::Reaction, "water", 0.0);
+        app.world_mut().entity_mut(a).insert(LoadedBy(vec![actor]));
+        for index in 0..2 {
+            send(
+                &mut app,
+                bench,
+                ClientId::Server,
+                index as u64 + 1,
+                BenchAction::Feed {
+                    index,
+                    running: true,
+                    rate: 0.1,
+                    target: None,
+                },
+            );
+        }
+        let state = app.world().get::<BenchState>(bench).unwrap();
+        assert!(state.modules.iter().all(|installed| !installed));
+        assert!(state.feeds.iter().all(|feed| feed.running));
+        assert!(app
+            .world()
+            .get::<Container>(reaction)
+            .unwrap()
+            .solution
+            .is_empty());
+        assert!(app.world().get::<BenchAgitation>(reaction).is_none());
+
+        advance(&mut app, 1);
+        let bicaridine = app.world().resource::<ChemDb>().reagent("bicaridine");
+        assert_eq!(
+            app.world()
+                .get::<Container>(reaction)
+                .unwrap()
+                .solution
+                .volume_of(bicaridine),
+            Units::from_f64(0.02),
+            "only this quantum's incoming liquid can react"
+        );
+        assert!(app.world().get::<BenchAgitation>(reaction).is_some());
+        // Every quantum consumes its whole dose. Preparation must survive the
+        // sub-unit tail in the source rather than stranding the end of the batch.
+        advance(&mut app, 39);
+        let collection = collecting.then(|| {
+            let collection = vessel(&mut app, bench, BenchSocket::Collection, "water", 0.0);
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::ZERO);
+            send(
+                &mut app,
+                bench,
+                ClientId::Server,
+                3,
+                BenchAction::Collect(Units::from_f64(2.4)),
+            );
+            collection
+        });
+        advance(&mut app, 81);
+        for source in [a, b] {
+            assert!(app
+                .world()
+                .get::<Container>(source)
+                .unwrap()
+                .solution
+                .is_empty());
+        }
+        let made = std::iter::once(reaction)
+            .chain(collection)
+            .map(|entity| {
+                app.world()
+                    .get::<Container>(entity)
+                    .unwrap()
+                    .solution
+                    .volume_of(bicaridine)
+            })
+            .fold(Units::ZERO, |total, amount| total + amount);
+        assert_eq!(made, Units::from_f64(2.4), "collecting: {collecting}");
+        let state = app.world().get::<BenchState>(bench).unwrap();
+        assert!(state
+            .feeds
+            .iter()
+            .all(|feed| !feed.running && feed.delivered == Units::from_f64(1.2)));
+        assert!(app.world().get::<BenchAgitation>(reaction).is_none());
+        for entity in std::iter::once(reaction).chain(collection) {
+            assert_eq!(app.world().get::<LoadedBy>(entity).unwrap().0, vec![actor]);
+        }
+    }
+}
+
+#[test]
+fn agitation_requires_separate_preparation_and_actual_overlapping_delivery() {
+    for scenario in ["sequential", "empty feed", "full reactor", "premixed"] {
+        let (mut app, bench, _) = app();
+        let a = vessel(&mut app, bench, BenchSocket::FeedA, "inaprovaline", 2.0);
+        vessel(
+            &mut app,
+            bench,
+            BenchSocket::FeedB,
+            if scenario == "premixed" {
+                "water"
+            } else {
+                "carbon"
+            },
+            if scenario == "empty feed" { 0.0 } else { 2.0 },
+        );
+        let reaction = vessel(
+            &mut app,
+            bench,
+            BenchSocket::Reaction,
+            "water",
+            if scenario == "full reactor" {
+                100.0
+            } else {
+                0.0
+            },
+        );
+        if scenario == "premixed" {
+            let carbon = app.world().resource::<ChemDb>().reagent("carbon");
+            let _ = app
+                .world_mut()
+                .get_mut::<Container>(a)
+                .unwrap()
+                .solution
+                .add(carbon, Units::whole(2));
+        }
+        for index in 0..2 {
+            send(
+                &mut app,
+                bench,
+                ClientId::Server,
+                index as u64 + 1,
+                BenchAction::Feed {
+                    index,
+                    running: true,
+                    rate: 2.0,
+                    target: None,
+                },
+            );
+            if scenario == "sequential" {
+                advance(&mut app, 10);
+            }
+        }
+        advance(&mut app, 20);
+        let bicaridine = app.world().resource::<ChemDb>().reagent("bicaridine");
+        assert_eq!(
+            app.world()
+                .get::<Container>(reaction)
+                .unwrap()
+                .solution
+                .volume_of(bicaridine),
+            Units::ZERO,
+            "{scenario} granted agitation"
+        );
+        assert!(
+            app.world().get::<BenchAgitation>(reaction).is_none(),
+            "{scenario}"
+        );
+    }
+}
+
 #[test]
 fn coop_controls_lease_independently_and_reject_replays_and_distant_actors() {
     let (mut app, bench, host) = app();
@@ -89,6 +263,7 @@ fn coop_controls_lease_independently_and_reject_replays_and_distant_actors() {
         ))
         .id();
     vessel(&mut app, bench, BenchSocket::FeedA, "sugar", 10.0);
+    vessel(&mut app, bench, BenchSocket::FeedB, "water", 10.0);
     let reaction = vessel(&mut app, bench, BenchSocket::Reaction, "water", 10.0);
     send(
         &mut app,
@@ -120,12 +295,31 @@ fn coop_controls_lease_independently_and_reject_replays_and_distant_actors() {
             .abs()
             < 0.001
     );
-    // The other operator cannot move the same valve inside its lease.
     send(
         &mut app,
         bench,
         ClientId::Client(connection),
         2,
+        BenchAction::Feed {
+            index: 1,
+            running: true,
+            rate: 2.0,
+            target: None,
+        },
+    );
+    assert!(app
+        .world()
+        .get::<BenchState>(bench)
+        .unwrap()
+        .feeds
+        .iter()
+        .all(|feed| feed.running));
+    // The other operator cannot move the same valve inside its lease.
+    send(
+        &mut app,
+        bench,
+        ClientId::Client(connection),
+        3,
         BenchAction::Feed {
             index: 0,
             running: false,
@@ -174,7 +368,7 @@ fn coop_controls_lease_independently_and_reject_replays_and_distant_actors() {
         &mut app,
         bench,
         ClientId::Client(connection),
-        3,
+        4,
         BenchAction::Feed {
             index: 0,
             running: false,
@@ -405,18 +599,28 @@ fn an_emp_closes_valves_and_removes_heat_without_destroying_modules() {
 
 #[test]
 fn unfinished_material_keeps_reacting_after_collection_from_the_fixed_vessel() {
-    let (mut app, bench, _) = app();
-    vessel(&mut app, bench, BenchSocket::FeedA, "inaprovaline", 6.0);
+    let (mut app, bench, actor) = app();
+    let a = vessel(&mut app, bench, BenchSocket::FeedA, "inaprovaline", 6.0);
+    app.world_mut().entity_mut(a).insert(LoadedBy(vec![actor]));
     vessel(&mut app, bench, BenchSocket::FeedB, "carbon", 6.0);
     let reaction = vessel(&mut app, bench, BenchSocket::Reaction, "water", 0.0);
-    send(&mut app, bench, ClientId::Server, 1, BenchAction::Agitate);
-    assert!(app.world().get::<BenchAgitation>(reaction).is_some());
-    for _ in 0..10 {
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(std::time::Duration::from_millis(100));
-        app.update();
+    for index in 0..2 {
+        send(
+            &mut app,
+            bench,
+            ClientId::Server,
+            index as u64 + 1,
+            BenchAction::Feed {
+                index,
+                running: true,
+                rate: 2.0,
+                target: None,
+            },
+        );
     }
+    advance(&mut app, 1);
+    assert!(app.world().get::<BenchAgitation>(reaction).is_some());
+    advance(&mut app, 29);
     let keys: Vec<_> = app
         .world()
         .get::<BenchAgitation>(reaction)
@@ -438,7 +642,7 @@ fn unfinished_material_keeps_reacting_after_collection_from_the_fixed_vessel() {
         &mut app,
         bench,
         ClientId::Server,
-        2,
+        3,
         BenchAction::Collect(Units::whole(12)),
     );
     for _ in 0..35 {
@@ -451,7 +655,7 @@ fn unfinished_material_keeps_reacting_after_collection_from_the_fixed_vessel() {
         &mut app,
         bench,
         ClientId::Server,
-        3,
+        4,
         BenchAction::Eject(BenchSocket::Collection),
     );
     for _ in 0..100 {

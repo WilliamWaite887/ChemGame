@@ -256,7 +256,11 @@ Common examples:
 
 ### Agitated reactions
 
-Prepare each side in its own beaker, then combine through the Mixing Chamber.
+Prepare each side in its own beaker, then combine through the Mixing Chamber
+or load the two feeds on the Synthesis bench and open both valves. Overlapping
+streams agitate as they enter the fixed reactor; sequential pours do not. Both
+gravity feeds can run without upgrades. The dual-feed controller adds metering
+and exact cutoffs to both lines.
 
 | Product | Side A | Side B |
 |---|---|---|

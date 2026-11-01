@@ -14,6 +14,7 @@ impl Plugin for BenchPresentationPlugin {
                 animate_apparatus,
                 animate_flow_particles,
                 animate_outlets,
+                animate_surface_ripples,
             )
                 .chain()
                 .run_if(in_state(AppState::Playing)),
@@ -56,6 +57,13 @@ struct Outlet {
     bench: Entity,
     index: usize,
     start: Vec3,
+}
+#[derive(Component)]
+struct SurfaceRipple {
+    bench: Entity,
+    index: usize,
+    start: Vec3,
+    phase: f32,
 }
 #[derive(Component)]
 struct ThermalLamp(Entity);
@@ -231,11 +239,17 @@ fn dress_benches(
                 Transform::from_xyz(0.23, 0.5, 0.21).with_scale(Vec3::new(0.035, 0.015, 0.035)),
             ));
             let bubble = meshes.add(Sphere::new(0.009));
+            let bubble_material = materials.add(StandardMaterial {
+                base_color: Color::srgba(0.85, 0.97, 1.0, 0.42),
+                alpha_mode: AlphaMode::Blend,
+                perceptual_roughness: 0.08,
+                ..default()
+            });
             for index in 0..10 {
                 p.spawn((
                     Bubble { bench, index },
                     Mesh3d(bubble.clone()),
-                    MeshMaterial3d(glass.clone()),
+                    MeshMaterial3d(bubble_material.clone()),
                     Transform::default(),
                     Visibility::Hidden,
                 ));
@@ -298,13 +312,19 @@ fn animate_apparatus(
         };
         if let Some((_, c, _)) = liquid {
             let (radius, height, center) = crate::containers::liquid_geometry(c.kind);
-            let fraction = c.solution.total_volume().as_f32() / c.kind.capacity().as_f32();
-            let phase = (time.elapsed_secs() * 0.45 + b.index as f32 * 0.103).fract();
+            let fraction =
+                (c.solution.total_volume().as_f32() / c.kind.capacity().as_f32()).clamp(0.02, 1.0);
+            let phase = (time.elapsed_secs() * 1.1 + b.index as f32 * 0.103).fract();
+            let angle = b.index as f32 * 2.4 + time.elapsed_secs() * 0.25;
+            let swell = (phase * std::f32::consts::PI).sin();
+            // The liquid column is opaque. Surface bubbles must break through
+            // it rather than remaining completely hidden inside that mesh.
+            t.scale = Vec3::splat(0.35 + swell * 0.65);
             t.translation = BenchSocket::Reaction.vessel_offset(c.kind)
                 + Vec3::new(
-                    (b.index as f32 * 2.4).cos() * radius * 0.65,
-                    center - height * 0.5 + phase * height * fraction,
-                    (b.index as f32 * 2.4).sin() * radius * 0.65,
+                    angle.cos() * radius * 0.58,
+                    center - height * 0.5 + height * fraction + phase * 0.012 - 0.003,
+                    angle.sin() * radius * 0.58,
                 );
         }
     }
@@ -369,6 +389,7 @@ fn dress_piping(
         INNER_RADIUS,
     ));
     let packet = meshes.add(Sphere::new(0.0045));
+    let ripple = meshes.add(Torus::new(0.92, 1.0));
     // A bolted rear gantry carries the pipe clips. Feed B's bracket reaches
     // over A before descending, so the support does not cut through A's line.
     for x in [-0.92, 1.04] {
@@ -389,6 +410,27 @@ fn dress_piping(
         Mesh3d(cube.clone()),
         MeshMaterial3d(steel.clone()),
         Transform::from_xyz(0.05, 1.23, -0.23).with_scale(Vec3::new(2.04, 0.025, 0.025)),
+    ));
+    // A small task light is mounted to the underside of the existing gantry.
+    parent.spawn((
+        Mesh3d(cube.clone()),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.75, 0.92, 1.0),
+            emissive: LinearRgba::new(2.0, 2.5, 3.0, 1.0),
+            ..default()
+        })),
+        Transform::from_xyz(0.23, 1.2125, -0.23).with_scale(Vec3::new(0.10, 0.01, 0.02)),
+    ));
+    parent.spawn((
+        PointLight {
+            color: Color::srgb(0.75, 0.92, 1.0),
+            intensity: 3500.0,
+            range: 1.1,
+            radius: 0.04,
+            shadow_maps_enabled: false,
+            ..default()
+        },
+        Transform::from_xyz(0.23, 1.19, -0.205),
     ));
     for (a, b) in [
         (
@@ -505,6 +547,24 @@ fn dress_piping(
             ));
         }
         let start = *route.points.last().unwrap();
+        for phase in [0.0, 0.5] {
+            parent.spawn((
+                SurfaceRipple {
+                    bench,
+                    index: route.index,
+                    start,
+                    phase,
+                },
+                Mesh3d(ripple.clone()),
+                MeshMaterial3d(materials.add(StandardMaterial {
+                    alpha_mode: AlphaMode::Blend,
+                    unlit: true,
+                    ..default()
+                })),
+                Transform::default(),
+                Visibility::Hidden,
+            ));
+        }
         parent.spawn((
             Outlet {
                 bench,
@@ -569,6 +629,69 @@ fn animate_outlets(
             } else {
                 std::f32::consts::FRAC_PI_2
             });
+        }
+    }
+}
+
+fn animate_surface_ripples(
+    time: Res<Time>,
+    benches: Query<&BenchState>,
+    liquids: Query<(&InBench, &Container)>,
+    mut ripples: Query<(
+        &mut SurfaceRipple,
+        &mut Transform,
+        &mut Visibility,
+        &MeshMaterial3d<StandardMaterial>,
+    )>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    for (mut ripple, mut transform, mut visibility, material) in &mut ripples {
+        let socket = if ripple.index == 2 {
+            BenchSocket::Collection
+        } else {
+            BenchSocket::Reaction
+        };
+        let receiver = liquids
+            .iter()
+            .find(|(s, _)| s.bench == ripple.bench && s.socket == socket);
+        let state = benches.get(ripple.bench).ok();
+        let active = state.is_some_and(|s| s.flowing[ripple.index].is_positive())
+            && receiver.is_some_and(|(_, c)| !c.solution.is_empty());
+        *visibility = if active {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        let (Some(state), Some((_, container))) = (state, receiver) else {
+            continue;
+        };
+        if !active {
+            continue;
+        }
+        ripple.phase = (ripple.phase
+            + time.delta_secs() * (0.7 + state.flowing[ripple.index].as_f32() * 2.0))
+            .fract();
+        let (radius, height, center) = crate::containers::liquid_geometry(container.kind);
+        let at = socket.vessel_offset(container.kind);
+        let fill = (container.solution.total_volume().as_f32()
+            / container.kind.capacity().as_f32())
+        .clamp(0.02, 1.0);
+        let offset = Vec2::new(ripple.start.x - at.x, ripple.start.z - at.z).length();
+        let spread = (radius - offset).max(0.0) * 0.9 * (0.15 + ripple.phase * 0.85);
+        transform.translation = Vec3::new(
+            ripple.start.x,
+            at.y + center - height * 0.5 + height * fill + 0.0015,
+            ripple.start.z,
+        );
+        transform.scale = Vec3::new(spread, spread * 0.2, spread);
+        if let Some(mut material) = materials.get_mut(material) {
+            let c = state.flow_colors[ripple.index];
+            material.base_color = Color::srgba(
+                c[0] * 0.45 + 0.55,
+                c[1] * 0.45 + 0.55,
+                c[2] * 0.45 + 0.55,
+                (1.0 - ripple.phase) * 0.55,
+            );
         }
     }
 }
@@ -817,14 +940,14 @@ fn animate_flow_particles(
     time: Res<Time>,
     benches: Query<&BenchState>,
     mut particles: Query<(
-        &FlowParticle,
+        &mut FlowParticle,
         &mut Transform,
         &mut Visibility,
         &MeshMaterial3d<StandardMaterial>,
     )>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    for (p, mut transform, mut visibility, material) in &mut particles {
+    for (mut p, mut transform, mut visibility, material) in &mut particles {
         let Ok(state) = benches.get(p.bench) else {
             continue;
         };
@@ -837,8 +960,8 @@ fn animate_flow_particles(
         if !amount.is_positive() {
             continue;
         }
-        let fraction = (time.elapsed_secs() * amount.as_f32() * 2.0 + p.phase).fract();
-        transform.translation = super::piping::at_fraction(&p.path, fraction);
+        p.phase = (p.phase + time.delta_secs() * (0.2 + amount.as_f32() * 2.0)).fract();
+        transform.translation = super::piping::at_fraction(&p.path, p.phase);
         if let Some(mut material) = materials.get_mut(material) {
             let c = state.flow_colors[p.index];
             material.base_color = Color::srgb(

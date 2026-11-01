@@ -120,6 +120,7 @@ pub struct BenchState {
     pub collection: MeteredFlow,
     pub temperature: f32,
     pub powered: bool,
+    /// The final revision slot is retained for saves made before instant agitation was removed.
     pub revisions: [u64; 11],
     /// Actual transferred volume in the latest quantum, used for physical streams.
     pub flowing: [Units; 3],
@@ -179,7 +180,6 @@ pub enum BenchAction {
     },
     Collect(Units),
     Install,
-    Agitate,
 }
 impl BenchAction {
     pub fn control(&self) -> usize {
@@ -190,7 +190,6 @@ impl BenchAction {
             Self::Buffer { .. } => 7,
             Self::Collect(_) => 8,
             Self::Install => 9,
-            Self::Agitate => 10,
         }
     }
 }
@@ -564,9 +563,6 @@ fn handle_commands(world: &mut World, mut cursor: Local<MessageCursor<FromClient
                 {
                     continue;
                 }
-                if running && !state.has(BenchModuleKind::DualFeed) {
-                    state.feeds[1 - index as usize].running = false;
-                }
                 let delivered = if running && !state.feeds[index as usize].running {
                     Units::ZERO
                 } else {
@@ -645,41 +641,6 @@ fn handle_commands(world: &mut World, mut cursor: Local<MessageCursor<FromClient
                     };
                 } else {
                     continue;
-                }
-            }
-            BenchAction::Agitate => {
-                if let (Some(a), Some(b), Some(dest)) = (
-                    socket_item(world, cmd.bench, BenchSocket::FeedA),
-                    socket_item(world, cmd.bench, BenchSocket::FeedB),
-                    reaction,
-                ) {
-                    let first = world.get::<Container>(a).unwrap().solution.clone();
-                    let second = world.get::<Container>(b).unwrap().solution.clone();
-                    if first.is_empty()
-                        || second.is_empty()
-                        || world
-                            .get::<Container>(dest)
-                            .unwrap()
-                            .solution
-                            .available_volume()
-                            < first.total_volume() + second.total_volume()
-                    {
-                        continue;
-                    }
-                    let activation = world
-                        .resource::<ChemDb>()
-                        .reactions
-                        .activate_agitation(&first, &second);
-                    if activation.is_empty() {
-                        continue;
-                    }
-                    transfer(world, a, dest, first.total_volume());
-                    transfer(world, b, dest, second.total_volume());
-                    world.entity_mut(dest).insert(BenchAgitation(activation));
-                    note_loader(world, dest, actor);
-                    for f in &mut state.feeds {
-                        f.running = false;
-                    }
                 }
             }
             BenchAction::Install => {
@@ -809,6 +770,18 @@ fn tick_benches(world: &mut World) {
             while state.clock + 0.000001 >= 0.1 {
                 state.clock = (state.clock - 0.1).max(0.0);
                 state.flowing = [Units::ZERO; 3];
+                // Check preparation before either stream reaches the reactor.
+                // Open valves alone are not evidence of agitation.
+                let preparation = sockets[0]
+                    .zip(sockets[1])
+                    .filter(|_| state.feeds.iter().all(|feed| feed.running))
+                    .map(|(a, b)| {
+                        db.reactions.activate_agitation(
+                            &world.get::<Container>(a).unwrap().solution,
+                            &world.get::<Container>(b).unwrap().solution,
+                        )
+                    })
+                    .filter(|activation| !activation.is_empty());
                 for i in 0..2 {
                     if let (Some(source), Some(destination)) = (sockets[i], sockets[2]) {
                         let mut from = world.get::<Container>(source).unwrap().solution.clone();
@@ -832,6 +805,24 @@ fn tick_benches(world: &mut World) {
                         state.feeds[i].running = false;
                     }
                 }
+                let paired_flow = state.flowing[..2].iter().all(|moved| moved.is_positive());
+                if paired_flow {
+                    if let (Some(destination), Some(preparation)) = (sockets[2], preparation) {
+                        let mut activation = world
+                            .get::<BenchAgitation>(destination)
+                            .map(|a| a.0.clone())
+                            .unwrap_or_default();
+                        activation.merge(&preparation);
+                        if world
+                            .get::<BenchAgitation>(destination)
+                            .is_none_or(|a| a.0 != activation)
+                        {
+                            world
+                                .entity_mut(destination)
+                                .insert(BenchAgitation(activation));
+                        }
+                    }
+                }
                 if let (Some(source), Some(destination)) = (sockets[2], sockets[3]) {
                     let mut from = world.get::<Container>(source).unwrap().solution.clone();
                     let mut to = world
@@ -850,10 +841,14 @@ fn tick_benches(world: &mut World) {
                         world.get_mut::<Container>(source).unwrap().solution = from;
                         world.get_mut::<Container>(destination).unwrap().solution = to;
                         if empty {
-                            world.entity_mut(source).remove::<(
-                                crate::knowledge::mastery::ManufacturingBatch,
-                                BenchAgitation,
-                            )>();
+                            world
+                                .entity_mut(source)
+                                .remove::<crate::knowledge::mastery::ManufacturingBatch>();
+                            // Collection may empty the reactor between doses.
+                            // Continuous paired feeding still owns its preparation.
+                            if !paired_flow {
+                                world.entity_mut(source).remove::<BenchAgitation>();
+                            }
                         }
                     }
                     state.flowing[2] = moved;
@@ -892,7 +887,10 @@ fn tick_benches(world: &mut World) {
                     };
                     let finished = activation
                         .as_ref()
-                        .is_some_and(|a| !db.reactions.activation_pending(solution, &a.0));
+                        .is_some_and(|a| !db.reactions.activation_pending(solution, &a.0))
+                        // Keep preparation across small feed quanta, including
+                        // the tail below the recipe's initial preparation minimum.
+                        && !(i == 2 && paired_flow);
                     if report.reacted()
                         || !report.effects.is_empty()
                         || (solution.temperature.0 - before.0).abs() > 0.01

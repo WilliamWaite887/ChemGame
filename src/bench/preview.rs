@@ -200,6 +200,9 @@ fn render_bench_preview() {
             };
             state.flowing[0] = Units::from_f64(0.1);
             state.flow_colors[0] = [0.1; 3];
+            state.feeds[1] = state.feeds[0].clone();
+            state.flowing[1] = Units::from_f64(0.1);
+            state.flow_colors[1] = [0.65, 0.7, 0.85];
         }
         app.world_mut().entity_mut(bench).insert(state);
         let vessels = if upgraded {

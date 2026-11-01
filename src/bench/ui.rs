@@ -82,7 +82,6 @@ pub(super) struct ReagentName;
 struct Number(u8);
 #[derive(Component, Clone)]
 enum Action {
-    Agitate,
     Load(BenchSocket),
     Eject(BenchSocket),
     Feed(u8),
@@ -382,12 +381,6 @@ fn dock_card(
                         Action::Eject(socket),
                         ButtonTone::Disabled,
                     ));
-                } else {
-                    actions.spawn(styled_button(
-                        "Agitate",
-                        Action::Agitate,
-                        ButtonTone::Primary,
-                    ));
                 }
             });
             match socket {
@@ -568,7 +561,6 @@ fn clicks(
             continue;
         }
         let action = match *action {
-            Action::Agitate => BenchAction::Agitate,
             Action::Book => {
                 for mut m in &mut local_modes {
                     *m = m.toggled_book();
@@ -768,8 +760,6 @@ fn readouts(
     };
     let reaction = vessel(BenchSocket::Reaction);
     let collection = vessel(BenchSocket::Collection);
-    let source_a = vessel(BenchSocket::FeedA);
-    let source_b = vessel(BenchSocket::FeedB);
     let thermal = state.has(BenchModuleKind::HeatPlate) || state.has(BenchModuleKind::CoolingCoil);
     let pump = |i| {
         state.has(BenchModuleKind::DualFeed) || (i == 0 && state.has(BenchModuleKind::DosingPump))
@@ -852,19 +842,6 @@ fn readouts(
     let loading_beaker = loading
         .and_then(|(_, c, _, _, _)| c)
         .is_some_and(|c| matches!(c.kind, ContainerKind::Beaker | ContainerKind::LargeBeaker));
-    let can_agitate = source_a
-        .zip(source_b)
-        .zip(reaction)
-        .is_some_and(|((a, b), r)| {
-            !a.solution.is_empty()
-                && !b.solution.is_empty()
-                && r.solution.available_volume()
-                    >= a.solution.total_volume() + b.solution.total_volume()
-                && !db
-                    .reactions
-                    .activate_agitation(&a.solution, &b.solution)
-                    .is_empty()
-        });
     for (action, mut tone, children) in &mut buttons {
         let (next_tone, caption) = match *action {
             Action::Load(socket) => (
@@ -878,7 +855,14 @@ fn readouts(
                                     && b.solution.available_volume().is_positive()
                             }))
                 {
-                    ButtonTone::Primary
+                    if socket != BenchSocket::Reaction
+                        && vessel(socket).is_some()
+                        && carried.held_slot.is_none()
+                    {
+                        ButtonTone::Utility
+                    } else {
+                        ButtonTone::Primary
+                    }
                 } else {
                     ButtonTone::Disabled
                 },
@@ -983,14 +967,6 @@ fn readouts(
                     ),
                 )
             }
-            Action::Agitate => (
-                if can_agitate {
-                    ButtonTone::Primary
-                } else {
-                    ButtonTone::Disabled
-                },
-                None,
-            ),
             Action::Install => (
                 if held
                     .and_then(|(_, _, _, _, kit)| kit)
@@ -1021,18 +997,23 @@ fn readouts(
                 let i = status.0.index();
                 let feed = &state.feeds[i];
                 (
-                    format!(
-                        "{} | {} fed{}",
-                        if pump(i) { "Pump" } else { "Gravity" },
-                        feed.delivered,
-                        feed.target.map_or(String::new(), |t| format!(" / {t}"))
-                    ),
+                    if feed.running || feed.delivered.is_positive() {
+                        feed.target.map_or_else(
+                            || format!("{} fed", feed.delivered),
+                            |target| format!("{} / {target} fed", feed.delivered),
+                        )
+                    } else {
+                        String::new()
+                    },
                     if feed.running {
                         GOOD_TEXT
                     } else {
                         TEXT_SECONDARY
                     },
                 )
+            }
+            BenchSocket::Reaction if state.flowing[..2].iter().all(|moved| moved.is_positive()) => {
+                ("Agitating".to_string(), GOOD_TEXT)
             }
             BenchSocket::Reaction => liquids
                 .iter()
@@ -1233,6 +1214,7 @@ mod tests {
             .iter()
             .any(|t| t.contains("Full book") && t.contains('J')));
         assert!(text.iter().any(|t| t == "Eject"));
+        assert!(!text.iter().any(|t| t == "Agitate" || t == "Agitating"));
         assert!(text.iter().any(|t| t == "Acidic buffer -1 pH"));
         assert!(!text
             .iter()
@@ -1272,6 +1254,16 @@ mod tests {
         assert!(text.iter().any(|t| t == &saline_name));
         assert!(!text.iter().any(|t| t == "Saltwater" || t == "Water"));
         assert!(text.iter().any(|t| t == "Stop feed"));
+        assert!(
+            !text.iter().any(|t| t == "Agitating"),
+            "open valves are not actual flow"
+        );
+        app.world_mut()
+            .get_mut::<BenchState>(bench)
+            .unwrap()
+            .flowing = [Units::from_f64(0.2), Units::from_f64(0.2), Units::ZERO];
+        app.update();
+        assert!(rendered(&mut app).iter().any(|t| t == "Agitating"));
         assert_eq!(
             app.world().get::<ButtonTone>(valve),
             Some(&ButtonTone::ToggleOn),
