@@ -178,7 +178,7 @@ fn concurrent_gravity_feeds_agitate_the_entire_prepared_batch_without_an_instant
 
 #[test]
 fn agitation_requires_separate_preparation_and_actual_overlapping_delivery() {
-    for scenario in ["sequential", "empty feed", "full reactor", "premixed"] {
+    for scenario in ["empty feed", "full reactor", "premixed"] {
         let (mut app, bench, _) = app();
         let a = vessel(&mut app, bench, BenchSocket::FeedA, "inaprovaline", 2.0);
         vessel(
@@ -225,9 +225,6 @@ fn agitation_requires_separate_preparation_and_actual_overlapping_delivery() {
                     target: None,
                 },
             );
-            if scenario == "sequential" {
-                advance(&mut app, 10);
-            }
         }
         advance(&mut app, 20);
         let bicaridine = app.world().resource::<ChemDb>().reagent("bicaridine");
@@ -244,6 +241,73 @@ fn agitation_requires_separate_preparation_and_actual_overlapping_delivery() {
             app.world().get::<BenchAgitation>(reaction).is_none(),
             "{scenario}"
         );
+    }
+}
+
+#[test]
+fn one_side_poured_over_the_other_in_the_reactor_agitates_the_whole_batch() {
+    // (side waiting in the reactor, how it got there, side fed over it, product, made)
+    for (bed, fed, product, made) in [
+        (("inaprovaline", 2.0), ("carbon", 2.0), "bicaridine", 4.0),
+        // A catalyst is a side too: plasma loaded first, oxygen fed over it.
+        (("plasma", 1.0), ("oxygen", 4.0), "dexalin", 2.0),
+    ] {
+        for poured_first in [false, true] {
+            let (mut app, bench, _) = app();
+            let reaction = if poured_first {
+                // Fed in on its own first, the sequential pour.
+                vessel(&mut app, bench, BenchSocket::FeedA, bed.0, bed.1);
+                let reaction = vessel(&mut app, bench, BenchSocket::Reaction, "water", 0.0);
+                send(
+                    &mut app,
+                    bench,
+                    ClientId::Server,
+                    1,
+                    BenchAction::Feed {
+                        index: 0,
+                        running: true,
+                        rate: 2.0,
+                        target: None,
+                    },
+                );
+                advance(&mut app, 20);
+                reaction
+            } else {
+                vessel(&mut app, bench, BenchSocket::Reaction, bed.0, bed.1)
+            };
+            let feed = vessel(&mut app, bench, BenchSocket::FeedB, fed.0, fed.1);
+            send(
+                &mut app,
+                bench,
+                ClientId::Server,
+                2,
+                BenchAction::Feed {
+                    index: 1,
+                    running: true,
+                    rate: 2.0,
+                    target: None,
+                },
+            );
+            advance(&mut app, 60);
+            let db = app.world().resource::<ChemDb>();
+            let (product, fed_id) = (db.reagent(product), db.reagent(fed.0));
+            let solution = &app.world().get::<Container>(reaction).unwrap().solution;
+            let case = format!("{} over {}, poured first: {poured_first}", fed.0, bed.0);
+            assert!(
+                app.world()
+                    .get::<Container>(feed)
+                    .unwrap()
+                    .solution
+                    .is_empty(),
+                "{case}"
+            );
+            assert_eq!(solution.volume_of(product), Units::from_f64(made), "{case}");
+            assert_eq!(
+                solution.volume_of(fed_id),
+                Units::ZERO,
+                "{case}: the tail reacted"
+            );
+        }
     }
 }
 

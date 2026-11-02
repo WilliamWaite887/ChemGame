@@ -57,10 +57,13 @@ pub(crate) fn resources(app: &mut App) {
         .init_resource::<mixing::PackagingDraft>()
         .init_resource::<mixing::AmountDraft>()
         .init_resource::<mixing::TransferTargets>()
+        .init_resource::<crate::recipe_focus::FocusEvaluation>()
         .add_systems(
             Update,
             (
+                crate::recipe_focus::evaluate_local,
                 sync_panel,
+                focus_card::patch,
                 restore_panel_scroll,
                 crew_directory::restore_state,
             )
@@ -555,6 +558,38 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                 view.rail_category = None;
                 carried(world, player);
             }
+        }
+        "mixing-focus" | "mixing-focus-chain" => {
+            let machine = world
+                .spawn((
+                    Fixture,
+                    Machine::new(MachineKind::MixingChamber),
+                    Buffer(chem_sim::Solution::new(Units::whole(300))),
+                ))
+                .id();
+            world
+                .entity_mut(player)
+                .insert(InteractionMode::UsingMachine(machine));
+            let db = world.resource::<ChemDb>();
+            let bicaridine = db.reactions.find("bicaridine").unwrap().id;
+            if case == "mixing-focus" {
+                let mut a = Container::new(ContainerKind::Beaker);
+                let mut b = Container::new(ContainerKind::Beaker);
+                assert_eq!(
+                    a.solution.add(db.reagent("inaprovaline"), Units::whole(10)),
+                    Units::ZERO
+                );
+                assert_eq!(
+                    b.solution.add(db.reagent("carbon"), Units::whole(6)),
+                    Units::ZERO
+                );
+                world.spawn((Fixture, a, InSlot(machine)));
+                world.spawn((Fixture, b, crate::containers::InSlotB(machine)));
+            }
+            let mut view = world.resource_mut::<BookView>();
+            view.recipe_focus.focus(bicaridine);
+            view.rail_category = None;
+            carried(world, player);
         }
         "reaction-chamber" => {
             let chamber = world
@@ -1434,6 +1469,8 @@ fn render_ui_design_previews() {
         "mixing-botany-pests",
         "mixing-botany-allergy",
         "mixing-category-picker",
+        "mixing-focus",
+        "mixing-focus-chain",
         "reaction-chamber",
         "hotbar",
         "recipe-book",
@@ -1546,6 +1583,8 @@ fn render_ui_design_previews() {
         "mixing-empty",
         "mixing-busy",
         "mixing-unknown-order",
+        "mixing-focus",
+        "mixing-focus-chain",
         "reaction-chamber",
         "recipe-book",
         "recipe-book-fertiliser",

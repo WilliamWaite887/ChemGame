@@ -2529,3 +2529,45 @@ fn synthesis_steps_count_every_reaction_in_the_build_tree() {
         "inaprovaline + dylovene + its own"
     );
 }
+
+#[test]
+fn limit_names_the_condition_or_reactant_that_holds_a_reaction_back() {
+    use chem_sim::Blocker;
+    let data = data();
+    let inaprovaline = data.reactions.find("inaprovaline").unwrap();
+    let uneven = beaker(&data, 100, &[("oxygen", 10), ("carbon", 4), ("sugar", 10)]);
+    assert_eq!(
+        inaprovaline.limit(&uneven),
+        Ok((Units::whole(4), data.reagent("carbon")))
+    );
+    assert_eq!(inaprovaline.max_scale(&uneven), Some(Units::whole(4)));
+    let short = beaker(&data, 100, &[("oxygen", 10), ("sugar", 10)]);
+    assert_eq!(
+        inaprovaline.limit(&short),
+        Err(Blocker::Missing(data.reagent("carbon")))
+    );
+    assert_eq!(inaprovaline.max_scale(&short), None);
+
+    let dexalin = data.reactions.find("dexalin").unwrap();
+    let no_plasma = beaker(&data, 100, &[("oxygen", 10)]);
+    assert_eq!(
+        dexalin.limit(&no_plasma),
+        Err(Blocker::Catalyst(data.reagent("plasma")))
+    );
+
+    let heated = data
+        .reactions
+        .iter()
+        .find(|reaction| reaction.min_temp.is_some() && reaction.min_ph.is_none())
+        .unwrap();
+    let mut cold = Solution::new(Units::whole(100));
+    for &(id, amount) in heated.reactants.iter().chain(&heated.catalysts) {
+        let _ = cold.add(id, amount);
+    }
+    cold.temperature = Kelvin(heated.min_temp.unwrap().0 - 10.0);
+    assert_eq!(
+        heated.limit(&cold),
+        Err(Blocker::TooCold(heated.min_temp.unwrap()))
+    );
+    assert_eq!(heated.max_scale(&cold), None);
+}

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use bevy::prelude::*;
-use chem_sim::{Damage, DamageKind, ReagentId, Route, Solution, StatusKind, Units};
+use chem_sim::{Solution, Units};
 
 use super::aid::{AidIntakes, AidProvenance, AidState, StockLevel};
 use super::jobs::JobDomain;
@@ -60,20 +60,6 @@ pub(crate) fn stock_need(order: &Order) -> Option<Need> {
     match order.remedy {
         Some(Remedy::Stock(need)) => Some(need),
         _ => None,
-    }
-}
-
-pub(crate) fn class_name(need: Need) -> &'static str {
-    CLASSES
-        .iter()
-        .find(|(n, ..)| *n == need)
-        .map_or("Medicine", |entry| entry.2)
-}
-
-pub(crate) fn route(need: Need) -> Route {
-    match need {
-        Need::Burns | Need::Bleeding => Route::Patched,
-        _ => Route::Injected,
     }
 }
 
@@ -308,92 +294,6 @@ fn announce_shortages(
     }
 }
 
-/// A pure reference medicine, not a scan of a held bottle. Uses the same
-/// exposure and metabolism as real patients, including route and quality.
-#[derive(Clone, Debug)]
-pub(crate) struct TreatmentRating {
-    pub healing: f32,
-    pub per_second: f32,
-    pub relief_seconds: Option<f32>,
-    pub side_effects: Vec<String>,
-}
-
-pub(crate) fn treatment_rating(db: &ChemDb, reagent: ReagentId, need: Need) -> TreatmentRating {
-    use chem_sim::body::{metabolise, Bloodstream, Vitals, TICK_SECONDS};
-    let kind = match need {
-        Need::Burns => DamageKind::Burn,
-        Need::Bleeding => DamageKind::Brute,
-        Need::Breathing => DamageKind::Oxygen,
-        _ => DamageKind::Toxin,
-    };
-    let mut patient = Vitals::default();
-    let mut blood = Bloodstream::new();
-    if need == Need::Concussion {
-        blood.add_status(StatusKind::Concussed, 60.0, 1.0);
-    } else {
-        patient.apply(Damage::of(kind, Units::whole(60)));
-    }
-    let mut control = patient;
-    let mut control_blood = blood.clone();
-    let mut dose = Solution::unbounded();
-    let _ = dose.add(reagent, DOSE);
-    let exposure = blood.receive(&mut dose, route(need), &mut patient, db);
-    let mut healing = (control.damage.get(kind) - patient.damage.get(kind))
-        .as_f32()
-        .max(0.0);
-    let mut relief_at = None;
-    let mut control_relief = None;
-    let mut side_effects = std::collections::BTreeSet::new();
-    if !exposure.contact.is_zero() {
-        side_effects.insert("Contact injury".to_string());
-    }
-    for tick in 1..=30 {
-        let before = patient.damage.get(kind);
-        let report = metabolise(&mut patient, &mut blood, db);
-        let baseline = metabolise(&mut control, &mut control_blood, db);
-        let useful = report
-            .healed
-            .get(kind)
-            .min(before + report.harmed.get(kind));
-        healing += (useful - baseline.healed.get(kind)).as_f32().max(0.0);
-        if !report.harmed.is_zero() {
-            side_effects.insert("Causes damage".to_string());
-        }
-        if !report.overdosing.is_empty() {
-            side_effects.insert("5u exceeds safe dose".to_string());
-        }
-        for (status, _) in blood
-            .active_statuses()
-            .filter(|(status, _)| status.is_harmful() && *status != StatusKind::Concussed)
-        {
-            side_effects.insert(status.label().to_string());
-        }
-        if blood.status(StatusKind::Concussed).remaining <= 0.0 && relief_at.is_none() {
-            relief_at = Some(tick as f32 * TICK_SECONDS);
-        }
-        if control_blood.status(StatusKind::Concussed).remaining <= 0.0 && control_relief.is_none()
-        {
-            control_relief = Some(tick as f32 * TICK_SECONDS);
-        }
-    }
-    if db
-        .reagents
-        .get(reagent)
-        .after_effects
-        .iter()
-        .any(|effect| effect.is_harmful())
-    {
-        side_effects.insert("Adverse after-effects".to_string());
-    }
-    TreatmentRating {
-        healing,
-        per_second: healing / 60.0,
-        relief_seconds: (need == Need::Concussion)
-            .then(|| (control_relief.unwrap_or(60.0) - relief_at.unwrap_or(60.0)).max(0.0)),
-        side_effects: side_effects.into_iter().collect(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,38 +387,6 @@ mod tests {
         assert!(partial[..4].iter().all(|reading| reading.doses == 0
             && reading.level == StockLevel::Out
             && reading.partial == Units::whole(4)));
-    }
-
-    #[test]
-    fn healing_rating_uses_real_effects_route_and_symptom_recovery() {
-        let db = db();
-        let kelotane = treatment_rating(&db, db.reagent("kelotane"), Need::Burns);
-        let dermaline = treatment_rating(&db, db.reagent("dermaline"), Need::Burns);
-        let tricordrazine = treatment_rating(&db, db.reagent("tricordrazine"), Need::Burns);
-        assert!(
-            dermaline.healing > kelotane.healing,
-            "the stronger burn medicine must heal more"
-        );
-        assert!(
-            kelotane.healing > tricordrazine.healing,
-            "the generalist is slower"
-        );
-        assert_eq!(kelotane.per_second, kelotane.healing / 60.0);
-        assert_eq!(
-            treatment_rating(&db, db.reagent("inaprovaline"), Need::Breathing).healing,
-            0.0
-        );
-        assert!(
-            treatment_rating(&db, db.reagent("mannitol"), Need::Concussion)
-                .relief_seconds
-                .unwrap()
-                > 0.0
-        );
-        assert!(
-            !treatment_rating(&db, db.reagent("helbital"), Need::Bleeding)
-                .side_effects
-                .is_empty()
-        );
     }
 
     fn demand_app() -> App {

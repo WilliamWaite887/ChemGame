@@ -782,6 +782,21 @@ fn tick_benches(world: &mut World) {
                         )
                     })
                     .filter(|activation| !activation.is_empty());
+                // One side already waiting in the reactor, the other poured
+                // over it, agitates too: the Mixing Chamber's pour of one
+                // beaker into the other, here as a stream.
+                let pours = [0, 1].map(|i| {
+                    sockets[i]
+                        .zip(sockets[2])
+                        .filter(|_| state.feeds[i].running)
+                        .map(|(feed, reactor)| {
+                            db.reactions.activate_pour(
+                                &world.get::<Container>(feed).unwrap().solution,
+                                &world.get::<Container>(reactor).unwrap().solution,
+                            )
+                        })
+                        .filter(|activation| !activation.is_empty())
+                });
                 for i in 0..2 {
                     if let (Some(source), Some(destination)) = (sockets[i], sockets[2]) {
                         let mut from = world.get::<Container>(source).unwrap().solution.clone();
@@ -806,13 +821,25 @@ fn tick_benches(world: &mut World) {
                     }
                 }
                 let paired_flow = state.flowing[..2].iter().all(|moved| moved.is_positive());
-                if paired_flow {
-                    if let (Some(destination), Some(preparation)) = (sockets[2], preparation) {
+                // A stream still entering keeps its batch's preparation, even
+                // once what is left in the feed is below a side's measure.
+                let fed = state.flowing[..2].iter().any(|moved| moved.is_positive());
+                let mut prepared = chem_sim::ReactionActivation::default();
+                for (i, pour) in pours.iter().enumerate() {
+                    if let Some(pour) = pour.as_ref().filter(|_| state.flowing[i].is_positive()) {
+                        prepared.merge(pour);
+                    }
+                }
+                if let Some(preparation) = preparation.filter(|_| paired_flow) {
+                    prepared.merge(&preparation);
+                }
+                if !prepared.is_empty() {
+                    if let Some(destination) = sockets[2] {
                         let mut activation = world
                             .get::<BenchAgitation>(destination)
                             .map(|a| a.0.clone())
                             .unwrap_or_default();
-                        activation.merge(&preparation);
+                        activation.merge(&prepared);
                         if world
                             .get::<BenchAgitation>(destination)
                             .is_none_or(|a| a.0 != activation)
@@ -845,8 +872,8 @@ fn tick_benches(world: &mut World) {
                                 .entity_mut(source)
                                 .remove::<crate::knowledge::mastery::ManufacturingBatch>();
                             // Collection may empty the reactor between doses.
-                            // Continuous paired feeding still owns its preparation.
-                            if !paired_flow {
+                            // Continuous feeding still owns its preparation.
+                            if !fed {
                                 world.entity_mut(source).remove::<BenchAgitation>();
                             }
                         }
@@ -890,7 +917,7 @@ fn tick_benches(world: &mut World) {
                         .is_some_and(|a| !db.reactions.activation_pending(solution, &a.0))
                         // Keep preparation across small feed quanta, including
                         // the tail below the recipe's initial preparation minimum.
-                        && !(i == 2 && paired_flow);
+                        && !(i == 2 && fed);
                     if report.reacted()
                         || !report.effects.is_empty()
                         || (solution.temperature.0 - before.0).abs() > 0.01

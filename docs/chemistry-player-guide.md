@@ -258,8 +258,10 @@ Common examples:
 
 Prepare each side in its own beaker, then combine through the Mixing Chamber
 or load the two feeds on the Synthesis bench and open both valves. Overlapping
-streams agitate as they enter the fixed reactor; sequential pours do not. Both
-gravity feeds can run without upgrades. The dual-feed controller adds metering
+streams agitate as they enter the fixed reactor, and so does one side fed over
+the other already waiting there - a catalyst bed of plasma for Dexalin, say -
+as long as neither holds the other side's ingredients. Both gravity feeds can
+run without upgrades. The dual-feed controller adds metering
 and exact cutoffs to both lines.
 
 | Product | Side A | Side B |
@@ -277,6 +279,18 @@ and exact cutoffs to both lines.
 
 Extra material on either side can prevent activation. Prepare the exact
 partition first; add buffers only when you understand where they will land.
+
+## Recipe focus
+
+Choose **Focus recipe** on a recorded recipe in the book or beside a machine to
+keep it pinned above every bench reference and on the synthesis bench. The card
+follows recorded prerequisites (Bicaridine → preparing Inaprovaline), lists each
+input beside its authored ratio, and reports the batch: missing inputs, sides
+mixed in one vessel, prepared, reacting, blocked by temperature, pH, purity or
+a catalyst, or product formed. It only reads glassware you filled yourself or
+the instrument you have open. Click a step to stay on it; mastered ingredients
+skip their branch. An unrecorded prerequisite shows only the hints you have
+unlocked.
 
 ## Progression path
 

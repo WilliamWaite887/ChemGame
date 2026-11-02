@@ -1,0 +1,498 @@
+//! The ChemMaster 5000 panel.
+
+use super::*;
+
+/// Fixed cell width for every base-stock chip. One size rather than a size
+/// parameter per panel: this is the only panel that calls [`chip_grid`] so
+/// far, and a shared constant is one fewer thing for a future caller to get
+/// wrong when it does too.
+pub(super) const BASE_STOCK_CHIP_WIDTH: f32 = 150.0;
+
+/// Every dispensable reagent, grouped by [`ChemFamily`] in display order and
+/// alphabetised within each group - the grid a chemist actually wants to
+/// scan, instead of one alphabetised wall of ~30 names.
+pub(super) fn base_stock_groups(db: &ChemDb) -> Vec<(&'static str, Vec<GridChip<PanelAction>>)> {
+    ChemFamily::ALL
+        .into_iter()
+        .filter_map(|family| {
+            let mut reagents: Vec<&chem_sim::Reagent> = db
+                .reagents
+                .dispensable()
+                .filter(|r| r.family == family)
+                .collect();
+            if reagents.is_empty() {
+                return None;
+            }
+            reagents.sort_by(|a, b| a.name.cmp(&b.name));
+            let chips = reagents
+                .into_iter()
+                .map(|r| GridChip {
+                    label: r.name.clone(),
+                    swatch: Color::srgb(r.color[0], r.color[1], r.color[2]),
+                    action: PanelAction::Dispense(r.id),
+                    selected: false,
+                })
+                .collect();
+            Some((family.label(), chips))
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn chemmaster5000_body(
+    panel: &mut ChildSpawnerCommands,
+    db: &ChemDb,
+    knowledge: &Knowledge,
+    amount: Option<&DispenseAmount>,
+    container_entity: Option<Entity>,
+    loaded: Option<&Container>,
+    marked: Option<&crate::labels::Label>,
+    reacting: bool,
+    icons: &BookIconAssets,
+    draft: &mixing::AmountDraft,
+) {
+    let selected = amount.map(|a| a.0).unwrap_or(Units::whole(10));
+
+    panel.spawn(wrap_row()).with_children(|strip| {
+        live_fact_chip(
+            strip,
+            icons,
+            BookIcon::ChemMaster,
+            "CM-5000",
+            "ChemMaster compounder",
+            "Station reagent supply and live sample workstation.",
+            BOOK_ACCENT,
+        );
+        live_fact_chip(
+            strip,
+            icons,
+            BookIcon::Inputs,
+            selected.to_string(),
+            "Transfer volume",
+            "Each reagent control dispenses this exact amount into the loaded vessel.",
+            BOOK_ACCENT,
+        );
+        live_fact_chip(
+            strip,
+            icons,
+            BookIcon::Research,
+            knowledge.research_points.to_string(),
+            "Research bank",
+            "Research is retained here for chemistry method development.",
+            Color::srgb(0.76, 0.68, 0.96),
+        );
+        live_fact_chip(
+            strip,
+            icons,
+            BookIcon::Recorded,
+            format!(
+                "{}/{}",
+                knowledge.known_count(),
+                db.reactions.recipe_count()
+            ),
+            "Recorded methods",
+            "Methods currently documented in the chemistry field manual.",
+            GOOD_TEXT,
+        );
+        live_fact_chip(
+            strip,
+            icons,
+            BookIcon::Purity,
+            format!("{:.0}%", knowledge.dispense_purity() * 100.0),
+            "Stock purity",
+            "Purity of every reagent this unit dispenses. Reactions inherit it, \
+             so each step built on impure stock carries the loss forward.",
+            if knowledge.next_upgrade_cost().is_none() {
+                GOOD_TEXT
+            } else {
+                HPLC_IMPURITY
+            },
+        );
+        if let Some(container) = loaded {
+            live_fact_chip(
+                strip,
+                icons,
+                BookIcon::Purity,
+                format!("{:.0}%", container.solution.average_purity() * 100.0),
+                "Average purity",
+                "Volume-weighted purity of everything in the loaded vessel.",
+                HPLC_CLEAN,
+            );
+            live_fact_chip(
+                strip,
+                icons,
+                BookIcon::Temperature,
+                container.solution.temperature.to_string(),
+                "Sample temperature",
+                "Live temperature of the loaded vessel.",
+                Color::srgb(0.95, 0.55, 0.32),
+            );
+        }
+    });
+
+    panel
+        .spawn(Node {
+            width: percent(100),
+            align_items: AlignItems::FlexStart,
+            column_gap: px(12),
+            ..default()
+        })
+        .with_children(|workspace| {
+            workspace
+                .spawn(Node {
+                    flex_basis: percent(0),
+                    flex_grow: 1.0,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(8),
+                    ..default()
+                })
+                .with_children(|controls| {
+                    instrument_card(
+                        controls,
+                        icons,
+                        BookIcon::Inputs,
+                        "METERED TRANSFER",
+                        "Choose the exact volume used by every stock control.",
+                        |section| {
+                            const STEPS: [i32; 5] = [1, 5, 10, 25, 50];
+                            section.spawn(wrap_row()).with_children(|row| {
+                                for step in STEPS {
+                                    let units = Units::whole(step);
+                                    let mut entity = row.spawn(styled_button(
+                                        format!("{step}u"),
+                                        PanelAction::SetAmount(units),
+                                        ButtonTone::Choice,
+                                    ));
+                                    if units == selected {
+                                        entity.insert(Selected);
+                                    }
+                                }
+                                let custom = !STEPS.iter().any(|s| Units::whole(*s) == selected);
+                                mixing::amount_field(
+                                    row,
+                                    draft,
+                                    if custom {
+                                        selected.to_string()
+                                    } else {
+                                        "Custom".into()
+                                    },
+                                    custom,
+                                );
+                            });
+                        },
+                    );
+
+                    instrument_card(
+                        controls,
+                        icons,
+                        BookIcon::Purity,
+                        "COLUMN CALIBRATION",
+                        "Better filtration media raises the purity of everything \
+                         this unit dispenses.",
+                        |section| {
+                            let tier = knowledge.dispenser_tier();
+                            let max = Knowledge::max_dispenser_tier();
+                            section.spawn(label(
+                                format!(
+                                    "Tier {tier} of {max}   •   dispensing at {:.0}%",
+                                    knowledge.dispense_purity() * 100.0
+                                ),
+                                13.0,
+                                TEXT,
+                            ));
+                            // Same rule as the hint purchase: only offer the
+                            // button when it can actually go through.
+                            match knowledge.next_upgrade_cost() {
+                                None => {
+                                    section.spawn(label(
+                                        "Fully calibrated. Stock dispenses clean.",
+                                        12.0,
+                                        GOOD_TEXT,
+                                    ));
+                                }
+                                Some(cost) if knowledge.research_points >= cost => {
+                                    section.spawn(styled_button(
+                                        format!("Recalibrate  ({cost} research)"),
+                                        PanelAction::UpgradeDispenser,
+                                        ButtonTone::Primary,
+                                    ));
+                                }
+                                Some(cost) => {
+                                    section.spawn(label(
+                                        format!(
+                                            "Needs {cost} research to recalibrate \
+                                             to {:.0}%.",
+                                            DISPENSE_PURITY
+                                                .get(tier as usize + 1)
+                                                .copied()
+                                                .unwrap_or(1.0)
+                                                * 100.0
+                                        ),
+                                        12.0,
+                                        TEXT_DIM,
+                                    ));
+                                }
+                            }
+                        },
+                    );
+
+                    instrument_card(
+                        controls,
+                        icons,
+                        BookIcon::RawReagent,
+                        "BASE STOCK MANIFOLD",
+                        "Select a reagent by swatch and name; it enters the loaded vessel.",
+                        |section| {
+                            chip_grid(section, BASE_STOCK_CHIP_WIDTH, base_stock_groups(db));
+                            let mut stock: Vec<_> = db
+                                .reagents
+                                .iter()
+                                .filter(|r| knowledge.mastery.is_mastered(&r.key))
+                                .collect();
+                            stock.sort_by(|a, b| a.name.cmp(&b.name));
+                            if !stock.is_empty() {
+                                section.spawn(label("MASTERED INGREDIENTS", 13.0, GOOD_TEXT));
+                                let chips = stock
+                                    .into_iter()
+                                    .map(|r| GridChip {
+                                        label: r.name.clone(),
+                                        swatch: Color::srgb(r.color[0], r.color[1], r.color[2]),
+                                        action: PanelAction::Dispense(r.id),
+                                        selected: false,
+                                    })
+                                    .collect();
+                                chip_grid(
+                                    section,
+                                    BASE_STOCK_CHIP_WIDTH,
+                                    vec![("Automatic stock", chips)],
+                                );
+                            }
+                        },
+                    );
+
+                    instrument_card(
+                        controls,
+                        icons,
+                        BookIcon::Research,
+                        "METHOD ARCHIVE",
+                        "Research available to study new methods in the full book.",
+                        |section| {
+                            section.spawn(label(
+                                format!("{} research banked", knowledge.research_points),
+                                13.0,
+                                TEXT,
+                            ));
+                            // Debug-only: the handler on the other end
+                            // (`knowledge::handle_unlock_all`) is compiled
+                            // out of release builds too, so this would be a
+                            // button that silently did nothing in a shipped
+                            // game rather than the playtest shortcut it looks
+                            // like.
+                            #[cfg(debug_assertions)]
+                            if knowledge.known_count() < db.reactions.recipe_count() {
+                                section.spawn(styled_button(
+                                    "PLAYTEST: unlock all chemistry",
+                                    PanelAction::UnlockAll,
+                                    ButtonTone::Caution,
+                                ));
+                            }
+                        },
+                    );
+                });
+
+            workspace
+                .spawn(Node {
+                    width: px(318),
+                    flex_shrink: 0.0,
+                    flex_direction: FlexDirection::Column,
+                    ..default()
+                })
+                .with_children(|sample| {
+                    chemmaster_sample_card(
+                        sample,
+                        db,
+                        icons,
+                        container_entity,
+                        loaded,
+                        marked,
+                        reacting,
+                    );
+                });
+        });
+}
+
+pub(super) fn instrument_card(
+    panel: &mut ChildSpawnerCommands,
+    icons: &BookIconAssets,
+    icon: BookIcon,
+    title: &'static str,
+    explanation: &'static str,
+    build: impl FnOnce(&mut ChildSpawnerCommands),
+) {
+    panel
+        .spawn(Node {
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            align_items: AlignItems::Center,
+            column_gap: px(4),
+            row_gap: px(2),
+            ..default()
+        })
+        .with_children(|heading| {
+            heading
+                .spawn(icon_badge(title, explanation, 30.0))
+                .with_children(|badge| {
+                    badge.spawn(icon_image(
+                        icons,
+                        icon,
+                        19.0,
+                        machine_accent(MachineKind::ChemMaster5000),
+                    ));
+                });
+            heading.spawn(label(
+                title,
+                12.0,
+                section_title_color(MachineKind::ChemMaster5000),
+            ));
+        });
+    panel
+        .spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(px(9)),
+                row_gap: px(5),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(6)),
+                ..default()
+            },
+            BackgroundColor(BOOK_INSET),
+            BorderColor::all(Color::srgba(0.25, 0.34, 0.42, 0.80)),
+        ))
+        .with_children(build);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn chemmaster_sample_card(
+    panel: &mut ChildSpawnerCommands,
+    db: &ChemDb,
+    icons: &BookIconAssets,
+    container_entity: Option<Entity>,
+    loaded: Option<&Container>,
+    marked: Option<&crate::labels::Label>,
+    reacting: bool,
+) {
+    instrument_card(
+        panel,
+        icons,
+        BookIcon::MixingChamber,
+        "LIVE SAMPLE",
+        "Contents and live measurements of the loaded container.",
+        |section| {
+            section
+                .spawn(Node {
+                    width: percent(100),
+                    justify_content: JustifyContent::Center,
+                    padding: UiRect::vertical(px(8)),
+                    ..default()
+                })
+                .with_children(|center| {
+                    beaker_preview_sized(center, container_entity, 146.0, 214.0);
+                });
+
+            let Some(container) = loaded else {
+                section.spawn(label("NO VESSEL LOADED", 14.0, TEXT_DIM));
+                return;
+            };
+
+            section.spawn(label(
+                format!(
+                    "{}  |  {} / {}",
+                    container.kind.label(),
+                    container.solution.total_volume(),
+                    container.kind.capacity()
+                ),
+                15.0,
+                TEXT,
+            ));
+
+            // Above the reagent list, so the buttons don't walk down the card
+            // as reagents are added or the PROCESSING badge comes and goes.
+            section.spawn(row()).with_children(|actions| {
+                actions.spawn(styled_button(
+                    "Eject vessel",
+                    PanelAction::Eject(MachineSlot::A),
+                    ButtonTone::Utility,
+                ));
+                hold_to_empty(actions, "Empty vessel", MachineSlot::A);
+            });
+
+            if let Some(marked) = marked.filter(|marked| !marked.0.trim().is_empty()) {
+                section.spawn(label(format!("MARKED: \"{}\"", marked.0), 12.0, LABEL_INK));
+            }
+
+            section.spawn(wrap_row()).with_children(|facts| {
+                live_fact_chip(
+                    facts,
+                    icons,
+                    BookIcon::Ph,
+                    format!("{:.2}", container.solution.ph()),
+                    "Sample pH",
+                    "Live acidity or alkalinity of the full vessel.",
+                    Color::srgb(0.58, 0.72, 0.96),
+                );
+                live_fact_chip(
+                    facts,
+                    icons,
+                    BookIcon::Purity,
+                    format!("{:.0}%", container.solution.average_purity() * 100.0),
+                    "Average purity",
+                    "Volume-weighted purity across the loaded mixture.",
+                    HPLC_CLEAN,
+                );
+                live_fact_chip(
+                    facts,
+                    icons,
+                    BookIcon::Temperature,
+                    container.solution.temperature.to_string(),
+                    "Sample temperature",
+                    "Live vessel temperature; some reactions require an authored range.",
+                    Color::srgb(0.95, 0.55, 0.32),
+                );
+            });
+
+            if container.solution.is_empty() {
+                section.spawn(label("VESSEL EMPTY", 12.0, TEXT_DIM));
+            } else {
+                section.spawn(label("REAGENT PROFILE", 12.0, TEXT_DIM));
+                for (reagent, quantity) in container.solution.iter() {
+                    let definition = db.reagents.get(reagent);
+                    let [r, g, b] = definition.color;
+                    section.spawn(row()).with_children(|token| {
+                        token.spawn(swatch_chip(Color::srgb(r, g, b)));
+                        token.spawn(label(definition.name.clone(), 12.0, TEXT));
+                        token.spawn(label(quantity.to_string(), 12.0, BOOK_ACCENT));
+                        token.spawn(label(
+                            format!("{:.0}%", container.solution.purity_of(reagent) * 100.0),
+                            11.0,
+                            TEXT_DIM,
+                        ));
+                    });
+                }
+            }
+
+            if reacting {
+                section
+                    .spawn(icon_badge(
+                        "Reaction active",
+                        "The mixture is still processing; its composition remains live.",
+                        42.0,
+                    ))
+                    .with_children(|status| {
+                        status.spawn(icon_image(icons, BookIcon::DirectMix, 18.0, GOOD_TEXT));
+                        status.spawn(label("PROCESSING", 13.0, GOOD_TEXT));
+                    });
+            }
+        },
+    );
+}

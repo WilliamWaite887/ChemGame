@@ -61,6 +61,7 @@ mod player;
 mod produce;
 mod quack;
 mod radio;
+mod recipe_focus;
 #[cfg(feature = "packed-assets")]
 mod release_assets;
 mod rogue_ai;
@@ -188,7 +189,7 @@ fn main() {
             // so this remains an inert migration seam until the Cargo pilot.
             utility_ai::UtilityAiPlugin,
         ),
-        knowledge::KnowledgePlugin,
+        (knowledge::KnowledgePlugin, recipe_focus::RecipeFocusPlugin),
         (
             orders::OrderPlugin,
             order_intake::OrderIntakePlugin,

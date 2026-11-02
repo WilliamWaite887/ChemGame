@@ -2656,6 +2656,10 @@ fn handle_package(
         if let Some(label) = label {
             output.insert(crate::labels::Label(label));
         }
+        // The packager poured it, so they know what is in it - the same
+        // rule as every other fill. Without this a fresh bottle read as
+        // someone else's, and recipe focus lost the product it had just made.
+        crate::containers::note_loader(&mut commands, package, player);
         if let Some(slot) = slot {
             reserved.push((player, slot));
         }
@@ -7028,6 +7032,13 @@ pub(crate) mod tests {
             app.world().get::<InventorySlot>(package).map(|s| s.slot),
             Some(CarrySlot::Pack(0)),
             "the new bottle goes into the pack, not into an occupied hand"
+        );
+        assert!(
+            crate::inspection::loaded_by(
+                app.world().get::<crate::containers::LoadedBy>(package),
+                Some(player)
+            ),
+            "the packager knows what they bottled"
         );
     }
 

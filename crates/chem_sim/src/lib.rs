@@ -49,7 +49,7 @@ pub use material::{
 };
 pub use process::{ProcessStageDef, ProductionEvent, StageEvent, StageRole};
 pub use reaction::{
-    ChemDataError, PulseKind, Reaction, ReactionActivation, ReactionDef, ReactionEffect,
+    Blocker, ChemDataError, PulseKind, Reaction, ReactionActivation, ReactionDef, ReactionEffect,
     ReactionId, ReactionProcess, ReactionProcessDef, ReactionSet,
 };
 pub use reagent::{

@@ -58,12 +58,16 @@ pub(super) fn rail(
     icons: &BookIconAssets,
     book_key: &str,
     orders: &[BookOrder],
+    focus: Option<&crate::recipe_focus::Evaluation>,
 ) {
     let subject = rail_subject(view);
     let focused = view
         .focused_order
         .and_then(|id| orders.iter().find(|order| order.entity == id));
-    let attention = needs_full_book(db, knowledge, focused);
+    // An unrecorded prerequisite is studied in the full book, like an order
+    // no recorded recipe can fill.
+    let attention = needs_full_book(db, knowledge, focused)
+        || focus.is_some_and(|evaluation| evaluation.unknown.is_some());
     let tier =
         |reaction: &chem_sim::Reaction| focused.and_then(|order| order.tier_of(db, reaction));
     let mut listed = rail_recipes(db, knowledge, view.rail_category);
@@ -105,7 +109,9 @@ pub(super) fn rail(
                 PanelAction::OpenBook,
                 ButtonTone::Utility,
             ));
-            book.insert(TooltipSource::new("Full book", if attention {
+            book.insert(TooltipSource::new("Full book", if attention && focus.is_some_and(|evaluation| evaluation.unknown.is_some()) {
+                "The focused recipe needs a recipe you have not recorded. Open the full book to study it."
+            } else if attention {
                 "No recorded recipe can fill this order. Open the full book to study a matching method."
             } else {
                 "Open the chemistry field manual."
@@ -178,6 +184,11 @@ pub(super) fn rail(
             }
         });
 
+        // Below the picker, which must not move between machines.
+        if let Some(evaluation) = focus {
+            super::focus_card::card(rail, db, knowledge, evaluation);
+        }
+
         rail.spawn((
             RecipeList,
             Node {
@@ -229,6 +240,7 @@ pub(super) fn rail(
             )).with_children(|detail| {
                 detail.spawn(Node { width: percent(100), align_items: AlignItems::Center, column_gap: px(6), flex_shrink: 0.0, ..default() }).with_children(|title| {
                     title.spawn((label(product_name(db, reaction.id), 17.0, TEXT), Node { flex_grow: 1.0, min_width: px(0), ..default() }));
+                    if knowledge.is_known(reaction.id) { title.spawn(super::focus_card::focus_button(reaction.id, view.recipe_focus.root)); }
                     title.spawn(icon_control(PanelAction::CloseRailRecipe, "Clear recipe", "Remove this recipe from the bench.", 26.0, 26.0))
                         .with_children(|button| { button.spawn(label("×", 16.0, TEXT_DIM)); });
                 });

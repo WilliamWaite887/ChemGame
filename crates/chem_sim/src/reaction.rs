@@ -227,6 +227,20 @@ pub struct ReactionDef {
     pub hints: Vec<String>,
 }
 
+/// Why a reaction cannot run in a solution right now. The threshold each
+/// condition failed against is carried so a reader can say what it needs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Blocker {
+    TooCold(Kelvin),
+    TooHot(Kelvin),
+    TooAcidic(f32),
+    TooBasic(f32),
+    Impure(f32),
+    Catalyst(ReagentId),
+    Missing(ReagentId),
+    NoReactants,
+}
+
 /// A reaction with its reagent names resolved to ids.
 #[derive(Clone, Debug)]
 pub struct Reaction {
@@ -264,55 +278,55 @@ impl Reaction {
     /// The multiplier is itself a fixed-point value, so reactions can run
     /// fractionally: 0.5u each of a 1:1:1 recipe still reacts.
     pub fn max_scale(&self, solution: &Solution) -> Option<Units> {
-        if let Some(min) = self.min_temp {
-            if solution.temperature < min {
-                return None;
-            }
+        self.limit(solution).ok().map(|(scale, _)| scale)
+    }
+
+    /// [`Self::max_scale`] with its reasons: the scale and the limiting
+    /// reactant, or the first condition that stops the reaction, checked in
+    /// the same order. The one place these rules live, so guidance that says
+    /// why a batch is stuck cannot disagree with the resolver.
+    pub fn limit(&self, solution: &Solution) -> Result<(Units, ReagentId), Blocker> {
+        if let Some(min) = self.min_temp.filter(|min| solution.temperature < *min) {
+            return Err(Blocker::TooCold(min));
         }
-        if let Some(max) = self.max_temp {
-            if solution.temperature > max {
-                return None;
-            }
+        if let Some(max) = self.max_temp.filter(|max| solution.temperature > *max) {
+            return Err(Blocker::TooHot(max));
         }
         let ph = solution.ph();
-        if self.min_ph.is_some_and(|minimum| ph < minimum)
-            || self.max_ph.is_some_and(|maximum| ph > maximum)
-        {
-            return None;
+        if let Some(minimum) = self.min_ph.filter(|minimum| ph < *minimum) {
+            return Err(Blocker::TooAcidic(minimum));
         }
-        if self
+        if let Some(maximum) = self.max_ph.filter(|maximum| ph > *maximum) {
+            return Err(Blocker::TooBasic(maximum));
+        }
+        if let Some(minimum) = self
             .min_purity
-            .is_some_and(|minimum| self.input_purity(solution) < minimum)
+            .filter(|minimum| self.input_purity(solution) < *minimum)
         {
-            return None;
+            return Err(Blocker::Impure(minimum));
         }
         for &(id, required) in &self.catalysts {
             if !solution.contains_at_least(id, required) {
-                return None;
+                return Err(Blocker::Catalyst(id));
             }
         }
         // A reaction with no reactants would scale infinitely.
-        if self.reactants.is_empty() {
-            return None;
-        }
-
-        let mut scale: Option<Units> = None;
+        let mut scale: Option<(Units, ReagentId)> = None;
         for &(id, required) in &self.reactants {
-            if !required.is_positive() {
-                return None;
-            }
             let available = solution.volume_of(id);
-            if !available.is_positive() {
-                return None;
+            if !required.is_positive() || !available.is_positive() {
+                return Err(Blocker::Missing(id));
             }
             let limit = available.scaled(Units::ONE, required);
-            scale = Some(match scale {
-                Some(current) => current.min(limit),
-                None => limit,
-            });
+            if scale.is_none_or(|(current, _)| limit < current) {
+                scale = Some((limit, id));
+            }
         }
-
-        scale.filter(|s| s.is_positive())
+        match scale {
+            Some((scale, id)) if scale.is_positive() => Ok((scale, id)),
+            Some((_, id)) => Err(Blocker::Missing(id)),
+            None => Err(Blocker::NoReactants),
+        }
     }
 
     /// The reagents this reaction produces.
@@ -811,6 +825,35 @@ impl ReactionSet {
                 let forward = side_matches(first, side_a) && side_matches(second, side_b);
                 let reversed = side_matches(first, side_b) && side_matches(second, side_a);
                 (forward || reversed).then_some(reaction.id)
+            })
+            .collect();
+        ReactionActivation { reactions }
+    }
+
+    /// [`Self::activate_agitation`] for one side poured over the other where
+    /// it already waits, as into the synthesis bench's reaction vessel. That
+    /// vessel goes on to hold both sides, so each must also be clean of the
+    /// other side's ingredients: otherwise a premixed feed would prove its own
+    /// preparation once its first dose reached the vessel.
+    pub fn activate_pour(&self, poured: &Solution, onto: &Solution) -> ReactionActivation {
+        let clean = |solution: &Solution, side: &[(ReagentId, Units)]| {
+            side.iter()
+                .all(|(id, _)| !solution.volume_of(*id).is_positive())
+        };
+        let reactions = self
+            .reactions
+            .iter()
+            .filter_map(|reaction| {
+                let ReactionProcess::Agitated { side_a, side_b } = &reaction.process else {
+                    return None;
+                };
+                let pour = |a: &Solution, b: &Solution| {
+                    side_matches(a, side_a)
+                        && side_matches(b, side_b)
+                        && clean(a, side_b)
+                        && clean(b, side_a)
+                };
+                (pour(poured, onto) || pour(onto, poured)).then_some(reaction.id)
             })
             .collect();
         ReactionActivation { reactions }

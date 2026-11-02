@@ -135,13 +135,22 @@ fn feed_caption(running: bool) -> &'static str {
     }
 }
 
+type FocusLayout = (
+    Option<chem_sim::ReactionId>,
+    Option<chem_sim::ReactionId>,
+    Option<chem_sim::ReactionId>,
+);
+
+#[allow(clippy::too_many_arguments)]
 fn draw(
     mut commands: Commands,
     modes: Query<&InteractionMode, With<LocalPlayer>>,
     benches: Query<&BenchState>,
     roots: Query<Entity, With<Root>>,
-    mut previous: Local<Option<(Entity, [bool; 4])>>,
+    mut previous: Local<Option<(Entity, [bool; 4], FocusLayout)>>,
     mut settings: ResMut<Settings>,
+    db: Option<Res<ChemDb>>,
+    focus: Option<Res<crate::recipe_focus::FocusEvaluation>>,
 ) {
     let bench = modes.iter().next().and_then(|m| {
         if let InteractionMode::UsingMachine(e) = m {
@@ -150,7 +159,13 @@ fn draw(
             None
         }
     });
-    let key = bench.and_then(|e| benches.get(e).ok().map(|s| (e, s.modules)));
+    let evaluation = focus.as_deref().and_then(|focus| focus.0.as_ref());
+    // The focus card's layout, as the machine panel signature tracks it: its
+    // readings are patched in place, so only a new step rebuilds the bench.
+    let layout = evaluation.map_or((None, None, None), |e| {
+        (Some(e.root), Some(e.step()), e.unknown)
+    });
+    let key = bench.and_then(|e| benches.get(e).ok().map(|s| (e, s.modules, layout)));
     if *previous == key {
         return;
     }
@@ -210,7 +225,14 @@ fn draw(
                     ..default()
                 })
                 .with_children(|header| {
-                    header.spawn(label("SYNTHESIS BENCH", 17.0, accent));
+                    match (evaluation, db.as_deref()) {
+                        (Some(evaluation), Some(db)) => {
+                            crate::ui::focus_card::strip(header, db, evaluation)
+                        }
+                        _ => {
+                            header.spawn(label("SYNTHESIS BENCH", 17.0, accent));
+                        }
+                    }
                     header.spawn((
                         styled_button("Full book", Action::Book, ButtonTone::Utility),
                         BookButton,

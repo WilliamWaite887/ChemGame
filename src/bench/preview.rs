@@ -47,6 +47,16 @@ fn render_bench_preview() {
         )
         .unwrap(),
     ))
+    .insert_resource({
+        let data = chem_sim::ChemData::from_ron(
+            include_str!("../../assets/data/chem.reagents.ron"),
+            include_str!("../../assets/data/chem.reactions.ron"),
+        )
+        .unwrap();
+        let mut knowledge = crate::knowledge::Knowledge::new(&data);
+        knowledge.unlock_all(&data);
+        knowledge
+    })
     .insert_resource(ClearColor(Color::srgb(0.08, 0.12, 0.14)))
     .insert_resource(GlobalAmbientLight {
         color: Color::srgb(0.75, 0.85, 1.0),
@@ -58,6 +68,14 @@ fn render_bench_preview() {
     .add_message::<crate::interaction::LeaveMachineRequested>()
     .add_plugins((presentation::BenchPresentationPlugin, ui::BenchUiPlugin))
     .add_systems(Update, crate::ui::button_feedback.after(ui::BenchUiUpdate))
+    .init_resource::<crate::recipe_focus::FocusEvaluation>()
+    .add_systems(
+        Update,
+        (
+            crate::recipe_focus::evaluate_local.before(ui::BenchUiUpdate),
+            crate::ui::focus_card::patch.after(ui::BenchUiUpdate),
+        ),
+    )
     .add_systems(
         Startup,
         (
@@ -177,6 +195,25 @@ fn render_bench_preview() {
         app.world_mut()
             .resource_mut::<crate::ui::BookView>()
             .held_slot = (scenario == "selected").then_some(crate::containers::CarrySlot::Pack(0));
+        // A focused staged recipe on the bench's own bar, fed from Feed A.
+        let focus = match scenario {
+            "basic" => Some("saline_glucose"),
+            "advanced" => Some("synthflesh"),
+            _ => None,
+        };
+        let focus = focus.and_then(|key| {
+            app.world()
+                .resource::<ChemDb>()
+                .reactions
+                .find(key)
+                .map(|r| r.id)
+        });
+        app.world_mut()
+            .resource_mut::<crate::ui::BookView>()
+            .recipe_focus = crate::recipe_focus::RecipeFocus {
+            root: focus,
+            pinned: None,
+        };
         let old: Vec<_> = app
             .world_mut()
             .query_filtered::<Entity, With<InBench>>()
