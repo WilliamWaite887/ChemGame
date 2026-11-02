@@ -37,7 +37,7 @@ mod witness;
 pub use console::{
     AiConsoleAction, AiConsoleChoice, AiConsoleClosed, AiConsoleOpened, AiConsoleUpdated,
 };
-pub(crate) use console_ui::{visible_terminal, TerminalButton};
+pub(crate) use console_ui::TerminalButton;
 pub use ducts::DuctValve;
 pub(crate) use ducts::VentSmoke;
 pub use station::{AiEnding, AiStation};
@@ -79,17 +79,6 @@ impl Plugin for RogueAiPlugin {
         .add_mapped_server_message::<AiConsoleOpened>(Channel::Ordered)
         .add_mapped_server_message::<AiConsoleUpdated>(Channel::Ordered)
         .add_mapped_client_message::<AiConsoleClosed>(Channel::Ordered)
-        // Threat scripts load only in careers, but training's Chemistry
-        // terminal speaks from this one. Without it, a first launch straight
-        // into training never spawned the terminal and the course stalled.
-        .add_systems(
-            Update,
-            crate::threat::promote_script::<AiScript>
-                .in_set(crate::threat::PromoteScripts)
-                .run_if(crate::net::is_authority)
-                .run_if(in_state(crate::AppState::Playing))
-                .run_if(crate::session::training_session),
-        )
         .add_systems(OnEnter(crate::AppState::Playing), prepare_visuals)
         .add_systems(
             Update,
@@ -127,12 +116,7 @@ impl Plugin for RogueAiPlugin {
         )
         .add_systems(
             Update,
-            (
-                training_terminal,
-                console::close,
-                console::open,
-                console::act,
-            )
+            (console::close, console::open, console::act)
                 .chain()
                 .run_if(crate::net::is_authority)
                 .run_if(resource_exists::<MapReady>)
@@ -887,29 +871,6 @@ fn running(campaign: &Campaign, progress: &AiProgress) -> bool {
 /// Whether the arc is running and has turned.
 fn hostile(campaign: Option<&Campaign>, progress: &AiProgress) -> bool {
     campaign.is_some_and(|c| running(c, progress)) && progress.hostile()
-}
-
-/// Training exposes the real Chemistry console, without spawning station threats.
-fn training_terminal(
-    mut commands: Commands,
-    kind: Option<Res<crate::session::SessionKind>>,
-    spots: Res<CrisisSpots>,
-    devices: Query<&AiDevice>,
-) {
-    if kind.as_deref() != Some(&crate::session::SessionKind::Training)
-        || devices.iter().any(|device| device.spot == LAB_TERMINAL)
-    {
-        return;
-    }
-    if let Some(at) = spots.get(LAB_TERMINAL) {
-        commands.spawn((
-            AiDevice::idle(LAB_TERMINAL, DeviceRole::Terminal),
-            Interactable::new("JOYEUSE Chemistry terminal"),
-            at,
-            Visibility::default(),
-            crate::until_we_leave_the_lab(),
-        ));
-    }
 }
 
 fn initialize(

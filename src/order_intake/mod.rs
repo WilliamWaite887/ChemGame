@@ -366,7 +366,6 @@ pub(crate) fn clear_frame_reservations(mut state: ResMut<IntakeState>) {
 #[allow(clippy::too_many_arguments)]
 fn update_pending(
     mut commands: Commands,
-    session: Option<Res<crate::session::SessionKind>>,
     time: Res<Time>,
     script: Option<Res<Script>>,
     campaign: Option<Res<Campaign>>,
@@ -440,11 +439,7 @@ fn update_pending(
         if !arrived && !request.greeted {
             continue;
         }
-        if session.as_deref() != Some(&crate::session::SessionKind::Training)
-            || request.context.id & crate::tutorial::TRAINING_REQUEST_BIT == 0
-        {
-            request.waited += time.delta_secs();
-        }
+        request.waited += time.delta_secs();
         let remind = request.waited >= REMINDER_SECONDS && !request.reminded;
         if !request.greeted || remind {
             if let Some(script) = script.as_deref() {
@@ -525,11 +520,8 @@ pub(crate) fn reject_orders(
         let Ok((member, pending, visible, mut route)) = pending.get_mut(request.target) else {
             continue;
         };
-        // The practice customer is the tutorial's only request: refusing it
-        // would leave training with nothing to deliver.
         if pending.context.source == RequestSource::Security
             || pending.context.id != request.id
-            || pending.context.id & crate::tutorial::TRAINING_REQUEST_BIT != 0
             || !visible.arrived
         {
             continue;

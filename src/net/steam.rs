@@ -896,9 +896,6 @@ fn handle_lobby_join_requested(
     // Optional for the same reason `client` is: the timing tests drive this
     // system without the rest of the app around it.
     mut destination: Option<ResMut<crate::legal::LaunchDestination>>,
-    first_run: Option<Res<crate::tutorial::first_run::FirstRun>>,
-    first_session: Option<Res<crate::tutorial::first_run::FirstRunSession>>,
-    session: Option<Res<crate::session::SessionKind>>,
 ) {
     for event in events.read() {
         let SteamworksEvent::CallbackResult(CallbackResult::GameLobbyJoinRequested(request)) =
@@ -906,19 +903,6 @@ fn handle_lobby_join_requested(
         else {
             continue;
         };
-
-        // Keep an accepted invite during first-run practice without changing
-        // the live solo transport. The menu applies it after teardown.
-        if *current.get() == AppState::FirstRunTraining
-            || (*current.get() == AppState::Playing
-                && first_session.is_some()
-                && session.as_deref() == Some(&crate::session::SessionKind::Training))
-        {
-            commands.insert_resource(crate::tutorial::first_run::DeferredJoin(
-                super::LaunchMode::JoinSteam(request.lobby_steam_id),
-            ));
-            continue;
-        }
 
         // Refused mid-game — but not for the reason this comment used to
         // give. There *is* an `OnExit(AppState::Playing)` now, in about twenty
@@ -970,11 +954,7 @@ fn handle_lobby_join_requested(
             // nothing else will recompute it.
             AppState::Agreement | AppState::PreRelease => {
                 if let Some(destination) = destination.as_mut() {
-                    destination.0 = if first_run.as_ref().is_some_and(|first| first.pending()) {
-                        AppState::FirstRunTraining
-                    } else {
-                        AppState::Connecting
-                    };
+                    destination.0 = AppState::Connecting;
                 }
             }
             // Already dialling somebody. The state is not changing, so
@@ -1308,45 +1288,6 @@ mod tests {
             LaunchMode::JoinSteam(LobbyId::from_raw(LOBBY))
         );
         assert_eq!(state(&app), AppState::Connecting);
-    }
-
-    #[test]
-    fn a_newcomers_invite_keeps_training_after_the_legal_gates() {
-        for gate in [AppState::Agreement, AppState::PreRelease] {
-            let mut app = invite_app(gate);
-            app.insert_resource(crate::tutorial::first_run::FirstRun::pending_for_test());
-            accept_invite(&mut app);
-            assert_eq!(state(&app), gate);
-            assert_eq!(
-                app.world().resource::<crate::legal::LaunchDestination>().0,
-                AppState::FirstRunTraining
-            );
-            assert_eq!(
-                *app.world().resource::<LaunchMode>(),
-                LaunchMode::JoinSteam(LobbyId::from_raw(LOBBY))
-            );
-        }
-    }
-
-    #[test]
-    fn invites_during_the_first_training_session_are_deferred_without_retargeting_transport() {
-        for stage in [AppState::FirstRunTraining, AppState::Playing] {
-            let mut app = invite_app(stage);
-            app.insert_resource(crate::session::SessionKind::Training);
-            app.insert_resource(crate::tutorial::first_run::FirstRunSession);
-            accept_invite(&mut app);
-            assert_eq!(state(&app), stage);
-            assert_eq!(
-                *app.world().resource::<LaunchMode>(),
-                LaunchMode::Singleplayer
-            );
-            assert_eq!(
-                app.world()
-                    .resource::<crate::tutorial::first_run::DeferredJoin>()
-                    .0,
-                LaunchMode::JoinSteam(LobbyId::from_raw(LOBBY))
-            );
-        }
     }
 
     #[test]

@@ -53,8 +53,6 @@ pub enum MenuScreen {
     /// Build the look this player wears in this save: after naming a new one,
     /// on loading one without a look for them, or a guest joining such a lab.
     CharacterCreator,
-    Training,
-    TrainingLessons,
     /// Debug-only deterministic campaign selection for a fresh chemist save.
     /// Shipping builds do not compile this screen or any route to it.
     #[cfg(debug_assertions)]
@@ -545,7 +543,6 @@ type MenuButtons<'w, 's> = Query<
         Entity,
         &'static mut Interaction,
         Option<&'static MenuAction>,
-        Option<&'static crate::tutorial::ui::Action>,
         Has<settings::NavigableSlider>,
     ),
     With<Button>,
@@ -571,7 +568,7 @@ fn navigate_menu(
 ) {
     // Release last frame's synthetic press before looking for a new one.
     if let Some(entity) = synthetic.0.take() {
-        if let Ok((_, mut interaction, _, _, _)) = buttons.get_mut(entity) {
+        if let Ok((_, mut interaction, _, _)) = buttons.get_mut(entity) {
             *interaction = Interaction::None;
         }
     }
@@ -757,9 +754,7 @@ fn navigate_menu(
     if let Some(focused) = navigator.input_focus() {
         let focused_slider = direction.y == 0
             && direction.x != 0
-            && buttons
-                .get(focused)
-                .is_ok_and(|(_, _, _, _, slider)| slider);
+            && buttons.get(focused).is_ok_and(|(_, _, _, slider)| slider);
         if focused_slider {
             slider_adjustments.write(settings::AdjustFocusedSlider {
                 entity: focused,
@@ -785,7 +780,7 @@ fn navigate_menu(
     }
 
     // Hovered mouse controls take focus without hiding the controller ring.
-    for (entity, interaction, _, _, _) in &mut buttons {
+    for (entity, interaction, _, _) in &mut buttons {
         if (input.pointer.delta != Vec2::ZERO || input.mouse.just_pressed(MouseButton::Left))
             && navigation.eligible.contains(&entity)
             && *interaction == Interaction::Hovered
@@ -801,13 +796,12 @@ fn navigate_menu(
     let target = if tab_target.is_some() {
         tab_target
     } else if back {
-        buttons
-            .iter()
-            .find_map(|(entity, _, menu_action, training_action, _)| {
-                if !navigation.eligible.contains(&entity) {
-                    return None;
-                }
-                let menu_back = menu_action.is_some_and(|action| {
+        buttons.iter().find_map(|(entity, _, menu_action, _)| {
+            if !navigation.eligible.contains(&entity) {
+                return None;
+            }
+            menu_action
+                .is_some_and(|action| {
                     matches!(
                         action,
                         MenuAction::Back
@@ -816,11 +810,9 @@ fn navigate_menu(
                             | MenuAction::LeaveLobby
                             | MenuAction::CancelFeedback
                     )
-                });
-                let training_back = training_action
-                    .is_some_and(|action| matches!(action, crate::tutorial::ui::Action::Back));
-                (menu_back || training_back).then_some(entity)
-            })
+                })
+                .then_some(entity)
+        })
     } else if select {
         navigator.input_focus()
     } else {
@@ -831,7 +823,7 @@ fn navigate_menu(
             .manual_directional_navigation
             .focus
             .set(entity, FocusCause::Navigated);
-        if let Ok((_, mut interaction, _, _, _)) = buttons.get_mut(entity) {
+        if let Ok((_, mut interaction, _, _)) = buttons.get_mut(entity) {
             *interaction = Interaction::Pressed;
             synthetic.0 = Some(entity);
         }
@@ -991,8 +983,6 @@ pub(crate) enum MenuAction {
     Cancel,
     Back,
     Quit,
-    OpenTraining,
-    JoinDeferredInvite,
     OpenSettings,
     OpenControls,
     OpenCredits,
@@ -1022,37 +1012,11 @@ pub(crate) enum MenuAction {
     CancelFeedback,
 }
 
-fn open_menu(
-    mut commands: Commands,
-    mut screen: ResMut<NextState<MenuScreen>>,
-    career: Option<Res<crate::tutorial::StartCareer>>,
-    lessons: Option<Res<crate::tutorial::ui::ShowLessons>>,
-    mut pending: ResMut<PendingMode>,
-    mut return_to: ResMut<MenuReturn>,
-    join: Option<Res<crate::tutorial::first_run::JoinAfterTraining>>,
-    mut launch_mode: ResMut<LaunchMode>,
-    mut next: ResMut<NextState<AppState>>,
-) {
-    if let Some(join) = join {
-        // OnExit(Playing) has already closed the solo training transport.
-        // Only now may the launch mode change to the accepted invite.
-        *launch_mode = join.0;
-        commands.remove_resource::<crate::tutorial::first_run::JoinAfterTraining>();
-        screen.set(MenuScreen::Hidden);
-        next.set(AppState::Connecting);
-        return;
-    }
+fn open_menu(mut screen: ResMut<NextState<MenuScreen>>, mut return_to: ResMut<MenuReturn>) {
     // Done here rather than at startup so it happens exactly once, on the path
     // that is about to list the saves.
     saves::migrate_legacy_saves();
-    if lessons.is_some() {
-        commands.remove_resource::<crate::tutorial::ui::ShowLessons>();
-        screen.set(MenuScreen::TrainingLessons);
-    } else if career.is_some() {
-        pending.0 = LaunchMode::Singleplayer;
-        commands.remove_resource::<crate::tutorial::StartCareer>();
-        screen.set(MenuScreen::Save);
-    } else if let Some(target) = return_to.0.take() {
+    if let Some(target) = return_to.0.take() {
         screen.set(target);
     } else {
         screen.set(MenuScreen::Mode);
@@ -1114,26 +1078,15 @@ fn clear_screen(mut commands: Commands, roots: Query<Entity, With<MenuRoot>>) {
 // Screens
 // ---------------------------------------------------------------------------
 
-fn show_mode_screen(
-    mut commands: Commands,
-    prompt: Res<FeedbackPrompt>,
-    join: Option<Res<crate::tutorial::first_run::DeferredJoin>>,
-) {
-    render_mode_screen(&mut commands, prompt.0, join.is_some());
+fn show_mode_screen(mut commands: Commands, prompt: Res<FeedbackPrompt>) {
+    render_mode_screen(&mut commands, prompt.0);
 }
 
 /// Split from the `OnEnter` system for the reason [`render_save_screen`] is:
 /// arming the feedback warning is not a `MenuScreen` transition, so
 /// [`refresh_mode_screen`] rebuilds the landing page in place instead.
-fn render_mode_screen(commands: &mut Commands, prompt: bool, invited: bool) {
+fn render_mode_screen(commands: &mut Commands, prompt: bool) {
     landing_shell(commands, |panel| {
-        if invited {
-            panel.spawn(landing_choice(
-                "Join invited game",
-                "Continue to the invitation you accepted before leaving Training.",
-                MenuAction::JoinDeferredInvite,
-            ));
-        }
         if prompt {
             feedback_confirmation_card(panel);
         }
@@ -1146,14 +1099,6 @@ fn render_mode_screen(commands: &mut Commands, prompt: bool, invited: bool) {
             "Multiplayer",
             "Host or join a lab for up to four chemists.",
             MenuAction::OpenMultiplayer,
-        ));
-        // Training runs inside the authored station, which only the
-        // TrenchBroom build loads.
-        #[cfg(feature = "trenchbroom")]
-        panel.spawn(landing_choice(
-            "Training",
-            "Lessons in your own chemistry lab, sealed off from the station.",
-            MenuAction::OpenTraining,
         ));
         panel.spawn(landing_choice(
             "Settings",
@@ -1209,7 +1154,6 @@ fn feedback_confirmation_card(panel: &mut ChildSpawnerCommands) {
 fn refresh_mode_screen(
     mut commands: Commands,
     prompt: Res<FeedbackPrompt>,
-    join: Option<Res<crate::tutorial::first_run::DeferredJoin>>,
     roots: Query<Entity, With<MenuRoot>>,
 ) {
     if !prompt.is_changed() {
@@ -1218,7 +1162,7 @@ fn refresh_mode_screen(
     for root in &roots {
         commands.entity(root).try_despawn();
     }
-    render_mode_screen(&mut commands, prompt.0, join.is_some());
+    render_mode_screen(&mut commands, prompt.0);
 }
 
 /// Hands the form URL to whatever the player browses with.
@@ -2171,10 +2115,6 @@ fn handle_menu_clicks(
                 connect_error.0 = None;
                 screen.set(MenuScreen::Multiplayer);
             }
-            MenuAction::OpenTraining => screen.set(MenuScreen::Training),
-            MenuAction::JoinDeferredInvite => {
-                commands.queue(crate::tutorial::first_run::leave);
-            }
             // No forced antagonist: `arc::assign_campaign` rolls a hidden one,
             // preferring whoever this machine has not beaten.
             MenuAction::NewSave => {
@@ -3032,46 +2972,6 @@ mod tests {
         *app.world().resource::<State<AppState>>().get()
     }
 
-    #[test]
-    fn leaving_first_training_restores_the_invite_only_after_entering_the_menu() {
-        let mut app = menu_app();
-        let join = LaunchMode::Join("127.0.0.1:5327".parse().unwrap());
-        app.add_systems(OnEnter(AppState::MainMenu), open_menu);
-        app.insert_resource(crate::tutorial::first_run::JoinAfterTraining(join));
-        assert_eq!(
-            *app.world().resource::<LaunchMode>(),
-            LaunchMode::Singleplayer
-        );
-        app.world_mut()
-            .resource_mut::<NextState<AppState>>()
-            .set(AppState::MainMenu);
-        app.update();
-        assert_eq!(*app.world().resource::<LaunchMode>(), join);
-        assert!(!app
-            .world()
-            .contains_resource::<crate::tutorial::first_run::JoinAfterTraining>());
-        app.update();
-        assert_eq!(state(&app), AppState::Connecting);
-        assert!(!app.world().contains_resource::<SaveSlot>());
-    }
-
-    #[test]
-    fn the_menu_can_resume_an_invite_after_quitting_training_normally() {
-        let mut app = menu_app();
-        let join = LaunchMode::Join("127.0.0.1:5327".parse().unwrap());
-        app.insert_resource(crate::tutorial::first_run::DeferredJoin(join));
-        app.world_mut()
-            .resource_mut::<NextState<AppState>>()
-            .set(AppState::MainMenu);
-        app.update();
-        click(&mut app, MenuAction::JoinDeferredInvite);
-        assert_eq!(*app.world().resource::<LaunchMode>(), join);
-        assert_eq!(state(&app), AppState::Connecting);
-        assert!(!app
-            .world()
-            .contains_resource::<crate::tutorial::first_run::DeferredJoin>());
-    }
-
     /// Types a line, one keypress per character.
 
     #[test]
@@ -3580,7 +3480,6 @@ mod tests {
             MenuAction::DismissConnectError,
             MenuAction::Cancel,
             MenuAction::Back,
-            MenuAction::OpenTraining,
             MenuAction::OpenSettings,
             MenuAction::OpenControls,
             MenuAction::OpenCredits,

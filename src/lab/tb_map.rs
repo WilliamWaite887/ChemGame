@@ -7394,7 +7394,6 @@ fn every_entity_in_the_map_is_a_class_the_game_registers() {
         "escape_pod",
         "crisis_spot",
         "room_sign",
-        "training_spot",
     ];
 
     for entity in parse() {
@@ -7403,109 +7402,6 @@ fn every_entity_in_the_map_is_a_class_the_game_registers() {
             KNOWN.contains(&name.as_str()),
             "{MAP} has a `{name}` entity, which no class in lab::tb registers",
         );
-    }
-}
-
-/// Training runs in this map with every door shut, so each marker the
-/// tutorial needs must exist once and be reachable from the chemist's start
-/// without leaving the department. Item markers sit on benches, whose floor
-/// is carved out of the walkable area, so "reachable" means the walk ends in a
-/// chemistry room within interaction reach of the marker.
-#[test]
-fn training_markers_sit_inside_the_sealed_chemistry_department() {
-    const CHEMISTRY: &[&str] = &[
-        "Lobby",
-        "Mixing Hall",
-        "Prep & Storage",
-        "Analysis",
-        "Reaction Bay",
-        "Shared Storage",
-    ];
-    let map = parse();
-    let areas = authored_walkable_areas();
-    let nav = NavGraph::build(&areas, NAV_RADIUS);
-    for id in crate::tutorial::REQUIRED_SPOTS {
-        // The practice customer is the one marker on the public side of the
-        // hatch, which the lab no longer opens onto; its walk is checked below.
-        if *id == "customer" {
-            continue;
-        }
-        let markers: Vec<_> = map
-            .iter()
-            .filter(|e| {
-                classname(e).as_deref() == Some("training_spot")
-                    && property(e, "id").as_deref() == Some(*id)
-            })
-            .collect();
-        assert_eq!(markers.len(), 1, "exactly one training_spot `{id}`");
-        let (x, z) = origin_xz(markers[0]).unwrap();
-        let at = Vec3::new(x, 0.0, z);
-        let end = nav.standable_goal(at);
-        let route = nav
-            .path(crate::lab::SPAWN_SPOT, end)
-            .unwrap_or_else(|| panic!("training_spot `{id}` cannot be walked to"));
-        for step in &route {
-            assert!(
-                areas
-                    .room_at(*step)
-                    .is_none_or(|room| CHEMISTRY.contains(&room)),
-                "the route to `{id}` leaves the department through {:?}",
-                areas.room_at(*step)
-            );
-        }
-        assert!(
-            areas
-                .room_at(end)
-                .is_some_and(|room| CHEMISTRY.contains(&room)),
-            "training_spot `{id}` is reached from {:?}, outside the chemistry department",
-            areas.room_at(end)
-        );
-        assert!(
-            end.with_y(0.0).distance(at) <= crate::interaction::REACH,
-            "training_spot `{id}` is {:.2} m from the nearest floor",
-            end.with_y(0.0).distance(at)
-        );
-    }
-
-    // The practice customer appears at its marker and is served at the public
-    // hatch; the chemist serves them from the lab side. Both walks have to stay
-    // inside the department, the customer's within the lobby itself.
-    let station = authored_delivery_stations().station(crate::lab::DeliveryLane::Public);
-    let customer = map
-        .iter()
-        .find(|e| {
-            classname(e).as_deref() == Some("training_spot")
-                && property(e, "id").as_deref() == Some("customer")
-        })
-        .and_then(origin_xz)
-        .map(|(x, z)| nav.standable_goal(Vec3::new(x, 0.0, z)))
-        .expect("one training_spot `customer`");
-    for (who, from, to, rooms) in [
-        (
-            "customer",
-            customer,
-            station.queue_position(0.0),
-            &["Lobby"][..],
-        ),
-        (
-            "chemist",
-            crate::lab::SPAWN_SPOT,
-            station.staff_position(),
-            CHEMISTRY,
-        ),
-    ] {
-        let goal = nav.standable_goal(to);
-        let route = nav
-            .path(from, goal)
-            .unwrap_or_else(|| panic!("the {who} cannot walk to the public hatch"));
-        for step in route.iter().chain([&goal]) {
-            assert!(
-                areas
-                    .room_at(*step)
-                    .is_some_and(|room| rooms.contains(&room)),
-                "the {who}'s walk to the public hatch leaves {rooms:?} at {step}",
-            );
-        }
     }
 }
 
@@ -8663,59 +8559,6 @@ fn every_utility_spot_can_be_walked_to_from_medical() {
         unreached.is_empty(),
         "unreachable on foot from Medical: {unreached:#?}"
     );
-}
-
-#[test]
-fn tutorial_sample_is_clear_of_the_rack_and_joyeuse_is_reachable_inside_training() {
-    let map = parse();
-    let sample = map
-        .iter()
-        .find(|e| {
-            classname(e).as_deref() == Some("training_spot")
-                && property(e, "id").as_deref() == Some("sample")
-        })
-        .unwrap();
-    let bench = map
-        .iter()
-        .find(|e| property(e, "kind").as_deref() == Some("chem.sample_bench"))
-        .unwrap();
-    let (sx, sz) = origin_xz(sample).unwrap();
-    let (bx, bz) = origin_xz(bench).unwrap();
-    let offset = bevy::prelude::Vec2::new(sx - bx, sz - bz);
-    // Authored bench worktop: 2.18 x .78 m. Its rack occupies centre +/- .51 x .14 m.
-    assert!(
-        offset.x > 0.60 && offset.x < 0.95,
-        "bottle beside, rather than inside, the vial rack: {offset:?}"
-    );
-    assert!(
-        offset.y > 0.20 && offset.y < 0.34,
-        "bottle at front of the worktop: {offset:?}"
-    );
-    let terminal = crate::lab::CrisisSpots::authored()
-        .get(crate::rogue_ai::LAB_TERMINAL)
-        .unwrap();
-    let areas = authored_walkable_areas();
-    let nav = NavGraph::build(&areas, NAV_RADIUS);
-    let route = nav
-        .path(
-            crate::lab::SPAWN_SPOT,
-            nav.standable_goal(terminal.translation),
-        )
-        .expect("training terminal route");
-    for point in route {
-        assert!(
-            areas.room_at(point).is_none_or(|room| [
-                "Lobby",
-                "Mixing Hall",
-                "Prep & Storage",
-                "Analysis",
-                "Reaction Bay",
-                "Shared Storage"
-            ]
-            .contains(&room)),
-            "terminal route leaves Training"
-        );
-    }
 }
 
 include!("work_approaches.rs");

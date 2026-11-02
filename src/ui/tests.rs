@@ -449,7 +449,7 @@ fn a_rebuilt_panel_keeps_its_scroll() {
 }
 
 #[test]
-fn rebuilt_content_scroll_ignores_the_temporary_training_instruction_pane() {
+fn rebuilt_content_scroll_ignores_a_pane_marked_skip_restore() {
     let mut app = App::new();
     app.insert_resource(CarriedScroll(vec![120.0]))
         .add_systems(Update, restore_panel_scroll);
@@ -517,40 +517,6 @@ fn panel_click_app() -> App {
         .add_message::<PlaySfx>()
         .add_systems(Update, handle_panel_clicks);
     app
-}
-
-#[test]
-fn tutorial_reading_evidence_tracks_the_actual_recipe_tab_and_department_page() {
-    let mut app = panel_click_app();
-    app.world_mut()
-        .spawn((LocalPlayer, InteractionMode::ReadingBook(None)));
-    assert_eq!(visible_recipe(app.world()), None);
-    let recipe = ReactionId(0);
-    app.world_mut()
-        .spawn((PanelAction::OpenRecipe(recipe), Interaction::Pressed));
-    app.update();
-    assert_eq!(visible_recipe(app.world()), Some(recipe));
-    app.world_mut().spawn((
-        PanelAction::ShowBookTab(BookTab::Backpack),
-        Interaction::Pressed,
-    ));
-    app.update();
-    assert_eq!(visible_recipe(app.world()), None);
-    app.world_mut().spawn((
-        PanelAction::ShowSocialDepartment(Department::Cargo),
-        Interaction::Pressed,
-    ));
-    app.update();
-    assert_eq!(
-        visible_order_department(app.world()),
-        Some(Department::Cargo)
-    );
-    app.world_mut().resource_mut::<SocialView>().resident =
-        Some(crate::social::RESIDENT_NAMES[0].into());
-    assert_eq!(
-        visible_order_department(app.world()),
-        Some(Department::Cargo)
-    );
 }
 
 #[test]

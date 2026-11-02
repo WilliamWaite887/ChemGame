@@ -188,7 +188,6 @@ fn draw(
                 },
                 BackgroundColor(Color::srgb(0.055, 0.08, 0.10)),
                 BorderColor::all(Color::srgb(0.24, 0.40, 0.50)),
-                crate::tutorial::GuidePanelHost,
             ))
             .with_children(|panel| {
                 panel.spawn(text(
@@ -227,10 +226,7 @@ fn draw(
                     })
                     .with_children(|row| {
                         row.spawn(button("I'll handle it", Action::Accept(target, id)));
-                        // The server refuses to turn the practice customer away.
-                        if id & crate::tutorial::TRAINING_REQUEST_BIT == 0 {
-                            row.spawn(button("Reject", Action::Reject(target, id)));
-                        }
+                        row.spawn(button("Reject", Action::Reject(target, id)));
                         row.spawn(button("Not now  (Esc)", Action::Close));
                     });
             });
@@ -240,17 +236,11 @@ fn draw(
 fn countdowns(
     orders: Query<(&Order, Has<crate::security_case::OrderHold>)>,
     mut labels: Query<(&Countdown, &mut Text)>,
-    session: Option<Res<crate::session::SessionKind>>,
 ) {
     for (countdown, mut label) in &mut labels {
         if let Ok((order, held)) = orders.get(countdown.0) {
             let seconds = order.remaining() as u32;
-            let next = if matches!(
-                session.as_deref(),
-                Some(crate::session::SessionKind::Training)
-            ) {
-                "Practice request - untimed".into()
-            } else if held {
+            let next = if held {
                 "Security hold — visit Bex at Security".into()
             } else {
                 format!("Remaining  {}:{:02}", seconds / 60, seconds % 60)

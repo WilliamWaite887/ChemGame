@@ -109,7 +109,6 @@ use hud_orders::*;
 use locker::*;
 pub(crate) use radio_feed::RadioLogOpen;
 use radio_feed::*;
-pub(crate) use reaction_chamber::TempSlider;
 use reaction_chamber::*;
 use recipe_book::*;
 pub use toasts::LastSignState;
@@ -119,7 +118,6 @@ use vitals::*;
 
 use accesskit::Role;
 use book::{ProfileCoverage, RecipePresentation};
-pub(crate) use bookmarks::MenusTab;
 use crew_directory::spawn_social_directory;
 pub(crate) use icons::{icon_image, BookIcon, BookIconAssets};
 use shop::{ShopTab, ShopView};
@@ -595,12 +593,6 @@ impl Default for SocialView {
             compact: false,
         }
     }
-}
-
-pub(crate) fn visible_order_department(world: &World) -> Option<Department> {
-    world
-        .get_resource::<SocialView>()
-        .map(|view| view.department)
 }
 
 pub(crate) fn dismiss_social_popup(view: Option<&mut SocialView>) -> bool {
@@ -1104,23 +1096,6 @@ pub(crate) struct BookView {
     /// field above: paging, filtering or opening another recipe never moves
     /// it, only the focus controls do.
     pub(crate) recipe_focus: crate::recipe_focus::RecipeFocus,
-}
-
-pub(crate) fn visible_recipe(world: &World) -> Option<ReactionId> {
-    world
-        .get_resource::<BookView>()
-        .filter(|view| view.tab == BookTab::Recipes)
-        .and_then(|view| view.open_recipe)
-}
-
-/// The scripted acceptance driver presses the same recipe control as a player.
-#[cfg(debug_assertions)]
-pub(crate) fn tutorial_open_recipe(world: &mut World, reaction: ReactionId) {
-    world.spawn((
-        PanelAction::OpenRecipe(reaction),
-        Interaction::Pressed,
-        crate::until_we_leave_the_lab(),
-    ));
 }
 
 /// The analyzer band this player has highlighted.
@@ -2677,7 +2652,6 @@ fn sync_panel(
                             },
                             BackgroundColor(PANEL_BG),
                             shell_chrome(machine_accent(machine.kind)),
-                            crate::tutorial::GuidePanelHost,
                         ))
                         .with_children(|panel| {
                             let accent = machine_accent(machine.kind);

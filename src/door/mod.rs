@@ -48,11 +48,7 @@ impl Plugin for DoorPlugin {
                 (
                     reconcile_doors.run_if(is_authority),
                     dress_door,
-                    // Training seals the chemistry department inside the real
-                    // station: every door stays shut (and solid) as spawned.
-                    decide_door_state
-                        .run_if(is_authority)
-                        .run_if(not(crate::session::training_session)),
+                    decide_door_state.run_if(is_authority),
                     animate_door_leaves,
                     toggle_door_solid,
                 )

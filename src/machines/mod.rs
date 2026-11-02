@@ -2342,7 +2342,6 @@ fn handle_buffer_transfer(
     slotted_b: Query<(Entity, &InSlotB)>,
     mut containers: Query<&mut Container>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
-    mut observations: Option<ResMut<Messages<crate::interaction::observations::ActionCommitted>>>,
 ) {
     for request in requests.read() {
         let Some(actor) = authorized_machine_actor(
@@ -2452,7 +2451,6 @@ fn handle_buffer_transfer(
         let container_prepared = prepared
             .as_ref()
             .and_then(|p| p.get(target, &container.solution));
-        let volume_before = container.solution.volume_of(request.reagent);
         let moved_any = match request.direction {
             BufferDirection::ToBuffer => {
                 // Pulling a single named reagent out of a mixture is the whole
@@ -2508,23 +2506,6 @@ fn handle_buffer_transfer(
         if moved_any {
             if request.direction == BufferDirection::ToContainer {
                 crate::containers::note_loader(&mut commands, target, actor);
-            }
-            if let Some(observations) = observations.as_mut() {
-                let amount = Units::from_raw(
-                    (volume_before - container.solution.volume_of(request.reagent))
-                        .raw()
-                        .abs(),
-                );
-                observations.write(
-                    crate::interaction::observations::ActionCommitted::Transfer {
-                        actor,
-                        machine: request.machine,
-                        sample: target,
-                        reagent: request.reagent,
-                        amount,
-                        to_buffer: matches!(request.direction, BufferDirection::ToBuffer),
-                    },
-                );
             }
             if let Some(prepared) = prepared.as_mut() {
                 match request.direction {
@@ -2664,16 +2645,6 @@ fn handle_package(
             reserved.push((player, slot));
         }
         place_output(&mut commands, package, player, slot, drop_at);
-        crate::interaction::observations::record(
-            &mut commands,
-            crate::interaction::observations::ActionCommitted::Packaged {
-                actor: player,
-                machine: request.machine,
-                package,
-                kind: request.kind,
-                solution: portion,
-            },
-        );
         emit_world_sfx(&mut sounds, Sfx::PackagePop, drop_at);
     }
 }
@@ -3306,14 +3277,6 @@ fn handle_purify(
         container.solution = sample;
         let _ = rejects.transfer_to(&mut chamber.0, reject_amount);
         commands.entity(request.machine).insert(report);
-        crate::interaction::observations::record(
-            &mut commands,
-            crate::interaction::observations::ActionCommitted::Purified {
-                sample: target,
-                machine: request.machine,
-                reagent: request.reagent,
-            },
-        );
         if let Ok(transform) = transforms.get(request.machine) {
             emit_world_sfx(&mut sounds, Sfx::AnalyzerFinish, transform.translation);
         }
@@ -3341,23 +3304,24 @@ fn handle_grind(
     slotted: Query<(Entity, &InSlot)>,
     mut containers: Query<&mut Container>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
-    mut observations: Option<ResMut<Messages<crate::interaction::observations::ActionCommitted>>>,
 ) {
     let Some(catalog) = catalog else {
         return;
     };
 
     for request in requests.read() {
-        let Some(actor) = authorized_machine_actor(
+        if authorized_machine_actor(
             request.client_id,
             machines.get(request.machine).ok(),
             &[MachineKind::Grinder],
             &chemists,
             &bodies,
             &bloodstreams,
-        ) else {
+        )
+        .is_none()
+        {
             continue;
-        };
+        }
         let Ok((mut hopper, mut residue)) = hoppers.get_mut(request.machine) else {
             continue;
         };
@@ -3407,14 +3371,6 @@ fn handle_grind(
                 .as_deref_mut()
                 .map_or_else(Solution::unbounded, |residue| residue.0.remove(0));
             ground += 1;
-            if let Some(observations) = observations.as_mut() {
-                observations.write(crate::interaction::observations::ActionCommitted::Ground {
-                    actor,
-                    machine: request.machine,
-                    sample: target,
-                    produce: next,
-                });
-            }
             let (_, report) = container.mutate(&db, |solution| {
                 for (reagent, amount) in &kind.yields {
                     let definition = db.reagents.get(*reagent);

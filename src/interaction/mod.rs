@@ -6,7 +6,6 @@
 //! actions later instead of rewriting every panel.
 
 use bevy::ecs::entity::MapEntities;
-pub(crate) mod observations;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
 use bevy_replicon::prelude::*;

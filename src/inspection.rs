@@ -466,7 +466,6 @@ fn draw(
                         },
                         ScrollPosition::default(),
                         crate::ui::ScrollPane,
-                        crate::tutorial::GuidePanelHost,
                     ))
                     .with_children(|right| {
                         right.spawn((

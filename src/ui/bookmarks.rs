@@ -54,9 +54,7 @@ const TRAVEL_SECONDS: f32 = 0.38;
 /// to the lab. Opening is the part worth savouring.
 const RETURN_SECONDS: f32 = 0.22;
 
-/// Collapsed tab geometry. Kept narrow on purpose: the training HUD occupies
-/// `left: 18px, top: 100px, width: 340px` (`tutorial::ui`), and a wider tab
-/// would graze it on a short window. Wide enough, though, that the icon, the
+/// Collapsed tab geometry. Wide enough that the icon, the
 /// title and the key chip all *fit* — the contents are clipped to this box,
 /// so a tab too small for them renders as a blank rectangle.
 const TAB_WIDTH: f32 = 168.0;
@@ -77,8 +75,7 @@ const TRAVEL_PERCENT: f32 = 46.0;
 const HANDOFF_START: f32 = 0.0;
 const HANDOFF_END: f32 = 0.45;
 
-/// At rest the tabs sit above the training HUD (`10`) and below the hotbar
-/// (`20`).
+/// At rest the tabs sit below the hotbar (`20`).
 const REST_Z: i32 = 15;
 
 /// In flight they rise above the machine panel (`30`) they are flying over.
@@ -404,10 +401,6 @@ pub(super) struct BookmarkTint(Bookmark, Color);
 #[derive(Component)]
 pub(super) struct BookmarkChip;
 
-/// The MENUS tab, for the training walkthrough that points at it.
-#[derive(Component)]
-pub(crate) struct MenusTab;
-
 pub(super) fn spawn_bookmarks(mut commands: Commands, icons: Res<BookIconAssets>) {
     for bookmark in Bookmark::ALL {
         let accent = bookmark.accent();
@@ -464,7 +457,6 @@ pub(super) fn spawn_bookmarks(mut commands: Commands, icons: Res<BookIconAssets>
                 },
                 crate::until_we_leave_the_lab(),
             ))
-            .insert_if(MenusTab, || bookmark == Bookmark::Menus)
             .with_children(|tab| {
                 tab.spawn((
                     icon_image(&icons, bookmark.icon(), 22.0, accent),

@@ -169,7 +169,6 @@
         // These two are compiled into the executable with include_str! and do
         // not need a second copy in a depot pack.
         "data/lab.textbook.ron",
-        "data/lab.training.ron",
         "3dassets/glb/first_char_test.glb",
         "3dassets/station_starter_kit/glb/department_cargo_starter.glb",
         "3dassets/station_starter_kit/glb/department_engineering_starter.glb",

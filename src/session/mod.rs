@@ -31,12 +31,11 @@ use crate::AppState;
 
 pub struct SessionPlugin;
 
-/// Training shares the simulation, but never a career or network session.
+/// Which kind of session is running. Only careers write progress.
 #[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionKind {
     #[default]
     Career,
-    Training,
     /// Disposable developer recording session, excluded from career writes.
     Trailer,
 }
@@ -52,10 +51,6 @@ pub(crate) fn career_or_trailer_session(kind: Option<Res<SessionKind>>) -> bool 
         kind.as_deref(),
         None | Some(SessionKind::Career | SessionKind::Trailer)
     )
-}
-
-pub fn training_session(kind: Option<Res<SessionKind>>) -> bool {
-    matches!(kind.as_deref(), Some(SessionKind::Training))
 }
 
 impl Plugin for SessionPlugin {
@@ -78,7 +73,6 @@ impl Plugin for SessionPlugin {
 ///   later save on the first one's antagonist.
 pub(crate) fn clear_session_state(world: &mut World) {
     world.insert_resource(SessionKind::Career);
-    crate::tutorial::clear_session(world);
     // -- reset: read non-optionally somewhere ------------------------------
     reset::<crate::orders::Shift>(world);
     reset::<crate::order_intake::IntakeState>(world);
@@ -224,13 +218,12 @@ mod tests {
     use bevy::ecs::system::RunSystemOnce;
 
     #[test]
-    fn recording_enables_shared_movement_without_enabling_career_or_training() {
+    fn recording_enables_shared_movement_without_enabling_career() {
         let mut world = World::new();
         assert!(world.run_system_once(career_or_trailer_session).unwrap());
-        for (kind, movement, career, training) in [
-            (SessionKind::Career, true, true, false),
-            (SessionKind::Trailer, true, false, false),
-            (SessionKind::Training, false, false, true),
+        for (kind, movement, career) in [
+            (SessionKind::Career, true, true),
+            (SessionKind::Trailer, true, false),
         ] {
             world.insert_resource(kind);
             assert_eq!(
@@ -238,7 +231,6 @@ mod tests {
                 movement
             );
             assert_eq!(world.run_system_once(career_session).unwrap(), career);
-            assert_eq!(world.run_system_once(training_session).unwrap(), training);
         }
     }
 

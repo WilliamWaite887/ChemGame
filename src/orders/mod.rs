@@ -2919,35 +2919,6 @@ fn complete_delivery(
     };
     outcome = enforce_minimum_purity(outcome, matched, order.minimum_purity, &container.solution);
 
-    if member.name == "Practice Customer" {
-        let delivered = crate::tutorial::DeliveryEvidence {
-            request: 0,
-            container: container_entity,
-            kind: container.kind,
-            actual: container.solution.clone(),
-            outcome,
-        };
-        commands.queue(move |world: &mut World| {
-            if world.get_resource::<crate::session::SessionKind>()
-                != Some(&crate::session::SessionKind::Training)
-            {
-                return;
-            }
-            let Some(context) = world.get::<crate::order_intake::RequestContext>(crew) else {
-                return;
-            };
-            let request = context.id;
-            if let Some(mut messages) =
-                world.get_resource_mut::<Messages<crate::tutorial::DeliveryEvidence>>()
-            {
-                messages.write(crate::tutorial::DeliveryEvidence {
-                    request,
-                    ..delivered
-                });
-            }
-        });
-    }
-
     // They read the bottle, believed it, and are grading what they think they
     // were given. Nothing about the *contents* has changed — the real solution
     // still goes into them below, still reacts, still grades them later — but

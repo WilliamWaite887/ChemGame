@@ -8,21 +8,6 @@ pub(crate) fn to_ui(point: Vec2, viewport: Rect, scale: f32) -> Vec2 {
     (point - viewport.min) / scale.max(0.01)
 }
 
-pub(crate) fn bounds(world: &mut World) -> Vec<Rect> {
-    world
-        .query_filtered::<(&ComputedNode, &UiGlobalTransform, &Visibility), With<AvoidProjected>>()
-        .iter(world)
-        .filter(|(n, _, v)| **v != Visibility::Hidden && n.size().min_element() > 0.0)
-        .map(|(n, t, _)| {
-            Rect::from_center_size(
-                t.translation * n.inverse_scale_factor(),
-                n.size() * n.inverse_scale_factor(),
-            )
-            .inflate(8.0)
-        })
-        .collect()
-}
-
 /// Never clamp an object label away from its object and retain a false pointer.
 pub(crate) fn place(anchor: Vec2, size: Vec2, viewport: Vec2, obstacles: &[Rect]) -> Option<Vec2> {
     if !size.is_finite() || size.min_element() <= 0.0 {
@@ -42,27 +27,6 @@ pub(crate) fn place(anchor: Vec2, size: Vec2, viewport: Vec2, obstacles: &[Rect]
                 .iter()
                 .any(|other| rect.intersect(*other).size().min_element() > 0.0)
     })
-}
-
-pub(crate) fn edge(
-    direction: Vec2,
-    viewport: Vec2,
-    size: Vec2,
-    obstacles: &[Rect],
-) -> Option<Vec2> {
-    let half = (viewport - size) * 0.5 - Vec2::splat(12.0);
-    if half.min_element() <= 0.0 {
-        return None;
-    }
-    let direction = direction.normalize_or_zero();
-    let distance =
-        (half.x / direction.x.abs().max(0.001)).min(half.y / direction.y.abs().max(0.001));
-    let point = (viewport - size) * 0.5 + direction * distance;
-    let rect = Rect::from_corners(point, point + size);
-    (!obstacles
-        .iter()
-        .any(|other| rect.intersect(*other).size().min_element() > 0.0))
-    .then_some(point)
 }
 
 #[cfg(test)]
@@ -98,6 +62,5 @@ mod tests {
             &[Rect::from_corners(Vec2::ZERO, Vec2::splat(1000.0))]
         )
         .is_none());
-        assert!(edge(Vec2::X, Vec2::new(800.0, 600.0), size, &[]).unwrap().x > 500.0);
     }
 }

@@ -163,7 +163,6 @@ pub(super) fn spawn_social_directory(
                     },
                     BackgroundColor(PANEL_BG),
                     shell_chrome(accent),
-                    crate::tutorial::GuidePanelHost,
                     DirectoryShell,
                 ))
                 .with_children(|shell| {

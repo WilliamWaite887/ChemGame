@@ -266,7 +266,6 @@ pub(super) fn valid_action(
 pub(super) struct ConsoleWorld<'w, 's> {
     pub script: Res<'w, Script>,
     pub campaign: Option<Res<'w, Campaign>>,
-    pub session: Option<Res<'w, crate::session::SessionKind>>,
     pub db: Option<Res<'w, ChemDb>>,
     pub knowledge: Option<ResMut<'w, crate::knowledge::Knowledge>>,
     pub supplies: Option<Res<'w, crate::utility_ai::DepartmentSupplies>>,
@@ -296,14 +295,7 @@ enum Mode {
     Lockdown,
 }
 
-fn training(world: &ConsoleWorld) -> bool {
-    world.session.as_deref() == Some(&crate::session::SessionKind::Training)
-}
-
 fn mode(world: &ConsoleWorld, progress: &AiProgress) -> Mode {
-    if training(world) {
-        return Mode::Online;
-    }
     if !world
         .campaign
         .as_deref()
@@ -431,13 +423,6 @@ fn advisory(
     rng: &mut impl Rng,
 ) -> String {
     let lines = world.script.lines.clone();
-    if training(world) {
-        return world.db.as_deref().and_then(|db| {
-            db.reactions.find("kelotane").map(|reaction| {
-                format!("Practice advisory: {}\n\nIn a career, Recipe advisory offers a research hint for an undiscovered method. Review it in your recipe book; another advisory becomes available after its cooldown.", advisory_text(db, &lines, reaction.id, false, rng))
-            })
-        }).unwrap_or(lines.advisory_none);
-    }
     if station.relearn_left > 0.0 {
         return lines.advisory_relearning;
     }
@@ -611,10 +596,7 @@ pub(super) fn view(
     match mode(world, progress) {
         Mode::Online | Mode::Drift(_) => {
             text.push(lines.greeting.clone());
-            if training(world) {
-                text.push("Training connection. Station status reports supplies and injuries. Recipe advisory offers chemistry guidance; try the familiar Kelotane example here. In careers, department terminals also show their own work and JOYEUSE posts maintenance requests.".into());
-            }
-            if let Some(request) = station.request.as_ref().filter(|_| !training(world)) {
+            if let Some(request) = station.request.as_ref() {
                 text.push(station::open_line(script, request, db));
             }
             actions.push((AiConsoleChoice::Status, "Station status".into()));
@@ -698,7 +680,7 @@ pub(super) fn view(
         text.push(String::new());
         text.push(result);
     }
-    if !training(world) && !matches!(mode(world, progress), Mode::Lockdown) {
+    if !matches!(mode(world, progress), Mode::Lockdown) {
         actions.extend([
             (AiConsoleChoice::Role, "What is your role?".into()),
             (AiConsoleChoice::Request, "Why this request?".into()),
@@ -752,7 +734,7 @@ pub(super) fn open(
     mut replies: MessageWriter<ToClients<AiConsoleOpened>>,
     mut radio: ResMut<RadioLog>,
 ) {
-    let hostile = !training(&world) && hostile(world.campaign.as_deref(), &progress);
+    let hostile = hostile(world.campaign.as_deref(), &progress);
     for request in requests.read() {
         let Ok((device, at)) = devices.get(request.target) else {
             continue;
@@ -769,9 +751,7 @@ pub(super) fn open(
                 progress.purge.holder = None;
             }
             let session = sessions.begin(request.client_id, player, request.target);
-            if !training(&world) {
-                progress.consoles_opened = progress.consoles_opened.saturating_add(1);
-            }
+            progress.consoles_opened = progress.consoles_opened.saturating_add(1);
             let mut result = None;
             // A seized terminal turns on whoever opens it.
             if hostile && world.script.console_retaliation {
@@ -786,7 +766,7 @@ pub(super) fn open(
                     }
                 }
             }
-            if !training(&world) && station.ambient_in <= 0.0 {
+            if station.ambient_in <= 0.0 {
                 let phase = if mode(&world, &progress) == Mode::Online {
                     dialogue::Phase::Online
                 } else {
@@ -885,15 +865,6 @@ pub(super) fn act(
         let Some(player) = actors.reach(request.client_id, request.target, at.translation) else {
             continue;
         };
-        if training(&world)
-            && (device.spot != LAB_TERMINAL
-                || !matches!(
-                    request.choice,
-                    AiConsoleChoice::Status | AiConsoleChoice::Advisory
-                ))
-        {
-            continue;
-        }
         let current = mode(&world, &progress);
         let corrupt = match current {
             Mode::Drift(chance) => chance,

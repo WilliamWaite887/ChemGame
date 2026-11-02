@@ -773,15 +773,6 @@ pub(crate) fn handle_apply_held(
             && assessment.helpful
             && !assessment.illicit
             && !assessment.overdose;
-        crate::interaction::observations::record(
-            &mut commands,
-            crate::interaction::observations::ActionCommitted::Applied {
-                actor: player,
-                item: held_entity,
-                target: patient,
-                solution: snapshot.clone(),
-            },
-        );
         blood
             .0
             .receive(&mut dose, Route::Injected, &mut body.0, &db);
@@ -1194,7 +1185,6 @@ fn close_panel_on_collapse(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn handle_collapse(
     mut commands: Commands,
-    session: Option<Res<crate::session::SessionKind>>,
     mut shift: ResMut<crate::orders::Shift>,
     mut radio: ResMut<crate::radio::RadioLog>,
     bodies: Query<(Entity, &Body), (Changed<Body>, With<Chemist>)>,
@@ -1233,9 +1223,6 @@ fn handle_collapse(
         commands
             .entity(player)
             .insert(MedbayRetrieval(MEDBAY_FADE_SECONDS + MEDBAY_SECONDS));
-        if session.as_deref() == Some(&crate::session::SessionKind::Training) {
-            continue;
-        }
         shift.adjust(crate::orders::Department::Medical, COLLAPSE_PENALTY);
         radio.push(
             crate::radio::RadioEntry::new(
@@ -1669,32 +1656,6 @@ mod tests {
             .unwrap()
             .solution
             .clone()
-    }
-
-    #[test]
-    fn committed_injection_contains_the_actual_syringe_patient_and_dose() {
-        use crate::interaction::observations::ActionCommitted;
-        let mut app = test_app();
-        app.add_message::<ActionCommitted>();
-        let (player, syringe) = chemist_holding(&mut app, ContainerKind::Syringe, "kelotane", 5);
-        let patient = app
-            .world_mut()
-            .spawn((
-                Body::default(),
-                Bloodstream::default(),
-                Transform::from_xyz(1.0, 1.0, 0.0),
-            ))
-            .id();
-        apply(&mut app, Some(patient));
-        let event = app
-            .world_mut()
-            .resource_mut::<Messages<ActionCommitted>>()
-            .drain()
-            .next()
-            .unwrap();
-        assert!(
-            matches!(event,ActionCommitted::Applied {actor,item,target,solution} if actor == player && item == syringe && target == patient && solution.total_volume() == Units::whole(5))
-        );
     }
 
     #[test]

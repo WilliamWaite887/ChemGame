@@ -200,7 +200,6 @@ fn draw(
         .with_children(|root| {
             root.spawn((
                 UtilityBar,
-                crate::tutorial::GuidePanelHost,
                 crate::ui::projected::AvoidProjected,
                 Node {
                     position_type: PositionType::Absolute,

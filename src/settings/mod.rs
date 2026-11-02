@@ -227,7 +227,6 @@ pub enum PauseScreen {
     Controls,
     Textbook,
     TextbookArticle,
-    Training,
     /// The arc has resolved. Raised by `crate::ending`, which owns everything
     /// about what the screen says; this module only owns the fact that it is a
     /// screen, and therefore gets the freed cursor, the stopped input and the
@@ -243,10 +242,9 @@ pub enum PauseScreen {
 /// under it to step back to).
 pub(crate) fn escape_steps_pause_screen_back_to(screen: PauseScreen) -> Option<PauseScreen> {
     match screen {
-        PauseScreen::Settings
-        | PauseScreen::Controls
-        | PauseScreen::Textbook
-        | PauseScreen::Training => Some(PauseScreen::Root),
+        PauseScreen::Settings | PauseScreen::Controls | PauseScreen::Textbook => {
+            Some(PauseScreen::Root)
+        }
         PauseScreen::TextbookArticle => Some(PauseScreen::Textbook),
         PauseScreen::Root | PauseScreen::Ending => None,
     }
@@ -289,7 +287,6 @@ fn sync_pause_overlay(
     mode: Option<Res<LaunchMode>>,
     ending: Res<crate::ending::FinishedArc>,
     roots: Query<Entity, With<PauseRoot>>,
-    kind: Option<Res<crate::session::SessionKind>>,
 ) {
     // Deliberately *not* rebuilt when `Settings` changes. It used to be, and
     // that made a draggable dial impossible: every frame of a drag writes the
@@ -320,12 +317,8 @@ fn sync_pause_overlay(
 
     let co_op = !owns_the_clock(mode.as_deref());
     match *screen {
-        PauseScreen::Root => draw_root(
-            &mut commands,
-            co_op,
-            matches!(kind.as_deref(), Some(crate::session::SessionKind::Training)),
-        ),
-        PauseScreen::Textbook | PauseScreen::TextbookArticle | PauseScreen::Training => {}
+        PauseScreen::Root => draw_root(&mut commands, co_op),
+        PauseScreen::Textbook | PauseScreen::TextbookArticle => {}
         PauseScreen::Settings => draw_settings(&mut commands, &settings),
         PauseScreen::Controls => draw_controls(&mut commands, &settings, &rebinding),
         PauseScreen::Ending => match ending.showing() {
@@ -337,12 +330,12 @@ fn sync_pause_overlay(
             // Unreachable: `ending::notice_the_ending` writes the content
             // before it selects this screen. Falling back to the ordinary
             // pause menu beats an empty screen with no way off it.
-            None => draw_root(&mut commands, co_op, false),
+            None => draw_root(&mut commands, co_op),
         },
     }
 }
 
-fn draw_root(commands: &mut Commands, co_op: bool, training: bool) {
+fn draw_root(commands: &mut Commands, co_op: bool) {
     let subtitle = if co_op {
         "The lab keeps running — you are not the only one in it."
     } else {
@@ -360,9 +353,6 @@ fn draw_root(commands: &mut Commands, co_op: bool, training: bool) {
                 "Short explanations and help with experiments.",
                 PauseAction::OpenTextbook,
             ));
-            if training {
-                crate::tutorial::pause_controls(panel);
-            }
             panel.spawn(choice(
                 "Settings",
                 "Look sensitivity, field of view, volume.",
@@ -375,11 +365,7 @@ fn draw_root(commands: &mut Commands, co_op: bool, training: bool) {
             ));
             panel.spawn(choice(
                 "Quit to menu",
-                if training {
-                    "Leaves the practice lab. Your careers are untouched."
-                } else {
-                    "Leaves the lab. Your notebook and career are already saved."
-                },
+                "Leaves the lab. Your notebook and career are already saved.",
                 PauseAction::QuitToMenu,
             ));
             panel.spawn(choice(

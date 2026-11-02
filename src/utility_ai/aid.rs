@@ -701,7 +701,6 @@ struct AidOfferContext<'w, 's> {
         ),
     >,
     stored: Query<'w, 's, (Entity, &'static crate::containers::Stored)>,
-    session: Option<Res<'w, crate::session::SessionKind>>,
     physical: Query<
         'w,
         's,
@@ -733,7 +732,6 @@ fn handle_aid_offers(
         accounts,
         machines,
         stored,
-        session,
         physical,
     } = context;
     // The despawn below is deferred, so a second offer this frame would still
@@ -744,11 +742,6 @@ fn handle_aid_offers(
             continue;
         };
         let domain = JobDomain::from_department(request.department);
-        if domain == JobDomain::Medical
-            && session.as_deref() == Some(&crate::session::SessionKind::Training)
-        {
-            continue;
-        }
         if physical.get(player).is_ok_and(|(body, blood)| {
             body.0.collapsed || blood.is_some_and(|blood| blood.0.incapacitated())
         }) {
@@ -2236,7 +2229,7 @@ mod tests {
     /// the label, the locker or the session differs. Falsified by removing the
     /// label check, the locker-id check, or the career-only run condition.
     #[test]
-    fn unlabelled_bottles_the_prep_locker_and_training_are_left_alone() {
+    fn unlabelled_bottles_the_prep_locker_and_recordings_are_left_alone() {
         let mut app = locker_app(crate::session::SessionKind::Career);
         let unlabelled = bottle_in_locker(&mut app, SHARED_LOCKER_ID, None);
         let prep = bottle_in_locker(&mut app, "locker.main", Some("Kelotane"));
@@ -2245,11 +2238,11 @@ mod tests {
         assert!(app.world().get_entity(prep).is_ok());
         assert!(app.world().resource::<AidIntakes>().is_empty());
 
-        let mut training = locker_app(crate::session::SessionKind::Training);
-        let lesson = bottle_in_locker(&mut training, SHARED_LOCKER_ID, Some("Kelotane"));
-        wait(&mut training, 30.0 + 5.0);
-        assert!(training.world().get_entity(lesson).is_ok());
-        assert!(training.world().resource::<AidIntakes>().is_empty());
+        let mut recording = locker_app(crate::session::SessionKind::Trailer);
+        let staged = bottle_in_locker(&mut recording, SHARED_LOCKER_ID, Some("Kelotane"));
+        wait(&mut recording, 30.0 + 5.0);
+        assert!(recording.world().get_entity(staged).is_ok());
+        assert!(recording.world().resource::<AidIntakes>().is_empty());
     }
 
     #[test]

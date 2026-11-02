@@ -113,7 +113,6 @@ pub(super) fn spawn_reference_book(
                     },
                     BackgroundColor(PANEL_BG),
                     shell_chrome(view.category.color()),
-                    crate::tutorial::GuidePanelHost,
                 ))
                 .with_children(|book| {
                     book.spawn(Node {

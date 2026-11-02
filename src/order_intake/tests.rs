@@ -146,9 +146,9 @@ fn a_rejected_request_leaves_and_costs_what_ignoring_it_would() {
     assert_eq!(shift.botched, 0);
 }
 
-/// Falsified by charging for an optional ask, or turning away practice.
+/// Falsified by charging for an optional ask.
 #[test]
-fn rejecting_a_personal_ask_is_free_and_practice_cannot_be_rejected() {
+fn rejecting_a_personal_ask_is_free() {
     let mut app = app();
     actor(&mut app, ClientId::Server);
     let personal = visitor(&mut app, 4);
@@ -157,16 +157,11 @@ fn rejecting_a_personal_ask_is_free_and_practice_cannot_be_rejected() {
         .unwrap()
         .context
         .source = RequestSource::Personal;
-    let practice_id = 5 | crate::tutorial::TRAINING_REQUEST_BIT;
-    let practice = visitor(&mut app, practice_id);
     tick(&mut app, 1.0);
-    for (npc, id) in [(personal, 4), (practice, practice_id)] {
-        talk(&mut app, ClientId::Server, npc, id);
-        reject(&mut app, ClientId::Server, npc, id);
-    }
+    talk(&mut app, ClientId::Server, personal, 4);
+    reject(&mut app, ClientId::Server, personal, 4);
     assert!(app.world().get::<PendingOrder>(personal).is_none());
     assert_eq!(app.world().resource::<Shift>().npc_standing("Visitor 4"), 0);
-    assert!(app.world().get::<PendingOrder>(practice).is_some());
 }
 
 #[test]

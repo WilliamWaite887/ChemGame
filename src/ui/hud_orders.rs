@@ -414,16 +414,8 @@ pub(super) fn accepting_banner_line(shift: &Shift) -> String {
     format!("SHIFT {}  |  {state}{souring}", shift.shift_number)
 }
 
-pub(super) fn update_phase_banner(
-    shift: Res<Shift>,
-    banner: BannerText,
-    session: Option<Res<crate::session::SessionKind>>,
-) {
-    let line = if session.as_deref() == Some(&crate::session::SessionKind::Training) {
-        "TRAINING | UNTIMED PRACTICE".to_string()
-    } else {
-        accepting_banner_line(&shift)
-    };
+pub(super) fn update_phase_banner(shift: Res<Shift>, banner: BannerText) {
+    let line = accepting_banner_line(&shift);
     let mut banner = banner.into_inner();
     if banner.0 != line {
         banner.0 = line;

@@ -82,7 +82,6 @@ mod spy;
 mod stagecraft;
 mod textbook;
 mod threat;
-mod tutorial;
 mod ui;
 pub mod utility_ai;
 mod voice;
@@ -334,7 +333,6 @@ fn main() {
             // and opening another save does not inherit this one's career.
             session::SessionPlugin,
             textbook::TextbookPlugin,
-            tutorial::TutorialPlugin,
             // Reads `Settings::master_volume` and every other module's
             // state/messages; nothing reads it back. Goes last for that
             // reason, not because build order matters — every plugin
@@ -406,9 +404,6 @@ pub enum AppState {
     /// The pre-release notice, shown on every launch while
     /// `legal::PRE_RELEASE` is set.
     PreRelease,
-    /// Routes a newcomer's first launch into the solo core tutorial, after
-    /// the legal screens. Tutorial completion is optional. See `tutorial`.
-    FirstRunTraining,
     /// Picking how to play and which save. Skipped when the command line
     /// already said.
     MainMenu,

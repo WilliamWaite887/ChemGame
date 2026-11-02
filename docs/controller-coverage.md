@@ -15,11 +15,11 @@ or synthetic input test does not establish Steam Input, Deck or Proton behavior.
 | Pause, settings and credits | Scoped focus, scrolling, slider steps, Back | Settings/navigation tests | Pending |
 | Keyboard rebinding | Preserve old bindings; Back cancels capture | Settings migration tests | Pending |
 | Steam controller remapping | Steam binding panel; action origins refresh | Compiles; needs Steam | Pending |
-| Machine panels and inventory | Per-control Confirm; discrete transfers | Chemistry tutorial completes | Pending |
+| Machine panels and inventory | Per-control Confirm; discrete transfers | A career batch completes | Pending |
 | Thermostat | Focus slider; left/right changes target | Existing temperature contracts; live step check pending | Pending |
 | Recipe categories and filters | Shoulder tabs, directional focus, page buttons | Shared navigation and book tests | Pending |
 | Crew directory and shops | Department tabs, resident/action buttons | Existing crew/menu tests | Pending |
-| Bookmarks | Book action and wheel Crew entry | Tutorial book use | Pending |
+| Bookmarks | Book action and wheel Crew entry | Book use in a career | Pending |
 | Order dialogue and tutorials | Shared scoped buttons | Rendered tutorial objectives advance | Pending |
 | Security case dialogue | Per-control activation replaces mouse-only gate | Existing case tests; live controller check pending | Pending |
 | Inspection | Roaming Inspect; right stick rotates; Back | Tutorial inspect plus bounds tests | Pending |

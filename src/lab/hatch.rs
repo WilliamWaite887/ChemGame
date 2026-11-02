@@ -126,15 +126,12 @@ fn find_hatch_parts(
 fn drive_shutters(
     time: Res<Time>,
     shift: Option<Res<Shift>>,
-    session: Option<Res<crate::session::SessionKind>>,
     stations: Option<Res<DeliveryStations>>,
     windows: Query<&Transform, (With<Machine>, Without<HatchShutter>)>,
     people: Query<(&CrewMember, Option<&AtCounter>), Or<(With<Order>, With<AwaitingConversation>)>>,
     mut shutters: Query<(&HatchShutter, &mut Transform)>,
 ) {
-    // Training has no shift to close; its practice customer needs the hatch.
-    let accepting = session.as_deref() == Some(&crate::session::SessionKind::Training)
-        || shift.as_deref().is_none_or(|shift| shift.accepting_orders);
+    let accepting = shift.as_deref().is_none_or(|shift| shift.accepting_orders);
     let rate = (time.delta_secs() * SHUTTER_RATE).clamp(0.0, 1.0);
     for (shutter, mut transform) in &mut shutters {
         let Ok(window) = windows.get(shutter.window) else {
