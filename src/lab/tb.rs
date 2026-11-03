@@ -1264,7 +1264,7 @@ pub struct MachineSpot {
     /// Stable identity within the map. Kinds may repeat; ids may not.
     pub id: String,
     /// Must match a [`MachineKind`](crate::machines::MachineKind) variant name,
-    /// e.g. `ChemMaster5000`, `MixingChamber`, `ReactionChamber`.
+    /// e.g. `ChemMaster5000`, `Packager`, `ReactionChamber`.
     pub kind: String,
     /// Optional for ordinary machines; `public` or `medical` for a delivery window.
     pub lane: String,

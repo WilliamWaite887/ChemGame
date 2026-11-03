@@ -84,6 +84,12 @@ pub struct ReactionEnvironment {
     pub water: Units,
     pub oxygen: Units,
     pub ignited: bool,
+    /// Catalysts the solution touches without containing them, with their
+    /// purity: a catalyst bed the batch is poured over. They satisfy a
+    /// reaction's catalyst requirement as if dissolved and never enter the
+    /// solution, but a product cannot come out purer than the catalyst that
+    /// made it. [`crate::ResolveReport::catalysed`] says how hard each worked.
+    pub catalysts: Vec<(ReagentId, Units, f32)>,
 }
 
 impl ReactionEnvironment {
@@ -92,6 +98,7 @@ impl ReactionEnvironment {
             water: Units::ZERO,
             oxygen: budget(dt, 0.5),
             ignited: false,
+            catalysts: Vec::new(),
         }
     }
     pub fn body(dt: f32) -> Self {
@@ -99,6 +106,7 @@ impl ReactionEnvironment {
             water: budget(dt, 0.5),
             oxygen: Units::ZERO,
             ignited: false,
+            catalysts: Vec::new(),
         }
     }
 }

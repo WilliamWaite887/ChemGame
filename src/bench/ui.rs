@@ -15,14 +15,7 @@ impl Plugin for BenchUiPlugin {
             .add_plugins(crate::ui::BenchInventoryPlugin)
             .add_systems(
                 Update,
-                (
-                    draw,
-                    update_contents,
-                    clicks,
-                    click_mixer,
-                    edit_numbers,
-                    readouts,
-                )
+                (draw, update_contents, clicks, edit_numbers, readouts)
                     .chain()
                     .in_set(BenchUiUpdate)
                     .run_if(in_state(AppState::Playing)),
@@ -88,7 +81,7 @@ enum Action {
     Thermal,
     Buffer(bool),
     Collect,
-    Install,
+    Dump,
     Number(u8),
     Book,
     Close,
@@ -118,7 +111,7 @@ fn styled_button<A: Component>(
 }
 
 fn load_caption(socket: BenchSocket, occupied: bool) -> &'static str {
-    if socket == BenchSocket::Reaction {
+    if socket.fixed().is_some() {
         "Pour"
     } else if occupied {
         "Swap"
@@ -286,11 +279,6 @@ fn draw(
                         row_gap: px(5),
                         ..default()
                     });
-                dock.spawn(styled_button(
-                    "Install held module",
-                    Action::Install,
-                    ButtonTone::Disabled,
-                ));
             });
         });
 }
@@ -446,7 +434,25 @@ fn dock_card(
                             ButtonTone::Choice,
                         ));
                     });
+                    // The catalyst bed sits beside the reactor, under the feeds.
+                    card.spawn((
+                        Status(BenchSocket::Catalyst),
+                        label("", 13.0, TEXT_SECONDARY),
+                    ));
+                    card.spawn(control_row()).with_children(|controls| {
+                        controls.spawn(styled_button(
+                            "Pour catalyst",
+                            Action::Load(BenchSocket::Catalyst),
+                            ButtonTone::Disabled,
+                        ));
+                        controls.spawn(styled_button(
+                            "Dump catalyst",
+                            Action::Dump,
+                            ButtonTone::Disabled,
+                        ));
+                    });
                 }
+                BenchSocket::Catalyst => {}
                 BenchSocket::Collection => {
                     card.spawn(control_row()).with_children(|controls| {
                         number(controls, 5, "10u", true);
@@ -631,7 +637,7 @@ fn clicks(
             } else {
                 settings.collection
             }),
-            Action::Install => BenchAction::Install,
+            Action::Dump => BenchAction::Dump,
         };
         settings.nonce = settings.nonce.wrapping_add(1);
         send.write(BenchCommand {
@@ -751,13 +757,7 @@ fn readouts(
     mut captions: Query<&mut Text, (Without<Readout>, Without<Status>)>,
     mut statuses: Query<(&Status, &mut Text, &mut TextColor), Without<Readout>>,
     hands: Query<(Entity, &crate::containers::ActiveHand), With<LocalPlayer>>,
-    inventory: Query<(
-        &InventorySlot,
-        Option<&Container>,
-        Option<&crate::interaction::Interactable>,
-        Option<&crate::labels::Label>,
-        Option<&BenchModuleKit>,
-    )>,
+    inventory: Query<(&InventorySlot, Option<&Container>)>,
     book_buttons: Query<&Children, With<BookButton>>,
     bindings: Option<Res<crate::settings::Settings>>,
     instructions: Option<Res<crate::local_input::presentation::InstructionBindings>>,
@@ -819,7 +819,7 @@ fn readouts(
     }
 
     let held = hands.iter().next().and_then(|(actor, active)| {
-        inventory.iter().find(|(s, _, _, _, _)| {
+        inventory.iter().find(|(s, _)| {
             s.owner == actor && s.slot == crate::containers::CarrySlot::Hand(active.0)
         })
     });
@@ -857,26 +857,26 @@ fn readouts(
         hands.iter().next().and_then(|(actor, _)| {
             inventory
                 .iter()
-                .find(|(s, _, _, _, _)| s.owner == actor && s.slot == from)
+                .find(|(s, _)| s.owner == actor && s.slot == from)
         })
     });
     let loading_beaker = loading
-        .and_then(|(_, c, _, _, _)| c)
+        .and_then(|(_, c)| c)
         .is_some_and(|c| matches!(c.kind, ContainerKind::Beaker | ContainerKind::LargeBeaker));
     for (action, mut tone, children) in &mut buttons {
         let (next_tone, caption) = match *action {
             Action::Load(socket) => (
                 if loading_beaker
-                    && (socket != BenchSocket::Reaction
+                    && (socket.fixed().is_none()
                         || loading
-                            .and_then(|(_, c, _, _, _)| c)
-                            .zip(reaction)
+                            .and_then(|(_, c)| c)
+                            .zip(vessel(socket))
                             .is_some_and(|(a, b)| {
                                 !a.solution.is_empty()
                                     && b.solution.available_volume().is_positive()
                             }))
                 {
-                    if socket != BenchSocket::Reaction
+                    if socket.fixed().is_none()
                         && vessel(socket).is_some()
                         && carried.held_slot.is_none()
                     {
@@ -988,12 +988,9 @@ fn readouts(
                     ),
                 )
             }
-            Action::Install => (
-                if held
-                    .and_then(|(_, _, _, _, kit)| kit)
-                    .is_some_and(|kit| !state.has(kit.0))
-                {
-                    ButtonTone::Primary
+            Action::Dump => (
+                if vessel(BenchSocket::Catalyst).is_some_and(|c| !c.solution.is_empty()) {
+                    ButtonTone::Caution
                 } else {
                     ButtonTone::Disabled
                 },
@@ -1042,6 +1039,30 @@ fn readouts(
                 .map_or((String::new(), TEXT_SECONDARY), |(_, c, activation)| {
                     reaction_status(&c.solution, activation, &db)
                 }),
+            BenchSocket::Catalyst => {
+                match vessel(BenchSocket::Catalyst).filter(|c| !c.solution.is_empty()) {
+                    None => ("No catalyst".to_string(), TEXT_DIM),
+                    Some(bed) => (
+                        format!(
+                            "Catalyst: {}",
+                            bed.solution
+                                .iter()
+                                .map(|(r, u)| format!(
+                                    "{} {u} ({:.0}%)",
+                                    db.reagents.get(r).name,
+                                    bed.solution.purity_of(r) * 100.0
+                                ))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                        if state.flowing[..2].iter().any(|moved| moved.is_positive()) {
+                            GOOD_TEXT
+                        } else {
+                            TEXT_SECONDARY
+                        },
+                    ),
+                }
+            }
             BenchSocket::Collection => (
                 if state.collection.running {
                     format!(
@@ -1102,43 +1123,6 @@ fn reaction_status(
         ("Unfinished | paused".to_string(), LABEL_INK)
     } else {
         ("Stable".to_string(), TEXT_SECONDARY)
-    }
-}
-
-#[derive(Component, Clone, Copy)]
-pub(crate) struct MixerControl {
-    pub rate: f32,
-    pub amount: Units,
-    pub running: bool,
-}
-fn click_mixer(
-    buttons: Query<(&Interaction, &MixerControl), Changed<Interaction>>,
-    modes: Query<&InteractionMode, With<LocalPlayer>>,
-    machines: Query<&Machine>,
-    mut send: MessageWriter<MixerFeedRequested>,
-) {
-    let Some(machine) = modes
-        .iter()
-        .next()
-        .and_then(InteractionMode::claimed_machine)
-    else {
-        return;
-    };
-    if !machines
-        .get(machine)
-        .is_ok_and(|m| m.kind == MachineKind::MixingChamber)
-    {
-        return;
-    }
-    for (interaction, c) in &buttons {
-        if *interaction == Interaction::Pressed {
-            send.write(MixerFeedRequested {
-                machine,
-                rate: c.rate,
-                amount: c.amount,
-                running: c.running,
-            });
-        }
     }
 }
 

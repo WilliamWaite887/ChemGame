@@ -54,9 +54,8 @@ pub(crate) fn resources(app: &mut App) {
         .init_resource::<CarriedScroll>()
         .init_resource::<Shift>()
         .init_resource::<RadioLog>()
-        .init_resource::<mixing::PackagingDraft>()
-        .init_resource::<mixing::AmountDraft>()
-        .init_resource::<mixing::TransferTargets>()
+        .init_resource::<packager::PackagingDraft>()
+        .init_resource::<packager::AmountDraft>()
         .init_resource::<crate::recipe_focus::FocusEvaluation>()
         .add_systems(
             Update,
@@ -466,20 +465,13 @@ pub(super) fn prepare(app: &mut App, case: &str) {
         | "mixing-botany-pests"
         | "mixing-botany-allergy"
         | "mixing-category-picker" => {
-            let kind = if case == "chemmaster-empty" {
-                MachineKind::ChemMaster5000
-            } else {
-                MachineKind::MixingChamber
-            };
-            let machine = world.spawn((Fixture, Machine::new(kind))).id();
+            // The rail's showcase: a machine that carries the reference rail.
+            let machine = world
+                .spawn((Fixture, Machine::new(MachineKind::ChemMaster5000)))
+                .id();
             world
                 .entity_mut(player)
                 .insert(InteractionMode::UsingMachine(machine));
-            if kind == MachineKind::MixingChamber {
-                world
-                    .entity_mut(machine)
-                    .insert(Buffer(chem_sim::Solution::new(Units::whole(300))));
-            }
             let db = world.resource::<ChemDb>();
             let mannitol = db.reagent("mannitol");
             let recipe = db
@@ -561,11 +553,7 @@ pub(super) fn prepare(app: &mut App, case: &str) {
         }
         "mixing-focus" | "mixing-focus-chain" => {
             let machine = world
-                .spawn((
-                    Fixture,
-                    Machine::new(MachineKind::MixingChamber),
-                    Buffer(chem_sim::Solution::new(Units::whole(300))),
-                ))
+                .spawn((Fixture, Machine::new(MachineKind::ChemMaster5000)))
                 .id();
             world
                 .entity_mut(player)
@@ -584,7 +572,8 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                     Units::ZERO
                 );
                 world.spawn((Fixture, a, InSlot(machine)));
-                world.spawn((Fixture, b, crate::containers::InSlotB(machine)));
+                // The other prepared side waits on the bench beside it.
+                world.spawn((Fixture, b, crate::containers::LoadedBy(vec![player])));
             }
             let mut view = world.resource_mut::<BookView>();
             view.recipe_focus.focus(bicaridine);

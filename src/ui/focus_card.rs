@@ -439,7 +439,7 @@ mod tests {
         app.update();
         assert_eq!(
             text_of::<FocusStatus>(app.world_mut()),
-            "Prepared  |  Mixing Chamber"
+            "Prepared  |  Synthesis bench"
         );
         assert_eq!(
             text_of::<FocusYield>(app.world_mut()),

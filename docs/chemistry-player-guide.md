@@ -18,8 +18,8 @@ in this file.
    10u + 10u makes 20u.
 4. Catalysts must be present but are not consumed.
 5. Agitated recipes require their authored sides to be prepared separately and
-   combined through the Mixing Chamber. Pouring everything into one beaker is
-   not equivalent.
+   combined at the Synthesis bench, or by pouring one held beaker into the
+   other. Pouring everything into one beaker is not equivalent.
 6. Clean work matters. Extra reagents contaminate orders, poor pH lowers
    product purity, and dangerous recipes may burn, ruin themselves, or explode.
 7. Read the patient and the package. The correct chemical in an unsafe dose or
@@ -90,8 +90,8 @@ reaction and small enough that a mistake does not waste a whole beaker.
    exact.
 3. Inspect the product before packaging. A correct ingredient mixed with
    leftovers is contamination.
-4. Use the Mixing Chamber to package the requested bottle, pill, syringe,
-   patch, spray, or charge.
+4. Use the packager to fill the requested bottle, pill, syringe, patch,
+   bulk container, spray, or charge from the loaded beaker.
 5. Keep doses below the reagent's overdose threshold. Orders are clamped to
    safe deliverable amounts, but manually treating someone is your decision.
 
@@ -129,17 +129,17 @@ and energetic danger.
 A temperature threshold is not always a safe target. Exothermic reactions heat
 themselves after they begin. Leave room below an overheat temperature.
 
-### Mixing Chamber
+### Packager
 
-The Mixing Chamber has two jobs:
+The packager fills one container at a time straight from the loaded beaker:
+bottles, pills, syringes, patches, 50u bulk containers, sprays, sealed chemical
+charges, or a Smoke Projector carrying up to 30u. Each package is a
+proportional portion of everything in the beaker, so clean a batch with the
+HPLC first.
 
-- combine separately prepared sides for an agitated reaction;
-- package finished liquid as bottles, pills, syringes, patches, sprays, or
-  sealed chemical charges;
-- package a refillable Smoke Projector carrying up to 30u.
-
-For agitation, divide the ingredients exactly as the method describes. The
-machine records that they were separate before combining them.
+Every form draws one empty from the packager's stock. A new lab starts with a
+few bottles, syringes, pills and bulk containers; a form with no stock cannot
+be packaged.
 
 ### Grinder and external ingredients
 
@@ -189,7 +189,10 @@ Use HPLC when:
 - a recipe produced an authored inverse that can be recovered and separated.
 
 Purification is not duplication. Always expect less retained volume than the
-starting sample.
+starting sample. A clean sample keeps about 90% of the chosen chemical; the more
+of the sample is something else, the more of it leaves with the rejects (about
+79% kept at a quarter junk, 68% at half). The HPLC is the lab's only way to
+separate chemicals, so a careless beaker costs volume here.
 
 ## Temperature, pH, purity, and reaction speed
 
@@ -256,8 +259,9 @@ Common examples:
 
 ### Agitated reactions
 
-Prepare each side in its own beaker, then combine through the Mixing Chamber
-or load the two feeds on the Synthesis bench and open both valves. Overlapping
+Prepare each side in its own beaker, then load the two feeds on the Synthesis
+bench and open both valves, or hold one side in each hand and pour one into the
+other. Overlapping
 streams agitate as they enter the fixed reactor, and so does one side fed over
 the other already waiting there - a catalyst bed of plasma for Dexalin, say -
 as long as neither holds the other side's ingredients. Both gravity feeds can
@@ -568,7 +572,7 @@ Do not stage Penthrite treatment beside an adrenaline tray.
 
 ### Chemical charges
 
-The Mixing Chamber can seal up to 50u into a portable charge. Choose a 5, 10,
+The packager can seal up to 50u into a portable charge. Choose a 5, 10,
 or 20 second thermal fuse. Once armed, a charge can be moved and retains its
 owner attribution. Use legitimate demolition orders for authorized work.
 Unrequested energetic material remains controlled contraband.
@@ -609,8 +613,8 @@ Unrequested energetic material remains controlled contraband.
 | Bottle or pill | Portable measured delivery; pills are swallowed |
 | Charge | Sealed energetic package with a thermal fuse |
 
-The Smoke Projector is reusable. Package it from a prepared Mixing Chamber
-buffer, carry it to the deployment point, and press `R`; it empties its payload
+The Smoke Projector is reusable. Package it at the packager from a prepared
+beaker, carry it to the deployment point, and press `R`; it empties its payload
 into a volume-scaled cloud and remains as an empty tool that can be refilled.
 Because inhalation bypasses skin effects, a topical salve in smoke is not a
 substitute for a patch. Conversely, an inhaled poison is more efficient than a

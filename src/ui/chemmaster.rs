@@ -49,7 +49,7 @@ pub(super) fn chemmaster5000_body(
     marked: Option<&crate::labels::Label>,
     reacting: bool,
     icons: &BookIconAssets,
-    draft: &mixing::AmountDraft,
+    draft: &packager::AmountDraft,
 ) {
     let selected = amount.map(|a| a.0).unwrap_or(Units::whole(10));
 
@@ -168,7 +168,7 @@ pub(super) fn chemmaster5000_body(
                                     }
                                 }
                                 let custom = !STEPS.iter().any(|s| Units::whole(*s) == selected);
-                                mixing::amount_field(
+                                packager::amount_field(
                                     row,
                                     draft,
                                     if custom {
@@ -385,7 +385,7 @@ pub(super) fn chemmaster_sample_card(
     instrument_card(
         panel,
         icons,
-        BookIcon::MixingChamber,
+        BookIcon::Packager,
         "LIVE SAMPLE",
         "Contents and live measurements of the loaded container.",
         |section| {

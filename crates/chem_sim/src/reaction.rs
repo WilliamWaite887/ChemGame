@@ -281,11 +281,33 @@ impl Reaction {
         self.limit(solution).ok().map(|(scale, _)| scale)
     }
 
+    /// [`Self::max_scale`] with catalysts also available from outside the
+    /// solution (see [`crate::ReactionEnvironment::catalysts`]).
+    pub fn max_scale_near(
+        &self,
+        solution: &Solution,
+        nearby: &[(ReagentId, Units, f32)],
+    ) -> Option<Units> {
+        self.limit_near(solution, nearby)
+            .ok()
+            .map(|(scale, _)| scale)
+    }
+
     /// [`Self::max_scale`] with its reasons: the scale and the limiting
     /// reactant, or the first condition that stops the reaction, checked in
     /// the same order. The one place these rules live, so guidance that says
     /// why a batch is stuck cannot disagree with the resolver.
     pub fn limit(&self, solution: &Solution) -> Result<(Units, ReagentId), Blocker> {
+        self.limit_near(solution, &[])
+    }
+
+    /// [`Self::limit`] with catalysts also available from outside the
+    /// solution. Only catalysts: a reactant nearby is still missing.
+    pub fn limit_near(
+        &self,
+        solution: &Solution,
+        nearby: &[(ReagentId, Units, f32)],
+    ) -> Result<(Units, ReagentId), Blocker> {
         if let Some(min) = self.min_temp.filter(|min| solution.temperature < *min) {
             return Err(Blocker::TooCold(min));
         }
@@ -306,7 +328,11 @@ impl Reaction {
             return Err(Blocker::Impure(minimum));
         }
         for &(id, required) in &self.catalysts {
-            if !solution.contains_at_least(id, required) {
+            if !solution.contains_at_least(id, required)
+                && !nearby
+                    .iter()
+                    .any(|&(at, amount, _)| at == id && amount >= required)
+            {
                 return Err(Blocker::Catalyst(id));
             }
         }

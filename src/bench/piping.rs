@@ -10,6 +10,14 @@ pub(super) const OUTER_RADIUS: f32 = 0.011;
 pub(super) const INNER_RADIUS: f32 = 0.008;
 pub(super) const UNION_RADIUS: f32 = 0.017;
 
+/// The catalyst chamber both feed lines empty into, over the reactor: the
+/// feeds fall through it, and its outlet stub drops into the reactor.
+/// `BenchSocket::Catalyst` sits at its base.
+pub(super) const CHAMBER_CENTRE: Vec2 = Vec2::new(0.23, -0.02);
+pub(super) const CHAMBER_BOTTOM: f32 = 0.80;
+pub(super) const CHAMBER_TOP: f32 = 0.985;
+pub(super) const CHAMBER_RADIUS: f32 = 0.045;
+
 pub(super) struct Route {
     pub index: usize,
     pub points: Arc<[Vec3]>,
@@ -27,9 +35,9 @@ pub(super) fn routes() -> [Route; 3] {
                 Vec3::new(-0.94, 0.955, -0.045),
                 Vec3::new(-0.94, 1.20, -0.045),
                 Vec3::new(-0.94, 1.20, -0.15),
-                Vec3::new(0.195, 1.20, -0.15),
-                Vec3::new(0.195, 1.20, -0.020),
-                Vec3::new(0.195, 0.79, -0.020),
+                Vec3::new(0.207, 1.20, -0.15),
+                Vec3::new(0.207, 1.20, -0.020),
+                Vec3::new(0.207, CHAMBER_TOP, -0.020),
             ],
             Vec3::new(-0.70, 1.20, -0.15),
         ),
@@ -39,18 +47,18 @@ pub(super) fn routes() -> [Route; 3] {
                 Vec3::new(-0.382, 0.955, -0.015),
                 Vec3::new(-0.382, 1.13, -0.015),
                 Vec3::new(-0.382, 1.13, 0.095),
-                Vec3::new(0.265, 1.13, 0.095),
-                Vec3::new(0.265, 1.13, 0.020),
-                Vec3::new(0.265, 0.79, 0.020),
+                Vec3::new(0.253, 1.13, 0.095),
+                Vec3::new(0.253, 1.13, -0.020),
+                Vec3::new(0.253, CHAMBER_TOP, -0.020),
             ],
             Vec3::new(-0.15, 1.13, 0.095),
         ),
         rounded(
             2,
             &[
-                Vec3::new(0.210, 0.605, 0.035),
-                Vec3::new(0.210, 0.96, 0.035),
-                Vec3::new(0.210, 0.96, 0.20),
+                Vec3::new(0.23, 0.605, 0.045),
+                Vec3::new(0.23, 0.96, 0.045),
+                Vec3::new(0.23, 0.96, 0.20),
                 Vec3::new(0.94, 0.96, 0.20),
                 Vec3::new(0.94, 0.96, 0.0),
                 Vec3::new(0.94, 0.70, 0.0),
@@ -58,6 +66,22 @@ pub(super) fn routes() -> [Route; 3] {
             Vec3::new(0.67, 0.96, 0.20),
         ),
     ]
+}
+
+/// Out of the chamber's side and down through the tabletop: where a dumped
+/// catalyst goes. Not a reagent line: nothing flows in it to animate.
+pub(super) fn dump_route() -> Route {
+    let side = CHAMBER_CENTRE.x - CHAMBER_RADIUS;
+    let z = CHAMBER_CENTRE.y;
+    rounded(
+        3,
+        &[
+            Vec3::new(side, 0.83, z),
+            Vec3::new(0.11, 0.83, z),
+            Vec3::new(0.11, 0.48, z),
+        ],
+        Vec3::new(0.15, 0.83, z),
+    )
 }
 
 fn rounded(index: usize, corners: &[Vec3], valve: Vec3) -> Route {
@@ -204,7 +228,8 @@ mod tests {
 
     #[test]
     fn independent_lines_clear_one_another_and_enter_through_the_open_rims() {
-        let routes = routes();
+        let [a, b, collection] = routes();
+        let routes = [a, b, collection, dump_route()];
         for i in 0..routes.len() {
             for j in i + 1..routes.len() {
                 let mut clearance = f32::INFINITY;
@@ -244,7 +269,26 @@ mod tests {
                         + ContainerKind::LargeBeaker.dimensions().1
                         + OUTER_RADIUS
             );
+            // Both feeds empty through the catalyst chamber and fall on into
+            // the reactor's mouth.
+            let across = Vec2::new(outlet.x, outlet.z);
+            assert!((outlet.y - CHAMBER_TOP).abs() < 0.0001);
+            assert!(across.distance(CHAMBER_CENTRE) + OUTER_RADIUS < CHAMBER_RADIUS);
+            let reactor = BenchSocket::Reaction.offset();
+            let mouth = ContainerKind::LargeBeaker.dimensions().0;
+            assert!(across.distance(Vec2::new(reactor.x, reactor.z)) < mouth);
         }
+        let bed = BenchSocket::Catalyst.offset();
+        assert!(Vec2::new(bed.x, bed.z).distance(CHAMBER_CENTRE) < 0.0001);
+        assert!((bed.y - CHAMBER_BOTTOM).abs() < 0.0001);
+        // The collection pickup rises past the chamber, inside the reactor.
+        let pickup = routes[2].points[0];
+        let pickup = Vec2::new(pickup.x, pickup.z);
+        assert!(pickup.distance(CHAMBER_CENTRE) > CHAMBER_RADIUS + 0.005 + OUTER_RADIUS);
+        assert!(
+            pickup.distance(Vec2::new(0.23, 0.0)) + OUTER_RADIUS
+                < ContainerKind::LargeBeaker.dimensions().0
+        );
         assert!(
             routes[2].points.last().unwrap().y
                 > BenchSocket::Collection.offset().y

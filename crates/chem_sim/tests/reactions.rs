@@ -2571,3 +2571,45 @@ fn limit_names_the_condition_or_reactant_that_holds_a_reaction_back() {
     );
     assert_eq!(heated.max_scale(&cold), None);
 }
+
+#[test]
+fn a_nearby_catalyst_counts_without_entering_the_solution() {
+    let data = ChemData::from_ron(REAGENTS_RON, REACTIONS_RON).unwrap();
+    let id = |key| data.reagents.id_of(key).unwrap();
+    let mut batch = Solution::unbounded();
+    for key in ["carbon", "fluorine", "sugar"] {
+        let _ = batch.add(id(key), Units::whole(5));
+    }
+    let mut alone = batch.clone();
+    let _ = resolve(&mut alone, &data.reactions);
+    assert_eq!(alone.volume_of(id("helbital")), Units::ZERO);
+
+    let mut environment = chem_sim::ReactionEnvironment::room(0.0);
+    environment
+        .catalysts
+        .push((id("copper"), Units::whole(1), 1.0));
+    let mut worn = batch.clone();
+    let report = chem_sim::resolve_in_environment(
+        &mut batch,
+        &data.reactions,
+        f32::INFINITY,
+        None,
+        &mut environment,
+    );
+    assert!(batch.volume_of(id("helbital")).is_positive());
+    assert_eq!(batch.volume_of(id("copper")), Units::ZERO);
+    let clean = batch.purity_of(id("helbital"));
+    assert_eq!(report.catalysed, [(id("copper"), Units::whole(5))]);
+
+    // A worn catalyst caps the product at its own purity.
+    environment.catalysts[0].2 = 0.4;
+    let _ = chem_sim::resolve_in_environment(
+        &mut worn,
+        &data.reactions,
+        f32::INFINITY,
+        None,
+        &mut environment,
+    );
+    assert!(clean > 0.4);
+    assert!((worn.purity_of(id("helbital")) - 0.4).abs() < 0.001);
+}

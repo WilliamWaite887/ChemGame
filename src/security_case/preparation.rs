@@ -20,7 +20,7 @@ impl PreparedForOrder {
             })
         })
     }
-    fn new(request: u64, solution: &Solution) -> Self {
+    pub(crate) fn new(request: u64, solution: &Solution) -> Self {
         let total = solution.total_volume().as_f32();
         Self {
             request,

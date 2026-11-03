@@ -33,8 +33,9 @@ use crate::player::Chemist;
 use crate::produce::{Produce, ProduceCatalog, ProduceId};
 use crate::AppState;
 
-#[cfg(debug_assertions)]
-mod playtest;
+pub(crate) mod hplc;
+pub(crate) mod packaging;
+pub use packaging::ContainerStock;
 
 pub struct MachinePlugin;
 
@@ -46,11 +47,6 @@ fn emit_world_sfx(sounds: &mut Option<ResMut<Messages<EmitWorldSfx>>>, sound: Sf
 
 impl Plugin for MachinePlugin {
     fn build(&self, app: &mut App) {
-        #[cfg(debug_assertions)]
-        if std::env::args().any(|a| a == "--chemistry-playtest") {
-            playtest::install(app);
-        }
-
         // Every action a chemist can take is a client message: the panel asks,
         // the server decides. `ReactionsFired` stays local because it is a
         // server-side consequence, not a request.
@@ -61,9 +57,9 @@ impl Plugin for MachinePlugin {
             .add_mapped_client_message::<EmptyRequested>(Channel::Ordered)
             .add_mapped_client_message::<TakeRequested>(Channel::Ordered)
             .add_mapped_client_message::<BufferTransferRequested>(Channel::Ordered)
-            .add_mapped_client_message::<AgitateRequested>(Channel::Ordered)
             .add_client_message::<CombineHandsRequested>(Channel::Ordered)
             .add_mapped_client_message::<PackageRequested>(Channel::Ordered)
+            .add_mapped_client_message::<PackagerPourRequested>(Channel::Ordered)
             .add_mapped_client_message::<AnalyzeRequested>(Channel::Ordered)
             .add_mapped_client_message::<PurifyRequested>(Channel::Ordered)
             .add_mapped_client_message::<GrindRequested>(Channel::Ordered)
@@ -79,14 +75,13 @@ impl Plugin for MachinePlugin {
                         handle_machine_interact,
                         handle_leave_machine,
                         handle_dispense,
-                        handle_agitate,
                         handle_combine_hands,
                         handle_buffer_transfer,
-                        handle_package,
+                        (handle_package, finish_fills, handle_rack).chain(),
                         handle_analyze,
                         handle_purify,
                         handle_grind,
-                        (handle_eject, handle_load).chain(),
+                        (handle_eject, handle_load, handle_packager_pour).chain(),
                         handle_take,
                         handle_empty,
                         handle_thermostat_controls,
@@ -121,9 +116,11 @@ impl Plugin for MachinePlugin {
 pub enum MachineKind {
     /// The acquisition machine: turns unlocked reagents into a loaded beaker.
     ChemMaster5000,
-    /// The refinement machine: pulls a single named reagent out of a mixture
-    /// into an internal buffer, then packages from the buffer.
-    MixingChamber,
+    /// Fills a chosen container straight from the loaded beaker, drawing the
+    /// empty container from its own stock. Saves and maps written before the
+    /// rename still say `MixingChamber`.
+    #[serde(alias = "MixingChamber")]
+    Packager,
     Grinder,
     Analyzer,
     DeliveryWindow,
@@ -148,15 +145,19 @@ pub enum MachineKind {
     /// into by hand; see [`crate::mailbox`].
     Mailbox,
     SynthesisBench,
+    /// Open shelves of clean beakers between the ChemMasters. No panel: the
+    /// beakers on it are real and picked up like any other, and pressing it
+    /// with one in hand puts that one back emptied (`handle_rack`).
+    GlasswareRack,
 }
 
 impl MachineKind {
     /// Every equipment kind. Authored map spots may repeat a kind (the paired
     /// ChemMaster 5000/mixer lanes do); this list is the code-owned catalogue used
     /// for geometry, fittings and legacy placement coverage.
-    pub const ALL: [MachineKind; 11] = [
+    pub const ALL: [MachineKind; 12] = [
         MachineKind::ChemMaster5000,
-        MachineKind::MixingChamber,
+        MachineKind::Packager,
         MachineKind::Grinder,
         MachineKind::Analyzer,
         MachineKind::DeliveryWindow,
@@ -166,12 +167,13 @@ impl MachineKind {
         MachineKind::MedicalSupplyIntake,
         MachineKind::Mailbox,
         MachineKind::SynthesisBench,
+        MachineKind::GlasswareRack,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             MachineKind::ChemMaster5000 => "ChemMaster 5000",
-            MachineKind::MixingChamber => "Mixing Chamber",
+            MachineKind::Packager => "Packager",
             MachineKind::Grinder => "Reagent Grinder",
             MachineKind::Analyzer => "Sample Analyzer",
             MachineKind::DeliveryWindow => "Delivery Window",
@@ -181,6 +183,7 @@ impl MachineKind {
             MachineKind::MedicalSupplyIntake => "Medical supply intake",
             MachineKind::Mailbox => "Mailbox",
             MachineKind::SynthesisBench => "Synthesis bench",
+            MachineKind::GlasswareRack => "Glassware rack",
         }
     }
 }
@@ -431,7 +434,7 @@ pub struct ContainerSlot {
     pub offset: Vec3,
 }
 
-/// The Mixing Chamber's second slot. Static geometry like [`ContainerSlot`],
+/// A delivery window's second tray. Static geometry like [`ContainerSlot`],
 /// so it is derived locally by `lab::dress_machines` rather than replicated —
 /// see that component's own doc comment for why.
 #[derive(Component)]
@@ -473,7 +476,7 @@ pub const DONATION_BOX_CAPACITY: usize = 4;
 #[derive(Component, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DonationSealed(pub Vec<String>);
 
-/// The Mixing Chamber's internal buffer, shared by both of its beaker slots.
+/// A machine's internal reservoir: today only the analyzer's reject chamber.
 #[derive(Component, Serialize, Deserialize)]
 pub struct Buffer(pub Solution);
 
@@ -647,19 +650,9 @@ pub struct TakeRequested {
     pub item: Entity,
 }
 
-/// Which way reagent moves between the loaded container and the buffer.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub enum BufferDirection {
-    ToBuffer,
-    ToContainer,
-    /// From the request's slot straight into the Mixing Chamber's other beaker.
-    ToOtherBeaker,
-}
-
 /// Which of a machine's container slots a request means.
 ///
-/// Most machines use `A`; the Mixing Chamber uses `A`/`B`, and delivery
-/// windows use all three tray positions. Naming the slot prevents an action
+/// Most machines use `A`; delivery windows use all three tray positions. Naming the slot prevents an action
 /// from silently targeting whichever container happens to be found first.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
 pub enum MachineSlot {
@@ -669,52 +662,14 @@ pub enum MachineSlot {
     C,
 }
 
+/// Pours one reagent out of the analyzer's reject chamber into its loaded
+/// container. The chamber is only ever filled by purifying.
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct BufferTransferRequested {
     #[entities]
     pub machine: Entity,
     pub reagent: ReagentId,
     pub amount: Units,
-    pub direction: BufferDirection,
-    pub slot: MachineSlot,
-}
-
-/// Which loaded beaker is poured completely into the other when agitation
-/// begins. Recipe preparation sides are orientation-independent; the direction
-/// only decides which physical beaker is left holding the batch.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub enum AgitateDirection {
-    AToB,
-    BToA,
-    ToMixer,
-}
-
-impl AgitateDirection {
-    pub fn destination(self) -> MachineSlot {
-        match self {
-            Self::AToB => MachineSlot::B,
-            Self::BToA => MachineSlot::A,
-            Self::ToMixer => MachineSlot::C,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::AToB => "A -> B",
-            Self::BToA => "B -> A",
-            Self::ToMixer => "A + B -> Mixer",
-        }
-    }
-}
-
-/// Starts the Mixing Chamber's staged, timed combination. The authority
-/// reconstructs both slot occupants and captures provenance before it moves a
-/// drop; no client-supplied ingredient list is trusted.
-#[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
-pub struct AgitateRequested {
-    #[entities]
-    pub machine: Entity,
-    pub direction: AgitateDirection,
 }
 
 /// **Right click** — use the active hand's item on the other hand's item.
@@ -737,6 +692,14 @@ pub struct PackageRequested {
     pub kind: ContainerKind,
     pub label: Option<String>,
     pub nonce: u64,
+}
+
+/// Pour the packager's loaded beaker into its vessel, or the vessel back.
+#[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
+pub struct PackagerPourRequested {
+    #[entities]
+    pub machine: Entity,
+    pub into_vessel: bool,
 }
 
 /// Run the loaded sample through the analyzer and work out how it was made.
@@ -794,7 +757,7 @@ pub fn slotted_container(machine: Entity, slotted: &Query<(Entity, &InSlot)>) ->
         .map(|(entity, _)| entity)
 }
 
-/// The same, for a [`MachineKind::MixingChamber`]'s second slot.
+/// The same, for a delivery window's second tray position.
 pub fn slotted_container_b(machine: Entity, slotted: &Query<(Entity, &InSlotB)>) -> Option<Entity> {
     slotted
         .iter()
@@ -885,6 +848,9 @@ fn handle_machine_interact(
         else {
             continue;
         };
+        if machine.kind == MachineKind::GlasswareRack {
+            continue;
+        }
 
         let carrying = active_hand_item(player, &active, &inventory);
 
@@ -1233,7 +1199,6 @@ pub(crate) fn cool_to_ambient(
     slotted: Query<(Entity, &InSlot)>,
     mut containers: Query<(Entity, &mut Container), Without<crate::bench::InBench>>,
     mut buffers: Query<(Entity, &mut Buffer)>,
-    metered: Option<Res<crate::bench::MeteredPass>>,
 ) {
     let dt = time.delta_secs();
     // Whatever a powered chamber is actively holding is exempt.
@@ -1244,12 +1209,7 @@ pub(crate) fn cool_to_ambient(
         .collect();
 
     for (entity, mut container) in &mut containers {
-        if metered
-            .as_ref()
-            .is_some_and(|p| p.containers.contains(&entity))
-            || held_hot.contains(&entity)
-            || container.solution.is_empty()
-        {
+        if held_hot.contains(&entity) || container.solution.is_empty() {
             continue;
         }
         let current = container.solution.temperature;
@@ -1273,12 +1233,8 @@ pub(crate) fn cool_to_ambient(
             container.set_changed();
         }
     }
-    for (entity, mut buffer) in &mut buffers {
-        if metered
-            .as_ref()
-            .is_some_and(|p| p.buffers.contains(&entity))
-            || buffer.0.is_empty()
-        {
+    for (_, mut buffer) in &mut buffers {
+        if buffer.0.is_empty() {
             continue;
         }
         let before = buffer.0.temperature;
@@ -1296,18 +1252,17 @@ pub(crate) fn cool_to_ambient(
 // Reactions that take time
 // ---------------------------------------------------------------------------
 
-/// An agitation run owned by one Mixing Chamber.
+/// An agitation run started by pouring one held beaker into the other.
 ///
 /// Unlike [`Reacting`], this is replicated. An agitated recipe cannot be
 /// inferred from the combined solution alone: the [`ReactionActivation`] is
 /// the proof that its sides were in separate beakers immediately before the
-/// transfer. Keeping that proof on the machine also gives every client a
+/// transfer. Keeping that proof on the chemist also gives every client a
 /// stable source for the progress and remaining-time readout.
 #[derive(Component, Clone, Debug, Serialize, Deserialize, MapEntities)]
 pub struct AgitationRun {
     #[entities]
     pub destination: Entity,
-    pub direction: AgitateDirection,
     pub activation: ReactionActivation,
     pub elapsed_secs: f32,
     pub expected_secs: f32,
@@ -1320,20 +1275,6 @@ pub struct AgitationRun {
     reactions: Vec<chem_sim::ReactionId>,
     effects: Vec<chem_sim::ReactionEffect>,
     distinct_reagents: usize,
-}
-
-impl AgitationRun {
-    pub fn progress(&self) -> f32 {
-        if self.expected_secs <= f32::EPSILON {
-            1.0
-        } else {
-            (self.elapsed_secs / self.expected_secs).clamp(0.0, 1.0)
-        }
-    }
-
-    pub fn remaining_secs(&self) -> f32 {
-        (self.expected_secs - self.elapsed_secs).max(0.0)
-    }
 }
 
 /// A batch part-way through, and what it has done so far.
@@ -1458,7 +1399,6 @@ pub(crate) fn tick_reactions(
     )>,
     bench_items: Query<(), With<crate::bench::InBench>>,
     mut buffers: Query<(Entity, &mut Buffer)>,
-    metered: Option<Res<crate::bench::MeteredPass>>,
     mut buffer_clocks: Local<std::collections::HashMap<Entity, f32>>,
 ) {
     let dt = time.delta_secs().min(2.0);
@@ -1475,38 +1415,22 @@ pub(crate) fn tick_reactions(
         let destination = run.destination;
         agitated_destinations.push(destination);
         let displayed_tenths_before = (run.elapsed_secs * 10.0).floor() as i32;
-        let result = if run.direction == AgitateDirection::ToMixer {
-            buffers.get_mut(destination).ok().map(|(_, mut buffer)| {
+        let result = containers
+            .get_mut(destination)
+            .ok()
+            .map(|(_, mut container, _, _)| {
                 let result = step_agitation(
-                    &mut buffer.bypass_change_detection().0,
+                    &mut container.bypass_change_detection().solution,
                     run.bypass_change_detection(),
                     dt,
                     &db,
                     &mut fired,
                 );
                 if result.0 {
-                    buffer.set_changed();
+                    container.set_changed();
                 }
                 result
-            })
-        } else {
-            containers
-                .get_mut(destination)
-                .ok()
-                .map(|(_, mut container, _, _)| {
-                    let result = step_agitation(
-                        &mut container.bypass_change_detection().solution,
-                        run.bypass_change_detection(),
-                        dt,
-                        &db,
-                        &mut fired,
-                    );
-                    if result.0 {
-                        container.set_changed();
-                    }
-                    result
-                })
-        };
+            });
         let Some((changed, finished)) = result else {
             commands.entity(machine).remove::<AgitationRun>();
             continue;
@@ -1539,12 +1463,7 @@ pub(crate) fn tick_reactions(
     }
 
     for (entity, mut container, run, activation) in &mut containers {
-        if agitated_destinations.contains(&entity)
-            || bench_items.contains(entity)
-            || metered
-                .as_ref()
-                .is_some_and(|p| p.containers.contains(&entity))
-        {
+        if agitated_destinations.contains(&entity) || bench_items.contains(entity) {
             continue;
         }
         let active_preparation =
@@ -1673,11 +1592,6 @@ pub(crate) fn tick_reactions(
             });
         }
         commands.entity(entity).remove::<Reacting>();
-    }
-    // Keep this in the same pass: even a just-finished agitation already spent
-    // this frame's allowance before its deferred component removal.
-    if let Some(pass) = metered.as_ref() {
-        agitated_destinations.extend(pass.buffers.iter().copied());
     }
     step_idle_buffers(
         dt,
@@ -1878,7 +1792,7 @@ fn handle_adjust_ph(
             machine_states.get(request.machine).ok(),
             &[
                 MachineKind::ChemMaster5000,
-                MachineKind::MixingChamber,
+                MachineKind::Packager,
                 MachineKind::ReactionChamber,
             ],
             &chemists,
@@ -1932,175 +1846,6 @@ fn expected_agitation_secs(
         })
         .fold(0.0_f32, f32::max)
         .max(0.01)
-}
-
-/// Captures the two-side provenance and pours the complete source beaker into
-/// the destination. No liquid moves unless all validation succeeds, so a
-/// wrong-side attempt or an undersized destination is harmless and retryable.
-#[allow(clippy::too_many_arguments)]
-fn handle_agitate(
-    mut commands: Commands,
-    db: Res<ChemDb>,
-    mut requests: MessageReader<FromClient<AgitateRequested>>,
-    machines: Query<(
-        &Machine,
-        Option<&AgitationRun>,
-        Option<&crate::bench::MixerFeed>,
-    )>,
-    chemists: Query<(Entity, &Chemist)>,
-    bodies: Query<&crate::body::Body>,
-    bloodstreams: Query<&crate::body::Bloodstream>,
-    slotted: Query<(Entity, &InSlot)>,
-    slotted_b: Query<(Entity, &InSlotB)>,
-    mut containers: Query<(Entity, &mut Container, Has<Reacting>)>,
-    mut buffers: Query<&mut Buffer>,
-) {
-    let mut started = HashSet::new();
-    for request in requests.read() {
-        if started.contains(&request.machine) {
-            continue;
-        }
-        let Ok((machine, active, metered)) = machines.get(request.machine) else {
-            continue;
-        };
-        let Some(actor) = authorized_machine_actor(
-            request.client_id,
-            Some(machine),
-            &[MachineKind::MixingChamber],
-            &chemists,
-            &bodies,
-            &bloodstreams,
-        ) else {
-            continue;
-        };
-        if metered.is_some_and(|f| f.flow.running) || active.is_some() {
-            continue;
-        }
-
-        let Some(slot_a) = slotted_container(request.machine, &slotted) else {
-            continue;
-        };
-        let Some(slot_b) = slotted_container_b(request.machine, &slotted_b) else {
-            continue;
-        };
-        if slot_a == slot_b {
-            continue;
-        }
-        let (source, destination) = match request.direction {
-            AgitateDirection::AToB => (slot_a, slot_b),
-            AgitateDirection::BToA => (slot_b, slot_a),
-            AgitateDirection::ToMixer => (slot_a, slot_b),
-        };
-        let Ok(
-            [(_, mut source_container, source_reacting), (_, mut destination_container, destination_reacting)],
-        ) = containers.get_many_mut([source, destination])
-        else {
-            continue;
-        };
-
-        if !matches!(
-            source_container.kind,
-            ContainerKind::Beaker | ContainerKind::LargeBeaker
-        ) || !matches!(
-            destination_container.kind,
-            ContainerKind::Beaker | ContainerKind::LargeBeaker
-        ) {
-            continue;
-        }
-
-        // A partly running ambient batch has its own accumulated report. Do
-        // not splice a second process into it and lose attribution for either.
-        if source_reacting
-            || destination_reacting
-            || chem_sim::is_reacting(&source_container.solution, &db.reactions)
-            || chem_sim::is_reacting(&destination_container.solution, &db.reactions)
-        {
-            continue;
-        }
-        let source_volume = source_container.solution.total_volume();
-        let destination_volume = destination_container.solution.total_volume();
-        if !source_volume.is_positive()
-            || (request.direction != AgitateDirection::ToMixer
-                && destination_container.solution.available_volume() < source_volume)
-        {
-            continue;
-        }
-
-        // This is the security boundary for staged chemistry: provenance is
-        // inspected before combination and retained as an opaque activation.
-        let activation = db
-            .reactions
-            .activate_agitation(&source_container.solution, &destination_container.solution);
-        if activation.is_empty() {
-            continue;
-        }
-
-        let combined_temperature = Kelvin(
-            (source_container.solution.temperature.0 * source_volume.as_f32()
-                + destination_container.solution.temperature.0 * destination_volume.as_f32())
-                / (source_volume + destination_volume).as_f32(),
-        );
-        if request.direction == AgitateDirection::ToMixer {
-            let Ok(mut buffer) = buffers.get_mut(request.machine) else {
-                continue;
-            };
-            if !buffer.0.is_empty()
-                || buffer.0.available_volume() < source_volume + destination_volume
-            {
-                continue;
-            }
-            let _ = source_container
-                .solution
-                .transfer_to(&mut buffer.0, source_volume);
-            let _ = destination_container
-                .solution
-                .transfer_to(&mut buffer.0, destination_volume);
-            buffer.0.temperature = combined_temperature;
-            let expected_secs = expected_agitation_secs(&buffer.0, &activation, &db);
-            let distinct_reagents = buffer.0.len();
-            commands.entity(request.machine).insert(AgitationRun {
-                destination: request.machine,
-                direction: request.direction,
-                activation,
-                elapsed_secs: 0.0,
-                expected_secs,
-                chemistry_accumulator_secs: 0.0,
-                reactions: Vec::new(),
-                effects: Vec::new(),
-                distinct_reagents,
-            });
-            started.insert(request.machine);
-            continue;
-        }
-        let moved = source_container
-            .solution
-            .transfer_to(&mut destination_container.solution, source_volume);
-        if moved != source_volume {
-            // Capacity was checked before mutation, so this is defensive. The
-            // transfer API puts rejected liquid back in the source.
-            continue;
-        }
-        destination_container.solution.temperature = combined_temperature;
-        source_container.set_changed();
-        destination_container.set_changed();
-        crate::containers::note_loader(&mut commands, destination, actor);
-
-        let expected_secs =
-            expected_agitation_secs(&destination_container.solution, &activation, &db);
-        let distinct_reagents = destination_container.solution.len();
-        started.insert(request.machine);
-        commands.entity(request.machine).insert(AgitationRun {
-            destination,
-            direction: request.direction,
-            activation,
-            elapsed_secs: 0.0,
-            expected_secs,
-            chemistry_accumulator_secs: 0.0,
-            reactions: Vec::new(),
-            effects: Vec::new(),
-            distinct_reagents,
-        });
-    }
 }
 
 /// Uses the active hand's item on the other hand's, whatever that pair means.
@@ -2313,7 +2058,6 @@ fn handle_combine_hands(
         // `destination` names, so this needs no new clock.
         commands.entity(player).insert(AgitationRun {
             destination: other,
-            direction: AgitateDirection::AToB,
             activation,
             elapsed_secs: 0.0,
             expected_secs,
@@ -2325,6 +2069,7 @@ fn handle_combine_hands(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_buffer_transfer(
     mut commands: Commands,
     mut prepared: Option<ResMut<crate::security_case::preparation::PreparedBatches>>,
@@ -2334,12 +2079,9 @@ fn handle_buffer_transfer(
     mut buffers: Query<&mut Buffer>,
     machine_states: Query<&Machine>,
     chemists: Query<(Entity, &Chemist)>,
-    // One parameter: Bevy caps a system at sixteen.
     (bodies, bloodstreams): (Query<&crate::body::Body>, Query<&crate::body::Bloodstream>),
     transforms: Query<&Transform>,
-    active: Query<(), With<AgitationRun>>,
     slotted: Query<(Entity, &InSlot)>,
-    slotted_b: Query<(Entity, &InSlotB)>,
     mut containers: Query<&mut Container>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
@@ -2347,103 +2089,22 @@ fn handle_buffer_transfer(
         let Some(actor) = authorized_machine_actor(
             request.client_id,
             machine_states.get(request.machine).ok(),
-            &[MachineKind::MixingChamber, MachineKind::Analyzer],
+            &[MachineKind::Analyzer],
             &chemists,
             &bodies,
             &bloodstreams,
         ) else {
             continue;
         };
-        // The analyzer's reject chamber only ever pours out; it is filled by
-        // purifying, never by hand.
-        if active.contains(request.machine)
-            || (request.direction == BufferDirection::ToBuffer
-                && machine_states
-                    .get(request.machine)
-                    .is_ok_and(|m| m.kind == MachineKind::Analyzer))
-        {
-            continue;
-        }
-        if request.direction == BufferDirection::ToOtherBeaker {
-            let a = slotted_container(request.machine, &slotted);
-            let b = slotted_container_b(request.machine, &slotted_b);
-            let (Some(from), Some(to)) = (match request.slot {
-                MachineSlot::A => (a, b),
-                MachineSlot::B => (b, a),
-                MachineSlot::C => (None, None),
-            }) else {
-                continue;
-            };
-            let Ok([mut source, mut destination]) = containers.get_many_mut([from, to]) else {
-                continue;
-            };
-            let source_prepared = prepared
-                .as_ref()
-                .and_then(|p| p.get(from, &source.solution));
-            let destination_prepared = prepared
-                .as_ref()
-                .and_then(|p| p.get(to, &destination.solution));
-            let destination_empty = destination.solution.is_empty();
-            let purity = source.solution.purity_of(request.reagent);
-            let ph = source.solution.reagent_ph(request.reagent);
-            let temperature = source.solution.temperature.0;
-            let before = destination.solution.total_volume().as_f32();
-            let moved = source.solution.remove(request.reagent, request.amount);
-            let (overflow, report) = destination.mutate(&db, |solution| {
-                let overflow = solution.add_profiled(request.reagent, moved, purity, ph);
-                let accepted = (moved - overflow).as_f32();
-                if accepted > 0.0 {
-                    solution.temperature = Kelvin(
-                        (solution.temperature.0 * before + temperature * accepted)
-                            / (before + accepted),
-                    );
-                }
-                overflow
-            });
-            if overflow.is_positive() {
-                let _ = source
-                    .solution
-                    .add_profiled(request.reagent, overflow, purity, ph);
-            }
-            if let Some(message) = ReactionsFired::from_report(to, &report) {
-                fired.write(message);
-            }
-            if moved == overflow {
-                continue;
-            }
-            crate::containers::note_loader(&mut commands, to, actor);
-            if let Some(prepared) = prepared.as_mut() {
-                prepared.transfer(
-                    from,
-                    to,
-                    &source.solution,
-                    &destination.solution,
-                    source_prepared,
-                    destination_prepared,
-                    destination_empty,
-                );
-            }
-            if let Ok(transform) = transforms.get(request.machine) {
-                emit_world_sfx(&mut sounds, Sfx::BufferTransfer, transform.translation);
-            }
-            continue;
-        }
         let Ok(mut buffer) = buffers.get_mut(request.machine) else {
             continue;
         };
-        let target = match request.slot {
-            MachineSlot::A => slotted_container(request.machine, &slotted),
-            MachineSlot::B => slotted_container_b(request.machine, &slotted_b),
-            MachineSlot::C => None,
-        };
-        let Some(target) = target else {
+        let Some(target) = slotted_container(request.machine, &slotted) else {
             continue;
         };
         let Ok(mut container) = containers.get_mut(target) else {
             continue;
         };
-
-        let buffer_empty = buffer.0.is_empty();
         let container_empty = container.solution.is_empty();
         let buffer_prepared = prepared
             .as_ref()
@@ -2451,125 +2112,105 @@ fn handle_buffer_transfer(
         let container_prepared = prepared
             .as_ref()
             .and_then(|p| p.get(target, &container.solution));
-        let moved_any = match request.direction {
-            BufferDirection::ToBuffer => {
-                // Pulling a single named reagent out of a mixture is the whole
-                // point of the Mixing Chamber: it is how a contaminated batch
-                // gets cleaned up before it goes in a pill.
-                let purity = container.solution.purity_of(request.reagent);
-                let ph = container.solution.reagent_ph(request.reagent);
-                let temperature = container.solution.temperature.0;
-                let before = buffer.0.total_volume().as_f32();
-                let moved = container.solution.remove(request.reagent, request.amount);
-                let overflow = buffer.0.add_profiled(request.reagent, moved, purity, ph);
-                if overflow.is_positive() {
-                    let _ = container
-                        .solution
-                        .add_profiled(request.reagent, overflow, purity, ph);
-                }
-                let accepted = (moved - overflow).as_f32();
-                if accepted > 0.0 {
-                    buffer.0.temperature = Kelvin(
-                        (buffer.0.temperature.0 * before + temperature * accepted)
-                            / (before + accepted),
-                    );
-                }
-                moved != overflow
+        let purity = buffer.0.purity_of(request.reagent);
+        let ph = buffer.0.reagent_ph(request.reagent);
+        let temperature = buffer.0.temperature.0;
+        let before = container.solution.total_volume().as_f32();
+        let moved = buffer.0.remove(request.reagent, request.amount);
+        let (overflow, report) = container.mutate(&db, |solution| {
+            let overflow = solution.add_profiled(request.reagent, moved, purity, ph);
+            let accepted = (moved - overflow).as_f32();
+            if accepted > 0.0 {
+                solution.temperature = Kelvin(
+                    (solution.temperature.0 * before + temperature * accepted)
+                        / (before + accepted),
+                );
             }
-            BufferDirection::ToContainer => {
-                let purity = buffer.0.purity_of(request.reagent);
-                let ph = buffer.0.reagent_ph(request.reagent);
-                let temperature = buffer.0.temperature.0;
-                let before = container.solution.total_volume().as_f32();
-                let moved = buffer.0.remove(request.reagent, request.amount);
-                let (overflow, report) = container.mutate(&db, |solution| {
-                    let overflow = solution.add_profiled(request.reagent, moved, purity, ph);
-                    let accepted = (moved - overflow).as_f32();
-                    if accepted > 0.0 {
-                        solution.temperature = Kelvin(
-                            (solution.temperature.0 * before + temperature * accepted)
-                                / (before + accepted),
-                        );
-                    }
-                    overflow
-                });
-                if overflow.is_positive() {
-                    let _ = buffer.0.add_profiled(request.reagent, overflow, purity, ph);
-                }
-                if let Some(message) = ReactionsFired::from_report(target, &report) {
-                    fired.write(message);
-                }
-                moved != overflow
-            }
-            BufferDirection::ToOtherBeaker => false,
-        };
-        if moved_any {
-            if request.direction == BufferDirection::ToContainer {
-                crate::containers::note_loader(&mut commands, target, actor);
-            }
-            if let Some(prepared) = prepared.as_mut() {
-                match request.direction {
-                    BufferDirection::ToBuffer => prepared.transfer(
-                        target,
-                        request.machine,
-                        &container.solution,
-                        &buffer.0,
-                        container_prepared,
-                        buffer_prepared,
-                        buffer_empty,
-                    ),
-                    BufferDirection::ToContainer => prepared.transfer(
-                        request.machine,
-                        target,
-                        &buffer.0,
-                        &container.solution,
-                        buffer_prepared,
-                        container_prepared,
-                        container_empty,
-                    ),
-                    BufferDirection::ToOtherBeaker => {}
-                }
-            }
-            if let Ok(transform) = transforms.get(request.machine) {
-                emit_world_sfx(&mut sounds, Sfx::BufferTransfer, transform.translation);
-            }
+            overflow
+        });
+        if overflow.is_positive() {
+            let _ = buffer.0.add_profiled(request.reagent, overflow, purity, ph);
+        }
+        if let Some(message) = ReactionsFired::from_report(target, &report) {
+            fired.write(message);
+        }
+        if moved == overflow {
+            continue;
+        }
+        crate::containers::note_loader(&mut commands, target, actor);
+        if let Some(prepared) = prepared.as_mut() {
+            prepared.transfer(
+                request.machine,
+                target,
+                &buffer.0,
+                &container.solution,
+                buffer_prepared,
+                container_prepared,
+                container_empty,
+            );
+        }
+        if let Ok(transform) = transforms.get(request.machine) {
+            emit_world_sfx(&mut sounds, Sfx::BufferTransfer, transform.translation);
         }
     }
 }
 
+/// How long a package takes to fill in the packager's glass bay.
+pub const FILL_SECONDS: f32 = 1.5;
+
+/// A package filling in the packager's glass bay. Replicated once, when it
+/// starts; every end advances `elapsed` itself
+/// ([`packaging::tick_fills`]), so the fill animates without re-sending the
+/// component every frame.
+#[derive(Component, Clone, Serialize, Deserialize)]
+pub struct Filling {
+    pub kind: ContainerKind,
+    pub elapsed: f32,
+    /// Who it goes to, and the label they typed. Authority only.
+    #[serde(skip)]
+    order: Option<(Entity, Option<String>)>,
+}
+
+/// Whether the packager can fill `kind` from `vessel` now.
+fn can_package(
+    db: &ChemDb,
+    kind: ContainerKind,
+    vessel: &Solution,
+    stock: &ContainerStock,
+) -> bool {
+    !vessel.is_empty()
+        && stock.count(kind) > 0
+        && (kind.charge_fuse().is_none()
+            || vessel
+                .iter()
+                .any(|(r, _)| db.reagents.get(r).explosive.is_some()))
+}
+
+/// Starts filling the chosen form in the glass bay; [`finish_fills`] hands
+/// it out. One fill at a time.
 #[allow(clippy::too_many_arguments)]
 fn handle_package(
-    mut prepared: Option<ResMut<crate::security_case::preparation::PreparedBatches>>,
     mut commands: Commands,
     db: Res<ChemDb>,
     mut requests: MessageReader<FromClient<PackageRequested>>,
-    mut machines: Query<(&mut Buffer, &Transform)>,
+    machines: Query<(&ContainerStock, &Buffer, &Transform, Has<Filling>)>,
     machine_states: Query<&Machine>,
     chemists: Query<(Entity, &Chemist)>,
-    active_hands: Query<&ActiveHand>,
-    bodies: Query<&crate::body::Body>,
-    bloodstreams: Query<&crate::body::Bloodstream>,
-    inventory: Query<&InventorySlot>,
-    fittings: Query<(&Solid, Option<&Facing>)>,
-    active: Query<(), With<AgitationRun>>,
+    (bodies, bloodstreams): (Query<&crate::body::Body>, Query<&crate::body::Bloodstream>),
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
     mut seen: Local<std::collections::HashMap<(ClientId, Entity), u64>>,
 ) {
-    let mut reserved = Vec::new();
     for request in requests.read() {
         let Some(player) = authorized_machine_actor(
             request.client_id,
             machine_states.get(request.machine).ok(),
-            &[MachineKind::MixingChamber],
+            &[MachineKind::Packager],
             &chemists,
             &bodies,
             &bloodstreams,
         ) else {
             continue;
         };
-        if active.contains(request.machine) {
-            continue;
-        }
         seen.retain(|(_, machine), _| machine_states.contains(*machine));
         let previous = seen
             .entry((request.client_id, request.machine))
@@ -2578,39 +2219,60 @@ fn handle_package(
             continue;
         }
         *previous = request.nonce;
-        let Ok((mut buffer, transform)) = machines.get_mut(request.machine) else {
+        if !packaging::FORMS.contains(&request.kind) {
+            continue;
+        }
+        let Ok((stock, vessel, transform, filling)) = machines.get(request.machine) else {
             continue;
         };
-        if !matches!(
-            request.kind,
-            ContainerKind::Bottle
-                | ContainerKind::Pill
-                | ContainerKind::Syringe
-                | ContainerKind::Patch
-                | ContainerKind::SprayBottle
-                | ContainerKind::SmokeProjector
-                | ContainerKind::ChemicalCharge5
-                | ContainerKind::ChemicalCharge10
-                | ContainerKind::ChemicalCharge20
-        ) {
+        if filling || !can_package(&db, request.kind, &vessel.0, stock) {
             continue;
         }
-        if buffer.0.is_empty()
-            || (request.kind.charge_fuse().is_some()
-                && !buffer
-                    .0
-                    .iter()
-                    .any(|(r, _)| db.reagents.get(r).explosive.is_some()))
-        {
+        commands.entity(request.machine).insert(Filling {
+            kind: request.kind,
+            elapsed: 0.0,
+            order: Some((player, request.label.clone())),
+        });
+        emit_world_sfx(&mut sounds, Sfx::BufferTransfer, transform.translation);
+    }
+}
+
+/// Hands out each package whose fill has run its time, poured from the
+/// vessel as it stands then.
+#[allow(clippy::too_many_arguments)]
+fn finish_fills(
+    mut prepared: Option<ResMut<crate::security_case::preparation::PreparedBatches>>,
+    mut commands: Commands,
+    db: Res<ChemDb>,
+    mut machines: Query<(
+        Entity,
+        &Filling,
+        &mut ContainerStock,
+        &mut Buffer,
+        &Transform,
+    )>,
+    active_hands: Query<&ActiveHand>,
+    inventory: Query<&InventorySlot>,
+    fittings: Query<(&Solid, Option<&Facing>)>,
+    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
+) {
+    let mut reserved = Vec::new();
+    for (machine, filling, mut stock, mut vessel, transform) in &mut machines {
+        if filling.elapsed < FILL_SECONDS {
             continue;
         }
-        let batch_prepared = prepared
-            .as_ref()
-            .and_then(|p| p.get(request.machine, &buffer.0));
-        let mut portion = buffer.0.split(request.kind.capacity());
-        let _ = portion.set_max_volume(request.kind.capacity());
-        let label = request
-            .label
+        commands.entity(machine).remove::<Filling>();
+        let kind = filling.kind;
+        let Some((player, label)) = filling.order.clone() else {
+            continue;
+        };
+        if !(can_package(&db, kind, &vessel.0, &stock) && stock.take(kind)) {
+            continue;
+        }
+        let batch_prepared = prepared.as_ref().and_then(|p| p.get(machine, &vessel.0));
+        let mut portion = vessel.0.split(kind.capacity());
+        let _ = portion.set_max_volume(kind.capacity());
+        let label = label
             .as_deref()
             .map(crate::labels::clean_label)
             .filter(|s| !s.is_empty())
@@ -2620,19 +2282,19 @@ fn handle_package(
             .ok()
             .map(|active| CarrySlot::Hand(active.0));
         let slot = free_carry_slot(player, preferred, &inventory, &reserved);
-        let drop_at = fittings.get(request.machine).map_or(
+        let drop_at = fittings.get(machine).map_or(
             transform.translation + Vec3::new(0.0, 0.95, 0.45),
-            |(solid, facing)| front_of(transform, solid, facing, request.kind.dimensions().1 * 0.5),
+            |(solid, facing)| front_of(transform, solid, facing, kind.dimensions().1 * 0.5),
         );
-        let package = spawn_container(&mut commands, request.kind, drop_at);
+        let package = spawn_container(&mut commands, kind, drop_at);
         if let Some(prepared) = prepared.as_mut() {
             prepared.set(package, batch_prepared.clone(), &portion);
-            prepared.set(request.machine, batch_prepared, &buffer.0);
+            prepared.set(machine, batch_prepared, &vessel.0);
         }
         let mut output = commands.entity(package);
         output.insert(Container {
-            kind: request.kind,
-            solution: portion.clone(),
+            kind,
+            solution: portion,
         });
         if let Some(label) = label {
             output.insert(crate::labels::Label(label));
@@ -2646,6 +2308,75 @@ fn handle_package(
         }
         place_output(&mut commands, package, player, slot, drop_at);
         emit_world_sfx(&mut sounds, Sfx::PackagePop, drop_at);
+    }
+}
+
+/// The glassware rack has no panel. Pressed with a beaker in hand, it takes
+/// the beaker, pours it away, and stands it on the next free spot for its
+/// size; a full rack refuses. Taking one back is an ordinary pickup.
+#[allow(clippy::too_many_arguments)]
+fn handle_rack(
+    mut commands: Commands,
+    mut requests: MessageReader<FromClient<InteractRequested>>,
+    racks: Query<(&Machine, &Transform)>,
+    chemists: Query<(Entity, &Chemist)>,
+    (bodies, bloodstreams): (Query<&crate::body::Body>, Query<&crate::body::Bloodstream>),
+    active: Query<&ActiveHand>,
+    inventory: Query<(Entity, &InventorySlot)>,
+    mut containers: Query<&mut Container>,
+    loose: Query<&Transform, (With<Container>, Without<InventorySlot>)>,
+    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
+) {
+    let mut placed: Vec<Vec3> = Vec::new();
+    for request in requests.read() {
+        let Ok((machine, rack)) = racks.get(request.target) else {
+            continue;
+        };
+        if machine.kind != MachineKind::GlasswareRack || machine.disabled_for > 0.0 {
+            continue;
+        }
+        let Some(player) = chemist_entity(&chemists, request.client_id) else {
+            continue;
+        };
+        if bodies.get(player).is_ok_and(|body| body.0.collapsed)
+            || bloodstreams
+                .get(player)
+                .is_ok_and(|blood| blood.0.incapacitated())
+        {
+            continue;
+        }
+        let Some(beaker) = active_hand_item(player, &active, &inventory) else {
+            continue;
+        };
+        let Ok(mut container) = containers.get_mut(beaker) else {
+            continue;
+        };
+        let taken = |at: Vec3| {
+            placed
+                .iter()
+                .copied()
+                .chain(loose.iter().map(|t| t.translation))
+                .any(|p| p.distance(at) < 0.03)
+        };
+        let Some((_, spot)) = packaging::rack_slots(rack)
+            .into_iter()
+            .find(|(kind, at)| *kind == container.kind && !taken(*at))
+        else {
+            continue;
+        };
+        container.solution.clear();
+        commands
+            .entity(beaker)
+            .remove::<(
+                HeldBy,
+                InventorySlot,
+                crate::labels::Label,
+                crate::knowledge::mastery::ManufacturingBatch,
+                crate::bench::BenchAgitation,
+            )>()
+            .insert(Transform::from_translation(spot).with_rotation(rack.rotation));
+        placed.push(spot);
+        emit_world_sfx(&mut sounds, Sfx::GlassClunk, spot);
     }
 }
 
@@ -2787,7 +2518,7 @@ fn handle_eject(
             Some(machine),
             &[
                 MachineKind::ChemMaster5000,
-                MachineKind::MixingChamber,
+                MachineKind::Packager,
                 MachineKind::Grinder,
                 MachineKind::Analyzer,
                 MachineKind::DeliveryWindow,
@@ -2868,7 +2599,7 @@ fn handle_load(
             Some(machine),
             &[
                 MachineKind::ChemMaster5000,
-                MachineKind::MixingChamber,
+                MachineKind::Packager,
                 MachineKind::Grinder,
                 MachineKind::Analyzer,
                 MachineKind::DeliveryWindow,
@@ -2941,6 +2672,68 @@ fn handle_load(
             Sfx::BeakerPlace,
             transform.translation + offset,
         );
+    }
+}
+
+/// Pours the beaker loaded in the packager into the packager's own vessel
+/// (its [`Buffer`]), or the vessel back into the beaker, as much as fits.
+#[allow(clippy::too_many_arguments)]
+fn handle_packager_pour(
+    mut commands: Commands,
+    mut requests: MessageReader<FromClient<PackagerPourRequested>>,
+    mut prepared: Option<ResMut<crate::security_case::preparation::PreparedBatches>>,
+    mut packagers: Query<(&Machine, &mut Buffer, &Transform), Without<Filling>>,
+    chemists: Query<(Entity, &Chemist)>,
+    (bodies, bloodstreams): (Query<&crate::body::Body>, Query<&crate::body::Bloodstream>),
+    slotted: Query<(Entity, &InSlot)>,
+    mut containers: Query<&mut Container>,
+    mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
+) {
+    for request in requests.read() {
+        let Ok((machine, mut vessel, transform)) = packagers.get_mut(request.machine) else {
+            continue;
+        };
+        let Some(player) = authorized_machine_actor(
+            request.client_id,
+            Some(machine),
+            &[MachineKind::Packager],
+            &chemists,
+            &bodies,
+            &bloodstreams,
+        ) else {
+            continue;
+        };
+        let Some(beaker) = slotted_container(request.machine, &slotted) else {
+            continue;
+        };
+        let Ok(mut glass) = containers.get_mut(beaker) else {
+            continue;
+        };
+        let (from, to, source, destination) = if request.into_vessel {
+            (beaker, request.machine, &mut glass.solution, &mut vessel.0)
+        } else {
+            (request.machine, beaker, &mut vessel.0, &mut glass.solution)
+        };
+        let source_before = prepared.as_ref().and_then(|p| p.get(from, source));
+        let destination_before = prepared.as_ref().and_then(|p| p.get(to, destination));
+        let was_empty = destination.is_empty();
+        let amount = source.total_volume();
+        if !source.transfer_to(destination, amount).is_positive() {
+            continue;
+        }
+        if let Some(prepared) = prepared.as_mut() {
+            prepared.transfer(
+                from,
+                to,
+                source,
+                destination,
+                source_before,
+                destination_before,
+                was_empty,
+            );
+        }
+        crate::containers::note_loader(&mut commands, to, player);
+        emit_world_sfx(&mut sounds, Sfx::BufferTransfer, transform.translation);
     }
 }
 
@@ -3029,7 +2822,7 @@ fn handle_empty(
     chemists: Query<(Entity, &Chemist)>,
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
-    active: Query<(), With<AgitationRun>>,
+    active: Query<(), Or<(With<AgitationRun>, With<Filling>)>>,
     slotted: Query<(Entity, &InSlot)>,
     slotted_b: Query<(Entity, &InSlotB)>,
     mut containers: Query<&mut Container>,
@@ -3041,7 +2834,7 @@ fn handle_empty(
             machines.get(request.machine).ok(),
             &[
                 MachineKind::ChemMaster5000,
-                MachineKind::MixingChamber,
+                MachineKind::Packager,
                 MachineKind::Grinder,
                 MachineKind::Analyzer,
                 MachineKind::ReactionChamber,
@@ -3057,12 +2850,11 @@ fn handle_empty(
         if active.contains(request.machine) {
             continue;
         }
-        // Slot C is the analyzer's reject chamber rather than a vessel.
-        if request.slot == MachineSlot::C {
-            if machines
-                .get(request.machine)
-                .is_ok_and(|m| m.kind == MachineKind::Analyzer)
-            {
+        // The packager's vessel, and slot C of the analyzer (its reject
+        // chamber), are the machine's own rather than a loaded beaker.
+        let kind = machines.get(request.machine).map(|m| m.kind).ok();
+        if kind == Some(MachineKind::Packager) || request.slot == MachineSlot::C {
+            if matches!(kind, Some(MachineKind::Packager | MachineKind::Analyzer)) {
                 if let Ok(mut chamber) = chambers.get_mut(request.machine) {
                     chamber.0.clear();
                 }
@@ -3209,6 +3001,14 @@ fn handle_purify(
         let Ok(mut chamber) = chambers.get_mut(request.machine) else {
             continue;
         };
+        let recovers = db
+            .reagents
+            .get(request.reagent)
+            .recovers_to
+            .as_deref()
+            .and_then(|key| db.reagents.id_of(key))
+            .is_some();
+        let kept = hplc::kept(&container.solution, request.reagent, recovers);
         let mut sample = container.solution.clone();
         let original_temperature = sample.temperature;
         let original_purity = sample.purity_of(request.reagent);
@@ -3231,7 +3031,7 @@ fn handle_purify(
         let (product, product_amount, recovered_inverse) = if let Some(recovered) =
             inverse.and_then(|key| db.reagents.id_of(key))
         {
-            let recovered_amount = Units::from_raw(removed.raw() * 3 / 5);
+            let recovered_amount = kept;
             let rejected_amount = removed - recovered_amount;
             let recovered_def = db.reagents.get(recovered);
             let _ = sample.add_profiled(
@@ -3248,7 +3048,7 @@ fn handle_purify(
             );
             (recovered, recovered_amount, true)
         } else {
-            let retained = Units::from_raw(removed.raw() * 9 / 10);
+            let retained = kept;
             let rejected = removed - retained;
             let refined_purity = (original_purity + (1.0 - original_purity) * 0.75).min(1.0);
             let _ = sample.add_profiled(request.reagent, retained, refined_purity, original_ph);
@@ -3462,13 +3262,13 @@ pub(crate) mod tests {
             .add_message::<EmitWorldSfx>()
             .add_message::<ReactionsFired>()
             .add_message::<FromClient<BufferTransferRequested>>()
-            .add_message::<FromClient<AgitateRequested>>()
             .add_message::<FromClient<InteractRequested>>()
             .add_message::<FromClient<LeaveMachineRequested>>()
             .add_message::<FromClient<GrindRequested>>()
             .add_message::<FromClient<SetTargetTemperature>>()
             .add_message::<FromClient<SetHeaterPower>>()
             .add_message::<FromClient<PackageRequested>>()
+            .add_message::<FromClient<PackagerPourRequested>>()
             .add_message::<FromClient<PurifyRequested>>()
             .add_message::<FromClient<EjectRequested>>()
             .add_message::<FromClient<LoadRequested>>()
@@ -3488,13 +3288,12 @@ pub(crate) mod tests {
                     handle_machine_interact,
                     handle_leave_machine,
                     handle_dispense,
-                    handle_agitate,
                     handle_combine_hands,
                     handle_buffer_transfer,
-                    handle_package,
+                    (handle_package, finish_fills, handle_rack).chain(),
                     handle_purify,
                     handle_grind,
-                    (handle_eject, handle_load).chain(),
+                    (handle_eject, handle_load, handle_packager_pour).chain(),
                     handle_take,
                     handle_empty,
                     handle_thermostat_controls,
@@ -3550,7 +3349,7 @@ pub(crate) mod tests {
         let machine = app
             .world_mut()
             .spawn(Machine {
-                kind: MachineKind::MixingChamber,
+                kind: MachineKind::Packager,
                 in_use_by: Some(player),
                 disabled_for: 2.0,
             })
@@ -3652,6 +3451,61 @@ pub(crate) mod tests {
             },
         });
         app.update();
+        run_fills(app);
+    }
+
+    /// Runs every packager fill out, as `tick_fills` would.
+    fn run_fills(app: &mut App) {
+        let mut fills = app.world_mut().query::<&mut Filling>();
+        for mut filling in fills.iter_mut(app.world_mut()) {
+            filling.elapsed = FILL_SECONDS;
+        }
+        app.update();
+    }
+
+    /// Plenty of every form, so a test about one rule is not about stock.
+    fn full_stock() -> ContainerStock {
+        ContainerStock(packaging::FORMS.iter().map(|kind| (*kind, 99)).collect())
+    }
+
+    /// A packager with `solution` in its vessel.
+    fn packager_with(app: &mut App, solution: Solution) -> Entity {
+        app.world_mut()
+            .spawn((full_stock(), Buffer(solution), Transform::default()))
+            .id()
+    }
+
+    /// A claimed packager with an empty vessel.
+    fn claimed_packager(app: &mut App) -> (ClientId, Entity) {
+        let (client, player) = chemist(app);
+        let mut machine_state = Machine::new(MachineKind::Packager);
+        machine_state.in_use_by = Some(player);
+        let machine = app
+            .world_mut()
+            .spawn((
+                machine_state,
+                full_stock(),
+                Buffer(Solution::new(ContainerKind::LargeBeaker.capacity())),
+                Transform::default(),
+            ))
+            .id();
+        (client, machine)
+    }
+
+    fn vessel_mut(app: &mut App, machine: Entity) -> Mut<'_, Buffer> {
+        app.world_mut().get_mut::<Buffer>(machine).unwrap()
+    }
+
+    /// Packaged output only: the loaded beaker is not a package.
+    fn packages(app: &mut App) -> Vec<Container> {
+        app.world_mut()
+            .query_filtered::<&Container, Without<InSlot>>()
+            .iter(app.world())
+            .map(|c| Container {
+                kind: c.kind,
+                solution: c.solution.clone(),
+            })
+            .collect()
     }
 
     /// An analyzer with the same reject chamber `lab::spawn_machine` gives it.
@@ -3678,34 +3532,25 @@ pub(crate) mod tests {
         let mut app = test_app();
         let water = reagent(&app, "water");
         let gunpowder = reagent(&app, "gunpowder");
-        let mut buffer = Solution::unbounded();
-        let _ = buffer.add_profiled(water, Units::whole(50), 0.42, 6.2);
-        let machine = app
-            .world_mut()
-            .spawn((Buffer(buffer), Transform::default()))
-            .id();
+        let mut liquid = Solution::unbounded();
+        let _ = liquid.add_profiled(water, Units::whole(50), 0.42, 6.2);
+        let machine = packager_with(&mut app, liquid);
 
         request_package(&mut app, machine, ContainerKind::ChemicalCharge5);
-        assert_eq!(
-            app.world_mut()
-                .query::<&Container>()
-                .iter(app.world())
-                .count(),
-            0,
+        assert!(
+            packages(&mut app).is_empty(),
             "ordinary liquid cannot be disguised as a charge"
         );
 
         let mut explosive = Solution::unbounded();
         let _ = explosive.add_profiled(gunpowder, Units::whole(50), 0.82, 7.4);
-        app.world_mut()
-            .entity_mut(machine)
-            .insert(Buffer(explosive));
+        vessel_mut(&mut app, machine).0 = explosive;
         request_package(&mut app, machine, ContainerKind::ChemicalCharge5);
 
-        let mut containers = app.world_mut().query::<&Container>();
-        let charge = containers
-            .single(app.world())
-            .expect("one charge should be packaged");
+        let packaged = packages(&mut app);
+        let [charge] = packaged.as_slice() else {
+            panic!("one charge should be packaged");
+        };
         assert_eq!(charge.kind, ContainerKind::ChemicalCharge5);
         assert_eq!(charge.solution.total_volume(), Units::whole(50));
         assert!((charge.solution.purity_of(gunpowder) - 0.82).abs() < 0.001);
@@ -3713,50 +3558,253 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mixing_chamber_rejects_retired_ph_paper() {
+    fn the_packager_rejects_retired_ph_paper() {
         let mut app = test_app();
-        let machine = app
-            .world_mut()
-            .spawn((Buffer(Solution::unbounded()), Transform::default()))
-            .id();
+        let water = reagent(&app, "water");
+        let mut liquid = Solution::unbounded();
+        let _ = liquid.add(water, Units::whole(10));
+        let machine = packager_with(&mut app, liquid);
         request_package(&mut app, machine, ContainerKind::PhPaper);
-        assert_eq!(
-            app.world_mut()
-                .query::<&Container>()
-                .iter(app.world())
-                .count(),
-            0
-        );
+        assert!(packages(&mut app).is_empty());
     }
 
     #[test]
     fn smoke_projector_packages_a_profiled_payload_and_forged_forms_are_rejected() {
         let mut app = test_app();
         let water = reagent(&app, "water");
-        let mut buffer = Solution::unbounded();
-        let _ = buffer.add_profiled(water, Units::whole(40), 0.73, 6.4);
-        let machine = app
-            .world_mut()
-            .spawn((Buffer(buffer), Transform::default()))
-            .id();
+        let mut liquid = Solution::unbounded();
+        let _ = liquid.add_profiled(water, Units::whole(40), 0.73, 6.4);
+        let machine = packager_with(&mut app, liquid);
 
         request_package(&mut app, machine, ContainerKind::PhPaperStrongBase);
-        assert_eq!(
-            app.world_mut()
-                .query::<&Container>()
-                .iter(app.world())
-                .count(),
-            0,
+        assert!(
+            packages(&mut app).is_empty(),
             "clients cannot mint already-used tools"
         );
 
         request_package(&mut app, machine, ContainerKind::SmokeProjector);
-        let mut containers = app.world_mut().query::<&Container>();
-        let projector = containers.single(app.world()).unwrap();
+        let packaged = packages(&mut app);
+        let [projector] = packaged.as_slice() else {
+            panic!("one projector should be packaged");
+        };
         assert_eq!(projector.kind, ContainerKind::SmokeProjector);
         assert_eq!(projector.solution.total_volume(), Units::whole(30));
         assert!((projector.solution.purity_of(water) - 0.73).abs() < 0.001);
         assert!((projector.solution.ph() - 6.4).abs() < 0.001);
+    }
+
+    #[test]
+    fn packaging_draws_on_stock_and_refuses_when_a_form_runs_out() {
+        let mut app = test_app();
+        let water = reagent(&app, "water");
+        let mut liquid = Solution::unbounded();
+        let _ = liquid.add(water, Units::whole(90));
+        let machine = packager_with(&mut app, liquid);
+        app.world_mut()
+            .entity_mut(machine)
+            .insert(ContainerStock(vec![(ContainerKind::Bottle, 1)]));
+
+        request_package(&mut app, machine, ContainerKind::Bottle);
+        request_package(&mut app, machine, ContainerKind::Bottle);
+        request_package(&mut app, machine, ContainerKind::Pill);
+
+        let packaged = packages(&mut app);
+        assert_eq!(packaged.len(), 1, "one bottle in stock, nothing else");
+        assert_eq!(packaged[0].kind, ContainerKind::Bottle);
+        assert_eq!(
+            app.world()
+                .get::<ContainerStock>(machine)
+                .unwrap()
+                .count(ContainerKind::Bottle),
+            0
+        );
+        assert_eq!(
+            app.world().get::<Buffer>(machine).unwrap().0.total_volume(),
+            Units::whole(60),
+            "a refused package leaves the beaker alone"
+        );
+    }
+
+    #[test]
+    fn a_package_fills_in_the_bay_before_it_is_handed_out() {
+        let mut app = test_app();
+        let water = reagent(&app, "water");
+        let mut liquid = Solution::unbounded();
+        let _ = liquid.add(water, Units::whole(90));
+        let machine = packager_with(&mut app, liquid);
+        for (nonce, kind) in [(1, ContainerKind::Bottle), (2, ContainerKind::Pill)] {
+            app.world_mut().write_message(FromClient {
+                client_id: ClientId::Server,
+                message: PackageRequested {
+                    machine,
+                    kind,
+                    label: None,
+                    nonce,
+                },
+            });
+            app.update();
+        }
+        assert!(packages(&mut app).is_empty(), "nothing pops out at once");
+        let filling = app.world().get::<Filling>(machine).expect("a fill runs");
+        assert_eq!(filling.kind, ContainerKind::Bottle, "one fill at a time");
+
+        app.world_mut().get_mut::<Filling>(machine).unwrap().elapsed = FILL_SECONDS;
+        app.update();
+        let packaged = packages(&mut app);
+        assert_eq!(packaged.len(), 1);
+        assert_eq!(packaged[0].kind, ContainerKind::Bottle);
+        assert!(app.world().get::<Filling>(machine).is_none());
+    }
+
+    #[test]
+    fn pressing_the_rack_with_a_beaker_stands_it_on_a_free_spot_emptied() {
+        let mut app = test_app();
+        let (client, player) = chemist(&mut app);
+        let rack_at = Transform::from_xyz(1.0, 0.95, -4.0);
+        let rack = app
+            .world_mut()
+            .spawn((Machine::new(MachineKind::GlasswareRack), rack_at))
+            .id();
+        let water = reagent(&app, "water");
+        let in_hand = |app: &mut App, kind| {
+            let mut vessel = Container::new(kind);
+            let _ = vessel.solution.add(water, Units::whole(10));
+            app.world_mut()
+                .spawn((
+                    vessel,
+                    Transform::default(),
+                    HeldBy(player),
+                    InventorySlot {
+                        owner: player,
+                        slot: CarrySlot::Hand(ActiveHand::default().0),
+                    },
+                ))
+                .id()
+        };
+        let press = |app: &mut App| {
+            app.world_mut().write_message(FromClient {
+                client_id: client,
+                message: InteractRequested { target: rack },
+            });
+            app.update();
+        };
+        let spots: Vec<_> = packaging::rack_slots(&rack_at)
+            .into_iter()
+            .filter(|(kind, _)| *kind == ContainerKind::Beaker)
+            .map(|(_, at)| at)
+            .collect();
+
+        let first = in_hand(&mut app, ContainerKind::Beaker);
+        press(&mut app);
+        let second = in_hand(&mut app, ContainerKind::Beaker);
+        press(&mut app);
+        for (beaker, spot) in [(first, spots[0]), (second, spots[1])] {
+            let world = app.world();
+            assert!(world.get::<InventorySlot>(beaker).is_none());
+            assert!(world.get::<Container>(beaker).unwrap().solution.is_empty());
+            let at = world.get::<Transform>(beaker).unwrap().translation;
+            assert!(at.distance(spot) < 0.001, "{at} should be on {spot}");
+        }
+        assert!(
+            app.world()
+                .get::<InteractionMode>(player)
+                .unwrap()
+                .is_roaming(),
+            "the rack opens no panel"
+        );
+
+        let bottle = in_hand(&mut app, ContainerKind::Bottle);
+        press(&mut app);
+        assert!(
+            app.world().get::<InventorySlot>(bottle).is_some(),
+            "a bottle has no spot on the rack"
+        );
+    }
+
+    #[test]
+    fn the_packager_holds_the_beaker_and_pours_between_it_and_its_vessel() {
+        let mut app = test_app();
+        let (client, player) = chemist(&mut app);
+        let mut state = Machine::new(MachineKind::Packager);
+        state.in_use_by = Some(player);
+        let machine = app
+            .world_mut()
+            .spawn((
+                state,
+                full_stock(),
+                Buffer(Solution::new(ContainerKind::LargeBeaker.capacity())),
+                ContainerSlot { offset: Vec3::ZERO },
+                Transform::default(),
+            ))
+            .id();
+        let water = reagent(&app, "water");
+        let hand = CarrySlot::Hand(ActiveHand::default().0);
+        let mut glass = Container::new(ContainerKind::Beaker);
+        let _ = glass.solution.add(water, Units::whole(30));
+        let glass = app
+            .world_mut()
+            .spawn((
+                glass,
+                HeldBy(player),
+                InventorySlot {
+                    owner: player,
+                    slot: hand,
+                },
+            ))
+            .id();
+        app.world_mut().write_message(FromClient {
+            client_id: client,
+            message: LoadRequested {
+                machine,
+                slot: MachineSlot::A,
+                from: hand,
+            },
+        });
+        app.update();
+        assert!(app.world().get::<InSlot>(glass).is_some());
+        let volumes = |app: &App| {
+            (
+                app.world()
+                    .get::<Container>(glass)
+                    .unwrap()
+                    .solution
+                    .volume_of(water),
+                app.world()
+                    .get::<Buffer>(machine)
+                    .unwrap()
+                    .0
+                    .volume_of(water),
+            )
+        };
+        assert_eq!(volumes(&app), (Units::whole(30), Units::ZERO));
+
+        for (into_vessel, expected) in [
+            (true, (Units::ZERO, Units::whole(30))),
+            (false, (Units::whole(30), Units::ZERO)),
+        ] {
+            app.world_mut().write_message(FromClient {
+                client_id: client,
+                message: PackagerPourRequested {
+                    machine,
+                    into_vessel,
+                },
+            });
+            app.update();
+            assert_eq!(volumes(&app), expected, "into vessel: {into_vessel}");
+        }
+    }
+
+    #[test]
+    fn a_bulk_container_holds_fifty_units_and_is_not_a_single_dose() {
+        let mut app = test_app();
+        let water = reagent(&app, "water");
+        let mut liquid = Solution::unbounded();
+        let _ = liquid.add(water, Units::whole(80));
+        let machine = packager_with(&mut app, liquid);
+        request_package(&mut app, machine, ContainerKind::BulkContainer);
+        let packaged = packages(&mut app);
+        assert_eq!(packaged[0].solution.total_volume(), Units::whole(50));
+        assert!(!ContainerKind::BulkContainer.is_single_dose());
     }
 
     #[test]
@@ -3781,13 +3829,15 @@ pub(crate) mod tests {
 
         request_purification(&mut app, machine, inverse);
 
+        // Half the sample is water, so the column keeps 60% x (1 - 0.5 x 0.5)
+        // of the 10u: 4.5u, not the 6u a clean sample would give.
         let refined = app.world().get::<Container>(source).unwrap();
-        assert_eq!(refined.solution.volume_of(medicine), Units::whole(6));
+        assert_eq!(refined.solution.volume_of(medicine), Units::from_raw(450));
         assert_eq!(refined.solution.volume_of(water), Units::ZERO);
         assert!((refined.solution.purity_of(medicine) - 0.70).abs() < 0.001);
 
         let reject = &app.world().get::<Buffer>(machine).unwrap().0;
-        assert_eq!(reject.volume_of(inverse), Units::whole(4));
+        assert_eq!(reject.volume_of(inverse), Units::from_raw(550));
         assert_eq!(reject.volume_of(water), Units::whole(10));
 
         let report = app
@@ -3797,8 +3847,8 @@ pub(crate) mod tests {
         assert_eq!(report.source, inverse);
         assert_eq!(report.product, medicine);
         assert_eq!(report.input_amount, Units::whole(10));
-        assert_eq!(report.product_amount, Units::whole(6));
-        assert_eq!(report.reject_amount, Units::whole(14));
+        assert_eq!(report.product_amount, Units::from_raw(450));
+        assert_eq!(report.reject_amount, Units::from_raw(1550));
         assert!(report.recovered_inverse);
         assert!((report.input_purity - 0.30).abs() < 0.001);
         assert!((report.product_purity - 0.70).abs() < 0.001);
@@ -3820,8 +3870,10 @@ pub(crate) mod tests {
             ))
             .id();
         request_purification(&mut app, machine, lube);
+        // A dirty swab loses more than the clean 10%, but the isolate is still
+        // well over the 1u a confident finding needs.
         let refined = app.world().get::<Container>(source).unwrap();
-        assert_eq!(refined.solution.total_volume(), Units::from_raw(360));
+        assert_eq!(refined.solution.total_volume(), Units::from_raw(252));
         assert_eq!(refined.solution.iter().count(), 1);
         assert!((refined.solution.purity_of(lube) - 0.95).abs() < 0.001);
         assert_eq!(
@@ -3840,7 +3892,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             app.world().get::<Buffer>(machine).unwrap().0.total_volume(),
-            Units::from_raw(640)
+            Units::from_raw(748)
         );
     }
 
@@ -3984,7 +4036,7 @@ pub(crate) mod tests {
             "another peer must not operate the claimed analyzer"
         );
 
-        app.world_mut().get_mut::<Machine>(machine).unwrap().kind = MachineKind::MixingChamber;
+        app.world_mut().get_mut::<Machine>(machine).unwrap().kind = MachineKind::Packager;
         app.world_mut().write_message(FromClient {
             client_id: owner_client,
             message: PurifyRequested {
@@ -4111,7 +4163,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_reject_chamber_pours_out_but_cannot_be_filled_by_hand() {
+    fn the_reject_chamber_pours_out_into_the_loaded_beaker() {
         let mut app = test_app();
         let water = reagent(&app, "water");
         let machine = spawn_hplc(&mut app);
@@ -4125,20 +4177,15 @@ pub(crate) mod tests {
             .world_mut()
             .spawn((Container::new(ContainerKind::Beaker), InSlot(machine)))
             .id();
-        for direction in [BufferDirection::ToBuffer, BufferDirection::ToContainer] {
-            app.world_mut().write_message(FromClient {
-                client_id: ClientId::Server,
-                message: BufferTransferRequested {
-                    machine,
-                    reagent: water,
-                    amount: Units::whole(5),
-                    direction,
-                    slot: MachineSlot::A,
-                },
-            });
-            app.update();
-        }
-        // Only the pour-out took effect: 5 left the chamber, none went back.
+        app.world_mut().write_message(FromClient {
+            client_id: ClientId::Server,
+            message: BufferTransferRequested {
+                machine,
+                reagent: water,
+                amount: Units::whole(5),
+            },
+        });
+        app.update();
         assert_eq!(
             app.world()
                 .get::<Container>(beaker)
@@ -4400,9 +4447,13 @@ pub(crate) mod tests {
         // cloud sixty times, and `knowledge::learn_from_experiments` grading
         // one experiment sixty times over.
         let mut app = test_app();
-        let (client, machine, _, _) =
-            staged_mixer(&mut app, &[("inaprovaline", 5)], &[("carbon", 5)]);
-        request_agitation(&mut app, client, machine, AgitateDirection::AToB);
+        let (client, _, _, _) = both_hands(
+            &mut app,
+            Hand::Right,
+            (ContainerKind::LargeBeaker, &[("inaprovaline", 5)]),
+            (ContainerKind::LargeBeaker, &[("carbon", 5)]),
+        );
+        combine(&mut app, client);
         let bicaridine = reaction_id(&app, "bicaridine");
 
         let reports = fired_over(&mut app, 8.0);
@@ -4420,9 +4471,13 @@ pub(crate) mod tests {
         // at the *end* of a slow run it flatters a beaker that started as a
         // pile of everything — the exact dump the check exists to refuse.
         let mut app = test_app();
-        let (client, machine, _, _) =
-            staged_mixer(&mut app, &[("inaprovaline", 5)], &[("carbon", 5)]);
-        request_agitation(&mut app, client, machine, AgitateDirection::AToB);
+        let (client, _, _, _) = both_hands(
+            &mut app,
+            Hand::Right,
+            (ContainerKind::LargeBeaker, &[("inaprovaline", 5)]),
+            (ContainerKind::LargeBeaker, &[("carbon", 5)]),
+        );
+        combine(&mut app, client);
         let bicaridine = reaction_id(&app, "bicaridine");
 
         let reports = fired_over(&mut app, 8.0);
@@ -4441,18 +4496,22 @@ pub(crate) mod tests {
         // What the panel's "Still reacting…" line reads, and the difference
         // between "not finished yet" and "this is all you are getting".
         let mut app = test_app();
-        let (client, machine, _, beaker) =
-            staged_mixer(&mut app, &[("inaprovaline", 5)], &[("carbon", 5)]);
-        request_agitation(&mut app, client, machine, AgitateDirection::AToB);
+        let (client, player, _, beaker) = both_hands(
+            &mut app,
+            Hand::Right,
+            (ContainerKind::LargeBeaker, &[("inaprovaline", 5)]),
+            (ContainerKind::LargeBeaker, &[("carbon", 5)]),
+        );
+        combine(&mut app, client);
 
         run_for(&mut app, 0.5);
         assert!(
-            app.world().get::<AgitationRun>(machine).is_some(),
+            app.world().get::<AgitationRun>(player).is_some(),
             "a five-second agitation should not finish in half a second"
         );
 
         run_for(&mut app, 8.0);
-        assert!(app.world().get::<AgitationRun>(machine).is_none());
+        assert!(app.world().get::<AgitationRun>(player).is_none());
         let container = app.world().get::<Container>(beaker).unwrap();
         let product = container
             .solution
@@ -4490,11 +4549,15 @@ pub(crate) mod tests {
         // Otherwise the next thing poured in inherits the last batch's reagent
         // count and its half-finished list of what fired.
         let mut app = test_app();
-        let (client, machine, _, beaker) =
-            staged_mixer(&mut app, &[("inaprovaline", 5)], &[("carbon", 5)]);
-        request_agitation(&mut app, client, machine, AgitateDirection::AToB);
+        let (client, player, _, beaker) = both_hands(
+            &mut app,
+            Hand::Right,
+            (ContainerKind::LargeBeaker, &[("inaprovaline", 5)]),
+            (ContainerKind::LargeBeaker, &[("carbon", 5)]),
+        );
+        combine(&mut app, client);
         run_for(&mut app, 0.5);
-        assert!(app.world().get::<AgitationRun>(machine).is_some());
+        assert!(app.world().get::<AgitationRun>(player).is_some());
 
         app.world_mut()
             .get_mut::<Container>(beaker)
@@ -4504,286 +4567,14 @@ pub(crate) mod tests {
         run_for(&mut app, 0.5);
 
         assert!(
-            app.world().get::<AgitationRun>(machine).is_none(),
+            app.world().get::<AgitationRun>(player).is_none(),
             "an interrupted run has to be closed out, not left attached"
         );
-    }
-
-    #[test]
-    fn buffer_transfer_isolates_a_single_reagent() {
-        let mut app = test_app();
-        let chemmaster = app
-            .world_mut()
-            .spawn((
-                DispenseAmount(Units::whole(20)),
-                Buffer(Solution::new(Units::whole(300))),
-            ))
-            .id();
-        let beaker = app
-            .world_mut()
-            .spawn((
-                Container::new(ContainerKind::LargeBeaker),
-                InSlot(chemmaster),
-            ))
-            .id();
-
-        for key in ["oxygen", "sugar"] {
-            let reagent = reagent(&app, key);
-            app.world_mut().write_message(FromClient {
-                client_id: ClientId::Server,
-                message: DispenseRequested {
-                    machine: chemmaster,
-                    reagent,
-                },
-            });
-            app.update();
-        }
-
-        let oxygen = reagent(&app, "oxygen");
-        let sugar = reagent(&app, "sugar");
-        app.world_mut().write_message(FromClient {
-            client_id: ClientId::Server,
-            message: BufferTransferRequested {
-                machine: chemmaster,
-                reagent: oxygen,
-                amount: Units::whole(20),
-                direction: BufferDirection::ToBuffer,
-                slot: MachineSlot::A,
-            },
-        });
-        app.update();
-
-        // Pulling one named reagent out of a mixture is how a contaminated
-        // batch gets cleaned up before it goes into a pill.
-        let buffer = app.world().get::<Buffer>(chemmaster).unwrap();
-        assert_eq!(buffer.0.volume_of(oxygen), Units::whole(20));
-        assert_eq!(buffer.0.volume_of(sugar), Units::ZERO);
-
-        let container = app.world().get::<Container>(beaker).unwrap();
-        assert_eq!(container.solution.volume_of(oxygen), Units::ZERO);
-        assert_eq!(container.solution.volume_of(sugar), Units::whole(20));
     }
 
     // -----------------------------------------------------------------------
     // The Mixing Chamber's second slot
     // -----------------------------------------------------------------------
-
-    #[test]
-    fn agitation_rejects_wrong_sides_and_a_missing_second_beaker() {
-        let mut app = test_app();
-        let (client, machine, beaker_a, beaker_b) =
-            staged_mixer(&mut app, &[("water", 5)], &[("carbon", 5)]);
-        request_agitation(&mut app, client, machine, AgitateDirection::AToB);
-        assert!(app.world().get::<AgitationRun>(machine).is_none());
-        assert_eq!(
-            app.world()
-                .get::<Container>(beaker_a)
-                .unwrap()
-                .solution
-                .total_volume(),
-            Units::whole(5),
-            "a rejected request must not drain its source"
-        );
-        assert_eq!(
-            app.world()
-                .get::<Container>(beaker_b)
-                .unwrap()
-                .solution
-                .total_volume(),
-            Units::whole(5)
-        );
-
-        let mut app = test_app();
-        let (client, machine, beaker_a, beaker_b) =
-            staged_mixer(&mut app, &[("inaprovaline", 5)], &[("carbon", 5)]);
-        app.world_mut().entity_mut(beaker_b).remove::<InSlotB>();
-        request_agitation(&mut app, client, machine, AgitateDirection::AToB);
-        assert!(app.world().get::<AgitationRun>(machine).is_none());
-        assert_eq!(
-            app.world()
-                .get::<Container>(beaker_a)
-                .unwrap()
-                .solution
-                .total_volume(),
-            Units::whole(5),
-            "one loaded beaker is not a staged mix"
-        );
-
-        let mut app = test_app();
-        let (client, machine, packaged_source, _) =
-            staged_mixer(&mut app, &[("inaprovaline", 5)], &[("carbon", 5)]);
-        app.world_mut()
-            .get_mut::<Container>(packaged_source)
-            .unwrap()
-            .kind = ContainerKind::Bottle;
-        request_agitation(&mut app, client, machine, AgitateDirection::AToB);
-        assert!(
-            app.world().get::<AgitationRun>(machine).is_none(),
-            "staged preparation requires laboratory beakers, not packaged doses"
-        );
-    }
-
-    #[test]
-    fn agitation_works_in_both_directions_and_finishes_on_its_recipe_clock() {
-        for direction in [AgitateDirection::AToB, AgitateDirection::BToA] {
-            let mut app = test_app();
-            let (client, machine, beaker_a, beaker_b) =
-                staged_mixer(&mut app, &[("inaprovaline", 5)], &[("carbon", 5)]);
-            let (source, destination) = match direction {
-                AgitateDirection::AToB => (beaker_a, beaker_b),
-                AgitateDirection::BToA => (beaker_b, beaker_a),
-                AgitateDirection::ToMixer => (beaker_a, machine),
-            };
-
-            request_agitation(&mut app, client, machine, direction);
-            let run = app
-                .world()
-                .get::<AgitationRun>(machine)
-                .expect("valid sides should start a run");
-            assert_eq!(run.destination, destination);
-            assert!((run.expected_secs - 5.0).abs() < 0.01);
-            assert!(
-                app.world()
-                    .get::<Container>(source)
-                    .unwrap()
-                    .solution
-                    .is_empty(),
-                "the complete source beaker is transferred"
-            );
-
-            run_for(&mut app, 4.0);
-            assert!(
-                app.world().get::<AgitationRun>(machine).is_some(),
-                "the visible run must remain active before its tuned duration"
-            );
-            run_for(&mut app, 1.2);
-            assert!(app.world().get::<AgitationRun>(machine).is_none());
-            let product = reagent(&app, "bicaridine");
-            assert_eq!(
-                app.world()
-                    .get::<Container>(destination)
-                    .unwrap()
-                    .solution
-                    .volume_of(product),
-                Units::whole(10)
-            );
-        }
-    }
-
-    #[test]
-    fn agitation_duration_is_frame_rate_independent_for_authored_order_batches() {
-        struct Batch<'a> {
-            label: &'a str,
-            product: &'a str,
-            side_a: Vec<(&'a str, Units)>,
-            side_b: Vec<(&'a str, Units)>,
-        }
-
-        let whole = Units::whole;
-        let batches = [
-            Batch {
-                label: "bicaridine minimum",
-                product: "bicaridine",
-                side_a: vec![("inaprovaline", whole(4))],
-                side_b: vec![("carbon", whole(4))],
-            },
-            Batch {
-                label: "bicaridine maximum",
-                product: "bicaridine",
-                side_a: vec![("inaprovaline", whole(7))],
-                side_b: vec![("carbon", whole(7))],
-            },
-            Batch {
-                label: "dermaline minimum",
-                product: "dermaline",
-                side_a: vec![("kelotane", whole(2))],
-                side_b: vec![("oxygen", whole(2)), ("phosphorus", whole(2))],
-            },
-            Batch {
-                label: "dermaline maximum",
-                product: "dermaline",
-                side_a: vec![("kelotane", whole(3))],
-                side_b: vec![("oxygen", whole(3)), ("phosphorus", whole(3))],
-            },
-            Batch {
-                label: "mannitol minimum",
-                product: "mannitol",
-                // 6.68 of each input yields 10.02u, the first hundredth-unit
-                // batch at or above the authored 10u order minimum.
-                side_a: vec![
-                    ("hydrogen", Units::from_raw(668)),
-                    ("water", Units::from_raw(668)),
-                ],
-                side_b: vec![("sugar", Units::from_raw(668))],
-            },
-            Batch {
-                label: "mannitol maximum",
-                product: "mannitol",
-                side_a: vec![("hydrogen", whole(10)), ("water", whole(10))],
-                side_b: vec![("sugar", whole(10))],
-            },
-        ];
-
-        for batch in batches {
-            let mut measured = Vec::new();
-            for hz in [30.0_f32, 60.0, 144.0] {
-                let mut app = test_app();
-                let (client, machine, _, destination) =
-                    staged_mixer_units(&mut app, &batch.side_a, &batch.side_b);
-                request_agitation(&mut app, client, machine, AgitateDirection::AToB);
-                let expected = app
-                    .world()
-                    .get::<AgitationRun>(machine)
-                    .expect("the authored sides should activate")
-                    .expected_secs;
-                assert!(
-                    (4.0..=8.0).contains(&expected),
-                    "{} has an authored clock outside 4–8s: {expected}",
-                    batch.label
-                );
-
-                let frame = 1.0 / hz;
-                let mut elapsed = 0.0;
-                while app.world().get::<AgitationRun>(machine).is_some() {
-                    app.world_mut()
-                        .resource_mut::<Time>()
-                        .advance_by(std::time::Duration::from_secs_f32(frame));
-                    app.update();
-                    elapsed += frame;
-                    assert!(elapsed < 8.2, "{} never finished at {hz}Hz", batch.label);
-                }
-                assert!(
-                    elapsed + 0.000_1 >= expected,
-                    "{} finished early at {hz}Hz: {elapsed:.4}s vs {expected:.4}s",
-                    batch.label
-                );
-                assert!(
-                    elapsed <= expected + CHEMISTRY_QUANTUM_SECS + frame,
-                    "{} finished late at {hz}Hz: {elapsed:.4}s vs {expected:.4}s",
-                    batch.label
-                );
-                assert!(
-                    app.world()
-                        .get::<Container>(destination)
-                        .unwrap()
-                        .solution
-                        .volume_of(reagent(&app, batch.product))
-                        .is_positive(),
-                    "{} did not produce its medicine at {hz}Hz",
-                    batch.label
-                );
-                measured.push(elapsed);
-            }
-
-            let fastest = measured.iter().copied().fold(f32::INFINITY, f32::min);
-            let slowest = measured.iter().copied().fold(0.0_f32, f32::max);
-            assert!(
-                slowest - fastest <= 1.0 / 30.0 + 0.002,
-                "{} drifted with frame rate: {measured:?}",
-                batch.label
-            );
-        }
-    }
 
     #[test]
     fn ambient_timed_reactions_use_the_same_frame_rate_independent_clock() {
@@ -4845,145 +4636,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn agitation_requires_room_for_the_entire_source() {
-        let mut app = test_app();
-        let (client, machine, beaker_a, beaker_b) =
-            staged_mixer(&mut app, &[("inaprovaline", 60)], &[("carbon", 50)]);
-        request_agitation(&mut app, client, machine, AgitateDirection::AToB);
-
-        assert!(app.world().get::<AgitationRun>(machine).is_none());
-        assert_eq!(
-            app.world()
-                .get::<Container>(beaker_a)
-                .unwrap()
-                .solution
-                .total_volume(),
-            Units::whole(60)
-        );
-        assert_eq!(
-            app.world()
-                .get::<Container>(beaker_b)
-                .unwrap()
-                .solution
-                .total_volume(),
-            Units::whole(50),
-            "an undersized destination must be left untouched"
-        );
-    }
-
-    #[test]
-    fn agitation_blends_the_two_prepared_temperatures() {
-        let mut app = test_app();
-        let (client, machine, beaker_a, beaker_b) =
-            staged_mixer(&mut app, &[("inaprovaline", 5)], &[("carbon", 5)]);
-        app.world_mut()
-            .get_mut::<Container>(beaker_a)
-            .unwrap()
-            .solution
-            .temperature = Kelvin(400.0);
-        app.world_mut()
-            .get_mut::<Container>(beaker_b)
-            .unwrap()
-            .solution
-            .temperature = Kelvin(300.0);
-
-        request_agitation(&mut app, client, machine, AgitateDirection::AToB);
-        assert_eq!(
-            app.world()
-                .get::<Container>(beaker_b)
-                .unwrap()
-                .solution
-                .temperature,
-            Kelvin(350.0),
-            "equal volumes should retain their volume-weighted temperature"
-        );
-    }
-
-    #[test]
-    fn an_active_agitation_locks_separation_ejection_and_emptying() {
-        let mut app = test_app();
-        let (client, machine, _, destination) =
-            staged_mixer(&mut app, &[("inaprovaline", 5)], &[("carbon", 5)]);
-        request_agitation(&mut app, client, machine, AgitateDirection::AToB);
-        let carbon = reagent(&app, "carbon");
-
-        app.world_mut().write_message(FromClient {
-            client_id: client,
-            message: BufferTransferRequested {
-                machine,
-                reagent: carbon,
-                amount: Units::whole(5),
-                direction: BufferDirection::ToBuffer,
-                slot: MachineSlot::B,
-            },
-        });
-        app.world_mut().write_message(FromClient {
-            client_id: client,
-            message: EmptyRequested {
-                machine,
-                slot: MachineSlot::B,
-            },
-        });
-        app.world_mut().write_message(FromClient {
-            client_id: client,
-            message: EjectRequested {
-                machine,
-                slot: MachineSlot::B,
-            },
-        });
-        app.update();
-
-        assert!(app.world().get::<InSlotB>(destination).is_some());
-        assert!(app
-            .world()
-            .get::<Container>(destination)
-            .unwrap()
-            .solution
-            .total_volume()
-            .is_positive());
-        assert!(app.world().get::<Buffer>(machine).unwrap().0.is_empty());
-    }
-
-    #[test]
-    fn two_mixing_chambers_can_agitate_concurrently() {
-        let mut app = test_app();
-        let (client_a, machine_a, _, destination_a) =
-            staged_mixer(&mut app, &[("inaprovaline", 5)], &[("carbon", 5)]);
-        let (client_b, machine_b, _, destination_b) =
-            staged_mixer(&mut app, &[("inaprovaline", 5)], &[("carbon", 5)]);
-
-        request_agitation(&mut app, client_a, machine_a, AgitateDirection::AToB);
-        request_agitation(&mut app, client_b, machine_b, AgitateDirection::AToB);
-        assert!(app.world().get::<AgitationRun>(machine_a).is_some());
-        assert!(app.world().get::<AgitationRun>(machine_b).is_some());
-
-        run_for(&mut app, 5.2);
-        let product = reagent(&app, "bicaridine");
-        for (machine, destination) in [(machine_a, destination_a), (machine_b, destination_b)] {
-            assert!(app.world().get::<AgitationRun>(machine).is_none());
-            assert_eq!(
-                app.world()
-                    .get::<Container>(destination)
-                    .unwrap()
-                    .solution
-                    .volume_of(product),
-                Units::whole(10)
-            );
-        }
-    }
-
-    #[test]
-    fn loading_two_beakers_fills_a_then_b_then_refuses() {
-        // The whole point of the second slot: two beakers can sit in the
-        // Mixing Chamber at once, without ejecting one to swap the other in.
+    fn a_second_beaker_opens_the_full_packager_instead_of_loading() {
         let mut app = test_app();
         let (client, chemist) = chemist(&mut app);
         let machine = app
             .world_mut()
             .spawn((
-                Machine::new(MachineKind::MixingChamber),
+                Machine::new(MachineKind::Packager),
                 ContainerSlot { offset: Vec3::ZERO },
-                ContainerSlotB { offset: Vec3::ZERO },
                 Transform::default(),
             ))
             .id();
@@ -4996,7 +4656,7 @@ pub(crate) mod tests {
         assert_eq!(
             app.world().get::<InSlot>(first).map(|slot| slot.0),
             Some(machine),
-            "the first beaker loads into slot A"
+            "the first beaker loads"
         );
         assert_eq!(
             *app.world().get::<InteractionMode>(chemist).unwrap(),
@@ -5009,112 +4669,16 @@ pub(crate) mod tests {
             .spawn((Container::new(ContainerKind::Beaker), HeldBy(chemist)))
             .id();
         press_e(&mut app, client, machine);
+        assert!(app.world().get::<InSlot>(second).is_none());
         assert_eq!(
-            app.world().get::<InSlotB>(second).map(|slot| slot.0),
-            Some(machine),
-            "the second beaker loads into slot B rather than being refused"
-        );
-
-        // A third beaker with both slots full just opens the panel, same as
-        // walking up to any other full machine.
-        let third = app
-            .world_mut()
-            .spawn((Container::new(ContainerKind::Beaker), HeldBy(chemist)))
-            .id();
-        press_e(&mut app, client, machine);
-        assert!(
-            app.world().get::<InSlot>(third).is_none()
-                && app.world().get::<InSlotB>(third).is_none(),
-            "a third beaker has nowhere to go"
-        );
-        assert_eq!(
-            app.world().get::<HeldBy>(third).map(|held| held.0),
+            app.world().get::<HeldBy>(second).map(|held| held.0),
             Some(chemist),
-            "so it stays in hand"
+            "the second beaker stays in hand"
         );
         assert_eq!(
             *app.world().get::<InteractionMode>(chemist).unwrap(),
             InteractionMode::UsingMachine(machine),
             "and the panel opens instead"
-        );
-    }
-
-    #[test]
-    fn buffer_transfer_can_target_the_second_slot() {
-        let mut app = test_app();
-        let sugar = reagent(&app, "sugar");
-        let machine = app
-            .world_mut()
-            .spawn(Buffer(Solution::new(Units::whole(300))))
-            .id();
-        let mut container = Container::new(ContainerKind::LargeBeaker);
-        let _ = container.solution.add(sugar, Units::whole(20));
-        let beaker_b = app.world_mut().spawn((container, InSlotB(machine))).id();
-
-        app.world_mut().write_message(FromClient {
-            client_id: ClientId::Server,
-            message: BufferTransferRequested {
-                machine,
-                reagent: sugar,
-                amount: Units::whole(20),
-                direction: BufferDirection::ToBuffer,
-                slot: MachineSlot::B,
-            },
-        });
-        app.update();
-
-        let buffer = app.world().get::<Buffer>(machine).unwrap();
-        assert_eq!(
-            buffer.0.volume_of(sugar),
-            Units::whole(20),
-            "slot B feeds the same shared buffer slot A does"
-        );
-        let container = app.world().get::<Container>(beaker_b).unwrap();
-        assert_eq!(container.solution.volume_of(sugar), Units::ZERO);
-    }
-
-    #[test]
-    fn ejecting_one_mixing_chamber_slot_leaves_the_other_alone() {
-        let mut app = test_app();
-        let (client, chemist) = chemist(&mut app);
-        let machine = app
-            .world_mut()
-            .spawn((
-                Machine::new(MachineKind::MixingChamber),
-                Transform::default(),
-            ))
-            .id();
-        let beaker_a = app
-            .world_mut()
-            .spawn((Container::new(ContainerKind::Beaker), InSlot(machine)))
-            .id();
-        let beaker_b = app
-            .world_mut()
-            .spawn((Container::new(ContainerKind::Beaker), InSlotB(machine)))
-            .id();
-
-        press_e(&mut app, client, machine);
-
-        app.world_mut().write_message(FromClient {
-            client_id: client,
-            message: EjectRequested {
-                machine,
-                slot: MachineSlot::B,
-            },
-        });
-        app.update();
-
-        assert!(
-            app.world().get::<InSlotB>(beaker_b).is_none(),
-            "slot B is freed"
-        );
-        assert_eq!(
-            app.world().get::<HeldBy>(beaker_b).map(|held| held.0),
-            Some(chemist)
-        );
-        assert!(
-            app.world().get::<InSlot>(beaker_a).is_some(),
-            "slot A's beaker is untouched by ejecting slot B"
         );
     }
 
@@ -5173,108 +4737,6 @@ pub(crate) mod tests {
             "the displaced vessel takes the cell the new one left"
         );
         assert!(app.world().get::<HeldBy>(loaded).is_none());
-    }
-
-    #[test]
-    fn a_reagent_moves_from_slot_a_to_slot_b_through_the_shared_buffer() {
-        // The mixing model the second slot exists for: pull a reagent out of
-        // one beaker and push it into the other, without ejecting either one.
-        let mut app = test_app();
-        let sugar = reagent(&app, "sugar");
-        let machine = app
-            .world_mut()
-            .spawn(Buffer(Solution::new(Units::whole(300))))
-            .id();
-        let mut source = Container::new(ContainerKind::LargeBeaker);
-        let _ = source.solution.add(sugar, Units::whole(30));
-        app.world_mut().spawn((source, InSlot(machine)));
-        app.world_mut()
-            .spawn((Container::new(ContainerKind::LargeBeaker), InSlotB(machine)));
-
-        app.world_mut().write_message(FromClient {
-            client_id: ClientId::Server,
-            message: BufferTransferRequested {
-                machine,
-                reagent: sugar,
-                amount: Units::whole(30),
-                direction: BufferDirection::ToBuffer,
-                slot: MachineSlot::A,
-            },
-        });
-        app.update();
-
-        app.world_mut().write_message(FromClient {
-            client_id: ClientId::Server,
-            message: BufferTransferRequested {
-                machine,
-                reagent: sugar,
-                amount: Units::whole(30),
-                direction: BufferDirection::ToContainer,
-                slot: MachineSlot::B,
-            },
-        });
-        app.update();
-
-        let buffer = app.world().get::<Buffer>(machine).unwrap();
-        assert_eq!(buffer.0.volume_of(sugar), Units::ZERO);
-
-        let mut query = app.world_mut().query::<(&Container, &InSlotB)>();
-        let (container_b, _) = query
-            .iter(app.world())
-            .find(|(_, slot)| slot.0 == machine)
-            .expect("slot B should still be loaded");
-        assert_eq!(
-            container_b.solution.volume_of(sugar),
-            Units::whole(30),
-            "it should have crossed from A to B without ever being ejected"
-        );
-    }
-
-    #[test]
-    fn a_reagent_pours_beaker_to_beaker_without_touching_the_chamber() {
-        let mut app = test_app();
-        let sugar = reagent(&app, "sugar");
-        let mut chamber = Solution::new(Units::whole(300));
-        let _ = chamber.add(sugar, Units::whole(7));
-        let machine = app.world_mut().spawn(Buffer(chamber)).id();
-        let a = app
-            .world_mut()
-            .spawn((Container::new(ContainerKind::Beaker), InSlot(machine)))
-            .id();
-        let mut source = Container::new(ContainerKind::Beaker);
-        let _ = source.solution.add(sugar, Units::whole(30));
-        let b = app.world_mut().spawn((source, InSlotB(machine))).id();
-
-        app.world_mut().write_message(FromClient {
-            client_id: ClientId::Server,
-            message: BufferTransferRequested {
-                machine,
-                reagent: sugar,
-                amount: Units::whole(10),
-                direction: BufferDirection::ToOtherBeaker,
-                slot: MachineSlot::B,
-            },
-        });
-        app.update();
-
-        let volume = |e| {
-            app.world()
-                .get::<Container>(e)
-                .unwrap()
-                .solution
-                .volume_of(sugar)
-        };
-        assert_eq!(volume(a), Units::whole(10));
-        assert_eq!(volume(b), Units::whole(20));
-        assert_eq!(
-            app.world()
-                .get::<Buffer>(machine)
-                .unwrap()
-                .0
-                .volume_of(sugar),
-            Units::whole(7),
-            "the chamber's own sugar must not ride along"
-        );
     }
 
     #[test]
@@ -6084,8 +5546,8 @@ pub(crate) mod tests {
         let machines: Vec<Entity> = [
             MachineKind::ChemMaster5000,
             MachineKind::ChemMaster5000,
-            MachineKind::MixingChamber,
-            MachineKind::MixingChamber,
+            MachineKind::Packager,
+            MachineKind::Packager,
         ]
         .into_iter()
         .map(|kind| {
@@ -6128,21 +5590,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn another_player_can_load_a_free_mixer_slot_without_stealing_the_panel() {
+    fn another_player_can_load_a_free_packager_slot_without_stealing_the_panel() {
         let mut app = test_app();
         let (owner_client, owner) = chemist(&mut app);
         let (loader_client, loader) = chemist(&mut app);
         let machine = app
             .world_mut()
             .spawn((
-                Machine::new(MachineKind::MixingChamber),
+                Machine::new(MachineKind::Packager),
                 ContainerSlot { offset: Vec3::ZERO },
-                ContainerSlotB { offset: Vec3::X },
                 Transform::default(),
             ))
             .id();
-        app.world_mut()
-            .spawn((Container::new(ContainerKind::Beaker), InSlot(machine)));
 
         press_e(&mut app, owner_client, machine);
         assert_eq!(
@@ -6150,14 +5609,14 @@ pub(crate) mod tests {
             Some(owner)
         );
 
-        let second_beaker = app
+        let beaker = app
             .world_mut()
             .spawn((Container::new(ContainerKind::Beaker), HeldBy(loader)))
             .id();
         press_e(&mut app, loader_client, machine);
 
         assert_eq!(
-            app.world().get::<InSlotB>(second_beaker).map(|slot| slot.0),
+            app.world().get::<InSlot>(beaker).map(|slot| slot.0),
             Some(machine),
             "the free physical slot remains collaborative while the panel is claimed"
         );
@@ -6390,74 +5849,6 @@ pub(crate) mod tests {
         app.world_mut().spawn(container).id()
     }
 
-    /// A claimed Mixing Chamber with independently prepared beakers in A and
-    /// B. Ingredients are inserted without calling the resolver so the helper
-    /// models the exact state immediately before the operator presses the
-    /// agitation control.
-    fn staged_mixer(
-        app: &mut App,
-        side_a: &[(&str, i32)],
-        side_b: &[(&str, i32)],
-    ) -> (ClientId, Entity, Entity, Entity) {
-        let side_a = side_a
-            .iter()
-            .map(|(key, amount)| (*key, Units::whole(*amount)))
-            .collect::<Vec<_>>();
-        let side_b = side_b
-            .iter()
-            .map(|(key, amount)| (*key, Units::whole(*amount)))
-            .collect::<Vec<_>>();
-        staged_mixer_units(app, &side_a, &side_b)
-    }
-
-    fn staged_mixer_units(
-        app: &mut App,
-        side_a: &[(&str, Units)],
-        side_b: &[(&str, Units)],
-    ) -> (ClientId, Entity, Entity, Entity) {
-        let (client, player) = chemist(app);
-        let mut machine_state = Machine::new(MachineKind::MixingChamber);
-        machine_state.in_use_by = Some(player);
-        let machine = app
-            .world_mut()
-            .spawn((
-                machine_state,
-                Buffer(Solution::new(Units::whole(300))),
-                Transform::default(),
-            ))
-            .id();
-
-        let make_beaker = |contents: &[(&str, Units)]| {
-            let mut container = Container::new(ContainerKind::LargeBeaker);
-            for (key, amount) in contents {
-                let id = reagent(app, key);
-                assert!(
-                    container.solution.add(id, *amount).is_zero(),
-                    "test beaker overflowed"
-                );
-            }
-            container
-        };
-        let a = make_beaker(side_a);
-        let b = make_beaker(side_b);
-        let beaker_a = app.world_mut().spawn((a, InSlot(machine))).id();
-        let beaker_b = app.world_mut().spawn((b, InSlotB(machine))).id();
-        (client, machine, beaker_a, beaker_b)
-    }
-
-    fn request_agitation(
-        app: &mut App,
-        client: ClientId,
-        machine: Entity,
-        direction: AgitateDirection,
-    ) {
-        app.world_mut().write_message(FromClient {
-            client_id: client,
-            message: AgitateRequested { machine, direction },
-        });
-        app.update();
-    }
-
     fn reaction_id(app: &App, key: &str) -> chem_sim::ReactionId {
         app.world()
             .resource::<ChemDb>()
@@ -6616,7 +6007,7 @@ pub(crate) mod tests {
         let (client, player) = chemist(&mut app);
         let mixer = app
             .world_mut()
-            .spawn(Machine::new(MachineKind::MixingChamber))
+            .spawn(Machine::new(MachineKind::Packager))
             .id();
         let tool = app
             .world_mut()
@@ -6826,7 +6217,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn package_and_agitation_requests_round_trip_on_the_actual_wire() {
+    fn package_requests_round_trip_on_the_actual_wire() {
         let mut world = World::new();
         let machine = world.spawn_empty().id();
         let remote_machine = world.spawn_empty().id();
@@ -6852,20 +6243,6 @@ pub(crate) mod tests {
             assert_eq!(decoded.machine, remote_machine);
             assert_eq!(decoded.label, label);
         }
-        for direction in [
-            AgitateDirection::AToB,
-            AgitateDirection::BToA,
-            AgitateDirection::ToMixer,
-        ] {
-            let request = AgitateRequested { machine, direction };
-            let bytes = postcard::to_allocvec(&request).unwrap();
-            let mut decoded: AgitateRequested = postcard::from_bytes(&bytes).unwrap();
-            assert_eq!(decoded.machine, machine);
-            assert_eq!(decoded.direction, direction);
-            decoded.map_entities(&mut (machine, remote_machine));
-            assert_eq!(decoded.machine, remote_machine);
-            assert_eq!(decoded.direction, direction);
-        }
     }
 
     #[test]
@@ -6876,14 +6253,11 @@ pub(crate) mod tests {
             ContainerKind::Syringe,
         ] {
             let mut app = test_app();
-            let (client, machine, _, _) = staged_mixer(&mut app, &[], &[]);
+            let (client, machine) = claimed_packager(&mut app);
             let water = reagent(&app, "water");
-            let _ = app
-                .world_mut()
-                .get_mut::<Buffer>(machine)
-                .unwrap()
+            let _ = vessel_mut(&mut app, machine)
                 .0
-                .add(water, Units::whole(300));
+                .add(water, Units::whole(100));
             app.world_mut().write_message(FromClient {
                 client_id: client,
                 message: PackageRequested {
@@ -6894,6 +6268,7 @@ pub(crate) mod tests {
                 },
             });
             app.update();
+            run_fills(&mut app);
             let item = app
                 .world_mut()
                 .query::<(Entity, &Container)>()
@@ -6922,7 +6297,7 @@ pub(crate) mod tests {
     #[test]
     fn packaging_into_full_hands_uses_the_backpack() {
         let mut app = test_app();
-        let (client, machine, _, _) = staged_mixer(&mut app, &[], &[]);
+        let (client, machine) = claimed_packager(&mut app);
         let player = app
             .world()
             .get::<Machine>(machine)
@@ -6945,12 +6320,7 @@ pub(crate) mod tests {
             })
             .collect();
         let water = reagent(&app, "water");
-        let _ = app
-            .world_mut()
-            .get_mut::<Buffer>(machine)
-            .unwrap()
-            .0
-            .add(water, Units::whole(30));
+        let _ = vessel_mut(&mut app, machine).0.add(water, Units::whole(30));
         app.world_mut().write_message(FromClient {
             client_id: client,
             message: PackageRequested {
@@ -6961,6 +6331,7 @@ pub(crate) mod tests {
             },
         });
         app.update();
+        run_fills(&mut app);
 
         let mut held: Vec<_> = app
             .world_mut()
@@ -7001,15 +6372,10 @@ pub(crate) mod tests {
     #[test]
     fn forged_package_requests_cannot_drain_stock_or_poison_the_owner_nonce() {
         let mut app = test_app();
-        let (owner, machine, _, _) = staged_mixer(&mut app, &[], &[]);
+        let (owner, machine) = claimed_packager(&mut app);
         let (stranger, _) = chemist(&mut app);
         let water = reagent(&app, "water");
-        let _ = app
-            .world_mut()
-            .get_mut::<Buffer>(machine)
-            .unwrap()
-            .0
-            .add(water, Units::whole(60));
+        let _ = vessel_mut(&mut app, machine).0.add(water, Units::whole(60));
         app.world_mut().write_message(FromClient {
             client_id: stranger,
             message: PackageRequested {
@@ -7029,6 +6395,7 @@ pub(crate) mod tests {
             },
         });
         app.update();
+        run_fills(&mut app);
         let products: Vec<_> = app
             .world_mut()
             .query::<(&Container, &crate::labels::Label)>()
@@ -7044,97 +6411,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mixer_destination_matches_both_beaker_routes_and_reports_once() {
-        let mut results = Vec::new();
-        for direction in [
-            AgitateDirection::AToB,
-            AgitateDirection::BToA,
-            AgitateDirection::ToMixer,
-        ] {
-            let mut app = test_app();
-            let (client, machine, a, b) =
-                staged_mixer(&mut app, &[("inaprovaline", 10)], &[("carbon", 10)]);
-            for (item, temperature) in [(a, 300.0), (b, 310.0)] {
-                app.world_mut()
-                    .get_mut::<Container>(item)
-                    .unwrap()
-                    .solution
-                    .temperature = Kelvin(temperature);
-            }
-            request_agitation(&mut app, client, machine, direction);
-            let duration = app
-                .world()
-                .get::<AgitationRun>(machine)
-                .unwrap()
-                .expected_secs;
-            if direction == AgitateDirection::ToMixer {
-                assert!(app.world().get::<Container>(a).unwrap().solution.is_empty());
-                assert!(app.world().get::<Container>(b).unwrap().solution.is_empty());
-                assert_eq!(
-                    app.world().get::<Buffer>(machine).unwrap().0.temperature,
-                    Kelvin(305.0)
-                );
-            }
-            let reports: Vec<_> = fired_over(&mut app, duration + 1.0)
-                .into_iter()
-                .filter(|r| !r.reactions.is_empty() || !r.effects.is_empty())
-                .collect();
-            assert_eq!(
-                reports.len(),
-                1,
-                "each destination publishes one aggregate report"
-            );
-            assert_eq!(reports[0].distinct_reagents, 2);
-            let result = match direction {
-                AgitateDirection::AToB => &app.world().get::<Container>(b).unwrap().solution,
-                AgitateDirection::BToA => &app.world().get::<Container>(a).unwrap().solution,
-                AgitateDirection::ToMixer => &app.world().get::<Buffer>(machine).unwrap().0,
-            };
-            results.push((
-                result.iter().collect::<Vec<_>>(),
-                result.average_purity(),
-                result.ph(),
-                result.temperature.0,
-            ));
-        }
-        assert_eq!(results[0].0, results[1].0);
-        assert_eq!(results[0].0, results[2].0);
-        for other in &results[1..] {
-            assert!((results[0].1 - other.1).abs() < 0.0001);
-            assert!((results[0].2 - other.2).abs() < 0.0001);
-            assert!((results[0].3 - other.3).abs() < 0.001);
-        }
-    }
-
-    #[test]
-    fn mixer_destination_refuses_occupied_or_undersized_chamber_without_moving_liquid() {
-        for occupied in [false, true] {
-            let mut app = test_app();
-            let (client, machine, a, b) =
-                staged_mixer(&mut app, &[("inaprovaline", 10)], &[("carbon", 10)]);
-            let water = reagent(&app, "water");
-            let mut chamber = Solution::new(Units::whole(if occupied { 300 } else { 5 }));
-            if occupied {
-                let _ = chamber.add(water, Units::whole(1));
-            }
-            app.world_mut().get_mut::<Buffer>(machine).unwrap().0 = chamber.clone();
-            let before_a = app.world().get::<Container>(a).unwrap().solution.clone();
-            let before_b = app.world().get::<Container>(b).unwrap().solution.clone();
-            request_agitation(&mut app, client, machine, AgitateDirection::ToMixer);
-            assert!(app.world().get::<AgitationRun>(machine).is_none());
-            assert_eq!(app.world().get::<Container>(a).unwrap().solution, before_a);
-            assert_eq!(app.world().get::<Container>(b).unwrap().solution, before_b);
-            assert_eq!(app.world().get::<Buffer>(machine).unwrap().0, chamber);
-        }
-    }
-
-    #[test]
     fn labeled_packages_use_inventory_then_drop_and_duplicate_requests_are_ignored() {
         // Empty, one hand gone, and every one of the six places full — the
         // last is what forces the package onto the floor.
         for occupied in [0, 1, 6] {
             let mut app = test_app();
-            let (client, machine, _, _) = staged_mixer(&mut app, &[], &[]);
+            let (client, machine) = claimed_packager(&mut app);
             let player = app
                 .world()
                 .get::<Machine>(machine)
@@ -7165,7 +6447,7 @@ pub(crate) mod tests {
             let mut stock = Solution::new(Units::whole(300));
             let _ = stock.add_profiled(water, Units::whole(24), 0.8, 6.5);
             let _ = stock.add_profiled(ethanol, Units::whole(6), 0.6, 7.5);
-            app.world_mut().get_mut::<Buffer>(machine).unwrap().0 = stock;
+            vessel_mut(&mut app, machine).0 = stock;
             let request = PackageRequested {
                 machine,
                 kind: ContainerKind::Pill,
@@ -7179,6 +6461,7 @@ pub(crate) mod tests {
                 });
             }
             app.update();
+            run_fills(&mut app);
             let packages: Vec<_> = app
                 .world_mut()
                 .query::<(Entity, &Container, &crate::labels::Label)>()
@@ -7223,13 +6506,13 @@ pub(crate) mod tests {
     #[test]
     fn packaging_defaults_include_every_chemical_and_reject_retired_paper() {
         let mut app = test_app();
-        let (client, machine, _, _) = staged_mixer(&mut app, &[], &[]);
+        let (client, machine) = claimed_packager(&mut app);
         let water = reagent(&app, "water");
         let ethanol = reagent(&app, "ethanol");
         {
-            let mut buffer = app.world_mut().get_mut::<Buffer>(machine).unwrap();
-            let _ = buffer.0.add(water, Units::whole(25));
-            let _ = buffer.0.add(ethanol, Units::whole(5));
+            let mut vessel = vessel_mut(&mut app, machine);
+            let _ = vessel.0.add(water, Units::whole(25));
+            let _ = vessel.0.add(ethanol, Units::whole(5));
         }
         for (nonce, kind) in [(1, ContainerKind::Bottle), (2, ContainerKind::PhPaper)] {
             app.world_mut().write_message(FromClient {
@@ -7243,6 +6526,7 @@ pub(crate) mod tests {
             });
             app.update();
         }
+        run_fills(&mut app);
         let items: Vec<_> = app
             .world_mut()
             .query::<(&Container, Option<&crate::labels::Label>)>()

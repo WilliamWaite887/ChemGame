@@ -2685,7 +2685,7 @@ mod tests {
         let machine = app
             .world_mut()
             .spawn(crate::machines::Machine::new(
-                crate::machines::MachineKind::MixingChamber,
+                crate::machines::MachineKind::Packager,
             ))
             .id();
         app.world_mut().entity_mut(player).insert((

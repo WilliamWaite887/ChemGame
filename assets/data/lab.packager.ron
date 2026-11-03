@@ -1,0 +1,10 @@
+// What a new lab's packager starts with: a few of the basic forms. Every other
+// form, and every restock, is bought with credits.
+(
+    starting_stock: [
+        (Bottle, 10),
+        (Syringe, 6),
+        (Pill, 10),
+        (BulkContainer, 4),
+    ],
+)

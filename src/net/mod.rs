@@ -918,7 +918,7 @@ fn register_replication(app: &mut App) {
         // and it decides what their own E and Q act on.
         .replicate::<ActiveHand>()
         .replicate::<InSlot>()
-        // The Mixing Chamber's second beaker slot. Same reasoning as `InSlot`
+        // A delivery window's second tray. Same reasoning as `InSlot`
         // itself: both chemists have to see which beaker is in which slot.
         .replicate::<InSlotB>()
         .replicate::<InSlotC>()
@@ -934,10 +934,10 @@ fn register_replication(app: &mut App) {
         .replicate::<crate::bench::BenchState>()
         .replicate::<crate::bench::BenchAgitation>()
         .replicate::<crate::bench::InBench>()
-        .replicate::<crate::bench::BenchModuleKit>()
-        .replicate::<crate::bench::MixerFeed>()
+        .replicate::<crate::machines::ContainerStock>()
+        .replicate::<crate::machines::Filling>()
         .replicate::<Buffer>()
-        // Carries the Mixing Chamber's otherwise non-derivable preparation
+        // Carries an in-hand pour's otherwise non-derivable preparation
         // provenance plus its visible batch clock.
         .replicate::<AgitationRun>()
         // Persists the analyzer's latest yield/purity accounting after the

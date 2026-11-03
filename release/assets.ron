@@ -94,6 +94,8 @@
     // above pack them, while this list makes a missing export fail the build.
     required_files: [
         "data/lab.bench.ron",
+        "data/lab.hplc.ron",
+        "data/lab.packager.ron",
         "3dassets/station_starter_kit/glb/decor_chem_clean_workbench.glb",
         "3dassets/station_starter_kit/glb/machine_medical_intake.glb",
         "3dassets/glb/npc_crew_human_masculine.glb",
@@ -168,7 +170,6 @@
         "3dassets/station_starter_kit/preview_expansion_cult.png",
         // These two are compiled into the executable with include_str! and do
         // not need a second copy in a depot pack.
-        "data/lab.textbook.ron",
         "3dassets/glb/first_char_test.glb",
         "3dassets/station_starter_kit/glb/department_cargo_starter.glb",
         "3dassets/station_starter_kit/glb/department_engineering_starter.glb",

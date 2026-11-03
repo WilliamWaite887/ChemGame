@@ -3,6 +3,7 @@
 use crate::reaction::{
     Reaction, ReactionActivation, ReactionEffect, ReactionId, ReactionProcess, ReactionSet,
 };
+use crate::reagent::ReagentId;
 use crate::solution::Solution;
 use crate::thermal::Overheat;
 use crate::units::{Kelvin, Units};
@@ -35,6 +36,9 @@ pub struct ResolveReport {
     /// Reactions that ran hot enough to lose yield. The chemist has already
     /// paid for these in reactants; the machine panel is how they find out.
     pub overheated: Vec<ReactionId>,
+    /// Reaction-units each catalyst from [`crate::ReactionEnvironment::catalysts`]
+    /// carried, so its owner can wear it.
+    pub catalysed: Vec<(ReagentId, Units)>,
     /// Distinct reagents present the instant this call started, before
     /// anything reacted. `chem_sim` has no opinion on what this is *for* —
     /// it is just a fact about the input — but it is what the game layer
@@ -200,9 +204,14 @@ pub fn resolve_in_environment(
             report.materials.push(event);
             continue;
         }
-        let Some((execution, reaction, scale)) =
-            best_reaction(solution, reactions, dt, &spent, activation)
-        else {
+        let Some((execution, reaction, scale)) = best_reaction(
+            solution,
+            reactions,
+            dt,
+            &spent,
+            activation,
+            &environment.catalysts,
+        ) else {
             if let Some(event) =
                 reactions
                     .materials
@@ -237,6 +246,22 @@ pub fn resolve_in_environment(
         if off_spec && waste.is_none() {
             product_purity *= 0.5;
         }
+        // A catalyst found only nearby caps what it makes at its own purity.
+        let catalysed: Vec<_> = reaction
+            .catalysts
+            .iter()
+            .filter(|&&(id, required)| !solution.contains_at_least(id, required))
+            .filter_map(|&(id, required)| {
+                environment
+                    .catalysts
+                    .iter()
+                    .find(|&&(near, amount, _)| near == id && amount >= required)
+            })
+            .map(|&(id, _, purity)| (id, purity))
+            .collect();
+        for &(_, purity) in &catalysed {
+            product_purity = product_purity.min(purity);
+        }
         let before_products: Vec<_> = reaction
             .products
             .iter()
@@ -253,6 +278,12 @@ pub fn resolve_in_environment(
         );
         if reaction.ph_shift != 0.0 {
             solution.shift_ph(reaction.ph_shift * scale.as_f32());
+        }
+        for (id, _) in catalysed {
+            match report.catalysed.iter_mut().find(|(used, _)| *used == id) {
+                Some((_, total)) => *total += scale,
+                None => report.catalysed.push((id, scale)),
+            }
         }
         let finished = reaction
             .stage
@@ -450,13 +481,14 @@ fn best_reaction<'a>(
     dt: f32,
     spent: &[(usize, Units)],
     activation: Option<&ReactionActivation>,
+    nearby: &[(ReagentId, Units, f32)],
 ) -> Option<(usize, &'a Reaction, Units)> {
     let mut best: Option<(usize, &Reaction, Units)> = None;
     for (execution, reaction) in reactions.physical_reactions().enumerate() {
         if !process_allows(reaction, activation) {
             continue;
         }
-        let Some(scale) = reaction.max_scale(solution) else {
+        let Some(scale) = reaction.max_scale_near(solution, nearby) else {
             continue;
         };
         // A higher-priority valid route owns this quantum even after spending its
@@ -466,7 +498,7 @@ fn best_reaction<'a>(
                 other.priority > reaction.priority
                     && other.competition_group.as_ref() == Some(group)
                     && process_allows(other, activation)
-                    && other.max_scale(solution).is_some()
+                    && other.max_scale_near(solution, nearby).is_some()
             })
         }) {
             continue;

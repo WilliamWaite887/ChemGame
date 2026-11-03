@@ -480,15 +480,13 @@ fn rebuilt_content_scroll_ignores_a_pane_marked_skip_restore() {
 fn panel_click_app() -> App {
     let mut app = App::new();
     app.init_resource::<BookView>()
-        .init_resource::<mixing::PackagingDraft>()
-        .init_resource::<mixing::AmountDraft>()
-        .init_resource::<mixing::TransferTargets>()
+        .init_resource::<packager::PackagingDraft>()
+        .init_resource::<packager::AmountDraft>()
         .init_resource::<HplcView>()
         .init_resource::<SocialView>()
         .init_resource::<ShopView>()
         .add_message::<DispenseRequested>()
         .add_message::<AdjustPhRequested>()
-        .add_message::<AgitateRequested>()
         .add_message::<EjectRequested>()
         .add_message::<LoadRequested>()
         .add_message::<TakeRequested>()
@@ -497,6 +495,7 @@ fn panel_click_app() -> App {
         .add_message::<EmptyRequested>()
         .add_message::<BufferTransferRequested>()
         .add_message::<PackageRequested>()
+        .add_message::<crate::machines::PackagerPourRequested>()
         .add_message::<AnalyzeRequested>()
         .add_message::<crate::analysis_reports::PrintReportRequested>()
         .add_message::<PurifyRequested>()
@@ -1869,7 +1868,7 @@ fn the_known_method_names_agitation_sides_station_and_time() {
     let preparation = preparation_line(&db, bicaridine);
     let conditions = condition_line(bicaridine);
 
-    assert!(preparation.contains("Mixing Chamber"));
+    assert!(preparation.contains("Synthesis bench"));
     assert!(preparation.contains("Inaprovaline"));
     assert!(preparation.contains("Carbon"));
     assert!(conditions.contains("4–8s"));

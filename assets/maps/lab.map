@@ -2664,9 +2664,9 @@
 // entity 13
 {
 "classname" "machine_spot"
-"origin" "202 88 0"
-"id" "mixer.a"
-"kind" "MixingChamber"
+"origin" "208 88 0"
+"id" "rack.main"
+"kind" "GlasswareRack"
 "angles" "0 0 0"
 }
 // entity 14
@@ -2680,10 +2680,10 @@
 // entity 15
 {
 "classname" "machine_spot"
-"origin" "202 -216 0"
-"id" "mixer.b"
-"kind" "MixingChamber"
-"angles" "0 0 0"
+"origin" "38 -420 0"
+"id" "packager.main"
+"kind" "Packager"
+"angles" "0 180 0"
 }
 // entity 16
 {
@@ -2936,23 +2936,15 @@
 {
 "classname" "func_walkable"
 "room" "Analysis"
-// The main floor and east return wrap around the sample bench. The narrow
-// strip between the bench and the south wall is intentionally not navigable.
+// The whole room: the packager (west wall) and the HPLC (east wall) stand
+// flush to their walls inside it, like the hall's wall machines.
 {
-( 73 -540 0 ) ( 73 -300 0 ) ( 73 -540 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( 73 -540 0 ) ( 73 -540 20 ) ( 220 -540 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( 73 -540 0 ) ( 220 -540 0 ) ( 73 -300 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( 73 -540 20 ) ( 73 -300 20 ) ( 220 -540 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( 73 -300 0 ) ( 220 -300 0 ) ( 73 -300 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 20 -540 0 ) ( 20 -300 0 ) ( 20 -540 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 20 -540 0 ) ( 20 -540 20 ) ( 220 -540 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( 20 -540 0 ) ( 220 -540 0 ) ( 20 -300 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 20 -540 20 ) ( 20 -300 20 ) ( 220 -540 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( 20 -300 0 ) ( 220 -300 0 ) ( 20 -300 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
 ( 220 -540 0 ) ( 220 -540 20 ) ( 220 -300 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
-}
-{
-( 20 -540 0 ) ( 20 -405 0 ) ( 20 -540 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( 20 -540 0 ) ( 20 -540 20 ) ( 104 -540 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( 20 -540 0 ) ( 104 -540 0 ) ( 20 -405 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( 20 -540 20 ) ( 20 -405 20 ) ( 104 -540 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( 20 -405 0 ) ( 104 -405 0 ) ( 20 -405 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( 104 -540 0 ) ( 104 -540 20 ) ( 104 -405 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
 }
 }
 // entity 27
@@ -6780,12 +6772,12 @@
 "kind" "chem.service_board"
 "angles" "0 180 0"
 }
-// Modular Chemistry work zones replace the three placeholder bench brushes
-// and the overlapping whole-department dressing.
+// The hall's two islands are the Synthesis benches.
 {
-"classname" "decoration_spot"
+"classname" "machine_spot"
 "origin" "88 140 0"
-"kind" "chem.sink_island"
+"kind" "SynthesisBench"
+"id" "bench.b"
 "angles" "0 0 0"
 }
 {
@@ -6793,12 +6785,6 @@
 "origin" "88 -80 0"
 "kind" "SynthesisBench"
 "id" "bench.main"
-"angles" "0 0 0"
-}
-{
-"classname" "decoration_spot"
-"origin" "56 -360 0"
-"kind" "chem.sample_bench"
 "angles" "0 0 0"
 }
 {

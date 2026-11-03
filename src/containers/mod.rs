@@ -106,7 +106,7 @@ pub enum ContainerKind {
     Bottle,
     Pill,
     /// Draws from a container and injects. The only route that delivers a whole
-    /// dose at once, which is what makes it worth the trip to the Mixing Chamber.
+    /// dose at once, which is what makes it worth the trip to the packager.
     Syringe,
     /// Sealed energetic payloads. Separate appended variants keep the fuse
     /// choice serializable without adding mutable configuration to every
@@ -143,18 +143,21 @@ pub enum ContainerKind {
     Mop,
     /// A precise chemical jet: surface delivery beyond cone-sprayer range.
     ChemicalJet,
+    /// A sealed 50u bulk supply container from the packager: measured out by
+    /// whoever receives it, so never graded as a single dose.
+    BulkContainer,
 }
 
 impl ContainerKind {
     /// Ordered wire schema. Container variants are append-only because serde's
     /// binary representation uses their discriminants in multiplayer.
-    pub const NETWORK_SCHEMA: &'static str = "Beaker|LargeBeaker|Bottle|Pill|Syringe|ChemicalCharge5|ChemicalCharge10|ChemicalCharge20|SprayBottle|Patch|PhPaper|PhPaperStrongAcid|PhPaperAcid|PhPaperNeutral|PhPaperBase|PhPaperStrongBase|SmokeProjector|SyringeGun|PressureSprayer|WaterGun|Mop|ChemicalJet";
+    pub const NETWORK_SCHEMA: &'static str = "Beaker|LargeBeaker|Bottle|Pill|Syringe|ChemicalCharge5|ChemicalCharge10|ChemicalCharge20|SprayBottle|Patch|PhPaper|PhPaperStrongAcid|PhPaperAcid|PhPaperNeutral|PhPaperBase|PhPaperStrongBase|SmokeProjector|SyringeGun|PressureSprayer|WaterGun|Mop|ChemicalJet|BulkContainer";
 
     /// Every variant, in no particular order. Unlike [`Self::NETWORK_SCHEMA`]
     /// this is not wire-sensitive — it only drives which label textures
     /// `load_container_assets` loads up front — so nothing stops it being
     /// reordered or extended freely.
-    pub const ALL: [ContainerKind; 22] = [
+    pub const ALL: [ContainerKind; 23] = [
         ContainerKind::Beaker,
         ContainerKind::LargeBeaker,
         ContainerKind::Bottle,
@@ -177,6 +180,7 @@ impl ContainerKind {
         ContainerKind::WaterGun,
         ContainerKind::Mop,
         ContainerKind::ChemicalJet,
+        ContainerKind::BulkContainer,
     ];
 
     pub fn capacity(self) -> Units {
@@ -184,6 +188,7 @@ impl ContainerKind {
             ContainerKind::Beaker => Units::whole(50),
             ContainerKind::LargeBeaker => Units::whole(100),
             ContainerKind::Bottle => Units::whole(30),
+            ContainerKind::BulkContainer => Units::whole(50),
             ContainerKind::Pill => Units::whole(20),
             // Isolates the balance question to reach alone — a Syringe Gun
             // draws and injects exactly like a Syringe otherwise.
@@ -215,6 +220,7 @@ impl ContainerKind {
             ContainerKind::Beaker => "Beaker",
             ContainerKind::LargeBeaker => "Large Beaker",
             ContainerKind::Bottle => "Bottle",
+            ContainerKind::BulkContainer => "Bulk Container",
             ContainerKind::Pill => "Pill",
             ContainerKind::Syringe => "Syringe",
             ContainerKind::ChemicalCharge5 => "Chemical Charge (5s)",
@@ -268,6 +274,8 @@ impl ContainerKind {
             // only loaded because every kind gets a material.
             ContainerKind::Mop => "textures/items/bottle.png",
             ContainerKind::ChemicalJet => "textures/items/pressure_sprayer.png",
+            // ponytail: shares the bottle's label art until it gets its own.
+            ContainerKind::BulkContainer => "textures/items/bottle.png",
         }
     }
 
@@ -277,6 +285,7 @@ impl ContainerKind {
             ContainerKind::Beaker => (0.055, 0.13),
             ContainerKind::LargeBeaker => (0.07, 0.17),
             ContainerKind::Bottle => (0.035, 0.10),
+            ContainerKind::BulkContainer => (0.06, 0.16),
             ContainerKind::Pill => (0.022, 0.012),
             ContainerKind::Syringe => (0.012, 0.09),
             ContainerKind::ChemicalCharge5
@@ -701,7 +710,7 @@ pub struct InSlot(#[entities] pub Entity);
 
 /// Sitting in this machine's *second* container slot.
 ///
-/// Only the [`crate::machines::MachineKind::MixingChamber`] has one — a
+/// Only delivery windows have one — a
 /// second, distinct component rather than an index on [`InSlot`], so every
 /// other machine and every existing single-slot call site stays exactly as
 /// it was: nothing about them changes shape to make room for a slot they
@@ -908,7 +917,7 @@ impl ContainerAssets {
 /// alpha-blended look; everything else was rendering as translucent blue
 /// glass regardless of what it actually was, which read as a rendering bug
 /// on a sealed chemical charge or a paper pH strip.
-fn is_glassware(kind: ContainerKind) -> bool {
+pub(crate) fn is_glassware(kind: ContainerKind) -> bool {
     matches!(
         kind,
         ContainerKind::Beaker
@@ -921,6 +930,28 @@ fn is_glassware(kind: ContainerKind) -> bool {
             | ContainerKind::WaterGun
             | ContainerKind::ChemicalJet
     )
+}
+
+/// A still, empty `kind` drawn the way [`dress_containers`] draws one, for
+/// display only: no container, nothing to pick up.
+pub(crate) fn spawn_display_model(
+    commands: &mut Commands,
+    assets: &ContainerAssets,
+    meshes: &mut Assets<Mesh>,
+    kind: ContainerKind,
+    parent: Entity,
+    transform: Transform,
+) {
+    let mut model = commands.spawn((transform, Visibility::Inherited, ChildOf(parent)));
+    if let Some(scene) = assets.scenes.get(&kind) {
+        model.insert(WorldAssetRoot(scene.clone()));
+    } else {
+        let (radius, height) = kind.dimensions();
+        model.insert((
+            Mesh3d(meshes.add(Cylinder::new(radius, height))),
+            MeshMaterial3d(assets.material(kind)),
+        ));
+    }
 }
 
 /// Puts a container in the world and returns its entity.
@@ -1038,7 +1069,7 @@ pub(crate) fn dress_containers(
         // future authored samples may arrive with a more useful replicated
         // label already, and presentation must not erase gameplay data just
         // because the local mesh was built a frame later.
-        if !crate::bench::fixed_reaction(bench) {
+        if !crate::bench::fixed_vessel(bench) {
             commands
                 .entity(entity)
                 .insert_if_new(Interactable::new(kind.label()));
@@ -1111,17 +1142,18 @@ fn spawn_starting_glassware(
     if restored.is_some_and(|restored| restored.loaded_from_disk()) {
         return;
     }
-    // The clear front edge of the sink island (TB 88, 140) is at world
-    // (-3.5, -2.2). Leave the synthesis bench at (2, -2.2) clear for apparatus.
-    for (kind, x) in [
-        (ContainerKind::Beaker, -4.55),
-        (ContainerKind::Beaker, -4.20),
-        (ContainerKind::LargeBeaker, -3.85),
-        (ContainerKind::LargeBeaker, -3.50),
-        (ContainerKind::LargeBeaker, -3.15),
-        (ContainerKind::Syringe, -2.82),
-        (ContainerKind::Mop, -2.50),
-    ] {
+    // Beakers start on the glassware rack's top spots for their size.
+    if let Some(rack) = crate::lab::fallback_machine_root("rack.main") {
+        let slots = crate::machines::packaging::rack_slots(&rack);
+        for (kind, n) in [(ContainerKind::Beaker, 2), (ContainerKind::LargeBeaker, 3)] {
+            for (_, at) in slots.iter().filter(|(k, _)| *k == kind).take(n) {
+                spawn_container(&mut commands, kind, *at);
+            }
+        }
+    }
+    // The rest sit on the front edge of `bench.b` (TB 88, 140; world -3.5,
+    // -2.2), clear of its sockets.
+    for (kind, x) in [(ContainerKind::Syringe, -2.82), (ContainerKind::Mop, -2.50)] {
         let height = kind.dimensions().1;
         spawn_container(
             &mut commands,
@@ -1156,7 +1188,6 @@ type Pickable<'w, 's> = Query<
         With<crate::combat::MeleeWeapon>,
         With<crate::spy::AssayCartridge>,
         With<crate::changeling::ContainmentCase>,
-        With<crate::bench::BenchModuleKit>,
     )>,
 >;
 
@@ -1195,7 +1226,7 @@ fn handle_pickup(
         }
         if !pickable
             .get(request.target)
-            .is_ok_and(|slot| !crate::bench::fixed_reaction(slot))
+            .is_ok_and(|slot| !crate::bench::fixed_vessel(slot))
             || held.contains(request.target)
             || inventory.contains(request.target)
         {

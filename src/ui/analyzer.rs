@@ -238,19 +238,14 @@ pub(super) fn analyzer_body(
     let selected = loaded
         .and_then(|container| selected_hplc_reagent(&container.solution, requested_selection));
     // A hint, not the gate: the server re-derives this exactly. Rejects are
-    // everything but the selected band plus the share of it that is lost.
+    // everything but the share of the selected band that is kept.
     let blocked = chamber
         .zip(loaded)
         .zip(selected)
         .is_some_and(|((chamber, loaded), selected)| {
-            let band = loaded.solution.volume_of(selected).as_f32();
-            let lost = if db.reagents.get(selected).recovers_to.is_some() {
-                0.4
-            } else {
-                0.1
-            };
-            let rejects = loaded.solution.total_volume().as_f32() - band + band * lost;
-            rejects > chamber.0.available_volume().as_f32()
+            let recovers = db.reagents.get(selected).recovers_to.is_some();
+            let kept = crate::machines::hplc::kept(&loaded.solution, selected, recovers);
+            loaded.solution.total_volume() - kept > chamber.0.available_volume()
         });
 
     panel
@@ -509,7 +504,7 @@ pub(super) fn analyzer_body(
                     if loaded.is_some() {
                         line.spawn(styled_button(
                             "To beaker",
-                            PanelAction::ToContainer(reagent, amount, MachineSlot::A),
+                            PanelAction::ToContainer(reagent, amount),
                             ButtonTone::Primary,
                         ));
                     }

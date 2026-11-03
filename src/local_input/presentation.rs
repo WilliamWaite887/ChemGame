@@ -32,11 +32,6 @@ pub(crate) fn binding_label(
         .unwrap_or_else(|| crate::settings::key_label(keyboard))
 }
 impl InstructionBindings {
-    pub fn expand(&self, text: &str) -> String {
-        self.0.iter().fold(text.to_owned(), |text, (token, label)| {
-            text.replace(token, label)
-        })
-    }
     fn controller(origins: &BTreeMap<Action, (String, String)>) -> Self {
         let label = |action| {
             origins
@@ -342,17 +337,18 @@ mod instruction_tests {
         );
         assert_eq!(binding_label("{interact}", KeyCode::KeyJ, None), "J");
         assert_eq!(
-            labels.expand("Use {interact}; {drop}; switch {switch}"),
-            "Use Right bumper; Left grip > Drop; switch LB"
+            binding_label("{drop}", KeyCode::KeyQ, Some(&labels)),
+            "Left grip > Drop"
         );
+        assert_eq!(binding_label("{switch}", KeyCode::Tab, Some(&labels)), "LB");
         origins.insert(Action::Drop, (String::new(), "Right grip".into()));
         assert_eq!(
-            InstructionBindings::controller(&origins).expand("{drop}"),
+            binding_label(
+                "{drop}",
+                KeyCode::KeyQ,
+                Some(&InstructionBindings::controller(&origins))
+            ),
             "Right grip"
-        );
-        assert_eq!(
-            InstructionBindings::default().expand("Use {interact}"),
-            "Use {interact}"
         );
     }
 }

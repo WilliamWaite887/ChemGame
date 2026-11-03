@@ -124,9 +124,9 @@ pub(super) fn carried_footer(
     occupied: [bool; 3],
 ) {
     let trays = match kind {
-        MachineKind::MixingChamber => 2,
         MachineKind::DeliveryWindow => 3,
         MachineKind::ChemMaster5000
+        | MachineKind::Packager
         | MachineKind::Grinder
         | MachineKind::Analyzer
         | MachineKind::ReactionChamber => 1,
@@ -134,7 +134,8 @@ pub(super) fn carried_footer(
         | MachineKind::Locker
         | MachineKind::MedicalSupplyIntake
         | MachineKind::Mailbox
-        | MachineKind::SynthesisBench => return,
+        | MachineKind::SynthesisBench
+        | MachineKind::GlasswareRack => return,
     };
     panel.spawn(accent_rule(machine_accent(kind)));
     // No heading or how-to line: the cells explain themselves on hover, and

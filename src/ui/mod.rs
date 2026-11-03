@@ -30,11 +30,11 @@ use crate::knowledge::{
 };
 use crate::machines::{
     slotted_container, slotted_container_b, slotted_container_c, stored_in, AdjustPhRequested,
-    AgitateDirection, AgitateRequested, AgitationRun, AnalyzeRequested, Buffer, BufferDirection,
-    BufferTransferRequested, DispenseAmount, DispenseRequested, EjectRequested, EmptyRequested,
-    GrindRequested, Hopper, HplcReport, LoadRequested, Machine, MachineKind, MachineSlot,
-    PackageRequested, PurifyRequested, SetHeaterPower, SetTargetTemperature, TakeRequested,
-    Thermostat, LOCKER_CAPACITY, TEMPERATURE_MAX, TEMPERATURE_MIN,
+    AnalyzeRequested, Buffer, BufferTransferRequested, DispenseAmount, DispenseRequested,
+    EjectRequested, EmptyRequested, GrindRequested, Hopper, HplcReport, LoadRequested, Machine,
+    MachineKind, MachineSlot, PackageRequested, PurifyRequested, SetHeaterPower,
+    SetTargetTemperature, TakeRequested, Thermostat, LOCKER_CAPACITY, TEMPERATURE_MAX,
+    TEMPERATURE_MIN,
 };
 use crate::orders::{Department, DevelopmentOrder, GlasswarePackId, Order, Shift, StationData};
 use crate::player::LocalPlayer;
@@ -61,7 +61,7 @@ pub(crate) mod design_preview;
 pub(crate) mod focus_card;
 pub(crate) mod icons;
 mod medical;
-pub(crate) mod mixing;
+pub(crate) mod packager;
 mod reference;
 
 #[cfg(debug_assertions)]
@@ -190,11 +190,6 @@ const BUTTON_DISABLED_BORDER: Color = Color::srgb(0.22, 0.24, 0.29);
 /// color family without the body text itself needing to turn red.
 pub(crate) const WARNING_BG: Color = Color::srgba(0.85, 0.35, 0.35, 0.12);
 pub(crate) const WARNING_BORDER: Color = Color::srgba(0.85, 0.35, 0.35, 0.5);
-/// The same shape as [`WARNING_BG`]/[`WARNING_BORDER`], tinted toward
-/// [`BOOK_ACCENT`]-family blue instead, for a "worth trying" callout rather
-/// than a caution.
-pub(crate) const TIP_BG: Color = Color::srgba(0.34, 0.66, 0.82, 0.12);
-pub(crate) const TIP_BORDER: Color = Color::srgba(0.34, 0.66, 0.82, 0.5);
 
 /// Each recipe heading's own hue, so a page, a card and a sidebar tab can be
 /// told apart by colour before anyone reads them. Saturated enough to carry an
@@ -227,7 +222,7 @@ fn category_color_muted(category: Option<Category>) -> Color {
 pub(crate) fn machine_accent(kind: MachineKind) -> Color {
     match kind {
         MachineKind::ChemMaster5000 => Color::srgb(0.30, 0.78, 0.86),
-        MachineKind::MixingChamber => Color::srgb(0.66, 0.52, 0.96),
+        MachineKind::Packager => Color::srgb(0.66, 0.52, 0.96),
         MachineKind::ReactionChamber => Color::srgb(0.98, 0.54, 0.28),
         MachineKind::Grinder => Color::srgb(0.88, 0.74, 0.36),
         MachineKind::Analyzer => Color::srgb(0.30, 0.86, 0.58),
@@ -237,6 +232,7 @@ pub(crate) fn machine_accent(kind: MachineKind) -> Color {
         MachineKind::MedicalSupplyIntake => Color::srgb(0.38, 0.80, 0.69),
         MachineKind::SynthesisBench => Color::srgb(0.3, 0.8, 0.8),
         MachineKind::Mailbox => Color::srgb(0.90, 0.58, 0.38),
+        MachineKind::GlasswareRack => Color::srgb(0.70, 0.86, 0.95),
     }
 }
 
@@ -302,11 +298,7 @@ pub(crate) fn accent_rule(accent: Color) -> impl Bundle {
 /// this file (that's a purely mechanical follow-up); used for new/changed
 /// call sites going forward, starting with the ones fixed alongside it.
 pub(crate) const FONT_SIZE_HEADING: f32 = 22.0;
-pub(crate) const FONT_SIZE_TITLE: f32 = 17.0;
-pub(crate) const FONT_SIZE_BODY: f32 = 16.0;
 pub(crate) const FONT_SIZE_LABEL: f32 = 14.0;
-pub(crate) const FONT_SIZE_CAPTION: f32 = 13.0;
-pub(crate) const FONT_SIZE_LABEL_SMALL: f32 = 12.0;
 
 pub struct UiPlugin;
 
@@ -360,7 +352,7 @@ impl Plugin for UiPlugin {
                 (
                     animate_beaker_previews,
                     update_beaker_tips,
-                    mixing::update_live_readouts,
+                    packager::update_live_readouts,
                     update_reward_bars,
                     focus_card::patch,
                 ),
@@ -400,12 +392,11 @@ impl Plugin for UiPlugin {
         .init_resource::<BookView>()
         .init_resource::<BookIconAssets>()
         .init_resource::<TooltipState>()
-        .init_resource::<mixing::PackagingDraft>()
-        .init_resource::<mixing::AmountDraft>()
-        .init_resource::<mixing::TransferTargets>()
+        .init_resource::<packager::PackagingDraft>()
+        .init_resource::<packager::AmountDraft>()
         .add_systems(
             Update,
-            mixing::type_label
+            packager::type_label
                 .before(crate::inspection::input)
                 .before(crate::interaction::panel_input)
                 .before(handle_panel_clicks)
@@ -485,22 +476,18 @@ pub(crate) enum PanelAction {
     /// locker holds many, unlike every slot in the lab, which holds one.
     Take(Entity),
     Empty(MachineSlot),
-    ToBuffer(ReagentId, Units, MachineSlot),
-    ToContainer(ReagentId, Units, MachineSlot),
-    /// Mixing Chamber only: from this beaker into the other one.
-    ToOtherBeaker(ReagentId, Units, MachineSlot),
-    Agitate(AgitateDirection),
+    /// Pour one reagent out of the analyzer's reject chamber.
+    ToContainer(ReagentId, Units),
     Package(ContainerKind),
     FinishPackage,
+    /// Pour the packager's beaker into its vessel (`true`), or back.
+    PackagerPour(bool),
     DonateMedicalMedicine,
     /// Hear a visitor's request through the delivery window being worked.
     HearRequest(Entity, u64),
     FocusPackageLabel,
-    /// Start typing a custom transfer amount - see [`mixing::AmountDraft`].
+    /// Start typing a custom transfer amount - see [`packager::AmountDraft`].
     FocusAmount,
-    /// Mixing Chamber: where this side's transfer buttons pour (`C` is the
-    /// chamber) - see [`mixing::TransferTargets`].
-    SetTransferTarget(MachineSlot, MachineSlot),
     PrintReport(u64),
     Analyze,
     /// Locally highlights a band in the analyzer. The actual separation is
@@ -1117,10 +1104,9 @@ struct PanelViews<'w, 's> {
     shop: Res<'w, ShopView>,
     hplc: Res<'w, HplcView>,
     icons: Res<'w, BookIconAssets>,
-    packaging: Res<'w, mixing::PackagingDraft>,
-    amount: Res<'w, mixing::AmountDraft>,
-    targets: Res<'w, mixing::TransferTargets>,
-    mixing_scroll: Query<'w, 's, (&'static mixing::ScrollArea, &'static ScrollPosition)>,
+    packaging: Res<'w, packager::PackagingDraft>,
+    amount: Res<'w, packager::AmountDraft>,
+    packager_scroll: Query<'w, 's, (&'static packager::ScrollArea, &'static ScrollPosition)>,
     reports: Query<'w, 's, &'static crate::analysis_reports::AnalyzerSnapshot>,
     panes: Query<'w, 's, &'static ScrollPosition, (With<ScrollPane>, Without<SkipScrollRestore>)>,
     children: Query<'w, 's, &'static Children>,
@@ -1206,7 +1192,7 @@ struct PanelSignature {
     /// visible readout. Buffering may change pH without changing any amount,
     /// so `contents` alone cannot invalidate the panel.
     quality: Option<(i16, i16)>,
-    /// The Mixing Chamber's second beaker. `None` for every other machine,
+    /// A delivery window's second tray. `None` for every other machine,
     /// which never has one.
     container_b: Option<Entity>,
     contents_b: Vec<(ReagentId, Units)>,
@@ -1231,12 +1217,10 @@ struct PanelSignature {
     reacting: bool,
     reacting_b: bool,
     reacting_c: bool,
-    /// Replicated Mixing Chamber run, rounded to tenths so its visible timer
-    /// updates smoothly without rebuilding the entire panel every frame.
-    agitation: Option<(Entity, MachineSlot, i32, i32)>,
-    packaging: mixing::PackagingDraft,
-    amount_draft: mixing::AmountDraft,
-    transfer_targets: mixing::TransferTargets,
+    /// The open packager's stock: a count changing redraws its form buttons.
+    stock: Option<crate::machines::ContainerStock>,
+    packaging: packager::PackagingDraft,
+    amount_draft: packager::AmountDraft,
     report: Option<u64>,
     buffer_metrics: Option<(i16, i16)>,
     security_text: String,
@@ -1384,10 +1368,9 @@ impl Default for PanelSignature {
             reacting: false,
             reacting_b: false,
             reacting_c: false,
-            agitation: None,
+            stock: None,
             packaging: default(),
             amount_draft: default(),
-            transfer_targets: default(),
             report: None,
             buffer_metrics: None,
             security_text: String::new(),
@@ -1646,7 +1629,7 @@ type MachineParts<'w, 's> = Query<
         Option<&'static Buffer>,
         Option<&'static Hopper>,
         Option<&'static Thermostat>,
-        Option<&'static AgitationRun>,
+        Option<&'static crate::machines::ContainerStock>,
         Option<&'static HplcReport>,
     ),
 >;
@@ -2349,9 +2332,8 @@ fn sync_panel(
     let signature = PanelSignature {
         packaging: views.packaging.clone(),
         amount_draft: views.amount.clone(),
-        transfer_targets: views.targets.clone(),
         // No temperature: drift rebuilt the whole panel every few frames and
-        // threw away the scroll. `mixing::update_live_readouts` patches it.
+        // threw away the scroll. `packager::update_live_readouts` patches it.
         buffer_metrics: machine_parts
             .and_then(|(_, _, b, ..)| b)
             .map(|b| panel_quality(&b.0)),
@@ -2399,16 +2381,9 @@ fn sync_panel(
         reacting,
         reacting_b,
         reacting_c,
-        agitation: machine_parts
-            .and_then(|(_, _, _, _, _, run, _)| run)
-            .map(|run| {
-                (
-                    run.destination,
-                    run.direction.destination(),
-                    (run.elapsed_secs * 10.0).floor() as i32,
-                    (run.expected_secs * 10.0).round() as i32,
-                )
-            }),
+        stock: machine_parts
+            .and_then(|(_, _, _, _, _, stock, _)| stock)
+            .cloned(),
         amount: machine_parts
             .and_then(|(_, amount, _, _, _, _, _)| amount)
             .map(|a| a.0),
@@ -2566,7 +2541,7 @@ fn sync_panel(
     if open_machine.is_none() {
         return;
     }
-    let Some((machine, amount, buffer, hopper, thermostat, agitation, hplc_report)) = machine_parts
+    let Some((machine, amount, buffer, hopper, thermostat, stock, hplc_report)) = machine_parts
     else {
         return;
     };
@@ -2574,13 +2549,16 @@ fn sync_panel(
     if machine.kind == MachineKind::SynthesisBench {
         return;
     }
-    // Only the machines that actually run a recipe. A grinder, an analyzer, a
-    // locker, a delivery window and the standing board have nothing to read a
-    // formula against.
+    // Only the machines that actually run a recipe. The packager, grinder,
+    // analyzer, locker, delivery window and standing board have nothing to
+    // read a formula against.
     let rail = matches!(
         machine.kind,
-        MachineKind::ChemMaster5000 | MachineKind::MixingChamber | MachineKind::ReactionChamber
+        MachineKind::ChemMaster5000 | MachineKind::ReactionChamber
     );
+    // The packager docks just above the hotbar at its own height, leaving the
+    // machine itself in view above it.
+    let docked = machine.kind == MachineKind::Packager;
 
     commands
         .spawn((
@@ -2591,7 +2569,14 @@ fn sync_panel(
                 width: percent(100),
                 height: percent(100),
                 justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
+                align_items: if docked {
+                    AlignItems::FlexEnd
+                } else {
+                    AlignItems::Center
+                },
+                // Clears the hotbar: 18 off the floor plus an 84 slot,
+                // padding and border.
+                padding: UiRect::bottom(px(if docked { 124 } else { 0 })),
                 ..default()
             },
             GlobalZIndex(30),
@@ -2615,7 +2600,8 @@ fn sync_panel(
                     // Fixed, not content-sized: a panel that grew and shrank
                     // with its text re-centred on every change, so every
                     // button in it jumped. The body scrolls instead.
-                    height: percent(90),
+                    height: if docked { Val::Auto } else { percent(90) },
+                    max_height: percent(100),
                     align_items: AlignItems::Stretch,
                     column_gap: px(12),
                     ..default()
@@ -2632,7 +2618,7 @@ fn sync_panel(
                                         machine.kind,
                                         MachineKind::ChemMaster5000
                                             | MachineKind::StandingBoard
-                                            | MachineKind::MixingChamber
+                                            | MachineKind::Packager
                                     ) {
                                         1040
                                     } else {
@@ -2732,27 +2718,20 @@ fn sync_panel(
                                                 &views.amount,
                                             );
                                         }
-                                        MachineKind::MixingChamber => {
-                                            mixing::body(
+                                        MachineKind::Packager => {
+                                            packager::body(
                                                 body,
                                                 &db,
-                                                open_machine.unwrap(),
-                                                buffer,
                                                 loaded_entity,
                                                 loaded,
-                                                loaded_entity_b,
-                                                loaded_b,
-                                                agitation,
+                                                buffer.map(|b| &b.0),
+                                                stock,
                                                 &views.packaging,
-                                                &views.amount,
-                                                &views.targets,
-                                                std::array::from_fn(|index| {
-                                                    views
-                                                        .mixing_scroll
-                                                        .iter()
-                                                        .find(|(area, _)| area.0 == index)
-                                                        .map_or(0.0, |(_, position)| position.y)
-                                                }),
+                                                views
+                                                    .packager_scroll
+                                                    .iter()
+                                                    .find(|(area, _)| area.0 == 0)
+                                                    .map_or(0.0, |(_, position)| position.y),
                                             );
                                         }
                                         MachineKind::Analyzer => {
@@ -2881,7 +2860,9 @@ fn sync_panel(
                                                 );
                                             locker_body(body, &stored, &store_key);
                                         }
-                                        MachineKind::SynthesisBench => {}
+                                        // Neither opens this panel.
+                                        MachineKind::SynthesisBench
+                                        | MachineKind::GlasswareRack => {}
                                         MachineKind::Mailbox => {
                                             mailbox_body(body, &stored, &deliveries);
                                         }
@@ -3698,7 +3679,6 @@ pub(crate) fn button_feedback(mut buttons: ChangedButtons) {
 struct PanelMessages<'w> {
     dispense: MessageWriter<'w, DispenseRequested>,
     adjust_ph: MessageWriter<'w, AdjustPhRequested>,
-    agitate: MessageWriter<'w, AgitateRequested>,
     eject: MessageWriter<'w, EjectRequested>,
     load: MessageWriter<'w, LoadRequested>,
     take: MessageWriter<'w, TakeRequested>,
@@ -3706,6 +3686,7 @@ struct PanelMessages<'w> {
     hear: MessageWriter<'w, crate::order_intake::OpenOrderConversation>,
     transfer: MessageWriter<'w, BufferTransferRequested>,
     package: MessageWriter<'w, PackageRequested>,
+    packager_pour: MessageWriter<'w, crate::machines::PackagerPourRequested>,
     print: MessageWriter<'w, crate::analysis_reports::PrintReportRequested>,
     analyze: MessageWriter<'w, AnalyzeRequested>,
     purify: MessageWriter<'w, PurifyRequested>,
@@ -3749,9 +3730,8 @@ fn handle_panel_clicks(
     mut book: ResMut<BookView>,
     mut hplc_view: ResMut<HplcView>,
     directories: (ResMut<SocialView>, ResMut<ShopView>),
-    mut packaging: ResMut<mixing::PackagingDraft>,
-    mut amount_draft: ResMut<mixing::AmountDraft>,
-    mut targets: ResMut<mixing::TransferTargets>,
+    mut packaging: ResMut<packager::PackagingDraft>,
+    mut amount_draft: ResMut<packager::AmountDraft>,
     activation: crate::menu::ControlActivation,
 ) {
     let (mut social_view, mut shop_view) = directories;
@@ -4036,47 +4016,26 @@ fn handle_panel_clicks(
             }
             // Sent by `tick_hold_buttons` once the hold completes, not on press.
             PanelAction::Empty(_) => {}
-            PanelAction::ToBuffer(reagent, amount, slot) => {
+            PanelAction::ToContainer(reagent, amount) => {
                 out.transfer.write(BufferTransferRequested {
                     machine,
                     reagent: *reagent,
                     amount: *amount,
-                    direction: BufferDirection::ToBuffer,
-                    slot: *slot,
-                });
-            }
-            PanelAction::ToContainer(reagent, amount, slot) => {
-                out.transfer.write(BufferTransferRequested {
-                    machine,
-                    reagent: *reagent,
-                    amount: *amount,
-                    direction: BufferDirection::ToContainer,
-                    slot: *slot,
-                });
-            }
-            PanelAction::ToOtherBeaker(reagent, amount, slot) => {
-                out.transfer.write(BufferTransferRequested {
-                    machine,
-                    reagent: *reagent,
-                    amount: *amount,
-                    direction: BufferDirection::ToOtherBeaker,
-                    slot: *slot,
-                });
-            }
-            PanelAction::Agitate(direction) => {
-                out.agitate.write(AgitateRequested {
-                    machine,
-                    direction: *direction,
                 });
             }
             PanelAction::Package(kind) => {
                 packaging.kind = *kind;
                 packaging.editing = false;
             }
+            PanelAction::PackagerPour(into_vessel) => {
+                out.packager_pour.write(crate::machines::PackagerPourRequested {
+                    machine,
+                    into_vessel: *into_vessel,
+                });
+            }
             PanelAction::FocusPackageLabel => {
                 packaging.editing = true;
             }
-            PanelAction::SetTransferTarget(from, to) => targets.set(*from, *to),
             PanelAction::FocusAmount => {
                 amount_draft.cursor = amount_draft.text.len();
                 amount_draft.editing = true;
@@ -4195,7 +4154,7 @@ fn draw_bench_shop(
         let price = kind.price(shift, station, None).unwrap_or(0);
         panel.spawn(styled_button(
             if owned {
-                format!("{} · owned", module.label())
+                format!("{} · fitted", module.label())
             } else if available {
                 format!("{} · {price} cr", module.label())
             } else {

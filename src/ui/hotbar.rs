@@ -94,9 +94,10 @@ impl ItemIcon {
         };
         Self::Glyph(match container.kind {
             // A bottle borrows the beaker's silhouette; it is the same idea.
-            ContainerKind::Beaker | ContainerKind::LargeBeaker | ContainerKind::Bottle => {
-                return Self::Glass
-            }
+            ContainerKind::Beaker
+            | ContainerKind::LargeBeaker
+            | ContainerKind::Bottle
+            | ContainerKind::BulkContainer => return Self::Glass,
             ContainerKind::Syringe | ContainerKind::SyringeGun => BookIcon::Inject,
             ContainerKind::Pill => BookIcon::Ingest,
             ContainerKind::Patch => BookIcon::Patch,
@@ -227,6 +228,7 @@ pub(super) fn hotbar_container_name(kind: ContainerKind) -> &'static str {
         | ContainerKind::PhPaperStrongBase => "pH Paper",
         ContainerKind::SmokeProjector => "Smoke Proj.",
         ContainerKind::LargeBeaker => "Lg. Beaker",
+        ContainerKind::BulkContainer => "Bulk",
         ContainerKind::PressureSprayer => "Press. Spr.",
         ContainerKind::ChemicalJet => "Chem. Jet",
         ContainerKind::SprayBottle => "Spray Btl.",

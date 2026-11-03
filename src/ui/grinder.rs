@@ -17,7 +17,7 @@ pub(super) fn grinder_body(
         .spawn(label("Hopper", 13.0, TEXT_DIM))
         .insert(TooltipSource::new(
             "Raw extraction",
-            "Grinder output contains impurities. Purify it in the Mixing Chamber.",
+            "Grinder output contains impurities. The HPLC separates them.",
         ));
     panel
         .spawn((section(), BackgroundColor(SECTION_BG)))

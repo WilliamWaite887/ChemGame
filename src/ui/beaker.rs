@@ -23,7 +23,7 @@ pub(super) const BEAKER_HAZARD_HZ: f32 = 2.2;
 /// like `DamageBar`/`TempSliderFill`. Mirrors `LiquidVisual { container }`
 /// (`src/containers/mod.rs`), the 3D-mesh version of this same fill. Unlike
 /// the always-alone `TempSlider`, more than one beaker preview can be alive
-/// at once - the Mixing Chamber's beakers A and B.
+/// at once - a delivery window's trays.
 #[derive(Component, Clone, Copy)]
 pub(super) struct BeakerOf(pub(super) Entity);
 
@@ -316,7 +316,7 @@ pub(super) fn animate_beaker_previews(
     db: Res<ChemDb>,
     containers: Query<&Container>,
     buffers: Query<&Buffer>,
-    agitations: Query<&AgitationRun>,
+    agitations: Query<&crate::machines::AgitationRun>,
     mut fill_masks: Query<
         (&BeakerOf, &BeakerFillMask, &mut Node),
         (

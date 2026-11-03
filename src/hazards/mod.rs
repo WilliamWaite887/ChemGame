@@ -828,7 +828,7 @@ fn spawn_hazards(
                         &solutions.solids,
                     );
                 }
-                if !crate::bench::fixed_reaction(solutions.bench_slots.get(report.container).ok()) {
+                if !crate::bench::fixed_vessel(solutions.bench_slots.get(report.container).ok()) {
                     if let Ok(mut entity) = commands.get_entity(report.container) {
                         entity.despawn();
                     }
@@ -1611,7 +1611,7 @@ mod tests {
             .world_mut()
             .spawn((
                 Machine {
-                    kind: crate::machines::MachineKind::MixingChamber,
+                    kind: crate::machines::MachineKind::Packager,
                     in_use_by: Some(operator),
                     disabled_for: 0.0,
                 },
@@ -1879,7 +1879,7 @@ mod tests {
         let reagent = app.world().resource::<ChemDb>().reagent("radium");
         let mut mixture = Solution::unbounded();
         let _ = mixture.add(reagent, Units::whole(40));
-        let mut station = Machine::new(crate::machines::MachineKind::MixingChamber);
+        let mut station = Machine::new(crate::machines::MachineKind::Packager);
         station.in_use_by = Some(player);
         let machine = app
             .world_mut()
@@ -1922,7 +1922,7 @@ mod tests {
         let machine = app
             .world_mut()
             .spawn((
-                Machine::new(crate::machines::MachineKind::MixingChamber),
+                Machine::new(crate::machines::MachineKind::Packager),
                 crate::machines::Buffer(mixture),
                 Transform::default(),
             ))
@@ -2242,7 +2242,7 @@ mod tests {
             .world_mut()
             .spawn((
                 Machine {
-                    kind: crate::machines::MachineKind::MixingChamber,
+                    kind: crate::machines::MachineKind::Packager,
                     in_use_by: None,
                     disabled_for: 0.0,
                 },
@@ -2279,7 +2279,7 @@ mod tests {
             .world_mut()
             .spawn((
                 Machine {
-                    kind: crate::machines::MachineKind::MixingChamber,
+                    kind: crate::machines::MachineKind::Packager,
                     in_use_by: Some(owner),
                     disabled_for: 0.0,
                 },
@@ -2334,7 +2334,7 @@ mod tests {
         let machine = app
             .world_mut()
             .spawn((
-                Machine::new(crate::machines::MachineKind::MixingChamber),
+                Machine::new(crate::machines::MachineKind::Packager),
                 Transform::from_xyz(1.5, 0.0, 0.0),
             ))
             .id();

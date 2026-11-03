@@ -261,7 +261,7 @@ pub(super) fn rail(
                 ingredients(detail, db, "OUTPUT", &reaction.products);
                 let presentation = RecipePresentation::new(reaction, None);
                 let workstation = match reaction.process {
-                    chem_sim::ReactionProcess::Agitated { .. } => "Mixing Chamber",
+                    chem_sim::ReactionProcess::Agitated { .. } | chem_sim::ReactionProcess::Staged => "Synthesis bench",
                     _ if reaction.min_temp.is_some() || reaction.max_temp.is_some() => "Reaction Chamber",
                     _ => "On contact",
                 };

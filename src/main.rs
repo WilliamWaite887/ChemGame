@@ -80,7 +80,6 @@ mod speech;
 mod spray;
 mod spy;
 mod stagecraft;
-mod textbook;
 mod threat;
 mod ui;
 pub mod utility_ai;
@@ -332,7 +331,6 @@ fn main() {
             // Unwinds a session on the way out, so quitting to the menu
             // and opening another save does not inherit this one's career.
             session::SessionPlugin,
-            textbook::TextbookPlugin,
             // Reads `Settings::master_volume` and every other module's
             // state/messages; nothing reads it back. Goes last for that
             // reason, not because build order matters — every plugin

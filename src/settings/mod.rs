@@ -225,8 +225,6 @@ pub enum PauseScreen {
     Root,
     Settings,
     Controls,
-    Textbook,
-    TextbookArticle,
     /// The arc has resolved. Raised by `crate::ending`, which owns everything
     /// about what the screen says; this module only owns the fact that it is a
     /// screen, and therefore gets the freed cursor, the stopped input and the
@@ -242,10 +240,7 @@ pub enum PauseScreen {
 /// under it to step back to).
 pub(crate) fn escape_steps_pause_screen_back_to(screen: PauseScreen) -> Option<PauseScreen> {
     match screen {
-        PauseScreen::Settings | PauseScreen::Controls | PauseScreen::Textbook => {
-            Some(PauseScreen::Root)
-        }
-        PauseScreen::TextbookArticle => Some(PauseScreen::Textbook),
+        PauseScreen::Settings | PauseScreen::Controls => Some(PauseScreen::Root),
         PauseScreen::Root | PauseScreen::Ending => None,
     }
 }
@@ -255,7 +250,6 @@ pub enum PauseAction {
     Resume,
     OpenSettings,
     OpenControls,
-    OpenTextbook,
     Back,
     /// Leaves the lab for the main menu. `crate::session` unwinds the world
     /// and `crate::net::close_session_transport` hangs up the socket.
@@ -318,7 +312,6 @@ fn sync_pause_overlay(
     let co_op = !owns_the_clock(mode.as_deref());
     match *screen {
         PauseScreen::Root => draw_root(&mut commands, co_op),
-        PauseScreen::Textbook | PauseScreen::TextbookArticle => {}
         PauseScreen::Settings => draw_settings(&mut commands, &settings),
         PauseScreen::Controls => draw_controls(&mut commands, &settings, &rebinding),
         PauseScreen::Ending => match ending.showing() {
@@ -348,11 +341,6 @@ fn draw_root(commands: &mut Commands, co_op: bool) {
         subtitle,
         |panel| {
             panel.spawn(choice("Resume", "Back to the bench.", PauseAction::Resume));
-            panel.spawn(choice(
-                "Lab Textbook",
-                "Short explanations and help with experiments.",
-                PauseAction::OpenTextbook,
-            ));
             panel.spawn(choice(
                 "Settings",
                 "Look sensitivity, field of view, volume.",
@@ -915,7 +903,6 @@ fn handle_pause_clicks(
     mut settings: ResMut<Settings>,
     mut app_state: ResMut<NextState<AppState>>,
     mut quit: MessageWriter<AppExit>,
-    mut textbook: ResMut<crate::textbook::TextbookView>,
 ) {
     for (interaction, action) in &buttons {
         if *interaction != Interaction::Pressed {
@@ -928,7 +915,6 @@ fn handle_pause_clicks(
             }
             PauseAction::OpenSettings => *screen = PauseScreen::Settings,
             PauseAction::OpenControls => *screen = PauseScreen::Controls,
-            PauseAction::OpenTextbook => crate::textbook::open(&mut textbook, &mut screen),
             PauseAction::Back => *screen = PauseScreen::Root,
             PauseAction::QuitToMenu => {
                 // `OnExit(AppState::Playing)` owns the teardown — see

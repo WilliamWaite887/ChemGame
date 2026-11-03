@@ -17,7 +17,7 @@ pub struct Mastery {
     pub downstream: BTreeMap<String, u8>,
     pub practice: BTreeMap<String, u32>,
     pub heated_batches: u32,
-    /// Owned includes purchased kits in transit or storage, preventing duplicate charges.
+    /// Fitted to every bench (`bench::fit_purchased_modules`); each sells once.
     pub purchased_modules: BTreeSet<usize>,
 }
 impl Mastery {

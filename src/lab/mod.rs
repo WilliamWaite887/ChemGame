@@ -22,7 +22,7 @@ use bevy::gltf::GltfAssetLabel;
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use chem_sim::{Solution, Units};
+use chem_sim::Solution;
 
 use crate::containers::{Container, InSlot, InSlotB, InSlotC};
 use crate::interaction::Interactable;
@@ -495,9 +495,8 @@ pub const LOBBY: usize = 4;
 /// the core loop and every other room hangs off it; the lobby has the only
 /// external door, so crew and couriers never set foot on the working floor.
 pub const ROOMS: [Room; 5] = [
-    // The mixing hall. ChemMaster 5000 and Mixing Chamber stay in here
-    // together: they are the two halves of every single order, and a wall
-    // between them would tax the common case instead of the interesting one.
+    // The mixing hall: both ChemMasters and both Synthesis benches, the two
+    // halves of every reaction, with no wall to carry a beaker through.
     Room {
         name: "Mixing Hall",
         min_x: -7.5,
@@ -510,8 +509,8 @@ pub const ROOMS: [Room; 5] = [
     // Reaction bay, off the hall's west end, walled off deliberately: the
     // coolant vent hazard is contained by the room instead of washing over half
     // the lab, and a hot batch has to be carried out through a doorway and
-    // across the hall to the Mixing Chamber. That walk is the deadline heating
-    // has always needed, and now it is one you can see.
+    // across the hall to the benches. That walk is the deadline heating has
+    // always needed, and now it is one you can see.
     Room {
         name: "Reaction Bay",
         min_x: -13.5,
@@ -521,11 +520,9 @@ pub const ROOMS: [Room; 5] = [
         floor: [0.18, 0.21, 0.26],
         light: [0.74, 0.85, 1.00],
     },
-    // Analysis, off the hall's east end. The analyzer is for finding out what
-    // you have made, and is not on the critical path of an order — its own
-    // room means working that out never has you standing in the way of a
-    // delivery. (Used to share this room with the test bench; the space it
-    // left is still here, unclaimed.)
+    // Packaging & Analysis, off the hall's east end: the outbound room. A
+    // finished batch comes through here for the HPLC if it is dirty, then
+    // the packager, then back past the hatch.
     Room {
         name: "Analysis",
         min_x: 7.5,
@@ -744,6 +741,9 @@ impl Plugin for LabPlugin {
                 (
                     dress_machines.after(reconcile_machine_spots),
                     align_slotted_items.after(dress_machines),
+                    crate::machines::packaging::dress_stock_cabinets,
+                    crate::machines::packaging::tick_fills,
+                    crate::machines::packaging::show_packagers,
                 )
                     .chain()
                     .run_if(in_state(AppState::Playing)),
@@ -1551,13 +1551,20 @@ struct MachineFit {
 /// wall behind it.
 const CABINET: Vec3 = Vec3::new(1.5, 1.7, 0.8);
 const OFF_WALL: f32 = 0.45;
+/// The packager cabinet with a glass-front stock cabinet either side
+/// (`machines::packaging::dress_stock_cabinets`), one collider for the three.
+pub(crate) const PACKAGER: Vec3 = Vec3::new(3.3, 1.7, 0.8);
+/// The open glassware shelves between the ChemMasters
+/// (`machines::packaging::rack_slots`).
+pub(crate) const RACK: Vec3 = Vec3::new(1.6, 1.9, 0.5);
 
 /// Model-space dimensions. Width is local X and working depth is local Z;
 /// placement rotation turns these into the world-space AABB used by `Solid`.
 fn machine_local_size(kind: MachineKind) -> Vec3 {
     match kind {
+        MachineKind::Packager => PACKAGER,
+        MachineKind::GlasswareRack => RACK,
         MachineKind::ChemMaster5000
-        | MachineKind::MixingChamber
         | MachineKind::Grinder
         | MachineKind::Analyzer
         | MachineKind::Locker
@@ -1593,7 +1600,17 @@ fn legacy_machine_spots() -> MachineSpots {
             MachineKind::ChemMaster5000,
             north(hall, -5.4),
         ),
-        ("mixer.a", MachineKind::MixingChamber, north(hall, -2.2)),
+        (
+            "rack.main",
+            MachineKind::GlasswareRack,
+            placement_transform(Vec3::new(-2.2, 0.0, hall.min_z + 0.3), Vec3::Z),
+        ),
+        // The two islands down the middle of the hall are the benches.
+        (
+            "bench.b",
+            MachineKind::SynthesisBench,
+            placement_transform(Vec3::new(-3.5, 0.0, -2.2), Vec3::Z),
+        ),
         (
             "bench.main",
             MachineKind::SynthesisBench,
@@ -1604,9 +1621,15 @@ fn legacy_machine_spots() -> MachineSpots {
             MachineKind::ChemMaster5000,
             north(hall, 1.4),
         ),
-        // Nudged east of the nominal 4.6 m lane centre so its casing and
-        // standing point clear the authored Chemistry fume hood and island.
-        ("mixer.b", MachineKind::MixingChamber, north(hall, 5.4)),
+        // On Analysis' wall with the hall, facing the HPLC across the room.
+        (
+            "packager.main",
+            MachineKind::Packager,
+            placement_transform(
+                Vec3::new(10.5, 0.0, ROOMS[ANALYSIS].max_z - OFF_WALL),
+                Vec3::NEG_Z,
+            ),
+        ),
         (
             "grinder.main",
             MachineKind::Grinder,
@@ -1732,11 +1755,8 @@ fn authored_container_sockets(kind: MachineKind) -> (Option<Vec3>, Option<Vec3>,
 
     match kind {
         MachineKind::ChemMaster5000 => a(Vec3::new(0.0, 1.77, 0.10)),
-        MachineKind::MixingChamber => (
-            Some(Vec3::new(-0.28, 1.77, 0.08)),
-            Some(Vec3::new(0.28, 1.77, 0.08)),
-            None,
-        ),
+        // The packager's beaker stage, drawn in `machines::packaging`.
+        MachineKind::Packager => a(crate::machines::packaging::BEAKER_STAGE),
         MachineKind::Grinder => a(Vec3::new(0.30, 1.14, 0.08)),
         MachineKind::Analyzer => a(Vec3::new(-0.16, 1.43, 0.04)),
         MachineKind::ReactionChamber => a(Vec3::new(0.0, 1.58, 0.13)),
@@ -1749,7 +1769,8 @@ fn authored_container_sockets(kind: MachineKind) -> (Option<Vec3>, Option<Vec3>,
         | MachineKind::Locker
         | MachineKind::MedicalSupplyIntake
         | MachineKind::Mailbox
-        | MachineKind::SynthesisBench => (None, None, None),
+        | MachineKind::SynthesisBench
+        | MachineKind::GlasswareRack => (None, None, None),
     }
 }
 
@@ -1769,7 +1790,6 @@ pub(crate) struct MachineAssets {
     cube: Handle<Mesh>,
     bench: Handle<StandardMaterial>,
     chem_master: Handle<WorldAsset>,
-    mixing_chamber: Handle<WorldAsset>,
     grinder: Handle<WorldAsset>,
     analyzer: Handle<WorldAsset>,
     delivery_window: Handle<WorldAsset>,
@@ -1782,10 +1802,12 @@ pub(crate) struct MachineAssets {
 }
 
 impl MachineAssets {
-    fn model(&self, kind: MachineKind) -> Handle<WorldAsset> {
-        match kind {
+    /// `None` for a machine drawn from primitives instead (the glassware rack
+    /// and the packager).
+    fn model(&self, kind: MachineKind) -> Option<Handle<WorldAsset>> {
+        Some(match kind {
+            MachineKind::GlasswareRack | MachineKind::Packager => return None,
             MachineKind::ChemMaster5000 => self.chem_master.clone(),
-            MachineKind::MixingChamber => self.mixing_chamber.clone(),
             MachineKind::Grinder => self.grinder.clone(),
             MachineKind::Analyzer => self.analyzer.clone(),
             MachineKind::DeliveryWindow => self.delivery_window.clone(),
@@ -1795,7 +1817,7 @@ impl MachineAssets {
             MachineKind::MedicalSupplyIntake => self.medical_intake.clone(),
             MachineKind::Mailbox => self.mailbox.clone(),
             MachineKind::SynthesisBench => self.synthesis_bench.clone(),
-        }
+        })
     }
 }
 
@@ -1818,7 +1840,6 @@ pub(crate) fn load_machine_assets(
             ..default()
         }),
         chem_master: model("machine_chem_master_5000.glb"),
-        mixing_chamber: model("machine_mixing_chamber.glb"),
         grinder: model("machine_reagent_grinder.glb"),
         analyzer: model("machine_sample_analyzer.glb"),
         delivery_window: model("machine_delivery_window.glb"),
@@ -1836,20 +1857,6 @@ pub(crate) fn load_machine_assets(
 /// Scenery rather than equipment: no state, nothing to replicate, and the
 /// server needs them present to collide against.
 fn spawn_fixtures(mut commands: Commands, assets: Res<MachineAssets>) {
-    // An island down the middle of the hall. Standing off the walls is the
-    // point: it gives the room a route around it instead of a single lane, and
-    // somewhere to put a beaker down that is not on top of a machine.
-    for x in [-3.5f32] {
-        solid_box(
-            &mut commands,
-            &assets.cube,
-            &assets.bench,
-            Vec3::new(x, 0.45, -2.2),
-            Vec3::new(2.6, 0.9, 0.9),
-            false,
-        );
-    }
-
     // Shelving down the storeroom's west wall.
     for z in [3.1f32, 4.9] {
         solid_box(
@@ -1861,16 +1868,6 @@ fn spawn_fixtures(mut commands: Commands, assets: Res<MachineAssets>) {
             false,
         );
     }
-
-    // A bench under the analysis room's west wall, for staging samples.
-    solid_box(
-        &mut commands,
-        &assets.cube,
-        &assets.bench,
-        Vec3::new(9.0, 0.45, -1.4),
-        Vec3::new(2.2, 0.9, 0.8),
-        false,
-    );
 }
 
 /// Authority-local identity used to reconcile hot-reloaded map markers.
@@ -1901,10 +1898,14 @@ fn spawn_machine_at(commands: &mut Commands, id: &str, placement: &MachinePlacem
         MachineKind::ChemMaster5000 => {
             commands.entity(machine).insert(DispenseAmount::default());
         }
-        MachineKind::MixingChamber => {
-            commands
-                .entity(machine)
-                .insert(Buffer(Solution::new(Units::whole(300))));
+        // What you package from: whatever is poured into it.
+        MachineKind::Packager => {
+            commands.entity(machine).insert((
+                crate::machines::ContainerStock::starting(),
+                Buffer(Solution::new(
+                    crate::containers::ContainerKind::LargeBeaker.capacity(),
+                )),
+            ));
         }
         MachineKind::Grinder => {
             commands
@@ -1930,9 +1931,19 @@ fn spawn_machine_at(commands: &mut Commands, id: &str, placement: &MachinePlacem
         | MachineKind::StandingBoard
         | MachineKind::Locker
         | MachineKind::MedicalSupplyIntake
-        | MachineKind::Mailbox => {}
+        | MachineKind::Mailbox
+        | MachineKind::GlasswareRack => {}
     }
     machine
+}
+
+/// Where machine `id`'s root stands in the fallback layout. The map is held
+/// to the same spots by `the_map_still_places_every_machine`, so this is also
+/// where it stands on the map.
+pub(crate) fn fallback_machine_root(id: &str) -> Option<Transform> {
+    let spots = legacy_machine_spots();
+    let placement = spots.get(id)?;
+    Some(MachineFit::from_placement(placement.kind, placement.transform).root_transform())
 }
 
 /// Reconciles authority-owned state with the current map marker registry.
@@ -2052,11 +2063,11 @@ pub(crate) fn dress_machines(
                 Visibility::default(),
             ))
             .with_children(|parent| {
-                if dressed.is_none() {
+                if let Some(model) = assets.model(kind).filter(|_| dressed.is_none()) {
                     parent.spawn((
                         Name::new(format!("{} visual", kind.label())),
                         MachineVisual,
-                        WorldAssetRoot(assets.model(kind)),
+                        WorldAssetRoot(model),
                         visual_transform,
                     ));
                 }
@@ -2334,9 +2345,9 @@ mod tests {
                 None,
             ),
             (
-                MachineKind::MixingChamber,
-                Vec3::new(-0.28, 1.77, 0.08),
-                Some(Vec3::new(0.28, 1.77, 0.08)),
+                MachineKind::Packager,
+                crate::machines::packaging::BEAKER_STAGE,
+                None,
                 None,
             ),
             (
@@ -2538,7 +2549,7 @@ mod tests {
     #[test]
     fn the_fallback_registry_spawns_two_independent_core_lanes() {
         let spots = legacy_machine_spots();
-        assert_eq!(spots.len(), 13);
+        assert_eq!(spots.len(), 14);
 
         let mut app = App::new();
         app.insert_resource(spots)
@@ -2554,11 +2565,11 @@ mod tests {
                 (entity, id.0.clone(), machine.kind, *transform)
             })
             .collect();
-        assert_eq!(placed.len(), 13);
+        assert_eq!(placed.len(), 14);
         for kind in MachineKind::ALL {
             let expected = if matches!(
                 kind,
-                MachineKind::ChemMaster5000 | MachineKind::MixingChamber
+                MachineKind::ChemMaster5000 | MachineKind::SynthesisBench
             ) {
                 2
             } else {

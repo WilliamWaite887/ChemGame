@@ -889,8 +889,9 @@ impl NpcRequisitionKind {
             | NpcRequisitionKind::LindqvistWrench
             | NpcRequisitionKind::BexBaton
             | NpcRequisitionKind::BexStaff
-            | NpcRequisitionKind::LindqvistAxe
-            | NpcRequisitionKind::LindqvistBench(_) => vec![None],
+            | NpcRequisitionKind::LindqvistAxe => vec![None],
+            // Fitted to every bench on purchase; nothing is posted.
+            NpcRequisitionKind::LindqvistBench(_) => Vec::new(),
         }
     }
 
@@ -992,11 +993,7 @@ pub fn apply_npc_requisition(
             restock::queue_glassware_purchase(pending, pack.beakers, pack.large);
             true
         }
-        NpcRequisitionKind::LindqvistBench(module) => {
-            let item = crate::bench::spawn_module(commands, module);
-            post(commands, mail, item, None);
-            true
-        }
+        NpcRequisitionKind::LindqvistBench(_) => true,
         NpcRequisitionKind::LindqvistOverclock => {
             if let Some(mut existing) = overclocks.iter_mut().next() {
                 existing.charges += machines::OVERCLOCK_CHARGES;

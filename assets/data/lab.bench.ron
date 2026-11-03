@@ -6,4 +6,11 @@
     heating_range: (293.15, 600.0),
     cooling_range: (173.0, 293.15),
     module_prices: (40, 60, 80, 120),
+    // Seconds the catalyst bed keeps working after the feeds stop pouring
+    // over it, so a batch already in the reactor can finish.
+    catalyst_grace: 4.0,
+    // Purity a catalyst loses per reaction-unit it carries. A product can't
+    // come out purer than its catalyst: 15u of helbital is 5 units, so a
+    // fresh bed loses 5% a batch.
+    catalyst_wear: 0.01,
 )

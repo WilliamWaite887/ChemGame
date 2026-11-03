@@ -80,6 +80,9 @@ pub struct Observed<'a> {
     pub activation: Option<&'a ReactionActivation>,
     /// In the instrument the chemist has open, so preferred for readings.
     pub open: bool,
+    /// Catalysts it reacts over without containing them: the catalyst bed of
+    /// the bench this vessel feeds or reacts on.
+    pub nearby: &'a [(ReagentId, Units, f32)],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,7 +282,11 @@ fn allowed(reaction: &Reaction, activation: Option<&ReactionActivation>) -> bool
 }
 
 fn reacting(db: &ChemDb, reaction: &Reaction, observed: &Observed) -> bool {
-    let running = |r: &Reaction| r.rate.is_some() && r.max_scale(observed.solution).is_some();
+    let running = |r: &Reaction| {
+        r.rate.is_some()
+            && r.max_scale_near(observed.solution, observed.nearby)
+                .is_some()
+    };
     match reaction.process {
         ReactionProcess::Staged => db.reactions.stages(reaction.id).any(running),
         _ => allowed(reaction, observed.activation) && running(reaction),
@@ -373,7 +380,7 @@ pub fn status(db: &ChemDb, reaction: &Reaction, observed: &[Observed]) -> Status
                     .stage
                     .as_ref()
                     .map_or_else(String::new, |s| s.title.clone()),
-                blocker: next.limit(vessel.solution).err(),
+                blocker: next.limit_near(vessel.solution, vessel.nearby).err(),
             };
         }
     }
@@ -387,6 +394,10 @@ pub fn status(db: &ChemDb, reaction: &Reaction, observed: &[Observed]) -> Status
         .filter(|&(id, amount, catalyst)| {
             if catalyst {
                 !vessel.solution.contains_at_least(id, amount)
+                    && !vessel
+                        .nearby
+                        .iter()
+                        .any(|&(near, have, _)| near == id && have >= amount)
             } else {
                 !vessel.solution.volume_of(id).is_positive()
             }
@@ -412,8 +423,10 @@ pub fn status(db: &ChemDb, reaction: &Reaction, observed: &[Observed]) -> Status
             .reactions
             .stages(reaction.id)
             .next()
-            .map_or(Err(Blocker::NoReactants), |s| s.limit(vessel.solution)),
-        _ => reaction.limit(vessel.solution),
+            .map_or(Err(Blocker::NoReactants), |s| {
+                s.limit_near(vessel.solution, vessel.nearby)
+            }),
+        _ => reaction.limit_near(vessel.solution, vessel.nearby),
     };
     match checked {
         Err(blocker) => Status::Blocked(blocker),
@@ -480,11 +493,8 @@ pub fn workstation(reaction: &Reaction, status: &Status, inputs: &[Input]) -> Op
         }
         Status::Paused { .. } => Some(MachineKind::SynthesisBench),
         Status::Combined | Status::Prepared
-            if matches!(reaction.process, ReactionProcess::Agitated { .. }) =>
+            if !matches!(reaction.process, ReactionProcess::Ambient) =>
         {
-            Some(MachineKind::MixingChamber)
-        }
-        Status::Prepared if matches!(reaction.process, ReactionProcess::Staged) => {
             Some(MachineKind::SynthesisBench)
         }
         _ => None,
@@ -550,6 +560,32 @@ pub(crate) fn evaluate_local(
             .find(|(destination, _)| *destination == entity)
             .map(|(_, activation)| *activation)
     };
+    // Each bench's catalyst bed, for the vessels that pour over it.
+    let beds: Vec<(Entity, Vec<_>)> = containers
+        .iter()
+        .filter_map(|(_, container, _, _, _, _, bench, _)| {
+            let bed = &container.solution;
+            bench
+                .filter(|slot| slot.socket == crate::bench::BenchSocket::Catalyst)
+                .map(|slot| {
+                    let contents = bed.iter().map(|(id, u)| (id, u, bed.purity_of(id)));
+                    (slot.bench, contents.collect())
+                })
+        })
+        .collect();
+    let bed_of = |bench: Option<&crate::bench::InBench>| {
+        bench
+            .filter(|slot| {
+                matches!(
+                    slot.socket,
+                    crate::bench::BenchSocket::FeedA
+                        | crate::bench::BenchSocket::FeedB
+                        | crate::bench::BenchSocket::Reaction
+                )
+            })
+            .and_then(|slot| beds.iter().find(|(b, _)| *b == slot.bench))
+            .map_or(&[][..], |(_, bed)| bed.as_slice())
+    };
     let mut observed: Vec<Observed> = containers
         .iter()
         .filter_map(|(entity, container, loaded, a, b, c, bench, bench_run)| {
@@ -563,6 +599,7 @@ pub(crate) fn evaluate_local(
                 solution: &container.solution,
                 activation: bench_run.map(|r| &r.0).or_else(|| activation_of(entity)),
                 open,
+                nearby: bed_of(bench),
             })
         })
         .collect();
@@ -574,6 +611,7 @@ pub(crate) fn evaluate_local(
                 solution: &buffer.0,
                 activation: activation_of(entity),
                 open: true,
+                nearby: &[],
             }),
     );
     let next = evaluate(&db, &knowledge, focus, &observed);
@@ -611,6 +649,7 @@ mod tests {
                 solution,
                 activation: None,
                 open: false,
+                nearby: &[],
             })
             .collect()
     }
@@ -640,6 +679,34 @@ mod tests {
         let back = evaluate(&db, &knowledge, focused(bicaridine), &seen(&made)).unwrap();
         assert_eq!(back.path, vec![bicaridine]);
         assert_eq!(back.status, Status::Missing(vec![db.reagent("carbon")]));
+    }
+
+    #[test]
+    fn a_catalyst_in_the_bench_bed_counts_for_the_vessels_pouring_over_it() {
+        let (db, mut knowledge) = data();
+        let helbital = reaction(&db, "helbital");
+        knowledge.learn(helbital);
+        let copper = db.reagent("copper");
+        let batch = [vessel(&db, &[("carbon", 5), ("fluorine", 5), ("sugar", 5)])];
+        let alone = evaluate(&db, &knowledge, focused(helbital), &seen(&batch)).unwrap();
+        assert_eq!(alone.status, Status::Missing(vec![copper]));
+
+        let bed = [(copper, Units::whole(2), 1.0)];
+        let over_bed = [Observed {
+            solution: &batch[0],
+            activation: None,
+            open: true,
+            nearby: &bed,
+        }];
+        let evaluation = evaluate(&db, &knowledge, focused(helbital), &over_bed).unwrap();
+        assert!(
+            !matches!(
+                evaluation.status,
+                Status::Missing(_) | Status::Blocked(Blocker::Catalyst(_))
+            ),
+            "{:?}",
+            evaluation.status
+        );
     }
 
     #[test]
@@ -693,7 +760,7 @@ mod tests {
         ];
         let evaluation = evaluate(&db, &knowledge, focused(bicaridine), &seen(&apart)).unwrap();
         assert_eq!(evaluation.status, Status::Prepared);
-        assert_eq!(evaluation.workstation, Some(MachineKind::MixingChamber));
+        assert_eq!(evaluation.workstation, Some(MachineKind::SynthesisBench));
         assert_eq!(
             evaluation.yields,
             Some((Units::whole(12), db.reagent("carbon"))),
@@ -705,6 +772,7 @@ mod tests {
             solution: &together[0],
             activation: Some(&activation),
             open: true,
+            nearby: &[],
         }];
         let evaluation = evaluate(&db, &knowledge, focused(bicaridine), &running).unwrap();
         assert_eq!(evaluation.status, Status::Reacting);
@@ -727,6 +795,7 @@ mod tests {
             solution: &late,
             activation: Some(&activation),
             open: false,
+            nearby: &[],
         }];
         let evaluation = evaluate(&db, &knowledge, focused(bicaridine), &running).unwrap();
         assert_eq!(evaluation.path, vec![bicaridine]);

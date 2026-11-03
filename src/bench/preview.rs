@@ -64,7 +64,6 @@ fn render_bench_preview() {
         ..default()
     })
     .add_message::<BenchCommand>()
-    .add_message::<MixerFeedRequested>()
     .add_message::<crate::interaction::LeaveMachineRequested>()
     .add_plugins((presentation::BenchPresentationPlugin, ui::BenchUiPlugin))
     .add_systems(Update, crate::ui::button_feedback.after(ui::BenchUiUpdate))

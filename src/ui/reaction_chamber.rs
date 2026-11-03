@@ -261,7 +261,7 @@ pub(super) fn chamber_forecast(
     if ready {
         let rate = reaction
             .step_limit(1.0, temperature)
-            .map(|amount| format!("approximately {amount} reaction-u/s"))
+            .map(|amount| format!("approximately {amount}/s"))
             .unwrap_or_else(|| "instant once conditions are met".to_string());
         lines.push(format!(
             "Process ready: {rate}; predicted output purity {:.0}%.",

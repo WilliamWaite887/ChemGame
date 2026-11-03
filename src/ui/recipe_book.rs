@@ -12,7 +12,7 @@ pub(super) fn reaction_process_icon(reaction: &chem_sim::Reaction) -> BookIcon {
             }
         }
         chem_sim::ReactionProcess::Staged => BookIcon::Agitate,
-        chem_sim::ReactionProcess::Agitated { .. } => BookIcon::MixingChamber,
+        chem_sim::ReactionProcess::Agitated { .. } => BookIcon::Agitate,
     }
 }
 
@@ -21,7 +21,7 @@ pub(super) fn reaction_process_icon(reaction: &chem_sim::Reaction) -> BookIcon {
 pub(super) fn reaction_process_color(reaction: &chem_sim::Reaction) -> Color {
     match reaction_process_icon(reaction) {
         BookIcon::ReactionChamber => machine_accent(MachineKind::ReactionChamber),
-        BookIcon::MixingChamber => machine_accent(MachineKind::MixingChamber),
+        BookIcon::Agitate => machine_accent(MachineKind::SynthesisBench),
         _ => BOOK_ACCENT,
     }
 }
@@ -36,7 +36,7 @@ pub(super) fn reaction_process_label(reaction: &chem_sim::Reaction) -> &'static 
             }
         }
         chem_sim::ReactionProcess::Staged => "Synthesis bench / lab equipment",
-        chem_sim::ReactionProcess::Agitated { .. } => "Mixing Chamber",
+        chem_sim::ReactionProcess::Agitated { .. } => "Synthesis bench",
     }
 }
 
@@ -1279,9 +1279,9 @@ pub(super) fn processing_value(reaction: &chem_sim::Reaction) -> String {
     match (&reaction.process, reaction.rate) {
         (chem_sim::ReactionProcess::Staged, _) => "Feed, condition, then finish".to_string(),
         (chem_sim::ReactionProcess::Agitated { .. }, Some(rate)) => {
-            format!("4–8s  /  {rate}u·s⁻¹")
+            format!("4–8s  /  {rate}/s")
         }
-        (_, Some(rate)) => format!("{rate}u·s⁻¹"),
+        (_, Some(rate)) => format!("{rate}/s"),
         (_, None) => "instant".to_string(),
     }
 }
@@ -2125,7 +2125,7 @@ pub(super) fn preparation_line(db: &ChemDb, reaction: &chem_sim::Reaction) -> St
             }
         }
         chem_sim::ReactionProcess::Agitated { side_a, side_b } => format!(
-            "Workstation: Mixing Chamber. Prepare separately: [{}]  /  [{}], then agitate either direction.",
+            "Workstation: Synthesis bench, or by hand. Prepare separately: [{}]  /  [{}], then pour one into the other.",
             ingredients(side_a),
             ingredients(side_b)
         ),
@@ -2143,9 +2143,9 @@ pub(super) fn condition_line(reaction: &chem_sim::Reaction) -> String {
     };
     let processing = match (&reaction.process, reaction.rate) {
         (chem_sim::ReactionProcess::Agitated { .. }, Some(rate)) => {
-            format!("Agitation: typically 4–8s for an order batch ({rate} reaction-u/s)")
+            format!("Agitation: typically 4–8s for an order batch ({rate}/s)")
         }
-        (_, Some(rate)) => format!("Processing: timed at {rate} reaction-u/s"),
+        (_, Some(rate)) => format!("Processing: timed at {rate}/s"),
         (_, None) => "Processing: instant".to_string(),
     };
     let overheat = reaction

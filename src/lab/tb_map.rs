@@ -2521,34 +2521,6 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
             depth: 0.38,
         },
         Placement {
-            kind: "chem.sink_island",
-            origin: "88 140 0",
-            angles: "0 0 0",
-            mount: Mount::Floor,
-            room: Bounds {
-                min_x: -7.5,
-                max_x: 7.5,
-                min_z: -5.5,
-                max_z: 2.0,
-            },
-            width: 2.60,
-            depth: 0.90,
-        },
-        Placement {
-            kind: "chem.sample_bench",
-            origin: "56 -360 0",
-            angles: "0 0 0",
-            mount: Mount::Floor,
-            room: Bounds {
-                min_x: 7.5,
-                max_x: 13.5,
-                min_z: -5.5,
-                max_z: -0.5,
-            },
-            width: 2.20,
-            depth: 0.80,
-        },
-        Placement {
             kind: "chem.fume_hood",
             origin: "204 416 0",
             angles: "0 0 0",
@@ -8072,9 +8044,14 @@ fn the_map_still_places_every_machine() {
             Vec3::new(-5.4, 0.0, -5.05),
         ),
         (
-            "mixer.a",
-            MachineKind::MixingChamber,
-            Vec3::new(-2.2, 0.0, -5.05),
+            "bench.b",
+            MachineKind::SynthesisBench,
+            Vec3::new(-3.5, 0.0, -2.2),
+        ),
+        (
+            "rack.main",
+            MachineKind::GlasswareRack,
+            Vec3::new(-2.2, 0.0, -5.2),
         ),
         (
             "chemmaster5000.b",
@@ -8082,9 +8059,9 @@ fn the_map_still_places_every_machine() {
             Vec3::new(1.4, 0.0, -5.05),
         ),
         (
-            "mixer.b",
-            MachineKind::MixingChamber,
-            Vec3::new(5.4, 0.0, -5.05),
+            "packager.main",
+            MachineKind::Packager,
+            Vec3::new(10.5, 0.0, -0.95),
         ),
         (
             "grinder.main",
@@ -8178,7 +8155,7 @@ fn the_map_still_places_every_machine() {
             "fallback `{id}` and authored map placement disagree",
         );
         let expected_facing = match *id {
-            "grinder.main" | "delivery.public" => Vec3::NEG_Z,
+            "grinder.main" | "delivery.public" | "packager.main" => Vec3::NEG_Z,
             "board.main" => Vec3::NEG_X,
             "reactor.main" => Vec3::X,
             _ => Vec3::Z,
@@ -8221,7 +8198,7 @@ fn the_map_still_places_every_machine() {
             "machine_spot `{id}` changed kind",
         );
         let expected_angles = match *id {
-            "grinder.main" | "delivery.public" => "0 180 0",
+            "grinder.main" | "delivery.public" | "packager.main" => "0 180 0",
             "board.main" | "mailbox.main" => "0 -90 0",
             "delivery.medical" | "reactor.main" => "0 90 0",
             _ => "0 0 0",
@@ -8251,7 +8228,7 @@ fn the_map_still_places_every_machine() {
         let expected = if matches!(
             kind,
             MachineKind::ChemMaster5000
-                | MachineKind::MixingChamber
+                | MachineKind::SynthesisBench
                 | MachineKind::DeliveryWindow
                 | MachineKind::Locker
         ) {
@@ -8411,7 +8388,12 @@ fn core_lanes_clear_the_authored_chemistry_furniture() {
             max_z: -1.75,
         },
     ];
-    const CORE_IDS: &[&str] = &["chemmaster5000.a", "mixer.a", "chemmaster5000.b", "mixer.b"];
+    // The wall machines, with their casing half-extents.
+    const CORE: &[(&str, f32, f32)] = &[
+        ("chemmaster5000.a", 0.75, 0.40),
+        ("rack.main", 0.80, 0.25),
+        ("chemmaster5000.b", 0.75, 0.40),
+    ];
 
     let overlaps = |a: Bounds, b: Bounds| {
         a.min_x < b.max_x && a.max_x > b.min_x && a.min_z < b.max_z && a.max_z > b.min_z
@@ -8430,7 +8412,7 @@ fn core_lanes_clear_the_authored_chemistry_furniture() {
         })
         .expect("Mixing Hall floor");
 
-    for id in CORE_IDS {
+    for (id, half_width, half_depth) in CORE {
         let marker = map
             .iter()
             .find(|entity| {
@@ -8439,19 +8421,20 @@ fn core_lanes_clear_the_authored_chemistry_furniture() {
             })
             .unwrap_or_else(|| panic!("machine spot `{id}`"));
         let (x, z) = origin_xz(marker).expect("valid machine origin");
-        // Both core models are 1.5 m wide and 0.8 m deep. Their local +Z
-        // working point matches machines::front_of: casing depth + 0.35 m.
+        // The local +Z working point matches machines::front_of: casing
+        // depth + 0.35 m.
         let casing = Bounds {
-            min_x: x - 0.75,
-            max_x: x + 0.75,
-            min_z: z - 0.40,
-            max_z: z + 0.40,
+            min_x: x - half_width,
+            max_x: x + half_width,
+            min_z: z - half_depth,
+            max_z: z + half_depth,
         };
+        let front = z + half_depth + 0.35;
         let standing = Bounds {
             min_x: x - NAV_RADIUS,
             max_x: x + NAV_RADIUS,
-            min_z: z + 0.75 - NAV_RADIUS,
-            max_z: z + 0.75 + NAV_RADIUS,
+            min_z: front - NAV_RADIUS,
+            max_z: front + NAV_RADIUS,
         };
 
         for (what, bounds) in [("casing", casing), ("standing footprint", standing)] {

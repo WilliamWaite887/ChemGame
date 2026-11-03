@@ -14,15 +14,14 @@ fn app() -> (App, Entity, Entity) {
         .init_resource::<Time>()
         .init_resource::<BenchCatalog>()
         .add_message::<FromClient<BenchCommand>>()
-        .add_message::<FromClient<MixerFeedRequested>>()
         .add_message::<ReactionsFired>()
         .add_message::<crate::audio::EmitWorldSfx>()
         .add_systems(
             Update,
             (
                 ensure_reaction_vessels,
+                fit_purchased_modules,
                 handle_commands,
-                handle_mixer_feed,
                 tick_benches,
                 crate::machines::tick_reactions,
             )
@@ -574,8 +573,8 @@ fn a_selected_pack_vessel_swaps_atomically_and_cannot_take_someone_elses_item() 
 }
 
 #[test]
-fn heater_and_exact_cutoff_require_real_installed_modules() {
-    let (mut app, bench, actor) = app();
+fn heater_and_exact_cutoff_require_purchased_modules() {
+    let (mut app, bench, _) = app();
     vessel(&mut app, bench, BenchSocket::FeedA, "sugar", 10.0);
     vessel(&mut app, bench, BenchSocket::Reaction, "water", 10.0);
     send(
@@ -602,25 +601,17 @@ fn heater_and_exact_cutoff_require_real_installed_modules() {
         },
     );
     assert!(!app.world().get::<BenchState>(bench).unwrap().feeds[0].running);
-    let kit = app
-        .world_mut()
-        .spawn((
-            BenchModuleKit(BenchModuleKind::DosingPump),
-            HeldBy(actor),
-            InventorySlot {
-                owner: actor,
-                slot: CarrySlot::Hand(Hand::Right),
-            },
-            Transform::default(),
-        ))
-        .id();
-    send(&mut app, bench, ClientId::Server, 3, BenchAction::Install);
-    assert!(!app.world().entities().contains(kit));
+    let mut knowledge = crate::knowledge::Knowledge::default();
+    knowledge
+        .mastery
+        .purchased_modules
+        .insert(BenchModuleKind::DosingPump.index());
+    app.insert_resource(knowledge);
     send(
         &mut app,
         bench,
         ClientId::Server,
-        4,
+        3,
         BenchAction::Feed {
             index: 0,
             running: true,
@@ -640,6 +631,66 @@ fn heater_and_exact_cutoff_require_real_installed_modules() {
     let encoded = postcard::to_allocvec(state).unwrap();
     let decoded: BenchState = postcard::from_bytes(&encoded).unwrap();
     assert_eq!(*state, decoded, "late join state changed the apparatus");
+}
+
+#[test]
+fn a_purchased_module_fits_every_bench_including_one_added_later() {
+    let (mut app, bench, _) = app();
+    let mut knowledge = crate::knowledge::Knowledge::default();
+    knowledge
+        .mastery
+        .purchased_modules
+        .insert(BenchModuleKind::HeatPlate.index());
+    app.insert_resource(knowledge);
+    app.update();
+    let second = app
+        .world_mut()
+        .spawn((
+            Machine::new(MachineKind::SynthesisBench),
+            BenchState::default(),
+            Transform::from_xyz(4.0, 0.0, 0.0),
+        ))
+        .id();
+    app.update();
+    for b in [bench, second] {
+        let state = app.world().get::<BenchState>(b).unwrap();
+        assert!(state.has(BenchModuleKind::HeatPlate));
+        assert!(!state.has(BenchModuleKind::DosingPump));
+    }
+}
+
+#[test]
+fn collection_carries_a_batch_prepared_for_an_order() {
+    use crate::security_case::preparation::{PreparedBatches, PreparedForOrder};
+    let (mut app, bench, _) = app();
+    app.init_resource::<PreparedBatches>();
+    let reaction = vessel(&mut app, bench, BenchSocket::Reaction, "kelotane", 20.0);
+    let collection = vessel(&mut app, bench, BenchSocket::Collection, "water", 0.0);
+    let solution = app
+        .world()
+        .get::<Container>(reaction)
+        .unwrap()
+        .solution
+        .clone();
+    app.world_mut().resource_mut::<PreparedBatches>().set(
+        reaction,
+        Some(PreparedForOrder::new(7, &solution)),
+        &solution,
+    );
+    send(
+        &mut app,
+        bench,
+        ClientId::Server,
+        1,
+        BenchAction::Collect(Units::whole(5)),
+    );
+    advance(&mut app, 20);
+    let batches = app.world().resource::<PreparedBatches>();
+    for (vessel, volume) in [(collection, 5), (reaction, 15)] {
+        let solution = &app.world().get::<Container>(vessel).unwrap().solution;
+        assert_eq!(solution.total_volume(), Units::whole(volume));
+        assert_eq!(batches.get(vessel, solution).map(|p| p.request), Some(7));
+    }
 }
 
 #[test]
@@ -810,62 +861,6 @@ fn changing_a_running_pump_preserves_its_delivered_amount() {
 }
 
 #[test]
-fn a_delayed_mixer_frame_does_not_turn_a_metered_feed_into_a_bulk_dump() {
-    let simulate = |fps: u32| {
-        let (mut app, _, actor) = app();
-        let data = &app.world().resource::<ChemDb>().0;
-        let mut buffer = chem_sim::Solution::new(Units::whole(300));
-        for (key, u) in [("saltwater", 0.5), ("water", 0.25)] {
-            let _ = buffer.add_profiled(data.reagent(key), Units::from_f64(u), 0.8, 7.0);
-        }
-        let sugar = data.reagent("sugar");
-        let saline = data.reagent("saline_glucose");
-        let mut machine = Machine::new(MachineKind::MixingChamber);
-        machine.in_use_by = Some(actor);
-        let mixer = app
-            .world_mut()
-            .spawn((
-                machine,
-                crate::machines::Buffer(buffer),
-                Transform::default(),
-            ))
-            .id();
-        let mut source = Container::new(ContainerKind::Beaker);
-        let _ = source
-            .solution
-            .add_profiled(sugar, Units::from_f64(0.25), 0.8, 7.0);
-        app.world_mut().spawn((
-            source,
-            crate::containers::InSlot(mixer),
-            Transform::default(),
-        ));
-        app.world_mut().write_message(FromClient {
-            client_id: ClientId::Server,
-            message: MixerFeedRequested {
-                machine: mixer,
-                rate: 0.25,
-                amount: Units::from_f64(0.25),
-                running: true,
-            },
-        });
-        app.update();
-        for _ in 0..fps * 4 {
-            app.world_mut()
-                .resource_mut::<Time>()
-                .advance_by(std::time::Duration::from_secs_f64(1.0 / fps as f64));
-            app.update();
-        }
-        let result = &app.world().get::<crate::machines::Buffer>(mixer).unwrap().0;
-        (result.volume_of(saline), result.purity_of(saline))
-    };
-    let slow = simulate(1);
-    let fast = simulate(144);
-    assert_eq!(slow.0, Units::ONE);
-    assert_eq!(slow, fast);
-    assert!((slow.1 - 0.8).abs() < 0.001);
-}
-
-#[test]
 fn repeated_metered_completions_keep_provenance_but_chime_once() {
     let (mut app, _, _) = app();
     let carrier = app.world_mut().spawn_empty().id();
@@ -1000,7 +995,7 @@ fn the_fixed_reactor_cannot_be_ejected_or_swapped_and_accepts_only_available_pou
 }
 
 #[test]
-fn transfers_merge_preparation_and_preserve_existing_loaders_in_vessels_and_mixers() {
+fn transfers_merge_preparation_and_preserve_existing_loaders() {
     let (mut app, _, actor) = app();
     let other = app.world_mut().spawn_empty().id();
     let methods: Vec<_> = app
@@ -1051,29 +1046,94 @@ fn transfers_merge_preparation_and_preserve_existing_loaders_in_vessels_and_mixe
         app.world().get::<LoadedBy>(destination).unwrap().0,
         vec![actor, other]
     );
+}
 
-    let machine = app
-        .world_mut()
-        .spawn((
-            Machine::new(MachineKind::MixingChamber),
-            crate::machines::Buffer(chem_sim::Solution::new(Units::whole(100))),
-            LoadedBy(vec![actor]),
-            MixerFeed {
-                flow: MeteredFlow {
-                    running: true,
-                    ..default()
-                },
-                clock: 0.0,
-            },
-        ))
-        .id();
-    app.world_mut()
-        .entity_mut(source)
-        .insert(crate::containers::InSlot(machine));
-    tick_mixer_feeds(app.world_mut(), 0.1);
-    assert_eq!(
-        app.world().get::<LoadedBy>(machine).unwrap().0,
-        vec![actor, other],
-        "metering must retain the mixer's earlier loader"
+#[test]
+fn feeding_over_the_catalyst_bed_reacts_without_the_catalyst_entering_the_batch() {
+    let (mut app, bench, _) = app();
+    let db = app.world().resource::<ChemDb>();
+    let (carbon, fluorine, sugar) = (
+        db.reagent("carbon"),
+        db.reagent("fluorine"),
+        db.reagent("sugar"),
     );
+    let (copper, helbital) = (db.reagent("copper"), db.reagent("helbital"));
+    let feed = vessel(&mut app, bench, BenchSocket::FeedA, "carbon", 5.0);
+    for id in [fluorine, sugar] {
+        let _ = app
+            .world_mut()
+            .get_mut::<Container>(feed)
+            .unwrap()
+            .solution
+            .add_profiled(id, Units::whole(5), 0.8, 7.0);
+    }
+    let reaction = vessel(&mut app, bench, BenchSocket::Reaction, "water", 0.0);
+    let bed = vessel(&mut app, bench, BenchSocket::Catalyst, "copper", 2.0);
+    app.update();
+    send(
+        &mut app,
+        bench,
+        ClientId::Server,
+        1,
+        BenchAction::Feed {
+            index: 0,
+            running: true,
+            rate: 2.0,
+            target: None,
+        },
+    );
+    advance(&mut app, 200);
+
+    let made = app
+        .world()
+        .get::<Container>(reaction)
+        .unwrap()
+        .solution
+        .clone();
+    assert!(made.volume_of(helbital).is_positive());
+    assert_eq!(made.volume_of(copper), Units::ZERO);
+    // Five reaction-units at 1% each wore the copper from 80% to 75%, and
+    // the helbital it made could not come out purer than that as it went.
+    let worn = app
+        .world()
+        .get::<Container>(bed)
+        .unwrap()
+        .solution
+        .purity_of(copper);
+    assert!((worn - 0.75).abs() < 0.001, "{worn}");
+    assert!(made.purity_of(helbital) < 0.8);
+    assert!(made.purity_of(helbital) >= worn - 0.001);
+    // The feed ran dry long ago and the grace has passed: the bed no longer
+    // counts, so ingredients added straight to the reactor just sit there.
+    for id in [carbon, fluorine, sugar] {
+        let _ = app
+            .world_mut()
+            .get_mut::<Container>(reaction)
+            .unwrap()
+            .solution
+            .add_profiled(id, Units::whole(3), 0.8, 7.0);
+    }
+    advance(&mut app, 50);
+    assert_eq!(
+        app.world()
+            .get::<Container>(reaction)
+            .unwrap()
+            .solution
+            .volume_of(carbon),
+        Units::whole(3)
+    );
+    let bed_contents = &app.world().get::<Container>(bed).unwrap();
+    assert_eq!(bed_contents.kind, ContainerKind::Beaker);
+    assert_eq!(
+        bed_contents.solution.volume_of(copper),
+        Units::from_f64(2.0)
+    );
+
+    send(&mut app, bench, ClientId::Server, 2, BenchAction::Dump);
+    assert!(app
+        .world()
+        .get::<Container>(bed)
+        .unwrap()
+        .solution
+        .is_empty());
 }

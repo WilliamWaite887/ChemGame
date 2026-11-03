@@ -8,13 +8,14 @@ impl Plugin for BenchPresentationPlugin {
             Update,
             (
                 dress_benches,
-                dress_kits,
                 clear_decorative_tools,
                 align_vessels,
+                hide_catalyst_glass,
                 animate_apparatus,
                 animate_flow_particles,
                 animate_outlets,
                 animate_surface_ripples,
+                animate_catalyst_gas,
             )
                 .chain()
                 .run_if(in_state(AppState::Playing)),
@@ -58,6 +59,30 @@ struct Outlet {
     index: usize,
     start: Vec3,
 }
+/// A feed's falling stream while a catalyst is in the chamber, in place of
+/// its plain [`Outlet`]: its own vertex-coloured mesh fades from the feed's
+/// colour at the chamber top to the reactor's by the chamber base.
+#[derive(Component)]
+struct OutletFade {
+    bench: Entity,
+    index: usize,
+    start: Vec3,
+    mesh: Handle<Mesh>,
+}
+
+/// A unit cylinder cut into enough rings for a smooth fade along its length.
+fn fade_mesh() -> Mesh {
+    let mut builder = Cylinder::new(1.0, 1.0).mesh();
+    builder.resolution = 10;
+    builder.segments = 24;
+    let mut mesh = builder.build();
+    let white = vec![[1.0, 1.0, 1.0, 1.0]; mesh.count_vertices()];
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, white);
+    mesh
+}
+/// The catalyst, drawn as a coloured gas filling the chamber.
+#[derive(Component)]
+struct CatalystGas(Entity);
 #[derive(Component)]
 struct SurfaceRipple {
     bench: Entity,
@@ -73,7 +98,7 @@ struct ModuleVisual {
     kind: BenchModuleKind,
 }
 
-fn beam(a: Vec3, b: Vec3, radius: f32) -> Transform {
+pub(crate) fn beam(a: Vec3, b: Vec3, radius: f32) -> Transform {
     let delta = b - a;
     Transform::from_translation((a + b) * 0.5)
         .with_rotation(Quat::from_rotation_arc(Vec3::Y, delta.normalize_or_zero()))
@@ -576,15 +601,250 @@ fn dress_piping(
             Transform::default(),
             Visibility::Hidden,
         ));
+        if route.index < 2 {
+            let mesh = meshes.add(fade_mesh());
+            parent.spawn((
+                OutletFade {
+                    bench,
+                    index: route.index,
+                    start,
+                    mesh: mesh.clone(),
+                },
+                Mesh3d(mesh),
+                MeshMaterial3d(materials.add(StandardMaterial {
+                    unlit: true,
+                    ..default()
+                })),
+                Transform::default(),
+                Visibility::Hidden,
+            ));
+        }
+    }
+
+    // The catalyst chamber the feeds fall through: glass between steel caps,
+    // a stub into the reactor, and a dump line from its side to a drain.
+    use super::piping::{dump_route, CHAMBER_BOTTOM, CHAMBER_CENTRE, CHAMBER_RADIUS, CHAMBER_TOP};
+    let axis = |y: f32| Vec3::new(CHAMBER_CENTRE.x, y, CHAMBER_CENTRE.y);
+    parent.spawn((
+        Name::new("Bench catalyst chamber"),
+        Mesh3d(cylinder.clone()),
+        MeshMaterial3d(glass.clone()),
+        beam(axis(CHAMBER_BOTTOM), axis(CHAMBER_TOP), CHAMBER_RADIUS),
+    ));
+    for y in [CHAMBER_BOTTOM, CHAMBER_TOP] {
+        parent.spawn((
+            Mesh3d(cylinder.clone()),
+            MeshMaterial3d(steel.clone()),
+            beam(axis(y - 0.006), axis(y + 0.006), CHAMBER_RADIUS + 0.006),
+        ));
+    }
+    parent.spawn((
+        Mesh3d(cylinder.clone()),
+        MeshMaterial3d(glass.clone()),
+        beam(
+            axis(CHAMBER_BOTTOM - 0.03),
+            axis(CHAMBER_BOTTOM),
+            OUTER_RADIUS,
+        ),
+    ));
+    parent.spawn((
+        CatalystGas(bench),
+        Mesh3d(cylinder.clone()),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            alpha_mode: AlphaMode::Blend,
+            unlit: true,
+            ..default()
+        })),
+        beam(
+            axis(CHAMBER_BOTTOM + 0.007),
+            axis(CHAMBER_TOP - 0.007),
+            CHAMBER_RADIUS - 0.004,
+        ),
+        Visibility::Hidden,
+    ));
+    let dump = dump_route();
+    parent.spawn((
+        Name::new("Bench catalyst dump line"),
+        Mesh3d(meshes.add(tube_mesh(&dump.points, OUTER_RADIUS, INNER_RADIUS))),
+        MeshMaterial3d(glass.clone()),
+        Transform::default(),
+    ));
+    for (at, direction) in &dump.unions {
+        parent.spawn((
+            Mesh3d(sleeve.clone()),
+            MeshMaterial3d(union.clone()),
+            beam(*at - *direction * 0.009, *at + *direction * 0.009, 1.0),
+        ));
+    }
+    parent.spawn((
+        Mesh3d(valve_body.clone()),
+        MeshMaterial3d(union.clone()),
+        beam(
+            dump.valve - Vec3::X * 0.022,
+            dump.valve + Vec3::X * 0.022,
+            1.0,
+        ),
+    ));
+    parent.spawn((
+        Mesh3d(cube.clone()),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.78, 0.2, 0.16),
+            metallic: 0.35,
+            ..default()
+        })),
+        Transform::from_translation(dump.valve + Vec3::Z * 0.043)
+            .with_scale(Vec3::new(0.012, 0.009, 0.060)),
+    ));
+    let drain = *dump.points.last().unwrap();
+    parent.spawn((
+        Mesh3d(cylinder.clone()),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.08, 0.09, 0.1),
+            metallic: 0.6,
+            perceptual_roughness: 0.5,
+            ..default()
+        })),
+        beam(drain - Vec3::Y * 0.003, drain + Vec3::Y * 0.003, 0.028),
+    ));
+}
+
+/// The catalyst's own glass is never drawn: the chamber is its vessel.
+fn hide_catalyst_glass(
+    mut visuals: Query<
+        (&crate::containers::ContainerVisual, &mut Visibility),
+        Added<crate::containers::ContainerVisual>,
+    >,
+    slots: Query<&InBench>,
+) {
+    for (visual, mut visibility) in &mut visuals {
+        if slots
+            .get(visual.0)
+            .is_ok_and(|slot| slot.socket == BenchSocket::Catalyst)
+        {
+            *visibility = Visibility::Hidden;
+        }
     }
 }
 
-fn animate_outlets(
+/// Thicker the more catalyst there is, stirring while a feed pours through,
+/// clouding toward grey as it wears.
+fn animate_catalyst_gas(
+    time: Res<Time>,
+    db: Res<ChemDb>,
     benches: Query<&BenchState>,
     liquids: Query<(&InBench, &Container)>,
-    mut outlets: Query<(&Outlet, &mut Transform, &mut Visibility), Without<ValveHandle>>,
-    mut handles: Query<(&ValveHandle, &mut Transform), Without<Outlet>>,
+    mut gases: Query<(
+        &CatalystGas,
+        &mut Visibility,
+        &MeshMaterial3d<StandardMaterial>,
+    )>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
+    for (gas, mut visibility, material) in &mut gases {
+        let bed = liquids
+            .iter()
+            .find(|(s, _)| s.bench == gas.0 && s.socket == BenchSocket::Catalyst)
+            .map(|(_, c)| &c.solution)
+            .filter(|s| !s.is_empty());
+        *visibility = if bed.is_some() {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        let Some(bed) = bed else {
+            continue;
+        };
+        let fill = (bed.total_volume().as_f32() / ContainerKind::Beaker.capacity().as_f32())
+            .clamp(0.0, 1.0);
+        let flowing = benches
+            .get(gas.0)
+            .is_ok_and(|s| s.flowing[..2].iter().any(|moved| moved.is_positive()));
+        let swirl = if flowing {
+            0.5 + 0.5 * (time.elapsed_secs() * 6.0).sin()
+        } else {
+            0.0
+        };
+        let wear = 1.0 - bed.average_purity();
+        let [r, g, b] = bed.color(&db.reagents).map(|c| c + (0.35 - c) * wear);
+        if let Some(mut material) = materials.get_mut(material) {
+            material.base_color = Color::srgba(r, g, b, 0.14 + 0.32 * fill + 0.12 * swirl);
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn animate_outlets(
+    db: Res<ChemDb>,
+    benches: Query<&BenchState>,
+    liquids: Query<(&InBench, &Container)>,
+    mut outlets: Query<
+        (&Outlet, &mut Transform, &mut Visibility),
+        (Without<ValveHandle>, Without<OutletFade>),
+    >,
+    mut fades: Query<
+        (&OutletFade, &mut Transform, &mut Visibility),
+        (Without<ValveHandle>, Without<Outlet>),
+    >,
+    mut handles: Query<(&ValveHandle, &mut Transform), (Without<Outlet>, Without<OutletFade>)>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    use super::piping::{CHAMBER_BOTTOM, CHAMBER_TOP};
+    let chambered = |bench: Entity| {
+        liquids.iter().any(|(s, c)| {
+            s.bench == bench && s.socket == BenchSocket::Catalyst && !c.solution.is_empty()
+        })
+    };
+    let reactor = |bench: Entity| {
+        liquids
+            .iter()
+            .find(|(s, _)| s.bench == bench && s.socket == BenchSocket::Reaction)
+            .map(|(_, c)| c)
+    };
+    for (fade, mut transform, mut visibility) in &mut fades {
+        let state = benches.get(fade.bench).ok();
+        let receiver = reactor(fade.bench);
+        let active =
+            chambered(fade.bench) && state.is_some_and(|s| s.flowing[fade.index].is_positive());
+        let (Some(state), Some(receiver), true) = (state, receiver, active) else {
+            *visibility = Visibility::Hidden;
+            continue;
+        };
+        *visibility = Visibility::Inherited;
+        let (_, height, center) = crate::containers::liquid_geometry(receiver.kind);
+        let fraction = (receiver.solution.total_volume().as_f32()
+            / receiver.kind.capacity().as_f32())
+        .clamp(0.0, 1.0);
+        let surface = BenchSocket::Reaction.vessel_offset(receiver.kind).y + center - height * 0.5
+            + height * fraction;
+        let top = fade.start.y;
+        *transform = beam(
+            fade.start,
+            Vec3::new(fade.start.x, surface, fade.start.z),
+            0.0045,
+        );
+        let feed = state.flow_colors[fade.index];
+        let made = receiver.solution.color(&db.reagents);
+        let Some(mut mesh) = meshes.get_mut(&fade.mesh) else {
+            continue;
+        };
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            continue;
+        };
+        // Local y runs -0.5 at the chamber top to 0.5 at the surface.
+        let colors: Vec<[f32; 4]> = positions
+            .iter()
+            .map(|p| {
+                let y = top + (p[1] + 0.5) * (surface - top);
+                let t = ((top - y) / (CHAMBER_TOP - CHAMBER_BOTTOM)).clamp(0.0, 1.0);
+                let s = t * t * (3.0 - 2.0 * t);
+                let c: [f32; 3] = std::array::from_fn(|i| feed[i] + (made[i] - feed[i]) * s);
+                Color::srgb(c[0], c[1], c[2]).to_linear().to_f32_array()
+            })
+            .collect();
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    }
     for (outlet, mut transform, mut visibility) in &mut outlets {
         let socket = if outlet.index == 2 {
             BenchSocket::Collection
@@ -598,7 +858,9 @@ fn animate_outlets(
             && benches
                 .get(outlet.bench)
                 .is_ok_and(|s| s.flowing[outlet.index].is_positive());
-        *visibility = if active {
+        // Through a loaded chamber its `OutletFade` falls instead.
+        let faded = outlet.index < 2 && chambered(outlet.bench);
+        *visibility = if active && !faded {
             Visibility::Inherited
         } else {
             Visibility::Hidden
@@ -693,27 +955,6 @@ fn animate_surface_ripples(
                 (1.0 - ripple.phase) * 0.55,
             );
         }
-    }
-}
-
-fn dress_kits(
-    mut commands: Commands,
-    added: Query<(Entity, &BenchModuleKit), Added<BenchModuleKit>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
-    for (entity, kit) in &added {
-        crate::containers::dress_item_visual(
-            &mut commands,
-            entity,
-            meshes.add(Cuboid::new(0.25, 0.12, 0.2)),
-            materials.add(StandardMaterial {
-                base_color: Color::srgb(0.25, 0.65, 0.7),
-                metallic: 0.5,
-                ..default()
-            }),
-            kit.0.label(),
-        );
     }
 }
 
@@ -815,7 +1056,7 @@ fn focus_camera(world: &mut World) {
         .collect();
     let mut kinds = [ContainerKind::LargeBeaker; 4];
     for (s, c) in world.query::<(&InBench, &Container)>().iter(world) {
-        if s.bench == machine {
+        if s.bench == machine && s.socket != BenchSocket::Catalyst {
             kinds[s.socket.index()] = c.kind;
         }
     }
@@ -1000,5 +1241,30 @@ fn clear_decorative_tools(
             let Ok(next) = parents.get(parent) else { break };
             parent = next.parent();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fade_stream_spans_the_unit_height_in_many_coloured_rings() {
+        let mesh = fade_mesh();
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("positions missing")
+        };
+        let mut heights: Vec<f32> = positions.iter().map(|p| p[1]).collect();
+        heights.sort_by(f32::total_cmp);
+        heights.dedup_by(|a, b| (*a - *b).abs() < 0.0001);
+        assert!((heights[0] + 0.5).abs() < 0.0001);
+        assert!((heights[heights.len() - 1] - 0.5).abs() < 0.0001);
+        assert!(heights.len() > 20, "only {} rings", heights.len());
+        assert_eq!(
+            mesh.attribute(Mesh::ATTRIBUTE_COLOR).map(|c| c.len()),
+            Some(positions.len())
+        );
     }
 }

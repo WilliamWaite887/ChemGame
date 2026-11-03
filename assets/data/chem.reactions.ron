@@ -14,8 +14,8 @@
 // `process` controls how a recipe is allowed to begin. Omitted means Ambient:
 // ingredients react whenever they share a solution. Agitated recipes declare
 // two preparation sides. Both sides must be present in separate beakers before
-// the Mixing Chamber combines them; pouring everything into one beaker cannot
-// start them.
+// the Synthesis bench (or a pour between two held beakers) combines them;
+// pouring everything into one beaker cannot start them.
 //
 // `rate` is reaction-units per second. Omitted, an ambient recipe is
 // instantaneous: it finishes inside the pour that made it possible, exactly as
@@ -1062,7 +1062,7 @@
         priority: 22,
         hints: [
             "An organic intermediate, metal, and water form a salve; use patches for full effect.",
-            "Equal parts Oil, iron, and water at pH 5 to 10; package as patches in the Mixing Chamber.",
+            "Equal parts Oil, iron, and water at pH 5 to 10; package as patches at the packager.",
         ],
     ),
     (

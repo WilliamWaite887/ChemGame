@@ -7,10 +7,9 @@ use std::sync::{Arc, Mutex};
 pub(crate) enum Target {
     Label(Entity),
     Packaging(Entity),
-    /// A typed transfer amount at the ChemMaster 5000 or Mixing Chamber.
+    /// A typed dispense amount at the ChemMaster 5000.
     Amount(Entity),
     BenchNumber(Entity, u8),
-    Search,
     SaveName,
     NewCareerName,
 }
@@ -192,15 +191,13 @@ fn select_and_edit(
     mut events: MessageReader<KeyboardInput>,
     modes: Query<&InteractionMode, With<LocalPlayer>>,
     labels: Option<Res<crate::labels::LabelDraft>>,
-    packaging: Option<Res<crate::ui::mixing::PackagingDraft>>,
-    amount: Option<Res<crate::ui::mixing::AmountDraft>>,
-    book: Option<Res<crate::textbook::TextbookView>>,
+    packaging: Option<Res<crate::ui::packager::PackagingDraft>>,
+    amount: Option<Res<crate::ui::packager::AmountDraft>>,
     bench: Option<Res<crate::bench::ui::BenchNumberDraft>>,
     rename: Option<Res<crate::menu::PendingRename>>,
     new_career: Option<Res<crate::menu::PendingNewCareer>>,
     menu_screen: Option<Res<State<crate::menu::MenuScreen>>>,
     paused: Res<Paused>,
-    pause_screen: Option<Res<crate::settings::PauseScreen>>,
 ) {
     let selected = if menu_screen
         .as_ref()
@@ -218,14 +215,6 @@ fn select_and_edit(
             .as_ref()
             .filter(|rename| rename.source.is_some())
             .map(|rename| (Target::SaveName, rename.draft.clone(), 64))
-    } else if paused.0
-        && pause_screen
-            .as_ref()
-            .is_some_and(|s| **s == crate::settings::PauseScreen::Textbook)
-    {
-        book.as_ref()
-            .filter(|b| b.searching)
-            .map(|b| (Target::Search, b.query.clone(), 64))
     } else if !paused.0 {
         if let Some(InteractionMode::Labelling(entity)) = modes.iter().next() {
             labels.as_ref().map(|draft| {
@@ -648,7 +637,7 @@ mod tests {
     #[test]
     fn unicode_cursor_delete_and_limits_are_shared() {
         let mut session = Session {
-            target: Some(Target::Search),
+            target: Some(Target::SaveName),
             limit: 4,
             ..default()
         };
@@ -661,9 +650,9 @@ mod tests {
         session.key(KeyCode::Delete, None);
         assert_eq!(session.text, "az");
         // Control characters are the only thing every field filters out; a
-        // newline pasted into a search box must not become part of the query.
+        // newline pasted into a name field must not become part of the name.
         let mut pasted = Session {
-            target: Some(Target::Search),
+            target: Some(Target::SaveName),
             limit: 64,
             ..default()
         };
@@ -691,7 +680,7 @@ mod tests {
         let mut editor = TextEntry {
             session: Session {
                 id: 2,
-                target: Some(Target::Search),
+                target: Some(Target::SaveName),
                 limit: 64,
                 steam_open: true,
                 ..default()

@@ -2142,7 +2142,7 @@ mod tests {
     #[test]
     fn machine_loops_follow_only_their_own_live_state() {
         assert_eq!(
-            desired_machine_loops(MachineKind::MixingChamber, true, false),
+            desired_machine_loops(MachineKind::Packager, true, false),
             (true, false)
         );
         assert_eq!(

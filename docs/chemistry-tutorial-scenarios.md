@@ -132,10 +132,9 @@ Automated checks establish quantities, timing, boundaries, conservation and
 serialization. They do not establish whether an unfamiliar player understands
 the sound, can read a changing pool, or finds a lesson enjoyable.
 
-`cargo build --offline` passed. The debug-only rendered harness can be rerun with
-`./tools/run-chemistry-playtest.ps1 -Mode solo` or `-Mode coop`; it uses isolated
-application-data directories and writes evidence under `target/chemistry-playtest`.
-The co-op script waits for the host's sandbox result before launching the client.
+`cargo build --offline` passed. The debug-only rendered harness that produced the
+results below drove the Mixing Chamber and was removed on 2026-11-02, when the
+Mixing Chamber became the packager.
 
 - **Host/client with late join: PASS.** Both reports verify a merged 10u Ash
   spill and an intact collapsed body with the exact damage from one internal

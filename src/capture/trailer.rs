@@ -96,7 +96,7 @@ pub(super) fn reset_shot(world: &mut World) {
         .collect();
     let Some(&(_, _, origin, front)) = machines
         .iter()
-        .find(|(_, k, _, _)| *k == MachineKind::MixingChamber)
+        .find(|(_, k, _, _)| *k == MachineKind::Packager)
     else {
         return;
     };
@@ -340,7 +340,7 @@ mod tests {
             .unwrap(),
         ));
         world.spawn((
-            Machine::new(MachineKind::MixingChamber),
+            Machine::new(MachineKind::Packager),
             Transform::default(),
             crate::machines::Facing(Vec3::Z),
         ));

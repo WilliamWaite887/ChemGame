@@ -1,0 +1,10 @@
+// HPLC purification yield. Of the chosen chemical, a clean sample keeps
+// `kept` (or `recovered_kept` when the chemical reverts to its precursor).
+// A crowded column carries some of the chosen chemical out with the rejects:
+// the kept fraction falls by `crowding` x the share of everything else.
+//   clean: 90%   25% junk: ~79%   half junk: ~68%
+(
+    kept: 0.9,
+    recovered_kept: 0.6,
+    crowding: 0.5,
+)
