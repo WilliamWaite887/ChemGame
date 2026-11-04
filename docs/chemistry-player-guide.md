@@ -119,6 +119,19 @@ ingredients that belong to Botany, Cargo, minerals, or salvage.
 Use small dispense steps for final corrections. Large buttons are for measured
 bulk stock, not pH tuning.
 
+### Stock tanks
+
+Mastering an ingredient (three successful batches that use one you made) lets
+Tech Lindqvist hang one more stock tank on the manifold above the glassware
+rack, up to four. Tanks are bought with credits from the Engineering shop.
+
+A tank holds 200u and is shared by both ChemMasters. With a beaker loaded,
+**Fill** pours the whole beaker in, the tank's swatch draws the selected
+transfer volume back out, and **Drain** pours the tank away. A tank is ordinary
+glassware: whatever is poured in mixes and reacts there, and every draw comes
+out with the tank's real purity and any contamination. One careless fill spoils
+the stock until it is drained.
+
 ### Reaction Chamber
 
 The chamber heats or cools a loaded container toward a target. Its forecast
@@ -292,8 +305,8 @@ follows recorded prerequisites (Bicaridine → preparing Inaprovaline), lists ea
 input beside its authored ratio, and reports the batch: missing inputs, sides
 mixed in one vessel, prepared, reacting, blocked by temperature, pH, purity or
 a catalyst, or product formed. It only reads glassware you filled yourself or
-the instrument you have open. Click a step to stay on it; mastered ingredients
-skip their branch. An unrecorded prerequisite shows only the hints you have
+the instrument you have open. Click a step to stay on it; an ingredient held
+in a stock tank skips its branch. An unrecorded prerequisite shows only the hints you have
 unlocked.
 
 ## Progression path

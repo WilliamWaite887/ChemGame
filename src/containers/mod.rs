@@ -146,18 +146,21 @@ pub enum ContainerKind {
     /// A sealed 50u bulk supply container from the packager: measured out by
     /// whoever receives it, so never graded as a single dose.
     BulkContainer,
+    /// A 200u stock tank on the wall manifold above the glassware rack
+    /// (`machines::tanks`). Fixed in place: never picked up or packaged.
+    StockTank,
 }
 
 impl ContainerKind {
     /// Ordered wire schema. Container variants are append-only because serde's
     /// binary representation uses their discriminants in multiplayer.
-    pub const NETWORK_SCHEMA: &'static str = "Beaker|LargeBeaker|Bottle|Pill|Syringe|ChemicalCharge5|ChemicalCharge10|ChemicalCharge20|SprayBottle|Patch|PhPaper|PhPaperStrongAcid|PhPaperAcid|PhPaperNeutral|PhPaperBase|PhPaperStrongBase|SmokeProjector|SyringeGun|PressureSprayer|WaterGun|Mop|ChemicalJet|BulkContainer";
+    pub const NETWORK_SCHEMA: &'static str = "Beaker|LargeBeaker|Bottle|Pill|Syringe|ChemicalCharge5|ChemicalCharge10|ChemicalCharge20|SprayBottle|Patch|PhPaper|PhPaperStrongAcid|PhPaperAcid|PhPaperNeutral|PhPaperBase|PhPaperStrongBase|SmokeProjector|SyringeGun|PressureSprayer|WaterGun|Mop|ChemicalJet|BulkContainer|StockTank";
 
     /// Every variant, in no particular order. Unlike [`Self::NETWORK_SCHEMA`]
     /// this is not wire-sensitive — it only drives which label textures
     /// `load_container_assets` loads up front — so nothing stops it being
     /// reordered or extended freely.
-    pub const ALL: [ContainerKind; 23] = [
+    pub const ALL: [ContainerKind; 24] = [
         ContainerKind::Beaker,
         ContainerKind::LargeBeaker,
         ContainerKind::Bottle,
@@ -181,6 +184,7 @@ impl ContainerKind {
         ContainerKind::Mop,
         ContainerKind::ChemicalJet,
         ContainerKind::BulkContainer,
+        ContainerKind::StockTank,
     ];
 
     pub fn capacity(self) -> Units {
@@ -189,6 +193,7 @@ impl ContainerKind {
             ContainerKind::LargeBeaker => Units::whole(100),
             ContainerKind::Bottle => Units::whole(30),
             ContainerKind::BulkContainer => Units::whole(50),
+            ContainerKind::StockTank => Units::whole(200),
             ContainerKind::Pill => Units::whole(20),
             // Isolates the balance question to reach alone — a Syringe Gun
             // draws and injects exactly like a Syringe otherwise.
@@ -221,6 +226,7 @@ impl ContainerKind {
             ContainerKind::LargeBeaker => "Large Beaker",
             ContainerKind::Bottle => "Bottle",
             ContainerKind::BulkContainer => "Bulk Container",
+            ContainerKind::StockTank => "Stock Tank",
             ContainerKind::Pill => "Pill",
             ContainerKind::Syringe => "Syringe",
             ContainerKind::ChemicalCharge5 => "Chemical Charge (5s)",
@@ -276,6 +282,7 @@ impl ContainerKind {
             ContainerKind::ChemicalJet => "textures/items/pressure_sprayer.png",
             // ponytail: shares the bottle's label art until it gets its own.
             ContainerKind::BulkContainer => "textures/items/bottle.png",
+            ContainerKind::StockTank => "textures/items/beaker.png",
         }
     }
 
@@ -286,6 +293,7 @@ impl ContainerKind {
             ContainerKind::LargeBeaker => (0.07, 0.17),
             ContainerKind::Bottle => (0.035, 0.10),
             ContainerKind::BulkContainer => (0.06, 0.16),
+            ContainerKind::StockTank => (0.15, 0.6),
             ContainerKind::Pill => (0.022, 0.012),
             ContainerKind::Syringe => (0.012, 0.09),
             ContainerKind::ChemicalCharge5
@@ -864,6 +872,7 @@ pub(crate) fn model_path(kind: ContainerKind) -> Option<&'static str> {
         ContainerKind::Beaker => "3dassets/glb/chem_beaker.glb",
         ContainerKind::LargeBeaker => "3dassets/glb/chem_large_beaker.glb",
         ContainerKind::Bottle => "3dassets/glb/chem_bottle.glb",
+        ContainerKind::BulkContainer => "3dassets/glb/chem_bulk_container.glb",
         ContainerKind::Syringe => "3dassets/glb/chem_syringe.glb",
         ContainerKind::ChemicalCharge5
         | ContainerKind::ChemicalCharge10
@@ -929,11 +938,25 @@ pub(crate) fn is_glassware(kind: ContainerKind) -> bool {
             | ContainerKind::PressureSprayer
             | ContainerKind::WaterGun
             | ContainerKind::ChemicalJet
+            | ContainerKind::StockTank
     )
 }
 
-/// A still, empty `kind` drawn the way [`dress_containers`] draws one, for
-/// display only: no container, nothing to pick up.
+/// The distance from an authored model's origin to its lowest point. Display
+/// shelves and the filling tray need this contact point rather than the
+/// nominal gameplay envelope (the syringe and spray bottle are asymmetric).
+pub(crate) fn display_lift(kind: ContainerKind) -> f32 {
+    match kind {
+        ContainerKind::Syringe | ContainerKind::SprayBottle => 0.05,
+        ContainerKind::ChemicalCharge5
+        | ContainerKind::ChemicalCharge10
+        | ContainerKind::ChemicalCharge20 => 0.048,
+        _ => kind.dimensions().1 * 0.5,
+    }
+}
+
+/// A still, empty container drawn the way [`dress_containers`] draws one,
+/// centred at `transform`: no container, nothing to pick up.
 pub(crate) fn spawn_display_model(
     commands: &mut Commands,
     assets: &ContainerAssets,
@@ -1069,7 +1092,7 @@ pub(crate) fn dress_containers(
         // future authored samples may arrive with a more useful replicated
         // label already, and presentation must not erase gameplay data just
         // because the local mesh was built a frame later.
-        if !crate::bench::fixed_vessel(bench) {
+        if !crate::bench::fixed_vessel(bench) && kind != ContainerKind::StockTank {
             commands
                 .entity(entity)
                 .insert_if_new(Interactable::new(kind.label()));
@@ -1227,6 +1250,9 @@ fn handle_pickup(
         if !pickable
             .get(request.target)
             .is_ok_and(|slot| !crate::bench::fixed_vessel(slot))
+            || contents
+                .get(request.target)
+                .is_ok_and(|c| c.kind == ContainerKind::StockTank)
             || held.contains(request.target)
             || inventory.contains(request.target)
         {

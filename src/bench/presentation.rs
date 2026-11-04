@@ -1,5 +1,6 @@
 use super::*;
 use crate::player::{LocalPlayer, PlayerCamera};
+use bevy::gltf::GltfAssetLabel;
 
 pub(super) struct BenchPresentationPlugin;
 impl Plugin for BenchPresentationPlugin {
@@ -107,6 +108,7 @@ pub(crate) fn beam(a: Vec3, b: Vec3, radius: f32) -> Transform {
 
 fn dress_benches(
     mut commands: Commands,
+    asset_server: Res<AssetServer>,
     benches: Query<Entity, (With<BenchState>, Without<Apparatus>)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -118,11 +120,6 @@ fn dress_benches(
             perceptual_roughness: 0.25,
             ..default()
         });
-        let ceramic = materials.add(StandardMaterial {
-            base_color: Color::srgb(0.82, 0.85, 0.82),
-            perceptual_roughness: 0.4,
-            ..default()
-        });
         let glass = materials.add(StandardMaterial {
             base_color: Color::srgba(0.55, 0.86, 0.9, 0.18),
             alpha_mode: AlphaMode::Blend,
@@ -132,49 +129,16 @@ fn dress_benches(
         let cube = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
         let cylinder = meshes.add(Cylinder::new(1.0, 1.0));
         commands.entity(bench).insert(Apparatus).with_children(|p| {
-            for socket in BenchSocket::ALL {
-                let at = socket.offset();
-                // Raised gravity stands expose the beakers and the route of the liquid.
-                if socket.index() < 2 {
-                    p.spawn((
-                        Mesh3d(cylinder.clone()),
-                        MeshMaterial3d(steel.clone()),
-                        beam(
-                            Vec3::new(at.x, 0.47, -0.23),
-                            Vec3::new(at.x, 1.23, -0.23),
-                            0.018,
-                        ),
-                    ));
-                    p.spawn((
-                        Mesh3d(cube.clone()),
-                        MeshMaterial3d(steel.clone()),
-                        Transform::from_translation(Vec3::new(at.x, at.y - 0.025, at.z))
-                            .with_scale(Vec3::new(0.24, 0.035, 0.28)),
-                    ));
-                } else {
-                    let height = if socket == BenchSocket::Reaction {
-                        0.135
-                    } else {
-                        0.035
-                    };
-                    p.spawn((
-                        Mesh3d(cylinder.clone()),
-                        MeshMaterial3d(ceramic.clone()),
-                        Transform::from_translation(at - Vec3::Y * (height * 0.5))
-                            .with_scale(Vec3::new(0.16, height, 0.16)),
-                    ));
-                    if socket == BenchSocket::Reaction {
-                        for x in [-0.08, 0.08] {
-                            p.spawn((
-                                Mesh3d(cube.clone()),
-                                MeshMaterial3d(steel.clone()),
-                                Transform::from_translation(at + Vec3::new(x, 0.035, 0.015))
-                                    .with_scale(Vec3::new(0.025, 0.07, 0.035)),
-                            ));
-                        }
-                    }
-                }
-            }
+            p.spawn((
+                Name::new("Fitted vessel stands"),
+                WorldAssetRoot(
+                    asset_server.load(GltfAssetLabel::Scene(0).from_asset(format!(
+                        "{}/bench_vessel_stands.glb",
+                        crate::lab::STATION_KIT,
+                    ))),
+                ),
+                Transform::default(),
+            ));
             dress_piping(
                 p,
                 bench,
@@ -186,52 +150,23 @@ fn dress_benches(
                 &mut materials,
             );
             for kind in BenchModuleKind::ALL {
-                let (position, scale, color) = match kind {
-                    BenchModuleKind::HeatPlate => (
-                        Vec3::new(0.23, 0.51, 0.0),
-                        Vec3::new(0.34, 0.07, 0.34),
-                        Color::srgb(0.12, 0.16, 0.18),
-                    ),
-                    BenchModuleKind::DosingPump => (
-                        Vec3::new(-0.92, 0.62, -0.24),
-                        Vec3::new(0.23, 0.24, 0.18),
-                        Color::srgb(0.12, 0.47, 0.57),
-                    ),
-                    BenchModuleKind::CoolingCoil => (
-                        Vec3::new(0.48, 0.55, -0.27),
-                        Vec3::new(0.2, 0.16, 0.18),
-                        Color::srgb(0.3, 0.58, 0.72),
-                    ),
-                    BenchModuleKind::DualFeed => (
-                        Vec3::new(-0.25, 0.55, -0.32),
-                        Vec3::new(0.34, 0.15, 0.18),
-                        Color::srgb(0.15, 0.22, 0.27),
-                    ),
+                let file = match kind {
+                    BenchModuleKind::HeatPlate => "bench_heat_plate.glb",
+                    BenchModuleKind::DosingPump => "bench_dosing_pump.glb",
+                    BenchModuleKind::CoolingCoil => "bench_cooling_module.glb",
+                    BenchModuleKind::DualFeed => "bench_dual_feed.glb",
                 };
-                let material = materials.add(StandardMaterial {
-                    base_color: color,
-                    metallic: 0.45,
-                    perceptual_roughness: 0.3,
-                    ..default()
-                });
                 p.spawn((
                     ModuleVisual { bench, kind },
-                    Mesh3d(cube.clone()),
-                    MeshMaterial3d(material),
-                    Transform::from_translation(position).with_scale(scale),
+                    WorldAssetRoot(
+                        asset_server.load(
+                            GltfAssetLabel::Scene(0)
+                                .from_asset(format!("{}/{file}", crate::lab::STATION_KIT)),
+                        ),
+                    ),
+                    Transform::default(),
                     Visibility::Hidden,
                 ));
-                if kind == BenchModuleKind::DosingPump {
-                    p.spawn((
-                        ModuleVisual { bench, kind },
-                        Mesh3d(cylinder.clone()),
-                        MeshMaterial3d(ceramic.clone()),
-                        Transform::from_xyz(-0.92, 0.65, -0.13)
-                            .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2))
-                            .with_scale(Vec3::new(0.065, 0.025, 0.065)),
-                        Visibility::Hidden,
-                    ));
-                }
                 if kind == BenchModuleKind::CoolingCoil {
                     let coil = meshes.add(Torus::new(0.085, 0.095));
                     for ring in 0..4 {
@@ -244,24 +179,19 @@ fn dress_benches(
                         ));
                     }
                 }
-                if kind == BenchModuleKind::DualFeed {
-                    for x in [-0.34, -0.17] {
-                        p.spawn((
-                            ModuleVisual { bench, kind },
-                            Mesh3d(cylinder.clone()),
-                            MeshMaterial3d(ceramic.clone()),
-                            Transform::from_xyz(x, 0.635, -0.30)
-                                .with_scale(Vec3::new(0.035, 0.02, 0.035)),
-                            Visibility::Hidden,
-                        ));
-                    }
-                }
             }
             p.spawn((
                 ThermalLamp(bench),
+                ModuleVisual {
+                    bench,
+                    kind: BenchModuleKind::HeatPlate,
+                },
                 Mesh3d(cylinder.clone()),
                 MeshMaterial3d(materials.add(StandardMaterial::default())),
-                Transform::from_xyz(0.23, 0.5, 0.21).with_scale(Vec3::new(0.035, 0.015, 0.035)),
+                Transform::from_xyz(0.30, 0.510, 0.208)
+                    .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2))
+                    .with_scale(Vec3::new(0.009, 0.004, 0.009)),
+                Visibility::Hidden,
             ));
             let bubble = meshes.add(Sphere::new(0.009));
             let bubble_material = materials.add(StandardMaterial {

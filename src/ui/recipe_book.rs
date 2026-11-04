@@ -1904,15 +1904,6 @@ pub(super) fn tree_card(
         }
         let Some(reaction) = producer else {
             card.spawn(label("raw reagent", 12.0, TEXT_DIM));
-            if let (Some(definition), Some(reagent)) = (definition, reagent) {
-                if definition.dispensable && !knowledge.is_reagent_unlocked(db, reagent) {
-                    card.spawn(label(
-                        format!("locked at ChemMaster 5000 / tier {}", definition.tier),
-                        12.0,
-                        Color::srgb(0.80, 0.60, 0.45),
-                    ));
-                }
-            }
             return;
         };
         let state = progress.state(knowledge, reaction);
@@ -1997,7 +1988,7 @@ pub(super) fn recipe_detail(
             if let Some((product,_)) = reaction.products.first() {
                 if crate::knowledge::mastery::candidate(db,*product) {
                     let key=&db.reagents.get(*product).key;
-                    entry.spawn(label(if knowledge.mastery.is_mastered(key) {"Mastered — available at the ChemMaster 5000".to_string()}else{format!("Ingredient mastery: {}/3 successful downstream batches",knowledge.mastery.progress(key))},13.0,GOOD_TEXT));
+                    entry.spawn(label(if knowledge.mastery.is_mastered(key) {"Mastered".to_string()}else{format!("Ingredient mastery: {}/3 successful downstream batches",knowledge.mastery.progress(key))},13.0,GOOD_TEXT));
                 }
             }
             if let Some(overdose) = product.and_then(|p| p.overdose) {

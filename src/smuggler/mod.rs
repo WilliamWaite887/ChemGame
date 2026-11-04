@@ -391,6 +391,8 @@ type LooseGlassware<'w, 's> = Query<
         Without<HeldBy>,
         Without<InSlot>,
         Without<Stored>,
+        // Plumbed into the wall, not something to walk off with.
+        Without<crate::machines::tanks::StockTank>,
     ),
 >;
 

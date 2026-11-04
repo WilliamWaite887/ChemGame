@@ -411,10 +411,11 @@ impl Knowledge {
             .collect()
     }
 
-    /// Whether the ChemMaster 5000 will actually hand this over right now.
+    /// Whether the ChemMaster 5000 makes this from nothing. Mastered
+    /// ingredients are not: they come out of the stock tanks the chemist
+    /// filled (`machines::tanks`).
     pub fn is_reagent_unlocked(&self, data: &ChemData, reagent: ReagentId) -> bool {
         data.reagents.get(reagent).dispensable
-            || self.mastery.is_mastered(&data.reagents.get(reagent).key)
     }
 
     /// Research points to upgrade the ChemMaster 5000 to its next tier, or `None`
@@ -530,12 +531,6 @@ impl Knowledge {
         data: &ChemData,
         mut available: HashSet<ReagentId>,
     ) -> HashSet<ReagentId> {
-        available.extend(
-            data.reagents
-                .iter()
-                .filter(|r| self.mastery.is_mastered(&r.key))
-                .map(|r| r.id),
-        );
         // Known recipes feed each other, so keep going until nothing new
         // appears rather than making a single pass.
         loop {

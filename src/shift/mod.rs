@@ -758,6 +758,9 @@ pub enum NpcRequisitionKind {
     /// locker. Appended: client messages carry the variant index.
     IvyCrop(produce::ProduceId),
     LindqvistBench(crate::bench::BenchModuleKind),
+    /// A stock tank, hung on the manifold on purchase; one per mastered
+    /// ingredient (`machines::tanks`).
+    LindqvistTank,
 }
 
 impl NpcRequisitionKind {
@@ -773,7 +776,8 @@ impl NpcRequisitionKind {
             | NpcRequisitionKind::LindqvistWrench
             | NpcRequisitionKind::LindqvistAxe
             | NpcRequisitionKind::LindqvistChemicalJet
-            | NpcRequisitionKind::LindqvistBench(_) => "Tech Lindqvist",
+            | NpcRequisitionKind::LindqvistBench(_)
+            | NpcRequisitionKind::LindqvistTank => "Tech Lindqvist",
             NpcRequisitionKind::BexBaton | NpcRequisitionKind::BexStaff => crate::social::BEX,
         }
     }
@@ -843,6 +847,7 @@ impl NpcRequisitionKind {
                 (crate::bench::BenchCatalog::default().module_prices[module.index()] / PRICE_SCALE)
                     as i32
             }
+            NpcRequisitionKind::LindqvistTank => machines::tanks::TANK_COST,
             NpcRequisitionKind::LindqvistSyringeGun => SYRINGE_GUN_COST,
             NpcRequisitionKind::LindqvistPressureSprayer => PRESSURE_SPRAYER_COST,
             NpcRequisitionKind::LindqvistWrench => WRENCH_COST,
@@ -890,8 +895,8 @@ impl NpcRequisitionKind {
             | NpcRequisitionKind::BexBaton
             | NpcRequisitionKind::BexStaff
             | NpcRequisitionKind::LindqvistAxe => vec![None],
-            // Fitted to every bench on purchase; nothing is posted.
-            NpcRequisitionKind::LindqvistBench(_) => Vec::new(),
+            // Fitted on purchase; nothing is posted.
+            NpcRequisitionKind::LindqvistBench(_) | NpcRequisitionKind::LindqvistTank => Vec::new(),
         }
     }
 
@@ -993,7 +998,7 @@ pub fn apply_npc_requisition(
             restock::queue_glassware_purchase(pending, pack.beakers, pack.large);
             true
         }
-        NpcRequisitionKind::LindqvistBench(_) => true,
+        NpcRequisitionKind::LindqvistBench(_) | NpcRequisitionKind::LindqvistTank => true,
         NpcRequisitionKind::LindqvistOverclock => {
             if let Some(mut existing) = overclocks.iter_mut().next() {
                 existing.charges += machines::OVERCLOCK_CHARGES;
@@ -1184,6 +1189,10 @@ fn handle_npc_requisition(
     mut botany: Option<ResMut<crate::utility_ai::BotanyWorkState>>,
     mut radio: ResMut<RadioLog>,
     mut knowledge: Option<ResMut<Knowledge>>,
+    (racks, tanks): (
+        Query<(Entity, &Transform, &Machine)>,
+        Query<&machines::tanks::StockTank>,
+    ),
 ) {
     // Only `StationData` is unconditionally required — `catalog` is Ivy-only
     // and is threaded through as an `Option`, so Sato's/Lindqvist's own
@@ -1194,6 +1203,8 @@ fn handle_npc_requisition(
     };
     let empty = crate::estrangement::Estranged::default();
     let estranged = estranged.as_deref().unwrap_or(&empty);
+    // Updated as tanks are hung: two purchases in one frame need two bays.
+    let mut owned: Vec<u8> = tanks.iter().map(|t| t.bay).collect();
     for request in requests.read() {
         if !is_board(request.board, &boards) {
             continue;
@@ -1205,6 +1216,17 @@ fn handle_npc_requisition(
             }) {
                 continue;
             }
+        }
+        let rack = racks
+            .iter()
+            .find(|(_, _, m)| m.kind == MachineKind::GlasswareRack);
+        if request.kind == NpcRequisitionKind::LindqvistTank
+            && (rack.is_none()
+                || !knowledge
+                    .as_ref()
+                    .is_some_and(|k| owned.len() < machines::tanks::allowed(&k.mastery)))
+        {
+            continue;
         }
         let already_present = produce::courier_present(request.kind.owner(), &present_crew);
         let needs = request
@@ -1237,6 +1259,9 @@ fn handle_npc_requisition(
             if let Some(k) = knowledge.as_mut() {
                 k.mastery.purchased_modules.insert(module.index());
             }
+        }
+        if let (NpcRequisitionKind::LindqvistTank, Some((rack, at, _))) = (request.kind, rack) {
+            owned.extend(machines::tanks::hang_tank(&mut commands, rack, at, &owned));
         }
         radio.push(
             RadioEntry::new(

@@ -38,6 +38,70 @@ pub(super) fn base_stock_groups(db: &ChemDb) -> Vec<(&'static str, Vec<GridChip<
         .collect()
 }
 
+/// One tank: its contents as a swatch you draw from, then Fill and Drain.
+fn tank_row(
+    section: &mut ChildSpawnerCommands,
+    db: &ChemDb,
+    tank: Entity,
+    container: &Container,
+    loaded: bool,
+) {
+    use crate::machines::tanks::TankOp;
+    let solution = &container.solution;
+    let capacity = container.kind.capacity();
+    let main = solution
+        .iter()
+        .max_by_key(|&(_, units)| units)
+        .map(|(id, _)| db.reagents.get(id));
+    let (text, swatch) = match main {
+        Some(reagent) => {
+            let others = solution.iter().count() - 1;
+            (
+                format!(
+                    "{}{} · {}/{} · {:.0}%",
+                    reagent.name,
+                    if others > 0 {
+                        format!(" +{others}")
+                    } else {
+                        String::new()
+                    },
+                    solution.total_volume(),
+                    capacity,
+                    solution.average_purity() * 100.0
+                ),
+                Color::srgb(reagent.color[0], reagent.color[1], reagent.color[2]),
+            )
+        }
+        None => (format!("Empty · 0u/{capacity}"), TEXT_DIM),
+    };
+    section.spawn(wrap_row()).with_children(|row| {
+        row.spawn(chip_button(
+            text,
+            swatch,
+            2.0 * BASE_STOCK_CHIP_WIDTH,
+            PanelAction::Tank(tank, TankOp::Draw),
+        ));
+        row.spawn(styled_button(
+            "Fill",
+            PanelAction::Tank(tank, TankOp::Fill),
+            if loaded {
+                ButtonTone::Choice
+            } else {
+                ButtonTone::Disabled
+            },
+        ));
+        row.spawn(styled_button(
+            "Drain",
+            PanelAction::Tank(tank, TankOp::Drain),
+            if main.is_some() {
+                ButtonTone::Caution
+            } else {
+                ButtonTone::Disabled
+            },
+        ));
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn chemmaster5000_body(
     panel: &mut ChildSpawnerCommands,
@@ -50,6 +114,7 @@ pub(super) fn chemmaster5000_body(
     reacting: bool,
     icons: &BookIconAssets,
     draft: &packager::AmountDraft,
+    tanks: &[(Entity, &Container)],
 ) {
     let selected = amount.map(|a| a.0).unwrap_or(Units::whole(10));
 
@@ -244,31 +309,23 @@ pub(super) fn chemmaster5000_body(
                         "Select a reagent by swatch and name; it enters the loaded vessel.",
                         |section| {
                             chip_grid(section, BASE_STOCK_CHIP_WIDTH, base_stock_groups(db));
-                            let mut stock: Vec<_> = db
-                                .reagents
-                                .iter()
-                                .filter(|r| knowledge.mastery.is_mastered(&r.key))
-                                .collect();
-                            stock.sort_by(|a, b| a.name.cmp(&b.name));
-                            if !stock.is_empty() {
-                                section.spawn(label("MASTERED INGREDIENTS", 13.0, GOOD_TEXT));
-                                let chips = stock
-                                    .into_iter()
-                                    .map(|r| GridChip {
-                                        label: r.name.clone(),
-                                        swatch: Color::srgb(r.color[0], r.color[1], r.color[2]),
-                                        action: PanelAction::Dispense(r.id),
-                                        selected: false,
-                                    })
-                                    .collect();
-                                chip_grid(
-                                    section,
-                                    BASE_STOCK_CHIP_WIDTH,
-                                    vec![("Automatic stock", chips)],
-                                );
-                            }
                         },
                     );
+
+                    if !tanks.is_empty() {
+                        instrument_card(
+                            controls,
+                            icons,
+                            BookIcon::RawReagent,
+                            "STOCK TANKS",
+                            "Chemistry made here, kept on the wall manifold for both ChemMasters.",
+                            |section| {
+                                for (tank, container) in tanks {
+                                    tank_row(section, db, *tank, container, loaded.is_some());
+                                }
+                            },
+                        );
+                    }
 
                     instrument_card(
                         controls,

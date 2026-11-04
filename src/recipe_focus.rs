@@ -83,11 +83,14 @@ pub struct Observed<'a> {
     /// Catalysts it reacts over without containing them: the catalyst bed of
     /// the bench this vessel feeds or reacts on.
     pub nearby: &'a [(ReagentId, Units, f32)],
+    /// A stock tank: counts toward what the lab has, never the vessel being
+    /// worked in.
+    pub stock: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
-    /// The ChemMaster hands it over, mastered ingredients included.
+    /// The ChemMaster hands it over: a base reagent, or a stock tank holds it.
     Stock,
     /// Comes out of the Grinder.
     Grind,
@@ -215,6 +218,19 @@ pub fn evaluate(
     observed: &[Observed],
 ) -> Option<Evaluation> {
     let root = focus.root.filter(|root| knowledge.is_known(*root))?;
+    let vessels: Vec<Observed> = observed.iter().filter(|o| !o.stock).copied().collect();
+    let stocked = |reagent| {
+        observed
+            .iter()
+            .any(|o| o.stock && o.solution.volume_of(reagent).is_positive())
+    };
+    let source = |db: &ChemDb, knowledge: &Knowledge, reagent| {
+        if stocked(reagent) {
+            Source::Stock
+        } else {
+            source(db, knowledge, reagent)
+        }
+    };
     let pinned = focus
         .pinned
         .and_then(|pin| path_to(db, knowledge, root, pin, &mut HashSet::new()));
@@ -227,7 +243,7 @@ pub fn evaluate(
         loop {
             let current = db.reactions.get(*path.last().unwrap());
             if matches!(
-                status(db, current, observed),
+                status(db, current, &vessels),
                 Status::Reacting | Status::Formed(_) | Status::Paused { .. }
             ) {
                 break;
@@ -261,11 +277,11 @@ pub fn evaluate(
         Source::Unknown(reaction) if input.have == Units::ZERO => Some(reaction),
         _ => None,
     });
-    let status = status(db, step, observed);
+    let status = status(db, step, &vessels);
     let workstation = workstation(step, &status, &inputs);
     Some(Evaluation {
         root,
-        yields: yields(step, &working(step, observed)),
+        yields: yields(step, &working(step, &vessels)),
         path,
         inputs,
         status,
@@ -595,11 +611,13 @@ pub(crate) fn evaluate_local(
                 c.map(|s| s.0),
                 bench.map(|s| s.bench),
             ]);
-            (open || crate::inspection::loaded_by(loaded, player)).then(|| Observed {
+            let stock = container.kind == crate::containers::ContainerKind::StockTank;
+            (stock || open || crate::inspection::loaded_by(loaded, player)).then(|| Observed {
                 solution: &container.solution,
                 activation: bench_run.map(|r| &r.0).or_else(|| activation_of(entity)),
                 open,
                 nearby: bed_of(bench),
+                stock,
             })
         })
         .collect();
@@ -612,6 +630,7 @@ pub(crate) fn evaluate_local(
                 activation: activation_of(entity),
                 open: true,
                 nearby: &[],
+                stock: false,
             }),
     );
     let next = evaluate(&db, &knowledge, focus, &observed);
@@ -650,6 +669,7 @@ mod tests {
                 activation: None,
                 open: false,
                 nearby: &[],
+                stock: false,
             })
             .collect()
     }
@@ -697,6 +717,7 @@ mod tests {
             activation: None,
             open: true,
             nearby: &bed,
+            stock: false,
         }];
         let evaluation = evaluate(&db, &knowledge, focused(helbital), &over_bed).unwrap();
         assert!(
@@ -710,17 +731,41 @@ mod tests {
     }
 
     #[test]
-    fn a_mastered_ingredient_skips_its_branch() {
+    fn a_stocked_tank_skips_its_branch_but_mastery_alone_does_not() {
         let (db, mut knowledge) = data();
         let bicaridine = reaction(&db, "bicaridine");
+        let inaprovaline = db.reagent("inaprovaline");
         knowledge.learn(bicaridine);
         knowledge
             .mastery
             .downstream
             .insert("inaprovaline".into(), 3);
         let evaluation = evaluate(&db, &knowledge, focused(bicaridine), &[]).unwrap();
+        assert_eq!(
+            evaluation.path.len(),
+            2,
+            "mastery no longer stocks anything"
+        );
+
+        let mut tank = Solution::new(Units::whole(200));
+        let _ = tank.add(inaprovaline, Units::whole(40));
+        let stock = Observed {
+            solution: &tank,
+            activation: None,
+            open: false,
+            nearby: &[],
+            stock: true,
+        };
+        let evaluation = evaluate(&db, &knowledge, focused(bicaridine), &[stock]).unwrap();
         assert_eq!(evaluation.path, vec![bicaridine]);
-        assert_eq!(evaluation.inputs[0].source, Source::Stock);
+        let input = &evaluation.inputs[0];
+        assert_eq!((input.reagent, input.source), (inaprovaline, Source::Stock));
+        assert_eq!(input.have, Units::whole(40));
+        assert!(
+            matches!(evaluation.status, Status::Missing(_)),
+            "a tank is never the vessel being worked in: {:?}",
+            evaluation.status
+        );
     }
 
     #[test]
@@ -773,6 +818,7 @@ mod tests {
             activation: Some(&activation),
             open: true,
             nearby: &[],
+            stock: false,
         }];
         let evaluation = evaluate(&db, &knowledge, focused(bicaridine), &running).unwrap();
         assert_eq!(evaluation.status, Status::Reacting);
@@ -796,6 +842,7 @@ mod tests {
             activation: Some(&activation),
             open: false,
             nearby: &[],
+            stock: false,
         }];
         let evaluation = evaluate(&db, &knowledge, focused(bicaridine), &running).unwrap();
         assert_eq!(evaluation.path, vec![bicaridine]);

@@ -97,7 +97,8 @@ impl ItemIcon {
             ContainerKind::Beaker
             | ContainerKind::LargeBeaker
             | ContainerKind::Bottle
-            | ContainerKind::BulkContainer => return Self::Glass,
+            | ContainerKind::BulkContainer
+            | ContainerKind::StockTank => return Self::Glass,
             ContainerKind::Syringe | ContainerKind::SyringeGun => BookIcon::Inject,
             ContainerKind::Pill => BookIcon::Ingest,
             ContainerKind::Patch => BookIcon::Patch,

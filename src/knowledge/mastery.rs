@@ -195,12 +195,19 @@ pub(super) fn record_manufacture(
                     if *count < 3 {
                         *count += 1;
                         if *count == 3 {
+                            let name = &db.reagents.get(id).name;
                             radio.push(RadioEntry::new(
                                 crate::radio::RadioChannel::Lab,
-                                format!(
-                                    "{} mastered — available at the ChemMaster 5000.",
-                                    db.reagents.get(id).name
-                                ),
+                                if knowledge.mastery.count()
+                                    <= crate::machines::tanks::TANK_BAYS as usize
+                                {
+                                    format!(
+                                        "{name} mastered. Another stock tank available from \
+                                         Tech Lindqvist."
+                                    )
+                                } else {
+                                    format!("{name} mastered.")
+                                },
                             ));
                         }
                     }
@@ -328,7 +335,7 @@ mod tests {
         app.update();
     }
     #[test]
-    fn exactly_three_downstream_batches_unlock_stock_at_the_current_quality() {
+    fn exactly_three_downstream_batches_master_an_ingredient() {
         let (mut app, actor) = app();
         let first = charge(&mut app, actor);
         receipt(&mut app, first, "bicaridine", 6.0, 0.8, true);
@@ -356,10 +363,13 @@ mod tests {
         }
         let d = app.world().resource::<ChemDb>();
         let k = app.world().resource::<Knowledge>();
-        assert!(k.is_reagent_unlocked(d, d.reagent("bicaridine")));
-        assert_eq!(k.dispense_purity(), 0.8);
+        assert!(k.mastery.is_mastered("bicaridine"));
         assert!(
-            !k.is_reagent_unlocked(d, d.reagent("synthflesh")),
+            !k.is_reagent_unlocked(d, d.reagent("bicaridine")),
+            "mastered stock comes from a tank, never from nothing"
+        );
+        assert!(
+            !k.mastery.is_mastered("synthflesh"),
             "a finished medicine with no downstream recipe was mastered"
         );
         let text = ron::to_string(&k.to_save(d)).unwrap();

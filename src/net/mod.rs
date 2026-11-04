@@ -934,6 +934,7 @@ fn register_replication(app: &mut App) {
         .replicate::<crate::bench::BenchState>()
         .replicate::<crate::bench::BenchAgitation>()
         .replicate::<crate::bench::InBench>()
+        .replicate::<crate::machines::tanks::StockTank>()
         .replicate::<crate::machines::ContainerStock>()
         .replicate::<crate::machines::Filling>()
         .replicate::<Buffer>()

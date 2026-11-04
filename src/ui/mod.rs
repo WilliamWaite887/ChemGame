@@ -482,6 +482,8 @@ pub(crate) enum PanelAction {
     FinishPackage,
     /// Pour the packager's beaker into its vessel (`true`), or back.
     PackagerPour(bool),
+    /// Fill, draw from or drain one stock tank at the open ChemMaster.
+    Tank(Entity, crate::machines::tanks::TankOp),
     DonateMedicalMedicine,
     /// Hear a visitor's request through the delivery window being worked.
     HearRequest(Entity, u64),
@@ -1122,6 +1124,7 @@ struct PanelViews<'w, 's> {
         With<crate::order_intake::AcceptedOrder>,
     >,
     focus: Option<Res<'w, crate::recipe_focus::FocusEvaluation>>,
+    tanks: Query<'w, 's, (Entity, &'static crate::machines::tanks::StockTank)>,
 }
 
 /// Scroll offsets of the panel `sync_panel` just tore down, depth-first, for
@@ -1219,6 +1222,9 @@ struct PanelSignature {
     reacting_c: bool,
     /// The open packager's stock: a count changing redraws its form buttons.
     stock: Option<crate::machines::ContainerStock>,
+    /// Every stock tank, in bay order: the ChemMaster lists them and the
+    /// shop counts them.
+    tanks: Vec<(Entity, Vec<(ReagentId, Units)>, (i16, i16))>,
     packaging: packager::PackagingDraft,
     amount_draft: packager::AmountDraft,
     report: Option<u64>,
@@ -1369,6 +1375,7 @@ impl Default for PanelSignature {
             reacting_b: false,
             reacting_c: false,
             stock: None,
+            tanks: Vec::new(),
             packaging: default(),
             amount_draft: default(),
             report: None,
@@ -2328,6 +2335,19 @@ fn sync_panel(
         _ => Vec::new(),
     };
 
+    let mut tanks: Vec<(u8, Entity, &Container)> = views
+        .tanks
+        .iter()
+        .filter_map(|(entity, tank)| {
+            containers
+                .get(entity)
+                .ok()
+                .map(|(container, _)| (tank.bay, entity, container))
+        })
+        .collect();
+    tanks.sort_by_key(|(bay, ..)| *bay);
+    let tanks: Vec<(Entity, &Container)> = tanks.into_iter().map(|(_, e, c)| (e, c)).collect();
+
     let focus = views.focus.as_deref().and_then(|focus| focus.0.as_ref());
     let signature = PanelSignature {
         packaging: views.packaging.clone(),
@@ -2384,6 +2404,16 @@ fn sync_panel(
         stock: machine_parts
             .and_then(|(_, _, _, _, _, stock, _)| stock)
             .cloned(),
+        tanks: tanks
+            .iter()
+            .map(|(entity, container)| {
+                (
+                    *entity,
+                    container.solution.iter().collect(),
+                    panel_quality(&container.solution),
+                )
+            })
+            .collect(),
         amount: machine_parts
             .and_then(|(_, amount, _, _, _, _, _)| amount)
             .map(|a| a.0),
@@ -2716,6 +2746,7 @@ fn sync_panel(
                                                 reacting,
                                                 &views.icons,
                                                 &views.amount,
+                                                &tanks,
                                             );
                                         }
                                         MachineKind::Packager => {
@@ -2818,6 +2849,7 @@ fn sync_panel(
                                                 catalog.as_deref(),
                                                 knowledge.known_count(),
                                                 &knowledge.mastery,
+                                                tanks.len(),
                                                 &views.shop,
                                                 &views.icons,
                                                 board
@@ -3687,6 +3719,7 @@ struct PanelMessages<'w> {
     transfer: MessageWriter<'w, BufferTransferRequested>,
     package: MessageWriter<'w, PackageRequested>,
     packager_pour: MessageWriter<'w, crate::machines::PackagerPourRequested>,
+    tank: MessageWriter<'w, crate::machines::tanks::TankRequested>,
     print: MessageWriter<'w, crate::analysis_reports::PrintReportRequested>,
     analyze: MessageWriter<'w, AnalyzeRequested>,
     purify: MessageWriter<'w, PurifyRequested>,
@@ -4027,6 +4060,13 @@ fn handle_panel_clicks(
                 packaging.kind = *kind;
                 packaging.editing = false;
             }
+            PanelAction::Tank(tank, op) => {
+                out.tank.write(crate::machines::tanks::TankRequested {
+                    machine,
+                    tank: *tank,
+                    op: *op,
+                });
+            }
             PanelAction::PackagerPour(into_vessel) => {
                 out.packager_pour.write(crate::machines::PackagerPourRequested {
                     machine,
@@ -4132,10 +4172,31 @@ fn handle_panel_clicks(
 fn draw_bench_shop(
     panel: &mut ChildSpawnerCommands,
     mastery: &crate::knowledge::mastery::Mastery,
+    tanks: usize,
     shift: &Shift,
     station: Option<&StationData>,
 ) {
     let Some(station) = station else { return };
+    let bays = crate::machines::tanks::TANK_BAYS as usize;
+    let allowed = crate::machines::tanks::allowed(mastery);
+    let tank = NpcRequisitionKind::LindqvistTank;
+    let price = tank.price(shift, station, None).unwrap_or(0);
+    panel.spawn(label("STOCK TANKS", 14.0, TEXT));
+    panel.spawn(styled_button(
+        if tanks >= bays {
+            format!("Stock tank · {tanks}/{bays} hung")
+        } else if tanks < allowed {
+            format!("Stock tank · {tanks}/{allowed} · {price} cr")
+        } else {
+            format!("Stock tank · {tanks}/{allowed} · Master another ingredient")
+        },
+        PanelAction::NpcPack(tank),
+        if tanks < allowed && price <= shift.credits {
+            ButtonTone::Choice
+        } else {
+            ButtonTone::Disabled
+        },
+    ));
     panel.spawn(label("SYNTHESIS BENCH MODULES", 14.0, TEXT));
     for module in crate::bench::BenchModuleKind::ALL {
         let owned = mastery.purchased_modules.contains(&module.index());

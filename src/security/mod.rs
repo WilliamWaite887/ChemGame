@@ -471,6 +471,9 @@ fn run_sweep(
             Without<crate::containers::InSlotC>,
             Without<crate::containers::Stored>,
             Without<crate::security_case::CaseCustody>,
+            // Plumbed into the wall: a seized tank would be drawable from the
+            // locker and come back loose on reload.
+            Without<crate::machines::tanks::StockTank>,
             // Security's own sample, handed to the lab to identify: not the
             // lab's contraband.
             Without<crate::security_case::CaseSample>,

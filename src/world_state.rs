@@ -491,6 +491,8 @@ enum MachineSlot {
     Tertiary,
     Stored,
     Bench(crate::bench::BenchSocket),
+    /// A stock tank's bay on the glassware rack's manifold.
+    Tank(u8),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1080,6 +1082,9 @@ fn restore_placed_items(
                         socket,
                     })
                 }
+                Some(MachineSlot::Tank(bay)) => commands
+                    .entity(item)
+                    .insert(crate::machines::tanks::StockTank { rack: machine, bay }),
                 None => commands
                     .entity(item)
                     .insert(crate::analysis_reports::ReportOutput(machine)),
@@ -1371,6 +1376,7 @@ struct SnapshotSource<'w, 's> {
     items: ItemQuery<'w, 's>,
     slot_c: Query<'w, 's, &'static InSlotC>,
     bench_items: Query<'w, 's, &'static crate::bench::InBench>,
+    tanks: Query<'w, 's, &'static crate::machines::tanks::StockTank>,
     manufacturing: Query<'w, 's, &'static crate::knowledge::mastery::ManufacturingBatch>,
     bench_agitations: Query<'w, 's, &'static crate::bench::BenchAgitation>,
     processes: Query<
@@ -1736,6 +1742,13 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
                     .get(_entity)
                     .ok()
                     .map(|s| (s.bench, MachineSlot::Bench(s.socket)))
+            })
+            .or_else(|| {
+                source
+                    .tanks
+                    .get(_entity)
+                    .ok()
+                    .map(|t| (t.rack, MachineSlot::Tank(t.bay)))
             });
         let mut placement = relation
             .and_then(|(target, slot)| source.machines.get(target).ok().map(|m| (m, slot)))

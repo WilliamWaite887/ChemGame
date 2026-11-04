@@ -1,5 +1,5 @@
-//! The packager's stock of empty containers, the packager's own body, and
-//! the shelving the packager and the glassware rack are drawn with.
+//! Real container stock and the packager's moving product. Authored machine
+//! bodies provide the shelves, docks and glass lines these visuals sit inside.
 use crate::containers::ContainerKind;
 use crate::machines::{Buffer, Filling, MachineKind, FILL_SECONDS};
 use bevy::prelude::*;
@@ -69,7 +69,6 @@ struct Shelving {
     collider: Vec3,
     unit: Vec3,
     xs: &'static [f32],
-    glass: bool,
     shelves: &'static [&'static [ContainerKind]],
 }
 
@@ -99,7 +98,8 @@ impl Shelving {
             for (from_top, kind) in kinds.iter().copied().enumerate() {
                 let (pitch, fits) = self.row(kind);
                 let x0 = self.xs[unit] - self.unit.x * 0.5 + 0.03;
-                let y = self.surface(unit, kinds.len() - 1 - from_top) + kind.dimensions().1 * 0.5;
+                let y = self.surface(unit, kinds.len() - 1 - from_top)
+                    + crate::containers::display_lift(kind);
                 let z = -self.collider.z * 0.5 + self.unit.z * 0.55;
                 for n in 0..fits {
                     spots.push((kind, Vec3::new(x0 + pitch * (n as f32 + 0.5), y, z)));
@@ -115,7 +115,6 @@ const PACKAGER_SHELVES: Shelving = Shelving {
     collider: crate::lab::PACKAGER,
     unit: Vec3::new(0.8, 1.6, 0.45),
     xs: &[-1.225, 1.225],
-    glass: true,
     shelves: &[
         &[
             ContainerKind::Pill,
@@ -139,7 +138,6 @@ const RACK_SHELVES: Shelving = Shelving {
     collider: crate::lab::RACK,
     unit: Vec3::new(1.5, 1.85, 0.45),
     xs: &[0.0],
-    glass: false,
     shelves: &[&[
         ContainerKind::Beaker,
         ContainerKind::Beaker,
@@ -166,13 +164,12 @@ fn shelving(kind: MachineKind) -> Option<&'static Shelving> {
     }
 }
 
-/// Builds each shelved machine's frame once; the packager's shelves also
-/// show its stock. The rack's beakers are real items, not drawn here.
+/// The packager's authored shelves show its real stock. The rack's beakers
+/// are real items, not drawn here. Only the stock holder is rebuilt.
 pub(crate) fn dress_stock_cabinets(
     mut commands: Commands,
     assets: Option<Res<crate::containers::ContainerAssets>>,
     meshes: Option<ResMut<Assets<Mesh>>>,
-    materials: Option<ResMut<Assets<StandardMaterial>>>,
     shelved: Query<
         (
             Entity,
@@ -183,7 +180,7 @@ pub(crate) fn dress_stock_cabinets(
         With<crate::lab::MachineDressed>,
     >,
 ) {
-    let (Some(assets), Some(mut meshes), Some(mut materials)) = (assets, meshes, materials) else {
+    let (Some(assets), Some(mut meshes)) = (assets, meshes) else {
         return;
     };
     for (machine, state, stock, shelves) in &shelved {
@@ -198,8 +195,13 @@ pub(crate) fn dress_stock_cabinets(
                 shelves.0
             }
             None => {
-                let shelves =
-                    build_shelving(layout, &mut commands, &mut meshes, &mut materials, machine);
+                let shelves = commands
+                    .spawn((
+                        Transform::default(),
+                        Visibility::Inherited,
+                        ChildOf(machine),
+                    ))
+                    .id();
                 commands.entity(machine).insert(StockShelves(shelves));
                 shelves
             }
@@ -223,64 +225,6 @@ pub(crate) fn dress_stock_cabinets(
     }
 }
 
-/// The shelf units, then the empty holder their contents go under.
-fn build_shelving(
-    layout: &Shelving,
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-    machine: Entity,
-) -> Entity {
-    let frame = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.55, 0.58, 0.62),
-        metallic: 0.6,
-        perceptual_roughness: 0.4,
-        ..default()
-    });
-    let glass = materials.add(StandardMaterial {
-        base_color: Color::srgba(0.75, 0.88, 0.95, 0.12),
-        alpha_mode: AlphaMode::Blend,
-        perceptual_roughness: 0.05,
-        ..default()
-    });
-    let mut panel = |size: Vec3, at: Vec3, material: &Handle<StandardMaterial>| {
-        commands.spawn((
-            Mesh3d(meshes.add(Cuboid::from_size(size))),
-            MeshMaterial3d(material.clone()),
-            Transform::from_translation(at),
-            ChildOf(machine),
-        ));
-    };
-    let (w, h, d) = (layout.unit.x, layout.unit.y, layout.unit.z);
-    let back = -layout.collider.z * 0.5;
-    let (mid, depth) = (-layout.collider.y * 0.5 + h * 0.5, back + d * 0.5);
-    for (unit, x) in layout.xs.iter().copied().enumerate() {
-        panel(
-            Vec3::new(w, h, 0.02),
-            Vec3::new(x, mid, back + 0.01),
-            &frame,
-        );
-        for side in [-1.0, 1.0] {
-            let at = Vec3::new(x + side * (w * 0.5 - 0.01), mid, depth);
-            panel(Vec3::new(0.02, h, d), at, &frame);
-        }
-        for k in 0..=layout.shelves[unit].len() {
-            let at = Vec3::new(x, layout.surface(unit, k) - 0.0075, depth);
-            panel(Vec3::new(w, 0.015, d), at, &frame);
-        }
-        if layout.glass {
-            panel(Vec3::new(w, h, 0.008), Vec3::new(x, mid, back + d), &glass);
-        }
-    }
-    commands
-        .spawn((
-            Transform::default(),
-            Visibility::Inherited,
-            ChildOf(machine),
-        ))
-        .id()
-}
-
 /// The packager between its cabinets, drawn in floor-origin model space: a
 /// counter with a beaker stage, the glass vessel it packages from, and a
 /// glass bay where the chosen form stands and fills. Glass lines between
@@ -299,6 +243,12 @@ const POUR_SHOWN: f32 = 0.8;
 
 /// Where the loaded beaker stands, for the machine's container slot.
 pub(crate) const BEAKER_STAGE: Vec3 = Vec3::new(STAGE.x, COUNTER + 0.02 + 0.065, STAGE.z);
+
+/// The input socket was authored for a small beaker. Other vessel origins
+/// need this height adjustment to keep their bottoms on the same dock.
+pub(crate) fn input_adjustment(kind: ContainerKind) -> Vec3 {
+    Vec3::Y * (crate::containers::display_lift(kind) - 0.065)
+}
 
 /// Advances every fill on this end; see [`Filling`].
 pub(crate) fn tick_fills(time: Res<Time>, mut fills: Query<&mut Filling>) {
@@ -397,7 +347,7 @@ pub(crate) fn show_packagers(
                     &mut meshes,
                     kind,
                     parts.bay,
-                    Transform::from_xyz(0.0, kind.dimensions().1 * 0.5, 0.0),
+                    Transform::from_xyz(0.0, crate::containers::display_lift(kind), 0.0),
                 );
                 crate::containers::is_glassware(kind).then(|| {
                     commands
@@ -427,7 +377,7 @@ pub(crate) fn show_packagers(
                 let fill = progress * portion / kind.capacity().as_f32();
                 let (radius, height, center) = crate::containers::liquid_geometry(kind);
                 transform.translation.y =
-                    kind.dimensions().1 * 0.5 + center - (1.0 - fill) * height * 0.5;
+                    crate::containers::display_lift(kind) + center - (1.0 - fill) * height * 0.5;
                 transform.scale = Vec3::new(radius, (height * fill).max(0.001), radius);
                 *visible = visibility(fill > 0.0);
             }
@@ -460,40 +410,20 @@ fn visibility(on: bool) -> Visibility {
     }
 }
 
-/// The counter, stage, vessel, bay and the glass lines between them.
+/// Moving product inside the authored body. Both use the same floor origin;
+/// the fixed glass lines are exported by tools/build_lab_equipment.py.
 fn build_packager(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     machine: Entity,
 ) -> PackagerParts {
-    use crate::bench::beam;
-    let mut material = |color: Color, metallic: f32, roughness: f32| {
-        materials.add(StandardMaterial {
-            base_color: color,
-            metallic,
-            perceptual_roughness: roughness,
-            ..default()
-        })
-    };
-    let steel = material(Color::srgb(0.55, 0.58, 0.62), 0.6, 0.4);
-    let casing = material(Color::srgb(0.24, 0.27, 0.31), 0.4, 0.5);
-    let ceramic = material(Color::srgb(0.82, 0.85, 0.82), 0.0, 0.4);
-    let liquid = material(Color::srgb(0.5, 0.5, 0.5), 0.0, 0.25);
-    let glass = materials.add(StandardMaterial {
-        base_color: Color::srgba(0.75, 0.88, 0.95, 0.14),
-        alpha_mode: AlphaMode::Blend,
-        perceptual_roughness: 0.05,
+    let liquid = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.5, 0.5, 0.5),
+        perceptual_roughness: 0.25,
         ..default()
     });
-    let light = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        emissive: LinearRgba::rgb(3.0, 3.2, 3.4),
-        ..default()
-    });
-    let cube = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
     let cylinder = meshes.add(Cylinder::new(1.0, 1.0));
-
     let body = commands
         .spawn((
             Transform::from_translation(Vec3::NEG_Y * crate::lab::PACKAGER.y * 0.5),
@@ -501,142 +431,40 @@ fn build_packager(
             ChildOf(machine),
         ))
         .id();
-    let mut part = |mesh: &Handle<Mesh>, material: &Handle<StandardMaterial>, at: Transform| {
+    let mut product = |at: Transform| {
         commands
             .spawn((
-                Mesh3d(mesh.clone()),
-                MeshMaterial3d(material.clone()),
+                Mesh3d(cylinder.clone()),
+                MeshMaterial3d(liquid.clone()),
                 at,
-                Visibility::Inherited,
+                Visibility::Hidden,
                 ChildOf(body),
             ))
             .id()
     };
-    let block = |size: Vec3, centre: Vec3| Transform::from_translation(centre).with_scale(size);
-    let disc = |radius: f32, height: f32, bottom: Vec3| {
-        Transform::from_translation(bottom + Vec3::Y * height * 0.5)
-            .with_scale(Vec3::new(radius, height, radius))
-    };
-
-    // Cabinet, counter and the board behind it all.
-    let base = COUNTER - 0.04;
-    part(
-        &cube,
-        &casing,
-        block(
-            Vec3::new(1.44, base, 0.7),
-            Vec3::new(0.0, base * 0.5, -0.05),
-        ),
-    );
-    part(
-        &cube,
-        &steel,
-        block(
-            Vec3::new(1.5, 0.04, 0.76),
-            Vec3::new(0.0, COUNTER - 0.02, -0.02),
-        ),
-    );
-    let board = crate::lab::PACKAGER.y - COUNTER;
-    part(
-        &cube,
-        &casing,
-        block(
-            Vec3::new(1.5, board, 0.04),
-            Vec3::new(0.0, COUNTER + board * 0.5, -0.38),
-        ),
-    );
-
-    // The beaker stage, and the arm whose dip tube reaches into the beaker.
-    part(&cylinder, &ceramic, disc(0.09, 0.02, STAGE));
-    let arm_top = 1.66;
-    let arm = Vec3::new(0.04, arm_top - COUNTER, 0.04);
-    part(
-        &cube,
-        &steel,
-        block(arm, Vec3::new(STAGE.x, (arm_top + COUNTER) * 0.5, -0.3)),
-    );
-
-    // The vessel on its stand, capped.
-    let stand = Vec3::new(VESSEL.x, COUNTER, VESSEL.z);
-    part(&cylinder, &steel, disc(0.1, VESSEL.y - COUNTER, stand));
-    part(
-        &cylinder,
-        &glass,
-        disc(VESSEL_SIZE.x, VESSEL_SIZE.y, VESSEL),
-    );
-    let vessel_top = VESSEL + Vec3::Y * VESSEL_SIZE.y;
-    part(
-        &cylinder,
-        &steel,
-        disc(VESSEL_SIZE.x + 0.015, 0.03, vessel_top),
-    );
-    let vessel = part(&cylinder, &liquid, Transform::default());
-
-    // The bay: glass on three sides, a lit steel roof, the stage, the nozzle.
-    let (bw, bh, bd) = (BAY_SIZE.x, BAY_SIZE.y, BAY_SIZE.z);
-    let at = |dx: f32, y: f32, dz: f32| Vec3::new(BAY.x + dx, y, BAY.z + dz);
-    let mid = COUNTER + bh * 0.5;
-    part(
-        &cube,
-        &glass,
-        block(Vec3::new(bw, bh, 0.008), at(0.0, mid, bd * 0.5)),
-    );
-    for side in [-1.0, 1.0] {
-        part(
-            &cube,
-            &glass,
-            block(Vec3::new(0.008, bh, bd), at(side * bw * 0.5, mid, 0.0)),
-        );
-    }
-    part(
-        &cube,
-        &casing,
-        block(Vec3::new(bw, bh, 0.02), at(0.0, mid, -bd * 0.5)),
-    );
-    let roof = Vec3::new(bw + 0.02, 0.03, bd + 0.02);
-    part(
-        &cube,
-        &steel,
-        block(roof, at(0.0, COUNTER + bh + 0.015, 0.0)),
-    );
-    let strip = Vec3::new(bw * 0.7, 0.01, 0.05);
-    part(
-        &cube,
-        &light,
-        block(strip, at(0.0, COUNTER + bh - 0.005, bd * 0.3)),
-    );
-    part(&cylinder, &ceramic, disc(0.1, 0.02, at(0.0, COUNTER, 0.0)));
-    part(
-        &cylinder,
-        &steel,
-        disc(0.018, COUNTER + bh - NOZZLE_TIP, at(0.0, NOZZLE_TIP, 0.0)),
-    );
-
-    // Glass lines, the product inside shown only while it moves:
-    // beaker to vessel, and vessel to bay.
+    let vessel = product(Transform::default());
+    let stream = product(Transform::default());
     let mut line = |points: &[Vec3]| {
-        let mut flow = Vec::new();
-        for pair in points.windows(2) {
-            part(&cylinder, &glass, beam(pair[0], pair[1], 0.016));
-            flow.push(part(&cylinder, &liquid, beam(pair[0], pair[1], 0.01)));
-        }
-        flow
+        points
+            .windows(2)
+            .map(|pair| product(crate::bench::beam(pair[0], pair[1], 0.01)))
+            .collect()
     };
+    let vessel_top = VESSEL.y + VESSEL_SIZE.y + 0.03;
     let pour = line(&[
         STAGE + Vec3::Y * 0.1,
-        Vec3::new(STAGE.x, arm_top, STAGE.z),
-        Vec3::new(STAGE.x, arm_top, VESSEL.z),
-        Vec3::new(VESSEL.x - 0.06, arm_top, VESSEL.z),
-        Vec3::new(VESSEL.x - 0.06, vessel_top.y + 0.03, VESSEL.z),
+        Vec3::new(STAGE.x, 1.66, STAGE.z),
+        Vec3::new(STAGE.x, 1.66, VESSEL.z),
+        Vec3::new(VESSEL.x - 0.06, 1.66, VESSEL.z),
+        Vec3::new(VESSEL.x - 0.06, vessel_top, VESSEL.z),
     ]);
     let fill = line(&[
-        Vec3::new(VESSEL.x + 0.06, vessel_top.y + 0.03, VESSEL.z),
+        Vec3::new(VESSEL.x + 0.06, vessel_top, VESSEL.z),
         Vec3::new(VESSEL.x + 0.06, 1.62, VESSEL.z),
         Vec3::new(BAY.x, 1.62, VESSEL.z),
         Vec3::new(BAY.x, 1.62, BAY.z),
-        Vec3::new(BAY.x, COUNTER + bh + 0.03, BAY.z),
+        Vec3::new(BAY.x, COUNTER + BAY_SIZE.y + 0.03, BAY.z),
     ]);
-    let stream = part(&cylinder, &liquid, Transform::default());
     let bay = commands
         .spawn((
             Transform::from_translation(BAY),
@@ -644,8 +472,45 @@ fn build_packager(
             ChildOf(body),
         ))
         .id();
-    for entity in pour.iter().chain(&fill).chain([&vessel, &stream]) {
-        commands.entity(*entity).insert(Visibility::Hidden);
+    // The hood and shelf decks shade small forms. Short-range task lights
+    // illuminate the real stock and output without turning the glass opaque.
+    for (at, intensity, range) in std::iter::once((
+        Vec3::new(BAY.x, COUNTER + BAY_SIZE.y - 0.055, BAY.z + 0.08),
+        90.0,
+        0.6,
+    ))
+    .chain(
+        PACKAGER_SHELVES
+            .xs
+            .iter()
+            .enumerate()
+            .flat_map(|(unit, x)| {
+                (1..=PACKAGER_SHELVES.shelves[unit].len()).map(move |k| {
+                    (
+                        Vec3::new(
+                            *x,
+                            PACKAGER_SHELVES.surface(unit, k) + crate::lab::PACKAGER.y * 0.5
+                                - 0.035,
+                            -crate::lab::PACKAGER.z * 0.5 + PACKAGER_SHELVES.unit.z - 0.10,
+                        ),
+                        12.0,
+                        0.4,
+                    )
+                })
+            }),
+    ) {
+        commands.spawn((
+            PointLight {
+                color: Color::srgb(0.82, 0.94, 1.0),
+                intensity,
+                range,
+                radius: 0.025,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_translation(at),
+            ChildOf(body),
+        ));
     }
     PackagerParts {
         cylinder,
@@ -665,6 +530,123 @@ fn build_packager(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item_bounds(kind: ContainerKind) -> (Vec3, Vec3) {
+        if let Some(path) = crate::containers::model_path(kind) {
+            crate::lab::asset_checks::load(path).bounds()
+        } else {
+            let (r, h) = kind.dimensions();
+            let half = Vec3::new(r, h * 0.5, r);
+            (-half, half)
+        }
+    }
+
+    #[test]
+    fn authored_shelves_support_every_real_container_inside_their_frames() {
+        for (layout, file) in [
+            (&PACKAGER_SHELVES, "machine_packager.glb"),
+            (&RACK_SHELVES, "machine_glassware_rack.glb"),
+        ] {
+            let model =
+                crate::lab::asset_checks::load(&format!("{}/{file}", crate::lab::STATION_KIT));
+            let (min, max) = model.bounds();
+            assert!(
+                min.x >= -layout.collider.x * 0.5 - 0.001
+                    && max.x <= layout.collider.x * 0.5 + 0.001
+            );
+            assert!(min.y >= -0.001 && max.y <= layout.collider.y + 0.001);
+            assert!(
+                min.z >= -layout.collider.z * 0.5 - 0.001
+                    && max.z <= layout.collider.z * 0.5 + 0.001
+            );
+            for (unit, x) in layout.xs.iter().enumerate() {
+                for k in 0..=layout.shelves[unit].len() {
+                    let name = format!("shelf_{x:+.3}_{k}");
+                    let expected = Vec3::new(
+                        *x,
+                        layout.surface(unit, k) + layout.collider.y * 0.5,
+                        -layout.collider.z * 0.5 + layout.unit.z * 0.55,
+                    );
+                    assert!(
+                        model.nodes[&name].distance(expected) < 0.0001,
+                        "{file}/{name}"
+                    );
+                }
+            }
+            for (kind, at) in layout.spots() {
+                let (min, max) = item_bounds(kind);
+                let unit = layout
+                    .xs
+                    .iter()
+                    .position(|x| (at.x - x).abs() < layout.unit.x * 0.5)
+                    .unwrap();
+                let shelf = (0..layout.shelves[unit].len())
+                    .min_by(|a, b| {
+                        (layout.surface(unit, *a) - (at.y + min.y))
+                            .abs()
+                            .total_cmp(&(layout.surface(unit, *b) - (at.y + min.y)).abs())
+                    })
+                    .unwrap();
+                let floor = layout.surface(unit, shelf);
+                assert!(
+                    (at.y + min.y - floor).abs() < 0.001,
+                    "{kind:?} floats or sinks by {}",
+                    at.y + min.y - floor
+                );
+                assert!(
+                    at.y + max.y < layout.surface(unit, shelf + 1) - 0.018,
+                    "{kind:?} hits the shelf above"
+                );
+                let x = layout.xs[unit];
+                assert!(
+                    at.x + min.x >= x - layout.unit.x * 0.5 + 0.032,
+                    "{kind:?} hits the left upright"
+                );
+                assert!(
+                    at.x + max.x <= x + layout.unit.x * 0.5 - 0.032,
+                    "{kind:?} hits the right upright"
+                );
+                assert!(
+                    at.z + min.z > -layout.collider.z * 0.5 + 0.030,
+                    "{kind:?} hits the back"
+                );
+                assert!(
+                    at.z + max.z < -layout.collider.z * 0.5 + layout.unit.z - 0.026,
+                    "{kind:?} hits the front"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_packaged_form_fits_the_authored_filling_bay() {
+        let model = crate::lab::asset_checks::load(&format!(
+            "{}/machine_packager.glb",
+            crate::lab::STATION_KIT
+        ));
+        assert!(model.nodes["packager_fill"].distance(BAY) < 0.0001);
+        assert!(model.nodes["packager_input"].distance(BEAKER_STAGE - Vec3::Y * 0.065) < 0.0001);
+        for kind in FORMS {
+            let (min, max) = item_bounds(kind);
+            let at = BAY + Vec3::Y * crate::containers::display_lift(kind);
+            assert!(
+                (at.y + min.y - BAY.y).abs() < 0.001,
+                "{kind:?} is not on the tray"
+            );
+            assert!(
+                min.x > -BAY_SIZE.x * 0.5 + 0.026 && max.x < BAY_SIZE.x * 0.5 - 0.026,
+                "{kind:?} hits a bay jamb"
+            );
+            assert!(
+                min.z > -BAY_SIZE.z * 0.5 + 0.022 && max.z < BAY_SIZE.z * 0.5 - 0.022,
+                "{kind:?} hits the glass"
+            );
+            assert!(
+                at.y + max.y < NOZZLE_TIP - 0.01,
+                "{kind:?} hits the filling nozzle"
+            );
+        }
+    }
 
     #[test]
     fn every_shelved_kind_shows_a_row_inside_its_machine() {

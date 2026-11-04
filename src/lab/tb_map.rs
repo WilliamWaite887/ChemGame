@@ -6259,6 +6259,7 @@ fn every_station_kit_glb_parses_with_bevys_gltf_parser() {
     for inventory in [
         "art-source/life-between-departments/inventory.json",
         "art-source/medical-intake/inventory.json",
+        "art-source/lab-equipment/inventory.json",
     ] {
         for file in manifest_files(inventory) {
             assert!(

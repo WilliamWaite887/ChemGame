@@ -33,6 +33,8 @@ use crate::machines::{
 use crate::net::is_authority;
 use crate::AppState;
 
+#[cfg(test)]
+pub(crate) mod asset_checks;
 /// Checks on the hand-edited TrenchBroom map. Test-only, and unconditional: the
 /// map is in the repo whether or not the feature that loads it is on.
 #[cfg(test)]
@@ -1790,6 +1792,8 @@ pub(crate) struct MachineAssets {
     cube: Handle<Mesh>,
     bench: Handle<StandardMaterial>,
     chem_master: Handle<WorldAsset>,
+    packager: Handle<WorldAsset>,
+    glassware_rack: Handle<WorldAsset>,
     grinder: Handle<WorldAsset>,
     analyzer: Handle<WorldAsset>,
     delivery_window: Handle<WorldAsset>,
@@ -1802,11 +1806,10 @@ pub(crate) struct MachineAssets {
 }
 
 impl MachineAssets {
-    /// `None` for a machine drawn from primitives instead (the glassware rack
-    /// and the packager).
-    fn model(&self, kind: MachineKind) -> Option<Handle<WorldAsset>> {
-        Some(match kind {
-            MachineKind::GlasswareRack | MachineKind::Packager => return None,
+    fn model(&self, kind: MachineKind) -> Handle<WorldAsset> {
+        match kind {
+            MachineKind::Packager => self.packager.clone(),
+            MachineKind::GlasswareRack => self.glassware_rack.clone(),
             MachineKind::ChemMaster5000 => self.chem_master.clone(),
             MachineKind::Grinder => self.grinder.clone(),
             MachineKind::Analyzer => self.analyzer.clone(),
@@ -1817,7 +1820,7 @@ impl MachineAssets {
             MachineKind::MedicalSupplyIntake => self.medical_intake.clone(),
             MachineKind::Mailbox => self.mailbox.clone(),
             MachineKind::SynthesisBench => self.synthesis_bench.clone(),
-        })
+        }
     }
 }
 
@@ -1840,6 +1843,8 @@ pub(crate) fn load_machine_assets(
             ..default()
         }),
         chem_master: model("machine_chem_master_5000.glb"),
+        packager: model("machine_packager.glb"),
+        glassware_rack: model("machine_glassware_rack.glb"),
         grinder: model("machine_reagent_grinder.glb"),
         analyzer: model("machine_sample_analyzer.glb"),
         delivery_window: model("machine_delivery_window.glb"),
@@ -2063,11 +2068,11 @@ pub(crate) fn dress_machines(
                 Visibility::default(),
             ))
             .with_children(|parent| {
-                if let Some(model) = assets.model(kind).filter(|_| dressed.is_none()) {
+                if dressed.is_none() {
                     parent.spawn((
                         Name::new(format!("{} visual", kind.label())),
                         MachineVisual,
-                        WorldAssetRoot(model),
+                        WorldAssetRoot(assets.model(kind)),
                         visual_transform,
                     ));
                 }
@@ -2138,6 +2143,7 @@ type MachineSocketGeometry<'w, 's> = Query<
         Option<&'static ContainerSlot>,
         Option<&'static ContainerSlotB>,
         Option<&'static ContainerSlotC>,
+        &'static Machine,
     ),
     With<Machine>,
 >;
@@ -2150,19 +2156,28 @@ type SlottedItemTransforms<'w, 's> = Query<
         Option<&'static InSlot>,
         Option<&'static InSlotB>,
         Option<&'static InSlotC>,
+        &'static Container,
     ),
     (With<Container>, Without<Machine>),
 >;
 
 fn align_slotted_items(machines: MachineSocketGeometry, mut items: SlottedItemTransforms) {
-    for (mut transform, slot_a, slot_b, slot_c) in &mut items {
+    for (mut transform, slot_a, slot_b, slot_c, container) in &mut items {
         let socket = slot_a
             .and_then(|slot| {
                 machines
                     .get(slot.0)
                     .ok()
-                    .and_then(|(machine, socket, _, _)| {
-                        socket.map(|socket| machine.translation + socket.offset)
+                    .and_then(|(machine, socket, _, _, state)| {
+                        socket.map(|socket| {
+                            machine.translation
+                                + socket.offset
+                                + if state.kind == MachineKind::Packager {
+                                    crate::machines::packaging::input_adjustment(container.kind)
+                                } else {
+                                    Vec3::ZERO
+                                }
+                        })
                     })
             })
             .or_else(|| {
@@ -2170,7 +2185,7 @@ fn align_slotted_items(machines: MachineSocketGeometry, mut items: SlottedItemTr
                     machines
                         .get(slot.0)
                         .ok()
-                        .and_then(|(machine, _, socket, _)| {
+                        .and_then(|(machine, _, socket, _, _)| {
                             socket.map(|socket| machine.translation + socket.offset)
                         })
                 })
@@ -2180,7 +2195,7 @@ fn align_slotted_items(machines: MachineSocketGeometry, mut items: SlottedItemTr
                     machines
                         .get(slot.0)
                         .ok()
-                        .and_then(|(machine, _, _, socket)| {
+                        .and_then(|(machine, _, _, socket, _)| {
                             socket.map(|socket| machine.translation + socket.offset)
                         })
                 })
@@ -2212,6 +2227,43 @@ mod tests {
             .add_systems(Startup, load_machine_assets)
             .add_systems(Update, (dress_machines, align_slotted_items).chain());
         app
+    }
+
+    #[test]
+    fn packager_vessels_rest_on_the_input_dock_at_every_size() {
+        let mut app = client_lab();
+        let at = Transform::from_xyz(4.0, PACKAGER.y * 0.5, 6.0)
+            .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2));
+        let machine = app
+            .world_mut()
+            .spawn((Machine::new(MachineKind::Packager), at))
+            .id();
+        let items: Vec<_> = [
+            crate::containers::ContainerKind::Beaker,
+            crate::containers::ContainerKind::LargeBeaker,
+            crate::containers::ContainerKind::BulkContainer,
+        ]
+        .into_iter()
+        .map(|kind| {
+            let item = app
+                .world_mut()
+                .spawn((Container::new(kind), InSlot(machine), Transform::default()))
+                .id();
+            (item, kind)
+        })
+        .collect();
+        app.update();
+        for (item, kind) in items {
+            let centre = app.world().get::<Transform>(item).unwrap().translation;
+            let dock = at.translation
+                + at.rotation
+                    * (crate::machines::packaging::BEAKER_STAGE
+                        - Vec3::Y * (PACKAGER.y * 0.5 + 0.065));
+            assert!(
+                (centre - Vec3::Y * crate::containers::display_lift(kind)).distance(dock) < 0.0001,
+                "{kind:?}"
+            );
+        }
     }
 
     /// The name of the room a point stands in, for readable assertion messages.

@@ -35,6 +35,7 @@ use crate::AppState;
 
 pub(crate) mod hplc;
 pub(crate) mod packaging;
+pub(crate) mod tanks;
 pub use packaging::ContainerStock;
 
 pub struct MachinePlugin;
@@ -60,6 +61,7 @@ impl Plugin for MachinePlugin {
             .add_client_message::<CombineHandsRequested>(Channel::Ordered)
             .add_mapped_client_message::<PackageRequested>(Channel::Ordered)
             .add_mapped_client_message::<PackagerPourRequested>(Channel::Ordered)
+            .add_mapped_client_message::<tanks::TankRequested>(Channel::Ordered)
             .add_mapped_client_message::<AnalyzeRequested>(Channel::Ordered)
             .add_mapped_client_message::<PurifyRequested>(Channel::Ordered)
             .add_mapped_client_message::<GrindRequested>(Channel::Ordered)
@@ -105,6 +107,7 @@ impl Plugin for MachinePlugin {
                     dress_overclock,
                     // Outside the chain above, which is at bevy's tuple limit.
                     handle_adjust_ph.before(tick_reactions).run_if(is_authority),
+                    tanks::handle_tank.before(tick_reactions).run_if(is_authority),
                 )
                     .run_if(in_state(AppState::Playing)),
             );
@@ -963,6 +966,18 @@ fn handle_machine_interact(
 
         match (loading, free_slot) {
             (Some(container), Some((offset, slot))) => {
+                let offset = offset
+                    + if machine.kind == MachineKind::Packager {
+                        carried
+                            .get(container)
+                            .ok()
+                            .and_then(|(_, vessel, _)| vessel)
+                            .map_or(Vec3::ZERO, |vessel| {
+                                packaging::input_adjustment(vessel.kind)
+                            })
+                    } else {
+                        Vec3::ZERO
+                    };
                 reserved_slots.insert((request.target, slot));
                 let mut item = commands.entity(container);
                 item.remove::<HeldBy>()

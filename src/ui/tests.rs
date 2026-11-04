@@ -496,6 +496,7 @@ fn panel_click_app() -> App {
         .add_message::<BufferTransferRequested>()
         .add_message::<PackageRequested>()
         .add_message::<crate::machines::PackagerPourRequested>()
+        .add_message::<crate::machines::tanks::TankRequested>()
         .add_message::<AnalyzeRequested>()
         .add_message::<crate::analysis_reports::PrintReportRequested>()
         .add_message::<PurifyRequested>()

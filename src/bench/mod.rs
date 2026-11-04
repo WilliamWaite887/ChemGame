@@ -20,6 +20,8 @@ mod piping;
 mod presentation;
 pub(crate) use presentation::beam;
 #[cfg(test)]
+mod equipment_preview;
+#[cfg(test)]
 mod preview;
 #[cfg(test)]
 mod tests;

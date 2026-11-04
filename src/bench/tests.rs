@@ -1,4 +1,23 @@
 use super::*;
+
+#[test]
+fn authored_docks_keep_the_bench_socket_contact_surfaces() {
+    let geometry = crate::lab::asset_checks::load(&format!(
+        "{}/bench_vessel_stands.glb",
+        crate::lab::STATION_KIT
+    ));
+    for (name, socket) in [
+        ("bench_feed_a", BenchSocket::FeedA),
+        ("bench_feed_b", BenchSocket::FeedB),
+        ("bench_reaction", BenchSocket::Reaction),
+        ("bench_collection", BenchSocket::Collection),
+    ] {
+        assert!(
+            geometry.nodes[name].distance(socket.offset()) < 0.0001,
+            "{name}"
+        );
+    }
+}
 use crate::containers::{CarrySlot, Hand};
 
 fn app() -> (App, Entity, Entity) {

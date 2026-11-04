@@ -169,3 +169,8 @@ tools/build_medical_intake.py
 tools/run-medical-playtest.ps1
 assets/3dassets/station_starter_kit/generate_delivery_window.py
 assets/3dassets/station_starter_kit/generate_mailbox.py
+art-source/lab-equipment/README.md
+art-source/lab-equipment/inventory.json
+tools/build_lab_equipment.py
+src/lab/asset_checks.rs
+src/bench/equipment_preview.rs
