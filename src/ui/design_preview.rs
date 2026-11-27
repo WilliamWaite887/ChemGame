@@ -350,7 +350,15 @@ pub(super) fn prepare(app: &mut App, case: &str) {
         }
         "hotbar" => carried(world, player),
         case if case.starts_with("crew-") => directory_fixture(world, player, case),
-        "standing-board" | "botany-shop" | "engineering-shop" => {
+        "standing-board"
+        | "medical-shop"
+        | "security-shop"
+        | "botany-shop"
+        | "engineering-shop"
+        | "engineering-tools-shop"
+        | "cargo-shop"
+        | "service-shop"
+        | "underworld-shop" => {
             let board = world
                 .spawn((Fixture, Machine::new(MachineKind::StandingBoard)))
                 .id();
@@ -369,26 +377,47 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                 text: "EVIDENCE / CARGO RECEIVING\nA seal discrepancy needs investigation. Compare the sample at the HPLC, then bring the printed report to Security.\n\nKeep the sample labelled until the chain of custody is verified.".into(),
                 ..default()
             });
-            if case != "standing-board" {
-                world.resource_mut::<ShopView>().tab =
-                    ShopTab::Department(if case == "botany-shop" {
-                        Department::Botany
-                    } else {
-                        Department::Engineering
-                    });
-            }
+            let tab = match case {
+                "botany-shop" => ShopTab::Department(Department::Botany),
+                "engineering-shop" | "engineering-tools-shop" => {
+                    ShopTab::Department(Department::Engineering)
+                }
+                "security-shop" => ShopTab::Department(Department::Security),
+                "cargo-shop" => ShopTab::Department(Department::Cargo),
+                "service-shop" => ShopTab::Department(Department::Service),
+                "underworld-shop" => {
+                    world.resource_mut::<Shift>().underworld_menu =
+                        vec![crate::orders::UnderworldItem {
+                            offer: 0,
+                            label: "Discreet chemical sample".into(),
+                            amounts: (10, 20),
+                            price: 40,
+                            available: true,
+                        }];
+                    ShopTab::Underworld
+                }
+                _ => ShopTab::default(),
+            };
+            world.resource_mut::<ShopView>().tab = tab;
         }
-        "locker" | "locker-full" | "locker-empty" => {
+        "locker" | "locker-full" | "locker-empty" | "mailbox" | "mailbox-empty" => {
             let locker = world
-                .spawn((Fixture, Machine::new(MachineKind::Locker)))
+                .spawn((
+                    Fixture,
+                    Machine::new(if case.starts_with("mailbox") {
+                        MachineKind::Mailbox
+                    } else {
+                        MachineKind::Locker
+                    }),
+                ))
                 .id();
             world
                 .entity_mut(player)
                 .insert(InteractionMode::UsingMachine(locker));
             let count = match case {
-                "locker-empty" => 0,
+                "locker-empty" | "mailbox-empty" => 0,
                 "locker-full" => LOCKER_CAPACITY,
-                _ => 4,
+                _ => 6,
             };
             for index in 0..count {
                 let names = [
@@ -396,6 +425,8 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                     "Pressure Sprayer",
                     "Aloe harvest for Medical",
                     "Reserved glassware for Cargo Receiving",
+                    "Wrench",
+                    "Overclock Coil",
                 ];
                 let entity = world
                     .spawn((
@@ -404,12 +435,86 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                         Interactable::new(names[index % names.len()]),
                     ))
                     .id();
-                if index % 4 == 0 {
-                    world
-                        .entity_mut(entity)
-                        .insert(Container::new(ContainerKind::Beaker));
+                match index % 6 {
+                    0 => {
+                        let reagent = world.resource::<ChemDb>().reagent("dylovene");
+                        let mut container = Container::new(ContainerKind::Beaker);
+                        let _ = container.solution.add(reagent, Units::whole(20));
+                        world
+                            .entity_mut(entity)
+                            .insert((container, crate::containers::LoadedBy(vec![player])));
+                    }
+                    1 => {
+                        world
+                            .entity_mut(entity)
+                            .insert(Container::new(ContainerKind::PressureSprayer));
+                    }
+                    2 => {
+                        let aloe = world
+                            .resource::<ProduceCatalog>()
+                            .iter()
+                            .find(|kind| kind.name == "Aloe")
+                            .unwrap()
+                            .id;
+                        world
+                            .entity_mut(entity)
+                            .insert(crate::produce::Produce(aloe));
+                    }
+                    3 => {
+                        world.entity_mut(entity).insert((
+                            Container::new(ContainerKind::LargeBeaker),
+                            crate::labels::Label(format!("Reserved glassware {index}")),
+                        ));
+                    }
+                    4 => {
+                        world
+                            .entity_mut(entity)
+                            .insert(crate::combat::MeleeWeapon(crate::combat::MeleeKind::Wrench));
+                    }
+                    _ => {
+                        world
+                            .entity_mut(entity)
+                            .insert(crate::machines::Overclock { charges: 2 });
+                    }
                 }
             }
+        }
+        "packager" | "packager-empty" => {
+            let mut buffer = crate::machines::Buffer(chem_sim::Solution::new(Units::whole(200)));
+            if case == "packager" {
+                let reagent = world.resource::<ChemDb>().reagent("kelotane");
+                let _ = buffer.0.add(reagent, Units::whole(80));
+            }
+            let machine = world
+                .spawn((
+                    Fixture,
+                    Machine::new(MachineKind::Packager),
+                    buffer,
+                    crate::machines::ContainerStock::starting(),
+                ))
+                .id();
+            world
+                .entity_mut(player)
+                .insert(InteractionMode::UsingMachine(machine));
+            *world.resource_mut::<packager::PackagingDraft>() = packager::PackagingDraft {
+                machine: Some(machine),
+                ..default()
+            };
+            carried(world, player);
+        }
+        "grinder" => {
+            let crops: Vec<_> = world
+                .resource::<ProduceCatalog>()
+                .iter()
+                .take(3)
+                .map(|kind| kind.id)
+                .collect();
+            let machine = world
+                .spawn((Fixture, Machine::new(MachineKind::Grinder), Hopper(crops)))
+                .id();
+            world
+                .entity_mut(player)
+                .insert(InteractionMode::UsingMachine(machine));
         }
         "delivery-window" => {
             let window = world
@@ -935,6 +1040,75 @@ fn department_tabs_draw_only_the_selected_catalogue_and_reset_scroll() {
 }
 
 #[test]
+fn storage_portraits_follow_item_components_in_both_storage_menus() {
+    let mut app = App::new();
+    resources(&mut app);
+    for case in ["locker", "mailbox"] {
+        prepare(&mut app, case);
+        app.update();
+        let items = &app.world().resource::<LastPanel>().0.stored;
+        for expected in [
+            ItemArt::Container(ContainerKind::Beaker),
+            ItemArt::Container(ContainerKind::PressureSprayer),
+            ItemArt::Container(ContainerKind::LargeBeaker),
+            ItemArt::Melee(crate::combat::MeleeKind::Wrench),
+            ItemArt::Overclock,
+        ] {
+            assert!(
+                items.iter().any(|item| item.art == expected),
+                "{case}: missing {expected:?}"
+            );
+        }
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item.art, ItemArt::Produce(_))),
+            "{case}: crop lost its identity"
+        );
+        let beaker = items
+            .iter()
+            .find(|item| item.art == ItemArt::Container(ContainerKind::Beaker))
+            .unwrap()
+            .item;
+        app.world_mut().get_mut::<Container>(beaker).unwrap().kind = ContainerKind::Bottle;
+        app.update();
+        assert!(
+            app.world()
+                .resource::<LastPanel>()
+                .0
+                .stored
+                .iter()
+                .any(|item| item.item == beaker
+                    && item.art == ItemArt::Container(ContainerKind::Bottle)),
+            "{case}: changing the kind must refresh the portrait"
+        );
+    }
+}
+
+#[test]
+fn unavailable_shop_details_remain_reachable_by_controller() {
+    let mut app = App::new();
+    resources(&mut app);
+    prepare(&mut app, "engineering-shop");
+    app.world_mut().resource_mut::<Shift>().credits = 0;
+    app.update();
+    let world = app.world_mut();
+    let details: Vec<_> = world
+        .query_filtered::<&TooltipSource, With<crate::menu::NavigableTooltip>>()
+        .iter(world)
+        .map(|source| source.title.as_str())
+        .collect();
+    assert!(
+        details.contains(&"Syringe Gun"),
+        "unaffordable items still need readable details"
+    );
+    assert!(
+        details.contains(&"Bench heat plate"),
+        "locked upgrades still need readable details"
+    );
+}
+
+#[test]
 fn recipe_matches_keep_their_inset_marker_through_hover() {
     let mut app = App::new();
     resources(&mut app);
@@ -1269,6 +1443,47 @@ fn render_ui_design_previews() {
     }
     fn layout(app: &mut App, case: &str, viewport: Vec2) {
         let world = app.world_mut();
+        if case == "packager" {
+            let (finish, size, transform) = world
+                .query::<(Entity, &PanelAction, &ComputedNode, &UiGlobalTransform)>()
+                .iter(world)
+                .find_map(|(e, action, size, transform)| {
+                    matches!(action, PanelAction::FinishPackage).then_some((e, size, transform))
+                })
+                .expect("filled packager offers its packaging action");
+            let bounds = Rect::from_center_size(transform.translation, size.size());
+            let mut parent = world.get::<ChildOf>(finish).map(ChildOf::parent);
+            while let Some(entity) = parent {
+                if let (Some(node), Some(size), Some(transform)) = (
+                    world.get::<Node>(entity),
+                    world.get::<ComputedNode>(entity),
+                    world.get::<UiGlobalTransform>(entity),
+                ) {
+                    if node.overflow.y == OverflowAxis::Scroll {
+                        let clip = Rect::from_center_size(transform.translation, size.size());
+                        assert!(bounds.min.y >= clip.min.y - 1.0 && bounds.max.y <= clip.max.y + 1.0, "packaging action must be visible before scrolling: {bounds:?}, clip {clip:?}");
+                        break;
+                    }
+                }
+                parent = world.get::<ChildOf>(entity).map(ChildOf::parent);
+            }
+        }
+        for (image, node, transform) in world
+            .query::<(&ImageNode, &ComputedNode, &UiGlobalTransform)>()
+            .iter(world)
+        {
+            if image
+                .image
+                .path()
+                .is_some_and(|path| path.path().starts_with("ui/items"))
+            {
+                let bounds = Rect::from_center_size(transform.translation, node.size());
+                assert!(
+                    bounds.min.x >= -1.0 && bounds.max.x <= viewport.x + 1.0,
+                    "{case}: item portrait overflows the screen horizontally: {bounds:?}"
+                );
+            }
+        }
         let visible_text = world
             .query::<(&Text, &ComputedNode)>()
             .iter(world)
@@ -1442,11 +1657,22 @@ fn render_ui_design_previews() {
         "medical-intake-stored",
         "medical-intake-busy",
         "standing-board",
+        "medical-shop",
+        "security-shop",
         "engineering-shop",
+        "engineering-tools-shop",
+        "cargo-shop",
+        "service-shop",
+        "underworld-shop",
         "botany-shop",
         "locker",
         "locker-empty",
         "locker-full",
+        "mailbox",
+        "mailbox-empty",
+        "packager",
+        "packager-empty",
+        "grinder",
         "order-hud",
         "order-hud-busy",
         "delivery-window",
@@ -1483,6 +1709,18 @@ fn render_ui_design_previews() {
         prepare(&mut app, case);
         for _ in 0..25 {
             frame(&mut app);
+        }
+        if case == "engineering-tools-shop" {
+            let world = app.world_mut();
+            for mut position in world
+                .query_filtered::<&mut ScrollPosition, With<shop::ShopCatalogue>>()
+                .iter_mut(world)
+            {
+                position.y = 100_000.0;
+            }
+            for _ in 0..3 {
+                frame(&mut app);
+            }
         }
         if case.starts_with("recipe-copy-") && case.ends_with("-effects") {
             let world = app.world_mut();
@@ -1565,6 +1803,12 @@ fn render_ui_design_previews() {
     for case in [
         "backpack",
         "botany-shop",
+        "engineering-shop",
+        "security-shop",
+        "cargo-shop",
+        "service-shop",
+        "mailbox",
+        "packager",
         "medical-intake-assessment",
         "medical-intake-stored",
         "locker-full",
@@ -1606,6 +1850,10 @@ fn render_ui_design_previews() {
             "medical-intake-stored",
             "medical-intake-busy",
             "standing-board",
+            "engineering-shop",
+            "botany-shop",
+            "mailbox",
+            "packager",
             "locker-full",
             "delivery-window",
             "mixing-busy",

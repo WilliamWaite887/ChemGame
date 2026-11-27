@@ -2,10 +2,7 @@
 
 use super::*;
 
-/// Fixed cell width for every base-stock chip. One size rather than a size
-/// parameter per panel: this is the only panel that calls [`chip_grid`] so
-/// far, and a shared constant is one fewer thing for a future caller to get
-/// wrong when it does too.
+/// Fixed width keeps the manifold's reagent portraits aligned as names wrap.
 pub(super) const BASE_STOCK_CHIP_WIDTH: f32 = 150.0;
 
 /// Every dispensable reagent, grouped by [`ChemFamily`] in display order and
@@ -36,6 +33,122 @@ pub(super) fn base_stock_groups(db: &ChemDb) -> Vec<(&'static str, Vec<GridChip<
             Some((family.label(), chips))
         })
         .collect()
+}
+
+/// An illustrated stock vial. Every vial has the same fill level: this is a
+/// color key for the reagent, not a reading of remaining dispenser stock.
+fn stock_vial(parent: &mut ChildSpawnerCommands, color: Color, scale: f32) {
+    parent
+        .spawn((
+            Node {
+                width: px(24.0 * scale),
+                height: px(36.0 * scale),
+                flex_shrink: 0.0,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::End,
+                flex_direction: FlexDirection::Column,
+                ..default()
+            },
+            Pickable::IGNORE,
+        ))
+        .with_children(|vial| {
+            vial.spawn((
+                Node {
+                    width: px(16.0 * scale),
+                    height: px(5.0 * scale),
+                    border_radius: BorderRadius::top(px(2.0 * scale)),
+                    ..default()
+                },
+                BackgroundColor(TEXT_SECONDARY),
+                Pickable::IGNORE,
+            ));
+            vial.spawn((
+                Node {
+                    width: px(22.0 * scale),
+                    height: px(29.0 * scale),
+                    border: UiRect::all(px(1.0)),
+                    border_radius: BorderRadius::all(px(4.0 * scale)),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.65, 0.82, 0.88, 0.10)),
+                BorderColor::all(Color::srgba(0.72, 0.86, 0.92, 0.65)),
+                Pickable::IGNORE,
+            ))
+            .with_children(|glass| {
+                glass.spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        bottom: px(1),
+                        left: px(1),
+                        right: px(1),
+                        height: percent(77),
+                        border: UiRect::top(px(1)),
+                        ..default()
+                    },
+                    BackgroundColor(color),
+                    BorderColor::all(color.mix(&Color::WHITE, 0.4)),
+                    Pickable::IGNORE,
+                ));
+                glass.spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        top: px(3),
+                        bottom: px(4),
+                        left: px(3),
+                        width: px(2.0 * scale),
+                        border_radius: BorderRadius::all(px(1)),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.33)),
+                    Pickable::IGNORE,
+                ));
+            });
+        });
+}
+
+fn stock_grid(
+    panel: &mut ChildSpawnerCommands,
+    db: &ChemDb,
+    icons: &BookIconAssets,
+    amount: Units,
+    purity: f32,
+) {
+    for (family, chips) in base_stock_groups(db) {
+        panel.spawn(label(family, 13.0, TEXT_DIM));
+        panel.spawn(wrap_row()).with_children(|row| {
+            for chip in chips {
+                let PanelAction::Dispense(id) = chip.action else { continue };
+                let reagent = db.reagents.get(id);
+                let category = reagent.categories.first().copied();
+                let (face, edge) = button_colors(ButtonTone::Choice, Interaction::None, chip.selected);
+                row.spawn((
+                    Button,
+                    Node {
+                        width: px(BASE_STOCK_CHIP_WIDTH), min_height: px(66),
+                        padding: UiRect::axes(px(8), px(6)), margin: UiRect::all(px(3)),
+                        align_items: AlignItems::Center, column_gap: px(8),
+                        border: UiRect::all(px(1)), border_radius: BorderRadius::all(px(5)), ..default()
+                    },
+                    BackgroundColor(face), BorderColor::all(edge), ButtonTone::Choice,
+                    PanelAction::Dispense(id),
+                    TooltipSource::new(&chip.label, format!("Dispense {amount} of {} at {:.0}% stock purity into the loaded vessel.", chip.label, purity * 100.0)),
+                    accessibility_label(format!("Dispense {amount} of {}", chip.label), Role::Button),
+                )).with_children(|cell| {
+                    stock_vial(cell, chip.swatch, 0.9);
+                    cell.spawn(Node { min_width: px(0), flex_grow: 1.0, flex_basis: px(0), flex_direction: FlexDirection::Column, row_gap: px(4), ..default() })
+                        .with_children(|copy| {
+                            copy.spawn((label(&chip.label, 13.0, TEXT), Pickable::IGNORE));
+                            copy.spawn((Node { align_items: AlignItems::Center, column_gap: px(6), ..default() }, Pickable::IGNORE))
+                                .with_children(|facts| {
+                                    facts.spawn(icon_image(icons, category.map_or(BookIcon::RawReagent, |c| BookIcon::category(Some(c))), 13.0, category_color(category)));
+                                    facts.spawn((label(amount.to_string(), 11.0, TEXT_SECONDARY), Pickable::IGNORE));
+                                });
+                        });
+                });
+            }
+        });
+    }
 }
 
 /// One tank: its contents as a swatch you draw from, then Fill and Drain.
@@ -306,9 +419,9 @@ pub(super) fn chemmaster5000_body(
                         icons,
                         BookIcon::RawReagent,
                         "BASE STOCK MANIFOLD",
-                        "Select a reagent by swatch and name; it enters the loaded vessel.",
+                        "Choose a stock vial; the selected volume enters the loaded vessel.",
                         |section| {
-                            chip_grid(section, BASE_STOCK_CHIP_WIDTH, base_stock_groups(db));
+                            stock_grid(section, db, icons, selected, knowledge.dispense_purity());
                         },
                     );
 
@@ -526,7 +639,7 @@ pub(super) fn chemmaster_sample_card(
                     let definition = db.reagents.get(reagent);
                     let [r, g, b] = definition.color;
                     section.spawn(row()).with_children(|token| {
-                        token.spawn(swatch_chip(Color::srgb(r, g, b)));
+                        stock_vial(token, Color::srgb(r, g, b), 0.55);
                         token.spawn(label(definition.name.clone(), 12.0, TEXT));
                         token.spawn(label(quantity.to_string(), 12.0, BOOK_ACCENT));
                         token.spawn(label(

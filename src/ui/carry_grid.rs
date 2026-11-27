@@ -461,21 +461,10 @@ pub(super) fn paint_carry_cell(
             align_items: AlignItems::End,
             ..default()
         })
-        .with_children(|icon| match item.map(|item| (item.icon, item.liquid)) {
-            Some((ItemIcon::Glass, liquid)) => {
-                icon.spawn(slot_glass()).with_children(|glass| {
-                    glass.spawn(slot_fill(liquid));
-                });
+        .with_children(|icon| {
+            if let Some(item) = item {
+                stored_portrait(icon, icons, item, 44.0, SLOT_ICON_ROW);
             }
-            Some((ItemIcon::Glyph(glyph), liquid)) => {
-                icon.spawn(icon_image(
-                    icons,
-                    glyph,
-                    SLOT_GLYPH_SIZE,
-                    glyph_tint(liquid),
-                ));
-            }
-            None => {}
         });
         // The label if it has one, else what the thing is; the contents line
         // lives in the hover bubble.

@@ -174,3 +174,5 @@ art-source/lab-equipment/inventory.json
 tools/build_lab_equipment.py
 src/lab/asset_checks.rs
 src/bench/equipment_preview.rs
+tools/release_support.py
+tools/release_support.py

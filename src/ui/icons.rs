@@ -216,7 +216,10 @@ impl BookIcon {
 }
 
 #[derive(Resource)]
-pub(crate) struct BookIconAssets(HashMap<BookIcon, Handle<Image>>);
+pub(crate) struct BookIconAssets {
+    icons: HashMap<BookIcon, Handle<Image>>,
+    pub(super) items: super::item_art::ItemArtAssets,
+}
 
 impl FromWorld for BookIconAssets {
     fn from_world(world: &mut World) -> Self {
@@ -226,13 +229,16 @@ impl FromWorld for BookIconAssets {
             let path = format!("ui/chemistry_book/icons/{}.png", icon.slug());
             handles.insert(icon, assets.load(path));
         }
-        Self(handles)
+        Self {
+            icons: handles,
+            items: super::item_art::ItemArtAssets::load(assets),
+        }
     }
 }
 
 impl BookIconAssets {
     pub(crate) fn image(&self, icon: BookIcon) -> Handle<Image> {
-        self.0
+        self.icons
             .get(&icon)
             .cloned()
             .expect("every semantic book icon is loaded")

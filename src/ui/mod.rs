@@ -60,6 +60,8 @@ pub(crate) mod cult;
 pub(crate) mod design_preview;
 pub(crate) mod focus_card;
 pub(crate) mod icons;
+mod item_art;
+use item_art::{portrait, stored_portrait, ItemArt};
 mod medical;
 pub(crate) mod packager;
 mod reference;
@@ -1677,6 +1679,18 @@ struct SlottedView<'w, 's> {
     c: Query<'w, 's, (Entity, &'static InSlotC)>,
 }
 
+/// Item identity beyond the liquid-container component.
+type ItemPortraits<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Option<&'static crate::produce::Produce>,
+        Option<&'static crate::combat::MeleeWeapon>,
+        Has<crate::machines::Overclock>,
+        Has<crate::analysis_reports::AnalysisReport>,
+    ),
+>;
+
 /// What a locker's panel reads. Bundled because `sync_panel` is already close
 /// to Bevy's sixteen-parameter ceiling, and because these two are only ever
 /// used together.
@@ -1689,6 +1703,7 @@ struct StorageView<'w, 's> {
     /// name from here rather than matching on the item's type is what lets a
     /// locker list something this module has never heard of.
     labels: Query<'w, 's, &'static Interactable>,
+    portraits: ItemPortraits<'w, 's>,
     written: Query<'w, 's, &'static crate::labels::Label>,
     /// What anyone is carrying, hands and pack alike. Filtered to the local
     /// chemist by [`carried_items`]; bundled here rather than as its own
@@ -2031,8 +2046,8 @@ struct StoredItem {
     /// What is in it, for glassware. Empty for anything that is not a
     /// container, which is most of what a locker will eventually hold.
     detail: String,
-    /// What a carried slot draws for it.
-    icon: ItemIcon,
+    /// The same portrait used by the item's shop listing.
+    art: ItemArt,
     /// What it shares a locker or mailbox space with, if anything.
     stack: Option<crate::containers::StackKey>,
     /// Colour and level of whatever is in it, for that icon.
@@ -2091,7 +2106,23 @@ fn describe_item(item: Entity, view: &StorageView, containers: &SlotContents) ->
         item,
         name,
         detail,
-        icon: ItemIcon::of(container),
+        art: container
+            .map(|c| ItemArt::Container(c.kind))
+            .unwrap_or_else(|| {
+                let (produce, weapon, overclock, report) =
+                    view.portraits.get(item).unwrap_or_default();
+                if let Some(produce) = produce {
+                    ItemArt::Produce(produce.0)
+                } else if let Some(weapon) = weapon {
+                    ItemArt::Melee(weapon.0)
+                } else if overclock {
+                    ItemArt::Overclock
+                } else if report {
+                    ItemArt::Document
+                } else {
+                    ItemArt::Parcel
+                }
+            }),
         liquid,
         stack: crate::containers::stack_key_of(&view.parts, item),
     }
@@ -2753,6 +2784,7 @@ fn sync_panel(
                                             packager::body(
                                                 body,
                                                 &db,
+                                                &views.icons,
                                                 loaded_entity,
                                                 loaded,
                                                 buffer.map(|b| &b.0),
@@ -2797,6 +2829,7 @@ fn sync_panel(
                                             grinder_body(
                                                 body,
                                                 &db,
+                                                &views.icons,
                                                 catalog.as_deref(),
                                                 hopper,
                                                 loaded_entity,
@@ -2890,13 +2923,13 @@ fn sync_panel(
                                                         }),
                                                     views.instructions.as_deref(),
                                                 );
-                                            locker_body(body, &stored, &store_key);
+                                            locker_body(body, &stored, &store_key, &views.icons);
                                         }
                                         // Neither opens this panel.
                                         MachineKind::SynthesisBench
                                         | MachineKind::GlasswareRack => {}
                                         MachineKind::Mailbox => {
-                                            mailbox_body(body, &stored, &deliveries);
+                                            mailbox_body(body, &stored, &deliveries, &views.icons);
                                         }
                                     }
                                 });
@@ -3523,7 +3556,7 @@ pub(crate) fn swatch_chip(color: Color) -> impl Bundle {
     )
 }
 
-/// One button inside a [`chip_grid`]: a label, the swatch colour that makes
+/// One reagent choice: a label, the swatch colour that makes
 /// it recognisable at a glance, and the action pressing it fires.
 struct GridChip<A: Component> {
     label: String,
@@ -3581,38 +3614,6 @@ fn chip_button<A: Component>(
             ),
         ],
     )
-}
-
-/// A same-width grid of swatch-and-label buttons, split into labelled
-/// sub-groups - the shape every "pick one of many named, colour-coded
-/// things" picker in the lab wants. Built for the ChemMaster 5000's chemical
-/// list, but kept generic so another panel can group the same way later.
-/// Empty groups are skipped rather than printing a bare heading over
-/// nothing.
-fn chip_grid<A: Component>(
-    panel: &mut ChildSpawnerCommands,
-    cell_width: f32,
-    groups: Vec<(&str, Vec<GridChip<A>>)>,
-) {
-    for (heading, chips) in groups {
-        if chips.is_empty() {
-            continue;
-        }
-        panel.spawn(label(heading, 13.0, TEXT_DIM));
-        panel.spawn(wrap_row()).with_children(|row| {
-            for chip in chips {
-                let mut entity = row.spawn(chip_button(
-                    chip.label,
-                    chip.swatch,
-                    cell_width,
-                    chip.action,
-                ));
-                if chip.selected {
-                    entity.insert(Selected);
-                }
-            }
-        });
-    }
 }
 
 /// A titled card: a dim heading above a tinted [`section()`] box - the "this
@@ -4175,6 +4176,7 @@ fn draw_bench_shop(
     tanks: usize,
     shift: &Shift,
     station: Option<&StationData>,
+    icons: &BookIconAssets,
 ) {
     let Some(station) = station else { return };
     let bays = crate::machines::tanks::TANK_BAYS as usize;
@@ -4182,53 +4184,79 @@ fn draw_bench_shop(
     let tank = NpcRequisitionKind::LindqvistTank;
     let price = tank.price(shift, station, None).unwrap_or(0);
     panel.spawn(label("STOCK TANKS", 14.0, TEXT));
-    panel.spawn(styled_button(
-        if tanks >= bays {
-            format!("Stock tank · {tanks}/{bays} hung")
-        } else if tanks < allowed {
-            format!("Stock tank · {tanks}/{allowed} · {price} cr")
-        } else {
-            format!("Stock tank · {tanks}/{allowed} · Master another ingredient")
-        },
-        PanelAction::NpcPack(tank),
-        if tanks < allowed && price <= shift.credits {
-            ButtonTone::Choice
-        } else {
-            ButtonTone::Disabled
-        },
-    ));
+    panel.spawn(shop::product_grid()).with_children(|grid| {
+        shop::offer(
+            grid,
+            &format!("Stock tank · {tanks}/{bays} hung"),
+            "Stores 200u of your own chemistry on the shared ChemMaster manifold. Mastering ingredients opens additional tank bays.",
+            price,
+            shift.credits,
+            PanelAction::NpcPack(tank),
+            if tanks >= bays {
+                shop::OfferState::Locked("All tank bays occupied".into())
+            } else if tanks < allowed {
+                shop::OfferState::Available
+            } else {
+                shop::OfferState::Locked("Master another ingredient".into())
+            },
+            icons,
+            &shop::OfferArt::item(ItemArt::Container(ContainerKind::StockTank)),
+            shop::accent(Department::Engineering),
+        );
+    });
     panel.spawn(label("SYNTHESIS BENCH MODULES", 14.0, TEXT));
-    for module in crate::bench::BenchModuleKind::ALL {
-        let owned = mastery.purchased_modules.contains(&module.index());
-        let available = mastery.module_available(module);
-        let requirement = match module {
-            crate::bench::BenchModuleKind::HeatPlate => {
-                "Two 10u Saline-Glucose or Stabilizing Agent batches at 70% purity"
-            }
-            crate::bench::BenchModuleKind::DosingPump => "Master one manufactured ingredient",
-            crate::bench::BenchModuleKind::CoolingCoil => "Two heated staged batches at 70% purity",
-            crate::bench::BenchModuleKind::DualFeed => {
-                "Master three ingredients and complete two staged methods"
-            }
-        };
-        let kind = NpcRequisitionKind::LindqvistBench(module);
-        let price = kind.price(shift, station, None).unwrap_or(0);
-        panel.spawn(styled_button(
-            if owned {
-                format!("{} · fitted", module.label())
-            } else if available {
-                format!("{} · {price} cr", module.label())
-            } else {
-                format!("{} · {requirement}", module.label())
-            },
-            PanelAction::NpcPack(kind),
-            if owned || !available || price > shift.credits {
-                ButtonTone::Disabled
-            } else {
-                ButtonTone::Choice
-            },
-        ));
-    }
+    panel.spawn(shop::product_grid()).with_children(|grid| {
+        for module in crate::bench::BenchModuleKind::ALL {
+            let owned = mastery.purchased_modules.contains(&module.index());
+            let available = mastery.module_available(module);
+            let requirement = match module {
+                crate::bench::BenchModuleKind::HeatPlate => {
+                    "Two 10u Saline-Glucose or Stabilizing Agent batches at 70% purity"
+                }
+                crate::bench::BenchModuleKind::DosingPump => "Master one manufactured ingredient",
+                crate::bench::BenchModuleKind::CoolingCoil => {
+                    "Two heated staged batches at 70% purity"
+                }
+                crate::bench::BenchModuleKind::DualFeed => {
+                    "Master three ingredients and complete two staged methods"
+                }
+            };
+            let kind = NpcRequisitionKind::LindqvistBench(module);
+            let price = kind.price(shift, station, None).unwrap_or(0);
+            let description = match module {
+                crate::bench::BenchModuleKind::HeatPlate => {
+                    "Adds controlled heating to the synthesis bench."
+                }
+                crate::bench::BenchModuleKind::DosingPump => {
+                    "Meters feed delivery into the reaction vessel."
+                }
+                crate::bench::BenchModuleKind::CoolingCoil => {
+                    "Adds cooling control for temperature-sensitive staged methods."
+                }
+                crate::bench::BenchModuleKind::DualFeed => {
+                    "Controls delivery from both feed vessels for staged chemistry."
+                }
+            };
+            shop::offer(
+                grid,
+                module.label(),
+                description,
+                price,
+                shift.credits,
+                PanelAction::NpcPack(kind),
+                if owned {
+                    shop::OfferState::Owned
+                } else if !available {
+                    shop::OfferState::Locked(requirement.into())
+                } else {
+                    shop::OfferState::Available
+                },
+                icons,
+                &shop::OfferArt::item(ItemArt::Bench(module)),
+                shop::accent(Department::Engineering),
+            );
+        }
+    });
 }
 
 #[cfg(test)]

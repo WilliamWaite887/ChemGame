@@ -51,6 +51,7 @@ pub(super) fn mailbox_body(
     panel: &mut ChildSpawnerCommands,
     stored: &[StoredItem],
     deliveries: &Deliveries,
+    icons: &BookIconAssets,
 ) {
     let accent = machine_accent(MachineKind::Mailbox);
     let title = section_title_color(MachineKind::Mailbox);
@@ -72,7 +73,7 @@ pub(super) fn mailbox_body(
                 row.spawn(label("Empty", 14.0, TEXT_DIM));
             });
     }
-    stored_item_rows(panel, stored, accent);
+    stored_item_rows(panel, stored, accent, icons);
 }
 
 /// "7 / 12" over a bar: posted spaces solid, spaces on the way dim.

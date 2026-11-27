@@ -1547,7 +1547,7 @@ fn every_carry_slot_cell_spawns_without_panicking() {
         item: Entity::PLACEHOLDER,
         name: "\"Bicaridine batch\"".into(),
         detail: "30u · pH 7.0".into(),
-        icon: ItemIcon::Glass,
+        art: ItemArt::Container(ContainerKind::Beaker),
         liquid: Some(Liquid {
             rgb: [200, 60, 60],
             percent: 60,
@@ -1558,7 +1558,7 @@ fn every_carry_slot_cell_spawns_without_panicking() {
         item: Entity::PLACEHOLDER,
         name: "Syringe".into(),
         detail: String::new(),
-        icon: ItemIcon::Glyph(BookIcon::Inject),
+        art: ItemArt::Container(ContainerKind::Syringe),
         liquid: None,
         stack: None,
     };
@@ -1629,7 +1629,7 @@ fn the_panel_signature_notices_an_item_changing_slot() {
                 item: Entity::PLACEHOLDER,
                 name: "Beaker".into(),
                 detail: "30u water".into(),
-                icon: ItemIcon::Glass,
+                art: ItemArt::Container(ContainerKind::Beaker),
                 liquid: None,
                 stack: None,
             },

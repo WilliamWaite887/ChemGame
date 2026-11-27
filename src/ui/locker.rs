@@ -12,6 +12,7 @@ pub(super) fn locker_body(
     panel: &mut ChildSpawnerCommands,
     stored: &[StoredItem],
     store_key: &str,
+    icons: &BookIconAssets,
 ) {
     let occupied = stacks(stored).len();
     let free = LOCKER_CAPACITY.saturating_sub(occupied);
@@ -108,7 +109,7 @@ pub(super) fn locker_body(
                 empty.spawn(label("Empty", 18.0, TEXT_DIM));
             });
     }
-    stored_item_rows(panel, stored, accent);
+    stored_item_rows(panel, stored, accent, icons);
 }
 
 /// One row per stored item, each with a button to take it back.
@@ -116,15 +117,16 @@ pub(super) fn stored_item_rows(
     panel: &mut ChildSpawnerCommands,
     stored: &[StoredItem],
     accent: Color,
+    icons: &BookIconAssets,
 ) {
-    for (index, (item, count)) in stacks(stored).into_iter().enumerate() {
+    for (item, count) in stacks(stored) {
         panel.spawn((Node {
             width: percent(100), flex_shrink: 0.0, align_items: AlignItems::Center,
             padding: UiRect::all(px(12)), column_gap: px(14),
             border: UiRect::left(px(3)), border_radius: BorderRadius::all(px(6)), ..default()
         }, BackgroundColor(INSET_BG), BorderColor::all(accent.with_alpha(0.4))))
         .with_children(|row| {
-            row.spawn((label(format!("{:02}", index + 1), 14.0, accent), Node { width: px(24), flex_shrink: 0.0, ..default() }));
+            stored_portrait(row, icons, item, 88.0, 66.0);
             row.spawn(Node {
                 flex_direction: FlexDirection::Column, flex_grow: 1.0, flex_basis: px(0),
                 min_width: px(0), row_gap: px(6), ..default()
@@ -137,7 +139,7 @@ pub(super) fn stored_item_rows(
                 if !item.detail.is_empty() { copy.spawn(label(&item.detail, 14.0, TEXT_SECONDARY)); }
             });
             row.spawn(styled_button("Take", PanelAction::Take(item.item), ButtonTone::Primary))
-                .insert(TooltipSource::new(format!("Take {}", item.name), "Moves this item into a free carry slot, or sets it down beside you if you are full."));
+                .insert((TooltipSource::new(format!("Take {}", item.name), "Moves this item into a free carry slot, or sets it down beside you if you are full."), accessibility_label(format!("Take {}", item.name), Role::Button)));
         });
     }
 }

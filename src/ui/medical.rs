@@ -119,21 +119,7 @@ fn box_tile(row: &mut ChildSpawnerCommands, icons: &BookIconAssets, tile: Tile, 
             ..default()
         })
         .with_children(|icon| match &tile {
-            Tile::Loaded(bottle) => match bottle.item.icon {
-                ItemIcon::Glass => {
-                    icon.spawn(slot_glass()).with_children(|glass| {
-                        glass.spawn(slot_fill(bottle.item.liquid));
-                    });
-                }
-                ItemIcon::Glyph(glyph) => {
-                    icon.spawn(icon_image(
-                        icons,
-                        glyph,
-                        SLOT_GLYPH_SIZE,
-                        glyph_tint(bottle.item.liquid),
-                    ));
-                }
-            },
+            Tile::Loaded(bottle) => stored_portrait(icon, icons, &bottle.item, 40.0, SLOT_ICON_ROW),
             Tile::Sent(_) => {
                 icon.spawn(slot_glass());
             }

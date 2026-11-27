@@ -385,6 +385,7 @@ fn readings(
 pub(super) fn body(
     panel: &mut ChildSpawnerCommands,
     db: &ChemDb,
+    icons: &BookIconAssets,
     beaker: Option<Entity>,
     loaded: Option<&Container>,
     vessel: Option<&chem_sim::Solution>,
@@ -394,77 +395,11 @@ pub(super) fn body(
 ) {
     let title = section_title_color(MachineKind::Packager);
     panel
-        .spawn(Node {
-            width: percent(100),
-            column_gap: px(16),
-            ..default()
-        })
-        .with_children(|top| {
-            let room = |s: &chem_sim::Solution| s.available_volume().is_positive();
-            let tone = |ready: bool| {
-                if ready {
-                    ButtonTone::Primary
-                } else {
-                    ButtonTone::Disabled
-                }
-            };
-            top.spawn(column(24.0)).with_children(|p| {
-                p.spawn(label("BEAKER", 13.0, title));
-                beaker_preview_sized(p, beaker, 72.0, 88.0);
-                readings(p, loaded.map(|c| &c.solution), beaker);
-                if let Some(glass) = loaded {
-                    p.spawn(styled_button(
-                        "Pour into vessel",
-                        PanelAction::PackagerPour(true),
-                        tone(!glass.solution.is_empty() && vessel.is_some_and(room)),
-                    ));
-                    p.spawn(styled_button(
-                        "Eject",
-                        PanelAction::Eject(MachineSlot::A),
-                        ButtonTone::Utility,
-                    ));
-                }
-            });
-            top.spawn(column(24.0)).with_children(|p| {
-                p.spawn(label("VESSEL", 13.0, title));
-                readings(p, vessel, None);
-                let full = vessel.is_some_and(|s| !s.is_empty());
-                p.spawn(styled_button(
-                    "Pour into beaker",
-                    PanelAction::PackagerPour(false),
-                    tone(full && loaded.is_some_and(|c| room(&c.solution))),
-                ));
-                if full {
-                    hold_to_empty(p, "Empty", MachineSlot::A);
-                }
-            });
-            top.spawn(column(48.0)).with_children(|p| {
-                p.spawn(label("CONTENTS", 13.0, title));
-                p.spawn((
-                    list(210.0),
-                    ScrollPosition(Vec2::new(0.0, scroll)),
-                    ScrollPane,
-                    ScrollArea(0),
-                ))
-                .with_children(|list| {
-                    let Some(solution) = vessel else {
-                        return;
-                    };
-                    if solution.is_empty() {
-                        list.spawn(label("Empty", 13.0, TEXT_DIM));
-                    }
-                    for (reagent, amount) in solution.iter() {
-                        reagent_card(list, db, solution, reagent, amount, percent(100), |_| {});
-                    }
-                });
-            });
-        });
-    panel
         .spawn((
             Node {
                 width: percent(100),
                 column_gap: px(16),
-                padding: UiRect::top(px(12)),
+                padding: UiRect::bottom(px(12)),
                 ..default()
             },
             BackgroundColor(SECTION_BG),
@@ -475,14 +410,114 @@ pub(super) fn body(
                 forms.spawn(wrap_row()).with_children(|grid| {
                     for kind in crate::machines::packaging::FORMS {
                         let count = stock.map_or(0, |s| s.count(kind));
-                        let mut option = grid.spawn(styled_button(
-                            format!("{} ({})  x{count}", kind.label(), kind.capacity()),
+                        let tone = if count == 0 {
+                            ButtonTone::Disabled
+                        } else {
+                            ButtonTone::Choice
+                        };
+                        let selected = draft.kind == kind;
+                        let (face, edge) = button_colors(tone, Interaction::None, selected);
+                        let mut option = grid.spawn((
+                            Button,
+                            Node {
+                                flex_basis: percent(18),
+                                flex_grow: 1.0,
+                                min_width: px(100),
+                                min_height: px(108),
+                                padding: UiRect::all(px(6)),
+                                margin: UiRect::all(px(3)),
+                                flex_direction: FlexDirection::Column,
+                                align_items: AlignItems::Center,
+                                row_gap: px(3),
+                                border: UiRect::all(px(1)),
+                                border_radius: BorderRadius::all(px(6)),
+                                ..default()
+                            },
+                            BackgroundColor(face),
+                            BorderColor::all(edge),
+                            tone,
                             PanelAction::Package(kind),
-                            ButtonTone::Choice,
+                            TooltipSource::new(
+                                kind.label(),
+                                format!(
+                                    "{} capacity. {count} empty containers in stock.{}",
+                                    kind.capacity(),
+                                    kind.charge_fuse().map_or(String::new(), |fuse| format!(
+                                        " {fuse:.0}s fuse; requires an explosive payload."
+                                    ))
+                                ),
+                            ),
+                            accessibility_label(
+                                format!(
+                                    "{}: {} capacity, {count} in stock{}",
+                                    kind.label(),
+                                    kind.capacity(),
+                                    if selected { ", selected" } else { "" }
+                                ),
+                                Role::Button,
+                            ),
                         ));
-                        if draft.kind == kind {
+                        if selected {
                             option.insert(Selected);
                         }
+                        option.with_children(|card| {
+                            card.spawn((
+                                Node {
+                                    width: percent(100),
+                                    height: px(48),
+                                    justify_content: JustifyContent::Center,
+                                    align_items: AlignItems::Center,
+                                    border_radius: BorderRadius::all(px(4)),
+                                    ..default()
+                                },
+                                BackgroundColor(Color::srgba(0.025, 0.04, 0.055, 0.55)),
+                                Pickable::IGNORE,
+                            ))
+                            .with_children(|stage| {
+                                stage.spawn(portrait(icons, ItemArt::Container(kind), 64.0, 48.0));
+                                stage
+                                    .spawn((
+                                        Node {
+                                            position_type: PositionType::Absolute,
+                                            right: px(3),
+                                            top: px(2),
+                                            padding: UiRect::axes(px(4), px(1)),
+                                            border_radius: BorderRadius::all(px(3)),
+                                            ..default()
+                                        },
+                                        BackgroundColor(PANEL_BG),
+                                        Pickable::IGNORE,
+                                    ))
+                                    .with_children(|badge| {
+                                        badge.spawn(label(
+                                            format!("x{count}"),
+                                            11.0,
+                                            if count == 0 {
+                                                ERROR_TEXT
+                                            } else {
+                                                TEXT_SECONDARY
+                                            },
+                                        ));
+                                    });
+                            });
+                            card.spawn((
+                                label(kind.label(), 12.0, if count == 0 { TEXT_DIM } else { TEXT }),
+                                TextLayout {
+                                    justify: Justify::Center,
+                                    ..default()
+                                },
+                                Node {
+                                    min_height: px(28),
+                                    max_width: percent(100),
+                                    ..default()
+                                },
+                                Pickable::IGNORE,
+                            ));
+                            card.spawn((
+                                label(kind.capacity().to_string(), 11.0, title),
+                                Pickable::IGNORE,
+                            ));
+                        });
                     }
                 });
             });
@@ -512,7 +547,7 @@ pub(super) fn body(
                         Button,
                         Node {
                             width: percent(100),
-                            height: px(110),
+                            height: px(60),
                             padding: UiRect::all(px(10)),
                             border: UiRect::all(px(1)),
                             overflow: Overflow::scroll_y(),
@@ -575,6 +610,72 @@ pub(super) fn body(
                 } else {
                     output.spawn(label("Package unavailable", 14.0, TEXT_DIM));
                 }
+            });
+        });
+    panel
+        .spawn(Node {
+            width: percent(100),
+            column_gap: px(16),
+            ..default()
+        })
+        .with_children(|top| {
+            let room = |s: &chem_sim::Solution| s.available_volume().is_positive();
+            let tone = |ready: bool| {
+                if ready {
+                    ButtonTone::Primary
+                } else {
+                    ButtonTone::Disabled
+                }
+            };
+            top.spawn(column(24.0)).with_children(|p| {
+                p.spawn(label("BEAKER", 13.0, title));
+                beaker_preview_sized(p, beaker, 72.0, 88.0);
+                readings(p, loaded.map(|c| &c.solution), beaker);
+                if let Some(glass) = loaded {
+                    p.spawn(styled_button(
+                        "Pour into vessel",
+                        PanelAction::PackagerPour(true),
+                        tone(!glass.solution.is_empty() && vessel.is_some_and(room)),
+                    ));
+                    p.spawn(styled_button(
+                        "Eject",
+                        PanelAction::Eject(MachineSlot::A),
+                        ButtonTone::Utility,
+                    ));
+                }
+            });
+            top.spawn(column(24.0)).with_children(|p| {
+                p.spawn(label("VESSEL", 13.0, title));
+                readings(p, vessel, None);
+                let full = vessel.is_some_and(|s| !s.is_empty());
+                p.spawn(styled_button(
+                    "Pour into beaker",
+                    PanelAction::PackagerPour(false),
+                    tone(full && loaded.is_some_and(|c| room(&c.solution))),
+                ));
+                if full {
+                    hold_to_empty(p, "Empty", MachineSlot::A);
+                }
+            });
+            top.spawn(column(48.0)).with_children(|p| {
+                p.spawn(label("CONTENTS", 13.0, title));
+                p.spawn((
+                    list(112.0),
+                    ScrollPosition(Vec2::new(0.0, scroll)),
+                    ScrollPane,
+                    ScrollArea(0),
+                ))
+                .with_children(|list| {
+                    let Some(solution) = vessel else {
+                        return;
+                    };
+                    if solution.is_empty() {
+                        list.spawn(label("Empty", 13.0, TEXT_DIM));
+                    }
+                    for (reagent, amount) in solution.iter() {
+                        reagent_card(list, db, solution, reagent, amount, percent(100), |_| {});
+                    }
+                });
             });
         });
 }

@@ -6,6 +6,7 @@ use super::*;
 pub(super) fn grinder_body(
     panel: &mut ChildSpawnerCommands,
     db: &ChemDb,
+    icons: &BookIconAssets,
     catalog: Option<&ProduceCatalog>,
     hopper: Option<&Hopper>,
     container_entity: Option<Entity>,
@@ -44,11 +45,32 @@ pub(super) fn grinder_body(
                     .collect::<Vec<_>>()
                     .join(" + ");
                 let [r, g, b] = kind.color;
-                section.spawn(label(
-                    format!("{count} × {:<20} → {yields}", kind.name),
-                    14.0,
-                    Color::srgb(0.45 + r * 0.55, 0.45 + g * 0.55, 0.45 + b * 0.55),
-                ));
+                section
+                    .spawn(Node {
+                        width: percent(100),
+                        align_items: AlignItems::Center,
+                        column_gap: px(12),
+                        ..default()
+                    })
+                    .with_children(|row| {
+                        row.spawn(portrait(icons, ItemArt::Produce(kind.id), 72.0, 54.0));
+                        row.spawn(Node {
+                            min_width: px(0),
+                            flex_grow: 1.0,
+                            flex_basis: px(0),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(4),
+                            ..default()
+                        })
+                        .with_children(|copy| {
+                            copy.spawn(label(
+                                format!("{}  x{count}", kind.name),
+                                15.0,
+                                Color::srgb(0.45 + r * 0.55, 0.45 + g * 0.55, 0.45 + b * 0.55),
+                            ));
+                            copy.spawn(label(yields, 12.0, TEXT_SECONDARY));
+                        });
+                    });
             }
         });
 

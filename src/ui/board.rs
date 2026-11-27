@@ -582,7 +582,11 @@ pub(super) fn draw_paycheck(panel: &mut ChildSpawnerCommands, shift: &Shift) {
 
 /// The underworld's menu. Absent until the first illicit delivery opens it
 /// (`Shift::underworld_open`); a purchase arrives by courier, in person.
-pub(super) fn draw_underworld(panel: &mut ChildSpawnerCommands, shift: &Shift) {
+pub(super) fn draw_underworld(
+    panel: &mut ChildSpawnerCommands,
+    shift: &Shift,
+    icons: &BookIconAssets,
+) {
     if shift.underworld_menu.is_empty() {
         return;
     }
@@ -596,23 +600,32 @@ pub(super) fn draw_underworld(panel: &mut ChildSpawnerCommands, shift: &Shift) {
         13.0,
         TEXT_SECONDARY,
     ));
-    for item in &shift.underworld_menu {
-        let (low, high) = item.amounts;
-        let caption = if low == high {
-            format!("{} {low}u", item.label)
-        } else {
-            format!("{} {low}-{high}u", item.label)
-        };
-        shop::offer(
-            panel,
-            &caption,
-            "Courier delivery",
-            item.price,
-            shift.credits,
-            PanelAction::Underworld(item.offer),
-            (!item.available).then(|| "Not yet available".to_string()),
-        );
-    }
+    panel.spawn(shop::product_grid()).with_children(|grid| {
+        for item in &shift.underworld_menu {
+            let (low, high) = item.amounts;
+            let caption = if low == high {
+                format!("{} {low}u", item.label)
+            } else {
+                format!("{} {low}-{high}u", item.label)
+            };
+            shop::offer(
+                grid,
+                &caption,
+                "Courier delivery",
+                item.price,
+                shift.credits,
+                PanelAction::Underworld(item.offer),
+                if item.available {
+                    shop::OfferState::Available
+                } else {
+                    shop::OfferState::Locked("Not yet available".to_string())
+                },
+                icons,
+                &shop::OfferArt::Service(BookIcon::Illicit, "Transferred into held vessel"),
+                category_color(Some(Category::Illicit)),
+            );
+        }
+    });
 }
 
 /// One department's requisitions, priced by its standing.
@@ -622,6 +635,7 @@ pub(super) fn draw_department_shop(
     department: Department,
     station: Option<&StationData>,
     recipes_known: usize,
+    icons: &BookIconAssets,
 ) {
     let kinds: Vec<_> = RequisitionKind::ALL
         .into_iter()
@@ -639,21 +653,26 @@ pub(super) fn draw_department_shop(
         14.0,
         shop::accent(department),
     ));
-    for kind in kinds {
-        let locked = station
-            .and_then(|station| station.config.requisition_unlocks_at(kind))
-            .filter(|&at| recipes_known < at)
-            .map(|at| format!("Unlocks at {at} recorded recipes"));
-        shop::offer(
-            panel,
-            kind.label(),
-            kind.blurb(),
-            kind.price(shift),
-            shift.credits,
-            PanelAction::Requisition(kind),
-            locked,
-        );
-    }
+    panel.spawn(shop::product_grid()).with_children(|grid| {
+        for kind in kinds {
+            let locked = station
+                .and_then(|station| station.config.requisition_unlocks_at(kind))
+                .filter(|&at| recipes_known < at)
+                .map(|at| format!("Unlocks at {at} recorded recipes"));
+            shop::offer(
+                grid,
+                kind.label(),
+                kind.blurb(),
+                kind.price(shift),
+                shift.credits,
+                PanelAction::Requisition(kind),
+                locked.map_or(shop::OfferState::Available, shop::OfferState::Locked),
+                icons,
+                &shop::OfferArt::requisition(kind),
+                shop::accent(department),
+            );
+        }
+    });
 }
 
 pub(super) fn draw_department_sellers(
@@ -662,7 +681,14 @@ pub(super) fn draw_department_sellers(
     department: Department,
     catalog: Option<&ProduceCatalog>,
     station: Option<&StationData>,
+    icons: &BookIconAssets,
 ) {
+    let presentation = shop::SellerArt {
+        icons,
+        accent: shop::accent(department),
+        station,
+        catalog,
+    };
     match department {
         Department::Botany => {
             if let Some(catalog) = catalog {
@@ -695,6 +721,7 @@ pub(super) fn draw_department_sellers(
                     shift.credits,
                     "Sells themed packs, or grows you a crop, off her own trust.",
                     &items,
+                    presentation,
                 );
             }
         }
@@ -731,6 +758,7 @@ pub(super) fn draw_department_sellers(
                     shift.credits,
                     "Sells glassware directly, off his own trust - faster than waiting on the deficit check.",
                     &items,
+                    presentation,
                 );
             }
         }
@@ -781,6 +809,7 @@ pub(super) fn draw_department_sellers(
                     PanelAction::NpcPack(NpcRequisitionKind::LindqvistWrench),
                 ),
             ],
+            presentation,
         ),
         Department::Security => draw_seller_section(
             panel,
@@ -799,6 +828,7 @@ pub(super) fn draw_department_sellers(
                 STAFF_COST,
                 PanelAction::NpcPack(NpcRequisitionKind::BexStaff),
             )],
+            presentation,
         ),
         // Bridge trades in information, not supplies, so it has no shop —
         // the same as Medical and Service.
@@ -806,11 +836,6 @@ pub(super) fn draw_department_sellers(
     }
 }
 
-/// One NPC's own personal shop - the individual-standing sibling of
-/// [`draw_department_shop`], spending [`Shift::npc_standing`] rather than a
-/// department average. Phase 1 has exactly one seller; a second one
-/// generalizes this into a loop the same way `draw_department_shop` loops
-/// `Department::ALL`, rather than hardcoding Ivy by name here.
 /// One NPC's own personal shop - the individual-standing sibling of
 /// [`draw_department_shop`], spending [`Shift::npc_standing`] rather than a
 /// department average. Generic over the seller: `items` is already resolved
@@ -825,31 +850,46 @@ pub(super) fn draw_seller_section(
     credits: u32,
     seller_blurb: &str,
     items: &[(String, String, i32, PanelAction)],
+    presentation: shop::SellerArt,
 ) {
     if items.is_empty() {
         return;
     }
 
-    panel.spawn(label(
-        format!(
-            "{seller_name}  ·  standing {}",
-            signed_standing(seller_standing)
+    panel.spawn((
+        label(
+            format!(
+                "{seller_name}  ·  standing {}",
+                signed_standing(seller_standing)
+            ),
+            14.0,
+            TEXT,
         ),
-        14.0,
-        TEXT,
+        Interaction::None,
+        TooltipSource::new(seller_name, seller_blurb),
     ));
-    for (item_label, blurb, cost, action) in items {
-        shop::offer(
-            panel,
-            item_label,
-            blurb,
-            crate::shift::price_at(*cost, seller_standing),
-            credits,
-            action.clone(),
-            None,
-        );
-    }
-    panel.spawn(label(seller_blurb, 12.0, TEXT_SECONDARY));
+    panel.spawn(shop::product_grid()).with_children(|grid| {
+        for (item_label, blurb, cost, action) in items {
+            let art = match action {
+                PanelAction::NpcPack(kind) => {
+                    shop::OfferArt::npc(*kind, presentation.station, presentation.catalog)
+                }
+                _ => shop::OfferArt::item(ItemArt::Parcel),
+            };
+            shop::offer(
+                grid,
+                item_label,
+                blurb,
+                crate::shift::price_at(*cost, seller_standing),
+                credits,
+                action.clone(),
+                shop::OfferState::Available,
+                presentation.icons,
+                &art,
+                presentation.accent,
+            );
+        }
+    });
 }
 
 /// The sign, and the second stage that ends the shift.

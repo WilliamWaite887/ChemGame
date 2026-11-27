@@ -20,6 +20,7 @@ import sys
 ASSET_INVENTORIES = (
     "art-source/life-between-departments/inventory.json",
     "art-source/medical-intake/inventory.json",
+    "art-source/lab-equipment/inventory.json",
 )
 ROOT_FILES = ("Cargo.toml", "Cargo.lock", "build.rs", "CREDITS.md", "EULA.md", "PRIVACY.md", "rust-toolchain.toml", *ASSET_INVENTORIES)
 ROOT_DIRS = ("src", "crates", "assets", "release", "tools", "docs")
