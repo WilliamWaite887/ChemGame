@@ -848,7 +848,6 @@ fn generate_cult_visit(
     mut spawner: Option<ResMut<CultSpawner>>,
     mut progress: ResMut<CultProgress>,
     shift: Res<Shift>,
-    chemists: Query<(), With<Chemist>>,
     mut intake: crate::order_intake::Intake,
     mut residents: crate::crew::AvailableResidents,
 ) {
@@ -861,7 +860,7 @@ fn generate_cult_visit(
         return;
     }
     let mut rng = rand::rng();
-    let rules = current_rules(&station.config, &shift, chemists.iter().count());
+    let rules = current_rules(&station.config, &shift);
     let Some(stage) = threat::due_visit(
         &time,
         &shift,

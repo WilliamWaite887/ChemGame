@@ -857,7 +857,7 @@
     (id: "fluorosurfactant", reactants: [("fluorine", 2), ("carbon", 2), ("sulphuric_acid", 1)], products: [("fluorosurfactant", 5)], priority: 15, hints: ["A fluorinated carbon mixture needs a strong acid.", "Two parts each Fluorine and Carbon with one part Sulphuric Acid."]),
     (id: "chemical_foam", reactants: [("fluorosurfactant", 1), ("water", 1)], products: [("chemical_foam", 2)], priority: 17, hints: ["A surfactant and Water form spreading foam; other chemicals stay in the mixture.", "Equal parts Fluorosurfactant and Water; release the mixture as a splash or spray."]),
     (id: "metal_foam", reactants: [("foaming_agent", 1), ("iron", 3)], products: [("metal_foam", 4)], priority: 18, hints: ["A lightweight foaming ingredient and a structural metal form a temporary barrier.", "One part Foaming Agent to three parts Iron; release the mixture where the barrier is needed."]),
-    (id: "firefighting_foam", reactants: [("foaming_agent", 1), ("cryostylane", 1), ("water", 1)], products: [("firefighting_foam", 3)], max_temp: Some((310.0)), priority: 16, hints: ["A cool foam mixture suppresses fire.", "Foaming agent, cryostylane, and water below 310K."]),
+    (id: "firefighting_foam", reactants: [("foaming_agent", 1), ("cryostylane", 1), ("water", 1)], products: [("firefighting_foam", 3)], max_temp: Some((310.0)), priority: 16, hints: ["A foam mixture suppresses fire.", "Foaming agent, cryostylane, and water."]),
     (id: "drying_agent", reactants: [("sodium", 1), ("silicon", 1), ("oxygen", 1)], products: [("drying_agent", 3)], priority: 9, hints: ["Three base reagents form an absorbent powder.", "Sodium, silicon, and oxygen."]),
 
     // ---- Purity medicine and recoverable inverse ------------------------
@@ -865,7 +865,7 @@
         id: "libital", reactants: [("phenol", 2), ("nitrogen", 2), ("oxygen", 2)], catalysts: [("sodium", 1)], products: [("libital", 4)],
         min_temp: Some((225.0)), min_ph: Some(6.0), optimal_ph: Some(8.2), max_ph: Some(10.0), min_purity: Some(0.30),
         rate: Some(1), priority: 28,
-        hints: ["A phenol-based trauma medicine forms under alkaline conditions with a sodium catalyst.", "Two each phenol, nitrogen, and oxygen over sodium, above 225K and at pH 6 to 10."],
+        hints: ["A phenol-based trauma medicine forms under alkaline conditions with a sodium catalyst.", "Two each phenol, nitrogen, and oxygen over sodium, at pH 6 to 10."],
     ),
     (
         id: "libitoil", reactants: [("phenol", 2), ("nitrogen", 2), ("oxygen", 2)], products: [("libitoil", 3)],
@@ -877,19 +877,19 @@
         id: "helbital", reactants: [("carbon", 1), ("fluorine", 1), ("sugar", 1)], catalysts: [("copper", 1)], products: [("helbital", 3)],
         min_temp: Some((250.0)), max_temp: Some((550.0)), min_ph: Some(5.0), optimal_ph: Some(8.0), max_ph: Some(9.5), min_purity: Some(0.55),
         rate: Some(0.8), priority: 29,
-        hints: ["Carbon, fluorine, and sugar form critical trauma medicine over copper.", "Keep pH between 5 and 9.5 and temperature above 250K."],
+        hints: ["Carbon, fluorine, and sugar form critical trauma medicine over copper.", "Keep pH between 5 and 9.5."],
     ),
     (
         id: "probital", reactants: [("acetone", 2), ("copper", 1), ("phosphorus", 1)], catalysts: [("sodium", 1)], products: [("probital", 3)],
         min_temp: Some((225.0)), min_ph: Some(4.5), optimal_ph: Some(5.5), max_ph: Some(12.0), min_purity: Some(0.35),
         rate: Some(1), priority: 27,
-        hints: ["Two parts acetone with copper and phosphorus over sodium.", "Keep the trauma mixture above 225K and at least mildly acidic."],
+        hints: ["Two parts acetone with copper and phosphorus over sodium.", "Keep the trauma mixture at least mildly acidic."],
     ),
     (
         id: "aiuri", reactants: [("ammonia", 1), ("hydrogen", 2), ("sulphuric_acid", 1)], catalysts: [("sodium", 1)], products: [("aiuri", 3)],
         min_temp: Some((200.0)), max_temp: Some((315.0)), min_ph: Some(4.8), optimal_ph: Some(6.5), max_ph: Some(9.0), min_purity: Some(0.25),
         rate: Some(0.8), priority: 27,
-        hints: ["Ammonia, hydrogen, and acid form burn medicine with a sodium buffer.", "Keep temperature below 315K and pH between 4.8 and 9."],
+        hints: ["Ammonia, hydrogen, and acid form burn medicine with a sodium buffer.", "Keep pH between 4.8 and 9."],
     ),
     (
         id: "lenturi", reactants: [("ammonia", 1), ("silver", 1), ("sulfur", 1), ("chlorine", 1)], catalysts: [("lithium", 1)], products: [("lenturi", 4)],
@@ -951,7 +951,7 @@
         id: "oculine", reactants: [("multiver", 1), ("carbon", 1), ("hydrogen", 1)], products: [("oculine", 3)],
         min_temp: Some((200.0)), max_temp: Some((600.0)), min_ph: Some(4.8), optimal_ph: Some(6.8), max_ph: Some(8.5), min_purity: Some(0.30),
         rate: Some(1), priority: 24,
-        hints: ["Refine a purge precursor into medicine for blurred vision.", "Multiver, carbon, and hydrogen above 200K at pH 4.8 to 8.5."],
+        hints: ["Refine a purge precursor into medicine for blurred vision.", "Multiver, carbon, and hydrogen at pH 4.8 to 8.5."],
     ),
 
     // ---- Koibean medicine branch ---------------------------------------
@@ -1050,7 +1050,7 @@
         rate: Some(0.3), priority: 33,
         hints: [
             "A volatile intermediate, a controlled toxin, and two elements form a strong purge medicine.",
-            "Two Nitrous Oxide with one each Mindbreaker Toxin, fluorine, and sulfur above 250K at pH 6.5 to 9.",
+            "Two Nitrous Oxide with one each Mindbreaker Toxin, fluorine, and sulfur at pH 6.5 to 9.",
         ],
     ),
     (
@@ -1435,8 +1435,8 @@
         min_ph: Some(5.0), optimal_ph: Some(7.0), max_ph: Some(9.0), min_purity: Some(0.30),
         ph_shift: 0.03, rate: Some(0.4), priority: 44,
         hints: [
-            "A refined mineral ingredient, Ammonia, and Welding Fuel form a contact irritant across a broad warm range.",
-            "Equal parts Multiver, Ammonia, and Welding Fuel at 280K to 700K and pH 5 to 9, averaging at least 30% input purity.",
+            "A refined mineral ingredient, Ammonia, and Welding Fuel form a contact irritant.",
+            "Equal parts Multiver, Ammonia, and Welding Fuel at pH 5 to 9, averaging at least 30% input purity.",
         ],
     ),
     (

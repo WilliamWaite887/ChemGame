@@ -285,19 +285,6 @@ pub struct RampDef {
     /// How much harder a forecast leans on the requests it names. `2.0` makes a
     /// themed request three times as likely as an untagged one.
     pub forecast_boost: f64,
-    /// Multiplied into the gap between orders once per chemist beyond the
-    /// first, same shape as `gap_scale`'s tier decay but keyed on the live
-    /// headcount instead — see [`current_rules`]. `1.0` at solo by
-    /// construction (zero chemists beyond the first), so this is inert
-    /// unless someone else is actually in the lab.
-    #[serde(default = "default_chemist_gap_scale")]
-    pub chemist_gap_scale: f32,
-}
-
-/// Matches `station.orders.ron`'s own default — see
-/// `RampDef::chemist_gap_scale`.
-fn default_chemist_gap_scale() -> f32 {
-    0.60
 }
 
 fn default_stretch_after_successes() -> u32 {
@@ -326,7 +313,6 @@ impl Default for RampDef {
             stretch_patience_scale: default_stretch_patience_scale(),
             stretch_expiry_standing: default_stretch_expiry_standing(),
             forecast_boost: 2.0,
-            chemist_gap_scale: default_chemist_gap_scale(),
         }
     }
 }
@@ -501,13 +487,8 @@ fn arm_arrival_clocks(
     // The first specific ask is armed on the same ramp-scaled cadence its
     // own re-arm uses — `Shift` is already at its tier-0 default here, so
     // (unlike the antagonist thread's very first visit) this needs no
-    // separate flat constant. A flat `1` for the chemist count: this runs
-    // once at session start, before the shift's own `accepting_orders` sign
-    // is even up (it now starts closed — see `Shift::default`), so nothing
-    // real can consume this timer's value before `generate_specific_orders`
-    // re-arms it for real against however many chemists have actually
-    // joined by then.
-    let rules = current_rules(config, shift, 1);
+    // separate flat constant.
+    let rules = current_rules(config, shift);
     let first_specific_gap = rng.random_range(rules.gap_seconds.0..=rules.gap_seconds.1)
         * rng.random_range(config.specific_gap_multiplier.0..=config.specific_gap_multiplier.1);
     commands.insert_resource(SpecificOrderSpawner {
@@ -1972,7 +1953,6 @@ fn generate_orders(
     mut intake: crate::order_intake::Intake,
     mut residents: AvailableResidents,
     development_orders: Query<(), With<DevelopmentOrder>>,
-    chemists: Query<(), With<Chemist>>,
     containers: Query<&Container>,
     produce: Query<&Produce>,
     produce_catalog: Option<Res<ProduceCatalog>>,
@@ -1992,10 +1972,8 @@ fn generate_orders(
     }
 
     // Computed fresh from career totals rather than frozen per shift — there
-    // is no shift boundary left to freeze a snapshot against. Also fresh
-    // every call on how many chemists are actually in the lab right now, so
-    // a mid-shift join or leave takes effect on the next re-arm below.
-    let rules = current_rules(&station.config, &shift, chemists.iter().count());
+    // is no shift boundary left to freeze a snapshot against.
+    let rules = current_rules(&station.config, &shift);
     let rules = &rules;
 
     if !spawner.timer.tick(time.delta()).just_finished() {
@@ -2208,7 +2186,6 @@ fn generate_specific_orders(
     forecast: Option<Res<CurrentForecast>>,
     mut intake: crate::order_intake::Intake,
     mut residents: AvailableResidents,
-    chemists: Query<(), With<Chemist>>,
     containers: Query<&Container>,
     produce: Query<&Produce>,
     produce_catalog: Option<Res<ProduceCatalog>>,
@@ -2224,7 +2201,7 @@ fn generate_specific_orders(
         return;
     }
 
-    let rules = current_rules(&station.config, &shift, chemists.iter().count());
+    let rules = current_rules(&station.config, &shift);
     let rules = &rules;
 
     if !spawner.timer.tick(time.delta()).just_finished() {

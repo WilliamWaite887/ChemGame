@@ -29,7 +29,6 @@ use crate::crew::{
 use crate::interaction::Interactable;
 use crate::net::is_authority;
 use crate::orders::{OrderResolved, Shift, StationData};
-use crate::player::Chemist;
 use crate::radio::{channel_for, RadioEntry, RadioLog};
 use crate::shift::current_rules;
 use crate::threat;
@@ -294,7 +293,6 @@ fn generate_smuggler_visit(
     mut spawner: Option<ResMut<SmugglerSpawner>>,
     progress: Res<SmugglerProgress>,
     shift: Res<Shift>,
-    chemists: Query<(), With<Chemist>>,
     social: Option<Res<crate::social::SocialState>>,
     mut residents: crate::crew::AvailableResidents,
     mut intake: crate::order_intake::Intake,
@@ -328,7 +326,7 @@ fn generate_smuggler_visit(
     {
         return;
     }
-    let rules = current_rules(&station.config, &shift, chemists.iter().count());
+    let rules = current_rules(&station.config, &shift);
     let Some(visit) = threat::due_visit(
         &time,
         &shift,

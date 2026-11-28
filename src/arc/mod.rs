@@ -35,7 +35,6 @@ use crate::orders::{
     deliverable_amount, reference_category, CounterOrder, Order, OrderKind, OrderResolved, Shift,
     StationData,
 };
-use crate::player::Chemist;
 use crate::radio::{RadioEntry, RadioLog};
 use crate::shift::current_rules;
 use crate::threat;
@@ -1373,7 +1372,6 @@ fn generate_counter_orders(
     shift: Res<Shift>,
     active: Query<(), With<CounterOrder>>,
     waiting: Query<&CrewMember, crate::crew::NotResident>,
-    chemists: Query<(), With<Chemist>>,
     mut intake: crate::order_intake::Intake,
     mut residents: crate::crew::AvailableResidents,
 ) {
@@ -1417,7 +1415,7 @@ fn generate_counter_orders(
     }
 
     let mut rng = rand::rng();
-    let rules = current_rules(&station.config, &shift, chemists.iter().count());
+    let rules = current_rules(&station.config, &shift);
     spawner.timer = threat::roll_next_gap(&mut rng, &rules, script.counter_gap_multiplier);
 
     let Some(def) = script.antagonist(campaign.antag) else {

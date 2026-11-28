@@ -24,6 +24,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 
 pub const WAITING_LIMIT: usize = 2;
+/// Requests open at once, heard or accepted, so the counter never floods: a
+/// reopened lab meets its backlog one slot at a time, not all at once.
+pub const OPEN_LIMIT: usize = 3;
+/// The same during the director's opening (`arc::director::opening`): one job
+/// at a time, so a new lab learns the loop on one request before the next
+/// walks in. Not scaled by headcount.
+pub const OPENING_OPEN_LIMIT: usize = 1;
 pub const GREETING_SECONDS: f32 = 180.0;
 pub const REMINDER_SECONDS: f32 = 120.0;
 
@@ -76,6 +83,9 @@ pub struct IntakeState {
     reserved: HashSet<String>,
     // A blocked source keeps its place, rather than losing to plugin order.
     due: VecDeque<(RequestSource, f64)>,
+    /// Copied from `Shift` each frame: `Intake` cannot read `Shift` itself,
+    /// because its callers hold `ResMut<Shift>`.
+    opening: bool,
 }
 
 impl IntakeState {
@@ -95,6 +105,7 @@ pub struct Intake<'w, 's> {
     time: Res<'w, Time>,
     campaign: Option<Res<'w, Campaign>>,
     pending: Query<'w, 's, &'static CrewMember, With<PendingOrder>>,
+    accepted: Query<'w, 's, (), With<AcceptedOrder>>,
     people: Query<
         'w,
         's,
@@ -201,8 +212,16 @@ impl Intake<'_, '_> {
         } else {
             state.due.push_back((source, now));
         }
-        let count = live.union(&state.reserved).count();
-        if count >= WAITING_LIMIT || state.due.front().is_some_and(|(s, _)| *s != source) {
+        let unheard = live.union(&state.reserved).count();
+        let open_limit = if state.opening {
+            OPENING_OPEN_LIMIT
+        } else {
+            OPEN_LIMIT
+        };
+        if unheard >= WAITING_LIMIT
+            || unheard + self.accepted.iter().count() >= open_limit
+            || state.due.front().is_some_and(|(s, _)| *s != source)
+        {
             *timer = Timer::from_seconds(0.5, TimerMode::Once);
             return None;
         }
@@ -358,8 +377,9 @@ impl Plugin for OrderIntakePlugin {
     }
 }
 
-pub(crate) fn clear_frame_reservations(mut state: ResMut<IntakeState>) {
+pub(crate) fn clear_frame_reservations(mut state: ResMut<IntakeState>, shift: Option<Res<Shift>>) {
     state.reserved.clear();
+    state.opening = shift.is_some_and(|shift| crate::arc::director::opening(&shift));
 }
 
 #[allow(clippy::type_complexity)]

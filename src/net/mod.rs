@@ -1041,6 +1041,8 @@ fn register_replication(app: &mut App) {
         .replicate::<Deterrent>()
         // Tech Lindqvist's overclock tool — same reasoning as `Deterrent`.
         .replicate::<Overclock>()
+        // A packager carton from the mailbox — same reasoning again.
+        .replicate::<crate::machines::packaging::Carton>()
         // A bought wrench or baton — same reasoning as `Deterrent`.
         .replicate::<crate::combat::MeleeWeapon>()
         // The replacement Spy's public projection: fixtures, the loose

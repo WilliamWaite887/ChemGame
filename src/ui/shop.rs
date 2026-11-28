@@ -314,6 +314,7 @@ impl OfferArt {
             N::BexStaff => Self::item(ItemArt::Melee(M::Staff)),
             N::LindqvistBench(module) => Self::item(ItemArt::Bench(module)),
             N::LindqvistTank => Self::item(ItemArt::Container(ContainerKind::StockTank)),
+            N::SatoCarton(form, count) => Self::Products(vec![(ItemArt::Container(form), count)]),
         }
     }
 }

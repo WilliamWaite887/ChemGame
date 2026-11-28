@@ -38,7 +38,6 @@ use crate::chem_data::ChemDb;
 use crate::crew::recall_or_spawn_crew_member;
 use crate::net::is_authority;
 use crate::orders::{deliverable_amount, IllicitOrder, Order, OrderResolved, Shift, StationData};
-use crate::player::Chemist;
 use crate::radio::{channel_for, RadioEntry, RadioLog};
 use crate::shift::current_rules;
 use crate::threat;
@@ -148,7 +147,6 @@ fn generate_bent_guard_visit(
     mut spawner: Option<ResMut<BentGuardSpawner>>,
     progress: Res<BentGuardProgress>,
     shift: Res<Shift>,
-    chemists: Query<(), With<Chemist>>,
     social: Option<Res<crate::social::SocialState>>,
     mut residents: crate::crew::AvailableResidents,
     mut intake: crate::order_intake::Intake,
@@ -181,7 +179,7 @@ fn generate_bent_guard_visit(
     {
         return;
     }
-    let rules = current_rules(&station.config, &shift, chemists.iter().count());
+    let rules = current_rules(&station.config, &shift);
     let Some(visit) = threat::due_visit(
         &time,
         &shift,

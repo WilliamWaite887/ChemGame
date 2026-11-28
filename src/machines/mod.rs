@@ -694,6 +694,9 @@ pub struct PackageRequested {
     pub machine: Entity,
     pub kind: ContainerKind,
     pub label: Option<String>,
+    /// How much of the vessel to pour in; `None` fills the form. Clamped to
+    /// its capacity, and a request for nothing is refused.
+    pub amount: Option<Units>,
     pub nonce: u64,
 }
 
@@ -819,14 +822,19 @@ fn handle_machine_interact(
     stored: Query<(Entity, &Stored)>,
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
-    (mut opened, mut sounds, players, parts): (
+    (mut opened, mut sounds, players, parts, cartons, mut stocks): (
         MessageWriter<ToClients<MachineOpened>>,
         Option<ResMut<Messages<EmitWorldSfx>>>,
         Query<&Transform, With<Chemist>>,
         StackParts,
+        Query<&packaging::Carton>,
+        Query<&mut ContainerStock>,
     ),
 ) {
     let mut reserved_slots = HashSet::new();
+    // A despawn is deferred, so a repeated request this frame would see the
+    // same carton still in hand and stock it twice.
+    let mut unpacked = HashSet::new();
     // Stores are deferred, so two this frame would both see the same free room.
     let mut stored_now: std::collections::HashMap<Entity, Vec<Option<StackKey>>> = default();
     for request in requests.read() {
@@ -929,6 +937,21 @@ fn handle_machine_interact(
                     emit_world_sfx(&mut sounds, Sfx::BackpackStore, transform.translation);
                     continue;
                 }
+            }
+        }
+
+        // A carton onto the packager's shelves, consumed like produce into a
+        // hopper. No claim needed: either chemist can restock while the
+        // other works the panel.
+        if let Some(item) = carrying {
+            if let (Ok(carton), Ok(mut stock)) = (cartons.get(item), stocks.get_mut(request.target))
+            {
+                if unpacked.insert(item) {
+                    stock.add(carton.form, carton.count);
+                    commands.entity(item).despawn();
+                    emit_world_sfx(&mut sounds, Sfx::BackpackStore, transform.translation);
+                }
+                continue;
             }
         }
 
@@ -2181,9 +2204,10 @@ pub const FILL_SECONDS: f32 = 1.5;
 pub struct Filling {
     pub kind: ContainerKind,
     pub elapsed: f32,
-    /// Who it goes to, and the label they typed. Authority only.
+    /// Who it goes to, the label they typed and how much they asked for.
+    /// Authority only.
     #[serde(skip)]
-    order: Option<(Entity, Option<String>)>,
+    order: Option<(Entity, Option<String>, Option<Units>)>,
 }
 
 /// Whether the packager can fill `kind` from `vessel` now.
@@ -2240,13 +2264,16 @@ fn handle_package(
         let Ok((stock, vessel, transform, filling)) = machines.get(request.machine) else {
             continue;
         };
-        if filling || !can_package(&db, request.kind, &vessel.0, stock) {
+        if filling
+            || !can_package(&db, request.kind, &vessel.0, stock)
+            || request.amount.is_some_and(|amount| !amount.is_positive())
+        {
             continue;
         }
         commands.entity(request.machine).insert(Filling {
             kind: request.kind,
             elapsed: 0.0,
-            order: Some((player, request.label.clone())),
+            order: Some((player, request.label.clone(), request.amount)),
         });
         emit_world_sfx(&mut sounds, Sfx::BufferTransfer, transform.translation);
     }
@@ -2278,14 +2305,15 @@ fn finish_fills(
         }
         commands.entity(machine).remove::<Filling>();
         let kind = filling.kind;
-        let Some((player, label)) = filling.order.clone() else {
+        let Some((player, label, amount)) = filling.order.clone() else {
             continue;
         };
         if !(can_package(&db, kind, &vessel.0, &stock) && stock.take(kind)) {
             continue;
         }
         let batch_prepared = prepared.as_ref().and_then(|p| p.get(machine, &vessel.0));
-        let mut portion = vessel.0.split(kind.capacity());
+        let fill = amount.map_or(kind.capacity(), |amount| amount.min(kind.capacity()));
+        let mut portion = vessel.0.split(fill);
         let _ = portion.set_max_volume(kind.capacity());
         let label = label
             .as_deref()
@@ -3458,6 +3486,7 @@ pub(crate) mod tests {
                 machine,
                 kind,
                 label: None,
+                amount: None,
                 nonce: {
                     static NONCE: std::sync::atomic::AtomicU64 =
                         std::sync::atomic::AtomicU64::new(100);
@@ -3654,6 +3683,7 @@ pub(crate) mod tests {
                     machine,
                     kind,
                     label: None,
+                    amount: None,
                     nonce,
                 },
             });
@@ -5026,6 +5056,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pressing_a_carton_into_the_packager_adds_to_its_stock() {
+        let mut app = test_app();
+        let packager = app
+            .world_mut()
+            .spawn((
+                Machine::new(MachineKind::Packager),
+                ContainerStock(vec![(ContainerKind::Bottle, 1)]),
+                Transform::default(),
+            ))
+            .id();
+        let client = ClientId::Client(app.world_mut().spawn_empty().id());
+        let chemist = app
+            .world_mut()
+            .spawn((
+                InteractionMode::default(),
+                Chemist { client },
+                ActiveHand::default(),
+            ))
+            .id();
+        let carton = app
+            .world_mut()
+            .spawn((
+                packaging::Carton {
+                    form: ContainerKind::SprayBottle,
+                    count: 4,
+                },
+                HeldBy(chemist),
+                InventorySlot {
+                    owner: chemist,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+            ))
+            .id();
+
+        for _ in 0..2 {
+            app.world_mut().write_message(FromClient {
+                client_id: client,
+                message: InteractRequested { target: packager },
+            });
+        }
+        app.update();
+
+        let stock = app.world().get::<ContainerStock>(packager).unwrap();
+        assert_eq!(
+            stock.count(ContainerKind::SprayBottle),
+            4,
+            "a carton stocks once, however many presses arrive with it"
+        );
+        assert_eq!(stock.count(ContainerKind::Bottle), 1);
+        assert!(app.world().get_entity(carton).is_err());
+        assert_eq!(
+            *app.world().get::<InteractionMode>(chemist).unwrap(),
+            InteractionMode::Roaming,
+            "restocking should not also open the panel"
+        );
+    }
+
+    #[test]
     fn ejecting_puts_the_beaker_in_the_chemists_hand() {
         // The bug: eject placed the container at a fixed `machine + (0, 1, 0.55)`,
         // which is only "in front and on top" for the two machines that happen
@@ -6246,6 +6334,7 @@ pub(crate) mod tests {
                 machine,
                 kind: ContainerKind::ChemicalCharge10,
                 label: label.clone(),
+                amount: Some(Units::whole(12)),
                 nonce: u64::MAX - 1,
             };
             let bytes = postcard::to_allocvec(&request).unwrap();
@@ -6253,11 +6342,57 @@ pub(crate) mod tests {
             assert_eq!(decoded.machine, machine);
             assert_eq!(decoded.kind, ContainerKind::ChemicalCharge10);
             assert_eq!(decoded.label, label);
+            assert_eq!(decoded.amount, Some(Units::whole(12)));
             assert_eq!(decoded.nonce, u64::MAX - 1);
             decoded.map_entities(&mut (machine, remote_machine));
             assert_eq!(decoded.machine, remote_machine);
             assert_eq!(decoded.label, label);
         }
+    }
+
+    /// Falsified by an all-or-nothing fill: the chemist's amount goes in, the
+    /// rest stays in the vessel, an overlarge ask stops at the form's
+    /// capacity, and an ask for nothing is refused.
+    #[test]
+    fn a_package_takes_the_amount_asked_for_up_to_its_capacity() {
+        let mut app = test_app();
+        let (client, machine) = claimed_packager(&mut app);
+        let water = reagent(&app, "water");
+        let _ = vessel_mut(&mut app, machine)
+            .0
+            .add(water, Units::whole(100));
+        for (nonce, amount) in [
+            (1, Some(Units::whole(12))),
+            (2, Some(Units::whole(500))),
+            (3, Some(Units::ZERO)),
+        ] {
+            app.world_mut().write_message(FromClient {
+                client_id: client,
+                message: PackageRequested {
+                    machine,
+                    kind: ContainerKind::Bottle,
+                    label: None,
+                    amount,
+                    nonce,
+                },
+            });
+            app.update();
+            run_fills(&mut app);
+        }
+        let mut filled: Vec<_> = packages(&mut app)
+            .iter()
+            .map(|package| package.solution.total_volume())
+            .collect();
+        filled.sort();
+        assert_eq!(
+            filled,
+            [Units::whole(12), ContainerKind::Bottle.capacity()],
+            "12u as asked, then a full bottle; nothing for a zero ask"
+        );
+        assert_eq!(
+            vessel_mut(&mut app, machine).0.total_volume(),
+            Units::whole(100) - Units::whole(12) - ContainerKind::Bottle.capacity()
+        );
     }
 
     #[test]
@@ -6279,6 +6414,7 @@ pub(crate) mod tests {
                     machine,
                     kind,
                     label: None,
+                    amount: None,
                     nonce: 1,
                 },
             });
@@ -6342,6 +6478,7 @@ pub(crate) mod tests {
                 machine,
                 kind: ContainerKind::Bottle,
                 label: None,
+                amount: None,
                 nonce: 1,
             },
         });
@@ -6397,6 +6534,7 @@ pub(crate) mod tests {
                 machine,
                 kind: ContainerKind::Bottle,
                 label: Some("Forged".into()),
+                amount: None,
                 nonce: u64::MAX,
             },
         });
@@ -6406,6 +6544,7 @@ pub(crate) mod tests {
                 machine,
                 kind: ContainerKind::Bottle,
                 label: None,
+                amount: None,
                 nonce: 1,
             },
         });
@@ -6467,6 +6606,7 @@ pub(crate) mod tests {
                 machine,
                 kind: ContainerKind::Pill,
                 label: Some("Just water".into()),
+                amount: None,
                 nonce: 1,
             };
             for _ in 0..2 {
@@ -6536,6 +6676,7 @@ pub(crate) mod tests {
                     machine,
                     kind,
                     label: None,
+                    amount: None,
                     nonce,
                 },
             });

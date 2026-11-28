@@ -173,7 +173,6 @@ fn generate_botanist_visit(
     mut spawner: Option<ResMut<BotanistSpawner>>,
     progress: Res<BotanistProgress>,
     shift: Res<Shift>,
-    chemists: Query<(), With<crate::player::Chemist>>,
     supplies: Option<Res<crate::utility_ai::DepartmentSupplies>>,
     retained: Query<&RetainsDelivery>,
     mut intake: crate::order_intake::Intake,
@@ -188,7 +187,7 @@ fn generate_botanist_visit(
         return;
     }
     let mut rng = rand::rng();
-    let rules = crate::shift::current_rules(&station.config, &shift, chemists.iter().count());
+    let rules = crate::shift::current_rules(&station.config, &shift);
     // His first ask is feed stock, and it is Botany's real fertiliser order:
     // it comes when the nutrient tank is actually low, not on his timer, and
     // never while somebody is already at the counter for the tank.

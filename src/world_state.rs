@@ -545,6 +545,8 @@ enum ItemSave {
     /// A bench module kit from before modules were fitted on purchase. The
     /// purchase already counts, so the kit is dropped on load.
     BenchModule(crate::bench::BenchModuleKind),
+    /// A packager carton not yet loaded.
+    Carton(crate::machines::packaging::Carton),
 }
 
 impl ItemSave {
@@ -1317,6 +1319,9 @@ fn spawn_item(
         ItemSave::ContainmentCase { campaign } => {
             entity.insert(crate::changeling::ContainmentCase { campaign });
         }
+        ItemSave::Carton(carton) => {
+            entity.insert(carton);
+        }
     }
     entity.id()
 }
@@ -1362,6 +1367,7 @@ type ItemQuery<'w, 's> = Query<
         With<crate::combat::MeleeWeapon>,
         With<crate::spy::AssayCartridge>,
         With<crate::changeling::ContainmentCase>,
+        With<crate::machines::packaging::Carton>,
         With<SocialParcel>,
         With<EvidenceItem>,
         With<crate::analysis_reports::AnalysisReport>,
@@ -1410,6 +1416,7 @@ struct SnapshotSource<'w, 's> {
     weapons: Query<'w, 's, &'static crate::combat::MeleeWeapon>,
     cartridges: Query<'w, 's, &'static crate::spy::AssayCartridge>,
     cases: Query<'w, 's, &'static crate::changeling::ContainmentCase>,
+    cartons: Query<'w, 's, &'static crate::machines::packaging::Carton>,
     samples: Query<'w, 's, &'static crate::analysis_reports::SampleId>,
     case_samples: Query<'w, 's, &'static crate::security_case::CaseSample>,
     custody: Query<'w, 's, &'static crate::security_case::CaseCustody>,
@@ -1590,6 +1597,14 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
                     .map(|case| ItemSave::ContainmentCase {
                         campaign: case.campaign,
                     })
+            })
+            .or_else(|| {
+                source
+                    .cartons
+                    .get(_entity)
+                    .ok()
+                    .copied()
+                    .map(ItemSave::Carton)
             })
             .or_else(|| {
                 item_save(
@@ -3013,6 +3028,39 @@ mod tests {
                 .unwrap()
                 .0,
             crate::combat::MeleeKind::Wrench
+        );
+
+        world.insert_resource(CachedWorldState::default());
+        world.run_system_once(capture_world_cache).unwrap();
+        let captured = world.resource::<CachedWorldState>().0.as_ref().unwrap();
+        assert_eq!(captured.placed, saved);
+    }
+
+    #[test]
+    fn an_unloaded_carton_survives_save_and_restore() {
+        let carton = crate::machines::packaging::Carton {
+            form: ContainerKind::ChemicalCharge10,
+            count: 3,
+        };
+        let saved = vec![PlacedItemSave {
+            transform: TransformSave::from_transform(&Transform::default()),
+            placement: PlacementSave::World,
+            item: ItemSave::Carton(carton),
+        }];
+        let mut world = World::new();
+        world.insert_resource(db());
+        world.insert_resource(PendingWorldState {
+            placed: saved.clone(),
+            ..default()
+        });
+        world.run_system_once(restore_placed_items).unwrap();
+        assert_eq!(
+            world
+                .query::<&crate::machines::packaging::Carton>()
+                .single(&world)
+                .copied()
+                .unwrap(),
+            carton
         );
 
         world.insert_resource(CachedWorldState::default());

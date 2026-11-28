@@ -14,6 +14,9 @@ const COMFORT_SECONDS: f32 = 90.0;
 const RELAX_SECONDS: f32 = 90.0;
 const RATE_DOWN_PER_SECOND: f32 = 0.15;
 const RATE_UP_PER_SECOND: f32 = 0.025;
+/// Routine orders on the counter that make the station Busy. Not scaled by
+/// headcount: a team gets solo pacing.
+const BUSY_BACKLOG: usize = 2;
 
 /// Where the station is in the director's cycle. Host-only, not saved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,7 +92,6 @@ impl StockPacing {
         dt: f32,
         work: Workload,
         urgent_lease: bool,
-        chemists: usize,
         can_idle: bool,
         stumbled: bool,
     ) -> f32 {
@@ -125,7 +127,7 @@ impl StockPacing {
             DirectorPhase::Peak
         } else if self.relax_left > 0.0 {
             DirectorPhase::Relax
-        } else if work.routine >= chemists.max(1).saturating_mul(2) {
+        } else if work.routine >= BUSY_BACKLOG {
             DirectorPhase::Busy
         } else if self.quiet_for >= COMFORT_SECONDS {
             DirectorPhase::Comfort
@@ -465,16 +467,11 @@ mod tests {
         run_for(&mut app, 5);
         assert_eq!(mode(&app), DirectorPhase::Busy);
         assert_rate(&app, 0.75);
-        // Two routine orders are below the two-chemist backlog threshold.
+        // A second chemist does not raise the backlog threshold.
         app.world_mut().spawn(Chemist {
             client: ClientId::Server,
         });
         run_for(&mut app, 10);
-        assert_eq!(mode(&app), DirectorPhase::Routine);
-        assert_rate(&app, 1.0);
-        pending(&mut app, 8, RequestSource::Counter);
-        pending(&mut app, 9, RequestSource::Security);
-        run_for(&mut app, 5);
         assert_eq!(mode(&app), DirectorPhase::Busy);
     }
 

@@ -45,12 +45,6 @@
         stretch_patience_scale: 1.5,
         stretch_expiry_standing: -1,
         forecast_boost: 2.0,
-
-        // Team-size scaling, layered on top of the tier ramp above rather
-        // than replacing it — see `shift::scale_for_chemists`. Solo
-        // (one chemist) is a mathematical no-op by construction. Tuned around a 30-second advanced batch: roughly 67% useful
-        // load solo and 77% per player at a four-person table.
-        chemist_gap_scale: 0.60,
     ),
 
     // Cargo tops the lab up to `glassware_target` on a periodic check.

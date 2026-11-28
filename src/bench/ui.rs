@@ -435,9 +435,22 @@ fn dock_card(
                         ));
                     });
                     // The catalyst bed sits beside the reactor, under the feeds.
-                    card.spawn((
+                    // One clipped line: a bed listing several reagents must
+                    // not re-wrap and grow the card while it runs.
+                    card.spawn(Node {
+                        width: percent(100),
+                        height: px(18),
+                        flex_shrink: 0.0,
+                        overflow: Overflow::clip(),
+                        ..default()
+                    })
+                    .with_child((
                         Status(BenchSocket::Catalyst),
                         label("", 13.0, TEXT_SECONDARY),
+                        TextLayout {
+                            linebreak: bevy::text::LineBreak::NoWrap,
+                            ..default()
+                        },
                     ));
                     card.spawn(control_row()).with_children(|controls| {
                         controls.spawn(styled_button(

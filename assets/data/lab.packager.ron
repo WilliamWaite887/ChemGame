@@ -1,10 +1,26 @@
-// What a new lab's packager starts with: a few of the basic forms. Every other
-// form, and every restock, is bought with credits.
+// What a new lab's packager starts with: a few of the basic forms. Every
+// restock is a carton of however many you order, bought from a form's card
+// at the packager's own panel, posted in the mailbox, and carried back to load.
 (
     starting_stock: [
         (Bottle, 10),
         (Syringe, 6),
         (Pill, 10),
         (BulkContainer, 4),
+    ],
+    // Credits per empty container, before Miner Sato's standing moves the
+    // total ±30% (`shift::at_standing`). First pass, not playtested; Sato's
+    // beaker packs are 3 for 4 and 5 for 8 on the old scale (x10 credits).
+    prices: [
+        (Bottle, 3),
+        (Pill, 2),
+        (Syringe, 5),
+        (Patch, 5),
+        (BulkContainer, 8),
+        (SprayBottle, 10),
+        (ChemicalCharge5, 17),
+        (ChemicalCharge10, 17),
+        (ChemicalCharge20, 30),
+        (SmokeProjector, 17),
     ],
 )

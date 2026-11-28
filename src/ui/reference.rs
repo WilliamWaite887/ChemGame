@@ -148,9 +148,12 @@ pub(super) fn rail(
                     button.spawn((label(format!("{name}  ({})", listed.len()), 13.0, TEXT), Node { flex_grow: 1.0, ..default() }));
                     button.spawn(label(if view.rail_categories_open { "^" } else { "v" }, 14.0, TEXT_DIM));
                 });
-            if view.rail_categories_open {
+            // Built closed as well as open, hidden, so the panel's scroll panes
+            // keep their count and order for `restore_panel_scroll`.
+            {
                 picker.spawn((
                     Node {
+                        display: if view.rail_categories_open { Display::Flex } else { Display::None },
                         position_type: PositionType::Absolute,
                         top: px(34),
                         width: percent(100),
@@ -169,6 +172,11 @@ pub(super) fn rail(
                     ScrollPosition::default(),
                     ScrollPane,
                 )).with_children(|menu| {
+                    // Only the pane is kept while closed: hidden buttons would
+                    // still be reachable by controller navigation.
+                    if !view.rail_categories_open {
+                        return;
+                    }
                     for tab in std::iter::once(None).chain(Category::ALL.map(Some)) {
                         let name = tab.map_or("All recipes", Category::label);
                         let count = rail_recipes(db, knowledge, tab).len();
@@ -189,22 +197,23 @@ pub(super) fn rail(
             super::focus_card::card(rail, db, knowledge, evaluation);
         }
 
+        // The list keeps a share of the rail whether or not a recipe is open
+        // beside it, rather than collapsing to two rows on every click.
         rail.spawn((
             RecipeList,
             Node {
                 width: percent(100),
                 flex_direction: FlexDirection::Column,
                 row_gap: px(3),
-                flex_grow: if subject.is_none() { 1.0 } else { 0.0 },
-                flex_shrink: 1.0,
-                min_height: px(0),
-                max_height: if subject.is_some() { px(56) } else { Val::Auto },
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_height: px(56),
                 overflow: Overflow::scroll_y(),
                 ..default()
             },
             ScrollPosition::default(), ScrollPane,
         )).with_children(|list| {
-            if listed.is_empty() { list.spawn(label("No recorded recipes", 12.0, TEXT_DIM)); }
+            if listed.is_empty() { list.spawn(label("No recorded recipes", 13.0, TEXT_DIM)); }
             for reaction in listed {
                 let name = product_name(db, reaction.id);
                 let mut choice = list.spawn(line_button(PanelAction::ShowRailRecipe(reaction.id), format!("Show {name}")));
@@ -214,133 +223,161 @@ pub(super) fn rail(
                         let [r, g, b] = db.reagents.get(*product).color;
                         row.spawn(swatch_chip(Color::srgb(r, g, b)));
                     }
-                    row.spawn(label(name, 13.0, TEXT));
+                    row.spawn(label(name, 14.0, TEXT));
                     if let Some(reward) = tier(reaction) { order_match_outline(row, reward); }
                 });
             }
         });
 
-        if let Some(reaction) = subject.map(|id| db.reactions.get(id)) {
-            rail.spawn((
-                RecipeDetail,
+        // Built hidden when nothing is open, so the panel's scroll panes keep
+        // their count and order for `restore_panel_scroll`.
+        let reaction = subject.map(|id| db.reactions.get(id));
+        rail.spawn((
+            RecipeDetail,
+            Node {
+                display: if reaction.is_some() { Display::Flex } else { Display::None },
+                width: percent(100),
+                flex_grow: 2.0,
+                flex_basis: px(0),
+                min_height: px(0),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(8),
+                padding: UiRect::top(px(10)),
+                border: UiRect::top(px(1)),
+                overflow: Overflow::scroll_y(),
+                ..default()
+            },
+            BorderColor::all(Color::srgb(0.22, 0.29, 0.34)),
+            ScrollPosition::default(), ScrollPane,
+        )).with_children(|detail| {
+            let Some(reaction) = reaction else { return };
+            detail.spawn(Node { width: percent(100), align_items: AlignItems::Center, column_gap: px(6), flex_shrink: 0.0, ..default() }).with_children(|title| {
+                title.spawn((label(product_name(db, reaction.id), 19.0, TEXT), Node { flex_grow: 1.0, min_width: px(0), ..default() }));
+                if knowledge.is_known(reaction.id) { title.spawn(super::focus_card::focus_button(reaction.id, view.recipe_focus.root)); }
+                title.spawn(icon_control(PanelAction::CloseRailRecipe, "Clear recipe", "Remove this recipe from the bench.", 26.0, 26.0))
+                    .with_children(|button| { button.spawn(label("×", 16.0, TEXT_DIM)); });
+            });
+            // A manual pin may be unknown; never disclose its formula here.
+            if !knowledge.is_known(reaction.id) {
+                detail.spawn(label("Not recorded", 13.0, TEXT_DIM));
+                return;
+            }
+            // Where it is made comes first: the one fact that decides what
+            // to do with the ingredients below.
+            let station = super::reaction_process_color(reaction);
+            let presentation = RecipePresentation::new(reaction, None);
+            detail.spawn((
                 Node {
                     width: percent(100),
-                    flex_grow: 1.0,
-                    flex_basis: px(0),
+                    flex_shrink: 0.0,
+                    flex_wrap: FlexWrap::Wrap,
+                    align_items: AlignItems::Center,
+                    column_gap: px(8),
+                    padding: UiRect::axes(px(8), px(5)),
+                    border: UiRect::left(px(3)),
+                    border_radius: BorderRadius::all(px(4)),
+                    ..default()
+                },
+                BackgroundColor(INSET_BG.mix(&station, 0.16)),
+                BorderColor::all(station),
+            )).with_children(|chip| {
+                chip.spawn(label(super::reaction_process_label(reaction).to_uppercase(), 14.0, station));
+                chip.spawn(label(presentation.processing.clone(), 12.0, TEXT_SECONDARY));
+            });
+            match &reaction.process {
+                chem_sim::ReactionProcess::Agitated { side_a, side_b } => {
+                    ingredients(detail, db, "BEAKER A", side_a, station);
+                    ingredients(detail, db, "BEAKER B", side_b, station);
+                }
+                chem_sim::ReactionProcess::Staged | chem_sim::ReactionProcess::Ambient => ingredients(detail, db, "INPUTS", &reaction.reactants, station),
+            }
+            if matches!(reaction.process, chem_sim::ReactionProcess::Staged) { detail.spawn(label(super::preparation_line(db, reaction), 12.0, TEXT_SECONDARY)); }
+            if !reaction.catalysts.is_empty() { ingredients(detail, db, "CATALYST", &reaction.catalysts, Color::srgb(0.82, 0.70, 0.38)); }
+            ingredients(detail, db, "OUTPUT", &reaction.products, GOOD_TEXT);
+            let mut conditions = vec![presentation.temperature];
+            conditions.extend(presentation.ph);
+            conditions.extend(presentation.minimum_purity);
+            detail.spawn(label(conditions.join("  ·  "), 13.0, TEXT_SECONDARY));
+            if let Some(overheat) = presentation.overheat { detail.spawn(label(overheat, 12.0, HPLC_IMPURITY)); }
+        });
+
+        // Built hidden with no orders, for the same reason as the detail.
+        rail.spawn((Node {
+            display: if orders.is_empty() { Display::None } else { Display::Flex },
+            width: percent(100),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(6),
+            padding: UiRect::top(px(10)),
+            border: UiRect::top(px(1)),
+            flex_shrink: 0.0,
+            ..default()
+        }, BorderColor::all(Color::srgb(0.22, 0.29, 0.34))))
+        .with_children(|section| {
+            section.spawn(label(format!("ORDERS  ·  {}", orders.len()), 12.0, TEXT_SECONDARY));
+            section.spawn((
+                OrderList,
+                Node {
+                    width: percent(100),
+                    max_height: vh(12),
                     min_height: px(0),
                     flex_direction: FlexDirection::Column,
-                    row_gap: px(8),
-                    padding: UiRect::top(px(10)),
-                    border: UiRect::top(px(1)),
+                    row_gap: px(3),
                     overflow: Overflow::scroll_y(),
                     ..default()
                 },
-                BorderColor::all(Color::srgb(0.22, 0.29, 0.34)),
                 ScrollPosition::default(), ScrollPane,
-            )).with_children(|detail| {
-                detail.spawn(Node { width: percent(100), align_items: AlignItems::Center, column_gap: px(6), flex_shrink: 0.0, ..default() }).with_children(|title| {
-                    title.spawn((label(product_name(db, reaction.id), 17.0, TEXT), Node { flex_grow: 1.0, min_width: px(0), ..default() }));
-                    if knowledge.is_known(reaction.id) { title.spawn(super::focus_card::focus_button(reaction.id, view.recipe_focus.root)); }
-                    title.spawn(icon_control(PanelAction::CloseRailRecipe, "Clear recipe", "Remove this recipe from the bench.", 26.0, 26.0))
-                        .with_children(|button| { button.spawn(label("×", 16.0, TEXT_DIM)); });
-                });
-                // A manual pin may be unknown; never disclose its formula here.
-                if !knowledge.is_known(reaction.id) {
-                    detail.spawn(label("Not recorded", 12.0, TEXT_DIM));
-                    return;
-                }
-                match &reaction.process {
-                    chem_sim::ReactionProcess::Agitated { side_a, side_b } => {
-                        ingredients(detail, db, "BEAKER A", side_a);
-                        ingredients(detail, db, "BEAKER B", side_b);
-                    }
-                    chem_sim::ReactionProcess::Staged | chem_sim::ReactionProcess::Ambient => ingredients(detail, db, "INPUTS", &reaction.reactants),
-                }
-                if matches!(reaction.process, chem_sim::ReactionProcess::Staged) { detail.spawn(label(super::preparation_line(db, reaction), 12.0, TEXT_SECONDARY)); }
-                if !reaction.catalysts.is_empty() { ingredients(detail, db, "CATALYST", &reaction.catalysts); }
-                ingredients(detail, db, "OUTPUT", &reaction.products);
-                let presentation = RecipePresentation::new(reaction, None);
-                let workstation = match reaction.process {
-                    chem_sim::ReactionProcess::Agitated { .. } | chem_sim::ReactionProcess::Staged => "Synthesis bench",
-                    _ if reaction.min_temp.is_some() || reaction.max_temp.is_some() => "Reaction Chamber",
-                    _ => "On contact",
-                };
-                detail.spawn(label(format!("{workstation}  ·  {}", presentation.processing), 12.0, TEXT_SECONDARY));
-                let mut conditions = vec![presentation.temperature];
-                conditions.extend(presentation.ph);
-                conditions.extend(presentation.minimum_purity);
-                detail.spawn(label(conditions.join("  ·  "), 12.0, TEXT_DIM));
-                if let Some(overheat) = presentation.overheat { detail.spawn(label(overheat, 12.0, HPLC_IMPURITY)); }
-            });
-        }
-
-        if !orders.is_empty() {
-            rail.spawn((Node {
-                width: percent(100),
-                flex_direction: FlexDirection::Column,
-                row_gap: px(6),
-                padding: UiRect::top(px(10)),
-                border: UiRect::top(px(1)),
-                flex_shrink: 0.0,
-                ..default()
-            }, BorderColor::all(Color::srgb(0.22, 0.29, 0.34))))
-            .with_children(|section| {
-                section.spawn(label(format!("ORDERS  ·  {}", orders.len()), 11.0, TEXT_SECONDARY));
-                section.spawn((
-                    OrderList,
-                    Node {
-                        width: percent(100),
-                        max_height: vh(12),
-                        min_height: px(0),
+            )).with_children(|list| {
+                for order in orders {
+                    let mut choice = list.spawn(line_button(PanelAction::FocusOrder(order.entity), &order.label));
+                    choice.insert(Node {
                         flex_direction: FlexDirection::Column,
+                        align_items: AlignItems::FlexStart,
                         row_gap: px(3),
-                        overflow: Overflow::scroll_y(),
+                        width: percent(100),
+                        flex_shrink: 0.0,
+                        padding: UiRect::axes(px(8), px(6)),
+                        border_radius: BorderRadius::all(px(4)),
                         ..default()
-                    },
-                    ScrollPosition::default(), ScrollPane,
-                )).with_children(|list| {
-                    for order in orders {
-                        let mut choice = list.spawn(line_button(PanelAction::FocusOrder(order.entity), &order.label));
-                        choice.insert(Node {
-                            flex_direction: FlexDirection::Column,
-                            align_items: AlignItems::FlexStart,
-                            row_gap: px(3),
-                            width: percent(100),
-                            flex_shrink: 0.0,
-                            padding: UiRect::axes(px(8), px(6)),
-                            border_radius: BorderRadius::all(px(4)),
-                            ..default()
-                        });
-                        if focused.is_some_and(|focused| focused.entity == order.entity) { choice.insert(Selected); }
-                        choice.with_children(|row| {
-                            if let Some((name, requirements)) = order.label.split_once(": ") {
-                                row.spawn(label(name, 11.0, TEXT_SECONDARY));
-                                row.spawn(label(requirements, 12.0, TEXT));
-                            } else { row.spawn(label(&order.label, 12.0, TEXT)); }
-                        });
-                    }
-                });
+                    });
+                    if focused.is_some_and(|focused| focused.entity == order.entity) { choice.insert(Selected); }
+                    choice.with_children(|row| {
+                        if let Some((name, requirements)) = order.label.split_once(": ") {
+                            row.spawn(label(name, 12.0, TEXT_SECONDARY));
+                            row.spawn(label(requirements, 13.0, TEXT));
+                        } else { row.spawn(label(&order.label, 13.0, TEXT)); }
+                    });
+                }
             });
-        }
+        });
     });
 }
 
+/// One vessel's worth of a recipe: a boxed group with its heading in the
+/// station's colour, so two sides read as two beakers rather than one list.
 fn ingredients(
     parent: &mut ChildSpawnerCommands,
     db: &ChemDb,
     heading: &str,
     ingredients: &[(ReagentId, Units)],
+    accent: Color,
 ) {
     parent
-        .spawn(Node {
-            width: percent(100),
-            flex_direction: FlexDirection::Column,
-            row_gap: px(3),
-            flex_shrink: 0.0,
-            ..default()
-        })
+        .spawn((
+            Node {
+                width: percent(100),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(2),
+                flex_shrink: 0.0,
+                padding: UiRect::new(px(8), px(8), px(5), px(4)),
+                border: UiRect::left(px(3)),
+                border_radius: BorderRadius::all(px(4)),
+                ..default()
+            },
+            BackgroundColor(INSET_BG),
+            BorderColor::all(accent.with_alpha(0.8)),
+        ))
         .with_children(|group| {
-            group.spawn(label(heading, 10.0, TEXT_DIM));
+            group.spawn(label(heading, 12.0, accent));
             for &(reagent, amount) in ingredients {
                 let definition = db.reagents.get(reagent);
                 let [r, g, b] = definition.color;
@@ -362,7 +399,7 @@ fn ingredients(
                     .with_children(|row| {
                         row.spawn(swatch_chip(Color::srgb(r, g, b)));
                         row.spawn((
-                            label(&definition.name, 12.0, TEXT),
+                            label(&definition.name, 14.0, TEXT),
                             Node {
                                 flex_grow: 1.0,
                                 flex_basis: px(0),
@@ -371,7 +408,7 @@ fn ingredients(
                             },
                         ));
                         row.spawn((
-                            label(amount.to_string(), 13.0, TEXT_SECONDARY),
+                            label(amount.to_string(), 14.0, TEXT),
                             Node {
                                 flex_shrink: 0.0,
                                 ..default()

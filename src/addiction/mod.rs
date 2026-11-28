@@ -56,7 +56,6 @@ use crate::orders::{
     deliverable_amount, Department, IllicitOrder, Order, OrderKind, OrderResolved, Shift,
     StationData,
 };
-use crate::player::Chemist;
 use crate::radio::{RadioEntry, RadioLog};
 use crate::shift::current_rules;
 use crate::threat;
@@ -355,7 +354,6 @@ fn generate_addict_visits(
     addictions: Res<Addictions>,
     shift: Res<Shift>,
     active: Query<&CrewMember, crate::crew::NotResident>,
-    chemists: Query<(), With<Chemist>>,
     mut intake: crate::order_intake::Intake,
     mut residents: crate::crew::AvailableResidents,
 ) {
@@ -370,7 +368,7 @@ fn generate_addict_visits(
     }
 
     let mut rng = rand::rng();
-    let rules = current_rules(&station.config, &shift, chemists.iter().count());
+    let rules = current_rules(&station.config, &shift);
     spawner.timer = threat::roll_next_gap(&mut rng, &rules, script.gap_multiplier);
 
     // Nobody already at the counter — an addict who is standing in front of

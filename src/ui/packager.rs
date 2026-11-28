@@ -9,6 +9,10 @@ pub(crate) struct PackagingDraft {
     pub cursor: usize,
     pub editing: bool,
     pub nonce: u64,
+    /// How much of the vessel each package takes; `None` fills it.
+    pub amount: Option<Units>,
+    /// The restock menu open on one form's card, if any.
+    pub restock: Option<RestockDraft>,
 }
 impl Default for PackagingDraft {
     fn default() -> Self {
@@ -19,12 +23,32 @@ impl Default for PackagingDraft {
             cursor: 0,
             editing: false,
             nonce: 0,
+            amount: None,
+            restock: None,
         }
     }
 }
 
-/// A typed dispense amount for the ChemMaster 5000: submitting it sets the
-/// dispense volume. Local presentation, like [`PackagingDraft`].
+/// How many empties of `form` to order, as typed into its card's menu.
+#[derive(Clone, PartialEq)]
+pub(crate) struct RestockDraft {
+    pub form: ContainerKind,
+    pub text: String,
+    pub cursor: usize,
+    pub editing: bool,
+}
+impl RestockDraft {
+    pub fn count(&self) -> Option<u32> {
+        let count = self.text.parse().ok()?;
+        (1..=crate::machines::packaging::MAX_CARTON)
+            .contains(&count)
+            .then_some(count)
+    }
+}
+
+/// A typed amount: the ChemMaster 5000's dispense volume, or how much the
+/// packager pours into each package. Local presentation, like
+/// [`PackagingDraft`].
 #[derive(Resource, Clone, PartialEq, Default)]
 pub(crate) struct AmountDraft {
     pub machine: Option<Entity>,
@@ -130,8 +154,9 @@ fn edit(
                         .collect();
                     let mut next = text.clone();
                     next.insert_str(at, &typed);
-                    if !matches!(target, crate::local_input::text_entry::Target::Amount(_))
-                        || crate::local_input::text_entry::amount_shape(&next)
+                    use crate::local_input::text_entry::{accepts, Target};
+                    if !matches!(target, Target::Amount(_) | Target::Restock(_))
+                        || accepts(target, &next)
                     {
                         *text = next;
                         *cursor = at + typed.len();
@@ -157,6 +182,7 @@ pub(super) fn type_label(
     use crate::local_input::text_entry::Target;
     let claimed = modes.iter().find_map(|mode| mode.claimed_machine());
     let kind = |e: &Entity| machines.get(*e).ok().map(|m| m.kind);
+    let machine_is_packager = |e: Entity| kind(&e) == Some(MachineKind::Packager);
     let machine = claimed.filter(|e| kind(e) == Some(MachineKind::Packager));
     if draft.machine != machine {
         let nonce = draft.nonce;
@@ -166,7 +192,12 @@ pub(super) fn type_label(
             ..default()
         };
     }
-    let amount_machine = claimed.filter(|e| kind(e) == Some(MachineKind::ChemMaster5000));
+    let amount_machine = claimed.filter(|e| {
+        matches!(
+            kind(e),
+            Some(MachineKind::ChemMaster5000 | MachineKind::Packager)
+        )
+    });
     if amount.machine != amount_machine {
         *amount = AmountDraft {
             machine: amount_machine,
@@ -202,13 +233,33 @@ pub(super) fn type_label(
             ) {
                 amount.editing = false;
                 // The ChemMaster has one dispense volume; a typed amount is
-                // only another way of choosing it.
-                if let (Edited::Submitted, Some(units), Ok(mut chosen)) =
-                    (edited, amount.units(), dispense.get_mut(machine))
-                {
-                    chosen.0 = units;
+                // only another way of choosing it. At the packager it is the
+                // amount each package takes.
+                if let (Edited::Submitted, Some(units)) = (edited, amount.units()) {
+                    if let Ok(mut chosen) = dispense.get_mut(machine) {
+                        chosen.0 = units;
+                    } else if machine_is_packager(machine) {
+                        draft.amount = Some(units);
+                    }
                 }
             }
+        }
+    } else if let (Some(machine), Some(restock)) = (
+        machine,
+        draft.restock.as_mut().filter(|restock| restock.editing),
+    ) {
+        let RestockDraft { text, cursor, .. } = &mut *restock;
+        if edit(
+            editor.as_deref_mut(),
+            &mut events,
+            Target::Restock(machine),
+            text,
+            cursor,
+            crate::machines::packaging::MAX_CARTON_DIGITS,
+        )
+        .is_some()
+        {
+            restock.editing = false;
         }
     } else {
         events.clear();
@@ -379,7 +430,7 @@ fn readings(
     }
 }
 /// The loaded beaker and the packager's own vessel, pours between them, a
-/// form drawn from stock, a label, and Package. Each package is a
+/// form drawn from stock, a label, how much, and Package. Each package is a
 /// proportional portion of everything in the vessel.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn body(
@@ -391,7 +442,10 @@ pub(super) fn body(
     vessel: Option<&chem_sim::Solution>,
     stock: Option<&crate::machines::ContainerStock>,
     draft: &PackagingDraft,
+    amount_draft: &AmountDraft,
     scroll: f32,
+    shift: &Shift,
+    station: Option<&StationData>,
 ) {
     let title = section_title_color(MachineKind::Packager);
     panel
@@ -410,24 +464,18 @@ pub(super) fn body(
                 forms.spawn(wrap_row()).with_children(|grid| {
                     for kind in crate::machines::packaging::FORMS {
                         let count = stock.map_or(0, |s| s.count(kind));
-                        let tone = if count == 0 {
-                            ButtonTone::Disabled
-                        } else {
-                            ButtonTone::Choice
-                        };
                         let selected = draft.kind == kind;
-                        let (face, edge) = button_colors(tone, Interaction::None, selected);
-                        let mut option = grid.spawn((
-                            Button,
+                        let restock = draft.restock.as_ref().filter(|r| r.form == kind);
+                        let (face, edge) =
+                            button_colors(ButtonTone::Choice, Interaction::None, selected);
+                        grid.spawn((
                             Node {
                                 flex_basis: percent(18),
                                 flex_grow: 1.0,
-                                min_width: px(100),
-                                min_height: px(108),
+                                min_width: px(136),
                                 padding: UiRect::all(px(6)),
                                 margin: UiRect::all(px(3)),
                                 flex_direction: FlexDirection::Column,
-                                align_items: AlignItems::Center,
                                 row_gap: px(3),
                                 border: UiRect::all(px(1)),
                                 border_radius: BorderRadius::all(px(6)),
@@ -435,88 +483,132 @@ pub(super) fn body(
                             },
                             BackgroundColor(face),
                             BorderColor::all(edge),
-                            tone,
-                            PanelAction::Package(kind),
-                            TooltipSource::new(
-                                kind.label(),
-                                format!(
-                                    "{} capacity. {count} empty containers in stock.{}",
-                                    kind.capacity(),
-                                    kind.charge_fuse().map_or(String::new(), |fuse| format!(
-                                        " {fuse:.0}s fuse; requires an explosive payload."
-                                    ))
-                                ),
-                            ),
-                            accessibility_label(
-                                format!(
-                                    "{}: {} capacity, {count} in stock{}",
-                                    kind.label(),
-                                    kind.capacity(),
-                                    if selected { ", selected" } else { "" }
-                                ),
-                                Role::Button,
-                            ),
-                        ));
-                        if selected {
-                            option.insert(Selected);
-                        }
-                        option.with_children(|card| {
-                            card.spawn((
-                                Node {
-                                    width: percent(100),
-                                    height: px(48),
-                                    justify_content: JustifyContent::Center,
-                                    align_items: AlignItems::Center,
-                                    border_radius: BorderRadius::all(px(4)),
-                                    ..default()
-                                },
-                                BackgroundColor(Color::srgba(0.025, 0.04, 0.055, 0.55)),
-                                Pickable::IGNORE,
-                            ))
-                            .with_children(|stage| {
-                                stage.spawn(portrait(icons, ItemArt::Container(kind), 64.0, 48.0));
-                                stage
-                                    .spawn((
-                                        Node {
-                                            position_type: PositionType::Absolute,
-                                            right: px(3),
-                                            top: px(2),
-                                            padding: UiRect::axes(px(4), px(1)),
-                                            border_radius: BorderRadius::all(px(3)),
-                                            ..default()
-                                        },
-                                        BackgroundColor(PANEL_BG),
-                                        Pickable::IGNORE,
-                                    ))
-                                    .with_children(|badge| {
-                                        badge.spawn(label(
-                                            format!("x{count}"),
-                                            11.0,
-                                            if count == 0 {
-                                                ERROR_TEXT
-                                            } else {
-                                                TEXT_SECONDARY
+                        ))
+                        .with_children(|card| {
+                            // The restock menu opens over this face, so the
+                            // card never changes size.
+                            card.spawn(Node {
+                                flex_direction: FlexDirection::Column,
+                                align_items: AlignItems::Center,
+                                row_gap: px(3),
+                                ..default()
+                            })
+                            .with_children(|face| {
+                                face.spawn((
+                                    Node {
+                                        width: percent(100),
+                                        height: px(48),
+                                        justify_content: JustifyContent::Center,
+                                        align_items: AlignItems::Center,
+                                        border_radius: BorderRadius::all(px(4)),
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::srgba(0.025, 0.04, 0.055, 0.55)),
+                                ))
+                                .with_children(|stage| {
+                                    stage.spawn(portrait(
+                                        icons,
+                                        ItemArt::Container(kind),
+                                        64.0,
+                                        48.0,
+                                    ));
+                                    stage
+                                        .spawn((
+                                            Node {
+                                                position_type: PositionType::Absolute,
+                                                right: px(3),
+                                                top: px(2),
+                                                padding: UiRect::axes(px(4), px(1)),
+                                                border_radius: BorderRadius::all(px(3)),
+                                                ..default()
                                             },
-                                        ));
-                                    });
+                                            BackgroundColor(PANEL_BG),
+                                        ))
+                                        .with_children(|badge| {
+                                            badge.spawn(label(
+                                                format!("x{count}"),
+                                                11.0,
+                                                if count == 0 {
+                                                    ERROR_TEXT
+                                                } else {
+                                                    TEXT_SECONDARY
+                                                },
+                                            ));
+                                        });
+                                });
+                                face.spawn((
+                                    label(
+                                        kind.label(),
+                                        12.0,
+                                        if count == 0 { TEXT_DIM } else { TEXT },
+                                    ),
+                                    TextLayout {
+                                        justify: Justify::Center,
+                                        ..default()
+                                    },
+                                    Node {
+                                        min_height: px(28),
+                                        max_width: percent(100),
+                                        ..default()
+                                    },
+                                ));
+                                face.spawn(label(kind.capacity().to_string(), 11.0, title));
+                                if let (Some(restock), Some(station)) = (restock, station) {
+                                    restock_menu(face, restock, shift, station);
+                                }
                             });
-                            card.spawn((
-                                label(kind.label(), 12.0, if count == 0 { TEXT_DIM } else { TEXT }),
-                                TextLayout {
-                                    justify: Justify::Center,
-                                    ..default()
-                                },
-                                Node {
-                                    min_height: px(28),
-                                    max_width: percent(100),
-                                    ..default()
-                                },
-                                Pickable::IGNORE,
-                            ));
-                            card.spawn((
-                                label(kind.capacity().to_string(), 11.0, title),
-                                Pickable::IGNORE,
-                            ));
+                            card.spawn(Node {
+                                width: percent(100),
+                                column_gap: px(4),
+                                ..default()
+                            })
+                            .with_children(|buttons| {
+                                let mut select = buttons.spawn(styled_button_with_node(
+                                    "Select",
+                                    PanelAction::Package(kind),
+                                    ButtonTone::Choice,
+                                    card_button(),
+                                ));
+                                select.insert((
+                                    TooltipSource::new(
+                                        kind.label(),
+                                        format!(
+                                            "{} capacity. {count} empty containers in stock.{}",
+                                            kind.capacity(),
+                                            kind.charge_fuse().map_or(String::new(), |fuse| {
+                                                format!(
+                                                " {fuse:.0}s fuse; requires an explosive payload."
+                                            )
+                                            })
+                                        ),
+                                    ),
+                                    accessibility_label(
+                                        format!(
+                                            "{}: {} capacity, {count} in stock{}",
+                                            kind.label(),
+                                            kind.capacity(),
+                                            if selected { ", selected" } else { "" }
+                                        ),
+                                        Role::Button,
+                                    ),
+                                ));
+                                if selected {
+                                    select.insert(Selected);
+                                }
+                                let mut open = buttons.spawn(styled_button_with_node(
+                                    "Restock",
+                                    PanelAction::Restock(kind),
+                                    ButtonTone::Utility,
+                                    card_button(),
+                                ));
+                                open.insert(accessibility_label(
+                                    format!("Restock {}", kind.label()),
+                                    Role::Button,
+                                ));
+                                if restock.is_some() {
+                                    open.insert(Selected);
+                                }
+                            });
                         });
                     }
                 });
@@ -581,13 +673,33 @@ pub(super) fn body(
                             },
                         ));
                     });
-                let amount =
-                    vessel.map_or(Units::ZERO, |s| s.total_volume().min(draft.kind.capacity()));
-                output.spawn(label(
-                    format!("{}  |  {}", draft.kind.label(), amount),
-                    13.0,
-                    TEXT,
-                ));
+                let fill = draft
+                    .amount
+                    .map_or(draft.kind.capacity(), |amount| amount.min(draft.kind.capacity()));
+                let amount = vessel.map_or(Units::ZERO, |s| s.total_volume().min(fill));
+                // What goes in, then Full or a typed amount: the same pair the
+                // ChemMaster's transfer volume uses. One line, so Package stays
+                // in view on a small screen.
+                output.spawn(wrap_row()).with_children(|row| {
+                    row.spawn((
+                        label(format!("{}  |  {}", draft.kind.label(), amount), 13.0, TEXT),
+                        Node {
+                            margin: UiRect::right(px(6)),
+                            ..default()
+                        },
+                    ));
+                    let mut full =
+                        row.spawn(styled_button("Full", PanelAction::PackageFull, ButtonTone::Choice));
+                    if draft.amount.is_none() {
+                        full.insert(Selected);
+                    }
+                    amount_field(
+                        row,
+                        amount_draft,
+                        draft.amount.map_or("Custom".into(), |amount| amount.to_string()),
+                        draft.amount.is_some(),
+                    );
+                });
                 let in_stock = stock.is_some_and(|s| s.count(draft.kind) > 0);
                 let payload = amount.is_positive()
                     && (draft.kind.charge_fuse().is_none()
@@ -678,6 +790,107 @@ pub(super) fn body(
                 });
             });
         });
+}
+
+/// A form card's own Select / Restock pair, sharing the card's width.
+fn card_button() -> Node {
+    Node {
+        flex_grow: 1.0,
+        padding: UiRect::axes(px(4), px(4)),
+        margin: UiRect::ZERO,
+        ..machine_button_node()
+    }
+}
+
+/// How many empties to order, what Miner Sato charges for them, and Buy:
+/// laid over a form card's face. The carton arrives in the mailbox.
+fn restock_menu(
+    face: &mut ChildSpawnerCommands,
+    restock: &RestockDraft,
+    shift: &Shift,
+    station: &StationData,
+) {
+    let order = restock
+        .count()
+        .map(|count| NpcRequisitionKind::SatoCarton(restock.form, count));
+    let price = order.and_then(|order| order.price(shift, station, None));
+    let affordable = price.is_some_and(|price| price <= shift.credits);
+    let shown = if restock.editing {
+        let mut text = restock.text.clone();
+        text.insert(restock.cursor.min(text.len()), '|');
+        text
+    } else if restock.text.is_empty() {
+        "0".into()
+    } else {
+        restock.text.clone()
+    };
+    face.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(0),
+            right: px(0),
+            top: px(0),
+            bottom: px(0),
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::Center,
+            row_gap: px(4),
+            padding: UiRect::all(px(4)),
+            border_radius: BorderRadius::all(px(4)),
+            ..default()
+        },
+        BackgroundColor(INSET_BG),
+    ))
+    .with_children(|menu| {
+        menu.spawn((
+            Button,
+            Node {
+                width: percent(100),
+                padding: UiRect::axes(px(8), px(4)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+                justify_content: JustifyContent::Center,
+                ..default()
+            },
+            BackgroundColor(PANEL_BG),
+            BorderColor::all(if restock.editing { LABEL_INK } else { TEXT_DIM }),
+            PreserveButtonBackground,
+            PanelAction::FocusRestockCount,
+            accessibility_label(format!("Restock count: {}", restock.text), Role::Button),
+        ))
+        .with_children(|field| {
+            field.spawn(label(
+                format!("x{shown}"),
+                15.0,
+                if restock.editing { LABEL_INK } else { TEXT },
+            ));
+        });
+        menu.spawn((
+            label(
+                price.map_or("- cr".into(), |price| format!("{price} cr")),
+                14.0,
+                if affordable { TEXT } else { TEXT_DIM },
+            ),
+            Node {
+                align_self: AlignSelf::Center,
+                ..default()
+            },
+        ));
+        menu.spawn(styled_button_with_node(
+            "Buy",
+            // A disabled Buy never fires, so an empty count is never sent.
+            PanelAction::NpcPack(order.unwrap_or(NpcRequisitionKind::SatoCarton(restock.form, 0))),
+            if affordable {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Disabled
+            },
+            Node {
+                margin: UiRect::ZERO,
+                padding: UiRect::axes(px(11), px(4)),
+                ..machine_button_node()
+            },
+        ));
+    });
 }
 
 #[cfg(test)]

@@ -381,7 +381,6 @@ fn generate_antagonist_orders(
     underworld: Res<UnderworldStanding>,
     mut broadcasts: ResMut<PendingBroadcasts>,
     active: Query<&CrewMember, crate::crew::NotResident>,
-    chemists: Query<(), With<Chemist>>,
     containers: Query<&Container>,
     produce: Query<&Produce>,
     produce_catalog: Option<Res<ProduceCatalog>>,
@@ -406,9 +405,8 @@ fn generate_antagonist_orders(
     // antagonist visits keep pace as the ramp tightens instead of becoming
     // relatively rarer the longer a career runs. The multiplier's own range
     // additionally narrows as underworld standing climbs — see
-    // `effective_gap_multiplier`. Also scaled by however many chemists are
-    // in the lab, exactly like the legitimate stream it tracks.
-    let rules = current_rules(&station.config, &shift, chemists.iter().count());
+    // `effective_gap_multiplier`.
+    let rules = current_rules(&station.config, &shift);
     let legit_gap = rng.random_range(rules.gap_seconds.0..=rules.gap_seconds.1);
     let (lo, hi) = effective_gap_multiplier(&script, underworld.level());
     let multiplier = rng.random_range(lo..=hi);
@@ -816,7 +814,7 @@ fn handle_underworld_purchase(
         if offer.min_standing > underworld.level() || shift.credits < price {
             continue;
         }
-        let rules = current_rules(&station.config, &shift, 1);
+        let rules = current_rules(&station.config, &shift);
         let patience = rules.patience_seconds.1;
         let lane = active.iter().count() as f32 * 0.95;
         if spawn_illicit_offer(

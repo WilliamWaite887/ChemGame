@@ -24,7 +24,6 @@ use crate::containers::{spawn_container, ContainerKind};
 use crate::lab::{DeliveryLane, DeliveryStations};
 use crate::net::is_authority;
 use crate::orders::{OrderResolved, Shift, StationData};
-use crate::player::Chemist;
 use crate::shift::current_rules;
 use crate::threat;
 use crate::AppState;
@@ -129,7 +128,6 @@ fn generate_obsessed_visit(
     mut spawner: Option<ResMut<ObsessedSpawner>>,
     progress: Res<ObsessedProgress>,
     shift: Res<Shift>,
-    chemists: Query<(), With<Chemist>>,
     stations: Option<Res<DeliveryStations>>,
     mut intake: crate::order_intake::Intake,
     mut residents: crate::crew::AvailableResidents,
@@ -138,7 +136,7 @@ fn generate_obsessed_visit(
         return;
     };
     let mut rng = rand::rng();
-    let rules = current_rules(&station.config, &shift, chemists.iter().count());
+    let rules = current_rules(&station.config, &shift);
     let Some(visit) = threat::due_visit(
         &time,
         &shift,

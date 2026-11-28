@@ -1503,11 +1503,13 @@ fn render_ui_design_previews() {
                 rail.min.cmpge(Vec2::ZERO).all() && rail.max.cmple(viewport + Vec2::ONE).all(),
                 "{case}: reference outside viewport: {rail:?}"
             );
-            let detail = world.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<reference::RecipeDetail>>().iter(world).next().map(|(node, transform)| Rect::from_center_size(transform.translation, node.size()));
+            // Both are always built and hidden when empty; only a shown one
+            // is measured.
+            let detail = world.query_filtered::<(&Node, &ComputedNode, &UiGlobalTransform), With<reference::RecipeDetail>>().iter(world).find(|(style, ..)| style.display != Display::None).map(|(_, node, transform)| Rect::from_center_size(transform.translation, node.size()));
             let orders = world
                 .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<reference::OrderList>>()
                 .iter(world)
-                .next()
+                .find(|(node, _)| node.size().y > 0.0)
                 .map(|(node, transform)| {
                     Rect::from_center_size(transform.translation, node.size())
                 });

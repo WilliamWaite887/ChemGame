@@ -3,9 +3,14 @@
 use crate::containers::ContainerKind;
 use crate::machines::{Buffer, Filling, MachineKind, FILL_SECONDS};
 use bevy::prelude::*;
+use bevy_replicon::prelude::Replicated;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 
 pub const CATALOG_RON: &str = include_str!("../../assets/data/lab.packager.ron");
+
+static CATALOG: LazyLock<Catalog> =
+    LazyLock::new(|| ron::from_str(CATALOG_RON).expect("valid packager catalogue"));
 
 /// Every form the packager can fill. Each one draws on its own stock.
 pub const FORMS: [ContainerKind; 10] = [
@@ -24,6 +29,22 @@ pub const FORMS: [ContainerKind; 10] = [
 #[derive(Deserialize)]
 struct Catalog {
     starting_stock: Vec<(ContainerKind, u32)>,
+    prices: Vec<(ContainerKind, u32)>,
+}
+
+/// How many digits a carton's typed count can have.
+pub const MAX_CARTON_DIGITS: usize = 2;
+/// The most empties one carton can be ordered with: whatever the restock
+/// field can hold, and the authority refuses more.
+pub const MAX_CARTON: u32 = 10u32.pow(MAX_CARTON_DIGITS as u32) - 1;
+
+/// Credits for one empty `form`, before the seller's standing; `None` for a
+/// form nobody sells.
+pub fn unit_price(form: ContainerKind) -> Option<u32> {
+    CATALOG
+        .prices
+        .iter()
+        .find_map(|(kind, price)| (*kind == form).then_some(*price))
 }
 
 /// Empty containers waiting in the packager, by form. Saved and replicated
@@ -34,8 +55,15 @@ pub struct ContainerStock(pub Vec<(ContainerKind, u32)>);
 impl ContainerStock {
     /// What a new lab's packager holds, from `lab.packager.ron`.
     pub fn starting() -> Self {
-        let catalog: Catalog = ron::from_str(CATALOG_RON).expect("valid packager catalogue");
-        Self(catalog.starting_stock)
+        Self(CATALOG.starting_stock.clone())
+    }
+
+    /// Puts `count` empty `kind` on the shelves.
+    pub fn add(&mut self, kind: ContainerKind, count: u32) {
+        match self.0.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, n)) => *n = n.saturating_add(count),
+            None => self.0.push((kind, count)),
+        }
     }
 
     pub fn count(&self, kind: ContainerKind) -> u32 {
@@ -54,6 +82,67 @@ impl ContainerStock {
             }
             None => false,
         }
+    }
+}
+
+/// Empties for the packager. Bought at its panel, posted in the mailbox, and
+/// carried back: pressed into the packager, it adds `count` to that form's
+/// stock and is gone.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Carton {
+    pub form: ContainerKind,
+    pub count: u32,
+}
+
+impl Carton {
+    pub fn label(&self) -> String {
+        format!("{} carton (x{})", self.form.label(), self.count)
+    }
+}
+
+/// Authority only; [`dress_cartons`] gives it a body on every peer.
+pub(crate) fn spawn_carton(commands: &mut Commands, carton: Carton) -> Entity {
+    commands
+        .spawn((
+            carton,
+            Transform::default(),
+            Replicated,
+            crate::until_we_leave_the_lab(),
+        ))
+        .id()
+}
+
+/// The station kit's own parcel, named for what is in it. A carton is usually
+/// dressed the frame it is posted, so it starts hidden if already in the box.
+pub(crate) fn dress_cartons(
+    mut commands: Commands,
+    assets: Option<Res<AssetServer>>,
+    added: Query<(Entity, &Carton, Has<crate::containers::Stored>), Added<Carton>>,
+) {
+    for (entity, carton, stored) in &added {
+        commands.entity(entity).insert((
+            crate::interaction::Interactable::new(carton.label()),
+            if stored {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            },
+        ));
+        let Some(assets) = assets.as_ref() else {
+            continue;
+        };
+        commands.spawn((
+            crate::containers::ContainerVisual(entity),
+            WorldAssetRoot(
+                assets.load(
+                    bevy::gltf::GltfAssetLabel::Scene(0)
+                        .from_asset("3dassets/station_starter_kit/glb/decor_cargo_parcel.glb"),
+                ),
+            ),
+            Transform::default(),
+            Visibility::Inherited,
+            ChildOf(entity),
+        ));
     }
 }
 
@@ -695,5 +784,13 @@ mod tests {
         }
         assert!(!stock.take(ContainerKind::Bottle));
         assert!(!stock.take(ContainerKind::SprayBottle));
+    }
+
+    #[test]
+    fn every_form_is_sold_by_the_carton() {
+        for kind in FORMS {
+            assert!(unit_price(kind).is_some_and(|p| p > 0), "{kind:?}");
+        }
+        assert!(unit_price(ContainerKind::Beaker).is_none());
     }
 }

@@ -10,6 +10,8 @@ pub(crate) enum Target {
     /// A typed dispense amount at the ChemMaster 5000.
     Amount(Entity),
     BenchNumber(Entity, u8),
+    /// How many empties a packager restock orders: whole numbers only.
+    Restock(Entity),
     SaveName,
     NewCareerName,
 }
@@ -46,7 +48,7 @@ impl Session {
                 }
                 let mut next = self.text.clone();
                 next.insert(self.cursor, c);
-                if amount_shape(&next) {
+                if self.target.is_some_and(|target| accepts(target, &next)) {
                     self.text = next;
                     self.cursor += c.len_utf8();
                 }
@@ -71,7 +73,12 @@ impl Session {
             KeyCode::Tab
                 if matches!(
                     self.target,
-                    Some(Target::Packaging(_) | Target::Amount(_) | Target::BenchNumber(..))
+                    Some(
+                        Target::Packaging(_)
+                            | Target::Amount(_)
+                            | Target::BenchNumber(..)
+                            | Target::Restock(_)
+                    )
                 ) =>
             {
                 self.finish(Outcome::Cancel)
@@ -109,8 +116,12 @@ impl Session {
     fn numeric(&self) -> bool {
         matches!(
             self.target,
-            Some(Target::Amount(_) | Target::BenchNumber(..))
+            Some(Target::Amount(_) | Target::BenchNumber(..) | Target::Restock(_))
         )
+    }
+    /// A count, not an amount: the numpad has no point key.
+    fn whole(&self) -> bool {
+        matches!(self.target, Some(Target::Restock(_)))
     }
     fn finish(&mut self, outcome: Outcome) {
         if outcome == Outcome::Cancel {
@@ -129,6 +140,13 @@ pub(crate) fn amount_shape(text: &str) -> bool {
     whole.chars().all(|c| c.is_ascii_digit())
         && decimals.len() <= 2
         && decimals.chars().all(|c| c.is_ascii_digit())
+}
+/// What a numeric field may hold: an amount, or digits alone for a count.
+pub(crate) fn accepts(target: Target, text: &str) -> bool {
+    match target {
+        Target::Restock(_) => text.chars().all(|c| c.is_ascii_digit()),
+        _ => amount_shape(text),
+    }
 }
 fn boundary(text: &str, cursor: usize) -> usize {
     let mut cursor = cursor.min(text.len());
@@ -248,6 +266,17 @@ fn select_and_edit(
                         .as_ref()
                         .filter(|d| d.editing)
                         .and_then(|d| d.machine.map(|e| (Target::Amount(e), d.text.clone(), 8)))
+                })
+                .or_else(|| {
+                    let draft = packaging.as_ref()?;
+                    let count = draft.restock.as_ref().filter(|r| r.editing)?;
+                    draft.machine.map(|e| {
+                        (
+                            Target::Restock(e),
+                            count.text.clone(),
+                            crate::machines::packaging::MAX_CARTON_DIGITS,
+                        )
+                    })
                 })
         }
     } else {
@@ -379,10 +408,10 @@ fn open_steam_keyboard(editor: &mut TextEntry, client: &bevy_steamworks::Client)
     success
 }
 
-/// Whether the drawn keyboard is the numpad, so switching straight from a
-/// text field to an amount field redraws it.
+/// Whether the drawn keyboard is the numpad, and a whole-number one, so
+/// switching straight to a different kind of field redraws it.
 #[derive(Component)]
-pub(crate) struct KeyboardRoot(bool);
+pub(crate) struct KeyboardRoot(bool, bool);
 #[derive(Component)]
 struct KeyboardText;
 #[derive(Component, Clone, Copy)]
@@ -439,9 +468,10 @@ fn draw_keyboard(
     machines: Query<&crate::machines::Machine>,
 ) {
     let numeric = editor.session.numeric();
+    let whole = editor.session.whole();
     let mut drawn = false;
     for (root, kind) in &roots {
-        if editor.session.fallback && kind.0 == numeric {
+        if editor.session.fallback && kind.0 == numeric && kind.1 == whole {
             drawn = true;
         } else {
             commands.entity(root).try_despawn();
@@ -451,7 +481,9 @@ fn draw_keyboard(
         return;
     }
     let (before, after) = editor.session.text.split_at(editor.session.cursor);
-    let caption = if numeric {
+    let caption = if whole {
+        format!("{before}|{after}")
+    } else if numeric {
         format!("{before}|{after} u")
     } else {
         format!(
@@ -465,16 +497,19 @@ fn draw_keyboard(
     if drawn {
         return;
     }
-    if let Some(Target::Amount(machine) | Target::BenchNumber(machine, _)) = editor.session.target {
+    if let Some(
+        Target::Amount(machine) | Target::BenchNumber(machine, _) | Target::Restock(machine),
+    ) = editor.session.target
+    {
         let accent = machines.get(machine).map_or(crate::ui::BOOK_ACCENT, |m| {
             crate::ui::machine_accent(m.kind)
         });
-        draw_numpad(&mut commands, caption, accent);
+        draw_numpad(&mut commands, caption, accent, whole);
         return;
     }
     commands
         .spawn((
-            KeyboardRoot(false),
+            KeyboardRoot(false, false),
             crate::menu::NavigationScope(1000),
             GlobalZIndex(1000),
             Node {
@@ -530,9 +565,10 @@ fn draw_keyboard(
         });
 }
 
-/// A calculator-style pad for typing an amount, framed like the machine
-/// panel it opened from: same chrome, accent, readout box and button tones.
-fn draw_numpad(commands: &mut Commands, caption: String, accent: Color) {
+/// A calculator-style pad for typing an amount, or a `whole` count, framed
+/// like the machine panel it opened from: same chrome, accent, readout box
+/// and button tones.
+fn draw_numpad(commands: &mut Commands, caption: String, accent: Color, whole: bool) {
     use crate::ui::{
         label, styled_button, ButtonTone, LABEL_INK, PANEL_BG, SECTION_BG, TEXT, TEXT_DIM,
     };
@@ -543,12 +579,21 @@ fn draw_numpad(commands: &mut Commands, caption: String, accent: Color) {
             ButtonTone::Choice,
         )
     };
+    let point = if whole {
+        (
+            ".".into(),
+            KeyboardKey::Character('.'),
+            ButtonTone::Disabled,
+        )
+    } else {
+        key('.')
+    };
     let rows = [
         [key('7'), key('8'), key('9')],
         [key('4'), key('5'), key('6')],
         [key('1'), key('2'), key('3')],
         [
-            key('.'),
+            point,
             key('0'),
             ("Del".into(), KeyboardKey::Backspace, ButtonTone::Utility),
         ],
@@ -560,7 +605,7 @@ fn draw_numpad(commands: &mut Commands, caption: String, accent: Color) {
     ];
     commands
         .spawn((
-            KeyboardRoot(true),
+            KeyboardRoot(true, whole),
             crate::menu::NavigationScope(1000),
             GlobalZIndex(1000),
             Node {
@@ -580,7 +625,11 @@ fn draw_numpad(commands: &mut Commands, caption: String, accent: Color) {
             crate::ui::shell_chrome(accent),
         ))
         .with_children(|pad| {
-            pad.spawn(label("AMOUNT", 13.0, accent.mix(&TEXT, 0.25)));
+            pad.spawn(label(
+                if whole { "COUNT" } else { "AMOUNT" },
+                13.0,
+                accent.mix(&TEXT, 0.25),
+            ));
             pad.spawn(crate::ui::accent_rule(accent));
             pad.spawn((
                 Node {
@@ -624,7 +673,17 @@ fn draw_numpad(commands: &mut Commands, caption: String, accent: Color) {
                 });
             }
             pad.spawn(label(
-                "Exact to 0.01u.  Type or press keys - Enter / A to confirm, Esc / B to cancel.",
+                format!(
+                    "{}  Type or press keys - Enter / A to confirm, Esc / B to cancel.",
+                    if whole {
+                        format!(
+                            "Whole numbers, up to {}.",
+                            crate::machines::packaging::MAX_CARTON
+                        )
+                    } else {
+                        "Exact to 0.01u.".into()
+                    }
+                ),
                 12.0,
                 TEXT_DIM,
             ));
@@ -673,6 +732,13 @@ mod tests {
             session.text, "12.56",
             "a third decimal or second point never lands"
         );
+        let mut count = Session {
+            target: Some(Target::Restock(Entity::PLACEHOLDER)),
+            limit: 2,
+            ..default()
+        };
+        count.insert("1.5x23");
+        assert_eq!(count.text, "15", "a count takes digits only, to its limit");
     }
 
     #[test]

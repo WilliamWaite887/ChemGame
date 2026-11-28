@@ -22,7 +22,12 @@ fn app() -> App {
     let mut app = App::new();
     app.init_resource::<Time>()
         .init_resource::<IntakeState>()
-        .init_resource::<Shift>()
+        // Past the director's opening, so the counter allows its full
+        // `OPEN_LIMIT`; the opening's own limit is tested on its own.
+        .insert_resource(Shift {
+            station_age_seconds: crate::arc::director::GRACE_MAX_AGE_SECONDS,
+            ..default()
+        })
         .init_resource::<crate::radio::RadioLog>()
         .insert_resource(crate::threat::Authored(
             ron::from_str::<GreetingScript>(include_str!(
@@ -435,29 +440,39 @@ fn simultaneous_generators_share_two_reservations_and_oldest_due_goes_next() {
     assert!(newer.is_none() && older.is_some());
 }
 
+/// Falsified by a counter that floods: accepted work holds the door too, one
+/// job at a time through the director's opening and three after it.
 #[test]
-fn more_than_five_accepted_requests_do_not_use_intake_capacity() {
+fn open_work_holds_the_door_one_at_a_time_in_the_opening_then_three() {
     let mut app = app();
     actor(&mut app, ClientId::Server);
-    for id in 1..=8 {
+    let admits = |app: &mut App| {
+        app.world_mut()
+            .run_system_once(clear_frame_reservations)
+            .unwrap();
+        app.world_mut()
+            .run_system_once(|mut intake: Intake| {
+                intake.admit(RequestSource::Ordinary, "Next", &mut Timer::default(), false)
+            })
+            .unwrap()
+            .is_some()
+    };
+    app.world_mut().resource_mut::<Shift>().station_age_seconds = 0;
+    let first = visitor(&mut app, 1);
+    assert!(!admits(&mut app), "a waiting visitor fills the opening's slot");
+    talk(&mut app, ClientId::Server, first, 1);
+    accept(&mut app, ClientId::Server, first, 1);
+    assert!(!admits(&mut app), "so does the order once accepted");
+
+    app.world_mut().resource_mut::<Shift>().station_age_seconds =
+        crate::arc::director::GRACE_MAX_AGE_SECONDS;
+    assert!(admits(&mut app));
+    for id in 2..=OPEN_LIMIT as u64 {
         let npc = visitor(&mut app, id);
         talk(&mut app, ClientId::Server, npc, id);
         accept(&mut app, ClientId::Server, npc, id);
     }
-    assert_eq!(
-        app.world_mut().query::<&Order>().iter(app.world()).count(),
-        8
-    );
-    assert!(app
-        .world_mut()
-        .run_system_once(|mut intake: Intake| intake.admit(
-            RequestSource::Ordinary,
-            "Next",
-            &mut Timer::default(),
-            false
-        ))
-        .unwrap()
-        .is_some());
+    assert!(!admits(&mut app), "a full counter holds the door");
 }
 
 #[test]

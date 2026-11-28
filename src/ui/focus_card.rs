@@ -138,7 +138,7 @@ fn input_row(
                 } else {
                     definition.name.clone()
                 },
-                12.0,
+                13.0,
                 TEXT,
             ),
             Node {
@@ -172,7 +172,7 @@ fn group(
     heading: &str,
     reagents: impl IntoIterator<Item = ReagentId>,
 ) {
-    parent.spawn(label(heading, 10.0, TEXT_DIM));
+    parent.spawn(label(heading, 12.0, TEXT_SECONDARY));
     for reagent in reagents {
         input_row(parent, db, evaluation, reagent);
     }
@@ -315,13 +315,32 @@ pub(crate) fn card(
                     card.spawn(label(format!("· {hint}"), 11.0, TEXT_SECONDARY));
                 }
             }
+            // Patched live as the batch moves: one clipped line each, so a
+            // longer reading never re-wraps the card and shifts the rail.
+            let one_line = || {
+                (
+                    Node {
+                        width: percent(100),
+                        flex_shrink: 0.0,
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                    Pickable::IGNORE,
+                )
+            };
+            let no_wrap = TextLayout {
+                linebreak: bevy::text::LineBreak::NoWrap,
+                ..default()
+            };
             let (status, color) = status_line(db, evaluation, true);
-            card.spawn((
+            card.spawn(one_line()).with_child((
                 FocusStatus { workstation: true },
                 label(status, 13.0, color),
+                no_wrap,
             ));
             let yields = yield_line(db, evaluation);
-            card.spawn((FocusYield, label(yields, 11.0, TEXT_SECONDARY)));
+            card.spawn(one_line())
+                .with_child((FocusYield, label(yields, 12.0, TEXT_SECONDARY), no_wrap));
         });
 }
 

@@ -2,10 +2,18 @@
 
 use super::*;
 
+/// Whether a one-pot recipe needs the Reaction Chamber: only when room
+/// temperature sits outside its window. Helbital's 250-550K, for one, reacts
+/// in any beaker over its catalyst.
+pub(super) fn needs_reaction_chamber(reaction: &chem_sim::Reaction) -> bool {
+    let room = Kelvin::AMBIENT.0;
+    reaction.min_temp.is_some_and(|t| t.0 > room) || reaction.max_temp.is_some_and(|t| t.0 < room)
+}
+
 pub(super) fn reaction_process_icon(reaction: &chem_sim::Reaction) -> BookIcon {
     match reaction.process {
         chem_sim::ReactionProcess::Ambient => {
-            if reaction.min_temp.is_some() || reaction.max_temp.is_some() {
+            if needs_reaction_chamber(reaction) {
                 BookIcon::ReactionChamber
             } else {
                 BookIcon::DirectMix
@@ -26,17 +34,22 @@ pub(super) fn reaction_process_color(reaction: &chem_sim::Reaction) -> Color {
     }
 }
 
+/// Where a recipe is made, in the words the machines use. The one name the
+/// book, the bench reference and a locked recipe's clue line all share.
 pub(super) fn reaction_process_label(reaction: &chem_sim::Reaction) -> &'static str {
     match reaction.process {
         chem_sim::ReactionProcess::Ambient => {
-            if reaction.min_temp.is_some() || reaction.max_temp.is_some() {
+            if needs_reaction_chamber(reaction) {
                 "Reaction Chamber"
+            } else if !reaction.catalysts.is_empty() {
+                "Over a catalyst"
             } else {
-                "Direct mixture"
+                "On contact"
             }
         }
-        chem_sim::ReactionProcess::Staged => "Synthesis bench / lab equipment",
-        chem_sim::ReactionProcess::Agitated { .. } => "Synthesis bench",
+        chem_sim::ReactionProcess::Staged | chem_sim::ReactionProcess::Agitated { .. } => {
+            "Synthesis bench"
+        }
     }
 }
 
@@ -991,17 +1004,14 @@ pub(super) fn recipe_complexity_line(reaction: &chem_sim::Reaction) -> String {
             "s"
         }
     )];
-    traits.push(match reaction.process {
-        chem_sim::ReactionProcess::Ambient => {
-            if reaction.min_temp.is_some() || reaction.max_temp.is_some() {
-                "temperature-controlled".to_string()
-            } else {
-                "direct mixture".to_string()
-            }
-        }
-        chem_sim::ReactionProcess::Staged => "staged synthesis".to_string(),
-        chem_sim::ReactionProcess::Agitated { .. } => "staged mixing".to_string(),
-    });
+    // Named like the reference rail and the bench name them: a two-sided
+    // recipe never starts with everything poured into one beaker.
+    traits.push(reaction_process_label(reaction).to_string());
+    match reaction.process {
+        chem_sim::ReactionProcess::Agitated { .. } => traits.push("Beaker A + Beaker B".into()),
+        chem_sim::ReactionProcess::Staged => traits.push("staged feed".into()),
+        chem_sim::ReactionProcess::Ambient => {}
+    }
     if !reaction.catalysts.is_empty() {
         traits.push("catalyst".to_string());
     }
@@ -2015,7 +2025,11 @@ pub(super) fn recipe_detail(
             14.0,
             TEXT_DIM,
         ));
-        entry.spawn(label(recipe_complexity_line(reaction), 13.0, TEXT_DIM));
+        entry.spawn(label(
+            recipe_complexity_line(reaction),
+            14.0,
+            reaction_process_color(reaction),
+        ));
         for hint in knowledge.visible_hints(db, reaction.id) {
             entry.spawn(label(
                 format!("· {hint}"),
@@ -2107,8 +2121,11 @@ pub(super) fn preparation_line(db: &ChemDb, reaction: &chem_sim::Reaction) -> St
             line
         }).chain(db.reactions.faults(reaction.id).map(|fault| format!("{}: {}",fault.min_temp.map_or("Process failure".to_string(),|t|format!("Above {t}")),if matches!(fault.overheat,chem_sim::Overheat::Detonate{..}){"batch detonates"}else{"material becomes inactive"}))).collect::<Vec<_>>().join("\n"),
         chem_sim::ReactionProcess::Ambient => {
-            if reaction.min_temp.is_some() || reaction.max_temp.is_some() {
+            if needs_reaction_chamber(reaction) {
                 "Workstation: Reaction Chamber; ordinary container mixing is allowed once the temperature is valid."
+                    .to_string()
+            } else if !reaction.catalysts.is_empty() {
+                "Workstation: any beaker, or the Synthesis bench's catalyst bed; combines on contact over the catalyst."
                     .to_string()
             } else {
                 "Workstation: ordinary container or ChemMaster 5000; combines on contact."

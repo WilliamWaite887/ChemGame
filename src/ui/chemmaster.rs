@@ -5,34 +5,34 @@ use super::*;
 /// Fixed width keeps the manifold's reagent portraits aligned as names wrap.
 pub(super) const BASE_STOCK_CHIP_WIDTH: f32 = 150.0;
 
-/// Every dispensable reagent, grouped by [`ChemFamily`] in display order and
-/// alphabetised within each group - the grid a chemist actually wants to
-/// scan, instead of one alphabetised wall of ~30 names.
-pub(super) fn base_stock_groups(db: &ChemDb) -> Vec<(&'static str, Vec<GridChip<PanelAction>>)> {
-    ChemFamily::ALL
-        .into_iter()
-        .filter_map(|family| {
-            let mut reagents: Vec<&chem_sim::Reagent> = db
-                .reagents
-                .dispensable()
-                .filter(|r| r.family == family)
-                .collect();
-            if reagents.is_empty() {
-                return None;
-            }
-            reagents.sort_by(|a, b| a.name.cmp(&b.name));
-            let chips = reagents
-                .into_iter()
-                .map(|r| GridChip {
-                    label: r.name.clone(),
-                    swatch: Color::srgb(r.color[0], r.color[1], r.color[2]),
-                    action: PanelAction::Dispense(r.id),
-                    selected: false,
-                })
-                .collect();
-            Some((family.label(), chips))
-        })
-        .collect()
+/// Each family's colour on the manifold: its header band, and the stripe and
+/// tag on every vial in it, so a hint naming "a halogen" points somewhere
+/// visible even after the header has scrolled away.
+pub(super) fn family_color(family: ChemFamily) -> Color {
+    match family {
+        ChemFamily::Metal => Color::srgb(0.74, 0.79, 0.88),
+        ChemFamily::GasNonmetal => Color::srgb(0.45, 0.74, 1.00),
+        ChemFamily::Halogen => Color::srgb(0.62, 0.90, 0.38),
+        ChemFamily::Organic => Color::srgb(0.98, 0.72, 0.36),
+        ChemFamily::AcidBaseBuffer => Color::srgb(0.82, 0.58, 0.98),
+        ChemFamily::Radioactive => Color::srgb(0.98, 0.92, 0.32),
+        ChemFamily::Industrial => Color::srgb(0.98, 0.52, 0.42),
+        ChemFamily::Unclassified => TEXT_DIM,
+    }
+}
+
+/// One vial's family, in the singular, for the tag under its name.
+fn family_tag(family: ChemFamily) -> &'static str {
+    match family {
+        ChemFamily::Metal => "Metal",
+        ChemFamily::GasNonmetal => "Nonmetal",
+        ChemFamily::Halogen => "Halogen",
+        ChemFamily::Organic => "Compound",
+        ChemFamily::AcidBaseBuffer => "Buffer",
+        ChemFamily::Radioactive => "Radioactive",
+        ChemFamily::Industrial => "Industrial",
+        ChemFamily::Unclassified => "Other",
+    }
 }
 
 /// An illustrated stock vial. Every vial has the same fill level: this is a
@@ -107,41 +107,79 @@ fn stock_vial(parent: &mut ChildSpawnerCommands, color: Color, scale: f32) {
         });
 }
 
+/// Every dispensable reagent, grouped by [`ChemFamily`] in display order and
+/// alphabetised within each group, under a band in the family's colour.
 fn stock_grid(
     panel: &mut ChildSpawnerCommands,
     db: &ChemDb,
-    icons: &BookIconAssets,
     amount: Units,
     purity: f32,
 ) {
-    for (family, chips) in base_stock_groups(db) {
-        panel.spawn(label(family, 13.0, TEXT_DIM));
+    for family in ChemFamily::ALL {
+        let mut reagents: Vec<&chem_sim::Reagent> = db
+            .reagents
+            .dispensable()
+            .filter(|r| r.family == family)
+            .collect();
+        if reagents.is_empty() {
+            continue;
+        }
+        reagents.sort_by(|a, b| a.name.cmp(&b.name));
+        let color = family_color(family);
+        panel
+            .spawn((
+                Node {
+                    width: percent(100),
+                    align_items: AlignItems::Center,
+                    column_gap: px(8),
+                    margin: UiRect::top(px(6)),
+                    padding: UiRect::axes(px(8), px(4)),
+                    border: UiRect::left(px(3)),
+                    border_radius: BorderRadius::all(px(4)),
+                    ..default()
+                },
+                BackgroundColor(INSET_BG.mix(&color, 0.14)),
+                BorderColor::all(color),
+            ))
+            .with_child(label(family.label(), 15.0, color));
         panel.spawn(wrap_row()).with_children(|row| {
-            for chip in chips {
-                let PanelAction::Dispense(id) = chip.action else { continue };
-                let reagent = db.reagents.get(id);
-                let category = reagent.categories.first().copied();
-                let (face, edge) = button_colors(ButtonTone::Choice, Interaction::None, chip.selected);
+            for reagent in reagents {
+                let id = reagent.id;
+                let name = &reagent.name;
+                let [r, g, b] = reagent.color;
+                let (face, edge) = button_colors(ButtonTone::Choice, Interaction::None, false);
                 row.spawn((
                     Button,
                     Node {
                         width: px(BASE_STOCK_CHIP_WIDTH), min_height: px(66),
-                        padding: UiRect::axes(px(8), px(6)), margin: UiRect::all(px(3)),
+                        padding: UiRect::new(px(11), px(8), px(6), px(6)), margin: UiRect::all(px(3)),
                         align_items: AlignItems::Center, column_gap: px(8),
                         border: UiRect::all(px(1)), border_radius: BorderRadius::all(px(5)), ..default()
                     },
                     BackgroundColor(face), BorderColor::all(edge), ButtonTone::Choice,
                     PanelAction::Dispense(id),
-                    TooltipSource::new(&chip.label, format!("Dispense {amount} of {} at {:.0}% stock purity into the loaded vessel.", chip.label, purity * 100.0)),
-                    accessibility_label(format!("Dispense {amount} of {}", chip.label), Role::Button),
+                    TooltipSource::new(name, format!("Dispense {amount} of {name} at {:.0}% stock purity into the loaded vessel.", purity * 100.0)),
+                    accessibility_label(format!("Dispense {amount} of {name}"), Role::Button),
                 )).with_children(|cell| {
-                    stock_vial(cell, chip.swatch, 0.9);
+                    // The family stripe: a fill of its own, because button
+                    // feedback repaints the whole border on hover.
+                    cell.spawn((
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(0), top: px(0), bottom: px(0), width: px(4),
+                            border_radius: BorderRadius::left(px(5)),
+                            ..default()
+                        },
+                        BackgroundColor(color),
+                        Pickable::IGNORE,
+                    ));
+                    stock_vial(cell, Color::srgb(r, g, b), 0.9);
                     cell.spawn(Node { min_width: px(0), flex_grow: 1.0, flex_basis: px(0), flex_direction: FlexDirection::Column, row_gap: px(4), ..default() })
                         .with_children(|copy| {
-                            copy.spawn((label(&chip.label, 13.0, TEXT), Pickable::IGNORE));
+                            copy.spawn((label(name, 14.0, TEXT), Pickable::IGNORE));
                             copy.spawn((Node { align_items: AlignItems::Center, column_gap: px(6), ..default() }, Pickable::IGNORE))
                                 .with_children(|facts| {
-                                    facts.spawn(icon_image(icons, category.map_or(BookIcon::RawReagent, |c| BookIcon::category(Some(c))), 13.0, category_color(category)));
+                                    facts.spawn((label(family_tag(family), 11.0, color), Pickable::IGNORE));
                                     facts.spawn((label(amount.to_string(), 11.0, TEXT_SECONDARY), Pickable::IGNORE));
                                 });
                         });
@@ -286,26 +324,6 @@ pub(super) fn chemmaster5000_body(
                 HPLC_IMPURITY
             },
         );
-        if let Some(container) = loaded {
-            live_fact_chip(
-                strip,
-                icons,
-                BookIcon::Purity,
-                format!("{:.0}%", container.solution.average_purity() * 100.0),
-                "Average purity",
-                "Volume-weighted purity of everything in the loaded vessel.",
-                HPLC_CLEAN,
-            );
-            live_fact_chip(
-                strip,
-                icons,
-                BookIcon::Temperature,
-                container.solution.temperature.to_string(),
-                "Sample temperature",
-                "Live temperature of the loaded vessel.",
-                Color::srgb(0.95, 0.55, 0.32),
-            );
-        }
     });
 
     panel
@@ -363,6 +381,32 @@ pub(super) fn chemmaster5000_body(
                     instrument_card(
                         controls,
                         icons,
+                        BookIcon::RawReagent,
+                        "BASE STOCK MANIFOLD",
+                        "Choose a stock vial; the selected volume enters the loaded vessel.",
+                        |section| {
+                            stock_grid(section, db, selected, knowledge.dispense_purity());
+                        },
+                    );
+
+                    if !tanks.is_empty() {
+                        instrument_card(
+                            controls,
+                            icons,
+                            BookIcon::RawReagent,
+                            "STOCK TANKS",
+                            "Chemistry made here, kept on the wall manifold for both ChemMasters.",
+                            |section| {
+                                for (tank, container) in tanks {
+                                    tank_row(section, db, *tank, container, loaded.is_some());
+                                }
+                            },
+                        );
+                    }
+
+                    instrument_card(
+                        controls,
+                        icons,
                         BookIcon::Purity,
                         "COLUMN CALIBRATION",
                         "Better filtration media raises the purity of everything \
@@ -413,32 +457,6 @@ pub(super) fn chemmaster5000_body(
                             }
                         },
                     );
-
-                    instrument_card(
-                        controls,
-                        icons,
-                        BookIcon::RawReagent,
-                        "BASE STOCK MANIFOLD",
-                        "Choose a stock vial; the selected volume enters the loaded vessel.",
-                        |section| {
-                            stock_grid(section, db, icons, selected, knowledge.dispense_purity());
-                        },
-                    );
-
-                    if !tanks.is_empty() {
-                        instrument_card(
-                            controls,
-                            icons,
-                            BookIcon::RawReagent,
-                            "STOCK TANKS",
-                            "Chemistry made here, kept on the wall manifold for both ChemMasters.",
-                            |section| {
-                                for (tank, container) in tanks {
-                                    tank_row(section, db, *tank, container, loaded.is_some());
-                                }
-                            },
-                        );
-                    }
 
                     instrument_card(
                         controls,

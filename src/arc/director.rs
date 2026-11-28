@@ -558,7 +558,6 @@ fn update_director(
         time.delta_secs(),
         requests.measure(),
         !leases.held.is_empty(),
-        chemists.iter().count(),
         shift.accepting_orders && !opening(&shift),
         stumbled,
     );
@@ -793,7 +792,7 @@ mod tests {
                 concurrent_arcs: arcs,
                 ..default()
             };
-            crate::shift::current_rules(&config, &shift, 1)
+            crate::shift::current_rules(&config, &shift)
                 .gap_seconds
                 .0
         };
@@ -1256,14 +1255,13 @@ mod tests {
         assert_eq!(shift.concurrent_arcs, 2);
         let config: crate::orders::OrderConfig =
             ron::from_str(include_str!("../../assets/data/station.orders.ron")).unwrap();
-        let paced = crate::shift::current_rules(&config, shift, 1).gap_seconds;
+        let paced = crate::shift::current_rules(&config, shift).gap_seconds;
         let alone = crate::shift::current_rules(
             &config,
             &crate::orders::Shift {
                 concurrent_arcs: 1,
                 ..shift.clone()
             },
-            1,
         )
         .gap_seconds;
         assert!(

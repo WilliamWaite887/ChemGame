@@ -199,20 +199,20 @@ impl ShiftRules {
     }
 }
 
-/// Live order pressure: capped station age supplies the baseline tier, co-op
-/// scales shared capacity, and the qualitative stability band compresses gaps.
+/// Live order pressure: capped station age supplies the baseline tier and the
+/// qualitative stability band compresses gaps. Headcount does not: a team
+/// gets solo pacing (co-op scaling was removed after the 2026-11-27 playtest,
+/// where two new players drowned in the opening).
 /// Live antagonist arcs widen them again to give the player room
 /// (`arc::director::load_gap`), but never past a healthy station's pace while
 /// stability is down: a mistake keeps costing until it is recovered.
 /// Stability never shortens patience on its own. How many are at the counter
 /// is the departments' need, not a rule: see `orders::Demand`.
-pub fn current_rules(config: &OrderConfig, shift: &Shift, chemist_count: usize) -> ShiftRules {
+pub fn current_rules(config: &OrderConfig, shift: &Shift) -> ShiftRules {
     const AGE_TIER_SECONDS: u32 = 10 * 60;
     const MAX_AGE_TIER: u32 = 6;
     let tier = (shift.station_age_seconds / AGE_TIER_SECONDS).min(MAX_AGE_TIER);
     let base = ShiftRules::for_tier(config, &config.ramp, tier);
-    let scaled = scale_for_chemists(base, chemist_count, &config.ramp);
-    let team_floor = config.ramp.gap_floor / chemist_count.max(1) as f32;
     let mut multiplier = shift.stability_band.order_gap_multiplier()
         * crate::arc::director::load_gap(shift.concurrent_arcs);
     if shift.stability_band != crate::instability::StabilityBand::Stable {
@@ -220,10 +220,10 @@ pub fn current_rules(config: &OrderConfig, shift: &Shift, chemist_count: usize) 
     }
     let rules = ShiftRules {
         gap_seconds: (
-            (scaled.gap_seconds.0 * multiplier).max(team_floor),
-            (scaled.gap_seconds.1 * multiplier).max(team_floor),
+            (base.gap_seconds.0 * multiplier).max(config.ramp.gap_floor),
+            (base.gap_seconds.1 * multiplier).max(config.ramp.gap_floor),
         ),
-        ..scaled
+        ..base
     };
     rush_patience(rules)
 }
@@ -249,36 +249,6 @@ fn rush_patience(rules: ShiftRules) -> ShiftRules {
             rules.patience_seconds.0 / divisor,
             rules.patience_seconds.1 / divisor,
         ),
-        ..rules
-    }
-}
-
-/// Shortens arrival gaps for however many chemists
-/// are actually in the lab right now, independent of the difficulty tier
-/// above.
-///
-/// `chemist_count` is read fresh from a live query at every call site, never
-/// cached, so this responds within one gap interval of someone joining or
-/// leaving mid-shift — the same way the tier above was already never frozen
-/// against a shift boundary.
-///
-/// Solo (`chemist_count <= 1`) reproduces the input unchanged: `extra` is
-/// `0` and `chemist_gap_scale.powi(0)` is `1.0`. Nothing about today's tuning
-/// moves for a chemist working alone.
-fn scale_for_chemists(rules: ShiftRules, chemist_count: usize, ramp: &RampDef) -> ShiftRules {
-    let extra = chemist_count.saturating_sub(1);
-    let decay = ramp.chemist_gap_scale.powi(extra as i32);
-    // `gap_floor` protects a solo career from an impossible late-game ramp.
-    // A full team can service several orders in parallel, so it gets that
-    // floor divided across its live headcount instead of every additional
-    // chemist becoming inert as soon as the solo floor is reached.
-    let team_floor = ramp.gap_floor / chemist_count.max(1) as f32;
-    let gap_seconds = (
-        (rules.gap_seconds.0 * decay).max(team_floor),
-        (rules.gap_seconds.1 * decay).max(team_floor),
-    );
-    ShiftRules {
-        gap_seconds,
         ..rules
     }
 }
@@ -761,6 +731,11 @@ pub enum NpcRequisitionKind {
     /// A stock tank, hung on the manifold on purchase; one per mastered
     /// ingredient (`machines::tanks`).
     LindqvistTank,
+    /// A carton of `count` empties for the packager, bought from a form's
+    /// card at the packager's own panel: glassware is Sato's line. Priced per
+    /// container by `lab.packager.ron`'s `prices`; a form not listed there is
+    /// not sold, nor a count outside `1..=MAX_CARTON`.
+    SatoCarton(ContainerKind, u32),
 }
 
 impl NpcRequisitionKind {
@@ -769,7 +744,9 @@ impl NpcRequisitionKind {
     pub fn owner(self) -> &'static str {
         match self {
             NpcRequisitionKind::IvyPack(_) | NpcRequisitionKind::IvyCrop(_) => "Botanist Ivy",
-            NpcRequisitionKind::SatoPack(_) | NpcRequisitionKind::SatoWaterGun => "Miner Sato",
+            NpcRequisitionKind::SatoPack(_)
+            | NpcRequisitionKind::SatoWaterGun
+            | NpcRequisitionKind::SatoCarton(..) => "Miner Sato",
             NpcRequisitionKind::LindqvistOverclock
             | NpcRequisitionKind::LindqvistSyringeGun
             | NpcRequisitionKind::LindqvistPressureSprayer
@@ -817,8 +794,12 @@ const PRICE_PER_STANDING: f32 = 0.03;
 
 /// A cost on the old scale, in credits, as this seller's standing prices it.
 pub fn price_at(cost: i32, standing: i32) -> u32 {
-    let base = (cost.max(0) as u32 * PRICE_SCALE) as f32;
-    (base * (1.0 - PRICE_PER_STANDING * standing as f32)).round() as u32
+    at_standing(cost.max(0) as u32 * PRICE_SCALE, standing)
+}
+
+/// A price already in credits, as this seller's standing moves it.
+fn at_standing(credits: u32, standing: i32) -> u32 {
+    (credits as f32 * (1.0 - PRICE_PER_STANDING * standing as f32)).round() as u32
 }
 
 impl RequisitionKind {
@@ -830,8 +811,9 @@ impl RequisitionKind {
 
 impl NpcRequisitionKind {
     /// On the old standing scale. `None` when the pack it names is not
-    /// loaded or no longer exists — nothing to sell.
-    pub fn cost(self, station: &StationData, catalog: Option<&ProduceCatalog>) -> Option<i32> {
+    /// loaded or no longer exists — nothing to sell. A carton is priced per
+    /// container in credits instead, by [`Self::price`].
+    fn cost(self, station: &StationData, catalog: Option<&ProduceCatalog>) -> Option<i32> {
         Some(match self {
             NpcRequisitionKind::IvyPack(id) => catalog?.pack(id)?.cost,
             NpcRequisitionKind::IvyCrop(id) => {
@@ -848,6 +830,7 @@ impl NpcRequisitionKind {
                     as i32
             }
             NpcRequisitionKind::LindqvistTank => machines::tanks::TANK_COST,
+            NpcRequisitionKind::SatoCarton(..) => return None,
             NpcRequisitionKind::LindqvistSyringeGun => SYRINGE_GUN_COST,
             NpcRequisitionKind::LindqvistPressureSprayer => PRESSURE_SPRAYER_COST,
             NpcRequisitionKind::LindqvistWrench => WRENCH_COST,
@@ -894,7 +877,8 @@ impl NpcRequisitionKind {
             | NpcRequisitionKind::LindqvistWrench
             | NpcRequisitionKind::BexBaton
             | NpcRequisitionKind::BexStaff
-            | NpcRequisitionKind::LindqvistAxe => vec![None],
+            | NpcRequisitionKind::LindqvistAxe
+            | NpcRequisitionKind::SatoCarton(..) => vec![None],
             // Fitted on purchase; nothing is posted.
             NpcRequisitionKind::LindqvistBench(_) | NpcRequisitionKind::LindqvistTank => Vec::new(),
         }
@@ -907,8 +891,15 @@ impl NpcRequisitionKind {
         station: &StationData,
         catalog: Option<&ProduceCatalog>,
     ) -> Option<u32> {
-        let cost = self.cost(station, catalog)?;
-        Some(price_at(cost, shift.npc_standing(self.owner())))
+        let standing = shift.npc_standing(self.owner());
+        if let NpcRequisitionKind::SatoCarton(form, count) = self {
+            // The count comes from a client: the range is the only check.
+            let each = machines::packaging::unit_price(form)?;
+            return (1..=machines::packaging::MAX_CARTON)
+                .contains(&count)
+                .then(|| at_standing(each * count, standing));
+        }
+        Some(price_at(self.cost(station, catalog)?, standing))
     }
 }
 
@@ -999,6 +990,15 @@ pub fn apply_npc_requisition(
             true
         }
         NpcRequisitionKind::LindqvistBench(_) | NpcRequisitionKind::LindqvistTank => true,
+        NpcRequisitionKind::SatoCarton(form, count) => {
+            // `price` above already refused an unsold form or a bad count.
+            let carton = machines::packaging::spawn_carton(
+                commands,
+                machines::packaging::Carton { form, count },
+            );
+            post(commands, mail, carton, None);
+            true
+        }
         NpcRequisitionKind::LindqvistOverclock => {
             if let Some(mut existing) = overclocks.iter_mut().next() {
                 existing.charges += machines::OVERCLOCK_CHARGES;
@@ -2542,7 +2542,7 @@ mod tests {
             ..Shift::default()
         };
 
-        let rules = current_rules(&base, &shift, 1);
+        let rules = current_rules(&base, &shift);
         let expected = ShiftRules::for_tier(&base, &base.ramp, 2);
         assert_eq!(rules, expected);
     }
@@ -2550,14 +2550,13 @@ mod tests {
     #[test]
     fn critical_condition_has_more_traffic_but_not_less_patience() {
         let base = config();
-        let stable = current_rules(&base, &Shift::default(), 1);
+        let stable = current_rules(&base, &Shift::default());
         let critical = current_rules(
             &base,
             &Shift {
                 stability_band: StabilityBand::Critical,
                 ..Shift::default()
             },
-            1,
         );
         assert!(critical.gap_seconds.0 < stable.gap_seconds.0);
         assert!(critical.gap_seconds.1 < stable.gap_seconds.1);
@@ -2573,7 +2572,6 @@ mod tests {
                 station_age_seconds: 60 * 60,
                 ..Shift::default()
             },
-            1,
         );
         let one_day = current_rules(
             &base,
@@ -2581,7 +2579,6 @@ mod tests {
                 station_age_seconds: 24 * 60 * 60,
                 ..Shift::default()
             },
-            1,
         );
         assert_eq!(one_hour, one_day);
     }
@@ -2600,7 +2597,7 @@ mod tests {
         };
 
         assert_eq!(
-            current_rules(&base, &drowning, 1),
+            current_rules(&base, &drowning),
             ShiftRules::for_tier(&base, &base.ramp, 0),
             "a career of nothing but failures must stay at tier 0"
         );
@@ -2619,94 +2616,28 @@ mod tests {
         };
 
         assert_eq!(
-            current_rules(&base, &clean, 1),
-            current_rules(&base, &messy, 1)
+            current_rules(&base, &clean),
+            current_rules(&base, &messy)
         );
     }
 
     #[test]
-    fn a_solo_chemist_sees_todays_numbers_exactly() {
-        // `chemist_count <= 1` must be a no-op — solo pacing does not move a
-        // single second or slot for this feature, by construction rather
-        // than by a separate tuning pass.
-        let base = config();
-        let shift = Shift {
-            concurrent_arcs: 1,
-            ..Shift::default()
-        };
-
-        assert_eq!(
-            current_rules(&base, &shift, 1),
-            current_rules(&base, &shift, 0),
-            "zero and one connected chemist must read identically"
-        );
-        assert_eq!(
-            current_rules(&base, &shift, 1),
-            ShiftRules::for_tier(&base, &base.ramp, 0)
-        );
-    }
-
-    #[test]
-    fn more_chemists_shorten_the_gap() {
-        let base = config();
-        let shift = Shift::default();
-
-        let solo = current_rules(&base, &shift, 1);
-        let duo = current_rules(&base, &shift, 2);
-        let quad = current_rules(&base, &shift, 4);
-
-        assert!(
-            duo.gap_seconds.0 < solo.gap_seconds.0 && duo.gap_seconds.1 < solo.gap_seconds.1,
-            "a second chemist should shorten the gap, not just the tier ramp"
-        );
-        assert!(
-            quad.gap_seconds.0 < duo.gap_seconds.0,
-            "each additional chemist should keep shortening the gap"
-        );
-    }
-
-    #[test]
-    fn a_team_uses_the_solo_floor_as_shared_capacity() {
-        let base = config();
-        // A late-tier shift, so the tier ramp has already pushed the gap
-        // down near `gap_floor` on its own. A team shares that protected solo
-        // capacity across its live headcount, but the decay may not push it
-        // below that per-person share.
-        let shift = Shift {
-            succeeded: 250,
-            ..Shift::default()
-        };
-
-        let rules = current_rules(&base, &shift, 4);
-        let team_floor = base.ramp.gap_floor / 4.0;
-        assert!(rules.gap_seconds.0 >= team_floor);
-        assert!(rules.gap_seconds.1 >= team_floor);
-    }
-
-    #[test]
-    fn advanced_batch_load_hits_the_solo_and_four_player_targets() {
+    fn advanced_batch_load_hits_the_solo_target() {
         // A representative advanced order occupies one pair of hands for
         // about thirty seconds including fetching, precursor work, agitation
         // and packaging. Arrival gaps should turn that into the design's
-        // target utilization without changing recipes by player count. Kept
-        // well under half: a learning chemist takes several times longer, and
+        // target utilization. Kept well under half: a learning chemist takes several times longer, and
         // a solo one also has antagonists to deal with.
         let base = config();
         let shift = Shift::default();
         let mean_gap = |rules: ShiftRules| (rules.gap_seconds.0 + rules.gap_seconds.1) * 0.5;
         let work = 30.0;
-        let solo = work / mean_gap(current_rules(&base, &shift, 1));
-        let quad_per_player = work / mean_gap(current_rules(&base, &shift, 4)) / 4.0;
+        let solo = work / mean_gap(current_rules(&base, &shift));
 
         assert!(
             (0.30..=0.45).contains(&solo),
             "solo utilization was {solo:.1}%",
             solo = solo * 100.0
-        );
-        assert!(
-            (0.35..=0.55).contains(&quad_per_player),
-            "four-player utilization was {quad_per_player:.1}% per player",
-            quad_per_player = quad_per_player * 100.0
         );
     }
 
@@ -3395,6 +3326,42 @@ mod tests {
         assert!(!query
             .iter(world)
             .any(|container| container.kind == ContainerKind::SyringeGun));
+    }
+
+    #[test]
+    fn a_carton_is_posted_at_satos_price_and_an_unsold_form_costs_nothing() {
+        use machines::packaging::{unit_price, Carton, MAX_CARTON};
+        let each = unit_price(ContainerKind::SprayBottle).unwrap();
+        let (mut app, board) = with_npc_standing("Miner Sato", 0);
+        app.world_mut().resource_mut::<Shift>().credits = 7 * each;
+        // An unsold form, an empty carton and an oversized one: all refused.
+        for refused in [
+            NpcRequisitionKind::SatoCarton(ContainerKind::Beaker, 7),
+            NpcRequisitionKind::SatoCarton(ContainerKind::SprayBottle, 0),
+            NpcRequisitionKind::SatoCarton(ContainerKind::SprayBottle, MAX_CARTON + 1),
+        ] {
+            npc_requisition(&mut app, board, refused);
+        }
+        npc_requisition(
+            &mut app,
+            board,
+            NpcRequisitionKind::SatoCarton(ContainerKind::SprayBottle, 7),
+        );
+
+        assert_eq!(app.world().resource::<Shift>().credits, 0);
+        let world = app.world_mut();
+        let posted: Vec<Carton> = world
+            .query_filtered::<&Carton, With<crate::containers::Stored>>()
+            .iter(world)
+            .copied()
+            .collect();
+        assert_eq!(
+            posted,
+            [Carton {
+                form: ContainerKind::SprayBottle,
+                count: 7,
+            }]
+        );
     }
 
     #[test]

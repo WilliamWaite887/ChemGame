@@ -207,7 +207,6 @@ fn schedule_rogue_encounter(
     shift: Res<Shift>,
     mut radio: ResMut<RadioLog>,
     active: Query<(), With<RogueOfficer>>,
-    chemists: Query<(), With<Chemist>>,
 ) {
     let (Some(station), Some(script), Some(spawner)) = (station, script, spawner.as_mut()) else {
         return;
@@ -228,7 +227,7 @@ fn schedule_rogue_encounter(
     }
 
     let mut rng = rand::rng();
-    let rules = current_rules(&station.config, &shift, chemists.iter().count());
+    let rules = current_rules(&station.config, &shift);
     spawner.timer = threat::roll_next_gap(&mut rng, &rules, script.gap_multiplier);
 
     // The gate: silence unless Security standing has actually soured.

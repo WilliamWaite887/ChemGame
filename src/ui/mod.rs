@@ -481,7 +481,13 @@ pub(crate) enum PanelAction {
     /// Pour one reagent out of the analyzer's reject chamber.
     ToContainer(ReagentId, Units),
     Package(ContainerKind),
+    /// Open, or close again, the restock menu on one form's card.
+    Restock(ContainerKind),
+    /// Start typing how many empties the open restock menu orders.
+    FocusRestockCount,
     FinishPackage,
+    /// Each package takes as much as it holds again, not a typed amount.
+    PackageFull,
     /// Pour the packager's beaker into its vessel (`true`), or back.
     PackagerPour(bool),
     /// Fill, draw from or drain one stock tank at the open ChemMaster.
@@ -2531,19 +2537,19 @@ fn sync_panel(
     } else {
         bookmarks::PanelEntrance::arriving()
     };
+    // Loading a vessel, picking a recipe on the bench reference or opening its
+    // picker keeps every list where the player left it: the manifold jumping
+    // back to the top on a click is what made the panels feel unstable. The
+    // rail builds the same panes either way (`reference::rail`), so offsets
+    // still land on the pane they came from.
     let same_view = previous.0.mode == signature.mode
-        && previous.0.container == signature.container
-        && previous.0.container_b == signature.container_b
-        && previous.0.container_c == signature.container_c
         && previous.0.book_category == signature.book_category
         && previous.0.book_tab == signature.book_tab
         && previous.0.book_held_slot == signature.book_held_slot
         && previous.0.book_filter == signature.book_filter
         && previous.0.book_page == signature.book_page
         && previous.0.book_recipe == signature.book_recipe
-        && previous.0.rail_recipe == signature.rail_recipe
         && previous.0.rail_category == signature.rail_category
-        && previous.0.rail_categories_open == signature.rail_categories_open
         && previous.0.social_view.department == signature.social_view.department
         && previous.0.social_view.compact == signature.social_view.compact
         && previous.0.shop_tab == signature.shop_tab
@@ -2660,8 +2666,10 @@ fn sync_panel(
                     max_width: percent(96),
                     // Fixed, not content-sized: a panel that grew and shrank
                     // with its text re-centred on every change, so every
-                    // button in it jumped. The body scrolls instead.
-                    height: if docked { Val::Auto } else { percent(90) },
+                    // button in it jumped. The body scrolls instead. The
+                    // docked packager too: content-sized, its top edge rose
+                    // the moment the vessel held anything.
+                    height: if docked { px(680) } else { percent(90) },
                     max_height: percent(100),
                     align_items: AlignItems::Stretch,
                     column_gap: px(12),
@@ -2790,11 +2798,14 @@ fn sync_panel(
                                                 buffer.map(|b| &b.0),
                                                 stock,
                                                 &views.packaging,
+                                                &views.amount,
                                                 views
                                                     .packager_scroll
                                                     .iter()
                                                     .find(|(area, _)| area.0 == 0)
                                                     .map_or(0.0, |(_, position)| position.y),
+                                                shift,
+                                                board.station.as_deref(),
                                             );
                                         }
                                         MachineKind::Analyzer => {
@@ -3556,18 +3567,6 @@ pub(crate) fn swatch_chip(color: Color) -> impl Bundle {
     )
 }
 
-/// One reagent choice: a label, the swatch colour that makes
-/// it recognisable at a glance, and the action pressing it fires.
-struct GridChip<A: Component> {
-    label: String,
-    swatch: Color,
-    action: A,
-    /// Painted `BUTTON_ACTIVE` by `button_feedback`, the same marker the
-    /// dispense-amount row and book tabs use - most grids never set this,
-    /// but a picker that remembers "last used" gets it for free.
-    selected: bool,
-}
-
 /// A single grid cell: a swatch-and-label button at a fixed width, so a row
 /// of these lines up like a grid instead of wrapping ragged, name-length
 /// buttons.
@@ -3959,6 +3958,8 @@ fn handle_panel_clicks(
                         .write(NpcRequisitionRequested { board, kind: *kind });
                     out.play.write(PlaySfx(Sfx::RequisitionConfirm));
                 }
+                // A packager restock menu closes on Buy.
+                packaging.restock = None;
                 continue;
             }
             PanelAction::Underworld(offer) => {
@@ -3991,6 +3992,11 @@ fn handle_panel_clicks(
         }
         if !matches!(action, PanelAction::FocusAmount) {
             amount_draft.editing = false;
+        }
+        if !matches!(action, PanelAction::FocusRestockCount) {
+            if let Some(restock) = packaging.restock.as_mut() {
+                restock.editing = false;
+            }
         }
         match action {
             PanelAction::SetAmount(units) => {
@@ -4061,6 +4067,24 @@ fn handle_panel_clicks(
                 packaging.kind = *kind;
                 packaging.editing = false;
             }
+            PanelAction::Restock(form) => {
+                // Opens straight into typing the count.
+                packaging.restock = match &packaging.restock {
+                    Some(open) if open.form == *form => None,
+                    _ => Some(packager::RestockDraft {
+                        form: *form,
+                        text: String::new(),
+                        cursor: 0,
+                        editing: true,
+                    }),
+                };
+            }
+            PanelAction::FocusRestockCount => {
+                if let Some(restock) = packaging.restock.as_mut() {
+                    restock.cursor = restock.text.len();
+                    restock.editing = true;
+                }
+            }
             PanelAction::Tank(tank, op) => {
                 out.tank.write(crate::machines::tanks::TankRequested {
                     machine,
@@ -4081,12 +4105,17 @@ fn handle_panel_clicks(
                 amount_draft.cursor = amount_draft.text.len();
                 amount_draft.editing = true;
             }
+            PanelAction::PackageFull => {
+                packaging.amount = None;
+                amount_draft.editing = false;
+            }
             PanelAction::FinishPackage => {
                 packaging.nonce += 1;
                 out.package.write(PackageRequested {
                     machine,
                     kind: packaging.kind,
                     label: (!packaging.text.trim().is_empty()).then(|| packaging.text.clone()),
+                    amount: packaging.amount,
                     nonce: packaging.nonce,
                 });
                 packaging.editing = false;

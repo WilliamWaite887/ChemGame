@@ -29,6 +29,8 @@
                 // copies are protected; kit authoring originals stay ignored.
                 (root: "textures", extensions: ["png"]),
                 (root: "ui/chemistry_book/icons", extensions: ["png"]),
+                // Inventory icons, loaded by name in src/ui/item_art.rs.
+                (root: "ui/items", extensions: ["png"]),
             ],
         ),
     ],

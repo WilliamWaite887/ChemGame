@@ -61,7 +61,6 @@ use crate::chem_data::ChemDb;
 use crate::crew::CrewMember;
 use crate::net::is_authority;
 use crate::orders::{OrderResolved, Shift, StationData};
-use crate::player::Chemist;
 use crate::radio::{channel_for, RadioEntry, RadioLog};
 use crate::shift::current_rules;
 use crate::threat;
@@ -178,7 +177,6 @@ fn generate_saboteur_visit(
     mut spawner: Option<ResMut<SaboteurSpawner>>,
     progress: Res<SaboteurProgress>,
     shift: Res<Shift>,
-    chemists: Query<(), With<Chemist>>,
     mut intake: crate::order_intake::Intake,
     mut residents: crate::crew::AvailableResidents,
     social: Option<Res<crate::social::SocialState>>,
@@ -191,7 +189,7 @@ fn generate_saboteur_visit(
     };
 
     let mut rng = rand::rng();
-    let rules = current_rules(&station.config, &shift, chemists.iter().count());
+    let rules = current_rules(&station.config, &shift);
     let Some(visit) = threat::due_visit(
         &time,
         &shift,
