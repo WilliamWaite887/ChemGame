@@ -1,5 +1,5 @@
 //! Map-authored greeting positions and a separate, ordered collection line.
-use super::{AcceptedOrder, PendingOrder};
+use super::{AcceptedOrder, AwaitingConversation};
 use crate::{
     crew::{AtCounter, CrewMember, CrewRoute},
     lab::{DeliveryLane, DeliveryStations, MapReady},
@@ -179,13 +179,21 @@ fn assign_positions(
             Entity,
             &Transform,
             &mut CrewRoute,
-            Option<&PendingOrder>,
+            // Everyone waiting to speak: order visitors and witnesses alike.
+            Option<&AwaitingConversation>,
             Option<&AcceptedOrder>,
             Option<&mut QueuePosition>,
         ),
         With<CrewMember>,
     >,
-    stale: Query<Entity, (With<QueuePosition>, Without<PendingOrder>, Without<Order>)>,
+    stale: Query<
+        Entity,
+        (
+            With<QueuePosition>,
+            Without<AwaitingConversation>,
+            Without<Order>,
+        ),
+    >,
 ) {
     for entity in &stale {
         commands.entity(entity).remove::<QueuePosition>();
@@ -233,7 +241,7 @@ fn assign_positions(
         let mut waiting: Vec<_> = people
             .iter()
             .filter(|(_, _, r, p, _, _)| r.delivery_lane == lane && p.is_some())
-            .map(|(e, _, _, p, _, _)| (e, p.unwrap().context.id))
+            .map(|(e, _, _, p, _, _)| (e, p.unwrap().id))
             .collect();
         let mut accepted: Vec<_> = people
             .iter()
@@ -311,6 +319,7 @@ fn assign_positions(
 
 #[cfg(test)]
 mod tests {
+    use super::super::PendingOrder;
     use super::*;
     #[test]
     fn queue_follows_a_corner_instead_of_stacking_at_the_last_slot() {
@@ -805,7 +814,7 @@ mod tests {
                     if now - greeted > 3.0 {
                         app.world_mut()
                             .entity_mut(customer.entity)
-                            .remove::<PendingOrder>()
+                            .remove::<(PendingOrder, AwaitingConversation)>()
                             .insert((
                                 super::super::tests::sample_order(),
                                 AcceptedOrder {

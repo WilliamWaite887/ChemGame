@@ -177,7 +177,7 @@ pub(super) fn type_label(
     machines: Query<&Machine>,
     mut draft: ResMut<PackagingDraft>,
     mut amount: ResMut<AmountDraft>,
-    mut dispense: Query<&mut DispenseAmount>,
+    mut set_amount: MessageWriter<crate::machines::SetDispenseAmount>,
 ) {
     use crate::local_input::text_entry::Target;
     let claimed = modes.iter().find_map(|mode| mode.claimed_machine());
@@ -236,8 +236,11 @@ pub(super) fn type_label(
                 // only another way of choosing it. At the packager it is the
                 // amount each package takes.
                 if let (Edited::Submitted, Some(units)) = (edited, amount.units()) {
-                    if let Ok(mut chosen) = dispense.get_mut(machine) {
-                        chosen.0 = units;
+                    if kind(&machine) == Some(MachineKind::ChemMaster5000) {
+                        set_amount.write(crate::machines::SetDispenseAmount {
+                            machine,
+                            amount: units,
+                        });
                     } else if machine_is_packager(machine) {
                         draft.amount = Some(units);
                     }
@@ -739,8 +742,10 @@ pub(super) fn body(
                     ButtonTone::Disabled
                 }
             };
+            // The slot takes any container; a sprayer is loaded right here.
+            let slot_name = loaded.map_or("Beaker", |c| c.kind.label());
             top.spawn(column(24.0)).with_children(|p| {
-                p.spawn(label("BEAKER", 13.0, title));
+                p.spawn(label(slot_name.to_uppercase(), 13.0, title));
                 beaker_preview_sized(p, beaker, 72.0, 88.0);
                 readings(p, loaded.map(|c| &c.solution), beaker);
                 if let Some(glass) = loaded {
@@ -761,7 +766,7 @@ pub(super) fn body(
                 readings(p, vessel, None);
                 let full = vessel.is_some_and(|s| !s.is_empty());
                 p.spawn(styled_button(
-                    "Pour into beaker",
+                    format!("Pour into {}", slot_name.to_lowercase()),
                     PanelAction::PackagerPour(false),
                     tone(full && loaded.is_some_and(|c| room(&c.solution))),
                 ));
@@ -904,6 +909,7 @@ mod tests {
             .init_resource::<AmountDraft>()
             .init_resource::<ButtonInput<KeyCode>>()
             .add_message::<KeyboardInput>()
+            .add_message::<crate::machines::SetDispenseAmount>()
             .add_systems(Update, type_label);
         let mut solution = chem_sim::Solution::new(Units::whole(300));
         let db = ChemDb(

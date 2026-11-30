@@ -210,6 +210,10 @@ pub struct Lines {
     pub escape_final: String,
     /// `{where}` is the room it was seen leaving.
     pub departure_seen: String,
+    /// Heard through a wall, not seen: the feed, then the victim knocking.
+    /// `{where}` is where the sound came from.
+    pub heard_feed: String,
+    pub heard_knock: String,
     pub contained: String,
     pub escaped: String,
     pub scrap: String,
@@ -357,9 +361,27 @@ pub struct Operation {
     pub flagging_said: bool,
     #[serde(default)]
     pub security: support::SecurityRecord,
+    /// The struggle when it fed has been heard (or played to nobody). Once.
+    #[serde(default)]
+    pub feed_sounded: bool,
+    /// Somebody on the crew said they heard something through the walls.
+    #[serde(default)]
+    pub heard_reported: bool,
+    /// Sound clocks: thumps of the feed still to play and when, the next
+    /// knock, the next creak of the borrowed body. A reload restarts them.
+    #[serde(skip)]
+    pub sounds: SoundClocks,
     /// For the playtest log; rebuilt every frame, never saved.
     #[serde(skip)]
     pub watch: Watch,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SoundClocks {
+    feed_thumps: u8,
+    feed_next: f32,
+    knock_next: f32,
+    settle_next: f32,
 }
 
 /// What the playtest log reports about the bodies, refreshed every frame.
@@ -413,6 +435,9 @@ impl Operation {
             knitting_said: false,
             flagging_said: false,
             security: support::SecurityRecord::default(),
+            feed_sounded: false,
+            heard_reported: false,
+            sounds: SoundClocks::default(),
             watch: Watch::default(),
         }
     }
@@ -565,8 +590,23 @@ const FINAL_HATCH_WARNING_SECONDS: f32 = 20.0;
 const KNIT_WARNING_SECONDS: f32 = 8.0;
 /// Damage at which a standing, revealed organism visibly flags.
 const FLAGGING_DAMAGE: i32 = 50;
-/// One visible push at the hatch, and one cycle of its doors, this often.
+/// One visible push and bang at the hatch this often at the start; at the end,
+/// this share of it, so the banging quickens toward the loss.
 const HATCH_BEAT_SECONDS: f32 = 1.6;
+const HATCH_BEAT_FASTEST: f32 = 0.35;
+/// How far through the walls the crew hear the feed and the knocking.
+const HEAR_METRES: f32 = 12.0;
+/// The feed: this many thumps, this far apart.
+const FEED_THUMPS: u8 = 3;
+const FEED_GAP_SECONDS: f32 = 0.7;
+/// The victim's knocking: the gap starts here and widens as they fade, and
+/// past `KNOCK_FAINT_AFTER` seconds missing it is fainter.
+/// ponytail: flat constants; tune from a playtest.
+const KNOCK_FIRST_GAP: f32 = 20.0;
+const KNOCK_GAP_GROWTH: f32 = 0.15;
+const KNOCK_FAINT_AFTER: f32 = 240.0;
+/// How often the borrowed body creaks at its post, seconds.
+const SETTLE_GAP: (f32, f32) = (30.0, 60.0);
 
 fn at_site(from: Vec3, site: Vec3) -> bool {
     Vec2::new(from.x - site.x, from.z - site.z).length() <= ARRIVE_METRES
@@ -1106,7 +1146,11 @@ fn drive_operation(
         MessageReader<CasualtyReported>,
         Option<Res<crate::utility_ai::MedicalCaseLedger>>,
     ),
-    (mut sounds, mut hatch_beat): (Option<ResMut<Messages<EmitWorldSfx>>>, Local<f32>),
+    (mut sounds, mut hatch_beat, mut sightings): (
+        Option<ResMut<Messages<EmitWorldSfx>>>,
+        Local<f32>,
+        crate::arc::discovery::Sightings,
+    ),
     mut leases: ResMut<crate::arc::director::PressureLeases>,
 ) {
     let reports: Vec<CasualtyReported> = reports.read().copied().collect();
@@ -1169,6 +1213,22 @@ fn drive_operation(
         op.victim_damage = body.0.damage;
         op.watch.victim_room = where_seen(at.translation);
         let say_it = |line: &str| fill(line, &member.name, &left_in);
+        // What can be heard from where it left them, and the line for it.
+        let mut noise: Option<(Sfx, &str)> = None;
+        // The feed: a struggle against the wall, once, then nothing.
+        if !op.feed_sounded {
+            op.feed_sounded = true;
+            op.sounds.feed_thumps = FEED_THUMPS;
+            op.sounds.feed_next = 0.0;
+        }
+        if op.sounds.feed_thumps > 0 {
+            op.sounds.feed_next -= dt;
+            if op.sounds.feed_next <= 0.0 {
+                op.sounds.feed_thumps -= 1;
+                op.sounds.feed_next = FEED_GAP_SECONDS;
+                noise = Some((Sfx::WallThump, &script.lines.heard_feed));
+            }
+        }
         if op.victim == VictimState::Down {
             let awake = able(body, blood);
             let reporter = reports
@@ -1227,6 +1287,18 @@ fn drive_operation(
             } else if !op.victim_found {
                 // Their own department notices first, and says so.
                 op.missing_for += dt;
+                // Too weak to shout, they tap on a pipe: slower and fainter
+                // the longer they lie there, until somebody comes.
+                op.sounds.knock_next -= dt;
+                if op.sounds.knock_next <= 0.0 && op.sounds.feed_thumps == 0 && noise.is_none() {
+                    op.sounds.knock_next = KNOCK_FIRST_GAP + op.missing_for * KNOCK_GAP_GROWTH;
+                    let knock = if op.missing_for > KNOCK_FAINT_AFTER {
+                        Sfx::VictimKnockFaint
+                    } else {
+                        Sfx::VictimKnock
+                    };
+                    noise = Some((knock, &script.lines.heard_knock));
+                }
                 let due = script
                     .missing
                     .get(usize::from(op.missing_said))
@@ -1240,10 +1312,20 @@ fn drive_operation(
                         .collect();
                     colleagues.sort_by(|a, b| a.1.name.cmp(&b.1.name));
                     if !colleagues.is_empty() {
-                        let (speaker, colleague, ..) =
+                        let (speaker, colleague, seen_from, _) =
                             colleagues[usize::from(op.missing_said) % colleagues.len()];
                         op.missing_said += 1;
                         let line = say_it(&next.line);
+                        // Someone gone missing is the first sign of it.
+                        sightings.saw(
+                            AntagId::Changeling,
+                            &crate::arc::discovery::Witness {
+                                name: colleague.name.clone(),
+                                role: colleague.role.clone(),
+                            },
+                            seen_from.translation,
+                            line.clone(),
+                        );
                         crate::speech::say(
                             &mut commands,
                             speaker,
@@ -1255,6 +1337,32 @@ fn drive_operation(
                                 .speaker(colleague.name.clone()),
                         );
                     }
+                }
+            }
+        }
+        if let Some((sound, line)) = noise {
+            if let Some(sounds) = sounds.as_deref_mut() {
+                sounds.write(EmitWorldSfx::new(sound, at.translation));
+            }
+            if !op.heard_reported {
+                let standing = crew
+                    .iter()
+                    .filter(|(_, _, _, body)| !body.is_some_and(|body| body.0.collapsed))
+                    .map(|(_, member, transform, _)| (member, transform.translation));
+                if let Some(witness) =
+                    crate::arc::discovery::crew_hearing(at.translation, HEAR_METRES, standing)
+                {
+                    op.heard_reported = true;
+                    radio.push(
+                        sightings
+                            .report(
+                                AntagId::Changeling,
+                                &witness,
+                                at.translation,
+                                line.replace("{where}", &where_seen(at.translation)),
+                            )
+                            .negative(),
+                    );
                 }
             }
         }
@@ -1407,14 +1515,17 @@ fn drive_operation(
             {
                 op.departure_seen = true;
                 radio.push(
-                    crate::arc::discovery::report(
-                        &witness,
-                        script
-                            .lines
-                            .departure_seen
-                            .replace("{where}", &where_seen(at)),
-                    )
-                    .negative(),
+                    sightings
+                        .report(
+                            AntagId::Changeling,
+                            &witness,
+                            at,
+                            script
+                                .lines
+                                .departure_seen
+                                .replace("{where}", &where_seen(at)),
+                        )
+                        .negative(),
                 );
             }
         }
@@ -1429,6 +1540,18 @@ fn drive_operation(
         return;
     }
     if op.phase != Phase::Escaping || busy {
+        // At its post the borrowed body shifts now and then: a creak only
+        // someone standing beside it would catch.
+        if op.phase == Phase::Cover && !op.revealed {
+            op.sounds.settle_next -= dt;
+            if op.sounds.settle_next <= 0.0 {
+                op.sounds.settle_next =
+                    SETTLE_GAP.0 + rand::random::<f32>() * (SETTLE_GAP.1 - SETTLE_GAP.0);
+                if let Some(sounds) = sounds.as_deref_mut() {
+                    sounds.write(EmitWorldSfx::new(Sfx::ChangelingSettle, at));
+                }
+            }
+        }
         return;
     }
 
@@ -1466,11 +1589,12 @@ fn drive_operation(
         return;
     }
     op.work_left -= dt;
-    // Working it where anyone can see and hear: a push at the panel and the
-    // outer doors cycling.
+    // Working it where anyone can see and hear: a push at the panel and a
+    // bang on the hatch, quicker the nearer it is to through.
     *hatch_beat -= dt;
     if *hatch_beat <= 0.0 {
-        *hatch_beat = HATCH_BEAT_SECONDS;
+        let left = (op.work_left / script.escape_work_seconds).clamp(0.0, 1.0);
+        *hatch_beat = HATCH_BEAT_SECONDS * (HATCH_BEAT_FASTEST + (1.0 - HATCH_BEAT_FASTEST) * left);
         crate::stagecraft::action(
             &mut commands,
             crate::stagecraft::ActionCue {
@@ -1481,13 +1605,7 @@ fn drive_operation(
             },
         );
         if let Some(sounds) = sounds.as_deref_mut() {
-            let opening = (op.work_left / HATCH_BEAT_SECONDS) as i32 % 2 == 0;
-            let sfx = if opening {
-                Sfx::DoorOpen
-            } else {
-                Sfx::DoorClosed
-            };
-            sounds.write(EmitWorldSfx::new(sfx, departure));
+            sounds.write(EmitWorldSfx::new(Sfx::HatchBang, departure));
         }
     }
     // It keeps going, and Receiving keeps hearing it: halfway, then nearly

@@ -29,6 +29,13 @@ pub(super) fn resolve(windows: bool, env: PathEnvironment) -> Result<PathBuf, St
 }
 
 pub fn data_root() -> PathBuf {
+    // A test app must never touch the player's real files. It opens the same
+    // logs, settings and saves the game does, and a test run right after a
+    // session truncated that session's ailog.txt (2026-11-29).
+    #[cfg(test)]
+    if std::env::var_os("CHEMGAME_DATA_ROOT").is_none() {
+        return std::env::temp_dir().join("chemgame-tests");
+    }
     resolve(
         cfg!(target_os = "windows"),
         PathEnvironment {

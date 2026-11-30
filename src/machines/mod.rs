@@ -67,6 +67,7 @@ impl Plugin for MachinePlugin {
             .add_mapped_client_message::<GrindRequested>(Channel::Ordered)
             .add_mapped_client_message::<SetTargetTemperature>(Channel::Ordered)
             .add_mapped_client_message::<SetHeaterPower>(Channel::Ordered)
+            .add_mapped_client_message::<SetDispenseAmount>(Channel::Ordered)
             .add_message::<ReactionsFired>()
             .add_message::<EmitWorldSfx>()
             .add_systems(
@@ -107,7 +108,12 @@ impl Plugin for MachinePlugin {
                     dress_overclock,
                     // Outside the chain above, which is at bevy's tuple limit.
                     handle_adjust_ph.before(tick_reactions).run_if(is_authority),
-                    tanks::handle_tank.before(tick_reactions).run_if(is_authority),
+                    // After `handle_dispense`, which applies a newly chosen
+                    // amount: a draw sent alongside it uses that amount.
+                    tanks::handle_tank
+                        .after(handle_dispense)
+                        .before(tick_reactions)
+                        .run_if(is_authority),
                 )
                     .run_if(in_state(AppState::Playing)),
             );
@@ -749,6 +755,16 @@ pub struct SetHeaterPower {
     #[entities]
     pub machine: Entity,
     pub on: bool,
+}
+
+/// Choose a ChemMaster 5000's [`DispenseAmount`]. A message like every other
+/// control: a remote client writing the replicated component locally changed
+/// only its own copy, and the server went on dispensing the old amount.
+#[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
+pub struct SetDispenseAmount {
+    #[entities]
+    pub machine: Entity,
+    pub amount: Units,
 }
 
 // ---------------------------------------------------------------------------
@@ -1736,8 +1752,9 @@ fn handle_dispense(
     db: Res<ChemDb>,
     knowledge: Res<Knowledge>,
     mut requests: MessageReader<FromClient<DispenseRequested>>,
+    mut set_amounts: MessageReader<FromClient<SetDispenseAmount>>,
     mut fired: MessageWriter<ReactionsFired>,
-    machines: Query<&DispenseAmount>,
+    mut machines: Query<&mut DispenseAmount>,
     machine_states: Query<&Machine>,
     chemists: Query<(Entity, &Chemist)>,
     bodies: Query<&crate::body::Body>,
@@ -1747,6 +1764,27 @@ fn handle_dispense(
     mut containers: Query<&mut Container>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
+    // Before this frame's dispenses, so "set 7u, dispense" sent together
+    // pours 7u. The panel only offers positive amounts up to 10000u (see
+    // `parse_amount`), but a request is trusted input from the network.
+    for request in set_amounts.read() {
+        if request.amount <= Units::ZERO
+            || authorized_machine_actor(
+                request.client_id,
+                machine_states.get(request.machine).ok(),
+                &[MachineKind::ChemMaster5000],
+                &chemists,
+                &bodies,
+                &bloodstreams,
+            )
+            .is_none()
+        {
+            continue;
+        }
+        if let Ok(mut amount) = machines.get_mut(request.machine) {
+            amount.0 = request.amount.min(Units::whole(10_000));
+        }
+    }
     for request in requests.read() {
         let Some(actor) = authorized_machine_actor(
             request.client_id,
@@ -2004,16 +2042,31 @@ fn handle_combine_hands(
             continue;
         }
 
+        // A sprayer is loaded from the liquid in the other hand. Either hand
+        // may be the sprayer, as with the syringe: only one way round means
+        // anything, so the sprayer is always the one poured into.
+        let liquid = |kind| {
+            matches!(
+                kind,
+                ContainerKind::Beaker
+                    | ContainerKind::LargeBeaker
+                    | ContainerKind::Bottle
+                    | ContainerKind::BulkContainer
+            )
+        };
+        let fill = (liquid(tool_kind) && other_kind.is_spray())
+            || (tool_kind.is_spray() && liquid(other_kind));
+        let (tool, other) = if fill && tool_kind.is_spray() {
+            (other, tool)
+        } else {
+            (tool, other)
+        };
+
         // Otherwise: two beakers, agitated in the hands. The active hand pours
         // into the other, so the hand you chose is the one left empty-ish and
         // the off hand ends up holding the batch.
-        if !matches!(
-            tool_kind,
-            ContainerKind::Beaker | ContainerKind::LargeBeaker
-        ) || !matches!(
-            other_kind,
-            ContainerKind::Beaker | ContainerKind::LargeBeaker
-        ) {
+        let beaker = |kind| matches!(kind, ContainerKind::Beaker | ContainerKind::LargeBeaker);
+        if !fill && !(beaker(tool_kind) && beaker(other_kind)) {
             continue;
         }
         let Ok(
@@ -2027,7 +2080,9 @@ fn handle_combine_hands(
         let activation = db
             .reactions
             .activate_agitation(&source_container.solution, &destination_container.solution);
-        let can_agitate = !activation.is_empty()
+        // A sprayer is only ever loaded, never a reaction vessel.
+        let can_agitate = !fill
+            && !activation.is_empty()
             && !source_reacting
             && !destination_reacting
             && !chem_sim::is_reacting(&source_container.solution, &db.reactions)
@@ -3302,6 +3357,7 @@ pub(crate) mod tests {
             .insert_resource(knowledge)
             .insert_resource(catalog)
             .add_message::<FromClient<DispenseRequested>>()
+            .add_message::<FromClient<SetDispenseAmount>>()
             .add_message::<EmitWorldSfx>()
             .add_message::<ReactionsFired>()
             .add_message::<FromClient<BufferTransferRequested>>()
@@ -4291,6 +4347,52 @@ pub(crate) mod tests {
             "reactions must run as part of dispensing, not only on demand"
         );
         assert_eq!(container.solution.len(), 1, "reagents should be consumed");
+    }
+
+    #[test]
+    fn a_chosen_amount_reaches_the_server_and_applies_to_the_same_frames_dispense() {
+        let mut app = test_app();
+        let chemmaster5000 = app.world_mut().spawn(DispenseAmount(Units::whole(10))).id();
+        let beaker = app
+            .world_mut()
+            .spawn((
+                Container::new(ContainerKind::LargeBeaker),
+                InSlot(chemmaster5000),
+            ))
+            .id();
+        let water = reagent(&app, "water");
+        let set = |amount| FromClient {
+            client_id: ClientId::Server,
+            message: SetDispenseAmount {
+                machine: chemmaster5000,
+                amount,
+            },
+        };
+        app.world_mut().write_message(set(Units::from_raw(725)));
+        app.world_mut().write_message(FromClient {
+            client_id: ClientId::Server,
+            message: DispenseRequested {
+                machine: chemmaster5000,
+                reagent: water,
+            },
+        });
+        app.update();
+        let poured = |app: &App| {
+            app.world()
+                .get::<Container>(beaker)
+                .unwrap()
+                .solution
+                .volume_of(water)
+        };
+        assert_eq!(poured(&app), Units::from_raw(725));
+
+        app.world_mut().write_message(set(Units::ZERO));
+        app.update();
+        assert_eq!(
+            app.world().get::<DispenseAmount>(chemmaster5000).unwrap().0,
+            Units::from_raw(725),
+            "a non-positive amount is refused"
+        );
     }
 
     #[test]
@@ -6795,6 +6897,34 @@ pub(crate) mod tests {
         combine(&mut app, client);
 
         assert_eq!(volume_of(&app, syringe, "water"), Units::whole(15));
+    }
+
+    #[test]
+    fn a_sprayer_loads_from_the_liquid_in_the_other_hand_either_way_round() {
+        for (active, gun_active) in [(Hand::Right, false), (Hand::Left, true)] {
+            let mut app = test_app();
+            let beaker = (ContainerKind::LargeBeaker, &[("water", 60)][..]);
+            let gun = (ContainerKind::WaterGun, &[][..]);
+            let (client, _, tool, other) = if gun_active {
+                both_hands(&mut app, active, gun, beaker)
+            } else {
+                both_hands(&mut app, active, beaker, gun)
+            };
+            let (gun, beaker) = if gun_active {
+                (tool, other)
+            } else {
+                (other, tool)
+            };
+
+            combine(&mut app, client);
+
+            assert_eq!(
+                volume_of(&app, gun, "water"),
+                Units::whole(45),
+                "fills to capacity"
+            );
+            assert_eq!(volume_of(&app, beaker, "water"), Units::whole(15));
+        }
     }
 
     #[test]

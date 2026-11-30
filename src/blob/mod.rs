@@ -1784,8 +1784,10 @@ fn report_sightings(
     solids: Query<(&Transform, &Solid)>,
     mut clock: Local<f32>,
     smoke: crate::air::SmokeSight,
+    mut sightings: crate::arc::discovery::Sightings,
 ) {
-    use crate::arc::discovery::{crew_sighting, report, where_seen, SIGHT_METRES};
+    use crate::arc::discovery::{crew_sighting, where_seen, SIGHT_METRES};
+    let blob = crate::arc::AntagId::Blob;
     *clock += time.delta_secs();
     if *clock < SIGHTING_SECONDS || blob_arc(&campaign).is_none_or(|arc| arc.outcome.is_some()) {
         return;
@@ -1823,8 +1825,10 @@ fn report_sightings(
         });
         for index in living {
             if let Some((witness, at)) = seen(index) {
-                radio.push(report(
+                radio.push(sightings.report(
+                    blob,
                     &witness,
+                    at,
                     format!(
                         "There's something growing {}. It's warm, it's moving, and it stinks. The only patch that looked sorry for itself was where somebody's mop bucket slopped on it.",
                         where_seen(areas.as_deref(), at)
@@ -1844,7 +1848,7 @@ fn report_sightings(
         };
         // A door being forced from the far side, seen from the department.
         if run.sites[parent].stage.conducts() && *door_warnings & (1 << index) == 0 {
-            if let Some((witness, _)) = seen(index) {
+            if let Some((witness, at)) = seen(index) {
                 // A department's own door, or a maintenance hatch off a hallway.
                 let door = match &site.infests {
                     Some(department) => format!("{department} door"),
@@ -1852,11 +1856,14 @@ fn report_sightings(
                     None => "door".to_string(),
                 };
                 radio.push(
-                    report(
-                        &witness,
-                        format!("Something is leaning on the {door} from the other side. It keeps jerking open on its own."),
-                    )
-                    .urgent(),
+                    sightings
+                        .report(
+                            blob,
+                            &witness,
+                            at,
+                            format!("Something is leaning on the {door} from the other side. It keeps jerking open on its own."),
+                        )
+                        .urgent(),
                 );
                 *door_warnings |= 1 << index;
             }
@@ -1869,8 +1876,11 @@ fn report_sightings(
         {
             if let Some((witness, at)) = seen(index) {
                 radio.push(
-                    report(
+                    sightings
+                        .report(
+                        blob,
                         &witness,
+                        at,
                         format!(
                             "It's in here now, {}, creeping across the floor. It's spreading faster than I can back away from it.",
                             where_seen(areas.as_deref(), at)

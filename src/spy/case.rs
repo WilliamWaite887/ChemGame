@@ -29,8 +29,8 @@ use super::{
     spy_active, CartridgeCustody, CrateState, OperativeCustody, Script, SpyDevice, SpyOperative,
     SpyPhase, SpyState, TamperState,
 };
-use crate::arc::discovery::{crew_sighting, report, where_seen, SIGHT_METRES};
-use crate::arc::Campaign;
+use crate::arc::discovery::{crew_sighting, where_seen, SIGHT_METRES};
+use crate::arc::{AntagId, Campaign};
 use crate::body::Body;
 use crate::crew::CrewMember;
 use crate::lab::MapReady;
@@ -177,6 +177,7 @@ pub(super) fn update_case(
     solids: Query<(&Transform, &Solid)>,
     mut clock: Local<f32>,
     smoke: crate::air::SmokeSight,
+    mut sightings: crate::arc::discovery::Sightings,
 ) {
     let (Some(script), Some(op)) = (script, state.0.as_mut()) else {
         return;
@@ -205,13 +206,17 @@ pub(super) fn update_case(
             });
             if let Some((witness, at)) = seen {
                 op.tamper_reported = true;
-                radio.push(report(
-                    &witness,
-                    script
-                        .lines
-                        .tamper_report
-                        .replace("{where}", &where_seen(areas.as_deref(), at)),
-                ));
+                radio.push(
+                    sightings.report(
+                        AntagId::Spy,
+                        &witness,
+                        at,
+                        script
+                            .lines
+                            .tamper_report
+                            .replace("{where}", &where_seen(areas.as_deref(), at)),
+                    ),
+                );
             }
         }
         // Caught at it: carrying the cassette. Plain enough that whoever sees
@@ -228,7 +233,7 @@ pub(super) fn update_case(
                     .cover(script)
                     .fill(&script.lines.witnessed_carrying)
                     .replace("{where}", &where_seen(areas.as_deref(), at));
-                radio.push(report(&witness, text).urgent());
+                radio.push(sightings.report(AntagId::Spy, &witness, at, text).urgent());
             }
         }
         // A loaded crate is noticed by Cargo's own people, who know what
@@ -241,14 +246,17 @@ pub(super) fn update_case(
             if let Some((witness, at)) = heard {
                 op.crate_noticed = true;
                 radio.push(
-                    report(
-                        &witness,
-                        script
-                            .lines
-                            .crate_notice
-                            .replace("{where}", &where_seen(areas.as_deref(), at)),
-                    )
-                    .urgent(),
+                    sightings
+                        .report(
+                            AntagId::Spy,
+                            &witness,
+                            at,
+                            script
+                                .lines
+                                .crate_notice
+                                .replace("{where}", &where_seen(areas.as_deref(), at)),
+                        )
+                        .urgent(),
                 );
             }
         }

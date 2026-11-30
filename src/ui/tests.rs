@@ -502,6 +502,7 @@ fn panel_click_app() -> App {
         .add_message::<PurifyRequested>()
         .add_message::<GrindRequested>()
         .add_message::<SetHeaterPower>()
+        .add_message::<crate::machines::SetDispenseAmount>()
         .add_message::<ToggleAcceptingOrders>()
         .add_message::<CallItAShift>()
         .add_message::<OpenUpAgain>()

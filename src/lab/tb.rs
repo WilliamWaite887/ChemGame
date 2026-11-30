@@ -431,6 +431,8 @@ fn collect_loaded_map(
         if let Ok(light) = point_lights.get(entity) {
             commands.entity(entity).insert(LabLight {
                 base_color: light.color,
+                base_intensity: light.intensity,
+                tint: None,
             });
         }
     }

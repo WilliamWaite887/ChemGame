@@ -9,7 +9,7 @@
 use bevy::prelude::*;
 
 use super::{CultProgress, Cultist, RitualAnchor, Script};
-use crate::arc::discovery::{crew_sighting, report, SIGHT_METRES};
+use crate::arc::discovery::{crew_sighting, SIGHT_METRES};
 use crate::body::Body;
 use crate::crew::CrewMember;
 use crate::lab::{MapReady, Solid};
@@ -59,6 +59,7 @@ pub(super) fn report_cult_sightings(
     solids: Query<(&Transform, &Solid)>,
     mut clock: Local<f32>,
     smoke: crate::air::SmokeSight,
+    mut sightings: crate::arc::discovery::Sightings,
 ) {
     *clock += time.delta_secs();
     if *clock < SIGHTING_SECONDS {
@@ -92,7 +93,17 @@ pub(super) fn report_cult_sightings(
             &solids,
             smoke.get(),
         ) {
-            radio.push(report(&witness, spoken(&anchor.clue)).negative());
+            let at = transform.translation;
+            radio.push(
+                sightings
+                    .report(
+                        crate::arc::AntagId::Cult,
+                        &witness,
+                        at,
+                        spoken(&anchor.clue),
+                    )
+                    .negative(),
+            );
             seen.push(anchor.index);
         }
     }
@@ -115,7 +126,13 @@ pub(super) fn report_cult_sightings(
             &solids,
             smoke.get(),
         ) {
-            radio.push(report(&witness, spoken(&script.0.stages[stage].guard.clue)).negative());
+            let clue = spoken(&script.0.stages[stage].guard.clue);
+            let at = transform.translation;
+            radio.push(
+                sightings
+                    .report(crate::arc::AntagId::Cult, &witness, at, clue)
+                    .negative(),
+            );
             seen.push(index);
         }
     }

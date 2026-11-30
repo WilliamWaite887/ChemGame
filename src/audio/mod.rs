@@ -101,6 +101,10 @@ pub struct SfxPlugin;
 
 impl Plugin for SfxPlugin {
     fn build(&self, app: &mut App) {
+        // Headless apps have no audio output to decode for.
+        if app.is_plugin_added::<bevy::audio::AudioPlugin>() {
+            bevy::audio::AddAudioSource::add_audio_source::<MuffledSfx>(app);
+        }
         app.add_message::<PlaySfx>()
             .add_message::<EmitWorldSfx>()
             .add_server_message::<WorldSfx>(Channel::Ordered)
@@ -265,6 +269,15 @@ pub enum Sfx {
     TissueHit,
     TissueBurst,
     ChangelingReveal,
+    /// The Changeling's feed: a body thrown against a wall.
+    WallThump,
+    /// Its victim tapping on a pipe, and the same once they are fading.
+    VictimKnock,
+    VictimKnockFaint,
+    /// The borrowed body shifting at its post. Only heard up close.
+    ChangelingSettle,
+    /// The Changeling working the Receiving hatch.
+    HatchBang,
     SpeakChitter,
     SpeakWarble,
     UiOpen,
@@ -299,6 +312,10 @@ impl Sfx {
             Sfx::AiHardwareStrain | Sfx::AiPowerDown => 0.4,
             Sfx::ElectricalArc | Sfx::VentBlast | Sfx::TissueBurst => 0.7,
             Sfx::TissueCrack | Sfx::TissueHit | Sfx::ChangelingReveal => 0.55,
+            Sfx::WallThump | Sfx::HatchBang => 0.85,
+            Sfx::VictimKnock => 0.5,
+            Sfx::VictimKnockFaint => 0.25,
+            Sfx::ChangelingSettle => 0.18,
             Sfx::SpeakChitter | Sfx::SpeakWarble => 0.2,
             Sfx::CultNotice | Sfx::CultAttackWindup => 0.55,
             Sfx::CultWardBreak => 0.65,
@@ -354,6 +371,15 @@ impl Sfx {
             Sfx::Announce => 0.6,
             _ => 1.0,
         }
+    }
+
+    /// Sounds from inside a wall or beyond one: heard muffled whenever a wall
+    /// stands between them and the listener.
+    fn through_walls(self) -> bool {
+        matches!(
+            self,
+            Sfx::WallThump | Sfx::VictimKnock | Sfx::VictimKnockFaint | Sfx::HatchBang
+        )
     }
 
     fn variants(self) -> u8 {
@@ -555,6 +581,11 @@ impl SfxAssets {
             | Sfx::TissueHit
             | Sfx::TissueBurst
             | Sfx::ChangelingReveal
+            | Sfx::WallThump
+            | Sfx::VictimKnock
+            | Sfx::VictimKnockFaint
+            | Sfx::ChangelingSettle
+            | Sfx::HatchBang
             | Sfx::SpeakChitter
             | Sfx::SpeakWarble
             | Sfx::UiOpen
@@ -735,6 +766,41 @@ fn fanout_world_sfx(
 /// Most fire crackle loops playing at once.
 const MAX_FIRE_LOOPS: usize = 3;
 
+/// A one-shot heard through a wall: the same clip, its highs cut and its level
+/// dropped, so a bang in the next room sounds like it is in the next room.
+/// ponytail: one wall or ten muffle the same; route through the portal graph
+/// (`voice::acoustics`) if distance through doors ever needs to matter.
+const MUFFLE_HZ: u32 = 700;
+const MUFFLE_GAIN: f32 = 0.6;
+
+#[derive(Asset, TypePath, Clone)]
+pub struct MuffledSfx(AudioSource);
+
+impl bevy::audio::Decodable for MuffledSfx {
+    type Decoder = rodio::source::BltFilter<rodio::Decoder<std::io::Cursor<AudioSource>>>;
+
+    fn decoder(&self) -> Self::Decoder {
+        use bevy::audio::Source;
+        bevy::audio::Decodable::decoder(&self.0).low_pass(MUFFLE_HZ)
+    }
+}
+
+/// The muffled copy of `clip`, made once it has loaded and kept after that.
+fn muffled_copy(
+    clip: &Handle<AudioSource>,
+    sources: Option<&Assets<AudioSource>>,
+    muffled: Option<&mut Assets<MuffledSfx>>,
+    made: &mut HashMap<AssetId<AudioSource>, Handle<MuffledSfx>>,
+) -> Option<Handle<MuffledSfx>> {
+    if let Some(copy) = made.get(&clip.id()) {
+        return Some(copy.clone());
+    }
+    let source = sources?.get(clip)?.clone();
+    let copy = muffled?.add(MuffledSfx(source));
+    made.insert(clip.id(), copy.clone());
+    Some(copy)
+}
+
 /// A world sound still playing, so new copies of it can be counted.
 #[derive(Component)]
 struct PlayingWorldSfx(Sfx);
@@ -749,6 +815,7 @@ const FOOTSTEP_EARSHOT: f32 = 12.0;
 /// The same sound never restarts sooner than this.
 const SAME_SFX_GAP: f32 = 0.06;
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn play_world_sfx(
     mut commands: Commands,
     assets: Res<SfxAssets>,
@@ -757,6 +824,12 @@ fn play_world_sfx(
     listeners: Query<&GlobalTransform, With<SpatialListener>>,
     playing: Query<&PlayingWorldSfx>,
     mut last_started: Local<HashMap<Sfx, f32>>,
+    walls: Query<(&Transform, &crate::lab::Solid), With<crate::lab::AcousticOccluder>>,
+    (sources, mut muffled, mut made): (
+        Option<Res<Assets<AudioSource>>>,
+        Option<ResMut<Assets<MuffledSfx>>>,
+        Local<HashMap<AssetId<AudioSource>, Handle<MuffledSfx>>>,
+    ),
 ) {
     let now = time.elapsed_secs();
     let ear = listeners.iter().next().map(GlobalTransform::translation);
@@ -792,15 +865,39 @@ fn play_world_sfx(
         }
         *count += 1;
         last_started.insert(request.sound, now);
-        commands.spawn((
-            AudioPlayer::new(assets.handle(request.sound, request.variant)),
+        let clip = assets.handle(request.sound, request.variant);
+        let behind_a_wall = request.sound.through_walls()
+            && ear.is_some_and(|ear| {
+                walls.iter().any(|(wall, solid)| {
+                    crate::interaction::authority_segment_blocked(
+                        ear,
+                        request.position,
+                        wall.translation,
+                        solid.half_extents,
+                    )
+                })
+            });
+        let muffled_clip = behind_a_wall
+            .then(|| muffled_copy(&clip, sources.as_deref(), muffled.as_deref_mut(), &mut made))
+            .flatten();
+        let volume = request.sound.volume()
+            * if muffled_clip.is_some() {
+                MUFFLE_GAIN
+            } else {
+                1.0
+            };
+        let mut sound = commands.spawn((
             PlaybackSettings::DESPAWN
-                .with_volume(Volume::Linear(request.sound.volume()))
+                .with_volume(Volume::Linear(volume))
                 .with_spatial(true),
             Transform::from_translation(request.position),
             PlayingWorldSfx(request.sound),
             crate::until_we_leave_the_lab(),
         ));
+        match muffled_clip {
+            Some(muffled_clip) => sound.insert(AudioPlayer::<MuffledSfx>(muffled_clip)),
+            None => sound.insert(AudioPlayer::new(clip)),
+        };
     }
 }
 
@@ -1955,6 +2052,79 @@ mod tests {
             .map(|at| at.translation.x)
             .collect();
         assert_eq!(playing, [1.0, 2.0]);
+    }
+
+    /// Falsified by a bang behind a wall that plays clear, a bang in the open
+    /// that plays muffled, or a muffled clip that decodes to nothing.
+    #[test]
+    fn a_bang_behind_a_wall_is_heard_muffled() {
+        use bevy::audio::Decodable;
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets/sounds/sound_items_weapons_genhit1.ogg"),
+        )
+        .unwrap();
+        let mut sources = Assets::<AudioSource>::default();
+        let clip = sources.add(AudioSource {
+            bytes: bytes.into(),
+        });
+        let mut assets = SfxAssets::default();
+        assets.selected.insert(Sfx::WallThump, clip.clone());
+        let mut app = App::new();
+        app.insert_resource(assets)
+            .insert_resource(sources)
+            .init_resource::<Assets<MuffledSfx>>()
+            .init_resource::<Time>()
+            .add_message::<WorldSfx>()
+            .add_systems(Update, play_world_sfx);
+        app.world_mut()
+            .spawn((SpatialListener::new(0.18), GlobalTransform::default()));
+        // A wall between the listener and x = 5, nothing toward x = -5.
+        app.world_mut().spawn((
+            Transform::from_xyz(2.5, 0.0, 0.0),
+            crate::lab::Solid {
+                half_extents: Vec3::new(0.1, 2.0, 2.0),
+            },
+            crate::lab::AcousticOccluder,
+        ));
+        let thump = |app: &mut App, x: f32| {
+            app.world_mut().write_message(WorldSfx {
+                sound: Sfx::WallThump,
+                variant: 0,
+                position: Vec3::X * x,
+            });
+            app.update();
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs(1));
+        };
+        thump(&mut app, 5.0);
+        thump(&mut app, -5.0);
+        let muffled: Vec<_> = app
+            .world_mut()
+            .query_filtered::<&Transform, With<AudioPlayer<MuffledSfx>>>()
+            .iter(app.world())
+            .map(|at| at.translation.x)
+            .collect();
+        let clear: Vec<_> = app
+            .world_mut()
+            .query_filtered::<&Transform, With<AudioPlayer<AudioSource>>>()
+            .iter(app.world())
+            .map(|at| at.translation.x)
+            .collect();
+        assert_eq!(muffled, [5.0]);
+        assert_eq!(clear, [-5.0]);
+        let copy = app
+            .world()
+            .resource::<Assets<MuffledSfx>>()
+            .iter()
+            .next()
+            .unwrap()
+            .1
+            .clone();
+        let mut samples = copy.decoder().peekable();
+        assert!(samples.peek().is_some());
+        assert!(samples.all(|sample| sample.is_finite()));
     }
 
     #[test]

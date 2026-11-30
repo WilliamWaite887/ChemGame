@@ -121,6 +121,7 @@ impl AirTuning {
             SmokeKind::Duct => smoke.duct_seconds,
             SmokeKind::Siege => smoke.siege_seconds,
             SmokeKind::Obscurant => smoke.obscurant_seconds,
+            SmokeKind::Haze { seconds, .. } => seconds,
         }
     }
 }
@@ -536,6 +537,7 @@ pub(crate) fn track_plumes(
         }
         let amount = match cloud.kind {
             SmokeKind::Obscurant => tuning.smoke.obscurant_units,
+            SmokeKind::Haze { units, .. } => units,
             _ => payload.0.total_volume().as_f32(),
         };
         let id = air.plume(

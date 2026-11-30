@@ -512,6 +512,9 @@ fn draw_keyboard(
             KeyboardRoot(false, false),
             crate::menu::NavigationScope(1000),
             GlobalZIndex(1000),
+            // A `Node` passes clicks by default: one between the keys pressed
+            // whatever panel button lay under it and dropped the edit.
+            bevy::ui::FocusPolicy::Block,
             Node {
                 position_type: PositionType::Absolute,
                 left: percent(5),
@@ -608,6 +611,7 @@ fn draw_numpad(commands: &mut Commands, caption: String, accent: Color, whole: b
             KeyboardRoot(true, whole),
             crate::menu::NavigationScope(1000),
             GlobalZIndex(1000),
+            bevy::ui::FocusPolicy::Block,
             Node {
                 position_type: PositionType::Absolute,
                 left: percent(50),

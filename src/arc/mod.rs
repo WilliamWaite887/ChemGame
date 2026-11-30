@@ -43,6 +43,8 @@ use crate::AppState;
 mod debug_log;
 pub mod director;
 pub mod discovery;
+mod tells;
+pub mod witness_visit;
 
 pub use debug_log::header as log_header;
 
@@ -58,6 +60,8 @@ impl Plugin for ArcPlugin {
     fn build(&self, app: &mut App) {
         debug_log::register(app);
         director::register(app);
+        tells::register(app);
+        witness_visit::register(app);
         app.add_plugins(threat::ScriptPlugin::<ArcScript>::new(
             "data/station.arc.ron",
             "arc.ron",
@@ -245,10 +249,14 @@ pub struct CampaignArc {
     /// because the wire format is positional.
     #[serde(default)]
     pub exposed: Vec<String>,
-    /// Who owns this arc's pressure and ending. Last field, because the wire
-    /// format is positional; old saves read as [`ArcLifecycle::Legacy`].
+    /// Who owns this arc's pressure and ending. Old saves read as
+    /// [`ArcLifecycle::Legacy`].
     #[serde(default)]
     pub lifecycle: ArcLifecycle,
+    /// Its first witness has been to the lab and left their sample
+    /// (`witness_visit`). Last field, because the wire format is positional.
+    #[serde(default)]
+    pub witness_came: bool,
 }
 
 /// Whether the shared spine or the antagonist's own module ends this arc.
@@ -358,6 +366,8 @@ struct ArcRecord {
     exposed: Vec<String>,
     #[serde(default)]
     lifecycle: ArcLifecycle,
+    #[serde(default)]
+    witness_came: bool,
 }
 
 impl ArcRecord {
@@ -376,6 +386,7 @@ impl ArcRecord {
                 thwarting_recorded: self.thwarting_recorded,
                 exposed: self.exposed,
                 lifecycle: self.lifecycle,
+                witness_came: self.witness_came,
             },
             self.history,
         )
@@ -513,6 +524,7 @@ impl<'de> Deserialize<'de> for CampaignRoster {
                     thwarting_recorded: compat.thwarting_recorded,
                     exposed: Vec::new(),
                     lifecycle: ArcLifecycle::Legacy,
+                    witness_came: false,
                 }],
                 max_active: 1,
                 cult_aftermath: compat.cult_aftermath,
@@ -574,6 +586,7 @@ impl CampaignArc {
             thwarting_recorded: false,
             exposed: Vec::new(),
             lifecycle,
+            witness_came: false,
         }
     }
 
@@ -2256,6 +2269,10 @@ mod tests {
         campaign.sole_mut().outcome = Some(ArcOutcome::StoppedDirectly);
         campaign.retire_resolved();
         campaign.begin(AntagId::Blob, 0, ArcLifecycle::Module);
+        campaign
+            .active_by_antag_mut(AntagId::Blob)
+            .unwrap()
+            .witness_came = true;
         let text = ron::to_string(&campaign).unwrap();
         assert_eq!(ron::from_str::<CampaignRoster>(&text).unwrap(), campaign);
         let bytes = postcard::to_allocvec(&campaign).unwrap();

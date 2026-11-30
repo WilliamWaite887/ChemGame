@@ -208,6 +208,20 @@ fn draw(
                     .with_children(|p| {
                         p.spawn(text(&request.explanation, 20.0, color));
                     });
+                if request.report {
+                    // A witness: nothing to accept. "Thanks" sends them off,
+                    // over the same message a refusal uses.
+                    panel
+                        .spawn(Node {
+                            column_gap: px(12),
+                            ..default()
+                        })
+                        .with_children(|row| {
+                            row.spawn(button("Thanks", Action::Reject(target, id)));
+                            row.spawn(button("Not now  (Esc)", Action::Close));
+                        });
+                    return;
+                }
                 panel.spawn(text("ORDER REQUEST", 12.0, muted));
                 panel.spawn(text(&request.requirements, 19.0, color));
                 panel.spawn(text(

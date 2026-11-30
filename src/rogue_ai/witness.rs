@@ -9,7 +9,7 @@ use rand::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::*;
-use crate::arc::discovery::{crew_sighting, report as witness_report, SIGHT_METRES};
+use crate::arc::discovery::{crew_sighting, SIGHT_METRES};
 use crate::body::Body;
 use crate::crew::CrewMember;
 use crate::lab::Solid;
@@ -33,6 +33,7 @@ pub(super) fn report(
     mut radio: ResMut<RadioLog>,
     mut clock: Local<f32>,
     smoke: crate::air::SmokeSight,
+    mut sightings: crate::arc::discovery::Sightings,
 ) {
     let Some(campaign) = campaign else { return };
     if !running(&campaign, &progress) || progress.isolated {
@@ -70,7 +71,7 @@ pub(super) fn report(
                     return;
                 };
                 let text = fill(line, &[("where", &console::fixture_room(&fixture.id))]);
-                radio.push(witness_report(&witness, text));
+                radio.push(sightings.report(AntagId::Ai, &witness, at, text));
                 progress.drift_reported = true;
                 return;
             }
@@ -87,7 +88,12 @@ pub(super) fn report(
                             crew_sighting(point, SIGHT_METRES, standing(), &solids, smoke.get())
                         });
                     if let Some(witness) = witness {
-                        radio.push(witness_report(&witness, lines.core.clone()).urgent());
+                        let core = lines.core.clone();
+                        radio.push(
+                            sightings
+                                .report(AntagId::Ai, &witness, at.translation, core)
+                                .urgent(),
+                        );
                         progress.reported.push(CORE.into());
                         progress.discovered = true;
                         return;
@@ -124,7 +130,8 @@ pub(super) fn report(
                     DeviceRole::Core => &lines.core,
                 };
                 let text = fill(line, &[("where", &console::fixture_room(&spot))]);
-                radio.push(witness_report(&witness, text));
+                let seen_at = attacks::emitter(at);
+                radio.push(sightings.report(AntagId::Ai, &witness, seen_at, text));
                 progress.reported.push(spot);
                 progress.discovered = true;
                 return;

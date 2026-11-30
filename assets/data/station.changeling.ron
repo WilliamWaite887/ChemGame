@@ -92,6 +92,9 @@
         escape_final: "The outer hatch {where} is nearly through its cycle. Whatever is at it is almost out.",
         // A crew member who sees the courier leave its post.
         departure_seen: "The courier who was waiting {where} just walked off in a hurry, toward Cargo.",
+        // Heard through the walls, never seen. `{where}` is where the sound came from.
+        heard_feed: "Something hit the wall {where}. Hard, three times. Then nothing.",
+        heard_knock: "There's a tapping in the pipes {where}. Slow. Like someone who can't stop.",
         contained: "The case latch drops. Whatever wore that courier won't be leaving.",
         escaped: "Receiving's hatch cycled shut behind something. It's gone, wearing someone else's face.",
         scrap: "A fold of pale, ridged skin, still warm. Where it touched the cold deck plating it has gone stiff and still.",

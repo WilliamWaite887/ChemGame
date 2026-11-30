@@ -5092,6 +5092,7 @@ mod tests {
             temperature: 293.0,
             case: None,
             revision: 0,
+            findings: None,
         };
         let hand_over = |app: &mut App| {
             app.world_mut().write_message(FromClient {

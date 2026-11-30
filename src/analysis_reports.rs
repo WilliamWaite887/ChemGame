@@ -35,7 +35,20 @@ pub struct AnalysisReport {
     /// Authority-issued trace revision, retained on reprints and across reloads.
     #[serde(default)]
     pub revision: u64,
+    /// What the analyzer made of a found sample ([`SampleFindings`]), beyond
+    /// its composition.
+    #[serde(default)]
+    pub findings: Option<String>,
 }
+
+/// On a sample someone found at an antagonist's work: what its analysis says
+/// about it. Read by [`scan`]; host only, never replicated, saved with the item.
+#[derive(Component, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SampleFindings {
+    pub antag: crate::arc::AntagId,
+    pub text: String,
+}
+
 impl AnalysisReport {
     pub fn measure(
         solution: &Solution,
@@ -62,6 +75,7 @@ impl AnalysisReport {
             temperature: solution.temperature.0,
             case,
             revision: 0,
+            findings: None,
         }
     }
     pub fn matches(&self, solution: &Solution, db: &ChemDb) -> bool {
@@ -106,7 +120,7 @@ impl AnalysisReport {
             .collect::<Vec<_>>()
             .join("\n");
         format!(
-            "STATION LABORATORY\nANALYSIS REPORT\n\nReport {:016X}\nSample {:016X}\nScan time {:.1}s{}\n\n{}\n\npH {:.2}   Temperature {:.1}K\n\nMeasured composition at time of scan.",
+            "STATION LABORATORY\nANALYSIS REPORT\n\nReport {:016X}\nSample {:016X}\nScan time {:.1}s{}\n\n{}\n\npH {:.2}   Temperature {:.1}K\n\nMeasured composition at time of scan.{}",
             self.id,
             self.sample,
             self.scanned_at,
@@ -114,7 +128,10 @@ impl AnalysisReport {
                 .map_or(String::new(), |id| format!("\nCase {id:016X}")),
             lines,
             self.ph,
-            self.temperature
+            self.temperature,
+            self.findings
+                .as_ref()
+                .map_or(String::new(), |findings| format!("\n\nFINDINGS\n{findings}")),
         )
     }
 }
@@ -168,7 +185,7 @@ impl Plugin for AnalysisReportPlugin {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn scan(
     mut commands: Commands,
     db: Res<ChemDb>,
@@ -183,6 +200,7 @@ pub(crate) fn scan(
         &Container,
         Option<&SampleId>,
         Option<&crate::security_case::CaseSample>,
+        Option<&SampleFindings>,
     )>,
     mut security: Option<ResMut<crate::security_case::SecurityCaseState>>,
 ) {
@@ -204,7 +222,7 @@ pub(crate) fn scan(
         let Some(item) = crate::machines::slotted_container(request.machine, &loaded) else {
             continue;
         };
-        let Ok((container, id, case)) = containers.get(item) else {
+        let Ok((container, id, case, findings)) = containers.get(item) else {
             continue;
         };
         let id = id.copied().unwrap_or_else(|| SampleId(rand::random()));
@@ -216,6 +234,7 @@ pub(crate) fn scan(
             time.elapsed_secs_f64(),
             case.map(|case| case.0),
         );
+        report.findings = findings.map(|findings| findings.text.clone());
         if let Some(trace) = security.as_mut().and_then(|s| {
             s.traces
                 .iter_mut()

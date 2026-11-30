@@ -23,7 +23,7 @@ use bevy::shader::ShaderRef;
 
 use super::{AirSim, AirTuning, SCRUBBER_PREFIX};
 use crate::chem_data::ChemDb;
-use crate::hazards::{SmokePayload, SmokeVisual};
+use crate::hazards::{SmokeCloud, SmokeKind, SmokePayload, SmokeVisual};
 use crate::lab::CrisisSpots;
 use crate::AppState;
 
@@ -230,7 +230,7 @@ fn draw_smoke(
     mut since: Local<f32>,
     sim: Res<AirSim>,
     db: Option<Res<ChemDb>>,
-    clouds: Query<(Entity, &SmokePayload)>,
+    clouds: Query<(Entity, &SmokeCloud, &SmokePayload)>,
     mut volumes: Query<(&mut SmokeVolume, &mut Transform, &mut Visibility)>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<SmokeMaterial>>,
@@ -246,10 +246,11 @@ fn draw_smoke(
     let cell_area = cell * cell;
     let plumes: Vec<_> = clouds
         .iter()
-        .filter_map(|(entity, payload)| {
+        .filter_map(|(entity, cloud, payload)| {
             let id = sim.plume_of(entity)?;
-            let colour = match &db {
-                Some(db) if !payload.0.is_empty() => payload.0.color(&db.reagents),
+            let colour = match (cloud.kind, &db) {
+                (SmokeKind::Haze { tint, .. }, _) => tint,
+                (_, Some(db)) if !payload.0.is_empty() => payload.0.color(&db.reagents),
                 _ => PLAIN_SMOKE,
             };
             Some((id, colour))

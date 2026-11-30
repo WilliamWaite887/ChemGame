@@ -3725,6 +3725,7 @@ struct PanelMessages<'w> {
     purify: MessageWriter<'w, PurifyRequested>,
     grind: MessageWriter<'w, GrindRequested>,
     set_power: MessageWriter<'w, SetHeaterPower>,
+    set_amount: MessageWriter<'w, crate::machines::SetDispenseAmount>,
     toggle_accepting: MessageWriter<'w, ToggleAcceptingOrders>,
     call_it: MessageWriter<'w, CallItAShift>,
     open_up: MessageWriter<'w, OpenUpAgain>,
@@ -3745,7 +3746,6 @@ fn handle_panel_clicks(
     buttons: Query<(Entity, &Interaction, &PanelAction, Option<&ButtonTone>), Changed<Interaction>>,
     mut modes: Query<(Entity, &mut InteractionMode), With<LocalPlayer>>,
     mut machine_views: ParamSet<(Query<&mut Machine>, Query<(Entity, &Machine)>)>,
-    mut amounts: Query<&mut DispenseAmount>,
     mut out: PanelMessages,
     thermostats: Query<&Thermostat>,
     // Read-only mirrors of `handle_eject`'s own occupancy check - client-side,
@@ -4000,9 +4000,10 @@ fn handle_panel_clicks(
         }
         match action {
             PanelAction::SetAmount(units) => {
-                if let Ok(mut amount) = amounts.get_mut(machine) {
-                    amount.0 = *units;
-                }
+                out.set_amount.write(crate::machines::SetDispenseAmount {
+                    machine,
+                    amount: *units,
+                });
             }
             PanelAction::Dispense(reagent) => {
                 out.dispense.write(DispenseRequested {
@@ -4102,7 +4103,13 @@ fn handle_panel_clicks(
                 packaging.editing = true;
             }
             PanelAction::FocusAmount => {
-                amount_draft.cursor = amount_draft.text.len();
+                // Opens empty, not on the last thing typed: keys appended to
+                // it, and once it held two decimals or eight characters every
+                // key was refused and the field looked stuck.
+                if !amount_draft.editing {
+                    amount_draft.text.clear();
+                    amount_draft.cursor = 0;
+                }
                 amount_draft.editing = true;
             }
             PanelAction::PackageFull => {

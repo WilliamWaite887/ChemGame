@@ -411,6 +411,7 @@ pub(super) fn report(
     solids: Query<(&Transform, &Solid)>,
     mut radio: ResMut<RadioLog>,
     mut clock: Local<f32>,
+    mut sightings: crate::arc::discovery::Sightings,
 ) {
     *clock -= time.delta_secs();
     if *clock > 0.0 {
@@ -430,7 +431,7 @@ pub(super) fn report(
             &script.witness.duct_smoke,
             &[("where", &console::fixture_room(&smoke.vent))],
         );
-        radio.push(witness_report(&witness, text));
+        radio.push(sightings.report(AntagId::Ai, &witness, at.translation, text));
         commands.entity(cloud).remove::<VentSmoke>();
     }
 }

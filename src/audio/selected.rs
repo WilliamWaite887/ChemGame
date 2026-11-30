@@ -105,6 +105,22 @@ pub(super) const ONE_SHOTS: &[(Sfx, &str)] = &[
     (Sfx::TerminalConfirm, "sounds/terminal_prompt_confirm.ogg"),
     (Sfx::TerminalDeny, "sounds/terminal_prompt_deny.ogg"),
     (Sfx::TerminalSuccess, "sounds/terminal_success.ogg"),
+    // ponytail: Changeling placeholders, reusing files already credited above
+    // until real thumps, knocks and bangs are sourced. Swapping one is a path.
+    (Sfx::WallThump, "sounds/sound_items_weapons_genhit1.ogg"),
+    (
+        Sfx::VictimKnock,
+        "sounds/sound_effects_footstep_plating1.ogg",
+    ),
+    (
+        Sfx::VictimKnockFaint,
+        "sounds/sound_effects_footstep_plating1.ogg",
+    ),
+    (
+        Sfx::ChangelingSettle,
+        "sounds/sound_effects_wounds_crack1.ogg",
+    ),
+    (Sfx::HatchBang, "sounds/sound_items_weapons_genhit1.ogg"),
 ];
 
 #[cfg(test)]

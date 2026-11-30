@@ -106,6 +106,7 @@ pub struct Intake<'w, 's> {
     campaign: Option<Res<'w, Campaign>>,
     pending: Query<'w, 's, &'static CrewMember, With<PendingOrder>>,
     accepted: Query<'w, 's, (), With<AcceptedOrder>>,
+    witnesses: Query<'w, 's, (), With<crate::arc::witness_visit::WitnessVisit>>,
     people: Query<
         'w,
         's,
@@ -218,7 +219,9 @@ impl Intake<'_, '_> {
         } else {
             OPEN_LIMIT
         };
-        if unheard >= WAITING_LIMIT
+        // A witness asks for nothing, so takes a place at the window but not
+        // a job: it counts against the room, never against the order cap.
+        if unheard + self.witnesses.iter().count() >= WAITING_LIMIT
             || unheard + self.accepted.iter().count() >= open_limit
             || state.due.front().is_some_and(|(s, _)| *s != source)
         {
@@ -336,6 +339,9 @@ pub struct OrderConversationOpened {
     pub explanation: String,
     pub requirements: String,
     pub patience: f32,
+    /// A witness telling the lab what they saw, not a request: nothing to
+    /// accept, only to hear (`arc::witness_visit`).
+    pub report: bool,
 }
 
 #[derive(Component, Default)]
@@ -726,6 +732,7 @@ pub(crate) fn open_conversations(
                 explanation,
                 requirements: requirements(&pending.order, &db),
                 patience: pending.order.patience,
+                report: false,
             },
         });
     }

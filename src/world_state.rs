@@ -514,6 +514,9 @@ enum ItemSave {
         /// A printed report clipped to this container.
         #[serde(default)]
         clipped: Option<crate::analysis_reports::AnalysisReport>,
+        /// What analysing a found sample will say about it.
+        #[serde(default)]
+        findings: Option<crate::analysis_reports::SampleFindings>,
     },
     Container(ContainerSave),
     EvidenceContainer {
@@ -1221,9 +1224,13 @@ fn spawn_item(
         case_sample,
         custody,
         clipped,
+        findings,
     } = saved
     {
         let entity = spawn_item(commands, *item, transform, db);
+        if let Some(findings) = findings {
+            commands.entity(entity).insert(findings);
+        }
         if let Some(report) = clipped {
             commands
                 .entity(entity)
@@ -1421,6 +1428,7 @@ struct SnapshotSource<'w, 's> {
     case_samples: Query<'w, 's, &'static crate::security_case::CaseSample>,
     custody: Query<'w, 's, &'static crate::security_case::CaseCustody>,
     clipped: Query<'w, 's, &'static crate::analysis_reports::ClippedReport>,
+    findings: Query<'w, 's, &'static crate::analysis_reports::SampleFindings>,
     report_outputs: Query<'w, 's, &'static crate::analysis_reports::ReportOutput>,
     security: Option<Res<'w, crate::security_case::SecurityCaseState>>,
     machines: Query<
@@ -1672,11 +1680,13 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
         let case_sample = source.case_samples.get(_entity).ok().map(|s| s.0);
         let custody = source.custody.get(_entity).ok().map(|s| s.0);
         let clipped = source.clipped.get(_entity).ok().map(|c| c.0.clone());
+        let findings = source.findings.get(_entity).ok().cloned();
         let item = if label.is_some()
             || sample.is_some()
             || case_sample.is_some()
             || custody.is_some()
             || clipped.is_some()
+            || findings.is_some()
         {
             ItemSave::Annotated {
                 item: Box::new(item),
@@ -1685,6 +1695,7 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
                 case_sample,
                 custody,
                 clipped,
+                findings,
             }
         } else {
             item
@@ -2345,6 +2356,62 @@ mod tests {
         );
     }
 
+    /// Falsified by a witness's sample that reloads as plain chemistry, or
+    /// falls out of the mailbox it was posted in.
+    #[test]
+    fn a_found_sample_keeps_its_findings_in_the_mailbox_across_a_reload() {
+        let findings = crate::analysis_reports::SampleFindings {
+            antag: crate::arc::AntagId::Blob,
+            text: "Still warm.".into(),
+        };
+        let mailbox = |world: &mut World| {
+            world
+                .spawn((
+                    Machine::new(MachineKind::Mailbox),
+                    Transform::from_xyz(3.0, 1.0, 4.0),
+                    crate::lab::MachineSpotId("mailbox.lab".into()),
+                ))
+                .id()
+        };
+        let mut source = World::new();
+        source.insert_resource(db());
+        source.init_resource::<PendingWorldState>();
+        source.init_resource::<CachedWorldState>();
+        let posted_to = mailbox(&mut source);
+        let mut sample = Container::new(ContainerKind::Bottle);
+        let _ = sample.solution.add(
+            source.resource::<ChemDb>().reagent("slime_jelly"),
+            Units::whole(6),
+        );
+        source.spawn((
+            sample,
+            Label("Found in Medical".into()),
+            findings.clone(),
+            Stored(posted_to),
+            Transform::default(),
+        ));
+        source.run_system_once(capture_world_cache).unwrap();
+        let save = source.resource::<CachedWorldState>().0.clone().unwrap();
+        let decoded: WorldSave = ron::from_str(&ron::ser::to_string(&save).unwrap()).unwrap();
+
+        let mut restored = World::new();
+        restored.insert_resource(db());
+        restored.insert_resource(PendingWorldState {
+            placed: decoded.placed,
+            machines: decoded.machines,
+            ..default()
+        });
+        let reloaded_box = mailbox(&mut restored);
+        restored.run_system_once(restore_physical_world).unwrap();
+        restored.run_system_once(restore_placed_items).unwrap();
+        let (kept, stored) = restored
+            .query::<(&crate::analysis_reports::SampleFindings, &Stored)>()
+            .single(&restored)
+            .unwrap();
+        assert_eq!(kept, &findings);
+        assert_eq!(stored.0, reloaded_box);
+    }
+
     #[test]
     fn relocated_medical_storage_keeps_bottles_and_machine_state_in_legacy_and_named_saves() {
         for legacy in [false, true] {
@@ -2540,6 +2607,7 @@ mod tests {
                             case_sample: None,
                             custody: None,
                             clipped: None,
+                            findings: None,
                         },
                     })
                     .collect(),
@@ -2749,6 +2817,7 @@ mod tests {
                         case_sample: None,
                         custody: None,
                         clipped: None,
+                        findings: None,
                     },
                 },
                 PlacedItemSave {
@@ -2763,6 +2832,7 @@ mod tests {
                         case_sample: Some(42),
                         custody: Some(42),
                         clipped: None,
+                        findings: None,
                     },
                 },
             ],
@@ -2824,6 +2894,7 @@ mod tests {
                 case_sample: Some(42),
                 custody: Some(42),
                 clipped: None,
+                findings: None,
                 ..
             }
         )));
@@ -3438,6 +3509,7 @@ mod tests {
                 case_sample: None,
                 custody: None,
                 clipped: None,
+                findings: None,
                 ..
             }
         ));

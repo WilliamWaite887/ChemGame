@@ -580,7 +580,8 @@ fn pulse_alert_lighting(
     let alarm = Color::srgb(0.85, 0.08, 0.08);
 
     for (light, mut point) in &mut lights {
-        let target = lerp_color(light.base_color, alarm, target_alert);
+        let base = light.tint.unwrap_or(light.base_color);
+        let target = lerp_color(base, alarm, target_alert);
         if colors_match(point.color, target) {
             if point.color != target {
                 point.color = target;

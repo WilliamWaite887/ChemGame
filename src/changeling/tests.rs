@@ -421,6 +421,43 @@ fn a_treated_victim_names_the_courier() {
     assert!(app.world().get_entity(bell).is_ok());
 }
 
+/// Falsified by a feed nobody can hear, a listener who hears it and says
+/// nothing (or says so twice), or a victim who never knocks.
+#[test]
+fn the_feed_and_then_the_knocking_are_heard_through_the_walls() {
+    let mut app = app();
+    resident(&mut app, "Loader Bell", "Cargo", AT_WORK);
+    // Behind the wall from where it leaves them, inside earshot.
+    resident(
+        &mut app,
+        "Officer Reyes",
+        "Security",
+        VICTIM + Vec3::new(6.0, 0.0, 0.0),
+    );
+    let mut heard = Vec::new();
+    for _ in 0..40 {
+        step(&mut app, 0.25);
+        heard.extend(
+            app.world_mut()
+                .resource_mut::<Messages<EmitWorldSfx>>()
+                .drain()
+                .map(|sound| sound.sound),
+        );
+    }
+    let thumps = heard
+        .iter()
+        .filter(|sound| **sound == Sfx::WallThump)
+        .count();
+    assert_eq!(thumps, usize::from(FEED_THUMPS), "the struggle, once");
+    assert!(heard.contains(&Sfx::VictimKnock), "then the knocking");
+    let reports = radio_lines(&app)
+        .iter()
+        .filter(|line| line.contains("hit the wall"))
+        .count();
+    assert_eq!(reports, 1, "whoever heard it says so, once");
+    assert!(op(&app).heard_reported);
+}
+
 #[test]
 fn their_department_notices_they_are_missing_until_someone_finds_them() {
     let mut app = app();

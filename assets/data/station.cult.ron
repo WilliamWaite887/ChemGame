@@ -21,7 +21,7 @@
                 (
                     name: "Wet chalk sigil",
                     visual: WetChalkSigil,
-                    clue: "MAINT: A dark chalk mark has appeared at the primary maintenance junction. Its caustic-looking film resists ordinary rinsing.",
+                    clue: "QUIET ROOM: A dark chalk mark has appeared in the Quiet Room. Its caustic-looking film resists ordinary rinsing.",
                     spot: "cult.wet_chalk_sigil",
                     treatment: "space_cleaner",
                     amount: 10,

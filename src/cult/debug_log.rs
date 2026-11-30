@@ -30,20 +30,21 @@ const SNAPSHOT_SECONDS: f32 = 20.0;
 const RATE_WINDOW_SECONDS: f32 = 300.0;
 
 pub(super) fn register(app: &mut App) {
-    app.add_systems(
-        OnEnter(crate::AppState::Playing),
-        open_log.run_if(crate::net::is_authority),
-    )
-    .add_systems(
-        Update,
-        log_cult
-            // After the cult chain and its aftermath, so a line never lands a
-            // frame before the thing it describes.
-            .after(super::aftermath::AftermathUpdate)
-            .run_if(crate::net::is_authority)
-            .run_if(in_state(crate::AppState::Playing))
-            .run_if(crate::session::career_session),
-    );
+    app.add_message::<crate::arc::discovery::ArcLogLine>()
+        .add_systems(
+            OnEnter(crate::AppState::Playing),
+            open_log.run_if(crate::net::is_authority),
+        )
+        .add_systems(
+            Update,
+            log_cult
+                // After the cult chain and its aftermath, so a line never lands a
+                // frame before the thing it describes.
+                .after(super::aftermath::AftermathUpdate)
+                .run_if(crate::net::is_authority)
+                .run_if(in_state(crate::AppState::Playing))
+                .run_if(crate::session::career_session),
+        );
 }
 
 fn log_path() -> Option<PathBuf> {
@@ -177,10 +178,15 @@ fn log_cult(
     showdown: Option<Res<crate::showdown::Showdown>>,
     shift: Option<Res<crate::orders::Shift>>,
     stability: Option<Res<crate::instability::Instability>>,
+    mut notes: MessageReader<crate::arc::discovery::ArcLogLine>,
 ) {
     let (Some(mut log), Some(roster)) = (log, campaign) else {
         return;
     };
+    // Sightings and witness visits (`arc::witness_visit`).
+    for note in notes.read().filter(|note| note.antag == AntagId::Cult) {
+        log.write(&note.line);
+    }
     // The Cult's arc; failing that the newest, so the log can say what this
     // save drew instead.
     let Some(campaign) = roster

@@ -689,6 +689,7 @@ impl Plugin for LabPlugin {
         app.add_plugins(tb::LabTrenchBroomPlugin);
 
         app.add_plugins(ceiling::CeilingPlugin);
+        app.add_systems(Startup, size_light_clusters);
         hatch::register(app);
         #[cfg(feature = "trenchbroom")]
         app.add_plugins(installations::InstallationsPlugin);
@@ -1507,10 +1508,26 @@ fn spawn_shell(
                     ..default()
                 },
                 Transform::from_translation(spot),
-                LabLight { base_color },
+                LabLight {
+                    base_color,
+                    base_intensity: 260_000.0,
+                    tint: None,
+                },
                 crate::until_we_leave_the_lab(),
             ));
         }
+    }
+}
+
+/// The station has enough lights in view that Bevy's GPU light clustering
+/// outgrew its first Z-slice list a few minutes into two playtests in a row,
+/// resized mid-frame and lit a few frames wrong. Start it at the size it grew
+/// to, so it never has to.
+const LIGHT_CLUSTER_Z_SLICES: usize = 2048;
+
+fn size_light_clusters(settings: Option<ResMut<bevy::light::cluster::GlobalClusterSettings>>) {
+    if let Some(gpu) = settings.and_then(|settings| settings.into_inner().gpu_clustering.as_mut()) {
+        gpu.initial_z_slice_list_capacity = gpu.initial_z_slice_list_capacity.max(LIGHT_CLUSTER_Z_SLICES);
     }
 }
 
@@ -1521,6 +1538,11 @@ fn spawn_shell(
 #[derive(Component)]
 pub struct LabLight {
     pub base_color: Color,
+    /// Its own brightness, which `arc::tells` dims and flickers around.
+    pub base_intensity: f32,
+    /// A colour an antagonist has cast over its room (`arc::tells`). Red
+    /// alert pulls from this instead of `base_color` while it is set.
+    pub tint: Option<Color>,
 }
 
 /// Ceiling light positions for a room: one every few metres along its long

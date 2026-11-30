@@ -16,13 +16,15 @@ use super::{AntagId, Campaign};
 const SNAPSHOT_SECONDS: f32 = 20.0;
 
 pub(super) fn register(app: &mut App) {
-    app.init_resource::<AntagLog>().add_systems(
-        PostUpdate,
-        log_antag
-            .run_if(crate::net::is_authority)
-            .run_if(in_state(crate::AppState::Playing))
-            .run_if(crate::session::career_session),
-    );
+    app.init_resource::<AntagLog>()
+        .add_message::<super::discovery::ArcLogLine>()
+        .add_systems(
+            PostUpdate,
+            log_antag
+                .run_if(crate::net::is_authority)
+                .run_if(in_state(crate::AppState::Playing))
+                .run_if(crate::session::career_session),
+        );
 }
 
 /// Identifies this process's logs, so `tools/collect-antagonist-playtest.ps1`
@@ -308,15 +310,21 @@ fn log_antag(
     blob: Option<Res<crate::blob::BlobProgress>>,
     ai: Option<Res<crate::rogue_ai::AiProgress>>,
     changeling: Option<Res<crate::changeling::ChangelingState>>,
+    mut notes: MessageReader<super::discovery::ArcLogLine>,
 ) {
     let Some(roster) = campaign else { return };
     let now = time.elapsed_secs();
     let started = *log.started.get_or_insert_with(Instant::now);
+    let notes: Vec<_> = notes.read().collect();
     for campaign in roster.arcs().filter(|arc| filename(arc.antag).is_some()) {
         let one = log
             .logs
             .entry(campaign.antag)
             .or_insert_with(|| OneLog::open(campaign.antag, now, started, slot.as_deref()));
+        // Sightings and witness visits, before this frame's state lines.
+        for note in notes.iter().filter(|note| note.antag == campaign.antag) {
+            one.write(&note.line);
+        }
         log_arc(
             one,
             campaign,

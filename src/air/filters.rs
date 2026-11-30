@@ -288,6 +288,10 @@ fn load_filters(
             let Some(scrubber) = sim.vent_id(index).map(str::to_string) else {
                 continue;
             };
+            if let SmokeKind::Haze { .. } = cloud.kind {
+                loads.add(&scrubber, Residue::Organic, units);
+                continue;
+            }
             if cloud.kind == SmokeKind::Obscurant || total <= 0.0 {
                 loads.add(&scrubber, Residue::Grime, units);
                 continue;

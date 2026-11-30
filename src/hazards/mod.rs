@@ -372,6 +372,13 @@ pub enum SmokeKind {
     Siege,
     /// Smoke with no chemistry in it: something to hide behind.
     Obscurant,
+    /// A faint haze with no chemistry in it (`arc::tells`): seen in its own
+    /// `tint`, never breathed, and it clogs a scrubber with growth.
+    Haze {
+        units: f32,
+        seconds: f32,
+        tint: [f32; 3],
+    },
 }
 
 /// Smoke nobody let out: an equipment fault. It hurts like any other, but
@@ -398,7 +405,7 @@ pub(crate) fn spawn_smoke(
     owner: Option<Entity>,
     origin: Vec3,
 ) -> Option<Entity> {
-    if payload.is_empty() && kind != SmokeKind::Obscurant {
+    if payload.is_empty() && !matches!(kind, SmokeKind::Obscurant | SmokeKind::Haze { .. }) {
         return None;
     }
     Some(

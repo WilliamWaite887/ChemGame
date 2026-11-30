@@ -45,6 +45,7 @@ pub(crate) mod public;
 pub(crate) mod remedies;
 pub(crate) mod reports;
 mod scripted_residents;
+pub(crate) use scripted_residents::scripted_resident;
 mod security;
 pub(crate) mod security_asks;
 mod service;

@@ -541,6 +541,7 @@ mod tests {
             temperature: 420.0,
             case: None,
             revision: 0,
+            findings: None,
         };
         let label = Label("Definitely drinking water".into());
         assert_eq!(

@@ -3120,6 +3120,15 @@ pub(crate) fn run_errands(
     mut motion: Option<ResMut<crate::npc_motion::NpcMotion>>,
 ) {
     let dt = time.delta_secs();
+    // Where everyone on an errand stands, for a walker whose goal is one of
+    // them. `goals` cannot see them (it must not alias `runners`), and utility
+    // crew move by errand: without this, walking to a witness who was walking
+    // anywhere failed on the spot, and four officers retried an interview of a
+    // wandering convert about 550 times in one playtest (2026-11-29).
+    let walking: std::collections::HashMap<Entity, Vec3> = runners
+        .iter()
+        .map(|(entity, transform, ..)| (entity, transform.translation))
+        .collect();
 
     for (entity, mut transform, mut errand, body, blood, utility_agent, owner, locomotion) in
         &mut runners
@@ -3145,7 +3154,11 @@ pub(crate) fn run_errands(
         // Where the goal is *now*, not where it was when the errand was set.
         let at = match errand.goal {
             ErrandGoal::Point(at) => Some(at),
-            ErrandGoal::Target(target) => goals.get(target).ok().map(|at| at.translation),
+            ErrandGoal::Target(target) => goals
+                .get(target)
+                .ok()
+                .map(|at| at.translation)
+                .or_else(|| walking.get(&target).copied()),
         };
 
         errand.expires_in -= dt;
@@ -6351,6 +6364,32 @@ mod tests {
             "ended {:.2}m from the target it was chasing",
             at.distance(moved),
         );
+    }
+
+    /// Falsified by a walk to someone that fails the moment they are on an
+    /// errand of their own: an investigator walking to a witness who is
+    /// walking somewhere else.
+    #[test]
+    fn an_errand_reaches_someone_who_is_on_an_errand_of_their_own() {
+        let mut app = errand_app();
+        let start = in_reaction_bay();
+        let investigator = errand_runner(&mut app, start);
+        let witness = errand_runner(&mut app, start + Vec3::new(3.0, 0.0, 0.0));
+        send(
+            &mut app,
+            witness,
+            ErrandGoal::Point(start + Vec3::new(3.0, 0.0, 2.0)),
+        );
+        send(&mut app, investigator, ErrandGoal::Target(witness));
+
+        walk_errand(&mut app, investigator, 400);
+
+        let ended: Vec<_> = errands(&app)
+            .iter()
+            .filter(|ended| ended.walker == investigator)
+            .map(|ended| ended.outcome)
+            .collect();
+        assert_eq!(ended, [ErrandOutcome::Arrived]);
     }
 
     #[test]
