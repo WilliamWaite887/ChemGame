@@ -486,8 +486,8 @@ pub(crate) enum PanelAction {
     /// Start typing how many empties the open restock menu orders.
     FocusRestockCount,
     FinishPackage,
-    /// Each package takes as much as it holds again, not a typed amount.
-    PackageFull,
+    /// How much each package takes: one of the metered steps.
+    PackageAmount(Units),
     /// Pour the packager's beaker into its vessel (`true`), or back.
     PackagerPour(bool),
     /// Fill, draw from or drain one stock tank at the open ChemMaster.
@@ -4112,9 +4112,8 @@ fn handle_panel_clicks(
                 }
                 amount_draft.editing = true;
             }
-            PanelAction::PackageFull => {
-                packaging.amount = None;
-                amount_draft.editing = false;
+            PanelAction::PackageAmount(units) => {
+                packaging.amount = *units;
             }
             PanelAction::FinishPackage => {
                 packaging.nonce += 1;
@@ -4122,7 +4121,7 @@ fn handle_panel_clicks(
                     machine,
                     kind: packaging.kind,
                     label: (!packaging.text.trim().is_empty()).then(|| packaging.text.clone()),
-                    amount: packaging.amount,
+                    amount: Some(packaging.amount),
                     nonce: packaging.nonce,
                 });
                 packaging.editing = false;

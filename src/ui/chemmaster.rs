@@ -109,12 +109,7 @@ fn stock_vial(parent: &mut ChildSpawnerCommands, color: Color, scale: f32) {
 
 /// Every dispensable reagent, grouped by [`ChemFamily`] in display order and
 /// alphabetised within each group, under a band in the family's colour.
-fn stock_grid(
-    panel: &mut ChildSpawnerCommands,
-    db: &ChemDb,
-    amount: Units,
-    purity: f32,
-) {
+fn stock_grid(panel: &mut ChildSpawnerCommands, db: &ChemDb, amount: Units, purity: f32) {
     for family in ChemFamily::ALL {
         let mut reagents: Vec<&chem_sim::Reagent> = db
             .reagents
@@ -350,29 +345,12 @@ pub(super) fn chemmaster5000_body(
                         "METERED TRANSFER",
                         "Choose the exact volume used by every stock control.",
                         |section| {
-                            const STEPS: [i32; 5] = [1, 5, 10, 25, 50];
                             section.spawn(wrap_row()).with_children(|row| {
-                                for step in STEPS {
-                                    let units = Units::whole(step);
-                                    let mut entity = row.spawn(styled_button(
-                                        format!("{step}u"),
-                                        PanelAction::SetAmount(units),
-                                        ButtonTone::Choice,
-                                    ));
-                                    if units == selected {
-                                        entity.insert(Selected);
-                                    }
-                                }
-                                let custom = !STEPS.iter().any(|s| Units::whole(*s) == selected);
-                                packager::amount_field(
+                                packager::amount_steps(
                                     row,
                                     draft,
-                                    if custom {
-                                        selected.to_string()
-                                    } else {
-                                        "Custom".into()
-                                    },
-                                    custom,
+                                    selected,
+                                    PanelAction::SetAmount,
                                 );
                             });
                         },

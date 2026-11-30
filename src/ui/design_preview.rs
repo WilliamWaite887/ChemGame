@@ -479,11 +479,14 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                 }
             }
         }
-        "packager" | "packager-empty" => {
-            let mut buffer = crate::machines::Buffer(chem_sim::Solution::new(Units::whole(200)));
-            if case == "packager" {
-                let reagent = world.resource::<ChemDb>().reagent("kelotane");
-                let _ = buffer.0.add(reagent, Units::whole(80));
+        "packager" | "packager-empty" | "packager-water-gun" => {
+            let mut buffer = crate::machines::Buffer(chem_sim::Solution::new(
+                ContainerKind::LargeBeaker.capacity(),
+            ));
+            if case != "packager-empty" {
+                let db = world.resource::<ChemDb>();
+                let _ = buffer.0.add(db.reagent("kelotane"), Units::whole(62));
+                let _ = buffer.0.add(db.reagent("water"), Units::whole(18));
             }
             let machine = world
                 .spawn((
@@ -496,10 +499,35 @@ pub(super) fn prepare(app: &mut App, case: &str) {
             world
                 .entity_mut(player)
                 .insert(InteractionMode::UsingMachine(machine));
-            *world.resource_mut::<packager::PackagingDraft>() = packager::PackagingDraft {
+            let mut draft = packager::PackagingDraft {
                 machine: Some(machine),
                 ..default()
             };
+            if case == "packager" {
+                let mut beaker = Container::new(ContainerKind::LargeBeaker);
+                let _ = beaker.solution.add(
+                    world.resource::<ChemDb>().reagent("kelotane"),
+                    Units::whole(40),
+                );
+                world.spawn((Fixture, beaker, InSlot(machine)));
+            }
+            if case == "packager-water-gun" {
+                let mut gun = Container::new(ContainerKind::WaterGun);
+                let _ = gun.solution.add(
+                    world.resource::<ChemDb>().reagent("water"),
+                    Units::whole(12),
+                );
+                world.spawn((Fixture, gun, InSlot(machine)));
+                // A charge with no explosive, and a restock bar open.
+                draft.kind = ContainerKind::ChemicalCharge5;
+                draft.restock = Some(packager::RestockDraft {
+                    form: ContainerKind::SprayBottle,
+                    text: "12".into(),
+                    cursor: 2,
+                    editing: false,
+                });
+            }
+            *world.resource_mut::<packager::PackagingDraft>() = draft;
             carried(world, player);
         }
         "grinder" => {
@@ -1674,6 +1702,7 @@ fn render_ui_design_previews() {
         "mailbox-empty",
         "packager",
         "packager-empty",
+        "packager-water-gun",
         "grinder",
         "order-hud",
         "order-hud-busy",

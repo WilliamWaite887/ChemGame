@@ -97,7 +97,7 @@ impl ItemArtAssets {
         Self { fixed, produce }
     }
 
-    fn image(&self, art: ItemArt) -> Handle<Image> {
+    pub(super) fn image(&self, art: ItemArt) -> Handle<Image> {
         match art {
             ItemArt::Produce(id) => self
                 .produce
