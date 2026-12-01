@@ -38,8 +38,8 @@ enum Stock {
     Out,
     Low,
     Stocked,
-    /// The store is offline until Chemistry can make what it takes: nothing
-    /// is drawn from it, though a useful bottle still goes in.
+    /// The store has not opened yet (`supply::mark_offline_reserves`):
+    /// nothing is drawn from it, though a useful bottle still goes in.
     Unneeded,
     /// The department stocks nothing from Chemistry.
     Untaken,
@@ -605,9 +605,8 @@ mod tests {
         assert_eq!(Stock::Untaken.lamp().0, LinearRgba::BLACK);
     }
 
-    /// A store that is offline until the lab can make what it takes says
-    /// so, rather than that it takes nothing: its box still accepts a
-    /// useful bottle.
+    /// A store that has not opened yet says so, rather than that it takes
+    /// nothing: its box still accepts a useful bottle.
     #[test]
     fn an_offline_store_reads_not_needed_yet_and_a_stockless_one_takes_none() {
         let offline = PublicDepartmentStatus {

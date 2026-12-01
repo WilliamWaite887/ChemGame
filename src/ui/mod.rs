@@ -551,6 +551,9 @@ pub(crate) enum PanelAction {
     /// The rail's way into the full manual. The same toggle as the book key,
     /// so the machine claim survives and closing the book returns here.
     OpenBook,
+    /// A supply box's way into the manual, showing only what that box takes;
+    /// `None` shows everything again.
+    ShowStock(Option<Department>),
     CloseBook,
     ToggleAcceptingOrders,
     CallItAShift,
@@ -1062,6 +1065,9 @@ pub(crate) struct BookView {
     /// order is gone, which reads as nothing focused.
     focused_order: Option<Entity>,
     filter: BookFilter,
+    /// Only what this department's supply box takes: the book opened from
+    /// the box's "Takes" line.
+    stock: Option<Department>,
     page: usize,
     /// The recipe whose tree screen is open, if any. `None` is the list.
     open_recipe: Option<ReactionId>,
@@ -3924,6 +3930,21 @@ fn handle_panel_clicks(
                 *mode = mode.toggled_book();
                 return;
             }
+            PanelAction::ShowStock(department) => {
+                book.stock = *department;
+                book.page = 0;
+                book.open_recipe = None;
+                if department.is_none() {
+                    continue;
+                }
+                // The whole manual, so nothing the box takes is filed away
+                // under a heading or status the chemist left it on.
+                book.category = BookSection::All;
+                book.filter = BookFilter::All;
+                book.rail_categories_open = false;
+                *mode = mode.toggled_book();
+                return;
+            }
             PanelAction::ShowSocialDepartment(department) => {
                 social_view.department = *department;
                 social_view.resident = None;
@@ -4201,6 +4222,7 @@ fn handle_panel_clicks(
             | PanelAction::ToggleRailCategories
             | PanelAction::OpenBook
             | PanelAction::CloseBook
+            | PanelAction::ShowStock(_)
             | PanelAction::ShowSocialDepartment(_)
             | PanelAction::ShowShopTab(_)
             | PanelAction::SelectSocialResident(_)

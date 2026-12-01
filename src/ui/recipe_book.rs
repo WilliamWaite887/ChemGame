@@ -492,7 +492,18 @@ pub(super) fn book_entries(
     };
     let tier =
         |reaction: &chem_sim::Reaction| focused.and_then(|order| order.tier_of(db, reaction));
-    let all = recipes_in(db, knowledge, view.category);
+    let all: Vec<_> = recipes_in(db, knowledge, view.category)
+        .into_iter()
+        .filter(|reaction| {
+            view.stock.is_none_or(|department| {
+                reaction.products.first().is_some_and(|(id, _)| {
+                    stocked_by(db.reagents.get(*id))
+                        .iter()
+                        .any(|(stocks, _)| *stocks == department)
+                })
+            })
+        })
+        .collect();
     let state_count = |wanted| {
         all.iter()
             .filter(|reaction| progress.state(knowledge, reaction) == wanted)
@@ -652,6 +663,12 @@ pub(super) fn book_entries(
                                 ));
                             });
                         heading_row.spawn(label(title, 20.0, view.category.color()));
+                        if let Some(department) = view.stock {
+                            heading_row.spawn(button(
+                                format!("× {} stock", department.label()),
+                                PanelAction::ShowStock(None),
+                            ));
+                        }
                     });
                     pane.spawn(accent_rule(view.category.color()));
 
@@ -848,6 +865,17 @@ pub(super) fn book_entry(
                         ));
                     });
             }
+            for (department, takes) in product.map(stocked_by).unwrap_or_default() {
+                badges
+                    .spawn(icon_badge(format!("{} stock", department.label()), takes, 30.0))
+                    .with_children(|badge| {
+                        badge.spawn(label(
+                            department.label().to_uppercase(),
+                            12.0,
+                            department_accent(department),
+                        ));
+                    });
+            }
         });
 
         if let Some(treats) = product.and_then(|p| p.treats.as_ref()) {
@@ -956,6 +984,23 @@ pub(super) fn book_entry(
             }
         });
     });
+}
+
+/// The departments whose supply box takes `product`, each with what it takes
+/// it as ("Fertiliser"): the same judgement the box makes, so a tag never
+/// promises stock the box then refuses.
+pub(super) fn stocked_by(product: &chem_sim::Reagent) -> Vec<(Department, String)> {
+    Department::ALL
+        .into_iter()
+        .filter_map(|department| {
+            let takes: Vec<&str> = crate::utility_ai::stock_classes(department)
+                .iter()
+                .filter(|class| class.accepts(product))
+                .map(|class| crate::utility_ai::class_name(*class))
+                .collect();
+            (!takes.is_empty()).then(|| (department, takes.join(", ")))
+        })
+        .collect()
 }
 
 pub(super) fn temperature_value(reaction: &chem_sim::Reaction) -> String {

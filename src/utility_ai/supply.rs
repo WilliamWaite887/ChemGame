@@ -192,8 +192,9 @@ pub struct DepartmentSupplies {
     /// frames because Botany and Security draw their stores in their own
     /// systems, so a drop rarely happens inside [`run_supplies`].
     announced: HashMap<Department, StockLevel>,
-    /// Departments whose store Chemistry has no answer for, made or ready to
-    /// study ([`mark_offline_reserves`]). The department copes without it: nothing
+    /// Departments whose store has not opened yet ([`mark_offline_reserves`]):
+    /// nothing it takes is discovered, and its slot in the career has not
+    /// come or its recipe is not ready to study. The department copes without it: nothing
     /// is drawn, it never reads low or out, and nobody is sent to the window.
     /// A useful bottle that reaches its box still goes in. Empty by default,
     /// so a store is online until the lab is shown not to have an answer.
@@ -262,9 +263,8 @@ impl DepartmentSupplies {
         self.online(department) && (level <= 0.0 || level < smallest_draw(department))
     }
 
-    /// Whether Chemistry can make, or study, something this department's
-    /// store takes, so the store is drawn down and the department needs the
-    /// chemist.
+    /// Whether this department's store has opened ([`mark_offline_reserves`]),
+    /// so it is drawn down and the department needs the chemist.
     pub(crate) fn online(&self, department: Department) -> bool {
         !self.offline.contains(&department)
     }
@@ -566,13 +566,26 @@ pub(crate) fn run_supplies(
 /// How often a store's online state is rechecked when nothing was learned.
 const ONLINE_CHECK_SECONDS: f32 = 5.0;
 
-/// Takes a department's store offline while Chemistry has no answer for it,
-/// and brings it online once the lab does: something it takes is makeable, or
-/// its recipe is ready to study, every input already obtainable. A store that
-/// comes online that way is how the station teaches discovery: Botany's tank
-/// runs low, and the fertiliser it needs is a recipe the book can already show
-/// whole, technique and all. Anything further out stays offline, so a store
-/// never asks for a recipe the chemist has no way yet to reach.
+/// The station age ([`crate::orders::Shift::station_age_seconds`]) at which a
+/// store opens even though Chemistry has not discovered anything it takes.
+/// Staggered, so a fresh career learns one store before the next competes
+/// with it. A department without a slot opens only on discovery.
+// ponytail: first guesses; tune from fresh-career playtests.
+fn opens_by(department: Department) -> u32 {
+    match department {
+        Department::Botany => 5 * 60,
+        Department::Security => 15 * 60,
+        _ => u32::MAX,
+    }
+}
+
+/// Takes a department's store offline until the lab is ready for it, and
+/// opens it the moment the chemist discovers a recipe it takes. Failing
+/// that, it opens at its slot in the career ([`opens_by`]) if its recipe is
+/// ready to study, every input already obtainable: the department's need is
+/// then how the station teaches discovery, technique and all. A store whose
+/// answer is further out stays offline, so it never asks for a recipe the
+/// chemist has no way yet to reach.
 ///
 /// ponytail: one reserve per department, judged on any of its classes; judge
 /// each class once a department keeps several independent stores.
@@ -580,6 +593,7 @@ fn mark_offline_reserves(
     time: Res<Time>,
     knowledge: Option<Res<crate::knowledge::Knowledge>>,
     db: Option<Res<crate::chem_data::ChemDb>>,
+    shift: Option<Res<crate::orders::Shift>>,
     mut supplies: ResMut<DepartmentSupplies>,
     mut since: Local<f32>,
 ) {
@@ -591,18 +605,24 @@ fn mark_offline_reserves(
         return;
     }
     *since = 0.0;
-    let mut reachable = knowledge.available_reagents(&db);
-    reachable.extend(knowledge.development_reagents(&db));
+    let made = knowledge.available_reagents(&db);
+    let studied = knowledge.development_reagents(&db);
+    let age = shift.map_or(0, |shift| shift.station_age_seconds);
+    let takes = |department: Department, reagents: &HashSet<chem_sim::ReagentId>| {
+        let classes = stock_classes(department);
+        reagents.iter().any(|reagent| {
+            let reagent = db.reagents.get(*reagent);
+            classes.iter().any(|class| class.accepts(reagent))
+        })
+    };
     let offline: HashSet<Department> = Department::ALL
         .into_iter()
-        .filter(|department| *department != Department::Medical)
         .filter(|department| {
-            let classes = stock_classes(*department);
-            !classes.is_empty()
-                && !reachable.iter().any(|reagent| {
-                    let reagent = db.reagents.get(*reagent);
-                    classes.iter().any(|class| class.accepts(reagent))
-                })
+            *department != Department::Medical && !stock_classes(*department).is_empty()
+        })
+        .filter(|department| {
+            !takes(*department, &made)
+                && !(age >= opens_by(*department) && takes(*department, &studied))
         })
         .collect();
     if supplies.offline != offline {
@@ -692,7 +712,7 @@ mod tests {
         schedule.initialize(&mut world).unwrap();
     }
 
-    /// A store Chemistry has no answer for yet is out of play: work does not
+    /// A store that has not opened yet is out of play: work does not
     /// draw it, it never reads low or out, and so nobody is sent and nothing
     /// is charged. A useful bottle that reaches it still goes in.
     #[test]
@@ -712,11 +732,12 @@ mod tests {
         assert!(supplies.level(Department::Security) > level, "a bottle still lands");
     }
 
-    /// A fresh career's Botany is online: ammonia is not a recipe the chemist
-    /// knows yet, but it is ready to study, every input to hand, so the tank
-    /// draws down and its need leads the chemist to discover it.
-    #[test]
-    fn a_store_comes_online_when_its_answer_is_ready_to_study() {
+    /// Whether Botany's and Security's stores are open in a fresh career that
+    /// has learned what `learn` teaches it and is `age` station-seconds old.
+    fn opened(
+        learn: impl FnOnce(&mut crate::knowledge::Knowledge, &crate::chem_data::ChemDb),
+        age: u32,
+    ) -> (bool, bool) {
         let db = crate::chem_data::ChemDb(
             chem_sim::ChemData::from_ron(
                 include_str!("../../assets/data/chem.reagents.ron"),
@@ -724,21 +745,43 @@ mod tests {
             )
             .unwrap(),
         );
-        let knowledge = crate::knowledge::Knowledge::new(&db);
-        let ammonia = db.reagent("ammonia");
-        assert!(
-            !knowledge.available_reagents(&db).contains(&ammonia),
-            "this test is about an undiscovered fertiliser",
-        );
+        let mut known = crate::knowledge::Knowledge::new(&db);
+        learn(&mut known, &db);
         let mut app = App::new();
         app.init_resource::<Time>()
             .insert_resource(db)
-            .insert_resource(knowledge)
+            .insert_resource(known)
+            .insert_resource(crate::orders::Shift {
+                station_age_seconds: age,
+                ..default()
+            })
             .init_resource::<DepartmentSupplies>()
             .add_systems(Update, mark_offline_reserves);
         app.update();
         let supplies = app.world().resource::<DepartmentSupplies>();
-        assert!(supplies.online(Department::Botany));
+        (supplies.online(Department::Botany), supplies.online(Department::Security))
+    }
+
+    /// Stores open one at a time in a fresh career: Botany at its slot,
+    /// Security later, each asking for a recipe that is ready to study but
+    /// not yet discovered. Falsified by opening both at once, or at start.
+    #[test]
+    fn stores_open_one_at_a_time_on_the_career_clock() {
+        let fresh = |_: &mut crate::knowledge::Knowledge, _: &crate::chem_data::ChemDb| {};
+        assert_eq!(opened(fresh, 0), (false, false));
+        assert_eq!(opened(fresh, opens_by(Department::Botany)), (true, false));
+        assert_eq!(opened(fresh, opens_by(Department::Security)), (true, true));
+    }
+
+    /// Discovering what a store takes opens it at once, whatever the clock.
+    #[test]
+    fn discovering_what_a_store_takes_opens_it_early() {
+        let discover_ammonia = |known: &mut crate::knowledge::Knowledge, db: &crate::chem_data::ChemDb| {
+            let ammonia = db.reagent("ammonia");
+            assert!(!known.available_reagents(db).contains(&ammonia), "starts undiscovered");
+            known.learn(db.reactions.producer_of(ammonia).unwrap().id);
+        };
+        assert_eq!(opened(discover_ammonia, 0), (true, false));
     }
 
     /// Below the smallest draw is out, at it is not: Botany cannot feed a bed

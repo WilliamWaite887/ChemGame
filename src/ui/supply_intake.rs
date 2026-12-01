@@ -356,9 +356,15 @@ fn store_header(
     };
     super::crew_directory::reserve_gauge(panel, department, snapshot, icons);
     let classes = crate::utility_ai::stock_classes(department);
-    let line = if classes.is_empty() {
-        format!("{} takes no stock from Chemistry.", department.label())
-    } else {
+    if classes.is_empty() {
+        panel.spawn(label(
+            format!("{} takes no stock from Chemistry.", department.label()),
+            14.0,
+            TEXT_SECONDARY,
+        ));
+        return;
+    }
+    let line = {
         let takes = classes
             .iter()
             .map(|class| crate::utility_ai::class_name(*class))
@@ -373,7 +379,8 @@ fn store_header(
             None => format!("Takes {takes}"),
         }
     };
-    panel.spawn(label(line, 14.0, TEXT_SECONDARY));
+    // Opens the book on everything this box takes.
+    panel.spawn(button(line, PanelAction::ShowStock(Some(department))));
 }
 
 /// Medical's shelf: complete doses per class, and what is on its way.

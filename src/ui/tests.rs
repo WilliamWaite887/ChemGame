@@ -568,6 +568,48 @@ fn social_navigation_and_shops_do_not_require_an_open_machine_panel() {
     assert_eq!(cursor.read(messages).count(), 0);
 }
 
+/// The box's "Takes" line opens the whole manual on what that box takes,
+/// over the box, so closing the book returns to it; the book's clear button
+/// shows everything again.
+#[test]
+fn a_supply_box_opens_the_book_on_what_it_takes() {
+    let mut app = panel_click_app();
+    let intake = app.world_mut().spawn_empty().id();
+    let player = app
+        .world_mut()
+        .spawn((LocalPlayer, InteractionMode::UsingMachine(intake)))
+        .id();
+    {
+        let mut book = app.world_mut().resource_mut::<BookView>();
+        book.category = BookSection::Acids;
+        book.filter = BookFilter::Locked;
+    }
+    let button = app
+        .world_mut()
+        .spawn((Interaction::Pressed, PanelAction::ShowStock(Some(Department::Botany))))
+        .id();
+    app.update();
+    let book = app.world().resource::<BookView>();
+    assert_eq!(book.stock, Some(Department::Botany));
+    assert_eq!(book.category, BookSection::All);
+    assert_eq!(book.filter, BookFilter::All);
+    assert_eq!(
+        *app.world().get::<InteractionMode>(player).unwrap(),
+        InteractionMode::ReadingBook(Some(intake))
+    );
+
+    app.world_mut().entity_mut(button).despawn();
+    app.world_mut()
+        .spawn((Interaction::Pressed, PanelAction::ShowStock(None)));
+    app.update();
+    assert_eq!(app.world().resource::<BookView>().stock, None);
+    assert_eq!(
+        *app.world().get::<InteractionMode>(player).unwrap(),
+        InteractionMode::ReadingBook(Some(intake)),
+        "clearing the filter stays in the book"
+    );
+}
+
 #[test]
 fn directory_support_names_toggle_the_personnel_bubble() {
     let mut app = panel_click_app();
@@ -1183,6 +1225,22 @@ fn book_fixture() -> (ChemDb, Knowledge) {
     .expect("chemistry data should load");
     let knowledge = Knowledge::new(&data);
     (ChemDb(data), knowledge)
+}
+
+/// A recipe card is tagged with the departments whose box takes its
+/// product, by the box's own judgement. Falsified by tagging sedatives for
+/// Security, which refuses medicine (playtest 2026-12-01: a box of chloral
+/// hydrate was refused).
+#[test]
+fn recipe_cards_tag_the_departments_that_stock_them() {
+    let (db, _) = book_fixture();
+    let tags = |key: &str| -> Vec<(Department, String)> {
+        super::recipe_book::stocked_by(db.reagents.get(db.reagent(key)))
+    };
+    assert_eq!(tags("ammonia"), vec![(Department::Botany, "Fertiliser".to_string())]);
+    assert_eq!(tags("flash_powder"), vec![(Department::Security, "Restraint".to_string())]);
+    assert!(!tags("chloral_hydrate").iter().any(|(department, _)| *department == Department::Security));
+    assert!(tags("kelotane").iter().any(|(department, _)| *department == Department::Medical));
 }
 
 // -- the machine reference rail -----------------------------------------
