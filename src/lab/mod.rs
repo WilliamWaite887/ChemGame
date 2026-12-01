@@ -48,6 +48,8 @@ pub mod tb;
 mod ceiling;
 mod hatch;
 #[cfg(feature = "trenchbroom")]
+mod intake_signs;
+#[cfg(feature = "trenchbroom")]
 mod installations;
 
 pub const ROOM_HEIGHT: f32 = 3.2;
@@ -196,6 +198,8 @@ pub struct MachinePlacement {
     pub kind: MachineKind,
     pub transform: Transform,
     pub lane: Option<DeliveryLane>,
+    /// Which department a supply intake stocks.
+    pub department: Option<crate::orders::Department>,
 }
 
 #[derive(Resource, Debug, Default, Clone)]
@@ -227,6 +231,25 @@ impl MachineSpots {
                 kind,
                 transform,
                 lane,
+                department: None,
+            },
+        )
+    }
+
+    /// Adds a department's supply intake.
+    pub fn insert_intake(
+        &mut self,
+        id: impl Into<String>,
+        department: crate::orders::Department,
+        transform: Transform,
+    ) -> Option<MachinePlacement> {
+        self.spots.insert(
+            id.into(),
+            MachinePlacement {
+                kind: MachineKind::SupplyIntake,
+                transform,
+                lane: None,
+                department: Some(department),
             },
         )
     }
@@ -691,6 +714,8 @@ impl Plugin for LabPlugin {
         app.add_plugins(ceiling::CeilingPlugin);
         app.add_systems(Startup, size_light_clusters);
         hatch::register(app);
+        #[cfg(feature = "trenchbroom")]
+        intake_signs::register(app);
         #[cfg(feature = "trenchbroom")]
         app.add_plugins(installations::InstallationsPlugin);
 
@@ -1594,7 +1619,7 @@ fn machine_local_size(kind: MachineKind) -> Vec3 {
         | MachineKind::Analyzer
         | MachineKind::Locker
         | MachineKind::StandingBoard => CABINET,
-        MachineKind::MedicalSupplyIntake => Vec3::new(1.08, 0.74, 0.38),
+        MachineKind::SupplyIntake => Vec3::new(1.08, 0.74, 0.38),
         // Straight through the 0.25 m wall, a face proud on each side.
         MachineKind::Mailbox => MAILBOX_SIZE,
         MachineKind::SynthesisBench => Vec3::new(2.6, 0.95, 0.9),
@@ -1630,16 +1655,17 @@ fn legacy_machine_spots() -> MachineSpots {
             MachineKind::GlasswareRack,
             placement_transform(Vec3::new(-2.2, 0.0, hall.min_z + 0.3), Vec3::Z),
         ),
-        // The two islands down the middle of the hall are the benches.
+        // The two islands down the middle of the hall are the benches, facing
+        // the ChemMasters so a chemist turns round between them.
         (
             "bench.b",
             MachineKind::SynthesisBench,
-            placement_transform(Vec3::new(-3.5, 0.0, -2.2), Vec3::Z),
+            placement_transform(Vec3::new(-3.5, 0.0, -2.2), Vec3::NEG_Z),
         ),
         (
             "bench.main",
             MachineKind::SynthesisBench,
-            placement_transform(Vec3::new(2.0, 0.0, -2.2), Vec3::Z),
+            placement_transform(Vec3::new(2.0, 0.0, -2.2), Vec3::NEG_Z),
         ),
         (
             "chemmaster5000.b",
@@ -1693,7 +1719,7 @@ fn legacy_machine_spots() -> MachineSpots {
         ),
         (
             "medical.supply_intake",
-            MachineKind::MedicalSupplyIntake,
+            MachineKind::SupplyIntake,
             placement_transform(Vec3::new(-6.0, 1.0, ROOMS[PREP].min_z + 0.25), Vec3::Z),
         ),
         // In the lobby wall, opening into the storeroom. lab.map has it at
@@ -1715,6 +1741,15 @@ fn legacy_machine_spots() -> MachineSpots {
         delivery.kind,
         delivery.transform,
         Some(DeliveryLane::Public),
+    );
+    let intake = spots
+        .get("medical.supply_intake")
+        .expect("legacy supply intake exists")
+        .transform;
+    spots.insert_intake(
+        "medical.supply_intake",
+        crate::orders::Department::Medical,
+        intake,
     );
     debug_assert!(
         MachineKind::ALL
@@ -1792,7 +1827,7 @@ fn authored_container_sockets(kind: MachineKind) -> (Option<Vec3>, Option<Vec3>,
         ),
         MachineKind::StandingBoard
         | MachineKind::Locker
-        | MachineKind::MedicalSupplyIntake
+        | MachineKind::SupplyIntake
         | MachineKind::Mailbox
         | MachineKind::SynthesisBench
         | MachineKind::GlasswareRack => (None, None, None),
@@ -1840,7 +1875,7 @@ impl MachineAssets {
             MachineKind::StandingBoard => self.standing_board.clone(),
             MachineKind::ReactionChamber => self.reaction_chamber.clone(),
             MachineKind::Locker => self.locker.clone(),
-            MachineKind::MedicalSupplyIntake => self.medical_intake.clone(),
+            MachineKind::SupplyIntake => self.medical_intake.clone(),
             MachineKind::Mailbox => self.mailbox.clone(),
             MachineKind::SynthesisBench => self.synthesis_bench.clone(),
         }
@@ -1921,6 +1956,11 @@ fn spawn_machine_at(commands: &mut Commands, id: &str, placement: &MachinePlacem
     if let Some(lane) = placement.lane {
         commands.entity(machine).insert(lane);
     }
+    if let Some(department) = placement.department {
+        commands
+            .entity(machine)
+            .insert(crate::machines::IntakeDepartment(department));
+    }
 
     match kind {
         MachineKind::ChemMaster5000 => {
@@ -1958,7 +1998,7 @@ fn spawn_machine_at(commands: &mut Commands, id: &str, placement: &MachinePlacem
         MachineKind::DeliveryWindow
         | MachineKind::StandingBoard
         | MachineKind::Locker
-        | MachineKind::MedicalSupplyIntake
+        | MachineKind::SupplyIntake
         | MachineKind::Mailbox
         | MachineKind::GlasswareRack => {}
     }
@@ -2016,6 +2056,11 @@ fn reconcile_machine_spots(
         } else {
             entity_commands.remove::<DeliveryLane>();
         }
+        if let Some(department) = placement.department {
+            entity_commands.insert(crate::machines::IntakeDepartment(department));
+        } else {
+            entity_commands.remove::<crate::machines::IntakeDepartment>();
+        }
     }
 
     for (id, placement) in spots.iter() {
@@ -2041,6 +2086,7 @@ fn fallback_machine_fit(kind: MachineKind) -> MachineFit {
     MachineFit::from_placement(kind, placement.transform)
 }
 
+#[allow(clippy::type_complexity)]
 pub(crate) fn dress_machines(
     mut commands: Commands,
     assets: Option<Res<MachineAssets>>,
@@ -2049,13 +2095,14 @@ pub(crate) fn dress_machines(
         &Machine,
         Option<Ref<Transform>>,
         Option<&MachineDressed>,
+        Option<&crate::machines::IntakeDepartment>,
     )>,
 ) {
     let Some(assets) = assets else {
         return;
     };
 
-    for (entity, machine, transform, dressed) in &machines {
+    for (entity, machine, transform, dressed, department) in &machines {
         if dressed.is_some()
             && transform
                 .as_ref()
@@ -2083,7 +2130,10 @@ pub(crate) fn dress_machines(
                 // because "in front of this machine" is where anything it
                 // hands back has to end up.
                 Facing(fit.facing),
-                Interactable::new(kind.label()),
+                Interactable::new(department.map_or_else(
+                    || kind.label().to_string(),
+                    |department| crate::machines::intake_label(department.0),
+                )),
                 MachineDressed,
                 // The authored visual is a child. Visibility propagation in
                 // Bevy requires every parent in that hierarchy to carry the
@@ -2395,7 +2445,7 @@ mod tests {
         let slotless: Vec<Entity> = [
             MachineKind::StandingBoard,
             MachineKind::Locker,
-            MachineKind::MedicalSupplyIntake,
+            MachineKind::SupplyIntake,
             MachineKind::Mailbox,
         ]
         .into_iter()

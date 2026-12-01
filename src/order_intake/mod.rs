@@ -59,6 +59,10 @@ pub enum RequestSource {
     Personal,
     /// A real shortage on Medical's medicine shelf. Appended for save compatibility.
     MedicalStock,
+    /// A department whose store ran out with nothing on its way from its
+    /// supply intake: Botany's nutrient tank, Security's restraint kit.
+    /// Appended for save compatibility.
+    Restock,
 }
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +197,7 @@ impl Intake<'_, '_> {
             return None;
         }
         let live: HashSet<_> = self.pending.iter().map(|m| m.name.clone()).collect();
+        let witnesses = self.witnesses.iter().count();
         let Some(state) = self.state.as_mut() else {
             // Isolated content tests need no scheduling service.
             return Some(RequestContext {
@@ -203,6 +208,15 @@ impl Intake<'_, '_> {
                 step: None,
             });
         };
+        // A store that ran out waits for a free place with one to spare: a
+        // casualty or a fault must never find the window full of restocks.
+        // Checked before it queues, so a restock held back holds nobody else.
+        if matches!(source, RequestSource::Restock | RequestSource::MedicalStock)
+            && live.union(&state.reserved).count() + witnesses + 1 >= WAITING_LIMIT
+        {
+            *timer = Timer::from_seconds(0.5, TimerMode::Once);
+            return None;
+        }
         let now = self.time.elapsed_secs_f64();
         let eligibility_grace = (self.time.delta_secs_f64() * 4.0).max(2.0);
         state
@@ -221,7 +235,7 @@ impl Intake<'_, '_> {
         };
         // A witness asks for nothing, so takes a place at the window but not
         // a job: it counts against the room, never against the order cap.
-        if unheard + self.witnesses.iter().count() >= WAITING_LIMIT
+        if unheard + witnesses >= WAITING_LIMIT
             || unheard + self.accepted.iter().count() >= open_limit
             || state.due.front().is_some_and(|(s, _)| *s != source)
         {
@@ -570,22 +584,44 @@ fn release_script(context: &RequestContext, cult: &mut Option<ResMut<crate::cult
     }
 }
 
+/// Everything that makes someone a visitor with a request.
+type Visit = (
+    PendingOrder,
+    AwaitingConversation,
+    crate::orders::DevelopmentOrder,
+    crate::orders::CounterOrder,
+    crate::orders::HostileOrder,
+    crate::orders::IllicitOrder,
+    crate::orders::OrderUse,
+    crate::orders::RetainsDelivery,
+    queue::QueuePosition,
+);
+
 fn withdraw(commands: &mut Commands, entity: Entity, route: &mut CrewRoute) {
     commands
         .entity(entity)
-        .remove::<(
-            PendingOrder,
-            AwaitingConversation,
-            crate::orders::DevelopmentOrder,
-            crate::orders::CounterOrder,
-            crate::orders::HostileOrder,
-            crate::orders::IllicitOrder,
-            crate::orders::OrderUse,
-            crate::orders::RetainsDelivery,
-            queue::QueuePosition,
-        )>()
+        .remove::<Visit>()
         .insert(Interactable::new("Crew member"));
     route.leave();
+}
+
+/// Sends a visitor still waiting to be heard back the way they came, as if the
+/// need had passed, with nothing owed either way. Does nothing once the
+/// chemist has accepted the order, which then settles the ordinary way.
+/// Deferred, so a caller needs no hold on anyone's route.
+pub(crate) fn withdraw_unheard(commands: &mut Commands, visitor: Entity) {
+    commands.queue(move |world: &mut World| {
+        if world.get::<PendingOrder>(visitor).is_none() {
+            return;
+        }
+        if let Some(mut route) = world.get_mut::<CrewRoute>(visitor) {
+            route.leave();
+        }
+        world
+            .entity_mut(visitor)
+            .remove::<Visit>()
+            .insert(Interactable::new("Crew member"));
+    });
 }
 
 pub fn requirements(order: &Order, db: &crate::chem_data::ChemDb) -> String {

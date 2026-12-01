@@ -148,8 +148,12 @@ pub enum MachineKind {
     /// already teaches. Nothing about it knows what a beaker is, which is the
     /// point — it stores whatever exists now and whatever gets added later.
     Locker,
-    /// A deliberate medicine donation, assessed by Medical staff.
-    MedicalSupplyIntake,
+    /// A department's donation box: bottles loaded here are sent together to
+    /// that department's staff, who judge them (`utility_ai::aid`). Which
+    /// department is the machine's [`IntakeDepartment`]. Older world
+    /// snapshots call Medical's `MedicalSupplyIntake`.
+    #[serde(alias = "MedicalSupplyIntake")]
+    SupplyIntake,
     /// Where deliveries to the lab are posted. A locker nothing can be put
     /// into by hand; see [`crate::mailbox`].
     Mailbox,
@@ -173,7 +177,7 @@ impl MachineKind {
         MachineKind::StandingBoard,
         MachineKind::ReactionChamber,
         MachineKind::Locker,
-        MachineKind::MedicalSupplyIntake,
+        MachineKind::SupplyIntake,
         MachineKind::Mailbox,
         MachineKind::SynthesisBench,
         MachineKind::GlasswareRack,
@@ -189,7 +193,7 @@ impl MachineKind {
             MachineKind::StandingBoard => "Standing Board",
             MachineKind::ReactionChamber => "Reaction Chamber",
             MachineKind::Locker => "Storage Locker",
-            MachineKind::MedicalSupplyIntake => "Medical supply intake",
+            MachineKind::SupplyIntake => "Supply intake",
             MachineKind::Mailbox => "Mailbox",
             MachineKind::SynthesisBench => "Synthesis bench",
             MachineKind::GlasswareRack => "Glassware rack",
@@ -476,14 +480,25 @@ pub struct Facing(pub Vec3);
 /// of UI this game has deliberately avoided everywhere else.
 pub const LOCKER_CAPACITY: usize = 12;
 
-/// How many bottles the Medical supply intake takes in one donation.
+/// How many bottles a supply intake takes in one donation.
 pub const DONATION_BOX_CAPACITY: usize = 4;
 
-/// The Medical supply intake after a donation was sent: the labels of what
-/// went in, until a medic has collected and judged it. Nothing can be loaded
-/// while it is present. Kept in step with the intake by `utility_ai::aid`.
+/// A supply intake after a donation was sent: the labels of what went in,
+/// until its department's staff have collected and judged it. Nothing can be
+/// loaded while it is present. Kept in step with the intake by
+/// `utility_ai::aid`.
 #[derive(Component, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DonationSealed(pub Vec<String>);
+
+/// The department a [`MachineKind::SupplyIntake`] stocks. Authored on the map
+/// spot and replicated, so every peer can name the box and draw its panel.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntakeDepartment(pub crate::orders::Department);
+
+/// What a supply intake is called, on its crosshair label and panel.
+pub fn intake_label(department: crate::orders::Department) -> String {
+    format!("{} supply intake", department.label())
+}
 
 /// A machine's internal reservoir: today only the analyzer's reject chamber.
 #[derive(Component, Serialize, Deserialize)]
@@ -878,18 +893,21 @@ fn handle_machine_interact(
         if machine.kind == MachineKind::GlasswareRack {
             continue;
         }
+        if from_behind(machine.kind, transform, players.get(player).ok()) {
+            continue;
+        }
 
         let carrying = active_hand_item(player, &active, &inventory);
 
         // A locker takes whatever is in hand and asks nothing about it. That
         // is deliberately unlike the two branches below, which both key off
         // *what* the player is carrying: storage is the one thing in the lab
-        // that should keep working for items that do not exist yet. The
-        // Medical donation box is a small locker for glassware that shuts
-        // once its contents are sent.
+        // that should keep working for items that do not exist yet. A supply
+        // intake is a small locker for glassware that shuts once its contents
+        // are sent.
         let capacity = match machine.kind {
             MachineKind::Locker => Some(LOCKER_CAPACITY),
-            MachineKind::MedicalSupplyIntake if !sealed => Some(DONATION_BOX_CAPACITY),
+            MachineKind::SupplyIntake if !sealed => Some(DONATION_BOX_CAPACITY),
             _ => None,
         };
         if let Some(capacity) = capacity {
@@ -1059,14 +1077,6 @@ fn handle_machine_interact(
             }
             _ => {
                 if !machine.available_to(player) {
-                    continue;
-                }
-                // Couriers post from the lobby; only the storeroom face opens.
-                if machine.kind == MachineKind::Mailbox
-                    && !players
-                        .get(player)
-                        .is_ok_and(|at| crate::mailbox::on_chemist_side(transform, at.translation))
-                {
                     continue;
                 }
                 if machine.kind != MachineKind::SynthesisBench {
@@ -2835,6 +2845,15 @@ fn handle_packager_pour(
     }
 }
 
+/// Whether a chemist at `at` stands behind a machine only its lab face may
+/// work: the mailbox, which couriers post into from the lobby, and a supply
+/// intake, whose department collects from the Supply Dock. An unknown position
+/// passes, so this only ever refuses someone known to be on the wrong side.
+fn from_behind(kind: MachineKind, machine: &Transform, at: Option<&Transform>) -> bool {
+    matches!(kind, MachineKind::Mailbox | MachineKind::SupplyIntake)
+        && at.is_some_and(|at| !crate::mailbox::on_chemist_side(machine, at.translation))
+}
+
 /// Everything shut in `locker`, in a stable order.
 ///
 /// Sorted, because query iteration follows archetype order and shuffles as
@@ -2863,6 +2882,7 @@ fn handle_take(
     hands: Query<&ActiveHand>,
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
+    positions: Query<&Transform, With<Chemist>>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     let mut reserved = Vec::new();
@@ -2884,7 +2904,7 @@ fn handle_take(
             Some(machine),
             &[
                 MachineKind::Locker,
-                MachineKind::MedicalSupplyIntake,
+                MachineKind::SupplyIntake,
                 MachineKind::Mailbox,
             ],
             &chemists,
@@ -2893,6 +2913,11 @@ fn handle_take(
         ) else {
             continue;
         };
+        // The claim was taken at the lab face, but the wall is thin enough to
+        // reach through: nothing comes out to someone who has walked behind it.
+        if from_behind(machine.kind, transform, positions.get(player).ok()) {
+            continue;
+        }
 
         let preferred = hands.get(player).ok().map(|hand| CarrySlot::Hand(hand.0));
         let cell = free_carry_slot(player, preferred, &inventory, &reserved);
@@ -5547,6 +5572,41 @@ pub(crate) mod tests {
         );
     }
 
+    /// A department collects from behind its box's wall, within reach of it:
+    /// from there nothing is loaded in and the panel does not open.
+    #[test]
+    fn a_supply_intake_only_works_from_its_lab_face() {
+        let mut app = test_app();
+        let (client, chemist) = chemist(&mut app);
+        let intake = app
+            .world_mut()
+            .spawn((
+                Machine::new(MachineKind::SupplyIntake),
+                Transform::default(),
+                Solid {
+                    half_extents: Vec3::splat(0.5),
+                },
+            ))
+            .id();
+        let bottle = app
+            .world_mut()
+            .spawn((HeldBy(chemist), Container::new(ContainerKind::Bottle)))
+            .id();
+
+        app.world_mut()
+            .entity_mut(chemist)
+            .insert(Transform::from_xyz(0.0, 0.0, -1.0));
+        press_e(&mut app, client, intake);
+        assert!(app.world().get::<Stored>(bottle).is_none(), "not from behind");
+        assert!(app.world().get::<Machine>(intake).unwrap().in_use_by.is_none());
+
+        app.world_mut()
+            .entity_mut(chemist)
+            .insert(Transform::from_xyz(0.0, 0.0, 1.0));
+        press_e(&mut app, client, intake);
+        assert_eq!(app.world().get::<Stored>(bottle).map(|s| s.0), Some(intake));
+    }
+
     #[test]
     fn the_donation_box_takes_four_bottles_and_nothing_once_sent() {
         let mut app = test_app();
@@ -5554,7 +5614,7 @@ pub(crate) mod tests {
         let intake = app
             .world_mut()
             .spawn((
-                Machine::new(MachineKind::MedicalSupplyIntake),
+                Machine::new(MachineKind::SupplyIntake),
                 Transform::default(),
                 Solid {
                     half_extents: Vec3::splat(0.5),

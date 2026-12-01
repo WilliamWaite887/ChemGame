@@ -470,7 +470,7 @@ impl MachineLocator {
             MachineKind::Locker if old.distance_squared(Vec3::new(-11.75, 0.85, -0.95)) < 0.01 => {
                 Some("locker.shared")
             }
-            MachineKind::MedicalSupplyIntake
+            MachineKind::SupplyIntake
                 if old.distance_squared(Vec3::new(-20.5, 0.85, -1.5)) < 0.01 =>
             {
                 Some("medical.supply_intake")
@@ -2503,6 +2503,83 @@ mod tests {
                 restored.get::<Machine>(unrelated).unwrap().disabled_for,
                 0.0
             );
+        }
+    }
+
+    /// Older world snapshots name Medical's box `MedicalSupplyIntake`. One with
+    /// a bottle still in it must load, whether it saved the box's map id or
+    /// only where it stood, and put the bottle back in Medical's box.
+    #[test]
+    fn a_snapshot_naming_the_old_medical_intake_restores_its_bottle() {
+        for named in [true, false] {
+            let mut source = World::new();
+            source.insert_resource(db());
+            source.init_resource::<PendingWorldState>();
+            source.init_resource::<CachedWorldState>();
+            let intake = source
+                .spawn((
+                    Machine::new(MachineKind::SupplyIntake),
+                    Transform::from_xyz(-20.5, 0.85, -1.5),
+                    crate::lab::MachineSpotId("medical.supply_intake".into()),
+                ))
+                .id();
+            let mut medicine = Container::new(ContainerKind::Bottle);
+            let _ = medicine.solution.add(
+                source.resource::<ChemDb>().reagent("kelotane"),
+                Units::whole(12),
+            );
+            source.spawn((
+                medicine,
+                Label("Kelotane".into()),
+                Stored(intake),
+                Transform::default(),
+            ));
+            source.run_system_once(capture_world_cache).unwrap();
+            let mut save = source
+                .resource::<CachedWorldState>()
+                .0
+                .as_ref()
+                .unwrap()
+                .clone();
+            if !named {
+                for machine in &mut save.machines {
+                    machine.locator.id = None;
+                }
+                for item in &mut save.placed {
+                    if let PlacementSave::Machine { machine, .. } = &mut item.placement {
+                        machine.id = None;
+                    }
+                }
+            }
+            let text = ron::ser::to_string(&save)
+                .unwrap()
+                .replace("SupplyIntake", "MedicalSupplyIntake");
+            assert!(text.contains("MedicalSupplyIntake"));
+            let decoded: WorldSave = ron::from_str(&text).expect("an old snapshot still loads");
+
+            let mut restored = World::new();
+            restored.insert_resource(db());
+            restored.insert_resource(PendingWorldState {
+                placed: decoded.placed,
+                machines: decoded.machines,
+                ..default()
+            });
+            let today = restored
+                .spawn((
+                    Machine::new(MachineKind::SupplyIntake),
+                    crate::machines::IntakeDepartment(crate::orders::Department::Medical),
+                    Transform::from_xyz(-11.75, 1.37, -1.15),
+                    crate::lab::MachineSpotId("medical.supply_intake".into()),
+                ))
+                .id();
+            restored.run_system_once(restore_physical_world).unwrap();
+            restored.run_system_once(restore_placed_items).unwrap();
+            let (label, stored) = restored
+                .query::<(&Label, &Stored)>()
+                .single(&restored)
+                .unwrap();
+            assert_eq!(stored.0, today, "named: {named}");
+            assert_eq!(label.0, "Kelotane");
         }
     }
 

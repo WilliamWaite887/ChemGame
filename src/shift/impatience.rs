@@ -7,8 +7,13 @@
 //! it down whenever the counter got uncomfortable and reopen only when ready.
 //! A break with no cost is not a decision.
 //!
-//! So the departments notice. Stay shut past a grace period and every one of
-//! them sours, a point at a time, and says so on the radio while it happens.
+//! So the departments notice, but only the ones the closed sign is turning
+//! away. Departments stock up through their supply boxes; the window is for
+//! a department that has run out. A department whose store is Out has a
+//! visit the sign is holding back, and once a grace period has passed it
+//! sours, a point at a time, and says so on the radio while it happens. A
+//! station that is provided for lets the lab close in peace for as long as
+//! the chemist likes: that quiet is what stocking ahead earns.
 //!
 //! # The two kinds of closed
 //!
@@ -52,6 +57,7 @@ use crate::net::is_authority;
 use crate::orders::{Department, Order, Shift};
 use crate::radio::{channel_for, RadioEntry, RadioLog};
 use crate::threat;
+use crate::utility_ai::{PublicDepartmentStatus, StockLevel};
 use crate::AppState;
 
 /// Seconds shut before the departments start caring at all.
@@ -66,7 +72,7 @@ const INTERVAL_SECONDS: f32 = 60.0;
 /// Not immunity — see the module doc. Three minutes of debrief costs what one
 /// minute of hiding behind the sign does.
 const DEBRIEF_SLOWDOWN: f32 = 3.0;
-/// Standing taken per point, from every member of every department.
+/// Standing taken per point, from each department that is out.
 ///
 /// One, so the unit of this penalty is *time*, not size. A clean delivery is
 /// worth two, so a department is roughly two minutes of neglect behind per
@@ -192,6 +198,7 @@ fn tick_impatience(
             NotResident,
         ),
     >,
+    statuses: Query<&PublicDepartmentStatus>,
 ) {
     let mut rng = rand::rng();
 
@@ -227,6 +234,15 @@ fn tick_impatience(
     if !waiting.is_empty() {
         return;
     }
+    // Nobody is out of anything, so nobody is being turned away.
+    let out: Vec<Department> = statuses
+        .iter()
+        .filter(|status| status.supply == StockLevel::Out)
+        .map(|status| status.department)
+        .collect();
+    if out.is_empty() {
+        return;
+    }
 
     let scale = if shift.called { DEBRIEF_SLOWDOWN } else { 1.0 };
     impatience.shut_for += time.delta_secs() / scale;
@@ -249,12 +265,13 @@ fn tick_impatience(
         stability.write(crate::instability::StabilityEvent::ClosureNeglect {
             pressure: impatience.taken,
         });
-        for department in Department::ALL {
-            shift.adjust(department, PER_POINT);
+        for department in &out {
+            shift.adjust(*department, PER_POINT);
         }
         if impatience.taken % COMPLAIN_EVERY == 1 {
             complain(
                 script.as_ref().map(|script| &script.0),
+                &out,
                 &mut radio,
                 &mut rng,
             );
@@ -265,13 +282,23 @@ fn tick_impatience(
     }
 }
 
-/// One department says what it thinks, in its own voice and on its own
-/// channel.
-fn complain(script: Option<&ImpatienceScript>, radio: &mut RadioLog, rng: &mut impl Rng) {
+/// One department that is out says what it thinks, in its own voice and on
+/// its own channel.
+fn complain(
+    script: Option<&ImpatienceScript>,
+    out: &[Department],
+    radio: &mut RadioLog,
+    rng: &mut impl Rng,
+) {
     let Some(script) = script else {
         return;
     };
-    let Some(line) = script.complaints.choose(rng) else {
+    let lines: Vec<&ComplaintDef> = script
+        .complaints
+        .iter()
+        .filter(|line| out.iter().any(|department| department.label() == line.role))
+        .collect();
+    let Some(line) = lines.choose(rng) else {
         return;
     };
     radio.push(
@@ -301,10 +328,19 @@ mod tests {
                 ..default()
             })
             .add_systems(Update, tick_impatience);
+        botany_out(&mut app);
         // One frame open, which is what arms the clock — the same thing
         // opening the lab does in a real session.
         app.update();
         app
+    }
+
+    /// Botany's store is out, so the closed sign is turning it away.
+    fn botany_out(app: &mut App) {
+        app.world_mut().spawn(PublicDepartmentStatus {
+            supply: StockLevel::Out,
+            ..PublicDepartmentStatus::empty(Department::Botany)
+        });
     }
 
     fn shut(app: &mut App) {
@@ -321,7 +357,7 @@ mod tests {
     fn standing(app: &App) -> i32 {
         app.world()
             .resource::<Shift>()
-            .standing(Department::Medical)
+            .standing(Department::Botany)
     }
 
     #[test]
@@ -353,20 +389,42 @@ mod tests {
         assert_eq!(app.world().resource::<Shift>().closure_pressure, 0);
     }
 
+    /// Falsified by souring every department, which charged a stocked
+    /// station for closing at all.
     #[test]
-    fn staying_shut_sours_every_department() {
+    fn staying_shut_sours_only_a_department_that_is_out() {
         let mut app = impatience_app();
         shut(&mut app);
         wait(&mut app, GRACE_SECONDS + INTERVAL_SECONDS * 3.0);
 
         for department in Department::ALL {
+            let expected = if department == Department::Botany { -3 } else { 0 };
             assert_eq!(
                 app.world().resource::<Shift>().standing(department),
-                -3,
-                "{department:?} did not notice the lab was shut"
+                expected,
+                "{department:?}"
             );
         }
         assert_eq!(app.world().resource::<Shift>().closure_pressure, 3);
+    }
+
+    /// A station that is provided for lets the lab close for as long as the
+    /// chemist likes: no warning, no complaint, nothing lost.
+    #[test]
+    fn a_provided_for_station_lets_the_lab_close_in_peace() {
+        let mut app = impatience_app();
+        let mut rows = app.world_mut().query::<&mut PublicDepartmentStatus>();
+        for mut row in rows.iter_mut(app.world_mut()) {
+            row.supply = StockLevel::Low;
+        }
+        shut(&mut app);
+        wait(&mut app, GRACE_SECONDS + INTERVAL_SECONDS * 30.0);
+
+        for department in Department::ALL {
+            assert_eq!(app.world().resource::<Shift>().standing(department), 0);
+        }
+        assert_eq!(app.world().resource::<Shift>().closure_pressure, 0);
+        assert!(app.world().resource::<RadioLog>().entries.is_empty());
     }
 
     #[test]
@@ -384,6 +442,7 @@ mod tests {
             // Exactly `Shift::default()` — which is closed.
             .init_resource::<Shift>()
             .add_systems(Update, tick_impatience);
+        botany_out(&mut app);
 
         wait(&mut app, GRACE_SECONDS + INTERVAL_SECONDS * 10.0);
 

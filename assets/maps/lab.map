@@ -1981,12 +1981,30 @@
 }
 // brush 219
 {
-( -405 -95 0 ) ( -405 660 0 ) ( -405 -95 120 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -405 -95 0 ) ( -405 -95 120 ) ( -395 -95 0 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -405 -95 0 ) ( -395 -95 0 ) ( -405 660 0 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
-( -405 -95 120 ) ( -405 660 120 ) ( -395 -95 120 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -405 636 0 ) ( -405 660 0 ) ( -405 636 120 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -405 636 0 ) ( -405 636 120 ) ( -395 636 0 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -405 636 0 ) ( -395 636 0 ) ( -405 660 0 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -405 636 120 ) ( -405 660 120 ) ( -395 636 120 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
 ( -405 660 0 ) ( -395 660 0 ) ( -405 660 120 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
-( -395 -95 0 ) ( -395 -95 120 ) ( -395 660 0 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -395 636 0 ) ( -395 636 120 ) ( -395 660 0 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+// brush 219b: the gallery wall east of the Supply Dock doorway
+{
+( -405 -95 0 ) ( -405 564 0 ) ( -405 -95 120 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -405 -95 0 ) ( -405 -95 120 ) ( -395 -95 0 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -405 -95 0 ) ( -395 -95 0 ) ( -405 564 0 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -405 -95 120 ) ( -405 564 120 ) ( -395 -95 120 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -405 564 0 ) ( -395 564 0 ) ( -405 564 120 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -395 -95 0 ) ( -395 -95 120 ) ( -395 564 0 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+// brush 219c: the Supply Dock east wall, closing it off from the void behind Prep
+{
+( -395 295 0 ) ( -395 305 0 ) ( -395 295 120 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -395 295 0 ) ( -395 295 120 ) ( -245 295 0 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -395 295 0 ) ( -245 295 0 ) ( -395 305 0 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -395 295 120 ) ( -395 305 120 ) ( -245 295 120 ) wall [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -395 305 0 ) ( -245 305 0 ) ( -395 305 120 ) wall [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -245 295 0 ) ( -245 295 120 ) ( -245 305 0 ) wall [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
 }
 // brush 220
 {
@@ -2572,6 +2590,23 @@
 "range" "5.5"
 "shadows_enabled" "false"
 }
+// The Mixing Hall's supply board, hung over the line of the two benches and
+// lettered on both faces: the most pressing department need, and who else is
+// short (`lab::intake_signs`).
+{
+"classname" "supply_board"
+"origin" "88 30 106"
+"angles" "0 0 0"
+}
+// The Supply Dock.
+{
+"classname" "light_point"
+"origin" "-300 480 114"
+"color" "0.96 0.98 1"
+"intensity" "180000"
+"range" "6.5"
+"shadows_enabled" "false"
+}
 // entity 2
 {
 "classname" "light_point"
@@ -2728,13 +2763,64 @@
 "kind" "Locker"
 "angles" "0 0 0"
 }
-// Wall-mounted donation mailbox in the Medical delivery / Shared Storage room.
+// Medical's supply intake (donation box) on Shared Storage's north wall.
 {
 "classname" "machine_spot"
 "origin" "46 470 40"
 "id" "medical.supply_intake"
-"kind" "MedicalSupplyIntake"
+"kind" "SupplyIntake"
+"department" "Medical"
 "angles" "0 0 0"
+}
+// The other six departments' supply intakes, on Shared Storage's south wall.
+// Their staff stand in the Supply Dock behind it (`*.aid_intake`).
+{
+"classname" "machine_spot"
+"origin" "-186 610 40"
+"id" "security.supply_intake"
+"kind" "SupplyIntake"
+"department" "Security"
+"angles" "0 180 0"
+}
+{
+"classname" "machine_spot"
+"origin" "-186 556 40"
+"id" "cargo.supply_intake"
+"kind" "SupplyIntake"
+"department" "Cargo"
+"angles" "0 180 0"
+}
+{
+"classname" "machine_spot"
+"origin" "-186 502 40"
+"id" "engineering.supply_intake"
+"kind" "SupplyIntake"
+"department" "Engineering"
+"angles" "0 180 0"
+}
+{
+"classname" "machine_spot"
+"origin" "-186 448 40"
+"id" "botany.supply_intake"
+"kind" "SupplyIntake"
+"department" "Botany"
+"angles" "0 180 0"
+}
+{
+"classname" "machine_spot"
+"origin" "-186 394 40"
+"id" "service.supply_intake"
+"kind" "SupplyIntake"
+"department" "Service"
+"angles" "0 180 0"
+}
+{
+"classname" "machine_spot"
+"origin" "-186 340 40"
+"id" "bridge.supply_intake"
+"kind" "SupplyIntake"
+"department" "Bridge"
+"angles" "0 180 0"
 }
 // The lab's mailbox, through the walled-up Prep doorway: couriers post from
 // the lobby, the chemist opens it from the storeroom.
@@ -2785,15 +2871,15 @@
 // Shared Storage and Prep shelving, and the lobby's waiting benches.
 {
 "classname" "decoration_spot"
-"origin" "-192 340 0"
+"origin" "52 372 0"
 "kind" "chem.supply_shelf"
-"angles" "0 180 0"
+"angles" "0 0 0"
 }
 {
 "classname" "decoration_spot"
-"origin" "-192 420 0"
+"origin" "52 576 0"
 "kind" "chem.supply_shelf"
-"angles" "0 180 0"
+"angles" "0 0 0"
 }
 {
 "classname" "decoration_spot"
@@ -3232,8 +3318,10 @@
 {
 "classname" "func_walkable"
 "room" "Shared Storage"
-// Shared by Chemistry and Medical: donations enter through the wall mailbox.
-// Medical's order hatch and staff access remain on the west side.
+// Shared by Chemistry and Medical. Medical's supply intake is on the north
+// wall; the other six departments' boxes line the south wall, and their staff
+// collect from the Supply Dock behind it. Medical's order hatch and staff
+// access remain on the west side.
 {
 ( -200 300 0 ) ( -200 650 0 ) ( -200 300 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
 ( -200 300 0 ) ( -200 300 20 ) ( 60 300 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
@@ -3241,6 +3329,34 @@
 ( -200 300 20 ) ( -200 650 20 ) ( 60 300 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
 ( -200 650 0 ) ( 60 650 0 ) ( -200 650 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
 ( 60 300 0 ) ( 60 300 20 ) ( 60 650 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+}
+// The Supply Dock: a staff corridor off the Public Loop, behind Shared
+// Storage's south wall. Each department's runner collects its donations here,
+// from the far side of the wall the chemist loads them into.
+{
+"classname" "func_walkable"
+"room" "Supply Dock"
+{
+( -400 300 0 ) ( -400 650 0 ) ( -400 300 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -400 300 0 ) ( -400 300 20 ) ( -200 300 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -400 300 0 ) ( -200 300 0 ) ( -400 650 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -400 300 20 ) ( -400 650 20 ) ( -200 300 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -400 650 0 ) ( -200 650 0 ) ( -400 650 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -200 300 0 ) ( -200 300 20 ) ( -200 650 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+}
+}
+{
+"classname" "func_walkable"
+"room" ""
+"bridge_id" "supply_dock.public"
+{
+( -432 560 0 ) ( -432 640 0 ) ( -432 560 20 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -432 560 0 ) ( -432 560 20 ) ( -368 560 0 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -432 560 0 ) ( -368 560 0 ) ( -432 640 0 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -432 560 20 ) ( -432 640 20 ) ( -368 560 20 ) clip [ 1 0 0 0 ] [ 0 -1 0 0 ] 0 1 1
+( -432 640 0 ) ( -368 640 0 ) ( -432 640 20 ) clip [ 1 0 0 0 ] [ 0 0 -1 0 ] 0 1 1
+( -368 560 0 ) ( -368 560 20 ) ( -368 640 0 ) clip [ 0 1 0 0 ] [ 0 0 -1 0 ] 0 1 1
 }
 }
 // entity 53
@@ -6768,24 +6884,24 @@
 // entity 224
 {
 "classname" "decoration_spot"
-"origin" "-192 530 0"
+"origin" "-16 308 0"
 "kind" "chem.service_board"
-"angles" "0 180 0"
+"angles" "0 -90 0"
 }
-// The hall's two islands are the Synthesis benches.
+// The hall's two islands are the Synthesis benches, facing the ChemMasters.
 {
 "classname" "machine_spot"
 "origin" "88 140 0"
 "kind" "SynthesisBench"
 "id" "bench.b"
-"angles" "0 0 0"
+"angles" "0 180 0"
 }
 {
 "classname" "machine_spot"
 "origin" "88 -80 0"
 "kind" "SynthesisBench"
 "id" "bench.main"
-"angles" "0 0 0"
+"angles" "0 180 0"
 }
 {
 "classname" "decoration_spot"
@@ -8576,11 +8692,10 @@
 
 
 // utility_spot: one voluntary-aid intake per department, for
-// `utility_ai::aid`. This is where a player physically hands a container over:
-// the offer is refused unless they are standing within REACH of the spot, so
-// each one sits beside that department's existing work spots and inside its
-// room. Capacity is 1 because the intake is a single counter surface — that is
-// also what makes two same-frame offers impossible.
+// `utility_ai::aid`. This is where that department's staff stand to collect and
+// judge a donation from its supply intake: Medical's in Shared Storage, the
+// other six in the Supply Dock behind their boxes. Capacity is 1 because each
+// is a single counter surface.
 //
 // A department with no spot here simply cannot receive aid. That is a real
 // authoring decision, not a fallback, so do not point two departments at one
@@ -8595,23 +8710,23 @@
 }
 {
 "classname" "utility_spot"
-"origin" "-110 4316 0"
+"origin" "-224 610 0"
 "id" "security.aid_intake"
 "capacity" "1"
-"angles" "0 -90 0"
+"angles" "0 180 0"
 "face_work" "true"
 }
 {
 "classname" "utility_spot"
-"origin" "-1158 3676 0"
+"origin" "-224 502 0"
 "id" "engineering.aid_intake"
 "capacity" "1"
-"angles" "0 0 0"
+"angles" "0 180 0"
 "face_work" "true"
 }
 {
 "classname" "utility_spot"
-"origin" "-1396 3400 0"
+"origin" "-224 556 0"
 "id" "cargo.aid_intake"
 "capacity" "1"
 "angles" "0 180 0"
@@ -8619,23 +8734,23 @@
 }
 {
 "classname" "utility_spot"
-"origin" "-760 1220 0"
+"origin" "-224 394 0"
 "id" "service.aid_intake"
 "capacity" "1"
-"angles" "0 90 0"
+"angles" "0 180 0"
 "face_work" "true"
 }
 {
 "classname" "utility_spot"
-"origin" "-1460 350 0"
+"origin" "-224 448 0"
 "id" "botany.aid_intake"
 "capacity" "1"
-"angles" "0 16.699 0"
+"angles" "0 180 0"
 "face_work" "true"
 }
 {
 "classname" "utility_spot"
-"origin" "-184 2520 0"
+"origin" "-224 340 0"
 "id" "bridge.aid_intake"
 "capacity" "1"
 "angles" "0 180 0"

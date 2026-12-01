@@ -590,8 +590,8 @@ fn apply_engineering_job_results(
         {
             continue;
         }
+        // Another system's Engineering ticket, such as the supply box's pickup.
         let Some(kind) = EngineeringJobKind::from_id(&ticket.kind) else {
-            board.cancel(id);
             continue;
         };
         let Some(asset_index) = state

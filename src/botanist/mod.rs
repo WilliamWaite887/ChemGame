@@ -87,6 +87,28 @@ pub struct BotanistVisitDef {
     pub reagent: String,
     pub amount: u32,
     pub plea: String,
+    /// The first ask's plea when the tank is healthy because the chemist keeps
+    /// it fed from Botany's supply intake: he comes to meet whoever it is.
+    #[serde(default)]
+    pub stocked_plea: Option<String>,
+}
+
+/// Aleksy's first ask, if it is due: when the nutrient tank runs low, or, for
+/// a chemist who keeps it fed so it never does, once the opening is over and
+/// Botany has taken stock from its supply intake. Either way he is met.
+fn first_ask_plea(
+    visit: &BotanistVisitDef,
+    tank_low: bool,
+    stocked_from_the_box: bool,
+    opening: bool,
+) -> Option<&str> {
+    if tank_low {
+        Some(&visit.plea)
+    } else if stocked_from_the_box && !opening {
+        Some(visit.stocked_plea.as_deref().unwrap_or(&visit.plea))
+    } else {
+        None
+    }
 }
 
 impl BotanistScript {
@@ -174,6 +196,7 @@ fn generate_botanist_visit(
     progress: Res<BotanistProgress>,
     shift: Res<Shift>,
     supplies: Option<Res<crate::utility_ai::DepartmentSupplies>>,
+    intakes: Option<Res<crate::utility_ai::AidIntakes>>,
     retained: Query<&RetainsDelivery>,
     mut intake: crate::order_intake::Intake,
     mut residents: crate::crew::AvailableResidents,
@@ -188,23 +211,37 @@ fn generate_botanist_visit(
     }
     let mut rng = rand::rng();
     let rules = crate::shift::current_rules(&station.config, &shift);
-    // His first ask is feed stock, and it is Botany's real fertiliser order:
-    // it comes when the nutrient tank is actually low, not on his timer, and
-    // never while somebody is already at the counter for the tank.
+    // His first ask is feed stock, for Botany's real nutrient tank: it comes
+    // when the tank is actually running low, not on his timer, or once a
+    // chemist keeping it fed has stocked it from the box, and never while
+    // somebody is already at the counter for the tank.
     let feeding_the_tank = progress.step == 0;
+    let mut plea = None;
     let visit = if feeding_the_tank {
         let tank_low = supplies
             .as_deref()
-            .is_some_and(|supplies| supplies.asking(crate::orders::Department::Botany, 0));
+            .is_some_and(|supplies| supplies.running_low(crate::orders::Department::Botany));
+        let stocked_from_the_box = intakes.as_deref().is_some_and(|intakes| {
+            intakes.has_taken_stock(crate::utility_ai::JobDomain::Botany)
+        });
         let tank_asked = retained
             .iter()
             .any(|retains| retains.request == crate::utility_ai::TANK_REQUEST);
-        if !shift.accepting_orders || !tank_low || tank_asked {
-            return;
-        }
         let Some(visit) = script.visits.first() else {
             return;
         };
+        if !shift.accepting_orders || tank_asked {
+            return;
+        }
+        let Some(due) = first_ask_plea(
+            visit,
+            tank_low,
+            stocked_from_the_box,
+            crate::arc::director::opening(&shift),
+        ) else {
+            return;
+        };
+        plea = Some(due.to_string());
         spawner.timer = threat::roll_next_gap(&mut rng, &rules, script.gap_multiplier);
         visit
     } else {
@@ -248,7 +285,7 @@ fn generate_botanist_visit(
             color: script.color,
             reagent,
             amount_units: visit.amount,
-            plea: visit.plea.clone(),
+            plea: plea.unwrap_or_else(|| visit.plea.clone()),
         },
     ) else {
         intake.cancel_admission(&script.name);
@@ -1286,6 +1323,32 @@ mod tests {
             settled,
             "a late duplicate must not move the cursor or charge again"
         );
+    }
+
+    /// Builds the schedule, which is where two of a system's own parameters
+    /// that clash (B0001) would panic: a clash no build or other test sees.
+    #[test]
+    fn the_schedule_builds_without_query_conflicts() {
+        let mut world = World::new();
+        let mut schedule = Schedule::default();
+        schedule.add_systems((generate_botanist_visit,));
+        schedule.initialize(&mut world).unwrap();
+    }
+
+    /// A chemist who keeps the tank fed still meets Aleksy: once the opening
+    /// is over and Botany has taken stock from its box, he comes anyway, with
+    /// a line for a healthy tank. A low tank brings him with the usual one,
+    /// and neither brings him during the opening on the box's account.
+    #[test]
+    fn a_chemist_who_keeps_the_tank_fed_still_meets_aleksy() {
+        let script: BotanistScript =
+            ron::from_str(include_str!("../../assets/data/station.botanist.ron")).unwrap();
+        let first = &script.visits[0];
+        let stocked = first.stocked_plea.as_deref().expect("a line for a healthy tank");
+        assert_eq!(first_ask_plea(first, true, false, true), Some(first.plea.as_str()));
+        assert_eq!(first_ask_plea(first, false, true, false), Some(stocked));
+        assert_eq!(first_ask_plea(first, false, true, true), None, "not in the opening");
+        assert_eq!(first_ask_plea(first, false, false, false), None, "nothing to come about");
     }
 
     /// A save taken mid-sequence resumes on the same ask.

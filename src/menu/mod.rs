@@ -31,6 +31,7 @@ use crate::AppState;
 
 mod backdrop;
 mod character;
+mod landing;
 
 /// Which menu screen is up.
 ///
@@ -103,7 +104,13 @@ impl Plugin for MenuPlugin {
             // Starts hidden: the game opens under a mouse cursor, and
             // `track_focus_visibility` turns it on the moment anyone navigates.
             .insert_resource(InputFocusVisible(false))
-            .add_systems(Startup, backdrop::load_assets)
+            .add_systems(Startup, (backdrop::load_assets, landing::load_assets))
+            .add_systems(
+                PostUpdate,
+                landing::fit_backdrop
+                    .after(bevy::ui::UiSystems::Layout)
+                    .run_if(in_state(MenuScreen::Mode)),
+            )
             .add_systems(
                 OnEnter(AppState::MainMenu),
                 (backdrop::ensure_environment, open_menu).chain(),
@@ -1078,34 +1085,22 @@ fn clear_screen(mut commands: Commands, roots: Query<Entity, With<MenuRoot>>) {
 // Screens
 // ---------------------------------------------------------------------------
 
-fn show_mode_screen(mut commands: Commands, prompt: Res<FeedbackPrompt>) {
-    render_mode_screen(&mut commands, prompt.0);
+fn show_mode_screen(
+    mut commands: Commands,
+    art: Option<Res<landing::LandingAssets>>,
+    prompt: Res<FeedbackPrompt>,
+) {
+    render_mode_screen(&mut commands, art.as_deref(), prompt.0);
 }
 
 /// Split from the `OnEnter` system for the reason [`render_save_screen`] is:
 /// arming the feedback warning is not a `MenuScreen` transition, so
 /// [`refresh_mode_screen`] rebuilds the landing page in place instead.
-fn render_mode_screen(commands: &mut Commands, prompt: bool) {
-    landing_shell(commands, |panel| {
+fn render_mode_screen(commands: &mut Commands, art: Option<&landing::LandingAssets>, prompt: bool) {
+    landing::spawn(commands, art, |panel| {
         if prompt {
             feedback_confirmation_card(panel);
         }
-        panel.spawn(landing_choice(
-            "Solo",
-            "Choose or begin a chemistry career.",
-            MenuAction::ChooseSolo,
-        ));
-        panel.spawn(landing_choice(
-            "Multiplayer",
-            "Host or join a lab for up to four chemists.",
-            MenuAction::OpenMultiplayer,
-        ));
-        panel.spawn(landing_choice(
-            "Settings",
-            "Display, sound, look, and controls.",
-            MenuAction::OpenSettings,
-        ));
-        panel.spawn(landing_choice("Quit", "Close ChemGame.", MenuAction::Quit));
     });
 }
 
@@ -1153,6 +1148,7 @@ fn feedback_confirmation_card(panel: &mut ChildSpawnerCommands) {
 /// and gated to `MenuScreen::Mode` for the same reason.
 fn refresh_mode_screen(
     mut commands: Commands,
+    art: Option<Res<landing::LandingAssets>>,
     prompt: Res<FeedbackPrompt>,
     roots: Query<Entity, With<MenuRoot>>,
 ) {
@@ -1162,7 +1158,7 @@ fn refresh_mode_screen(
     for root in &roots {
         commands.entity(root).try_despawn();
     }
-    render_mode_screen(&mut commands, prompt.0);
+    render_mode_screen(&mut commands, art.as_deref(), prompt.0);
 }
 
 /// Hands the form URL to whatever the player browses with.
@@ -2378,144 +2374,6 @@ fn start(
 
 const MENU_RAIL_BG: Color = Color::srgba(0.035, 0.047, 0.061, 0.94);
 const MENU_SCRIM: Color = Color::srgba(0.008, 0.012, 0.018, 0.34);
-const MENU_ACCENT: Color = Color::srgb(0.30, 0.72, 0.92);
-
-/// The deliberately asymmetric landing page: a quiet work-order rail over the
-/// live lab, not a dialog box floating in the middle of an empty screen.
-fn landing_shell(commands: &mut Commands, body: impl FnOnce(&mut ChildSpawnerCommands)) {
-    commands
-        .spawn((
-            MenuRoot,
-            Node {
-                position_type: PositionType::Absolute,
-                width: percent(100),
-                height: percent(100),
-                ..default()
-            },
-            BackgroundColor(MENU_SCRIM),
-        ))
-        .with_children(|screen| {
-            screen
-                .spawn((
-                    Node {
-                        width: vw(42),
-                        min_width: px(410),
-                        max_width: px(590),
-                        height: percent(100),
-                        padding: UiRect::axes(px(48), px(42)),
-                        flex_direction: FlexDirection::Column,
-                        justify_content: JustifyContent::SpaceBetween,
-                        border: UiRect::right(px(1)),
-                        ..default()
-                    },
-                    BackgroundColor(MENU_RAIL_BG),
-                    BorderColor::all(Color::srgba(0.30, 0.72, 0.92, 0.28)),
-                ))
-                .with_children(|rail| {
-                    rail.spawn(Node {
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(3),
-                        ..default()
-                    })
-                    .with_children(|brand| {
-                        brand.spawn((
-                            Text::new("CHEMGAME"),
-                            TextFont::from_font_size(42.0),
-                            TextColor(TEXT),
-                        ));
-                        brand.spawn((
-                            Node {
-                                width: px(112),
-                                height: px(3),
-                                margin: UiRect::vertical(px(7)),
-                                ..default()
-                            },
-                            BackgroundColor(MENU_ACCENT),
-                        ));
-                        brand.spawn(label("STATION CHEMISTRY DIVISION", 12.0, MENU_ACCENT));
-                        brand.spawn(label("A shift in the chemistry lab.", 14.0, TEXT_DIM));
-                    });
-                    rail.spawn(Node {
-                        width: percent(100),
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(7),
-                        ..default()
-                    })
-                    .with_children(body);
-                    rail.spawn(Node {
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(3),
-                        ..default()
-                    })
-                    .with_children(|footer| {
-                        footer.spawn(label(
-                            "ARROWS / D-PAD  NAVIGATE     ENTER / A  SELECT",
-                            10.0,
-                            TEXT_DIM,
-                        ));
-                        footer.spawn(label(
-                            format!("BUILD {}  /  SELECT A SHIFT", env!("CARGO_PKG_VERSION")),
-                            11.0,
-                            TEXT_DIM,
-                        ));
-                    });
-                });
-
-            screen
-                .spawn(button("Credits", MenuAction::OpenCredits))
-                .insert(Node {
-                    position_type: PositionType::Absolute,
-                    right: px(28),
-                    bottom: px(24),
-                    padding: UiRect::axes(px(16), px(8)),
-                    ..default()
-                });
-
-            screen
-                .spawn(button("Feedback", MenuAction::RequestFeedback))
-                .insert(Node {
-                    position_type: PositionType::Absolute,
-                    left: px(28),
-                    bottom: px(24),
-                    padding: UiRect::axes(px(16), px(8)),
-                    ..default()
-                });
-        });
-}
-
-fn landing_choice(title: &str, detail: &str, action: MenuAction) -> impl Bundle {
-    (
-        Button,
-        Node {
-            width: percent(100),
-            min_height: px(62),
-            padding: UiRect::axes(px(18), px(10)),
-            flex_direction: FlexDirection::Column,
-            align_items: AlignItems::FlexStart,
-            justify_content: JustifyContent::Center,
-            row_gap: px(1),
-            border: UiRect::left(px(4)),
-            border_radius: BorderRadius::right(px(5)),
-            ..default()
-        },
-        BackgroundColor(Color::srgb(0.13, 0.16, 0.21)),
-        BorderColor::all(Color::srgba(0.30, 0.72, 0.92, 0.48)),
-        crate::ui::ButtonTone::Utility,
-        action,
-        children![
-            (
-                Text::new(title.to_uppercase()),
-                TextFont::from_font_size(19.0),
-                TextColor(TEXT),
-            ),
-            (
-                Text::new(detail.to_string()),
-                TextFont::from_font_size(12.0),
-                TextColor(TEXT_DIM),
-            ),
-        ],
-    )
-}
 
 fn disabled_choice(title: &str, detail: &str) -> impl Bundle {
     (

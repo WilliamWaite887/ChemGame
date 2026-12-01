@@ -2,7 +2,7 @@
 //! `cargo run -- --solo --asset-tour target/asset-session/after`
 //! No save slot is loaded or written. Cameras use the real station renderer.
 use super::CaptureState;
-use crate::{AppState, lab::MapReady, player::PlayerCamera, session::SessionKind};
+use crate::{lab::MapReady, player::PlayerCamera, session::SessionKind, AppState};
 use bevy::{
     prelude::*,
     render::view::screenshot::{Screenshot, ScreenshotCaptured},
@@ -41,6 +41,7 @@ pub(super) fn register(app: &mut App) {
     super::cult_polish::register(app);
     super::cult_outfits::register(app);
     super::effect_tour::register(app);
+    super::steam_gallery::register(app);
     app.insert_resource(AssetTour {
         output,
         elapsed: -12.0,
@@ -55,6 +56,7 @@ pub(super) fn register(app: &mut App) {
             .after(super::cult_tour::ReviewUpdate)
             .after(super::effect_tour::ReviewUpdate)
             .after(super::cult_outfits::ReviewUpdate)
+            .after(super::steam_gallery::GalleryUpdate)
             .run_if(in_state(AppState::Playing))
             .run_if(resource_exists::<MapReady>)
             .run_if(resource_exists::<AssetTour>)
@@ -73,6 +75,7 @@ fn stop_tour(mut commands: Commands) {
     commands.remove_resource::<AssetTour>();
     commands.remove_resource::<super::cult_tour::CultReview>();
     commands.remove_resource::<super::effect_tour::EffectReview>();
+    commands.remove_resource::<super::steam_gallery::SteamGallery>();
     commands.remove_resource::<super::cult_outfits::OutfitReview>();
     commands.remove_resource::<crate::blob::visual_review::BlobReview>();
     commands.remove_resource::<crate::rogue_ai::visual_review::AiReview>();
@@ -198,6 +201,7 @@ fn tour(
     changeling: Option<Res<crate::changeling::presentation::review::ChangelingReview>>,
     spy: Option<Res<crate::spy::visual_review::SpyReview>>,
     outfits: Option<Res<super::cult_outfits::OutfitReview>>,
+    gallery: Option<Res<super::steam_gallery::SteamGallery>>,
 ) {
     if cult.as_ref().is_some_and(|review| !review.ready)
         || blob.as_ref().is_some_and(|review| !review.ready)
@@ -207,7 +211,9 @@ fn tour(
     {
         return;
     }
-    let views = if outfits.is_some() {
+    let views = if gallery.is_some() {
+        super::steam_gallery::VIEWS
+    } else if outfits.is_some() {
         super::cult_outfits::VIEWS
     } else if std::env::args().any(|arg| arg == "--cult-polish-tour") {
         super::cult_polish::VIEWS
@@ -238,6 +244,17 @@ fn tour(
         return;
     }
     tour.elapsed += time.delta_secs();
+    if gallery.is_some() && tour.shot > tour.saved {
+        if tour.failed || tour.elapsed > 60.0 {
+            error!(
+                "Steam gallery incomplete: saved {} of {} screenshots",
+                tour.saved,
+                views.len()
+            );
+            exit.write(AppExit::error());
+        }
+        return;
+    }
     if tour.elapsed < 0.0 {
         return;
     }
@@ -263,17 +280,32 @@ fn tour(
         return;
     };
     let (name, eye, aim) = views[tour.shot];
+    let show_hud = gallery.is_some() && super::steam_gallery::show_hud(tour.shot);
+    let hallucination = gallery.is_some() && super::steam_gallery::is_hallucination(tour.shot);
+    let figure = gallery.as_ref().and_then(|take| take.figure);
+    let dwell = match (hallucination, tour.shot, figure) {
+        (true, 7, _) => 5.75,
+        (true, _, Some(_)) => 4.5,
+        (true, _, None) => 12.0,
+        _ => 3.0,
+    };
     // Reapply on every tick so incidental mouse movement cannot drift a pose.
-    *camera = Transform::from_translation(Vec3::from(eye)).looking_at(Vec3::from(aim), Vec3::Y);
+    let eye = Vec3::from(eye);
+    let aim = Vec3::from(aim);
+    let aim = figure.map_or(aim, |spot| {
+        super::steam_gallery::peripheral_aim(eye, aim, spot)
+    });
+    *camera = Transform::from_translation(eye).looking_at(aim, Vec3::Y);
     super::orient(&mut capture, &camera);
     if !tour.positioned {
         capture.free_camera = true;
-        capture.hide_hud = true;
-        capture.clean_camera = true;
+        capture.hide_hud = !show_hud;
+        capture.show_hud_while_detached = show_hud;
+        capture.clean_camera = !hallucination;
         super::orient(&mut capture, &camera);
         tour.positioned = true;
         tour.elapsed = 0.0;
-    } else if tour.elapsed >= 3.0 {
+    } else if tour.elapsed >= dwell {
         let path = tour.output.join(format!("{name}.png"));
         info!("asset tour capture {}", path.display());
         commands.spawn(Screenshot::primary_window()).observe(

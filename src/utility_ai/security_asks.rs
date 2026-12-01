@@ -35,11 +35,8 @@ use crate::orders::{
 use crate::radio::{RadioChannel, RadioEntry, RadioLog};
 
 /// Receipt name for the restraint kit, and its key in the ask book.
-const KIT_REQUEST: &str = "security:kit";
+pub(super) const KIT_REQUEST: &str = "security:kit";
 const KIT_KEY: &str = "kit";
-/// Store one working unit of restraint chemistry puts back: a full ask (10u)
-/// refills what one ordinary order used to, like Botany's tank.
-const KIT_PER_UNIT: f32 = 0.04;
 /// What one routine kit check uses, and how often one runs: about forty
 /// minutes from full, the old clock's pace.
 /// ponytail: flat constants; tune from a playtest log.
@@ -181,21 +178,32 @@ fn ask_for_security(
     mut state: ResMut<SecurityAsks>,
     mut intake: crate::order_intake::Intake,
     mut residents: crate::crew::AvailableResidents,
+    stock: (
+        Option<Res<super::aid::AidIntakes>>,
+        Query<(Entity, &crate::orders::RetainsDelivery, &PendingOrder)>,
+    ),
 ) {
+    let (intakes, visitors) = stock;
     let Some(db) = db else {
         return;
     };
     let now = time.elapsed_secs();
     // (key, remedy, plea, request)
     let mut wanted: Vec<(String, Remedy, String, String)> = Vec::new();
-    if supplies
+    let kit_empty = supplies
         .as_deref()
-        .is_some_and(|supplies| supplies.asking(Department::Security, 0))
-    {
+        .is_some_and(|supplies| supplies.run_out(Department::Security));
+    if !kit_empty {
+        super::remedies::withdraw_restock(&mut commands, KIT_REQUEST, &visitors);
+    }
+    let kit_coming = intakes
+        .as_deref()
+        .is_some_and(|intakes| intakes.stock_on_its_way(super::jobs::JobDomain::Security, now));
+    if kit_empty && !kit_coming {
         wanted.push((
             KIT_KEY.into(),
             Remedy::Restraint,
-            "The restraint kit's nearly empty. Last suspect walked straight past us. Whatever you've got that puts someone down without putting them in Medical.".into(),
+            "The restraint kit's empty. Last suspect walked straight past us. Whatever you've got that puts someone down without putting them in Medical.".into(),
             KIT_REQUEST.into(),
         ));
     } else {
@@ -320,6 +328,29 @@ fn hand_over_finds(
     }
 }
 
+/// Loads `units` of what subdues out of `contents` into the restraint kit,
+/// from the window or Security's supply intake alike. The kit is then that
+/// chemical: it is what an officer's restraint actually does.
+pub(super) fn stock_kit(
+    state: &mut SecurityAsks,
+    supplies: Option<&mut DepartmentSupplies>,
+    contents: &chem_sim::Solution,
+    units: Units,
+    db: &ChemDb,
+) {
+    if let Some(supplies) = supplies {
+        supplies.refill(
+            Department::Security,
+            units.as_f32() * super::supply::STOCK_PER_UNIT,
+        );
+    }
+    state.kit = contents
+        .iter()
+        .filter(|(id, _)| Remedy::Restraint.accepts(db.reagents.get(*id)))
+        .max_by_key(|(_, amount)| amount.raw())
+        .map(|(id, _)| db.reagents.get(id).key.clone());
+}
+
 /// What subdues restocks the kit; a report on a find or a trace tells
 /// Security what it had.
 #[allow(clippy::too_many_arguments)]
@@ -342,15 +373,7 @@ fn receive_security(
         let (speaker, line) = if receipt.request == KIT_REQUEST {
             let working = units_that_work(&receipt.accepted, Remedy::Restraint, &db);
             let line = if working >= Units::whole(REMEDY_UNITS) {
-                if let Some(supplies) = supplies.as_deref_mut() {
-                    supplies.refill(Department::Security, working.as_f32() * KIT_PER_UNIT);
-                }
-                state.kit = receipt
-                    .accepted
-                    .iter()
-                    .filter(|(id, _)| Remedy::Restraint.accepts(db.reagents.get(*id)))
-                    .max_by_key(|(_, amount)| amount.raw())
-                    .map(|(id, _)| db.reagents.get(id).key.clone());
+                stock_kit(&mut state, supplies.as_deref_mut(), &receipt.accepted, working, &db);
                 "That'll restock the kit. Cheers, Chemistry.".to_string()
             } else {
                 state
@@ -541,6 +564,16 @@ fn ask_for_first_aid(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Builds the schedule, which is where two of a system's own parameters
+    /// that clash (B0001) would panic: a clash no build or other test sees.
+    #[test]
+    fn the_schedule_builds_without_query_conflicts() {
+        let mut world = World::new();
+        let mut schedule = Schedule::default();
+        schedule.add_systems((ask_for_security, receive_security,));
+        schedule.initialize(&mut world).unwrap();
+    }
 
     fn db() -> ChemDb {
         ChemDb(

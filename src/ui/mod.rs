@@ -62,7 +62,9 @@ pub(crate) mod focus_card;
 pub(crate) mod icons;
 mod item_art;
 use item_art::{portrait, stored_portrait, ItemArt};
-mod medical;
+mod supply_intake;
+/// A department's identity colour, for its pages here and its signs in the lab.
+pub(crate) use shop::accent as department_accent;
 pub(crate) mod packager;
 mod reference;
 
@@ -231,7 +233,7 @@ pub(crate) fn machine_accent(kind: MachineKind) -> Color {
         MachineKind::DeliveryWindow => Color::srgb(0.96, 0.80, 0.36),
         MachineKind::StandingBoard => Color::srgb(0.40, 0.66, 0.98),
         MachineKind::Locker => Color::srgb(0.62, 0.70, 0.80),
-        MachineKind::MedicalSupplyIntake => Color::srgb(0.38, 0.80, 0.69),
+        MachineKind::SupplyIntake => Color::srgb(0.38, 0.80, 0.69),
         MachineKind::SynthesisBench => Color::srgb(0.3, 0.8, 0.8),
         MachineKind::Mailbox => Color::srgb(0.90, 0.58, 0.38),
         MachineKind::GlasswareRack => Color::srgb(0.70, 0.86, 0.95),
@@ -492,7 +494,8 @@ pub(crate) enum PanelAction {
     PackagerPour(bool),
     /// Fill, draw from or drain one stock tank at the open ChemMaster.
     Tank(Entity, crate::machines::tanks::TankOp),
-    DonateMedicalMedicine,
+    /// Send what is loaded in this department's supply intake.
+    Donate(Department),
     /// Hear a visitor's request through the delivery window being worked.
     HearRequest(Entity, u64),
     FocusPackageLabel,
@@ -1264,8 +1267,8 @@ struct PanelSignature {
     /// authority a frame later, so nothing else in this signature has changed
     /// by the time the click is handled.
     carried: Vec<(CarrySlot, StoredItem)>,
-    /// What is loaded in the Medical donation box, and whether it is sealed.
-    donation_box: Option<medical::DonationBox>,
+    /// What is loaded in the open supply intake, and whether it is sealed.
+    donation_box: Option<supply_intake::DonationBox>,
     /// Who is at the delivery window being worked.
     window_visitors: Vec<WindowVisitor>,
     /// The mailbox's fill and who is on the way to it, for the window and the
@@ -1703,8 +1706,9 @@ type ItemPortraits<'w, 's> = Query<
 #[derive(SystemParam)]
 struct StorageView<'w, 's> {
     stored: Query<'w, 's, (Entity, &'static Stored)>,
-    /// The Medical donation box's lock.
+    /// A supply intake's lock, and whose box it is.
     sealed: Query<'w, 's, &'static crate::machines::DonationSealed>,
+    intake_departments: Query<'w, 's, &'static crate::machines::IntakeDepartment>,
     /// The crosshair label every pickable thing already carries. Reading the
     /// name from here rather than matching on the item's type is what lets a
     /// locker list something this module has never heard of.
@@ -2360,8 +2364,8 @@ fn sync_panel(
     };
 
     let donation_box = match (open_machine, machine_parts) {
-        (Some(intake), Some((machine, ..))) if machine.kind == MachineKind::MedicalSupplyIntake => {
-            Some(medical::DonationBox::read(intake, &storage, &containers))
+        (Some(intake), Some((machine, ..))) if machine.kind == MachineKind::SupplyIntake => {
+            Some(supply_intake::DonationBox::read(intake, &storage, &containers))
         }
         _ => None,
     };
@@ -2493,12 +2497,10 @@ fn sync_panel(
         accepting_orders: shift.accepting_orders,
         social_view: board.social_view.clone(),
         social_residents: social_residents.clone(),
-        social_conditions: if matches!(mode, InteractionMode::Social { .. })
-            || machine_parts
-                .as_ref()
-                .is_some_and(|(machine, ..)| machine.kind == MachineKind::MedicalSupplyIntake)
-        {
+        social_conditions: if matches!(mode, InteractionMode::Social { .. }) {
             board.station_snapshot(board.social_view.department)
+        } else if let Some(donation) = &donation_box {
+            board.station_snapshot(donation.department)
         } else {
             StationStatusSnapshot::default()
         },
@@ -2736,7 +2738,12 @@ fn sync_panel(
                                                 px(8),
                                             ),
                                         ));
-                                        title.spawn(heading(machine.kind.label()));
+                                        title.spawn(heading(donation_box.as_ref().map_or_else(
+                                            || machine.kind.label().to_string(),
+                                            |donation| {
+                                                crate::machines::intake_label(donation.department)
+                                            },
+                                        )));
                                     });
                                     header.spawn(styled_button(
                                         "Close  (Esc)",
@@ -2914,12 +2921,14 @@ fn sync_panel(
                                                 reacting,
                                             );
                                         }
-                                        MachineKind::MedicalSupplyIntake => {
-                                            medical::intake_body(
+                                        MachineKind::SupplyIntake => {
+                                            let donation =
+                                                donation_box.as_ref().expect("intake box snapshot");
+                                            supply_intake::intake_body(
                                                 body,
                                                 &views.icons,
-                                                &board.station_snapshot(Department::Medical),
-                                                donation_box.as_ref().expect("intake box snapshot"),
+                                                &board.station_snapshot(donation.department),
+                                                donation,
                                             );
                                         }
                                         MachineKind::Locker => {
@@ -4046,8 +4055,10 @@ fn handle_panel_clicks(
                     id: *id,
                 });
             }
-            PanelAction::DonateMedicalMedicine => {
-                out.donate.write(crate::utility_ai::OfferAidRequested { department: Department::Medical });
+            PanelAction::Donate(department) => {
+                out.donate.write(crate::utility_ai::OfferAidRequested {
+                    department: *department,
+                });
             }
             PanelAction::Take(item) => {
                 out.take.write(TakeRequested {

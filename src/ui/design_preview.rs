@@ -168,7 +168,11 @@ fn medical_intake_fixture(world: &mut World, player: Entity, case: &str) {
         _ => None,
     };
     let intake = world
-        .spawn((Fixture, Machine::new(MachineKind::MedicalSupplyIntake)))
+        .spawn((
+            Fixture,
+            Machine::new(MachineKind::SupplyIntake),
+            crate::machines::IntakeDepartment(Department::Medical),
+        ))
         .id();
     world.entity_mut(player).insert((
         InteractionMode::UsingMachine(intake),
@@ -914,6 +918,7 @@ fn directory_fixture(world: &mut World, player: Entity, case: &str) {
                     },
                     supply_percent: (dept != Department::Medical)
                         .then_some([78, 15, 64, 91, 55, 24, 86][index]),
+                    takes_stock: true,
                 },
                 crate::utility_ai::PublicAidStatus {
                     department: dept,
@@ -1573,7 +1578,7 @@ fn render_ui_design_previews() {
                 .filter(|(action, ..)| {
                     matches!(
                         action,
-                        PanelAction::DonateMedicalMedicine | PanelAction::Close
+                        PanelAction::Donate(_) | PanelAction::Close
                     )
                 })
             {

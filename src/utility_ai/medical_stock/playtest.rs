@@ -89,7 +89,7 @@ fn seed(world: &mut World) -> Option<Checkpoint> {
     let intake = world
         .query::<(Entity, &crate::machines::Machine)>()
         .iter(world)
-        .find(|(_, machine)| machine.kind == crate::machines::MachineKind::MedicalSupplyIntake)
+        .find(|(_, machine)| machine.kind == crate::machines::MachineKind::SupplyIntake)
         .map(|(entity, _)| entity)?;
     let patient = world
         .query::<(Entity, &CrewMember, &super::super::UtilityAgent)>()

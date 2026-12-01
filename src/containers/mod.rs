@@ -1175,13 +1175,13 @@ fn spawn_starting_glassware(
         }
     }
     // The rest sit on the front edge of `bench.b` (TB 88, 140; world -3.5,
-    // -2.2), clear of its sockets.
-    for (kind, x) in [(ContainerKind::Syringe, -2.82), (ContainerKind::Mop, -2.50)] {
+    // -2.2, facing -Z toward the ChemMasters), clear of its sockets.
+    for (kind, x) in [(ContainerKind::Syringe, -4.18), (ContainerKind::Mop, -4.50)] {
         let height = kind.dimensions().1;
         spawn_container(
             &mut commands,
             kind,
-            Vec3::new(x, 0.95 + height * 0.5, -1.88),
+            Vec3::new(x, 0.95 + height * 0.5, -2.52),
         );
     }
 }

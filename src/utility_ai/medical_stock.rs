@@ -213,9 +213,10 @@ fn ask_for_stock(
     {
         return;
     }
-    let mut readings = super::medical::shelf_readiness(&intakes, &db);
-    readings.sort_by_key(|reading| reading.doses);
-    for reading in readings.into_iter().filter(|reading| reading.doses <= 1) {
+    // Only a class with no complete dose left: until then the desk's low
+    // warning and the supply intake leave stocking it to the chemist.
+    let readings = super::medical::shelf_readiness(&intakes, &db);
+    for reading in readings.into_iter().filter(|reading| reading.doses == 0) {
         let Some((need, _, _, key)) = CLASSES.iter().find(|entry| entry.2 == reading.injury) else {
             continue;
         };
@@ -418,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn a_consumed_dose_creates_one_class_restock_request_and_counts_incoming() {
+    fn an_emptied_class_creates_one_restock_request_and_counts_incoming() {
         let mut app = demand_app();
         app.update();
         assert_eq!(
@@ -428,17 +429,35 @@ mod tests {
                 .count(),
             0
         );
-        let id = app
+        let burns: Vec<_> = app
             .world()
             .resource::<AidIntakes>()
             .shelf(JobDomain::Medical)
-            .find(|batch| batch.provenance.claimed_label.as_deref() == Some("Kelotane"))
-            .unwrap()
-            .id;
+            .filter(|batch| batch.provenance.claimed_label.as_deref() == Some("Kelotane"))
+            .map(|batch| batch.id)
+            .collect();
+        // One dose left is low, which is the chemist's to restock from the
+        // box: nobody asks.
         app.world_mut()
             .resource_mut::<AidIntakes>()
-            .take_dose(id, DOSE)
+            .take_dose(burns[0], DOSE)
             .unwrap();
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world_mut()
+                .query::<&PendingOrder>()
+                .iter(app.world())
+                .count(),
+            0
+        );
+        // Empty sends Medical to the window.
+        for id in &burns[1..] {
+            app.world_mut()
+                .resource_mut::<AidIntakes>()
+                .take_dose(*id, DOSE)
+                .unwrap();
+        }
         app.update();
         app.update();
         let mut query = app.world_mut().query::<&PendingOrder>();

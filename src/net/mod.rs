@@ -63,7 +63,7 @@ pub mod steam;
 /// Explicit revision for replicated Rust types that are not represented by
 /// the authored chemistry catalogs below. Bump it when one of those wire
 /// shapes changes incompatibly.
-const PROTOCOL_REVISION: u64 = 65;
+const PROTOCOL_REVISION: u64 = 66;
 
 /// FNV-1a is deliberately small and `const`: the protocol id is derived at
 /// compile time from every catalog whose list position crosses the wire.
@@ -928,8 +928,9 @@ fn register_replication(app: &mut App) {
         .replicate::<Stored>()
         // Couriers on their way to the mailbox, for the delivery window's list.
         .replicate::<crate::mailbox::Parcel>()
-        // The Medical donation box's lock, which both ends' panels draw.
+        // A supply intake's lock and department, which both ends' panels draw.
         .replicate::<crate::machines::DonationSealed>()
+        .replicate::<crate::machines::IntakeDepartment>()
         .replicate::<Machine>()
         .replicate::<crate::bench::BenchState>()
         .replicate::<crate::bench::BenchAgitation>()

@@ -234,7 +234,9 @@ fn raise_flags(
     }
 }
 
-/// Whether `at` is on the chemist's side of a mailbox rooted at `mailbox`.
+/// Whether `at` is on the chemist's side of a machine worked from one face
+/// only, rooted at `mailbox`: this mailbox, or a supply intake whose
+/// department collects from behind the wall (`machines::from_behind`).
 pub fn on_chemist_side(mailbox: &Transform, at: Vec3) -> bool {
     (at - mailbox.translation).dot(mailbox.rotation * Vec3::Z) > 0.0
 }

@@ -16,6 +16,8 @@ mod cult_tour;
 #[cfg(debug_assertions)]
 mod effect_tour;
 #[cfg(debug_assertions)]
+mod steam_gallery;
+#[cfg(debug_assertions)]
 pub(crate) mod trailer;
 pub struct CapturePlugin;
 impl Plugin for CapturePlugin {
@@ -51,6 +53,7 @@ struct CaptureTitle;
 pub(crate) struct CaptureState {
     pub(crate) free_camera: bool,
     hide_hud: bool,
+    show_hud_while_detached: bool,
     keep_panels: bool,
     clean_camera: bool,
     title: bool,
@@ -64,6 +67,7 @@ impl Default for CaptureState {
         Self {
             free_camera: false,
             hide_hud: false,
+            show_hud_while_detached: false,
             keep_panels: true,
             clean_camera: true,
             title: false,
@@ -140,7 +144,9 @@ fn hide_hud(
         (With<Node>, Without<ChildOf>, Without<CaptureTitle>),
     >,
 ) {
-    let hide = (state.hide_hud || state.free_camera || state.title)
+    let hide = (state.hide_hud
+        || (state.free_camera && !state.show_hud_while_detached)
+        || state.title)
         && !std::env::args().any(|arg| arg == "--cult-polish-tour");
     let panels = state.keep_panels && !state.free_camera && !state.title;
     state.hidden.retain(|entity, _| roots.contains(*entity));

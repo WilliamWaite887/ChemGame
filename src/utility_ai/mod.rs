@@ -122,6 +122,8 @@ pub use service::{
 };
 pub use social::{RoomAppeal, RoomAppealReason, SocialCooldowns};
 pub use supply::DepartmentSupplies;
+pub(crate) use aid::MEDICAL_SHELF_DOSES;
+pub(crate) use supply::{class_name, stock_classes, STOCK_PER_UNIT};
 pub use tuning::{
     ActionTuning, AppealWeights, BreakThresholds, NeedRates, NeedsTuning, StartingNeeds,
     TuningError,

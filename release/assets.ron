@@ -31,6 +31,7 @@
                 (root: "ui/chemistry_book/icons", extensions: ["png"]),
                 // Inventory icons, loaded by name in src/ui/item_art.rs.
                 (root: "ui/items", extensions: ["png"]),
+                (root: "ui/menu", extensions: ["png"]),
             ],
         ),
     ],
@@ -92,9 +93,10 @@
         "sounds/sound_misc_ui_toggleoffcombat.ogg",
     ],
 
-    // These machine, character and antagonist visuals are loaded by name at runtime. Directory rules
-    // above pack them, while this list makes a missing export fail the build.
+    // The directory rules pack these runtime assets. This list catches missing exports.
     required_files: [
+        "ui/menu/lab.png",
+        "ui/menu/title.png",
         "data/lab.bench.ron",
         "data/lab.hplc.ron",
         "data/lab.packager.ron",

@@ -132,7 +132,7 @@ pub(super) fn carried_footer(
         | MachineKind::ReactionChamber => 1,
         MachineKind::StandingBoard
         | MachineKind::Locker
-        | MachineKind::MedicalSupplyIntake
+        | MachineKind::SupplyIntake
         | MachineKind::Mailbox
         | MachineKind::SynthesisBench
         | MachineKind::GlasswareRack => return,

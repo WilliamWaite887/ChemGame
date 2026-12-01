@@ -69,7 +69,7 @@ impl ShopView {
     }
 }
 
-pub(super) fn accent(department: Department) -> Color {
+pub(crate) fn accent(department: Department) -> Color {
     match department {
         Department::Medical => Color::srgb(0.48, 0.86, 0.76),
         Department::Security => Color::srgb(0.96, 0.56, 0.48),

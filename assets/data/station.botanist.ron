@@ -28,6 +28,9 @@
             reagent: "ammonia",
             amount: 30,
             plea: "The nutrient tank's nearly dry. Service gets a budget for garnish; we get whatever's left. Feed stock, if you've got it.",
+            // When the chemist keeps the tank fed from Botany's supply intake,
+            // so it never runs low: he comes to meet whoever is doing it.
+            stocked_plea: Some("So you're the one keeping our tank fed. First time anyone has. Spare feed stock? The beds drink whatever you send."),
         ),
         (
             reagent: "diethylamine",

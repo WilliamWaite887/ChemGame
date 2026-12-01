@@ -176,3 +176,8 @@ src/lab/asset_checks.rs
 src/bench/equipment_preview.rs
 tools/release_support.py
 tools/release_support.py
+art-source/steam-refresh/export_capsules.ps1
+art-source/steam-refresh/render_key_art.py
+promo-art/Chem-Game-Steam-refresh.zip
+promo-art/steam-refresh/steam-store-copy.md
+promo-art/steam-refresh/README.md

@@ -1,15 +1,17 @@
-//! The deliberate supply handoff and the focused medicine comparison share
-//! the normal manual, scoring and chemical simulation.
+//! A department's supply intake: the donation box, and for Medical the shelf
+//! it stocks.
 use super::*;
 
-/// What is in the Medical donation box, as the panel draws it.
+/// What is in a supply intake, as the panel draws it.
 ///
 /// Only visible container information belongs here. A plausible label does
 /// not certify the chemistry, and this readout must not identify its contents.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct DonationBox {
+    /// Whose box it is.
+    pub(super) department: Department,
     loaded: Vec<BoxedBottle>,
-    /// The labels of a sent donation still waiting for a medic.
+    /// The labels of a sent donation still waiting for the department's staff.
     sealed: Option<Vec<String>>,
 }
 
@@ -17,7 +19,8 @@ pub(super) struct DonationBox {
 struct BoxedBottle {
     item: StoredItem,
     amount: Units,
-    /// Why Medical would refuse it. The server judges the same things again.
+    /// Why the department would refuse it. The server judges the same things
+    /// again.
     problem: Option<&'static str>,
 }
 
@@ -30,6 +33,12 @@ enum Tile<'a> {
 
 impl DonationBox {
     pub(super) fn read(intake: Entity, view: &StorageView, containers: &SlotContents) -> Self {
+        let department = view
+            .intake_departments
+            .get(intake)
+            .map_or(Department::Medical, |owner| owner.0);
+        // Only Medical stocks by label.
+        let needs_label = department == Department::Medical;
         let loaded = stored_in(intake, &view.stored)
             .into_iter()
             .map(|item| {
@@ -41,7 +50,7 @@ impl DonationBox {
                 let amount = container.map_or(Units::ZERO, |c| c.solution.total_volume());
                 let problem = if !amount.is_positive() {
                     Some("Empty")
-                } else if !labelled {
+                } else if needs_label && !labelled {
                     Some("No label")
                 } else if container
                     .is_some_and(|c| chem_sim::is_reacting(&c.solution, &view.db.reactions))
@@ -58,6 +67,7 @@ impl DonationBox {
             })
             .collect();
         Self {
+            department,
             loaded,
             sealed: view.sealed.get(intake).ok().map(|sealed| sealed.0.clone()),
         }
@@ -167,9 +177,19 @@ pub(super) fn intake_body(
     donation: &DonationBox,
 ) {
     use crate::machines::DONATION_BOX_CAPACITY;
-    use crate::utility_ai::{AidState, StockLevel};
-    let accent = machine_accent(MachineKind::MedicalSupplyIntake);
+    use crate::utility_ai::AidState;
+    let accent = machine_accent(MachineKind::SupplyIntake);
     let warning = Color::srgb(0.96, 0.77, 0.42);
+    let aid = status
+        .get(donation.department)
+        .and_then(|department| department.aid.as_ref());
+    // What the department has and takes comes first, so the chemist can
+    // choose a batch before filling bottles for it.
+    if donation.department == Department::Medical {
+        medicine_shelf(panel, aid, accent, warning);
+    } else {
+        store_header(panel, icons, donation.department, status);
+    }
     panel
         .spawn((
             Node {
@@ -196,7 +216,11 @@ pub(super) fn intake_body(
                 .with_children(|header| {
                     header.spawn(label("DONATION BOX", 12.0, accent));
                     match &donation.sealed {
-                        Some(_) => header.spawn(label("Waiting for Medical", 13.0, warning)),
+                        Some(_) => header.spawn(label(
+                            format!("Waiting for {}", donation.department.label()),
+                            13.0,
+                            warning,
+                        )),
                         None => header.spawn(label(
                             format!("{} / {DONATION_BOX_CAPACITY}", donation.loaded.len()),
                             13.0,
@@ -211,11 +235,11 @@ pub(super) fn intake_body(
                 };
                 box_tile(handoff, icons, tile, warning);
             }
-            // A sent box has nothing to press until Medical collects it.
+            // A sent box has nothing to press until its staff collect it.
             if donation.sealed.is_none() {
                 handoff.spawn(styled_button(
                     "Donate",
-                    PanelAction::DonateMedicalMedicine,
+                    PanelAction::Donate(donation.department),
                     if donation.can_donate() {
                         ButtonTone::Primary
                     } else {
@@ -225,9 +249,7 @@ pub(super) fn intake_body(
             }
         });
 
-    let aid = status
-        .get(Department::Medical)
-        .and_then(|department| department.aid.as_ref());
+    let who = donation.department.label();
     if let Some(aid) = aid {
         if let Some(notice) = &aid.notice {
             panel
@@ -249,35 +271,43 @@ pub(super) fn intake_body(
             let (title, detail, color) = match state {
                 AidState::AwaitingAssessment => (
                     "Received / Awaiting assessment",
-                    "Staff will assess this batch before shelving it.",
+                    "Staff will assess this batch before shelving it.".to_string(),
                     warning,
                 ),
                 AidState::Accepted => (
                     "Accepted / Shelving",
-                    "Staff are moving this batch into treatment stock.",
+                    "Staff are moving this batch into stock.".to_string(),
                     accent,
                 ),
-                AidState::Stored => ("Stored", "Available for treatment.", GOOD_TEXT),
+                AidState::Stored => ("Stored", "Available for use.".to_string(), GOOD_TEXT),
                 AidState::ReservedForUse => (
                     "In use",
-                    "Medical has reserved medicine for treatment.",
+                    format!("{who} has reserved this batch for use."),
                     accent,
                 ),
                 AidState::Used => (
                     "Used",
-                    "This batch has been used for treatment.",
+                    "This batch has been used up.".to_string(),
                     TEXT_SECONDARY,
                 ),
-                AidState::Returned => ("Returned", "Medical has returned this batch.", warning),
-                AidState::Rejected => ("Rejected", "Medical has set this batch aside.", ERROR_TEXT),
+                AidState::Returned => (
+                    "Returned",
+                    format!("{who} has returned this batch."),
+                    warning,
+                ),
+                AidState::Rejected => (
+                    "Rejected",
+                    format!("{who} has set this batch aside."),
+                    ERROR_TEXT,
+                ),
                 AidState::Quarantined => (
                     "Quarantined",
-                    "Medical has set this batch aside.",
+                    format!("{who} has set this batch aside."),
                     ERROR_TEXT,
                 ),
                 AidState::Disposed => (
                     "Disposed",
-                    "Medical has disposed of this batch.",
+                    format!("{who} has disposed of this batch."),
                     TEXT_SECONDARY,
                 ),
             };
@@ -311,7 +341,49 @@ pub(super) fn intake_body(
                 });
         }
     }
+}
 
+/// A department's store over its box: how full it is, what it takes and how
+/// much more will fit.
+fn store_header(
+    panel: &mut ChildSpawnerCommands,
+    icons: &BookIconAssets,
+    department: Department,
+    status: &StationStatusSnapshot,
+) {
+    let Some(snapshot) = status.get(department) else {
+        return;
+    };
+    super::crew_directory::reserve_gauge(panel, department, snapshot, icons);
+    let classes = crate::utility_ai::stock_classes(department);
+    let line = if classes.is_empty() {
+        format!("{} takes no stock from Chemistry.", department.label())
+    } else {
+        let takes = classes
+            .iter()
+            .map(|class| crate::utility_ai::class_name(*class))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        match snapshot.status.as_ref().and_then(|status| status.supply_percent) {
+            Some(percent) => format!(
+                "Takes {takes} · room for {}u",
+                (f32::from(100 - percent.min(100)) / 100.0 / crate::utility_ai::STOCK_PER_UNIT)
+                    .floor() as u32
+            ),
+            None => format!("Takes {takes}"),
+        }
+    };
+    panel.spawn(label(line, 14.0, TEXT_SECONDARY));
+}
+
+/// Medical's shelf: complete doses per class, and what is on its way.
+fn medicine_shelf(
+    panel: &mut ChildSpawnerCommands,
+    aid: Option<&crate::utility_ai::PublicAidStatus>,
+    accent: Color,
+    warning: Color,
+) {
+    use crate::utility_ai::StockLevel;
     panel
         .spawn(Node {
             width: percent(100),
@@ -327,9 +399,16 @@ pub(super) fn intake_body(
             header.spawn(label(
                 "MEDICINE SHELF",
                 13.0,
-                section_title_color(MachineKind::MedicalSupplyIntake),
+                section_title_color(MachineKind::SupplyIntake),
             ));
-            header.spawn(label("1 complete dose = 5u", 12.0, TEXT_SECONDARY));
+            header.spawn(label(
+                format!(
+                    "1 complete dose = 5u · holds {} a class",
+                    crate::utility_ai::MEDICAL_SHELF_DOSES
+                ),
+                12.0,
+                TEXT_SECONDARY,
+            ));
         });
     panel
         .spawn(Node {
@@ -440,7 +519,7 @@ mod tests {
             .world_mut()
             .query::<(Entity, &Machine)>()
             .iter(app.world())
-            .find(|(_, machine)| machine.kind == MachineKind::MedicalSupplyIntake)
+            .find(|(_, machine)| machine.kind == MachineKind::SupplyIntake)
             .unwrap()
             .0;
         let text = |app: &mut App| -> Vec<String> {
@@ -454,7 +533,7 @@ mod tests {
             app.world_mut()
                 .query::<(&PanelAction, &ButtonTone)>()
                 .iter(app.world())
-                .find(|(action, _)| matches!(action, PanelAction::DonateMedicalMedicine))
+                .find(|(action, _)| matches!(action, PanelAction::Donate(Department::Medical)))
                 .map(|(_, tone)| *tone)
         };
         app.update();

@@ -283,6 +283,7 @@ fn department_status(
             workers_total: 3,
             supply: crate::utility_ai::StockLevel::Stocked,
             supply_percent: Some(84),
+            takes_stock: true,
         }),
         aid: None,
     })
@@ -369,6 +370,7 @@ fn donated_contents_appear_only_as_the_claim_that_was_written_on_them() {
             workers_total: 3,
             supply: crate::utility_ai::StockLevel::Stocked,
             supply_percent: Some(84),
+            takes_stock: true,
         }),
         aid: Some(crate::utility_ai::PublicAidStatus {
             department: Department::Medical,
@@ -398,6 +400,7 @@ fn medical_shelf_readiness_is_shown_per_injury_even_before_a_donation() {
             workers_total: 4,
             supply: crate::utility_ai::StockLevel::Stocked,
             supply_percent: Some(84),
+            takes_stock: true,
         }),
         aid: Some(crate::utility_ai::PublicAidStatus {
             department: Department::Medical,

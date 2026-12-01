@@ -440,6 +440,29 @@ fn simultaneous_generators_share_two_reservations_and_oldest_due_goes_next() {
     assert!(newer.is_none() && older.is_some());
 }
 
+/// A restock leaves the window's last free place to an incident: with one
+/// visitor waiting, the restock is held and a fault still gets in.
+#[test]
+fn a_restock_leaves_the_last_place_at_the_window_to_an_incident() {
+    let mut app = app();
+    visitor(&mut app, 1);
+    app.world_mut()
+        .run_system_once(clear_frame_reservations)
+        .unwrap();
+    let (restock, fault) = app
+        .world_mut()
+        .run_system_once(|mut intake: Intake| {
+            let mut timer = Timer::default();
+            (
+                intake.admit(RequestSource::Restock, "Restocker", &mut timer, false),
+                intake.admit(RequestSource::Engineering, "Tech", &mut timer, false),
+            )
+        })
+        .unwrap();
+    assert!(restock.is_none(), "the restock waits");
+    assert!(fault.is_some(), "and does not hold the fault up behind it");
+}
+
 /// Falsified by a counter that floods: accepted work holds the door too, one
 /// job at a time through the director's opening and three after it.
 #[test]

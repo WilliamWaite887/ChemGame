@@ -867,11 +867,9 @@ fn apply_service_job_results(
         {
             continue;
         }
-        if work.kind == super::janitor::CLEAN_FLOOR_KIND {
-            continue;
-        }
+        // Another system's Service ticket: the janitor's floor, the supply
+        // box's pickup.
         let Some(kind) = ServiceJobKind::from_id(&work.kind) else {
-            board.cancel(id);
             continue;
         };
 

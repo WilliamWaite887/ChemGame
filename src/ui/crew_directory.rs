@@ -584,7 +584,7 @@ fn stocks(
     });
 }
 
-fn reserve_gauge(
+pub(super) fn reserve_gauge(
     parent: &mut ChildSpawnerCommands,
     department: Department,
     status: &DepartmentStatusSnapshot,

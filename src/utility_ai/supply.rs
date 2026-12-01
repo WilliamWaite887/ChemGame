@@ -13,7 +13,7 @@ use rand::prelude::*;
 use super::aid::StockLevel;
 use super::jobs::JobDomain;
 use crate::instability::StabilityEvent;
-use crate::orders::{Department, OrderKind, OrderResolved, Shift};
+use crate::orders::{Department, Need, OrderKind, OrderResolved, Remedy, Shift};
 use crate::radio::{RadioEntry, RadioLog};
 
 /// Seconds after entering the station before anything runs down, so a co-op
@@ -79,6 +79,82 @@ pub(crate) fn self_stocked(department: Department) -> bool {
     )
 }
 
+/// What a department stocks from its supply intake: the jobs a donated bottle
+/// has to do, judged on what is really in it (`Remedy::accepts`). Medical
+/// accepts its bottles by label instead, so its classes only decide what a
+/// donation is worth. Empty: the department takes no stock from Chemistry.
+pub(crate) fn stock_classes(department: Department) -> &'static [Remedy] {
+    const MEDICAL: [Remedy; 5] = [
+        Remedy::Stock(Need::Burns),
+        Remedy::Stock(Need::Bleeding),
+        Remedy::Stock(Need::Poisoning),
+        Remedy::Stock(Need::Breathing),
+        Remedy::Stock(Need::Concussion),
+    ];
+    match department {
+        Department::Medical => &MEDICAL,
+        Department::Botany => &[Remedy::Fertiliser],
+        Department::Security => &[Remedy::Restraint],
+        Department::Engineering | Department::Cargo | Department::Service | Department::Bridge => {
+            &[]
+        }
+    }
+}
+
+/// What a stock class is called on the lab's signs and the intake panel.
+pub(crate) fn class_name(class: Remedy) -> &'static str {
+    match class {
+        Remedy::Stock(need) | Remedy::Treat(need) => super::medical_stock::CLASSES
+            .iter()
+            .find(|(class, ..)| *class == need)
+            .map_or("Medicine", |(_, _, name, _)| *name),
+        Remedy::Fertiliser => "Fertiliser",
+        Remedy::Restraint => "Restraint",
+        Remedy::Coolant => "Coolant",
+        Remedy::Suppressant => "Suppressant",
+        Remedy::Sealant => "Sealant",
+        Remedy::Heat => "Igniter",
+        Remedy::Charge => "Charge",
+        Remedy::Wash(_) => "Cleaner",
+        Remedy::Pesticide => "Pesticide",
+        Remedy::Sterilant => "Sterilant",
+        Remedy::Analysis => "Analysis",
+    }
+}
+
+/// The units in `contents` that do one of `department`'s stock jobs.
+pub(crate) fn working_units(
+    department: Department,
+    contents: &chem_sim::Solution,
+    db: &crate::chem_data::ChemDb,
+) -> chem_sim::Units {
+    let classes = stock_classes(department);
+    contents
+        .iter()
+        .filter(|(id, _)| {
+            let reagent = db.reagents.get(*id);
+            classes.iter().any(|class| class.accepts(reagent))
+        })
+        .fold(chem_sim::Units::ZERO, |sum, (_, amount)| sum + amount)
+}
+
+/// The least one piece of a department's work takes from its store.
+fn smallest_draw(department: Department) -> f32 {
+    match department {
+        Department::Botany => super::botany::FEED_DRAW,
+        Department::Security => super::security_asks::KIT_DRAW,
+        _ => 0.0,
+    }
+}
+
+/// How much of a department's store one working unit puts back: 25 units
+/// fill it from empty.
+pub(crate) const STOCK_PER_UNIT: f32 = 0.04;
+
+/// Working units a donation needs to pay one delivery: 0.4 of a store, what
+/// one window restock order used to put back.
+pub(crate) const UNITS_PER_DELIVERY: f32 = 10.0;
+
 /// The director pushes a rate here; supplies never inspect director state.
 /// Accumulate weighted seconds so a rate change inside a ten-second stock
 /// tick applies only to the time spent at that rate.
@@ -112,6 +188,16 @@ pub struct DepartmentSupplies {
     /// (the Blob), 0 to 1. Work slows and accidents rise with it. Session
     /// state, rewritten every tick by whoever owns the growth; never saved.
     infestation: HashMap<Department, f32>,
+    /// The reading each department's desk last spoke about. Kept between
+    /// frames because Botany and Security draw their stores in their own
+    /// systems, so a drop rarely happens inside [`run_supplies`].
+    announced: HashMap<Department, StockLevel>,
+    /// Departments whose store Chemistry has no answer for, made or ready to
+    /// study ([`mark_offline_reserves`]). The department copes without it: nothing
+    /// is drawn, it never reads low or out, and nobody is sent to the window.
+    /// A useful bottle that reaches its box still goes in. Empty by default,
+    /// so a store is online until the lab is shown not to have an answer.
+    offline: HashSet<Department>,
     /// Departments whose terminal the rogue AI holds, 0 to 1. Session state,
     /// rewritten every tick by `rogue_ai`; never saved.
     interference: HashMap<Department, f32>,
@@ -162,8 +248,38 @@ impl DepartmentSupplies {
         self.out_for.remove(&department);
     }
 
-    /// Takes `amount` from this department's store, if it has that much.
+    /// Below [`LOW`]: the department works slower and less safely.
+    pub(crate) fn running_low(&self, department: Department) -> bool {
+        self.online(department) && self.level(department) < LOW
+    }
+
+    /// Not enough left for the department's next piece of work: Botany cannot
+    /// feed a bed, Security cannot check its kit. The reading, the shortage
+    /// penalties and the urgent window visit all turn on this one line, so a
+    /// tank with a few dregs in it never stalls a bed while nobody asks.
+    pub(crate) fn run_out(&self, department: Department) -> bool {
+        let level = self.level(department);
+        self.online(department) && (level <= 0.0 || level < smallest_draw(department))
+    }
+
+    /// Whether Chemistry can make, or study, something this department's
+    /// store takes, so the store is drawn down and the department needs the
+    /// chemist.
+    pub(crate) fn online(&self, department: Department) -> bool {
+        !self.offline.contains(&department)
+    }
+
+    /// How many working units this department's store has room for.
+    pub(crate) fn room_units(&self, department: Department) -> f32 {
+        (1.0 - self.level(department)).max(0.0) / STOCK_PER_UNIT
+    }
+
+    /// Takes `amount` from this department's store, if it has that much. An
+    /// offline store is not drawn: the department copes without it.
     pub(crate) fn draw(&mut self, department: Department, amount: f32) -> bool {
+        if !self.online(department) {
+            return true;
+        }
         let level = self.level(department);
         if level < amount {
             return false;
@@ -174,6 +290,9 @@ impl DepartmentSupplies {
 
     /// Takes up to `amount`: whatever is left, when that is less.
     pub(crate) fn use_up(&mut self, department: Department, amount: f32) {
+        if !self.online(department) {
+            return;
+        }
         let level = self.level(department);
         self.set(department, level - amount);
     }
@@ -185,8 +304,11 @@ impl DepartmentSupplies {
         self.levels.insert(department, level.clamp(0.0, 1.0));
     }
 
-    /// `0` at or above [`LOW`], `1` when empty.
+    /// `0` at or above [`LOW`], `1` when empty, and `0` while offline.
     fn shortage(&self, department: Department) -> f32 {
+        if !self.online(department) {
+            return 0.0;
+        }
         ((LOW - self.level(department)) / LOW).clamp(0.0, 1.0)
     }
 
@@ -219,7 +341,9 @@ impl DepartmentSupplies {
 
     pub fn reading(&self, department: Department) -> StockLevel {
         let level = self.level(department);
-        if level <= 0.0 {
+        if !self.online(department) {
+            StockLevel::Stocked
+        } else if self.run_out(department) {
             StockLevel::Out
         } else if level < LOW {
             StockLevel::Low
@@ -312,8 +436,6 @@ pub(crate) fn run_supplies(
     mut shift: Option<ResMut<Shift>>,
     mut radio: Option<ResMut<RadioLog>>,
 ) {
-    let before = Department::ALL.map(|department| supplies.reading(department));
-
     // Only honest, completed work for the department's own crew: an illicit
     // or antagonist order is not the department being supplied.
     for report in resolved.read() {
@@ -362,14 +484,14 @@ pub(crate) fn run_supplies(
                 }
                 // Drawn down by real work (feeding beds, checking kit), not
                 // by the clock.
-                if !self_stocked(department) {
+                if !self_stocked(department) && supplies.online(department) {
                     let level = supplies.level(department);
                     supplies.set(
                         department,
                         level - background_elapsed / FULL_TO_EMPTY_SECONDS,
                     );
                 }
-                if supplies.level(department) > 0.0 {
+                if !supplies.run_out(department) {
                     supplies.out_for.remove(&department);
                     continue;
                 }
@@ -387,12 +509,16 @@ pub(crate) fn run_supplies(
     }
 
     // Said on the radio as it gets worse, never as it recovers, so the player
-    // hears about a shortage without being told the same thing twice.
-    for (department, was) in Department::ALL.into_iter().zip(before) {
+    // hears about a shortage without being told the same thing twice. The
+    // first reading after a load is only noted.
+    for department in Department::ALL {
         if department == Department::Medical {
             continue;
         }
         let now = supplies.reading(department);
+        let Some(was) = supplies.announced.insert(department, now) else {
+            continue;
+        };
         if now >= was {
             continue;
         }
@@ -437,6 +563,53 @@ pub(crate) fn run_supplies(
     }
 }
 
+/// How often a store's online state is rechecked when nothing was learned.
+const ONLINE_CHECK_SECONDS: f32 = 5.0;
+
+/// Takes a department's store offline while Chemistry has no answer for it,
+/// and brings it online once the lab does: something it takes is makeable, or
+/// its recipe is ready to study, every input already obtainable. A store that
+/// comes online that way is how the station teaches discovery: Botany's tank
+/// runs low, and the fertiliser it needs is a recipe the book can already show
+/// whole, technique and all. Anything further out stays offline, so a store
+/// never asks for a recipe the chemist has no way yet to reach.
+///
+/// ponytail: one reserve per department, judged on any of its classes; judge
+/// each class once a department keeps several independent stores.
+fn mark_offline_reserves(
+    time: Res<Time>,
+    knowledge: Option<Res<crate::knowledge::Knowledge>>,
+    db: Option<Res<crate::chem_data::ChemDb>>,
+    mut supplies: ResMut<DepartmentSupplies>,
+    mut since: Local<f32>,
+) {
+    let (Some(knowledge), Some(db)) = (knowledge, db) else {
+        return;
+    };
+    *since += time.delta_secs();
+    if !knowledge.is_changed() && *since < ONLINE_CHECK_SECONDS {
+        return;
+    }
+    *since = 0.0;
+    let mut reachable = knowledge.available_reagents(&db);
+    reachable.extend(knowledge.development_reagents(&db));
+    let offline: HashSet<Department> = Department::ALL
+        .into_iter()
+        .filter(|department| *department != Department::Medical)
+        .filter(|department| {
+            let classes = stock_classes(*department);
+            !classes.is_empty()
+                && !reachable.iter().any(|reagent| {
+                    let reagent = db.reagents.get(*reagent);
+                    classes.iter().any(|class| class.accepts(reagent))
+                })
+        })
+        .collect();
+    if supplies.offline != offline {
+        supplies.offline = offline;
+    }
+}
+
 pub(super) fn register(app: &mut App) {
     app.init_resource::<DepartmentSupplies>()
         .add_message::<OrderResolved>()
@@ -449,7 +622,8 @@ pub(super) fn register(app: &mut App) {
         )
         .add_systems(
             Update,
-            run_supplies
+            (mark_offline_reserves, run_supplies)
+                .chain()
                 .after(crate::arc::director::DirectorDecisions)
                 .run_if(crate::net::is_authority)
                 .run_if(in_state(crate::AppState::Playing))
@@ -506,6 +680,79 @@ mod tests {
             campaign: None,
             counter_step: None,
         }
+    }
+
+    /// Builds the schedule, which is where two of a system's own parameters
+    /// that clash (B0001) would panic: a clash no build or other test sees.
+    #[test]
+    fn the_schedule_builds_without_query_conflicts() {
+        let mut world = World::new();
+        let mut schedule = Schedule::default();
+        schedule.add_systems((mark_offline_reserves, run_supplies));
+        schedule.initialize(&mut world).unwrap();
+    }
+
+    /// A store Chemistry has no answer for yet is out of play: work does not
+    /// draw it, it never reads low or out, and so nobody is sent and nothing
+    /// is charged. A useful bottle that reaches it still goes in.
+    #[test]
+    fn an_offline_store_is_never_drawn_short_or_charged() {
+        let mut supplies = DepartmentSupplies::default();
+        supplies.use_up(Department::Security, 0.99);
+        supplies.offline.insert(Department::Security);
+        let level = supplies.level(Department::Security);
+        assert!(supplies.draw(Department::Security, 0.5), "the work goes ahead");
+        supplies.use_up(Department::Security, 0.5);
+        assert_eq!(supplies.level(Department::Security), level, "and draws nothing");
+        assert!(!supplies.run_out(Department::Security));
+        assert!(!supplies.running_low(Department::Security));
+        assert_eq!(supplies.reading(Department::Security), StockLevel::Stocked);
+        assert_eq!(supplies.risk_scale(Department::Security), 1.0);
+        supplies.refill(Department::Security, 0.2);
+        assert!(supplies.level(Department::Security) > level, "a bottle still lands");
+    }
+
+    /// A fresh career's Botany is online: ammonia is not a recipe the chemist
+    /// knows yet, but it is ready to study, every input to hand, so the tank
+    /// draws down and its need leads the chemist to discover it.
+    #[test]
+    fn a_store_comes_online_when_its_answer_is_ready_to_study() {
+        let db = crate::chem_data::ChemDb(
+            chem_sim::ChemData::from_ron(
+                include_str!("../../assets/data/chem.reagents.ron"),
+                include_str!("../../assets/data/chem.reactions.ron"),
+            )
+            .unwrap(),
+        );
+        let knowledge = crate::knowledge::Knowledge::new(&db);
+        let ammonia = db.reagent("ammonia");
+        assert!(
+            !knowledge.available_reagents(&db).contains(&ammonia),
+            "this test is about an undiscovered fertiliser",
+        );
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .insert_resource(db)
+            .insert_resource(knowledge)
+            .init_resource::<DepartmentSupplies>()
+            .add_systems(Update, mark_offline_reserves);
+        app.update();
+        let supplies = app.world().resource::<DepartmentSupplies>();
+        assert!(supplies.online(Department::Botany));
+    }
+
+    /// Below the smallest draw is out, at it is not: Botany cannot feed a bed
+    /// on the dregs, and must not be left starving with nobody asking.
+    #[test]
+    fn out_means_too_little_for_the_next_piece_of_work() {
+        let mut supplies = DepartmentSupplies::default();
+        supplies.use_up(Department::Botany, 1.0 - super::super::botany::FEED_DRAW);
+        assert!(!supplies.run_out(Department::Botany), "exactly one feed left");
+        supplies.use_up(Department::Botany, 0.001);
+        assert!(supplies.run_out(Department::Botany));
+        assert_eq!(supplies.reading(Department::Botany), StockLevel::Out);
+        supplies.refill(Department::Botany, 10.0 * STOCK_PER_UNIT);
+        assert!(!supplies.run_out(Department::Botany), "one bottle recovers it");
     }
 
     /// The AFK run that asked for this: nothing delivered, lab never opened.

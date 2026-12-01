@@ -352,7 +352,19 @@ fn collect_loaded_map(
                         spot.lane
                     );
                 }
-                machines.insert_with_lane(id, kind, *transform, lane);
+                if kind == crate::machines::MachineKind::SupplyIntake {
+                    match crate::orders::Department::from_role(spot.department.trim()) {
+                        Some(department) => {
+                            machines.insert_intake(id, department, *transform);
+                        }
+                        None => warn!(
+                            "ignoring supply intake '{id}' with unknown department '{}'",
+                            spot.department
+                        ),
+                    }
+                } else {
+                    machines.insert_with_lane(id, kind, *transform, lane);
+                }
             } else {
                 warn!("ignoring machine_spot '{id}' with unknown kind '{kind_name}'");
             }
@@ -546,6 +558,18 @@ pub struct RoomSign {
     pub text: String,
 }
 
+/// The Mixing Hall's supply board, hung where the chemist works: the most
+/// pressing department need, and who else is short. Dressed and kept current
+/// by `lab::intake_signs`.
+#[point_class(
+    classname("supply_board"),
+    base(Transform),
+    color(255 160 64),
+    size(-52 -4 -10, 52 4 10),
+)]
+#[derive(Debug, Clone, Default)]
+pub struct SupplyBoard;
+
 const SIGN_WIDTH: f32 = 3.0;
 const SIGN_HEIGHT: f32 = 0.72;
 const SIGN_DEPTH: f32 = 0.08;
@@ -627,6 +651,11 @@ fn room_sign_text_mesh(text: &str) -> Mesh {
     pixel_sign_text_mesh(text, SIGN_WIDTH, SIGN_HEIGHT)
 }
 
+/// The clear border [`pixel_sign_text_mesh`] keeps inside the area it is
+/// given, across and down. Sized for the room signs: a smaller sign has to ask
+/// for its lettering plus this.
+pub(crate) const SIGN_TEXT_MARGIN: Vec2 = Vec2::new(0.26, 0.16);
+
 /// Lettering as real world-space geometry, fitted into `width` x `height`.
 ///
 /// `pub(crate)` for `freight`, which labels its chutes with the same five-by-
@@ -640,7 +669,14 @@ pub(crate) fn pixel_sign_text_mesh(text: &str, width: f32, height: f32) -> Mesh 
         .sum::<usize>()
         .saturating_sub(1)
         .max(1);
-    let cell = ((width - 0.26) / columns as f32).min((height - 0.16) / 7.0);
+    let cell = ((width - SIGN_TEXT_MARGIN.x) / columns as f32)
+        .min((height - SIGN_TEXT_MARGIN.y) / 7.0);
+    // An area inside its own margin gives a cell of zero, which draws nothing,
+    // or below zero, which draws the lettering backwards and upside down.
+    debug_assert!(
+        cell > 0.0,
+        "a {width} x {height} sign is inside its own margin: {text:?}"
+    );
     let pixel = cell * 0.78;
     let mut cursor = -(columns as f32 * cell) * 0.5;
 
@@ -1270,6 +1306,8 @@ pub struct MachineSpot {
     pub kind: String,
     /// Optional for ordinary machines; `public` or `medical` for a delivery window.
     pub lane: String,
+    /// The department a `SupplyIntake` stocks, e.g. `Medical`.
+    pub department: String,
 }
 
 /// Ordered bends of the separate pickup queue; coordinates belong to the map.
@@ -2216,6 +2254,7 @@ impl Plugin for LabTrenchBroomPlugin {
             .register_type::<CrisisSpot>()
             .register_type::<DoorSpot>()
             .register_type::<RoomSign>()
+            .register_type::<SupplyBoard>()
             // Not Quake classes — plain components the hooks write into the
             // scene world. The scene spawner panics on any component it cannot
             // find in the registry, so they have to be here too.

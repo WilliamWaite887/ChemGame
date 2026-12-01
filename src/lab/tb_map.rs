@@ -1797,6 +1797,7 @@ fn station_v2_lighting_stays_inside_the_shell_and_reaches_every_room() {
         "Botany Nursery",
         "Public Loop",
         "Maintenance",
+        "Supply Dock",
     ] {
         let bounds = named_bounds(room);
         assert!(!bounds.is_empty(), "{room} has no walkable floor");
@@ -2577,10 +2578,12 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
             width: 1.35,
             depth: 0.22,
         },
+        // Shared Storage's south wall holds the department boxes, so its
+        // board is on the east wall and its shelves flank Medical's box.
         Placement {
             kind: "chem.service_board",
-            origin: "-192 530 0",
-            angles: "0 180 0",
+            origin: "-16 308 0",
+            angles: "0 -90 0",
             mount: Mount::Wall,
             room: SHARED_STORAGE,
             width: 1.35,
@@ -2588,8 +2591,8 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "chem.supply_shelf",
-            origin: "-192 340 0",
-            angles: "0 180 0",
+            origin: "52 372 0",
+            angles: "0 0 0",
             mount: Mount::Wall,
             room: SHARED_STORAGE,
             width: 1.65,
@@ -2597,8 +2600,8 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         Placement {
             kind: "chem.supply_shelf",
-            origin: "-192 420 0",
-            angles: "0 180 0",
+            origin: "52 576 0",
+            angles: "0 0 0",
             mount: Mount::Wall,
             room: SHARED_STORAGE,
             width: 1.65,
@@ -7367,6 +7370,7 @@ fn every_entity_in_the_map_is_a_class_the_game_registers() {
         "escape_pod",
         "crisis_spot",
         "room_sign",
+        "supply_board",
     ];
 
     for entity in parse() {
@@ -7436,6 +7440,74 @@ fn shared_storage_is_a_destination_not_a_shortcut() {
         !rooms.iter().any(|room| room.starts_with("Maintenance")),
         "the walk into the lab came through maintenance: {rooms:?}"
     );
+}
+
+/// Six departments' supply intakes hang on Shared Storage's south wall, and
+/// each department's staff collect from the Supply Dock behind it: straight
+/// from their own department along the Public Loop, never through the lab or
+/// Medical, while the chemist reaches every box from inside.
+#[test]
+fn every_department_box_backs_onto_the_supply_dock() {
+    use crate::orders::Department;
+    let map = parse();
+    let areas = authored_walkable_areas();
+    let nav = NavGraph::build(&areas, NAV_RADIUS);
+    let lab = [
+        "Shared Storage",
+        "Prep & Storage",
+        "Mixing Hall",
+        "Reaction Bay",
+        "Analysis",
+        "Lobby",
+        "Medical",
+    ];
+    let marker = |id: &str| {
+        map.iter()
+            .find(|entity| property(entity, "id").as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("{MAP} has no `{id}`"))
+    };
+    for department in Department::ALL {
+        if department == Department::Medical {
+            continue;
+        }
+        let key = department.label().to_lowercase();
+        let intake = marker(&format!("{key}.supply_intake"));
+        assert_eq!(
+            property(intake, "department").as_deref(),
+            Some(department.label()),
+            "{key}'s box stocks another department",
+        );
+        let (x, z) = origin_xz(intake).unwrap();
+        let fit = super::MachineFit::from_placement(
+            MachineKind::SupplyIntake,
+            bevy::prelude::Transform::from_xyz(x, 1.0, z),
+        );
+        assert_eq!(areas.room_at(fit.base), Some("Shared Storage"));
+        assert!(
+            nav.path(crate::lab::SPAWN_SPOT, nav.standable_goal(fit.base.with_y(0.0)))
+                .is_some(),
+            "the chemist must reach {key}'s box",
+        );
+
+        let staff = marker(&format!("{key}.aid_intake"));
+        let (sx, sz) = origin_xz(staff).unwrap();
+        let standing = Vec3::new(sx, 0.0, sz);
+        assert_eq!(areas.room_at(standing), Some("Supply Dock"));
+        assert!(
+            (standing.x - x).abs() < 0.01 && standing.z > z,
+            "{key}'s staff must stand right behind its box",
+        );
+        let route = nav
+            .path(authored_department_home(department.label()), standing)
+            .unwrap_or_else(|| panic!("{key} staff cannot reach the Supply Dock"));
+        for step in &route {
+            assert!(
+                !areas.room_at(*step).is_some_and(|room| lab.contains(&room)),
+                "{key} staff walk through {:?} at {step}",
+                areas.room_at(*step),
+            );
+        }
+    }
 }
 
 /// The lobby is public: its floor meets nothing but the station's corridor, so
@@ -8106,8 +8178,38 @@ fn the_map_still_places_every_machine() {
         ),
         (
             "medical.supply_intake",
-            MachineKind::MedicalSupplyIntake,
+            MachineKind::SupplyIntake,
             Vec3::new(-11.75, 1.0, -1.15),
+        ),
+        (
+            "security.supply_intake",
+            MachineKind::SupplyIntake,
+            Vec3::new(-15.25, 1.0, 4.65),
+        ),
+        (
+            "cargo.supply_intake",
+            MachineKind::SupplyIntake,
+            Vec3::new(-13.9, 1.0, 4.65),
+        ),
+        (
+            "engineering.supply_intake",
+            MachineKind::SupplyIntake,
+            Vec3::new(-12.55, 1.0, 4.65),
+        ),
+        (
+            "botany.supply_intake",
+            MachineKind::SupplyIntake,
+            Vec3::new(-11.2, 1.0, 4.65),
+        ),
+        (
+            "service.supply_intake",
+            MachineKind::SupplyIntake,
+            Vec3::new(-9.85, 1.0, 4.65),
+        ),
+        (
+            "bridge.supply_intake",
+            MachineKind::SupplyIntake,
+            Vec3::new(-8.5, 1.0, 4.65),
         ),
         (
             "mailbox.main",
@@ -8116,11 +8218,22 @@ fn the_map_still_places_every_machine() {
         ),
     ];
 
+    // The compact fallback lab has no Medical wing, so no Shared Storage:
+    // Medical's hatch and locker, and the six boxes on its south wall, are the
+    // map's alone.
+    // ponytail: no-map builds take Medical donations only; give the fallback
+    // the other six boxes if a headless build ever needs them.
+    let map_only = |id: &str| {
+        matches!(id, "delivery.medical" | "locker.shared")
+            || (id.ends_with(".supply_intake") && id != "medical.supply_intake")
+    };
     let fallback = super::legacy_machine_spots();
-    // The compact fallback lab has no Medical wing, so no Shared Storage.
-    assert_eq!(fallback.len() + 2, EXPECTED.len());
+    assert_eq!(
+        fallback.len() + EXPECTED.iter().filter(|(id, ..)| map_only(id)).count(),
+        EXPECTED.len()
+    );
     for (id, kind, expected) in EXPECTED {
-        if matches!(*id, "delivery.medical" | "locker.shared") {
+        if map_only(id) {
             assert!(fallback.get(id).is_none());
             continue;
         }
@@ -8156,7 +8269,9 @@ fn the_map_still_places_every_machine() {
             "fallback `{id}` and authored map placement disagree",
         );
         let expected_facing = match *id {
-            "grinder.main" | "delivery.public" | "packager.main" => Vec3::NEG_Z,
+            "grinder.main" | "delivery.public" | "packager.main" | "bench.main" | "bench.b" => {
+                Vec3::NEG_Z
+            }
             "board.main" => Vec3::NEG_X,
             "reactor.main" => Vec3::X,
             _ => Vec3::Z,
@@ -8199,7 +8314,10 @@ fn the_map_still_places_every_machine() {
             "machine_spot `{id}` changed kind",
         );
         let expected_angles = match *id {
-            "grinder.main" | "delivery.public" | "packager.main" => "0 180 0",
+            "grinder.main" | "delivery.public" | "packager.main" | "bench.main" | "bench.b" => {
+                "0 180 0"
+            }
+            id if id.ends_with(".supply_intake") && id != "medical.supply_intake" => "0 180 0",
             "board.main" | "mailbox.main" => "0 -90 0",
             "delivery.medical" | "reactor.main" => "0 90 0",
             _ => "0 0 0",
@@ -8226,16 +8344,14 @@ fn the_map_still_places_every_machine() {
     }
 
     for kind in MachineKind::ALL {
-        let expected = if matches!(
-            kind,
+        let expected = match kind {
             MachineKind::ChemMaster5000
-                | MachineKind::SynthesisBench
-                | MachineKind::DeliveryWindow
-                | MachineKind::Locker
-        ) {
-            2
-        } else {
-            1
+            | MachineKind::SynthesisBench
+            | MachineKind::DeliveryWindow
+            | MachineKind::Locker => 2,
+            // One per department.
+            MachineKind::SupplyIntake => crate::orders::Department::ALL.len(),
+            _ => 1,
         };
         let kind_name = format!("{kind:?}");
         let actual = markers
@@ -8278,7 +8394,7 @@ fn medical_storage_is_against_the_ward_wall_and_the_mailbox_has_delivery_room_ac
         super::MachineFit::from_placement(kind, bevy::prelude::Transform::from_xyz(x, height, z))
     };
     let cabinet = placement("locker.shared", MachineKind::Locker);
-    let mailbox = placement("medical.supply_intake", MachineKind::MedicalSupplyIntake);
+    let mailbox = placement("medical.supply_intake", MachineKind::SupplyIntake);
     assert_eq!(areas.room_at(cabinet.base), Some("Medical"));
     assert_eq!(areas.room_at(mailbox.base), Some("Shared Storage"));
     assert_eq!(cabinet.base.y, 0.0);

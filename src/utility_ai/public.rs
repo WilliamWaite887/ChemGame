@@ -215,6 +215,9 @@ pub struct PublicDepartmentStatus {
     /// The real store, rounded to the precision shown by the directory.
     /// None means the store has not been published yet.
     pub supply_percent: Option<u8>,
+    /// Whether the department takes stock from its supply intake now: it
+    /// stocks something Chemistry can make. Medical always does.
+    pub takes_stock: bool,
 }
 
 impl PublicDepartmentStatus {
@@ -227,6 +230,7 @@ impl PublicDepartmentStatus {
             workers_total: 0,
             supply: super::StockLevel::Stocked,
             supply_percent: None,
+            takes_stock: false,
         }
     }
 }
@@ -590,6 +594,10 @@ fn project_department_status(
                 .as_deref()
                 .filter(|_| row.0 != crate::orders::Department::Medical)
                 .map(|s| (s.level(row.0) * 100.0).round() as u8),
+            takes_stock: row.0 == crate::orders::Department::Medical
+                || supplies.as_deref().is_some_and(|supplies| {
+                    !super::supply::stock_classes(row.0).is_empty() && supplies.online(row.0)
+                }),
         };
         // Change detection drives replication, so only write on a real change.
         if *status != next {
@@ -1214,6 +1222,7 @@ mod tests {
                 workers_total: 4,
                 supply: super::super::StockLevel::Low,
                 supply_percent: Some(12),
+                takes_stock: true,
             },
             PublicCrewStatus {
                 activity: PublicActivity::Working,

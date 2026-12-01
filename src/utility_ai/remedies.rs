@@ -74,6 +74,24 @@ impl Asks {
     }
 }
 
+/// Sends home whoever is still waiting to be heard about `request`, now the
+/// store it was for no longer needs it. Only restock visits: Aleksy carries
+/// the same request for his own reasons. An order already accepted is left
+/// to settle the ordinary way, since delivering it still stocks the store.
+pub(crate) fn withdraw_restock(
+    commands: &mut Commands,
+    request: &str,
+    visitors: &Query<(Entity, &RetainsDelivery, &crate::order_intake::PendingOrder)>,
+) {
+    for (visitor, retains, pending) in visitors {
+        if retains.request == request
+            && pending.context.source == crate::order_intake::RequestSource::Restock
+        {
+            crate::order_intake::withdraw_unheard(commands, visitor);
+        }
+    }
+}
+
 /// Sends a free worker of `role` to the counter with `order`, to keep what
 /// they are handed (`request` names it on the receipt). `None` if nobody can
 /// go right now.
@@ -102,6 +120,8 @@ pub(crate) fn send_tech(
     let context = intake.admit(
         if request.starts_with("medical:stock:") {
             crate::order_intake::RequestSource::MedicalStock
+        } else if request == super::TANK_REQUEST || request == super::security_asks::KIT_REQUEST {
+            crate::order_intake::RequestSource::Restock
         } else {
             crate::order_intake::RequestSource::Engineering
         },
