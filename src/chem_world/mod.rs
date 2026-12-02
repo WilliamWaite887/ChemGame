@@ -2063,6 +2063,7 @@ mod tests {
             patience: 30.0,
             waited: 0.0,
             remedy: None,
+            preferred_form: None,
         };
         let clean = solution(&db, "bicaridine", 5);
         assert!(order_authorizes_dose(

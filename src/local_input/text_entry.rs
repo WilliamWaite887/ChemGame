@@ -14,6 +14,7 @@ pub(crate) enum Target {
     Restock(Entity),
     SaveName,
     NewCareerName,
+    NotebookSearch,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -212,6 +213,7 @@ fn select_and_edit(
     packaging: Option<Res<crate::ui::packager::PackagingDraft>>,
     amount: Option<Res<crate::ui::packager::AmountDraft>>,
     bench: Option<Res<crate::bench::ui::BenchNumberDraft>>,
+    notebook: Option<Res<crate::ui::BookView>>,
     rename: Option<Res<crate::menu::PendingRename>>,
     new_career: Option<Res<crate::menu::PendingNewCareer>>,
     menu_screen: Option<Res<State<crate::menu::MenuScreen>>>,
@@ -242,6 +244,8 @@ fn select_and_edit(
                     crate::labels::MAX_LABEL,
                 )
             })
+        } else if let Some(text) = notebook.as_deref().and_then(crate::ui::BookView::notebook_search) {
+            Some((Target::NotebookSearch, text.into(), 64))
         } else {
             bench
                 .as_ref()

@@ -951,7 +951,7 @@ fn form_tile(
 }
 
 /// How many empties to order, what Miner Sato charges for them, and Buy:
-/// laid over a form tile. The carton arrives in the mailbox.
+/// laid over a form tile. Bought empties go straight onto its shelves.
 fn restock_menu(
     tile: &mut ChildSpawnerCommands,
     restock: &RestockDraft,

@@ -772,7 +772,6 @@ impl Plugin for LabPlugin {
                     crate::machines::packaging::dress_stock_cabinets,
                     crate::machines::packaging::tick_fills,
                     crate::machines::packaging::show_packagers,
-                    crate::machines::packaging::dress_cartons,
                 )
                     .chain()
                     .run_if(in_state(AppState::Playing)),

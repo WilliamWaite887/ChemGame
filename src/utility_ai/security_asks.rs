@@ -262,6 +262,7 @@ fn ask_for_security(
             },
             waited: 0.0,
             remedy: Some(remedy),
+            preferred_form: None,
         };
         match send_tech(
             &mut commands,
@@ -553,6 +554,7 @@ fn ask_for_first_aid(
         patience: PATIENCE,
         waited: 0.0,
         remedy: Some(remedy),
+        preferred_form: None,
     };
     commands
         .entity(officer)

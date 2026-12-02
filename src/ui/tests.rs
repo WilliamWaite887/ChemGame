@@ -1227,6 +1227,32 @@ fn book_fixture() -> (ChemDb, Knowledge) {
     (ChemDb(data), knowledge)
 }
 
+/// A recipe reads as parts and a yield, and is scaled to the order in hand in
+/// whole units, rounded up so the order is never short.
+#[test]
+fn a_recipe_reads_in_parts_and_scales_to_the_order() {
+    let (db, _) = book_fixture();
+    let kelotane = db.reactions.find("kelotane").unwrap();
+    let part = super::recipe_book::part_size(&kelotane.reactants);
+    assert_eq!(super::recipe_book::parts(kelotane.reactants[0].1, part), "1 part");
+    assert_eq!(super::recipe_book::yield_text(kelotane, kelotane.products[0].1), "as much as goes in");
+    let order = BookOrder {
+        entity: Entity::PLACEHOLDER,
+        label: String::new(),
+        wanted: crate::orders::Wanted::Exact(db.reagent("kelotane")),
+        amount: Units::whole(15),
+        success_base: 0,
+    };
+    let (line, for_order) = super::recipe_book::batch_line(&db, kelotane, Some(&order)).unwrap();
+    assert!(for_order);
+    assert_eq!(line, "For this order (15u): 8u Silicon · 8u Carbon  →  16u");
+    // Not this order's product: a bottle instead.
+    let order = BookOrder { wanted: crate::orders::Wanted::Exact(db.reagent("dylovene")), ..order };
+    let (line, for_order) = super::recipe_book::batch_line(&db, kelotane, Some(&order)).unwrap();
+    assert!(!for_order);
+    assert!(line.starts_with("For a bottle (30u): 15u Silicon"), "{line}");
+}
+
 /// A recipe card is tagged with the departments whose box takes its
 /// product, by the box's own judgement. Falsified by tagging sedatives for
 /// Security, which refuses medicine (playtest 2026-12-01: a box of chloral
@@ -1421,6 +1447,7 @@ fn the_glow_is_the_tier_a_clean_batch_would_earn() {
         entity: Entity::PLACEHOLDER,
         label: String::new(),
         wanted: Wanted::Remedy(Remedy::Treat(Need::Poisoning)),
+        amount: Units::whole(10),
         success_base,
     };
     let tier = |base, key| order(base).tier_for(&db, db.reagent(key));

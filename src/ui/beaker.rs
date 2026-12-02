@@ -5,6 +5,7 @@ use super::*;
 pub(super) const BEAKER_PREVIEW_WIDTH: f32 = 64.0;
 pub(super) const BEAKER_PREVIEW_HEIGHT: f32 = 96.0;
 pub(super) const BEAKER_BORDER_WIDTH: f32 = 2.0;
+const INSTRUMENT_PREVIEW_WIDTH: f32 = 46.0;
 // The glass's own corners, echoed on `BeakerFill` (bottom only - a liquid's
 // top edge is its flat surface, not a rounded lip) so the fill reads as
 // poured into this exact vessel rather than an unrelated rectangle clipped
@@ -33,6 +34,7 @@ pub(super) struct BeakerOf(pub(super) Entity);
 #[derive(Component, Clone, Copy)]
 pub(super) struct BeakerFillMask {
     pub(super) inner_height: f32,
+    minimum_visible: f32,
 }
 
 /// One continuous, vessel-shaped liquid layer revealed through
@@ -104,15 +106,58 @@ pub(super) fn beaker_preview(panel: &mut ChildSpawnerCommands, container: Option
 /// Scaled form used when a machine treats the vessel as its main instrument
 /// instead of a supporting thumbnail. Dynamic fill and hazard behavior remain
 /// shared with every compact preview through the same marker components.
-pub(super) fn beaker_preview_sized(
+pub(crate) fn beaker_preview_sized(
     panel: &mut ChildSpawnerCommands,
     container: Option<Entity>,
     width: f32,
     height: f32,
 ) {
+    liquid_preview(
+        panel,
+        container,
+        width,
+        height,
+        InstrumentGlass::Beaker,
+        true,
+    );
+}
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstrumentGlass {
+    Beaker,
+    Cylinder,
+}
+
+pub(crate) fn instrument_preview(
+    panel: &mut ChildSpawnerCommands,
+    container: Option<Entity>,
+    shape: InstrumentGlass,
+) {
+    let (width, height) = match shape {
+        InstrumentGlass::Beaker => (INSTRUMENT_PREVIEW_WIDTH, 49.0),
+        InstrumentGlass::Cylinder => (30.0, 40.0),
+    };
+    liquid_preview(panel, container, width, height, shape, false);
+}
+
+fn liquid_preview(
+    panel: &mut ChildSpawnerCommands,
+    container: Option<Entity>,
+    width: f32,
+    height: f32,
+    shape: InstrumentGlass,
+    show_reward: bool,
+) {
     let scale = (width / BEAKER_PREVIEW_WIDTH).clamp(1.0, 2.5);
-    let top_radius = (BEAKER_TOP_RADIUS * scale).min(8.0);
-    let bottom_radius = (BEAKER_BOTTOM_RADIUS * scale).min(30.0);
+    let (top_radius, bottom_radius, edge, minimum_visible) = match shape {
+        InstrumentGlass::Beaker => (
+            (BEAKER_TOP_RADIUS * scale).min(8.0),
+            (BEAKER_BOTTOM_RADIUS * scale).min(30.0),
+            Color::srgba(1.0, 1.0, 1.0, 0.16),
+            0.0,
+        ),
+        InstrumentGlass::Cylinder => (5.0, 5.0, Color::srgba(0.89, 0.72, 0.43, 0.73), 4.0),
+    };
     let bubble_size = (6.0 * scale.sqrt()).min(9.0);
     let inner_width = (width - BEAKER_BORDER_WIDTH * 2.0).max(0.0);
     let inner_height = (height - BEAKER_BORDER_WIDTH * 2.0).max(0.0);
@@ -124,6 +169,7 @@ pub(super) fn beaker_preview_sized(
         align_items: AlignItems::Center,
         row_gap: px(4),
         flex_shrink: 0.0,
+        min_width: px(if show_reward { width } else { INSTRUMENT_PREVIEW_WIDTH }),
         ..default()
     });
     stack.with_children(|panel| {
@@ -144,8 +190,11 @@ pub(super) fn beaker_preview_sized(
                 ..default()
             },
             BackgroundColor(Color::srgba(0.09, 0.10, 0.13, 0.65)),
-            BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.16)),
+            BorderColor::all(edge),
         ));
+        if !show_reward {
+            glass.insert(shape);
+        }
         let Some(entity) = container else {
             return; // Dim static glass outline; nothing to animate.
         };
@@ -169,7 +218,10 @@ pub(super) fn beaker_preview_sized(
                         ..default()
                     },
                     BeakerOf(entity),
-                    BeakerFillMask { inner_height },
+                    BeakerFillMask {
+                        inner_height,
+                        minimum_visible,
+                    },
                 ))
                 .with_children(|mask| {
                     mask.spawn((
@@ -236,6 +288,9 @@ pub(super) fn beaker_preview_sized(
                 BeakerHazardFlash,
             ));
         });
+        if !show_reward {
+            return;
+        }
         // Hidden, not removed, until there is an order to read it against, so
         // the panel does not jump when one arrives.
         panel.spawn((
@@ -371,7 +426,12 @@ pub(super) fn animate_beaker_previews(
             continue;
         };
         let fill = fill_fraction(&container);
-        let wanted_height = px(beaker_fill_height(fill, mask.inner_height));
+        let height = beaker_fill_height(fill, mask.inner_height);
+        let wanted_height = px(if fill > 0.0 {
+            height.max(mask.minimum_visible)
+        } else {
+            0.0
+        });
         if node.height != wanted_height {
             node.height = wanted_height;
         }

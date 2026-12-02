@@ -409,6 +409,7 @@ fn ask_for_washes(
             patience: filters.patience,
             waited: 0.0,
             remedy: Some(crate::orders::Remedy::Wash(residue)),
+            preferred_form: None,
         };
         match crate::utility_ai::remedies::send_tech(
             &mut commands,

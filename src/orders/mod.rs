@@ -90,6 +90,8 @@ impl Plugin for OrderPlugin {
                     // Its rarer, exact-asking sibling — same sign, same
                     // queue cap, its own much slower clock.
                     generate_specific_orders.run_if(crate::session::career_session),
+                    // Every spawner's new visitor, whichever plugin sent them.
+                    size_for_packages,
                     // Deliberately not gated the same way: the sign stops new
                     // arrivals, not the clock on whoever is already waiting.
                     expire_orders.run_if(crate::session::career_session),
@@ -565,6 +567,11 @@ pub struct Order {
     /// See [`Remedy`].
     #[serde(default)]
     pub remedy: Option<Remedy>,
+    /// The package the requester would like it in. A wish, never a
+    /// requirement: any container holding the amount settles the order, so a
+    /// lab out of pills is not stuck. Set by [`size_for_packages`].
+    #[serde(default)]
+    pub preferred_form: Option<ContainerKind>,
 }
 
 /// Explicit destination-use context for an order whose requester is carrying
@@ -1697,6 +1704,83 @@ pub fn deliverable_amount(db: &ChemDb, reagent: ReagentId, asked: Units) -> Unit
     }
 }
 
+/// The packages a request can be sized to, smallest first. Medicine goes in a
+/// dose; anything for the station goes in a bottle.
+const DOSE_FORMS: [ContainerKind; 5] = [
+    ContainerKind::Patch,
+    ContainerKind::Syringe,
+    ContainerKind::Pill,
+    ContainerKind::Bottle,
+    ContainerKind::BulkContainer,
+];
+const STATION_FORMS: [ContainerKind; 2] = [ContainerKind::Bottle, ContainerKind::BulkContainer];
+
+/// Most honest requests ask for exactly one package and name it. The rest keep
+/// their odd amount, which also keeps a request that names no package from
+/// being a tell.
+const PACKAGE_SIZED_CHANCE: f64 = 0.75;
+
+/// The package `order` fits: the smallest of its forms that holds the amount
+/// without passing the reagent's overdose. It only ever rounds up, so a wash
+/// or a dose is never short of what it needed. `None` leaves it as asked.
+pub fn package_for(order: &Order, db: &ChemDb) -> Option<ContainerKind> {
+    let reagent = db.reagents.get(order.reagent);
+    let forms: &[ContainerKind] = match order.remedy {
+        Some(Remedy::Analysis) => return None,
+        None | Some(Remedy::Treat(_)) if !reagent.is_for_the_station_not_a_body() => &DOSE_FORMS,
+        _ => &STATION_FORMS,
+    };
+    // Shelf stock is never one dose, so it never overdoses (see `grade`).
+    let limit = reagent
+        .overdose
+        .filter(|_| !matches!(order.remedy, Some(Remedy::Stock(_))));
+    forms.iter().copied().find(|form| {
+        form.capacity() >= order.amount && limit.is_none_or(|limit| form.capacity() <= limit)
+    })
+}
+
+/// How a requester asks for `form`: only if the lab has one.
+pub fn form_ask(form: ContainerKind) -> String {
+    match form {
+        ContainerKind::Pill => "pill form if you have it".into(),
+        ContainerKind::Patch => "as a patch if you have one".into(),
+        other => format!("in a {} if you have one", other.label().to_lowercase()),
+    }
+}
+
+/// Rounds a new honest request up to one package's worth and names that
+/// package, most of the time. Threads with a story of their own keep the
+/// amounts their scripts authored.
+fn size_for_packages(
+    db: Option<Res<ChemDb>>,
+    rng: Option<ResMut<OrderRng>>,
+    mut added: Query<&mut crate::order_intake::PendingOrder, Added<crate::order_intake::PendingOrder>>,
+) {
+    use crate::order_intake::RequestSource as S;
+    let (Some(db), Some(mut rng)) = (db, rng) else {
+        return;
+    };
+    for mut pending in &mut added {
+        let honest = matches!(
+            pending.context.source,
+            S::Ordinary
+                | S::Specific
+                | S::Personal
+                | S::MedicalCase
+                | S::MedicalStock
+                | S::Engineering
+                | S::Restock
+        );
+        if !honest || !rng.0.random_bool(PACKAGE_SIZED_CHANCE) {
+            continue;
+        }
+        if let Some(form) = package_for(&pending.order, &db) {
+            pending.order.amount = form.capacity();
+            pending.order.preferred_form = Some(form);
+        }
+    }
+}
+
 /// Selects the ordinary or bulk half of an authored quantity list.
 ///
 /// The roll chooses a pool before the amount itself is sampled, so adding a
@@ -2144,6 +2228,7 @@ fn generate_orders(
                 patience,
                 waited: 0.0,
                 remedy: None,
+                preferred_form: None,
             },
             context,
         ),
@@ -2316,6 +2401,7 @@ fn generate_specific_orders(
                 patience,
                 waited: 0.0,
                 remedy: None,
+                preferred_form: None,
             },
             context,
         ),
@@ -4607,6 +4693,7 @@ mod tests {
             patience: 180.0,
             waited: 0.0,
             remedy: None,
+            preferred_form: None,
         });
         assert!(app
             .world()
@@ -4717,6 +4804,7 @@ mod tests {
                     patience,
                     waited: 0.0,
                     remedy: None,
+                    preferred_form: None,
                 },
                 route,
             ))
@@ -5160,6 +5248,7 @@ mod tests {
             patience: 60.0,
             waited: 0.0,
             remedy: None,
+            preferred_form: None,
         };
         let mut route = CrewRoute::arrival_for(DeliveryLane::Public, 0.0);
         route.phase = CrewPhase::Waiting;
@@ -5665,7 +5754,29 @@ mod tests {
             patience: 60.0,
             waited: 0.0,
             remedy: None,
+            preferred_form: None,
         }
+    }
+
+    #[test]
+    fn a_request_rounds_up_to_the_smallest_package_it_can_safely_fill() {
+        let db = db();
+        let package = |order: Order| package_for(&order, &db);
+        // Dylovene overdoses above 20u, so a pill is the largest dose it fits.
+        assert_eq!(package(specific_order(&db, "dylovene", 9)), Some(ContainerKind::Patch));
+        assert_eq!(package(specific_order(&db, "dylovene", 12)), Some(ContainerKind::Syringe));
+        assert_eq!(package(specific_order(&db, "dylovene", 16)), Some(ContainerKind::Pill));
+        // Kelotane overdoses above 15u: no package between 16u and that is safe.
+        assert_eq!(package(specific_order(&db, "kelotane", 16)), None);
+        // A cleaner is for the station, not a body: a bottle, never a syringe.
+        assert_eq!(package(specific_order(&db, "space_cleaner", 12)), Some(ContainerKind::Bottle));
+        // Shelf stock is not one dose, so the overdose does not cap it.
+        let mut stock = specific_order(&db, "kelotane", 30);
+        stock.remedy = Some(Remedy::Stock(Need::Burns));
+        assert_eq!(package(stock), Some(ContainerKind::Bottle));
+        let mut analysis = specific_order(&db, "kelotane", 10);
+        analysis.remedy = Some(Remedy::Analysis);
+        assert_eq!(package(analysis), None);
     }
 
     #[test]
@@ -5795,6 +5906,7 @@ mod tests {
             patience: 100.0,
             waited: 0.0,
             remedy: None,
+            preferred_form: None,
         };
         let steps = db.synthesis_steps();
         let predict = |pour: &[(&str, i32)]| {
@@ -6407,6 +6519,7 @@ mod tests {
             patience: 60.0,
             waited: 0.0,
             remedy: None,
+            preferred_form: None,
         }
     }
 

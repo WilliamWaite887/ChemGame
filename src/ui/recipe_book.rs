@@ -11,6 +11,9 @@ pub(super) fn needs_reaction_chamber(reaction: &chem_sim::Reaction) -> bool {
 }
 
 pub(super) fn reaction_process_icon(reaction: &chem_sim::Reaction) -> BookIcon {
+    if !reaction.catalysts.is_empty() {
+        return BookIcon::Agitate;
+    }
     match reaction.process {
         chem_sim::ReactionProcess::Ambient => {
             if needs_reaction_chamber(reaction) {
@@ -37,12 +40,13 @@ pub(super) fn reaction_process_color(reaction: &chem_sim::Reaction) -> Color {
 /// Where a recipe is made, in the words the machines use. The one name the
 /// book, the bench reference and a locked recipe's clue line all share.
 pub(super) fn reaction_process_label(reaction: &chem_sim::Reaction) -> &'static str {
+    if !reaction.catalysts.is_empty() {
+        return "Synthesis Bench / Catalyst bed";
+    }
     match reaction.process {
         chem_sim::ReactionProcess::Ambient => {
             if needs_reaction_chamber(reaction) {
                 "Reaction Chamber"
-            } else if !reaction.catalysts.is_empty() {
-                "Over a catalyst"
             } else {
                 "On contact"
             }
@@ -90,9 +94,9 @@ pub(super) fn spawn_reference_book(
     // Empty unless the backpack tab is open - `sync_panel` only reads it then.
     carried: &[(CarrySlot, StoredItem)],
     orders: &[BookOrder],
+    focused_order: Option<Entity>,
 ) {
-    let focused = view
-        .focused_order
+    let focused = focused_order
         .and_then(|entity| orders.iter().find(|order| order.entity == entity));
     commands
         .spawn((
@@ -236,6 +240,12 @@ pub(super) fn spawn_reference_book(
                             Color::srgb(0.76, 0.68, 0.96),
                         );
                     });
+                    book.spawn(wrap_row()).with_children(|links| {
+                        links.spawn(styled_button("Bench Reference", PanelAction::OpenNotebook, ButtonTone::Utility));
+                        if view.guide_active() {
+                            links.spawn(styled_button("Resume guide", PanelAction::OpenNotebookGuide, ButtonTone::Utility));
+                        }
+                    });
                     if view.tab == BookTab::Recipes && !orders.is_empty() {
                         order_strip(book, orders, focused.map(|order| order.entity));
                     }
@@ -260,6 +270,7 @@ pub(super) fn spawn_reference_book(
                                 &view.tree_open,
                                 view.recipe_focus.root,
                                 icons,
+                                focused,
                             ),
                             (BookTab::Recipes, None) => {
                                 book_sidebar(columns, db, knowledge, view.category, icons);
@@ -273,8 +284,7 @@ pub(super) fn spawn_reference_book(
         });
 }
 
-/// The accepted orders, one button each: pick one and everything that would
-/// satisfy it receives an inset frame. Picking it again lets go.
+/// The accepted orders link to the matching-method page in the notebook.
 pub(super) fn order_strip(
     book: &mut ChildSpawnerCommands,
     orders: &[BookOrder],
@@ -988,7 +998,9 @@ pub(super) fn book_entry(
 
 /// The departments whose supply box takes `product`, each with what it takes
 /// it as ("Fertiliser"): the same judgement the box makes, so a tag never
-/// promises stock the box then refuses.
+/// promises stock the box then refuses. Medical's shelf counts a medicine
+/// for every class it treats; any other store files it under its first job
+/// (`supply::stock_class_of`), so ammonia reads as fertiliser, not pesticide.
 pub(super) fn stocked_by(product: &chem_sim::Reagent) -> Vec<(Department, String)> {
     Department::ALL
         .into_iter()
@@ -996,6 +1008,11 @@ pub(super) fn stocked_by(product: &chem_sim::Reagent) -> Vec<(Department, String
             let takes: Vec<&str> = crate::utility_ai::stock_classes(department)
                 .iter()
                 .filter(|class| class.accepts(product))
+                .take(if department == Department::Medical {
+                    usize::MAX
+                } else {
+                    1
+                })
                 .map(|class| crate::utility_ai::class_name(*class))
                 .collect();
             (!takes.is_empty()).then(|| (department, takes.join(", ")))
@@ -1090,11 +1107,13 @@ pub(super) fn section_header(
     });
 }
 
+/// A reagent chip: its colour, how much (parts, or u for a catalyst; none for
+/// a product, whose yield follows it), and its name.
 pub(super) fn reagent_token(
     parent: &mut ChildSpawnerCommands,
     db: &ChemDb,
     reagent: ReagentId,
-    amount: Units,
+    quantity: Option<String>,
 ) {
     let definition = db.reagents.get(reagent);
     let [r, g, b] = definition.color;
@@ -1118,7 +1137,9 @@ pub(super) fn reagent_token(
         ))
         .with_children(|token| {
             token.spawn(swatch_chip(Color::srgb(r, g, b)));
-            token.spawn(label(amount.to_string(), 16.0, TEXT));
+            if let Some(quantity) = quantity {
+                token.spawn(label(quantity, 16.0, TEXT));
+            }
             token.spawn(label(definition.name.clone(), 13.0, TEXT));
         });
 }
@@ -1130,7 +1151,9 @@ pub(super) fn reagent_token(
 /// do the obvious thing - [`BookView::open_recipe`] already survives that
 /// transition untouched (see `InteractionMode::toggled_book`).
 pub(super) fn rail_subject(view: &BookView) -> Option<ReactionId> {
-    view.rail_recipe.or(view.open_recipe)
+    view.rail_recipe.or_else(|| {
+        (!view.notebook.ignore_book_recipe).then_some(view.open_recipe).flatten()
+    })
 }
 
 /// What the rail lists under a heading: the methods the chemist has recorded.
@@ -1180,23 +1203,29 @@ pub(super) fn formula_strip(
     db: &ChemDb,
     reaction: &chem_sim::Reaction,
     icons: &BookIconAssets,
+    batch: Option<(String, bool)>,
 ) {
+    let part = part_size(&reaction.reactants);
     card(parent, "FORMULA", |formula| {
         formula.spawn(wrap_row()).with_children(|line| {
             for (index, &(reagent, amount)) in reaction.reactants.iter().enumerate() {
                 if index > 0 {
                     line.spawn(label("+", 18.0, TEXT_DIM));
                 }
-                reagent_token(line, db, reagent, amount);
+                reagent_token(line, db, reagent, Some(parts(amount, part)));
             }
             line.spawn(label("→", 24.0, BOOK_ACCENT));
             for (index, &(reagent, amount)) in reaction.products.iter().enumerate() {
                 if index > 0 {
                     line.spawn(label("+", 18.0, TEXT_DIM));
                 }
-                reagent_token(line, db, reagent, amount);
+                reagent_token(line, db, reagent, None);
+                line.spawn(label(yield_text(reaction, amount), 13.0, TEXT_DIM));
             }
         });
+        if let Some((text, for_order)) = batch {
+            formula.spawn(label(text, 14.0, if for_order { ORDER_ACCENT } else { TEXT_SECONDARY }));
+        }
         if !reaction.catalysts.is_empty() {
             formula.spawn(row()).with_children(|catalysts| {
                 catalysts
@@ -1215,7 +1244,7 @@ pub(super) fn formula_strip(
                     });
                 catalysts.spawn(label("NOT CONSUMED", 12.0, Color::srgb(0.82, 0.70, 0.38)));
                 for &(reagent, amount) in &reaction.catalysts {
-                    reagent_token(catalysts, db, reagent, amount);
+                    reagent_token(catalysts, db, reagent, Some(amount.to_string()));
                 }
             });
         }
@@ -1316,14 +1345,15 @@ pub(super) fn process_dashboard(
         }
         if let chem_sim::ReactionProcess::Agitated { side_a, side_b } = &reaction.process {
             process.spawn(label("PREPARE SEPARATELY", 12.0, TEXT_DIM));
+            let part = part_size(&reaction.reactants);
             process.spawn(wrap_row()).with_children(|sides| {
                 sides.spawn(label("A", 13.0, BOOK_ACCENT));
                 for &(reagent, amount) in side_a {
-                    reagent_token(sides, db, reagent, amount);
+                    reagent_token(sides, db, reagent, Some(parts(amount, part)));
                 }
                 sides.spawn(label("/  B", 13.0, BOOK_ACCENT));
                 for &(reagent, amount) in side_b {
-                    reagent_token(sides, db, reagent, amount);
+                    reagent_token(sides, db, reagent, Some(parts(amount, part)));
                 }
             });
         }
@@ -1645,6 +1675,7 @@ pub(super) fn spawn_recipe_tree(
     open: &[u64],
     focus: Option<ReactionId>,
     icons: &BookIconAssets,
+    focused: Option<&BookOrder>,
 ) {
     columns
         .spawn(Node {
@@ -1708,7 +1739,7 @@ pub(super) fn spawn_recipe_tree(
                             );
                         });
                     }
-                    recipe_detail(pane, db, knowledge, progress, root, icons);
+                    recipe_detail(pane, db, knowledge, progress, root, icons, focused);
                 });
         });
 }
@@ -1999,6 +2030,7 @@ pub(super) fn recipe_detail(
     progress: &RecipeProgress,
     reaction: &chem_sim::Reaction,
     icons: &BookIconAssets,
+    focused: Option<&BookOrder>,
 ) {
     let known = knowledge.is_known(reaction.id);
     let state = progress.state(knowledge, reaction);
@@ -2038,7 +2070,7 @@ pub(super) fn recipe_detail(
         }
 
         if known {
-            formula_strip(entry, db, reaction, icons);
+            formula_strip(entry, db, reaction, icons, batch_line(db, reaction, focused));
             process_dashboard(entry, db, reaction, icons);
             if let Some((product,_)) = reaction.products.first() {
                 if crate::knowledge::mastery::candidate(db,*product) {
@@ -2143,19 +2175,84 @@ pub(super) fn category_counts(
     (known, recipes.len())
 }
 
-/// Renders a recipe as `1 Oxygen + 1 Carbon + 1 Sugar  →  3 Inaprovaline`.
-/// Workstation and provenance instructions for a known recipe.
-pub(super) fn preparation_line(db: &ChemDb, reaction: &chem_sim::Reaction) -> String {
-    let ingredients = |side: &[(ReagentId, Units)]| {
-        side.iter()
-            .map(|(id, amount)| format!("{amount} {}", db.reagents.get(*id).name))
-            .collect::<Vec<_>>()
-            .join(" + ")
+pub(super) use crate::recipe_focus::part_size;
+
+/// A recipe input as a proportion, not an amount: "1 part", "3 parts". Real
+/// amounts stay in u, on the ChemMaster and on catalysts.
+pub(super) fn parts(amount: Units, part: Units) -> String {
+    match amount.raw() / part.raw() {
+        1 => "1 part".into(),
+        n => format!("{n} parts"),
+    }
+}
+
+/// How much of `product` a recipe makes next to everything that goes in.
+pub(super) fn yield_text(reaction: &chem_sim::Reaction, product: Units) -> String {
+    let input: i64 = reaction.reactants.iter().map(|(_, u)| u.raw() as i64).sum();
+    let shared = crate::recipe_focus::common_amount(product.raw() as i64, input).max(1);
+    match (product.raw() as i64 / shared, input / shared) {
+        (1, 1) => "as much as goes in".into(),
+        (1, 2) => "half of what goes in".into(),
+        (1, 3) => "a third of what goes in".into(),
+        (2, 3) => "two thirds of what goes in".into(),
+        (1, 4) => "a quarter of what goes in".into(),
+        (3, 4) => "three quarters of what goes in".into(),
+        (n, d) => format!("{n}/{d} of what goes in"),
+    }
+}
+
+/// `side` in parts of `part`, joined: "1 part Silicon + 1 part Carbon".
+fn in_parts(db: &ChemDb, side: &[(ReagentId, Units)], part: Units) -> String {
+    side.iter()
+        .map(|(id, amount)| format!("{} {}", parts(*amount, part), db.reagents.get(*id).name))
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+/// What to pour for one package of the product: the focused order's amount
+/// when it would take this product, otherwise a bottle. Whole units, rounded
+/// up together so the proportions hold. True when it is for the order.
+pub(super) fn batch_line(
+    db: &ChemDb,
+    reaction: &chem_sim::Reaction,
+    order: Option<&BookOrder>,
+) -> Option<(String, bool)> {
+    let &(product, _) = reaction.products.first()?;
+    let order = order.filter(|order| order.wanted.accepts(db, product));
+    let target = order.map_or(ContainerKind::Bottle.capacity(), |order| order.amount);
+    let batch = crate::recipe_focus::Batch::for_product(reaction, product, target)?;
+    let pour = |side: &[(ReagentId, Units)]| -> Option<String> {
+        Some(side.iter()
+            .map(|(id, amount)| {
+                let amount = batch.input(*amount)?;
+                Some(format!("{amount} {}", db.reagents.get(*id).name))
+            })
+            .collect::<Option<Vec<_>>>()?
+            .join(" · "))
     };
+    let inputs = match &reaction.process {
+        chem_sim::ReactionProcess::Agitated { side_a, side_b } => {
+            format!("{}  |  {}", pour(side_a)?, pour(side_b)?)
+        }
+        _ => pour(&reaction.reactants)?,
+    };
+    let makes = batch.output;
+    let heading = match order {
+        Some(_) => format!("For this order ({target})"),
+        None => format!("For a bottle ({target})"),
+    };
+    Some((format!("{heading}: {inputs}  →  {makes}"), order.is_some()))
+}
+
+/// Workstation and provenance instructions for a known recipe, with its
+/// inputs in parts.
+pub(super) fn preparation_line(db: &ChemDb, reaction: &chem_sim::Reaction) -> String {
+    let part = part_size(&reaction.reactants);
+    let ingredients = |side: &[(ReagentId, Units)]| in_parts(db, side, part);
     match &reaction.process {
         chem_sim::ReactionProcess::Staged => db.reactions.stages(reaction.id).map(|stage| {
             let meta = stage.stage.as_ref().unwrap();
-            let mut line = format!("{}. {}: {}", meta.ordinal + 1, meta.title, ingredients(&stage.reactants));
+            let mut line = format!("{}. {}: {}", meta.ordinal + 1, meta.title, in_parts(db, &stage.reactants, part_size(&stage.reactants)));
             if let Some(t) = stage.min_temp { line.push_str(&format!("; at least {t}")); }
             if let Some(t) = stage.max_temp { line.push_str(&format!("; no more than {t}")); }
             if let Some(ph) = stage.min_ph { line.push_str(&format!("; pH {ph:.1}–{:.1}", stage.max_ph.unwrap_or(14.0))); }
@@ -2378,26 +2475,29 @@ pub(super) fn world_effect_text(effect: &chem_sim::WorldEffect) -> String {
 }
 
 pub(super) fn recipe_line(db: &ChemDb, reaction: &chem_sim::Reaction) -> String {
-    let part = |pairs: &[(ReagentId, Units)]| {
-        pairs
-            .iter()
-            .map(|(id, amount)| format!("{} {}", amount, db.reagents.get(*id).name))
-            .collect::<Vec<_>>()
-            .join(" + ")
-    };
-
+    let products = reaction
+        .products
+        .iter()
+        .map(|(id, amount)| {
+            format!("{} ({})", db.reagents.get(*id).name, yield_text(reaction, *amount))
+        })
+        .collect::<Vec<_>>()
+        .join(" + ");
     let mut line = format!(
-        "{}  →  {}",
-        part(&reaction.reactants),
-        part(&reaction.products)
+        "{}  →  {products}",
+        in_parts(db, &reaction.reactants, part_size(&reaction.reactants))
     );
     if !reaction.catalysts.is_empty() {
         // Catalysts read as ingredients unless they are called out, and a
         // player who consumes their only plasma has learned the wrong lesson.
-        line.push_str(&format!(
-            "     (catalyst: {}, not consumed)",
-            part(&reaction.catalysts)
-        ));
+        // A catalyst is a real amount that must be present, not a proportion.
+        let catalysts = reaction
+            .catalysts
+            .iter()
+            .map(|(id, amount)| format!("{amount} {}", db.reagents.get(*id).name))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        line.push_str(&format!("     (catalyst: {catalysts}, not consumed)"));
     }
     line
 }

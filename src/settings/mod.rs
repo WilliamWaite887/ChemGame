@@ -81,7 +81,7 @@ impl Plugin for SettingsPlugin {
                     capture_rebind_key,
                     drag_sliders,
                     adjust_focused_slider,
-                    handle_display_clicks,
+                    handle_option_clicks,
                     apply_pause_to_the_clock.run_if(in_state(AppState::Playing)),
                     sync_pause_overlay.run_if(in_state(AppState::Playing)),
                     // After the rebuild, so a dial drawn this frame is filled
@@ -89,7 +89,7 @@ impl Plugin for SettingsPlugin {
                     // time the value happens to move.
                     sync_sliders,
                     sync_binding_rows,
-                    sync_display_buttons,
+                    sync_option_buttons,
                     apply_display_settings,
                     persist_settings,
                     // The main menu's own screens get this from `MenuPlugin`,
@@ -529,6 +529,9 @@ impl DisplayMode {
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 struct ResolutionChoice(u32, u32);
 
+#[derive(Component, Clone, Copy)]
+struct MentorChoice(bool);
+
 /// The only resolutions offered on screen. There is no dropdown or free-form
 /// numeric entry widget anywhere in this UI — every discrete choice here is a
 /// button row, same as the dispense-amount buttons in `ui::chemmaster5000_body`.
@@ -564,6 +567,15 @@ pub(crate) fn settings_body(panel: &mut ChildSpawnerCommands, settings: &Setting
             ScrollPane,
         ))
         .with_children(|pane| {
+            pane.spawn(row()).with_children(|row| {
+                row.spawn(label("Mentor guide", 14.0, TEXT));
+                for (enabled, caption) in [(true, "On"), (false, "Off")] {
+                    let mut entity = row.spawn(button(caption, MentorChoice(enabled)));
+                    if settings.mentor_guide == enabled {
+                        entity.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
+                    }
+                }
+            });
             for knob in [
                 Knob::UiScale,
                 Knob::Sensitivity,
@@ -954,9 +966,10 @@ pub(crate) fn restore_bindings_defaults(settings: &mut Settings) {
 /// option already matches, so re-clicking the current mode/resolution does not
 /// mark `Settings` changed for nothing (which would otherwise trigger an
 /// unnecessary disk write via `persist_settings`).
-fn handle_display_clicks(
+fn handle_option_clicks(
     modes: Query<(&Interaction, &DisplayMode), Changed<Interaction>>,
     resolutions: Query<(&Interaction, &ResolutionChoice), Changed<Interaction>>,
+    mentor: Query<(&Interaction, &MentorChoice), Changed<Interaction>>,
     mut settings: ResMut<Settings>,
 ) {
     for (interaction, mode) in &modes {
@@ -973,13 +986,18 @@ fn handle_display_clicks(
             settings.resolution = wanted;
         }
     }
+    for (interaction, choice) in &mentor {
+        if *interaction == Interaction::Pressed && settings.mentor_guide != choice.0 {
+            settings.mentor_guide = choice.0;
+        }
+    }
 }
 
 /// Patches each display button's background/[`Selected`] in place — the same
 /// "rebuild on structure, patch on value" split [`sync_binding_rows`] and the
 /// sliders already follow, so "Restore defaults" or a hand-edited settings
 /// file redraws these buttons exactly the same way a click does.
-fn sync_display_buttons(
+fn sync_option_buttons(
     settings: Res<Settings>,
     mut commands: Commands,
     mut modes: Query<
@@ -994,6 +1012,10 @@ fn sync_display_buttons(
             &mut BackgroundColor,
         ),
         Without<DisplayMode>,
+    >,
+    mut mentor: Query<
+        (Entity, &MentorChoice, Has<Selected>, &mut BackgroundColor),
+        (Without<DisplayMode>, Without<ResolutionChoice>),
     >,
 ) {
     if !settings.is_changed() {
@@ -1013,6 +1035,18 @@ fn sync_display_buttons(
     }
     for (entity, resolution, was_selected, mut background) in &mut resolutions {
         let selected = (resolution.0, resolution.1) == settings.resolution;
+        if selected != was_selected {
+            let mut entity = commands.entity(entity);
+            if selected {
+                entity.insert(Selected);
+            } else {
+                entity.remove::<Selected>();
+            }
+        }
+        background.0 = if selected { BUTTON_ACTIVE } else { BUTTON_IDLE };
+    }
+    for (entity, choice, was_selected, mut background) in &mut mentor {
+        let selected = choice.0 == settings.mentor_guide;
         if selected != was_selected {
             let mut entity = commands.entity(entity);
             if selected {
@@ -1095,6 +1129,7 @@ pub struct Settings {
     pub voice_input_device: Option<String>,
     /// 0..=1 scale on chemical camera motion and screen warping (`fx`).
     pub screen_distortion: f32,
+    pub mentor_guide: bool,
 }
 
 impl Default for Settings {
@@ -1124,6 +1159,7 @@ impl Default for Settings {
             mic_gain: 1.0,
             voice_input_device: None,
             screen_distortion: 1.0,
+            mentor_guide: true,
         }
     }
 }
@@ -1969,6 +2005,8 @@ mod tests {
         assert_eq!(sparse.mouse_sensitivity, 0.005);
         assert_eq!(sparse.fov_degrees, Settings::default().fov_degrees);
         assert_eq!(sparse.bindings, Bindings::default());
+        assert!(sparse.mentor_guide);
+        assert!(!ron::from_str::<Settings>("(mentor_guide: false)").unwrap().mentor_guide);
     }
 
     #[test]
@@ -2257,14 +2295,14 @@ mod tests {
     // Bevy validates query aliasing while a system is initialized — the same
     // technique `audio::machine_loop_queries_are_disjoint_at_runtime` already
     // uses, and the one that would have caught the B0001
-    // `sync_display_buttons` shipped with before its `modes` query gained its
+    // `sync_option_buttons` shipped with before its `modes` query gained its
     // own `Without<ResolutionChoice>`: both it and `resolutions` mutate
     // `BackgroundColor`, and only one side carried a disjointing filter.
     #[test]
     fn display_button_queries_are_disjoint_at_runtime() {
         let mut world = World::new();
         let mut schedule = Schedule::default();
-        schedule.add_systems(sync_display_buttons);
+        schedule.add_systems(sync_option_buttons);
         schedule.initialize(&mut world).unwrap();
     }
 

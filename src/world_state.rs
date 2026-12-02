@@ -29,7 +29,7 @@ use crate::saves::SaveSlot;
 use crate::social::{EvidenceItem, ParcelPayload, SocialParcel};
 use crate::AppState;
 
-const WORLD_FORMAT_VERSION: u32 = 12;
+const WORLD_FORMAT_VERSION: u32 = 13;
 const AUTOSAVE_SECONDS: f32 = 2.0;
 
 pub struct WorldStatePlugin;
@@ -147,7 +147,10 @@ impl PendingWorldState {
     ) -> bool {
         self.placed.iter().any(|saved| {
             matches!(&saved.placement,
-            PlacementSave::Machine { machine, slot: MachineSlot::Bench(saved_socket) }
+            PlacementSave::Machine {
+                machine,
+                slot: MachineSlot::Bench(saved_socket) | MachineSlot::FixedBenchFeed(saved_socket),
+            }
                 if *saved_socket == socket
                     && machine.matches(MachineKind::SynthesisBench, position, id, 0.01))
         })
@@ -350,6 +353,8 @@ struct AcceptedOrderSave {
     sequence: u64,
     #[serde(default)]
     remedy: Option<crate::orders::Remedy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preferred_form: Option<ContainerKind>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -493,6 +498,8 @@ enum MachineSlot {
     Bench(crate::bench::BenchSocket),
     /// A stock tank's bay on the glassware rack's manifold.
     Tank(u8),
+    /// Fluid in a fixed feed vessel. Older snapshots stored removable glassware.
+    FixedBenchFeed(crate::bench::BenchSocket),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -548,8 +555,10 @@ enum ItemSave {
     /// A bench module kit from before modules were fitted on purchase. The
     /// purchase already counts, so the kit is dropped on load.
     BenchModule(crate::bench::BenchModuleKind),
-    /// A packager carton not yet loaded.
-    Carton(crate::machines::packaging::Carton),
+    /// A packager carton from when they were posted. Restocking now shelves
+    /// the empties on purchase, so one in an older save is dropped on load.
+    #[serde(skip_serializing)]
+    Carton(serde::de::IgnoredAny),
 }
 
 impl ItemSave {
@@ -559,7 +568,7 @@ impl ItemSave {
                 container.kind.is_ph_paper()
             }
             Self::Annotated { item, .. } | Self::ArmedCharge { item, .. } => item.is_retired(),
-            Self::BenchModule(_) => true,
+            Self::BenchModule(_) | Self::Carton(_) => true,
             _ => false,
         }
     }
@@ -1082,6 +1091,15 @@ fn restore_placed_items(
                 Some(MachineSlot::Tertiary) => commands.entity(item).insert(InSlotC(machine)),
                 Some(MachineSlot::Stored) => commands.entity(item).insert(Stored(machine)),
                 Some(MachineSlot::Bench(socket)) => {
+                    if socket.is_feed() {
+                        commands.entity(item).insert(crate::bench::LegacyFeedVessel);
+                    }
+                    commands.entity(item).insert(crate::bench::InBench {
+                        bench: machine,
+                        socket,
+                    })
+                }
+                Some(MachineSlot::FixedBenchFeed(socket)) => {
                     commands.entity(item).insert(crate::bench::InBench {
                         bench: machine,
                         socket,
@@ -1160,6 +1178,7 @@ fn restore_accepted_orders(
             patience: saved.patience,
             waited: saved.waited,
             remedy: saved.remedy,
+            preferred_form: saved.preferred_form,
         };
         if let Some(intake) = intake.as_mut() {
             intake.resume_after(saved.context.id, saved.sequence);
@@ -1316,7 +1335,7 @@ fn spawn_item(
             entity.insert(Overclock { charges });
         }
         // Retired: `remove_retired_items` drops it before anything spawns.
-        ItemSave::BenchModule(_) => {}
+        ItemSave::BenchModule(_) | ItemSave::Carton(_) => {}
         ItemSave::MeleeWeapon(kind) => {
             entity.insert(crate::combat::MeleeWeapon(kind));
         }
@@ -1325,9 +1344,6 @@ fn spawn_item(
         }
         ItemSave::ContainmentCase { campaign } => {
             entity.insert(crate::changeling::ContainmentCase { campaign });
-        }
-        ItemSave::Carton(carton) => {
-            entity.insert(carton);
         }
     }
     entity.id()
@@ -1374,7 +1390,6 @@ type ItemQuery<'w, 's> = Query<
         With<crate::combat::MeleeWeapon>,
         With<crate::spy::AssayCartridge>,
         With<crate::changeling::ContainmentCase>,
-        With<crate::machines::packaging::Carton>,
         With<SocialParcel>,
         With<EvidenceItem>,
         With<crate::analysis_reports::AnalysisReport>,
@@ -1423,7 +1438,6 @@ struct SnapshotSource<'w, 's> {
     weapons: Query<'w, 's, &'static crate::combat::MeleeWeapon>,
     cartridges: Query<'w, 's, &'static crate::spy::AssayCartridge>,
     cases: Query<'w, 's, &'static crate::changeling::ContainmentCase>,
-    cartons: Query<'w, 's, &'static crate::machines::packaging::Carton>,
     samples: Query<'w, 's, &'static crate::analysis_reports::SampleId>,
     case_samples: Query<'w, 's, &'static crate::security_case::CaseSample>,
     custody: Query<'w, 's, &'static crate::security_case::CaseCustody>,
@@ -1607,14 +1621,6 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
                     })
             })
             .or_else(|| {
-                source
-                    .cartons
-                    .get(_entity)
-                    .ok()
-                    .copied()
-                    .map(ItemSave::Carton)
-            })
-            .or_else(|| {
                 item_save(
                     container, produce, deterrent, overclock, label, parcel, payload, evidence, db,
                 )
@@ -1767,7 +1773,14 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
                     .bench_items
                     .get(_entity)
                     .ok()
-                    .map(|s| (s.bench, MachineSlot::Bench(s.socket)))
+                    .map(|s| {
+                        let slot = if s.socket.is_feed() {
+                            MachineSlot::FixedBenchFeed(s.socket)
+                        } else {
+                            MachineSlot::Bench(s.socket)
+                        };
+                        (s.bench, slot)
+                    })
             })
             .or_else(|| {
                 source
@@ -1830,6 +1843,7 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
             specific: order.specific,
             minimum_purity: order.minimum_purity,
             remedy: order.remedy,
+            preferred_form: order.preferred_form,
             amount_raw: order.amount.raw(),
             plea: order.plea.clone(),
             patience: order.patience,
@@ -3185,36 +3199,10 @@ mod tests {
     }
 
     #[test]
-    fn an_unloaded_carton_survives_save_and_restore() {
-        let carton = crate::machines::packaging::Carton {
-            form: ContainerKind::ChemicalCharge10,
-            count: 3,
-        };
-        let saved = vec![PlacedItemSave {
-            transform: TransformSave::from_transform(&Transform::default()),
-            placement: PlacementSave::World,
-            item: ItemSave::Carton(carton),
-        }];
-        let mut world = World::new();
-        world.insert_resource(db());
-        world.insert_resource(PendingWorldState {
-            placed: saved.clone(),
-            ..default()
-        });
-        world.run_system_once(restore_placed_items).unwrap();
-        assert_eq!(
-            world
-                .query::<&crate::machines::packaging::Carton>()
-                .single(&world)
-                .copied()
-                .unwrap(),
-            carton
-        );
-
-        world.insert_resource(CachedWorldState::default());
-        world.run_system_once(capture_world_cache).unwrap();
-        let captured = world.resource::<CachedWorldState>().0.as_ref().unwrap();
-        assert_eq!(captured.placed, saved);
+    fn a_carton_from_an_older_save_still_reads_and_is_dropped() {
+        // How a posted carton was written before restocking shelved on purchase.
+        let item: ItemSave = ron::from_str("Carton((form: ChemicalCharge10, count: 3))").unwrap();
+        assert!(item.is_retired());
     }
 
     /// The bug this covers: quitting used to drop every accepted order and the
@@ -3248,6 +3236,7 @@ mod tests {
                 patience: 140.0,
                 waited: 0.0,
                 remedy: None,
+                preferred_form: None,
             },
             context,
             crate::order_intake::AcceptedOrder { sequence: 1 },
@@ -3283,6 +3272,7 @@ mod tests {
             patience: 300.0,
             waited: 41.0,
             remedy: Some(crate::orders::Remedy::Stock(crate::orders::Need::Burns)),
+            preferred_form: None,
         };
         let context = crate::order_intake::RequestContext {
             id: 91,
@@ -3502,6 +3492,7 @@ mod tests {
             patience: 140.0,
             waited: 31.0,
             remedy: None,
+            preferred_form: None,
         };
         let context = crate::order_intake::RequestContext {
             id: 9,
@@ -3925,16 +3916,20 @@ mod bench_persistence_tests {
             ..default()
         });
         world
-            .run_system_once(crate::bench::ensure_reaction_vessels)
+            .run_system_once(crate::bench::ensure_fixed_vessels)
             .unwrap();
-        // Only the catalyst bed, which this save never had, is new.
+        // The pending reactor leaves its socket vacant while the other vessels spawn.
         assert_eq!(
             world
                 .query::<&crate::bench::InBench>()
                 .iter(&world)
                 .map(|slot| slot.socket)
                 .collect::<Vec<_>>(),
-            [crate::bench::BenchSocket::Catalyst]
+            [
+                crate::bench::BenchSocket::FeedA,
+                crate::bench::BenchSocket::FeedB,
+                crate::bench::BenchSocket::Catalyst,
+            ]
         );
         world.resource_mut::<PendingWorldState>().placed.clear();
         let (live, _) = saved.into_live(world.resource::<ChemDb>());
@@ -3948,21 +3943,49 @@ mod bench_persistence_tests {
             ))
             .id();
         world
-            .run_system_once(crate::bench::ensure_reaction_vessels)
+            .run_system_once(crate::bench::ensure_fixed_vessels)
             .unwrap();
         world
-            .run_system_once(crate::bench::ensure_reaction_vessels)
+            .run_system_once(crate::bench::ensure_fixed_vessels)
             .unwrap();
-        // The restored reactor plus the catalyst bed, and no second reactor.
+        // Each built-in vessel exists exactly once.
         assert_eq!(
             world.query::<&crate::bench::InBench>().iter(&world).count(),
-            2
+            4
         );
         let fixed = world.get::<Container>(reactor).unwrap();
         assert_eq!(fixed.solution.max_volume(), Units::whole(100));
         assert_eq!(fixed.solution.volume_of(water), Units::whole(30));
         assert!((fixed.solution.purity_of(water) - 0.8).abs() < 0.0001);
     }
+    #[test]
+    fn a_legacy_feed_keeps_its_liquid_and_returns_one_empty_beaker() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::bench::{BenchSocket, InBench};
+        let mut world = World::new();
+        let bench = world.spawn((Machine::new(MachineKind::SynthesisBench),
+            crate::bench::BenchState::default(), Transform::default())).id();
+        let mut old = Container::new(ContainerKind::Beaker);
+        let water = chem_sim::ReagentId(0);
+        let _ = old.solution.add_profiled(water, Units::whole(20), 0.8, 5.0);
+        let feed = world.spawn((old, InBench { bench, socket: BenchSocket::FeedA },
+            crate::bench::LegacyFeedVessel, crate::labels::Label("My source".into()),
+            Transform::default())).id();
+        for _ in 0..2 {
+            world.run_system_once(crate::bench::ensure_fixed_vessels).unwrap();
+        }
+        let loaded = world.get::<Container>(feed).unwrap();
+        assert_eq!(loaded.kind, ContainerKind::LargeBeaker);
+        assert_eq!(loaded.solution.volume_of(water), Units::whole(20));
+        assert!((loaded.solution.purity_of(water) - 0.8).abs() < 0.001);
+        let loose: Vec<_> = world.query_filtered::<(&Container, &crate::labels::Label), Without<InBench>>()
+            .iter(&world).collect();
+        assert_eq!(loose.len(), 1);
+        assert_eq!(loose[0].0.kind, ContainerKind::Beaker);
+        assert!(loose[0].0.solution.is_empty());
+        assert_eq!(loose[0].1.0, "My source");
+    }
+
     #[test]
     fn bench_setups_kits_unfinished_material_and_batch_credits_survive_the_world_snapshot() {
         let mut world = World::new();

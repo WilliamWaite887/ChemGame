@@ -185,10 +185,11 @@ pub(super) fn intake_body(
         .and_then(|department| department.aid.as_ref());
     // What the department has and takes comes first, so the chemist can
     // choose a batch before filling bottles for it.
-    if donation.department == Department::Medical {
-        medicine_shelf(panel, aid, accent, warning);
-    } else {
+    if donation.department != Department::Medical {
         store_header(panel, icons, donation.department, status);
+    }
+    if donation.department == Department::Medical || aid.is_some_and(|aid| !aid.stock.is_empty()) {
+        treatment_shelf(panel, donation.department, aid, accent, warning);
     }
     panel
         .spawn((
@@ -364,12 +365,10 @@ fn store_header(
         ));
         return;
     }
+    // The reserve is the first class; any treatment shelves have their own
+    // table below.
     let line = {
-        let takes = classes
-            .iter()
-            .map(|class| crate::utility_ai::class_name(*class))
-            .collect::<Vec<_>>()
-            .join(" or ");
+        let takes = crate::utility_ai::class_name(classes[0]);
         match snapshot.status.as_ref().and_then(|status| status.supply_percent) {
             Some(percent) => format!(
                 "Takes {takes} · room for {}u",
@@ -383,14 +382,37 @@ fn store_header(
     panel.spawn(button(line, PanelAction::ShowStock(Some(department))));
 }
 
-/// Medical's shelf: complete doses per class, and what is on its way.
-fn medicine_shelf(
+/// A treatment shelf: Medical's complete doses per class and what is on its
+/// way, or Botany's treatments.
+fn treatment_shelf(
     panel: &mut ChildSpawnerCommands,
+    department: Department,
     aid: Option<&crate::utility_ai::PublicAidStatus>,
     accent: Color,
     warning: Color,
 ) {
     use crate::utility_ai::StockLevel;
+    let medical = department == Department::Medical;
+    let (title, caption, count) = if medical {
+        (
+            "MEDICINE SHELF",
+            format!(
+                "1 complete dose = 5u · holds {} a class",
+                crate::utility_ai::MEDICAL_SHELF_DOSES
+            ),
+            "DOSES",
+        )
+    } else {
+        (
+            "TREATMENT SHELF",
+            format!(
+                "1 treatment = {} · holds {} a class",
+                crate::utility_ai::TREATMENT,
+                crate::utility_ai::SHELF_TREATMENTS
+            ),
+            "TREATMENTS",
+        )
+    };
     panel
         .spawn(Node {
             width: percent(100),
@@ -404,18 +426,11 @@ fn medicine_shelf(
         })
         .with_children(|header| {
             header.spawn(label(
-                "MEDICINE SHELF",
+                title,
                 13.0,
                 section_title_color(MachineKind::SupplyIntake),
             ));
-            header.spawn(label(
-                format!(
-                    "1 complete dose = 5u · holds {} a class",
-                    crate::utility_ai::MEDICAL_SHELF_DOSES
-                ),
-                12.0,
-                TEXT_SECONDARY,
-            ));
+            header.spawn(label(caption, 12.0, TEXT_SECONDARY));
         });
     panel
         .spawn(Node {
@@ -432,13 +447,13 @@ fn medicine_shelf(
                     ..stock_columns()
                 })
                 .with_children(|head| {
-                    for title in ["CLASS", "DOSES", "ON SHELF", "INCOMING"] {
+                    for title in ["CLASS", count, "ON SHELF", "INCOMING"] {
                         head.spawn(label(title, 12.0, TEXT_SECONDARY));
                     }
                 });
             let Some(aid) = aid.filter(|aid| !aid.stock.is_empty()) else {
                 shelf.spawn(label(
-                    "Waiting for Medical's stock report...",
+                    format!("Waiting for {}'s stock report...", department.label()),
                     14.0,
                     TEXT_SECONDARY,
                 ));

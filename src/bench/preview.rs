@@ -67,14 +67,6 @@ fn render_bench_preview() {
     .add_message::<crate::interaction::LeaveMachineRequested>()
     .add_plugins((presentation::BenchPresentationPlugin, ui::BenchUiPlugin))
     .add_systems(Update, crate::ui::button_feedback.after(ui::BenchUiUpdate))
-    .init_resource::<crate::recipe_focus::FocusEvaluation>()
-    .add_systems(
-        Update,
-        (
-            crate::recipe_focus::evaluate_local.before(ui::BenchUiUpdate),
-            crate::ui::focus_card::patch.after(ui::BenchUiUpdate),
-        ),
-    )
     .add_systems(
         Startup,
         (
@@ -92,6 +84,8 @@ fn render_bench_preview() {
         )
             .chain(),
     );
+    crate::ui::design_preview::resources(&mut app);
+    crate::ui::design_preview::bench_beaker_previews(&mut app);
     app.world_mut()
         .resource_mut::<NextState<AppState>>()
         .set(AppState::Playing);
@@ -143,11 +137,17 @@ fn render_bench_preview() {
             "water",
             0,
         ),
-        (crate::containers::CarrySlot::Pack(0), "sugar", 8),
+        (crate::containers::CarrySlot::Pack(0), "iodine", 8),
     ] {
         let mut c = Container::new(ContainerKind::LargeBeaker);
         let id = app.world().resource::<ChemDb>().reagent(key);
         let _ = c.solution.add_profiled(id, Units::whole(amount), 0.8, 7.0);
+        if slot == crate::containers::CarrySlot::Pack(0) {
+            let potassium = app.world().resource::<ChemDb>().reagent("potassium");
+            let water = app.world().resource::<ChemDb>().reagent("water");
+            let _ = c.solution.add(potassium, Units::whole(8));
+            let _ = c.solution.add(water, Units::whole(2));
+        }
         app.world_mut().spawn((
             c,
             InventorySlot { owner: actor, slot },
@@ -257,6 +257,7 @@ fn render_bench_preview() {
                     330.0,
                 ),
                 (BenchSocket::Collection, vec![("synthflesh", 15)], 300.0),
+                (BenchSocket::Catalyst, vec![("copper", 1)], 293.15),
             ]
         } else {
             vec![
@@ -270,11 +271,7 @@ fn render_bench_preview() {
             ]
         };
         for (socket, parts, temp) in vessels {
-            let mut c = Container::new(if socket == BenchSocket::FeedB {
-                ContainerKind::Beaker
-            } else {
-                ContainerKind::LargeBeaker
-            });
+            let mut c = Container::new(socket.fixed().unwrap_or(ContainerKind::LargeBeaker));
             for (key, amount) in parts {
                 let id = app.world().resource::<ChemDb>().reagent(key);
                 let _ = c.solution.add_profiled(id, Units::whole(amount), 0.8, 7.0);
@@ -286,6 +283,7 @@ fn render_bench_preview() {
                 Transform::from_translation(Vec3::new(0.0, 0.475, 0.0) + socket.offset()),
             ));
         }
+        ensure_fixed_vessels(app.world_mut());
         for _ in 0..70 {
             frame(&mut app);
         }
@@ -349,6 +347,47 @@ fn render_bench_preview() {
             println!("{}", path.display());
             if let Err(error) = result {
                 failures.push(format!("{scenario}/{label}: {error}"));
+            }
+            if scenario == "selected" && (label == "desktop" || label == "deck-wide-large-ui") {
+                ui::preview_feed_pour(app.world_mut());
+                for _ in 0..6 {
+                    frame(&mut app);
+                }
+                let world = app.world_mut();
+                assert!(world.query::<&Text>().iter(world).any(|text| text.0 == "Add to Feed A"));
+                let path = output.join(format!("bench-pour-{label}.png"));
+                app.world_mut()
+                    .spawn(Screenshot::image(image.clone()))
+                    .observe(save_to_disk(path.clone()));
+                for _ in 0..8 {
+                    frame(&mut app);
+                }
+                assert!(path.exists(), "feed picker screenshot was not written");
+                app.world_mut().resource_mut::<ui::FeedPour>().close(InteractionMode::UsingMachine(bench));
+                for _ in 0..4 {
+                    frame(&mut app);
+                }
+            }
+            if upgraded && (label == "desktop" || label == "deck-wide-large-ui") {
+                let mode = InteractionMode::UsingMachine(bench);
+                crate::ui::design_preview::bench_notebook_preview(app.world_mut(), mode, true);
+                for _ in 0..12 {
+                    frame(&mut app);
+                }
+                crate::ui::design_preview::assert_visible_notebook_action(app.world_mut());
+                let path = output.join(format!("bench-notebook-{label}.png"));
+                app.world_mut().spawn(Screenshot::image(image.clone()))
+                    .observe(save_to_disk(path.clone()));
+                for _ in 0..8 {
+                    frame(&mut app);
+                }
+                assert!(path.exists(), "notebook screenshot was not written");
+                println!("{}", path.display());
+                crate::ui::design_preview::bench_notebook_preview(app.world_mut(), mode, false);
+                for _ in 0..5 {
+                    frame(&mut app);
+                }
+                assert_eq!(app.world().get::<InteractionMode>(actor), Some(&mode));
             }
             if scenario == "advanced" && label == "desktop-narrow-large-ui" {
                 // Falsify the ink-bound check using the original broken state,
@@ -458,6 +497,26 @@ fn validate(
         .collect();
     if panels.len() != 4 {
         return Err(format!("expected four station cards, got {}", panels.len()));
+    }
+    let previews = world
+        .query::<(&crate::ui::InstrumentGlass, &ComputedNode, &UiGlobalTransform)>()
+        .iter(world)
+        .map(|(shape, node, at)| (*shape, Rect::from_center_size(at.translation, node.size())))
+        .collect::<Vec<_>>();
+    let bounds = |shape| previews.iter().find_map(|(glass, bounds)| (*glass == shape).then_some(*bounds));
+    let (Some(cylinder), Some(beaker)) = (
+        bounds(crate::ui::InstrumentGlass::Cylinder),
+        bounds(crate::ui::InstrumentGlass::Beaker),
+    ) else {
+        return Err("missing Catalyst bed cylinder or Reactor beaker".into());
+    };
+    if cylinder.max.y >= beaker.min.y || cylinder.size().min_element() <= 0.0 || beaker.size().min_element() <= 0.0 {
+        return Err(format!("Catalyst bed and Reactor previews must stack vertically: {cylinder:?} / {beaker:?}"));
+    }
+    if (cylinder.center().x - beaker.center().x).abs() > 0.5 {
+        return Err(format!(
+            "Catalyst bed and Reactor previews must share a centerline: {cylinder:?} / {beaker:?}"
+        ));
     }
     let keepout: Vec<_> = world
         .query_filtered::<(&ComputedNode, &UiGlobalTransform), Or<(
@@ -572,9 +631,14 @@ fn validate(
         }
         let mut parent = entity;
         let mut composition = false;
+        let mut station = None;
         for _ in 0..64 {
             if world.get::<ui::Contents>(parent).is_some() {
                 composition = true;
+                break;
+            }
+            if let Some(card) = world.get::<ui::StationCard>(parent) {
+                station = panels.iter().find_map(|(socket, rect)| (*socket == card.0).then_some(*rect));
                 break;
             }
             let Some(p) = world.get::<ChildOf>(parent) else {
@@ -584,8 +648,21 @@ fn validate(
         }
         if composition {
             continue;
-        } // The ingredients pane alone may scroll.
+        }
         let rect = Rect::from_center_size(at.translation, node.size());
+        if let Some(card) = station {
+            let primary = matches!(text.0.as_str(),
+                "Add reagent" | "Add catalyst" | "Pour batch" | "Conditions" | "Open feed" | "Stop feed" | "Load" | "Swap" | "Eject" | "Collect" | "Stop collection");
+            if primary && (rect.min.cmplt(card.min - Vec2::ONE).any()
+                || rect.max.cmpgt(card.max + Vec2::ONE).any())
+            {
+                return Err(format!("primary control clipped: {}", text.0));
+            }
+            if matches!(text.0.as_str(), "Pour batch" | "Conditions") && rect.min.y < beaker.max.y {
+                return Err(format!("{} must sit below the Reactor beaker", text.0));
+            }
+            continue;
+        }
         if rect.min.min_element() < -1.0 || rect.max.x > width + 1.0 || rect.max.y > height + 1.0 {
             return Err(format!("text outside viewport: {} {rect:?}", text.0));
         }
@@ -602,7 +679,7 @@ fn validate(
         .query_filtered::<&ComputedNode, With<Button>>()
         .iter(world)
     {
-        if node.size().y < 28.0 * scale - 1.0 {
+        if node.size().y > 0.0 && node.size().y < 28.0 * scale - 1.0 {
             return Err(format!("control too short: {:?}", node.size()));
         }
     }

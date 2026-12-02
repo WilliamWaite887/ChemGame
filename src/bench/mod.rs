@@ -11,7 +11,7 @@ use bevy::ecs::entity::MapEntities;
 use bevy::ecs::message::MessageCursor;
 use bevy::prelude::*;
 use bevy_replicon::prelude::*;
-use chem_sim::{Kelvin, MeteredFlow, Units};
+use chem_sim::{Kelvin, MeteredFlow, ReagentId, Units};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -93,6 +93,10 @@ impl BenchSocket {
     /// The four stations with a card of their own, in screen order. The
     /// catalyst is drawn inside the reaction card.
     pub const ALL: [Self; 4] = [Self::FeedA, Self::FeedB, Self::Reaction, Self::Collection];
+    const FIXED: [Self; 4] = [Self::FeedA, Self::FeedB, Self::Reaction, Self::Catalyst];
+    pub fn is_feed(self) -> bool {
+        matches!(self, Self::FeedA | Self::FeedB)
+    }
     pub fn index(self) -> usize {
         match self {
             Self::FeedA => 0,
@@ -105,7 +109,7 @@ impl BenchSocket {
     /// A vessel built into the bench: poured into, never picked up or ejected.
     pub fn fixed(self) -> Option<ContainerKind> {
         match self {
-            Self::Reaction => Some(ContainerKind::LargeBeaker),
+            Self::FeedA | Self::FeedB | Self::Reaction => Some(ContainerKind::LargeBeaker),
             Self::Catalyst => Some(ContainerKind::Beaker),
             _ => None,
         }
@@ -130,7 +134,7 @@ impl BenchSocket {
             Self::FeedB => "Feed B",
             Self::Reaction => "Reaction",
             Self::Collection => "Collection",
-            Self::Catalyst => "Catalyst",
+            Self::Catalyst => "Catalyst bed",
         }
     }
 }
@@ -140,6 +144,10 @@ pub struct InBench {
     pub bench: Entity,
     pub socket: BenchSocket,
 }
+/// Old saves placed removable glassware in the feeds. Return the empty vessel
+/// once while keeping the saved contents and batch history in the fixed feed.
+#[derive(Component)]
+pub(crate) struct LegacyFeedVessel;
 #[derive(Component, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BenchAgitation(pub chem_sim::ReactionActivation);
 
@@ -193,9 +201,9 @@ struct Access {
     leases: HashMap<u8, (Entity, f64)>,
     nonces: HashMap<Entity, u64>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, MapEntities)]
 pub enum BenchAction {
-    /// Mount a removable vessel, or pour into the fixed reaction vessel.
+    /// Mount a collection vessel, or pour into the reactor or catalyst bed.
     Load {
         socket: BenchSocket,
         from: Option<crate::containers::CarrySlot>,
@@ -217,6 +225,20 @@ pub enum BenchAction {
     Collect(Units),
     /// Pour the catalyst away.
     Dump,
+    /// Meter one reagent from a carried vessel into a feed or the catalyst bed.
+    PourReagent {
+        socket: BenchSocket,
+        #[entities]
+        source: Entity,
+        reagent: ReagentId,
+        amount: Units,
+    },
+    /// Return a stopped feed's contents to a carried vessel.
+    ReturnFeed {
+        socket: BenchSocket,
+        #[entities]
+        destination: Entity,
+    },
 }
 impl BenchAction {
     pub fn control(&self) -> usize {
@@ -226,8 +248,15 @@ impl BenchAction {
                 socket: BenchSocket::Catalyst,
                 ..
             }
+            | Self::PourReagent {
+                socket: BenchSocket::Catalyst,
+                ..
+            }
             | Self::Dump => 9,
-            Self::Load { socket, .. } | Self::Eject(socket) => socket.index(),
+            Self::Load { socket, .. }
+            | Self::Eject(socket)
+            | Self::PourReagent { socket, .. }
+            | Self::ReturnFeed { socket, .. } => socket.index(),
             Self::Feed { index, .. } => 4 + (*index as usize).min(1),
             Self::Thermal { .. } => 6,
             Self::Buffer { .. } => 7,
@@ -241,6 +270,7 @@ pub struct BenchCommand {
     pub bench: Entity,
     pub nonce: u64,
     pub revision: u64,
+    #[entities]
     pub action: BenchAction,
 }
 
@@ -252,7 +282,7 @@ impl Plugin for BenchPlugin {
             .add_systems(
                 Update,
                 (
-                    ensure_reaction_vessels.before(crate::containers::dress_containers),
+                    ensure_fixed_vessels.before(crate::containers::dress_containers),
                     fit_purchased_modules,
                     handle_commands,
                     tick_benches,
@@ -312,14 +342,14 @@ fn hide_fixed_pickup(
     }
 }
 
-pub(crate) fn ensure_reaction_vessels(world: &mut World) {
+pub(crate) fn ensure_fixed_vessels(world: &mut World) {
     let benches: Vec<_> = world
         .query_filtered::<(Entity, &Transform), With<BenchState>>()
         .iter(world)
         .map(|(e, t)| (e, *t))
         .collect();
     for (bench, at) in benches {
-        for socket in [BenchSocket::Reaction, BenchSocket::Catalyst] {
+        for socket in BenchSocket::FIXED {
             ensure_fixed_vessel(world, bench, at, socket);
         }
     }
@@ -329,6 +359,29 @@ fn ensure_fixed_vessel(world: &mut World, bench: Entity, at: Transform, socket: 
     let kind = socket.fixed().expect("a fixed socket");
     {
         if let Some(existing) = socket_item(world, bench, socket) {
+            if let Some(old_kind) = world.get::<Container>(existing).map(|old| old.kind) {
+                if world
+                    .entity_mut(existing)
+                    .take::<LegacyFeedVessel>()
+                    .is_some()
+                {
+                    let label = world.entity_mut(existing).take::<crate::labels::Label>();
+                    let empty = world
+                        .spawn((
+                            Container::new(old_kind),
+                            Transform::from_translation(
+                                at.translation
+                                    + at.rotation * Vec3::new(socket.offset().x, 0.52, 0.55),
+                            ),
+                            Replicated,
+                            crate::until_we_leave_the_lab(),
+                        ))
+                        .id();
+                    if let Some(label) = label {
+                        world.entity_mut(empty).insert(label);
+                    }
+                }
+            }
             // Adopt an old loaded batch without changing its identity or evidence.
             if world
                 .get::<Container>(existing)
@@ -456,6 +509,9 @@ fn handle_commands(world: &mut World, mut cursor: Local<MessageCursor<FromClient
         let reaction = socket_item(world, cmd.bench, BenchSocket::Reaction);
         match cmd.action.clone() {
             BenchAction::Load { socket, from } => {
+                if socket.is_feed() {
+                    continue;
+                }
                 let from = from.unwrap_or_else(|| {
                     crate::containers::CarrySlot::Hand(
                         world
@@ -469,11 +525,7 @@ fn handle_commands(world: &mut World, mut cursor: Local<MessageCursor<FromClient
                     .query::<(Entity, &InventorySlot)>()
                     .iter(world)
                     .find_map(|(e, s)| (s.owner == actor && s.slot == from).then_some(e));
-                if let Some(item) = incoming.filter(|e| {
-                    world.get::<Container>(*e).is_some_and(|c| {
-                        matches!(c.kind, ContainerKind::Beaker | ContainerKind::LargeBeaker)
-                    })
-                }) {
+                if let Some(item) = incoming.filter(|e| carried_vessel(world, actor, *e)) {
                     if socket.fixed().is_some() {
                         let Some(destination) = socket_item(world, cmd.bench, socket) else {
                             continue;
@@ -483,7 +535,11 @@ fn handle_commands(world: &mut World, mut cursor: Local<MessageCursor<FromClient
                             .unwrap()
                             .solution
                             .total_volume();
-                        if !transfer(world, item, destination, amount).is_positive() {
+                        if !transfer(world, item, destination, |from, to| {
+                            from.transfer_to(to, amount)
+                        })
+                        .is_positive()
+                        {
                             continue;
                         }
                         note_loader(world, destination, actor);
@@ -502,14 +558,7 @@ fn handle_commands(world: &mut World, mut cursor: Local<MessageCursor<FromClient
                                 previous.remove::<HeldBy>();
                             }
                         }
-                        if socket.index() < 2 {
-                            state.feeds[socket.index()].running = false;
-                        } else if socket == BenchSocket::Reaction {
-                            for feed in &mut state.feeds {
-                                feed.running = false;
-                            }
-                            state.collection.running = false;
-                        }
+                        state.collection.running = false;
                         let offset =
                             socket.vessel_offset(world.get::<Container>(item).unwrap().kind);
                         world
@@ -532,14 +581,60 @@ fn handle_commands(world: &mut World, mut cursor: Local<MessageCursor<FromClient
                     }
                 }
             }
+            BenchAction::PourReagent {
+                socket,
+                source,
+                reagent,
+                amount,
+            } => {
+                let can_load = match socket {
+                    BenchSocket::FeedA | BenchSocket::FeedB => !state.feeds[socket.index()].running,
+                    BenchSocket::Catalyst => true,
+                    _ => false,
+                };
+                if !can_load || !amount.is_positive() || !carried_vessel(world, actor, source) {
+                    continue;
+                }
+                let Some(destination) = socket_item(world, cmd.bench, socket) else {
+                    continue;
+                };
+                if !transfer(world, source, destination, |from, to| {
+                    transfer_reagent(from, to, reagent, amount)
+                })
+                .is_positive()
+                {
+                    continue;
+                }
+                note_loader(world, destination, actor);
+            }
+            BenchAction::ReturnFeed {
+                socket,
+                destination,
+            } => {
+                if !socket.is_feed()
+                    || state.feeds[socket.index()].running
+                    || !carried_vessel(world, actor, destination)
+                {
+                    continue;
+                }
+                let Some(source) = socket_item(world, cmd.bench, socket) else {
+                    continue;
+                };
+                if !transfer(world, source, destination, |from, to| {
+                    from.transfer_to(to, from.total_volume())
+                })
+                .is_positive()
+                {
+                    continue;
+                }
+                note_loader(world, destination, actor);
+            }
             BenchAction::Eject(socket) => {
                 if socket.fixed().is_some() {
                     continue;
                 }
                 if let Some(item) = socket_item(world, cmd.bench, socket) {
-                    if socket.index() < 2 {
-                        state.feeds[socket.index()].running = false;
-                    }
+                    state.collection.running = false;
                     let active = world
                         .get::<crate::containers::ActiveHand>(actor)
                         .copied()
@@ -591,7 +686,8 @@ fn handle_commands(world: &mut World, mut cursor: Local<MessageCursor<FromClient
                 if running
                     && (reaction.is_none()
                         || socket_item(world, cmd.bench, BenchSocket::ALL[index as usize])
-                            .is_none())
+                            .and_then(|item| world.get::<Container>(item))
+                            .is_none_or(|item| item.solution.is_empty()))
                 {
                     continue;
                 }
@@ -694,7 +790,10 @@ fn handle_commands(world: &mut World, mut cursor: Local<MessageCursor<FromClient
         ));
         let control_point = match &cmd.action {
             BenchAction::Dump => BenchSocket::Catalyst.offset(),
-            BenchAction::Load { socket, .. } | BenchAction::Eject(socket) => socket.offset(),
+            BenchAction::Load { socket, .. }
+            | BenchAction::Eject(socket)
+            | BenchAction::PourReagent { socket, .. }
+            | BenchAction::ReturnFeed { socket, .. } => socket.offset(),
             BenchAction::Feed { index, .. } => BenchSocket::ALL[*index as usize].offset(),
             _ => BenchSocket::Reaction.offset(),
         };
@@ -708,7 +807,50 @@ fn handle_commands(world: &mut World, mut cursor: Local<MessageCursor<FromClient
     }
 }
 
-fn transfer(world: &mut World, source: Entity, destination: Entity, amount: Units) -> Units {
+fn carried_vessel(world: &World, actor: Entity, item: Entity) -> bool {
+    world
+        .get::<InventorySlot>(item)
+        .is_some_and(|slot| slot.owner == actor)
+        && world
+            .get::<Container>(item)
+            .is_some_and(|c| c.kind.capacity().is_positive())
+}
+
+fn transfer_reagent(
+    source: &mut chem_sim::Solution,
+    destination: &mut chem_sim::Solution,
+    reagent: ReagentId,
+    amount: Units,
+) -> Units {
+    let amount = amount
+        .min(source.volume_of(reagent))
+        .min(destination.available_volume());
+    if !amount.is_positive() {
+        return Units::ZERO;
+    }
+    let old_volume = destination.total_volume().as_f32();
+    let unmoved = destination.add_profiled(
+        reagent,
+        amount,
+        source.purity_of(reagent),
+        source.reagent_ph(reagent),
+    );
+    let moved = source.remove(reagent, amount - unmoved);
+    if moved.is_positive() {
+        let added = moved.as_f32();
+        destination.temperature.0 = (destination.temperature.0 * old_volume
+            + source.temperature.0 * added)
+            / (old_volume + added);
+    }
+    moved
+}
+
+fn transfer(
+    world: &mut World,
+    source: Entity,
+    destination: Entity,
+    move_liquid: impl FnOnce(&mut chem_sim::Solution, &mut chem_sim::Solution) -> Units,
+) -> Units {
     if source == destination {
         return Units::ZERO;
     }
@@ -721,7 +863,7 @@ fn transfer(world: &mut World, source: Entity, destination: Entity, amount: Unit
     else {
         return Units::ZERO;
     };
-    let actual = from.transfer_to(&mut to, amount);
+    let actual = move_liquid(&mut from, &mut to);
     if actual.is_positive() {
         transfer_evidence(world, source, destination, &from, &to);
         let empty = from.is_empty();

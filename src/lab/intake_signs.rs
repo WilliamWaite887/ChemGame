@@ -392,10 +392,8 @@ fn write_board_lines(
     mut lines: Query<(&BoardLine, &mut SignLine)>,
 ) {
     let statuses: Vec<PublicDepartmentStatus> = rows.iter().copied().collect();
-    let medical = aid
-        .iter()
-        .find(|status| status.department == Department::Medical);
-    let (first, second) = board_lines(&statuses, medical);
+    let shelves: Vec<&PublicAidStatus> = aid.iter().collect();
+    let (first, second) = board_lines(&statuses, &shelves);
     for (which, mut line) in &mut lines {
         let text = if which.0 == 0 { &first } else { &second };
         if &line.shown != text {
@@ -406,10 +404,11 @@ fn write_board_lines(
 
 /// The supply board's two lines: the most pressing need (out before low, in
 /// the station's department order), what it takes and how much room it has;
-/// then who else is short.
+/// then who else is short. A department short on a treatment shelf names
+/// that shelf's class, as Medical always does.
 fn board_lines(
     statuses: &[PublicDepartmentStatus],
-    medical: Option<&PublicAidStatus>,
+    shelves: &[&PublicAidStatus],
 ) -> (String, String) {
     let mut short: Vec<(Stock, Department)> = Department::ALL
         .into_iter()
@@ -425,21 +424,24 @@ fn board_lines(
     let Some(&(stock, department)) = short.first() else {
         return ("SUPPLIES STOCKED".into(), String::new());
     };
-    let what = if department == Department::Medical {
-        let worst = medical.and_then(|aid| aid.stock.iter().min_by_key(|reading| reading.level));
-        worst.map_or_else(String::new, |reading| reading.injury.to_uppercase())
+    let status = statuses.iter().find(|s| s.department == department);
+    let short_shelf = shelves
+        .iter()
+        .find(|aid| aid.department == department)
+        .and_then(|aid| aid.stock.iter().min_by_key(|reading| reading.level))
+        .filter(|reading| status.is_some_and(|status| reading.level == status.supply));
+    let what = if let Some(reading) = short_shelf {
+        reading.injury.to_uppercase()
+    } else if department == Department::Medical {
+        String::new()
     } else {
         let class = crate::utility_ai::stock_classes(department)
             .first()
             .map_or("", |class| crate::utility_ai::class_name(*class));
-        let room = statuses
-            .iter()
-            .find(|s| s.department == department)
-            .and_then(|s| s.supply_percent)
-            .map(|percent| {
-                (f32::from(100 - percent.min(100)) / 100.0 / crate::utility_ai::STOCK_PER_UNIT)
-                    .floor() as u32
-            });
+        let room = status.and_then(|s| s.supply_percent).map(|percent| {
+            (f32::from(100 - percent.min(100)) / 100.0 / crate::utility_ai::STOCK_PER_UNIT).floor()
+                as u32
+        });
         match room {
             Some(room) => format!("{} - ROOM {room}U", class.to_uppercase()),
             None => class.to_uppercase(),
@@ -539,9 +541,32 @@ mod tests {
             status(Department::Botany, StockLevel::Out, 2),
             status(Department::Cargo, StockLevel::Stocked, 90),
         ];
-        let (first, second) = board_lines(&statuses, None);
+        let (first, second) = board_lines(&statuses, &[]);
         assert_eq!(first, "BOTANY - OUT - FERTILISER - ROOM 24U");
         assert_eq!(second, "ALSO SECURITY LOW");
+    }
+
+    /// A department short on a treatment shelf, not its reserve, names the
+    /// shelf. Falsified by naming the tank while it is pesticide that is out.
+    #[test]
+    fn a_short_shelf_names_its_class() {
+        let botany = PublicAidStatus {
+            department: Department::Botany,
+            state: None,
+            claimed_label: None,
+            stock: vec![crate::utility_ai::StockReading {
+                injury: "Pesticide".into(),
+                level: StockLevel::Out,
+                doses: 0,
+                remaining: chem_sim::Units::ZERO,
+                partial: chem_sim::Units::ZERO,
+                incoming: chem_sim::Units::ZERO,
+                shared: false,
+            }],
+            notice: None,
+        };
+        let statuses = [status(Department::Botany, StockLevel::Out, 80)];
+        assert_eq!(board_lines(&statuses, &[&botany]).0, "BOTANY - OUT - PESTICIDE");
     }
 
     #[test]
@@ -552,7 +577,7 @@ mod tests {
             takes_stock: false,
             ..PublicDepartmentStatus::empty(Department::Engineering)
         };
-        assert_eq!(board_lines(&[untaken], None).0, "SUPPLIES STOCKED");
+        assert_eq!(board_lines(&[untaken], &[]).0, "SUPPLIES STOCKED");
     }
 
     /// Every sign line reads the right way up: its lettering starts at the

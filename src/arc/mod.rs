@@ -1501,6 +1501,7 @@ fn generate_counter_orders(
                 patience,
                 waited: 0.0,
                 remedy: None,
+                preferred_form: None,
             },
             context,
         ),

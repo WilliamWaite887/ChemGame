@@ -1,6 +1,6 @@
-// What a new lab's packager starts with: a few of the basic forms. Every
-// restock is a carton of however many you order, bought from a form's card
-// at the packager's own panel, posted in the mailbox, and carried back to load.
+// What a new lab's packager starts with: a few of the basic forms. A restock
+// of however many you order is bought from a form's card at the packager's
+// own panel and goes straight onto its shelves.
 (
     starting_stock: [
         (Bottle, 10),

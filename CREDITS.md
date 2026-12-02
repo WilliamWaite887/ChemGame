@@ -1,5 +1,17 @@
 # Third-party asset credits
 
+## Atkinson Hyperlegible
+
+The Bench Reference uses Atkinson Hyperlegible Regular and Bold, copyright
+2020 Braille Institute of America, Inc. The fonts ship with their
+[SIL Open Font License](assets/ui/fonts/OFL.txt).
+
+## Fira Mono
+
+The default UI font is the Fira Mono subset embedded by Bevy. Digitized data
+copyright (c) 2012-2015, The Mozilla Foundation and Telefonica S.A. The
+[SIL Open Font License](assets/ui/fonts/OFL.txt) also covers this font.
+
 ## Sound effects — sourced from tgstation
 
 The files below in [assets/sounds/](assets/sounds/) are sourced from the

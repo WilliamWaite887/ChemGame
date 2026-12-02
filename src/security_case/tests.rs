@@ -20,6 +20,7 @@ pub(super) fn order(db: &ChemDb) -> Order {
         patience: 180.0,
         waited: 0.0,
         remedy: None,
+        preferred_form: None,
     }
 }
 pub(super) fn chemical(db: &ChemDb, key: &str) -> Container {

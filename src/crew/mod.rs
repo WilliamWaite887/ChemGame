@@ -4235,6 +4235,7 @@ mod tests {
                 patience: 60.0,
                 waited: 0.0,
                 remedy: None,
+                preferred_form: None,
             },
             Interactable::new("Tester — hand over 5u medicine"),
         ));

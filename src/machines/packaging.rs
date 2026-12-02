@@ -3,7 +3,6 @@
 use crate::containers::ContainerKind;
 use crate::machines::{Buffer, Filling, MachineKind, FILL_SECONDS};
 use bevy::prelude::*;
-use bevy_replicon::prelude::Replicated;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
@@ -82,67 +81,6 @@ impl ContainerStock {
             }
             None => false,
         }
-    }
-}
-
-/// Empties for the packager. Bought at its panel, posted in the mailbox, and
-/// carried back: pressed into the packager, it adds `count` to that form's
-/// stock and is gone.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Carton {
-    pub form: ContainerKind,
-    pub count: u32,
-}
-
-impl Carton {
-    pub fn label(&self) -> String {
-        format!("{} carton (x{})", self.form.label(), self.count)
-    }
-}
-
-/// Authority only; [`dress_cartons`] gives it a body on every peer.
-pub(crate) fn spawn_carton(commands: &mut Commands, carton: Carton) -> Entity {
-    commands
-        .spawn((
-            carton,
-            Transform::default(),
-            Replicated,
-            crate::until_we_leave_the_lab(),
-        ))
-        .id()
-}
-
-/// The station kit's own parcel, named for what is in it. A carton is usually
-/// dressed the frame it is posted, so it starts hidden if already in the box.
-pub(crate) fn dress_cartons(
-    mut commands: Commands,
-    assets: Option<Res<AssetServer>>,
-    added: Query<(Entity, &Carton, Has<crate::containers::Stored>), Added<Carton>>,
-) {
-    for (entity, carton, stored) in &added {
-        commands.entity(entity).insert((
-            crate::interaction::Interactable::new(carton.label()),
-            if stored {
-                Visibility::Hidden
-            } else {
-                Visibility::Inherited
-            },
-        ));
-        let Some(assets) = assets.as_ref() else {
-            continue;
-        };
-        commands.spawn((
-            crate::containers::ContainerVisual(entity),
-            WorldAssetRoot(
-                assets.load(
-                    bevy::gltf::GltfAssetLabel::Scene(0)
-                        .from_asset("3dassets/station_starter_kit/glb/decor_cargo_parcel.glb"),
-                ),
-            ),
-            Transform::default(),
-            Visibility::Inherited,
-            ChildOf(entity),
-        ));
     }
 }
 

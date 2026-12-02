@@ -3,19 +3,34 @@ use super::*;
 use crate::local_input::text_entry::{Outcome, Target, TextEntry};
 use crate::player::LocalPlayer;
 use crate::ui::{
-    label, ButtonTone, GOOD_TEXT, INSET_BG, LABEL_INK, PANEL_BG, TEXT, TEXT_DIM, TEXT_SECONDARY,
+    instrument_preview, label, ButtonTone, InstrumentGlass, GOOD_TEXT, INSET_BG, LABEL_INK,
+    PANEL_BG, TEXT, TEXT_DIM, TEXT_SECONDARY,
 };
+
+const CATALYST_ACCENT: Color = Color::srgb(0.89, 0.72, 0.43);
+const CATALYST_X_PADDING: f32 = 6.0;
+const CATALYST_BORDER: f32 = 1.0;
+const CATALYST_ACCENT_BORDER: f32 = 3.0;
 
 pub(super) struct BenchUiPlugin;
 impl Plugin for BenchUiPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<BenchNumberDraft>()
+            .init_resource::<FeedPour>()
             .init_resource::<Settings>()
             .init_resource::<crate::ui::BookView>()
             .add_plugins(crate::ui::BenchInventoryPlugin)
             .add_systems(
                 Update,
-                (draw, update_contents, clicks, edit_numbers, readouts)
+                (
+                    draw,
+                    update_contents,
+                    clicks,
+                    edit_numbers,
+                    draw_feed_pour,
+                    show_reactor_controls,
+                    readouts,
+                )
                     .chain()
                     .in_set(BenchUiUpdate)
                     .run_if(in_state(AppState::Playing)),
@@ -32,6 +47,67 @@ pub(crate) struct BenchNumberDraft {
     pub text: String,
     pub editing: bool,
 }
+#[derive(Resource, Default)]
+pub(crate) struct FeedPour {
+    target: Option<(Entity, BenchSocket, Entity)>,
+    reagent: Option<ReagentId>,
+    amount: Option<Units>,
+}
+
+impl FeedPour {
+    pub(crate) fn close(&mut self, mode: InteractionMode) -> bool {
+        if self
+            .target
+            .is_some_and(|(bench, _, _)| mode == InteractionMode::UsingMachine(bench))
+        {
+            *self = default();
+            return true;
+        }
+        false
+    }
+
+    fn selection(&self, source: &chem_sim::Solution, space: Units) -> Option<(ReagentId, Units)> {
+        let reagent = self
+            .reagent
+            .filter(|reagent| source.volume_of(*reagent).is_positive())
+            .or_else(|| source.iter().next().map(|(reagent, _)| reagent))?;
+        let limit = source.volume_of(reagent).min(space);
+        Some((reagent, self.amount.unwrap_or(limit).min(limit)))
+    }
+}
+
+#[derive(Component)]
+struct FeedPourPanel;
+#[derive(Component)]
+struct FeedSource;
+
+#[derive(PartialEq, Eq)]
+struct FeedPourReading {
+    socket: BenchSocket,
+    source: Entity,
+    kind: ContainerKind,
+    volume: Units,
+    reagents: Vec<(ReagentId, Units)>,
+    selected: ReagentId,
+    amount: Units,
+}
+
+fn selected_vessel<'a>(
+    carried: &crate::ui::BookView,
+    hands: &Query<(Entity, Option<&crate::containers::ActiveHand>), With<LocalPlayer>>,
+    inventory: &'a Query<(Entity, &InventorySlot, &Container)>,
+) -> Option<(Entity, &'a Container)> {
+    let (owner, active) = hands.iter().next()?;
+    let slot = carried.held_slot.unwrap_or_else(|| {
+        crate::containers::CarrySlot::Hand(active.copied().unwrap_or_default().0)
+    });
+    inventory.iter().find_map(|(entity, location, container)| {
+        (location.owner == owner
+            && location.slot == slot
+            && container.kind.capacity().is_positive())
+        .then_some((entity, container))
+    })
+}
 #[derive(Resource)]
 struct Settings {
     rate: [f32; 2],
@@ -40,6 +116,7 @@ struct Settings {
     collection: Units,
     nonce: u64,
     seen: [u64; 11],
+    show_conditions: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -50,6 +127,7 @@ impl Default for Settings {
             collection: Units::whole(10),
             nonce: 0,
             seen: [0; 11],
+            show_conditions: false,
         }
     }
 }
@@ -59,6 +137,13 @@ pub(super) struct Root;
 struct Readout(BenchSocket);
 #[derive(Component)]
 struct Status(BenchSocket);
+#[derive(Component)]
+struct ReactorControls(bool);
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ReactorVessels {
+    reactor: Option<Entity>,
+    catalyst: Option<Entity>,
+}
 #[derive(Component)]
 pub(super) struct Contents {
     socket: BenchSocket,
@@ -76,9 +161,15 @@ struct Number(u8);
 #[derive(Component, Clone)]
 enum Action {
     Load(BenchSocket),
+    ChoosePour(BenchSocket),
+    ChooseReagent(ReagentId),
+    ConfirmPour,
+    ClosePour,
+    ReturnFeed(BenchSocket),
     Eject(BenchSocket),
     Feed(u8),
     Thermal,
+    Conditions,
     Buffer(bool),
     Collect,
     Dump,
@@ -111,8 +202,8 @@ fn styled_button<A: Component>(
 }
 
 fn load_caption(socket: BenchSocket, occupied: bool) -> &'static str {
-    if socket.fixed().is_some() {
-        "Pour"
+    if socket == BenchSocket::Reaction {
+        "Pour batch"
     } else if occupied {
         "Swap"
     } else {
@@ -128,22 +219,16 @@ fn feed_caption(running: bool) -> &'static str {
     }
 }
 
-type FocusLayout = (
-    Option<chem_sim::ReactionId>,
-    Option<chem_sim::ReactionId>,
-    Option<chem_sim::ReactionId>,
-);
-
 #[allow(clippy::too_many_arguments)]
 fn draw(
     mut commands: Commands,
     modes: Query<&InteractionMode, With<LocalPlayer>>,
     benches: Query<&BenchState>,
+    vessels: Query<(Entity, &InBench)>,
     roots: Query<Entity, With<Root>>,
-    mut previous: Local<Option<(Entity, [bool; 4], FocusLayout)>>,
+    mut previous: Local<Option<(Entity, [bool; 4], bool, ReactorVessels)>>,
     mut settings: ResMut<Settings>,
-    db: Option<Res<ChemDb>>,
-    focus: Option<Res<crate::recipe_focus::FocusEvaluation>>,
+    book: Option<Res<crate::ui::BookView>>,
 ) {
     let bench = modes.iter().next().and_then(|m| {
         if let InteractionMode::UsingMachine(e) = m {
@@ -152,15 +237,33 @@ fn draw(
             None
         }
     });
-    let evaluation = focus.as_deref().and_then(|focus| focus.0.as_ref());
-    // The focus card's layout, as the machine panel signature tracks it: its
-    // readings are patched in place, so only a new step rebuilds the bench.
-    let layout = evaluation.map_or((None, None, None), |e| {
-        (Some(e.root), Some(e.step()), e.unknown)
+    let guided = book
+        .as_deref()
+        .is_some_and(crate::ui::BookView::guide_active);
+    let mut previews = ReactorVessels::default();
+    if let Some(bench) = bench {
+        for (entity, relation) in vessels
+            .iter()
+            .filter(|(_, relation)| relation.bench == bench)
+        {
+            match relation.socket {
+                BenchSocket::Reaction => previews.reactor = Some(entity),
+                BenchSocket::Catalyst => previews.catalyst = Some(entity),
+                _ => {}
+            }
+        }
+    }
+    let key = bench.and_then(|e| {
+        benches
+            .get(e)
+            .ok()
+            .map(|s| (e, s.modules, guided, previews))
     });
-    let key = bench.and_then(|e| benches.get(e).ok().map(|s| (e, s.modules, layout)));
     if *previous == key {
         return;
+    }
+    if previous.map(|(bench, ..)| bench) != bench {
+        settings.show_conditions = false;
     }
     *previous = key;
     for e in &roots {
@@ -217,13 +320,18 @@ fn draw(
                     ..default()
                 })
                 .with_children(|header| {
-                    match (evaluation, db.as_deref()) {
-                        (Some(evaluation), Some(db)) => {
-                            crate::ui::focus_card::strip(header, db, evaluation)
-                        }
-                        _ => {
-                            header.spawn(label("SYNTHESIS BENCH", 17.0, accent));
-                        }
+                    header.spawn(label("SYNTHESIS BENCH", 17.0, accent));
+                    header.spawn(styled_button(
+                        "Bench Reference",
+                        crate::ui::PanelAction::OpenNotebook,
+                        ButtonTone::Utility,
+                    ));
+                    if guided {
+                        header.spawn(styled_button(
+                            "Guide",
+                            crate::ui::PanelAction::OpenNotebookGuide,
+                            ButtonTone::Utility,
+                        ));
                     }
                     header.spawn((
                         styled_button("Full book", Action::Book, ButtonTone::Utility),
@@ -249,7 +357,7 @@ fn draw(
                         BackgroundColor(accent.with_alpha(0.55)),
                     ));
                 }
-                dock_card(root, socket, state, accent);
+                dock_card(root, socket, state, accent, previews);
             }
             root.spawn((
                 InventoryDock,
@@ -262,23 +370,16 @@ fn draw(
                     padding: UiRect::all(px(8)),
                     border: UiRect::all(px(1)),
                     border_radius: BorderRadius::all(px(6)),
-                    align_items: AlignItems::Center,
-                    column_gap: px(8),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(4),
                     ..default()
                 },
                 BackgroundColor(PANEL_BG),
                 BorderColor::all(accent.with_alpha(0.65)),
             ))
             .with_children(|dock| {
-                dock.spawn(crate::ui::bench_inventory_footer())
-                    .insert(Node {
-                        min_width: px(0),
-                        flex_basis: px(0),
-                        flex_grow: 1.0,
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(5),
-                        ..default()
-                    });
+                dock.spawn((FeedSource, label("", 14.0, TEXT_SECONDARY)));
+                dock.spawn(crate::ui::bench_inventory_footer());
             });
         });
 }
@@ -286,6 +387,7 @@ fn draw(
 fn control_row() -> Node {
     Node {
         flex_wrap: FlexWrap::Wrap,
+        flex_shrink: 0.0,
         align_items: AlignItems::Center,
         column_gap: px(2),
         ..default()
@@ -312,11 +414,14 @@ fn dock_card(
     socket: BenchSocket,
     state: &BenchState,
     accent: Color,
+    previews: ReactorVessels,
 ) {
     parent
         .spawn((
             StationCard(socket),
             crate::ui::projected::AvoidProjected,
+            crate::ui::ScrollPane,
+            ScrollPosition::default(),
             Node {
                 position_type: PositionType::Absolute,
                 width: px(if socket == BenchSocket::Reaction {
@@ -330,61 +435,69 @@ fn dock_card(
                 padding: UiRect::all(px(8)),
                 border: UiRect::top(px(2)),
                 border_radius: BorderRadius::all(px(5)),
+                overflow: Overflow::scroll_y(),
                 ..default()
             },
             BackgroundColor(INSET_BG),
             BorderColor::all(accent.with_alpha(0.6)),
         ))
         .with_children(|card| {
-            card.spawn(label(
-                if socket == BenchSocket::Reaction {
-                    "REACTION · FIXED".to_string()
-                } else {
-                    socket.label().to_uppercase()
-                },
-                16.0,
-                accent,
-            ));
-            card.spawn((
-                Readout(socket),
-                label("", 14.0, TEXT_SECONDARY),
-                Node {
-                    min_height: px(36),
-                    ..default()
-                },
-            ));
-            card.spawn((
-                Contents {
-                    socket,
-                    shown: None,
-                },
-                crate::ui::ScrollPane,
-                ScrollPosition::default(),
-                Node {
-                    width: percent(100),
-                    height: px(66),
-                    flex_shrink: 0.0,
-                    flex_direction: FlexDirection::Column,
-                    row_gap: px(3),
-                    overflow: Overflow::scroll_y(),
-                    ..default()
-                },
-            ));
-            card.spawn((
-                Status(socket),
-                label("", 13.0, TEXT_SECONDARY),
-                Node {
-                    min_height: px(18),
-                    ..default()
-                },
-            ));
+            if socket == BenchSocket::Reaction {
+                catalyst_bed(card, previews.catalyst);
+                // Match the Catalyst bed's inner edges so their glass slots share a centerline.
+                card.spawn(Node {
+                    margin: UiRect {
+                        left: px(CATALYST_X_PADDING + CATALYST_ACCENT_BORDER),
+                        right: px(CATALYST_X_PADDING + CATALYST_BORDER),
+                        ..default()
+                    },
+                    ..instrument_row()
+                })
+                .with_children(|reactor| {
+                    reactor.spawn(instrument_labels()).with_children(|labels| {
+                        labels.spawn(label("REACTOR", 16.0, accent));
+                        labels.spawn((Readout(socket), label("", 14.0, TEXT_SECONDARY)));
+                    });
+                    instrument_preview(reactor, previews.reactor, InstrumentGlass::Beaker);
+                });
+            } else {
+                card.spawn(label(socket.label().to_uppercase(), 16.0, accent));
+                card.spawn((
+                    Readout(socket),
+                    label("", 14.0, TEXT_SECONDARY),
+                    Node {
+                        min_height: px(36),
+                        ..default()
+                    },
+                ));
+            }
             card.spawn(control_row()).with_children(|actions| {
+                if socket.is_feed() {
+                    actions.spawn(styled_button(
+                        "Add reagent",
+                        Action::ChoosePour(socket),
+                        ButtonTone::Disabled,
+                    ));
+                    actions.spawn(styled_button(
+                        "Return",
+                        Action::ReturnFeed(socket),
+                        ButtonTone::Disabled,
+                    ));
+                    return;
+                }
                 actions.spawn(styled_button(
                     load_caption(socket, false),
                     Action::Load(socket),
                     ButtonTone::Disabled,
                 ));
-                if socket != BenchSocket::Reaction {
+                if socket == BenchSocket::Reaction {
+                    actions.spawn(styled_button(
+                        "Conditions",
+                        Action::Conditions,
+                        ButtonTone::Utility,
+                    ));
+                }
+                if socket == BenchSocket::Collection {
                     actions.spawn(styled_button(
                         "Eject",
                         Action::Eject(socket),
@@ -414,55 +527,37 @@ fn dock_card(
                 BenchSocket::Reaction => {
                     let thermal = state.has(BenchModuleKind::HeatPlate)
                         || state.has(BenchModuleKind::CoolingCoil);
-                    card.spawn(control_row()).with_children(|controls| {
-                        number(controls, 4, "Target", thermal);
-                        controls.spawn(styled_button(
-                            "Heat off",
-                            Action::Thermal,
-                            ButtonTone::Disabled,
-                        ));
-                    });
-                    card.spawn(control_row()).with_children(|controls| {
-                        controls.spawn(styled_button(
-                            "Acidic buffer -1 pH",
-                            Action::Buffer(true),
-                            ButtonTone::Choice,
-                        ));
-                        controls.spawn(styled_button(
-                            "Basic buffer +1 pH",
-                            Action::Buffer(false),
-                            ButtonTone::Choice,
-                        ));
-                    });
-                    // The catalyst bed sits beside the reactor, under the feeds.
-                    // One clipped line: a bed listing several reagents must
-                    // not re-wrap and grow the card while it runs.
-                    card.spawn(Node {
-                        width: percent(100),
-                        height: px(18),
-                        flex_shrink: 0.0,
-                        overflow: Overflow::clip(),
-                        ..default()
-                    })
-                    .with_child((
-                        Status(BenchSocket::Catalyst),
-                        label("", 13.0, TEXT_SECONDARY),
-                        TextLayout {
-                            linebreak: bevy::text::LineBreak::NoWrap,
+                    card.spawn((
+                        ReactorControls(true),
+                        Node {
+                            display: Display::None,
+                            flex_direction: FlexDirection::Column,
+                            flex_shrink: 0.0,
+                            row_gap: px(3),
                             ..default()
                         },
-                    ));
-                    card.spawn(control_row()).with_children(|controls| {
-                        controls.spawn(styled_button(
-                            "Pour catalyst",
-                            Action::Load(BenchSocket::Catalyst),
-                            ButtonTone::Disabled,
-                        ));
-                        controls.spawn(styled_button(
-                            "Dump catalyst",
-                            Action::Dump,
-                            ButtonTone::Disabled,
-                        ));
+                    ))
+                    .with_children(|parameters| {
+                        parameters.spawn(control_row()).with_children(|controls| {
+                            number(controls, 4, "Target", thermal);
+                            controls.spawn(styled_button(
+                                "Heat off",
+                                Action::Thermal,
+                                ButtonTone::Disabled,
+                            ));
+                        });
+                        parameters.spawn(control_row()).with_children(|controls| {
+                            controls.spawn(styled_button(
+                                "Acidic -1 pH",
+                                Action::Buffer(true),
+                                ButtonTone::Choice,
+                            ));
+                            controls.spawn(styled_button(
+                                "Basic +1 pH",
+                                Action::Buffer(false),
+                                ButtonTone::Choice,
+                            ));
+                        });
                     });
                 }
                 BenchSocket::Catalyst => {}
@@ -477,7 +572,111 @@ fn dock_card(
                     });
                 }
             }
+            card.spawn((
+                Status(socket),
+                label("", 13.0, TEXT_SECONDARY),
+                Node {
+                    min_height: px(18),
+                    ..default()
+                },
+            ));
+            card.spawn((
+                Contents {
+                    socket,
+                    shown: None,
+                },
+                crate::ui::ScrollPane,
+                ScrollPosition::default(),
+                Node {
+                    width: percent(100),
+                    height: px(66),
+                    flex_shrink: 0.0,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(3),
+                    overflow: Overflow::scroll_y(),
+                    ..default()
+                },
+            ));
         });
+}
+
+fn instrument_row() -> Node {
+    Node {
+        align_items: AlignItems::Center,
+        column_gap: px(9),
+        flex_shrink: 0.0,
+        ..default()
+    }
+}
+
+fn instrument_labels() -> Node {
+    Node {
+        width: percent(55),
+        min_width: px(0),
+        flex_direction: FlexDirection::Column,
+        row_gap: px(2),
+        ..default()
+    }
+}
+
+fn catalyst_bed(card: &mut ChildSpawnerCommands, vessel: Option<Entity>) {
+    card.spawn((
+        Node {
+            width: percent(100),
+            flex_direction: FlexDirection::Column,
+            flex_shrink: 0.0,
+            row_gap: px(3),
+            padding: UiRect::axes(px(CATALYST_X_PADDING), px(4)),
+            border: UiRect {
+                left: px(CATALYST_ACCENT_BORDER),
+                ..UiRect::all(px(CATALYST_BORDER))
+            },
+            border_radius: BorderRadius::all(px(4)),
+            ..default()
+        },
+        BackgroundColor(Color::srgb(0.16, 0.125, 0.09)),
+        BorderColor::all(CATALYST_ACCENT.with_alpha(0.68)),
+    ))
+    .with_children(|bed| {
+        bed.spawn(instrument_row()).with_children(|instrument| {
+            instrument
+                .spawn(instrument_labels())
+                .with_children(|labels| {
+                    labels.spawn(label("CATALYST BED", 14.0, CATALYST_ACCENT));
+                    labels.spawn((Status(BenchSocket::Catalyst), label("", 13.0, TEXT)));
+                });
+            instrument_preview(instrument, vessel, InstrumentGlass::Cylinder);
+        });
+        bed.spawn((ReactorControls(false), control_row()))
+            .with_children(|controls| {
+                controls.spawn(styled_button(
+                    "Add catalyst",
+                    Action::ChoosePour(BenchSocket::Catalyst),
+                    ButtonTone::Disabled,
+                ));
+                controls.spawn(styled_button(
+                    "Clear bed",
+                    Action::Dump,
+                    ButtonTone::Disabled,
+                ));
+            });
+    });
+}
+
+fn show_reactor_controls(
+    settings: Res<Settings>,
+    mut panels: Query<(&mut Node, &ReactorControls)>,
+) {
+    for (mut node, view) in &mut panels {
+        let display = if settings.show_conditions == view.0 {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != display {
+            node.display = display;
+        }
+    }
 }
 
 /// Only the non-interactive composition rows are rebuilt. Live chemistry must
@@ -586,7 +785,11 @@ fn clicks(
     benches: Query<&BenchState>,
     mut settings: ResMut<Settings>,
     mut draft: ResMut<BenchNumberDraft>,
+    mut pour: ResMut<FeedPour>,
     mut carried: ResMut<crate::ui::BookView>,
+    hands: Query<(Entity, Option<&crate::containers::ActiveHand>), With<LocalPlayer>>,
+    inventory: Query<(Entity, &InventorySlot, &Container)>,
+    liquids: Query<(&InBench, &Container)>,
     mut send: MessageWriter<BenchCommand>,
     mut leave: MessageWriter<crate::interaction::LeaveMachineRequested>,
 ) {
@@ -595,6 +798,15 @@ fn clicks(
     };
     let Ok(state) = benches.get(bench) else {
         return;
+    };
+    let feed_space = |socket| {
+        liquids
+            .iter()
+            .find_map(|(relation, container)| {
+                (relation.bench == bench && relation.socket == socket)
+                    .then(|| container.solution.available_volume())
+            })
+            .unwrap_or(Units::ZERO)
     };
     for (interaction, action, tone) in &buttons {
         if *interaction != Interaction::Pressed || tone == Some(&crate::ui::ButtonTone::Disabled) {
@@ -616,7 +828,17 @@ fn clicks(
                 leave.write(crate::interaction::LeaveMachineRequested);
                 continue;
             }
+            Action::Conditions => {
+                settings.show_conditions = !settings.show_conditions;
+                continue;
+            }
             Action::Number(field) => {
+                let pour_amount = || {
+                    let (_, socket, _) = pour.target?;
+                    let (_, source) = selected_vessel(&carried, &hands, &inventory)?;
+                    pour.selection(&source.solution, feed_space(socket))
+                        .map(|(_, amount)| amount)
+                };
                 draft.bench = Some(bench);
                 draft.field = field;
                 draft.editing = true;
@@ -625,7 +847,8 @@ fn clicks(
                     2 | 3 => settings.target[field as usize - 2]
                         .map_or("0".to_string(), |t| t.as_f32().to_string()),
                     4 => settings.temperature.to_string(),
-                    _ => settings.collection.as_f32().to_string(),
+                    5 => settings.collection.as_f32().to_string(),
+                    _ => pour_amount().unwrap_or(Units::ZERO).as_f32().to_string(),
                 };
                 continue;
             }
@@ -633,6 +856,60 @@ fn clicks(
                 socket,
                 from: carried.held_slot.take(),
             },
+            Action::ChoosePour(socket) => {
+                let Some((source, _)) = selected_vessel(&carried, &hands, &inventory) else {
+                    continue;
+                };
+                *pour = FeedPour {
+                    target: Some((bench, socket, source)),
+                    ..default()
+                };
+                continue;
+            }
+            Action::ChooseReagent(reagent) => {
+                pour.reagent = Some(reagent);
+                pour.amount = None;
+                continue;
+            }
+            Action::ClosePour => {
+                *pour = default();
+                draft.editing = false;
+                continue;
+            }
+            Action::ConfirmPour => {
+                let Some((_, socket, expected)) =
+                    pour.target.filter(|(target, _, _)| *target == bench)
+                else {
+                    continue;
+                };
+                let Some((source, contents)) = selected_vessel(&carried, &hands, &inventory) else {
+                    continue;
+                };
+                if source != expected {
+                    continue;
+                }
+                let Some((reagent, amount)) =
+                    pour.selection(&contents.solution, feed_space(socket))
+                else {
+                    continue;
+                };
+                *pour = default();
+                BenchAction::PourReagent {
+                    socket,
+                    source,
+                    reagent,
+                    amount,
+                }
+            }
+            Action::ReturnFeed(socket) => {
+                let Some((destination, _)) = selected_vessel(&carried, &hands, &inventory) else {
+                    continue;
+                };
+                BenchAction::ReturnFeed {
+                    socket,
+                    destination,
+                }
+            }
             Action::Eject(s) => BenchAction::Eject(s),
             Action::Feed(index) => BenchAction::Feed {
                 index,
@@ -665,6 +942,7 @@ fn clicks(
 fn edit_numbers(
     mut draft: ResMut<BenchNumberDraft>,
     mut settings: ResMut<Settings>,
+    mut pour: ResMut<FeedPour>,
     mut editor: ResMut<TextEntry>,
     modes: Query<&InteractionMode, With<LocalPlayer>>,
     benches: Query<&BenchState>,
@@ -718,7 +996,8 @@ fn edit_numbers(
                             };
                             settings.temperature = n.clamp(min, max);
                         }
-                        _ => settings.collection = Units::from_f64(n.clamp(0.01, 100.0) as f64),
+                        5 => settings.collection = Units::from_f64(n.clamp(0.01, 100.0) as f64),
+                        _ => pour.amount = Some(Units::from_f64(n.clamp(0.01, 100.0) as f64)),
                     }
                     let action = match field {
                         0..=3 => {
@@ -736,10 +1015,11 @@ fn edit_numbers(
                             target: settings.temperature,
                             powered: state.powered,
                         }),
-                        _ => state
+                        5 => state
                             .collection
                             .running
                             .then_some(BenchAction::Collect(settings.collection)),
+                        _ => None,
                     };
                     if let Some(action) = action {
                         settings.nonce = settings.nonce.wrapping_add(1);
@@ -757,6 +1037,284 @@ fn edit_numbers(
     }
 }
 
+fn draw_feed_pour(
+    mut commands: Commands,
+    db: Res<ChemDb>,
+    mut pour: ResMut<FeedPour>,
+    carried: Res<crate::ui::BookView>,
+    modes: Query<&InteractionMode, With<LocalPlayer>>,
+    hands: Query<(Entity, Option<&crate::containers::ActiveHand>), With<LocalPlayer>>,
+    inventory: Query<(Entity, &InventorySlot, &Container)>,
+    liquids: Query<(&InBench, &Container)>,
+    panels: Query<Entity, With<FeedPourPanel>>,
+    mut sources: Query<&mut Text, With<FeedSource>>,
+    mut previous: Local<Option<FeedPourReading>>,
+) {
+    let source = selected_vessel(&carried, &hands, &inventory);
+    for mut text in &mut sources {
+        let description = source.map_or_else(
+            || "Hold or select a source container.".to_owned(),
+            |(_, container)| {
+                format!(
+                    "Source  |  {}  {}",
+                    container.kind.label(),
+                    container.solution.total_volume()
+                )
+            },
+        );
+        set_text(&mut text, description);
+    }
+    let next = pour.target.and_then(|(bench, socket, expected)| {
+        if !modes
+            .iter()
+            .any(|mode| *mode == InteractionMode::UsingMachine(bench))
+            || carried.reference_open(InteractionMode::UsingMachine(bench))
+        {
+            return None;
+        }
+        let (entity, source) = source?;
+        if entity != expected {
+            return None;
+        }
+        let (_, feed) = liquids
+            .iter()
+            .find(|(relation, _)| relation.bench == bench && relation.socket == socket)?;
+        let (selected, amount) =
+            pour.selection(&source.solution, feed.solution.available_volume())?;
+        Some(FeedPourReading {
+            socket,
+            source: entity,
+            kind: source.kind,
+            volume: source.solution.total_volume(),
+            reagents: source.solution.iter().collect(),
+            selected,
+            amount,
+        })
+    });
+    if next.is_none() && pour.target.is_some() {
+        *pour = default();
+    }
+    if *previous == next {
+        return;
+    }
+    for entity in &panels {
+        commands.entity(entity).despawn();
+    }
+    *previous = next;
+    let Some(reading) = previous.as_ref() else {
+        return;
+    };
+    let accent = if reading.socket == BenchSocket::Catalyst {
+        CATALYST_ACCENT
+    } else {
+        crate::ui::section_title_color(MachineKind::SynthesisBench)
+    };
+    commands
+        .spawn((
+            FeedPourPanel,
+            crate::menu::NavigationScope(32),
+            GlobalZIndex(48),
+            Node {
+                position_type: PositionType::Absolute,
+                top: px(0),
+                left: px(0),
+                width: percent(100),
+                height: percent(100),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                padding: UiRect::all(px(16)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.02, 0.03, 0.05, 0.66)),
+            crate::until_we_leave_the_lab(),
+        ))
+        .with_children(|overlay| {
+            overlay
+                .spawn((
+                    Node {
+                        width: percent(100),
+                        max_width: px(510),
+                        max_height: percent(100),
+                        flex_direction: FlexDirection::Column,
+                        padding: UiRect::all(px(14)),
+                        row_gap: px(9),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(6)),
+                        overflow: Overflow::scroll_y(),
+                        ..default()
+                    },
+                    BackgroundColor(PANEL_BG),
+                    BorderColor::all(accent.with_alpha(0.65)),
+                ))
+                .with_children(|panel| {
+                    panel.spawn(label(
+                        format!("Add to {}", reading.socket.label()),
+                        22.0,
+                        TEXT,
+                    ));
+                    panel
+                        .spawn(Node {
+                            align_items: AlignItems::Start,
+                            column_gap: px(12),
+                            ..default()
+                        })
+                        .with_children(|body| {
+                            body.spawn((
+                                Node {
+                                    width: px(112),
+                                    flex_shrink: 0.0,
+                                    flex_direction: FlexDirection::Column,
+                                    align_items: AlignItems::Center,
+                                    row_gap: px(5),
+                                    padding: UiRect::all(px(8)),
+                                    border: UiRect::all(px(1)),
+                                    border_radius: BorderRadius::all(px(5)),
+                                    ..default()
+                                },
+                                BackgroundColor(INSET_BG),
+                                BorderColor::all(accent.with_alpha(0.35)),
+                            ))
+                            .with_children(|source| {
+                                source.spawn(label("FROM", 12.0, TEXT_SECONDARY));
+                                crate::ui::beaker_preview_sized(
+                                    source,
+                                    Some(reading.source),
+                                    48.0,
+                                    55.0,
+                                );
+                                source.spawn(label(reading.kind.label(), 13.0, TEXT));
+                                source.spawn(label(
+                                    format!("{} / {}", reading.volume, reading.kind.capacity()),
+                                    13.0,
+                                    TEXT_SECONDARY,
+                                ));
+                            });
+                            body.spawn((
+                                crate::ui::ScrollPane,
+                                ScrollPosition::default(),
+                                Node {
+                                    min_width: px(0),
+                                    max_height: px(190),
+                                    flex_grow: 1.0,
+                                    flex_direction: FlexDirection::Column,
+                                    overflow: Overflow::scroll_y(),
+                                    row_gap: px(4),
+                                    ..default()
+                                },
+                            ))
+                            .with_children(|options| {
+                                for &(id, available) in &reading.reagents {
+                                    let reagent = db.reagents.get(id);
+                                    let [r, g, b] = reagent.color;
+                                    reagent_option(
+                                        options,
+                                        id,
+                                        &reagent.name,
+                                        Color::srgb(r, g, b),
+                                        available,
+                                        id == reading.selected,
+                                        accent,
+                                    );
+                                }
+                            });
+                        });
+                    panel.spawn(control_row()).with_children(|buttons| {
+                        buttons.spawn(styled_button(
+                            format!("Amount {}", reading.amount),
+                            Action::Number(6),
+                            ButtonTone::Choice,
+                        ));
+                        buttons.spawn(styled_button(
+                            format!("Pour {}", reading.amount),
+                            Action::ConfirmPour,
+                            if reading.amount.is_positive() {
+                                ButtonTone::Primary
+                            } else {
+                                ButtonTone::Disabled
+                            },
+                        ));
+                        buttons.spawn(styled_button(
+                            "Cancel",
+                            Action::ClosePour,
+                            ButtonTone::Utility,
+                        ));
+                    });
+                });
+        });
+}
+
+fn reagent_option(
+    options: &mut ChildSpawnerCommands,
+    id: ReagentId,
+    name: &str,
+    color: Color,
+    amount: Units,
+    selected: bool,
+    accent: Color,
+) {
+    let mut option = options.spawn((
+        Button,
+        Action::ChooseReagent(id),
+        ButtonTone::Utility,
+        Node {
+            width: percent(100),
+            min_height: px(34),
+            flex_shrink: 0.0,
+            align_items: AlignItems::Center,
+            column_gap: px(7),
+            padding: UiRect::axes(px(8), px(4)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(4)),
+            ..default()
+        },
+        BackgroundColor(INSET_BG),
+        BorderColor::all(accent.with_alpha(0.35)),
+    ));
+    if selected {
+        option.insert(crate::ui::Selected);
+    }
+    option.with_children(|row| {
+        row.spawn(crate::ui::swatch_chip(color));
+        row.spawn((
+            label(name, 16.0, TEXT),
+            Node {
+                flex_grow: 1.0,
+                min_width: px(0),
+                ..default()
+            },
+        ));
+        if selected {
+            row.spawn(label("Selected", 12.0, TEXT_SECONDARY));
+        }
+        row.spawn((
+            label(amount.to_string(), 14.0, accent),
+            BackgroundColor(INSET_BG),
+            Node {
+                flex_shrink: 0.0,
+                padding: UiRect::axes(px(6), px(2)),
+                border_radius: BorderRadius::all(px(4)),
+                ..default()
+            },
+        ));
+    });
+}
+
+#[cfg(test)]
+pub(super) fn preview_feed_pour(world: &mut World) {
+    use bevy::ecs::system::RunSystemOnce;
+    let button = world
+        .query::<(Entity, &Action, &ButtonTone)>()
+        .iter(world)
+        .find_map(|(entity, action, tone)| {
+            (matches!(action, Action::ChoosePour(BenchSocket::FeedA))
+                && *tone == ButtonTone::Primary)
+                .then_some(entity)
+        })
+        .expect("a selected source can pour into Feed A");
+    *world.get_mut::<Interaction>(button).unwrap() = Interaction::Pressed;
+    world.run_system_once(clicks).unwrap();
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn readouts(
     db: Res<ChemDb>,
@@ -769,8 +1327,8 @@ fn readouts(
     numbers: Query<(&Number, &Children)>,
     mut captions: Query<&mut Text, (Without<Readout>, Without<Status>)>,
     mut statuses: Query<(&Status, &mut Text, &mut TextColor), Without<Readout>>,
-    hands: Query<(Entity, &crate::containers::ActiveHand), With<LocalPlayer>>,
-    inventory: Query<(&InventorySlot, Option<&Container>)>,
+    hands: Query<(Entity, Option<&crate::containers::ActiveHand>), With<LocalPlayer>>,
+    inventory: Query<(Entity, &InventorySlot, &Container)>,
     book_buttons: Query<&Children, With<BookButton>>,
     bindings: Option<Res<crate::settings::Settings>>,
     instructions: Option<Res<crate::local_input::presentation::InstructionBindings>>,
@@ -831,11 +1389,6 @@ fn readouts(
         set_text(&mut text, next);
     }
 
-    let held = hands.iter().next().and_then(|(actor, active)| {
-        inventory.iter().find(|(s, _)| {
-            s.owner == actor && s.slot == crate::containers::CarrySlot::Hand(active.0)
-        })
-    });
     let book_key = crate::local_input::presentation::binding_label(
         "{book}",
         bindings
@@ -866,28 +1419,15 @@ fn readouts(
         }
     }
 
-    let loading = carried.held_slot.map_or(held, |from| {
-        hands.iter().next().and_then(|(actor, _)| {
-            inventory
-                .iter()
-                .find(|(s, _)| s.owner == actor && s.slot == from)
-        })
-    });
-    let loading_beaker = loading
-        .and_then(|(_, c)| c)
-        .is_some_and(|c| matches!(c.kind, ContainerKind::Beaker | ContainerKind::LargeBeaker));
+    let loading = selected_vessel(&carried, &hands, &inventory).map(|(_, container)| container);
     for (action, mut tone, children) in &mut buttons {
         let (next_tone, caption) = match *action {
             Action::Load(socket) => (
-                if loading_beaker
+                if loading.is_some()
                     && (socket.fixed().is_none()
-                        || loading
-                            .and_then(|(_, c)| c)
-                            .zip(vessel(socket))
-                            .is_some_and(|(a, b)| {
-                                !a.solution.is_empty()
-                                    && b.solution.available_volume().is_positive()
-                            }))
+                        || loading.zip(vessel(socket)).is_some_and(|(a, b)| {
+                            !a.solution.is_empty() && b.solution.available_volume().is_positive()
+                        }))
                 {
                     if socket.fixed().is_none()
                         && vessel(socket).is_some()
@@ -902,6 +1442,30 @@ fn readouts(
                 },
                 Some(load_caption(socket, vessel(socket).is_some()).to_string()),
             ),
+            Action::ChoosePour(socket) | Action::ReturnFeed(socket) => {
+                let live = socket.is_feed() && state.feeds[socket.index()].running;
+                let returning = matches!(action, Action::ReturnFeed(_));
+                let ready = loading.zip(vessel(socket)).is_some_and(|(source, feed)| {
+                    let (from, to) = if returning {
+                        (feed, source)
+                    } else {
+                        (source, feed)
+                    };
+                    !from.solution.is_empty() && to.solution.available_volume().is_positive()
+                });
+                (
+                    if !live && ready {
+                        if returning {
+                            ButtonTone::Utility
+                        } else {
+                            ButtonTone::Primary
+                        }
+                    } else {
+                        ButtonTone::Disabled
+                    },
+                    None,
+                )
+            }
             Action::Eject(socket) => (
                 if vessel(socket).is_some() {
                     ButtonTone::Utility
@@ -928,6 +1492,14 @@ fn readouts(
                     Some(feed_caption(running).to_string()),
                 )
             }
+            Action::Conditions => (
+                if settings.show_conditions {
+                    ButtonTone::ToggleOn
+                } else {
+                    ButtonTone::Utility
+                },
+                None,
+            ),
             Action::Thermal => (
                 if !thermal {
                     ButtonTone::Disabled
@@ -1054,20 +1626,19 @@ fn readouts(
                 }),
             BenchSocket::Catalyst => {
                 match vessel(BenchSocket::Catalyst).filter(|c| !c.solution.is_empty()) {
-                    None => ("No catalyst".to_string(), TEXT_DIM),
+                    None => ("Empty".to_string(), TEXT_DIM),
                     Some(bed) => (
-                        format!(
-                            "Catalyst: {}",
-                            bed.solution
-                                .iter()
-                                .map(|(r, u)| format!(
+                        bed.solution
+                            .iter()
+                            .map(|(r, u)| {
+                                format!(
                                     "{} {u} ({:.0}%)",
                                     db.reagents.get(r).name,
                                     bed.solution.purity_of(r) * 100.0
-                                ))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", "),
                         if state.flowing[..2].iter().any(|moved| moved.is_positive()) {
                             GOOD_TEXT
                         } else {
@@ -1233,7 +1804,7 @@ mod tests {
             .any(|t| t.contains("Full book") && t.contains('J')));
         assert!(text.iter().any(|t| t == "Eject"));
         assert!(!text.iter().any(|t| t == "Agitate" || t == "Agitating"));
-        assert!(text.iter().any(|t| t == "Acidic buffer -1 pH"));
+        assert!(text.iter().any(|t| t == "Acidic -1 pH"));
         assert!(!text
             .iter()
             .any(|t| t.contains("selected") || t.contains("Take out") || t.contains("Swap hand")));
@@ -1320,6 +1891,7 @@ mod tests {
     fn leaving_the_bench_closes_the_local_view_before_the_server_roundtrip() {
         let mut app = App::new();
         app.init_resource::<Settings>()
+            .init_resource::<FeedPour>()
             .init_resource::<crate::ui::BookView>()
             .init_resource::<BenchNumberDraft>()
             .add_message::<BenchCommand>()
@@ -1352,6 +1924,7 @@ mod tests {
     fn loading_uses_the_inventory_selection_and_keeps_the_bench_open() {
         let mut app = App::new();
         app.init_resource::<Settings>()
+            .init_resource::<FeedPour>()
             .init_resource::<crate::ui::BookView>()
             .init_resource::<BenchNumberDraft>()
             .add_message::<BenchCommand>()

@@ -312,6 +312,12 @@ pub(crate) fn escape_blocked_by_evacuation(
             .is_some_and(|ending| ending.evacuated)
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct PanelOverlays<'w> {
+    reference: Option<ResMut<'w, crate::ui::BookView>>,
+    feed_pour: Option<ResMut<'w, crate::bench::ui::FeedPour>>,
+}
+
 pub(crate) fn panel_input(
     mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
     wheel: Option<Res<crate::local_input::ActionWheelState>>,
@@ -328,6 +334,7 @@ pub(crate) fn panel_input(
     mut machines: Query<&mut Machine>,
     mut leaving: MessageWriter<LeaveMachineRequested>,
     mut social_view: Option<ResMut<crate::ui::SocialView>>,
+    mut overlays: PanelOverlays,
 ) {
     let escape = !rebinding.is_armed()
         && crate::local_input::take_action(
@@ -382,6 +389,20 @@ pub(crate) fn panel_input(
     }
 
     for (player, mut mode) in &mut players {
+        if (escape || social || book)
+            && overlays.feed_pour.as_deref_mut().is_some_and(|pour| pour.close(*mode))
+            && escape
+        {
+            panel_open = true;
+            continue;
+        }
+        if (escape || social || book)
+            && overlays.reference.as_deref_mut().is_some_and(|view| view.dismiss_reference(*mode))
+            && escape
+        {
+            panel_open = true;
+            continue;
+        }
         // The book opens and closes on the same key from anywhere it can be
         // read: on the floor, or over an open machine panel. Looking a recipe
         // up mid-batch is the common case, and having to close the machine panel
@@ -400,6 +421,9 @@ pub(crate) fn panel_input(
         } else if book && !matches!(*mode, InteractionMode::Labelling(_)) {
             crate::ui::dismiss_social_popup(social_view.as_deref_mut());
             *mode = mode.toggled_book();
+            if let Some(reference) = overlays.reference.as_deref_mut() {
+                reference.open_guide_in_book(*mode);
+            }
         }
 
         if mode.is_roaming() {

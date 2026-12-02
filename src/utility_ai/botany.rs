@@ -249,6 +249,15 @@ impl BotanyPlot {
         }
     }
 
+    /// Puts the bed right: the trouble is gone, and what treated it leaves
+    /// behind goes into the soil.
+    fn treat(&mut self, mut left: Solution) {
+        self.pests = 0.0;
+        self.blight = 0.0;
+        self.awaiting = None;
+        let _ = left.transfer_to(&mut self.residue, left.total_volume());
+    }
+
     /// What one harvest carries out of the soil.
     fn harvest_residue(&mut self) -> Solution {
         self.residue.split(Units::whole(RESIDUE_PER_HARVEST))
@@ -327,6 +336,61 @@ impl BotanyPlot {
     }
 }
 
+/// Botany's treatment shelves, beside the nutrient tank, in the order its
+/// stock classes list them (`supply::stock_classes`). A bed that needs one
+/// is treated from its shelf; only when the shelf cannot does a botanist go
+/// to the window.
+pub(crate) const SHELVES: [Remedy; 2] = [Remedy::Sterilant, Remedy::Pesticide];
+/// Treatments a shelf holds.
+pub(crate) const SHELF_TREATMENTS: u32 = 3;
+
+/// What one treatment takes off a shelf: what a window answer is measured in.
+pub(crate) const TREATMENT: Units = Units::whole(super::remedies::REMEDY_UNITS);
+
+/// One treatment shelf. Counted in whole treatments, like Medical's doses.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TreatmentShelf {
+    /// Units on it that do its job.
+    pub working: Units,
+    /// What treating a bed leaves in its soil, a treatment's share at a
+    /// time: a poison, which is never used up, and whatever came in the
+    /// bottle with it. What does the job is spent on the trouble.
+    pub residue: Solution,
+}
+
+impl TreatmentShelf {
+    fn holding(working: Units) -> Self {
+        Self {
+            working,
+            residue: Solution::unbounded(),
+        }
+    }
+
+    pub fn treatments(&self) -> u32 {
+        (self.working.raw() / TREATMENT.raw()) as u32
+    }
+
+    /// One treatment off the shelf: what it leaves in a bed's soil.
+    fn take(&mut self) -> Option<Solution> {
+        if self.working < TREATMENT {
+            return None;
+        }
+        let share =
+            self.residue.total_volume().as_f64() * TREATMENT.as_f64() / self.working.as_f64();
+        self.working -= TREATMENT;
+        Some(self.residue.split(Units::from_f64(share)))
+    }
+}
+
+/// A fresh career's shelves: one treatment each, so the first pests are
+/// dealt with in-house while the lab finds its feet.
+fn fresh_shelves() -> std::collections::HashMap<Remedy, TreatmentShelf> {
+    SHELVES
+        .into_iter()
+        .map(|class| (class, TreatmentShelf::holding(TREATMENT)))
+        .collect()
+}
+
 /// Whether a bed picks up pests or blight this step, given whether it is
 /// stressed and a uniform roll in `0..1`.
 fn outbreak(stressed: bool, roll: f64) -> bool {
@@ -360,6 +424,9 @@ pub struct BotanyWorkState {
     /// botanist swallows if they drink from the tank.
     #[serde(default)]
     pub fertiliser: Option<String>,
+    /// The treatment shelves, by class ([`SHELVES`]).
+    #[serde(default = "fresh_shelves")]
+    pub shelves: std::collections::HashMap<Remedy, TreatmentShelf>,
 }
 
 impl Default for BotanyWorkState {
@@ -380,6 +447,7 @@ impl Default for BotanyWorkState {
             tank_residue: Solution::unbounded(),
             requests: Vec::new(),
             fertiliser: None,
+            shelves: fresh_shelves(),
         }
     }
 }
@@ -414,6 +482,23 @@ impl BotanyWorkState {
         self.tank_residue = saved.tank_residue.clone();
         self.requests = saved.requests.clone();
         self.fertiliser = saved.fertiliser.clone();
+        self.shelves = saved.shelves.clone();
+    }
+
+    /// Whole treatments on `class`'s shelf.
+    pub(crate) fn treatments(&self, class: Remedy) -> u32 {
+        self.shelves
+            .get(&class)
+            .map_or(0, TreatmentShelf::treatments)
+    }
+
+    /// Working units `class`'s shelf has room for.
+    pub(crate) fn shelf_room(&self, class: Remedy) -> Units {
+        let held = self
+            .shelves
+            .get(&class)
+            .map_or(Units::ZERO, |shelf| shelf.working);
+        (TREATMENT * SHELF_TREATMENTS as i32 - held).max(Units::ZERO)
     }
 
     /// Whether Botany can take another crop for Chemistry.
@@ -498,21 +583,26 @@ impl BotanyWorkState {
     fn work_for(&self, plot: &BotanyPlot) -> Option<BotanyJobKind> {
         BotanyJobKind::ALL
             .into_iter()
-            .find(|kind| Self::needs(plot, *kind))
+            .find(|kind| self.needs(plot, *kind))
     }
 
     /// Whether this bed needs this work. Checked again when the work is
     /// finished, since the bed has kept growing meanwhile.
-    fn needs(plot: &BotanyPlot, kind: BotanyJobKind) -> bool {
+    fn needs(&self, plot: &BotanyPlot, kind: BotanyJobKind) -> bool {
+        let tended =
+            plot.state != BotanyPlotState::Fallow && plot.state != BotanyPlotState::Quarantined;
         match kind {
             BotanyJobKind::CleanQuarantine => plot.state == BotanyPlotState::Quarantined,
             BotanyJobKind::ProcessHarvest => plot.state == BotanyPlotState::Harvested,
             BotanyJobKind::HarvestPlot => plot.state == BotanyPlotState::Ripe,
             BotanyJobKind::InspectPlot => {
-                plot.state != BotanyPlotState::Fallow
-                    && plot.state != BotanyPlotState::Quarantined
-                    && plot.trouble() >= TROUBLE_NOTICED
-                    && plot.awaiting.is_none()
+                tended && plot.trouble() >= TROUBLE_NOTICED && plot.awaiting.is_none()
+            }
+            BotanyJobKind::TreatPlot => {
+                tended
+                    && plot
+                        .awaiting
+                        .is_some_and(|remedy| self.treatments(remedy) > 0)
             }
             BotanyJobKind::IrrigatePlot => plot.state == BotanyPlotState::Growing && plot.dry(),
             BotanyJobKind::FeedPlot => plot.state == BotanyPlotState::Growing && plot.starved(),
@@ -522,19 +612,30 @@ impl BotanyWorkState {
     fn can_complete(&self, plot_index: usize, kind: BotanyJobKind) -> bool {
         self.plots
             .get(plot_index)
-            .is_some_and(|plot| Self::needs(plot, kind))
+            .is_some_and(|plot| self.needs(plot, kind))
     }
 
     fn complete(&mut self, plot_index: usize, kind: BotanyJobKind) -> bool {
         if !self.can_complete(plot_index, kind) {
             return false;
         }
+        if kind == BotanyJobKind::TreatPlot {
+            let remedy = self.plots[plot_index].awaiting.expect("needs checked");
+            let left = self
+                .shelves
+                .get_mut(&remedy)
+                .and_then(TreatmentShelf::take)
+                .expect("needs checked");
+            self.plots[plot_index].treat(left);
+            return true;
+        }
         let plot = &mut self.plots[plot_index];
         match kind {
             BotanyJobKind::IrrigatePlot => plot.water = 1.0,
             BotanyJobKind::FeedPlot => plot.nutrient = 1.0,
             BotanyJobKind::HarvestPlot => plot.state = BotanyPlotState::Harvested,
-            // Seeing what is wrong is what sends someone to Chemistry.
+            // Seeing what is wrong is what sends someone to the shelf, or to
+            // Chemistry when the shelf is bare.
             BotanyJobKind::InspectPlot => plot.awaiting = plot.remedy_needed(),
             BotanyJobKind::ProcessHarvest => {
                 plot.harvests_completed = plot.harvests_completed.saturating_add(1);
@@ -543,6 +644,7 @@ impl BotanyWorkState {
                 plot.for_chemistry = false;
             }
             BotanyJobKind::CleanQuarantine => plot.go_fallow(),
+            BotanyJobKind::TreatPlot => unreachable!("handled above"),
         }
         true
     }
@@ -564,16 +666,19 @@ enum BotanyJobKind {
     ProcessHarvest,
     HarvestPlot,
     InspectPlot,
+    /// A bed seen to need pesticide or sterilant, treated from its shelf.
+    TreatPlot,
     IrrigatePlot,
     FeedPlot,
 }
 
 impl BotanyJobKind {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::CleanQuarantine,
         Self::ProcessHarvest,
         Self::HarvestPlot,
         Self::InspectPlot,
+        Self::TreatPlot,
         Self::IrrigatePlot,
         Self::FeedPlot,
     ];
@@ -581,6 +686,7 @@ impl BotanyJobKind {
     fn id(self) -> &'static str {
         match self {
             Self::InspectPlot => "botany.inspect",
+            Self::TreatPlot => "botany.treat",
             Self::IrrigatePlot => "botany.irrigate",
             Self::FeedPlot => "botany.feed",
             Self::HarvestPlot => "botany.harvest",
@@ -597,7 +703,7 @@ impl BotanyJobKind {
         match self {
             Self::InspectPlot => INSPECT_CAPABILITY,
             Self::IrrigatePlot => IRRIGATE_CAPABILITY,
-            Self::FeedPlot | Self::CleanQuarantine => TEND_CAPABILITY,
+            Self::FeedPlot | Self::TreatPlot | Self::CleanQuarantine => TEND_CAPABILITY,
             Self::HarvestPlot => HARVEST_CAPABILITY,
             Self::ProcessHarvest => PROCESS_CAPABILITY,
         }
@@ -621,6 +727,8 @@ impl BotanyJobKind {
         match self {
             Self::ProcessHarvest => 0.60,
             Self::HarvestPlot => 0.58,
+            // The trouble spreads while it waits.
+            Self::TreatPlot => 0.57,
             Self::CleanQuarantine => 0.56,
             Self::InspectPlot => 0.55,
             Self::FeedPlot => 0.54,
@@ -632,7 +740,7 @@ impl BotanyJobKind {
         match self {
             Self::InspectPlot => 4.0,
             Self::IrrigatePlot => 5.0,
-            Self::FeedPlot => 6.0,
+            Self::FeedPlot | Self::TreatPlot => 6.0,
             Self::HarvestPlot => 6.5,
             Self::ProcessHarvest => 7.0,
             Self::CleanQuarantine => 7.5,
@@ -712,6 +820,7 @@ pub(super) fn register(app: &mut App) {
                 ask_for_botany_remedies,
                 receive_botany_remedies,
                 ask_for_hay_fever,
+                announce_shelves,
             )
                 .chain()
                 .run_if(crate::net::is_authority)
@@ -1014,9 +1123,11 @@ fn symptom(remedy: Remedy, crop: &str, bed: &str) -> String {
     }
 }
 
-/// Sends a botanist to the counter for each bed waiting on Chemistry, and for
-/// the nutrient tank once it has run dry. Keeping it fed before then is the
-/// chemist's job, through Botany's supply intake.
+/// Sends a botanist to the counter for each bed waiting on a treatment its
+/// shelf cannot give, and for the nutrient tank once it has run dry. Keeping
+/// both stocked before then is the chemist's job, through Botany's supply
+/// intake. A bed the shelf can treat after all, restocked while its
+/// botanist waited, sends them home unheard.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn ask_for_botany_remedies(
     mut commands: Commands,
@@ -1076,12 +1187,28 @@ fn ask_for_botany_remedies(
         .iter()
         .any(|retains| retains.request == TANK_REQUEST);
     let tank_dry = tank_dry && !aleksy_first && !tank_asked && !tank_coming;
+    // What each bed needs from the window: only what its shelf cannot give.
+    let window = |plot: &BotanyPlot| {
+        plot.awaiting
+            .filter(|remedy| state.treatments(*remedy) == 0)
+    };
+    for (visitor, retains, _) in &visitors {
+        if let Some(plot) = retains
+            .request
+            .strip_prefix(REQUEST)
+            .and_then(|key| state.plot(key))
+        {
+            if window(plot).is_none() {
+                crate::order_intake::withdraw_unheard(&mut commands, visitor);
+            }
+        }
+    }
     let wants = state
         .plots
         .iter()
         .map(|plot| {
             let crop = crop_name(catalog.as_deref(), plot.crop);
-            (plot.id.as_str(), plot.awaiting, crop, bed_name(&plot.id))
+            (plot.id.as_str(), window(plot), crop, bed_name(&plot.id))
         })
         .chain(std::iter::once((
             TANK,
@@ -1117,6 +1244,7 @@ fn ask_for_botany_remedies(
             patience: PATIENCE,
             waited: 0.0,
             remedy: Some(remedy),
+            preferred_form: None,
         };
         match send_tech(
             &mut commands,
@@ -1235,6 +1363,7 @@ fn ask_for_hay_fever(
         patience: super::remedies::PATIENCE,
         waited: 0.0,
         remedy: Some(remedy),
+        preferred_form: None,
     };
     commands
         .entity(asker)
@@ -1278,11 +1407,7 @@ fn receive_botany_remedies(
             } else {
                 let mut leftover = receipt.accepted.clone();
                 spend(&mut leftover, remedy, &db, Units::whole(REMEDY_UNITS));
-                let plot = state.plot_mut(key).expect("checked above");
-                plot.pests = 0.0;
-                plot.blight = 0.0;
-                plot.awaiting = None;
-                let _ = leftover.transfer_to(&mut plot.residue, leftover.total_volume());
+                state.plot_mut(key).expect("checked above").treat(leftover);
                 format!("That'll do it. Treating {} now.", bed_name(key))
             }
         } else {
@@ -1318,8 +1443,143 @@ pub(super) fn stock_tank(
         .max_by_key(|(_, amount)| amount.raw())
         .map(|(id, _)| db.reagents.get(id).key.clone());
     let mut leftover = contents.clone();
-    spend(&mut leftover, Remedy::Fertiliser, db, units);
+    // All of it: what did not fit was poured away, not into the residue.
+    let all = leftover.total_volume();
+    spend(&mut leftover, Remedy::Fertiliser, db, all);
     let _ = leftover.transfer_to(&mut state.tank_residue, leftover.total_volume());
+}
+
+/// Puts `units` of what does `class`'s job from `part` on its shelf. What
+/// does the job beyond that did not fit and is poured away, with its share
+/// of the rest.
+fn stock_shelf(
+    state: &mut BotanyWorkState,
+    class: Remedy,
+    mut part: Solution,
+    units: Units,
+    db: &ChemDb,
+) {
+    use super::remedies::units_that_work;
+    let working = units_that_work(&part, class, db);
+    if working > units {
+        let over = part.total_volume().as_f64() * (working - units).as_f64() / working.as_f64();
+        let _ = part.split(Units::from_f64(over));
+    }
+    // What does the job is spent on the trouble; a poison never is.
+    let all = part.total_volume();
+    spend(&mut part, class, db, all);
+    let shelf = state
+        .shelves
+        .entry(class)
+        .or_insert_with(|| TreatmentShelf::holding(Units::ZERO));
+    shelf.working += units;
+    let _ = part.transfer_to(&mut shelf.residue, part.total_volume());
+}
+
+/// Each open treatment shelf as staff count it, in whole treatments: for the
+/// box's panel, the lab's signs and Botany's stock reading.
+pub(super) fn shelf_readings(
+    state: &BotanyWorkState,
+    supplies: Option<&super::supply::DepartmentSupplies>,
+) -> Vec<super::aid::StockReading> {
+    SHELVES
+        .into_iter()
+        .filter(|class| supplies.is_none_or(|supplies| supplies.class_online(*class)))
+        .map(|class| {
+            let working = state
+                .shelves
+                .get(&class)
+                .map_or(Units::ZERO, |shelf| shelf.working);
+            let treatments = state.treatments(class);
+            super::aid::StockReading {
+                injury: super::supply::class_name(class).into(),
+                level: super::aid::StockLevel::from_doses(treatments),
+                doses: treatments,
+                remaining: working,
+                partial: working - TREATMENT * treatments as i32,
+                incoming: Units::ZERO,
+                shared: false,
+            }
+        })
+        .collect()
+}
+
+/// Botany's desk says so when a shelf gets worse, as Medical's does. The
+/// first reading after a load is only noted.
+fn announce_shelves(
+    state: Res<BotanyWorkState>,
+    supplies: Option<Res<super::supply::DepartmentSupplies>>,
+    mut last: Local<std::collections::HashMap<String, super::aid::StockLevel>>,
+    mut radio: Option<ResMut<RadioLog>>,
+) {
+    for reading in shelf_readings(&state, supplies.as_deref()) {
+        let was = last.insert(reading.injury.clone(), reading.level);
+        if !was.is_some_and(|was| reading.level < was) {
+            continue;
+        }
+        if let Some(radio) = radio.as_deref_mut() {
+            let left = match reading.doses {
+                1 => "1 treatment".to_string(),
+                n => format!("{n} treatments"),
+            };
+            radio.push(
+                RadioEntry::new(
+                    channel_for("Botany"),
+                    format!(
+                        "{} is {}. {left} left.",
+                        reading.injury,
+                        reading.level.label()
+                    ),
+                )
+                .speaker("Botany Desk")
+                .negative(),
+            );
+        }
+    }
+}
+
+/// Stocks Botany from its supply intake: each reagent goes to the store whose
+/// job it does first (`supply::stock_class_of`), as much as `landed` says
+/// fitted, and the rest of the bottle settles with whichever store took the
+/// most of it.
+pub(super) fn stock_botany(
+    state: &mut BotanyWorkState,
+    mut supplies: Option<&mut super::supply::DepartmentSupplies>,
+    contents: &Solution,
+    landed: &[(Remedy, Units)],
+    db: &ChemDb,
+) {
+    let Some(&(most, _)) = landed
+        .iter()
+        .filter(|(_, units)| units.is_positive())
+        .max_by_key(|(_, units)| *units)
+    else {
+        return;
+    };
+    let mut rest = contents.clone();
+    let mut parts: Vec<(Remedy, Solution, Units)> = landed
+        .iter()
+        .map(|&(class, units)| {
+            let mut part = Solution::unbounded();
+            for (id, amount) in contents.iter().filter(|(id, _)| {
+                super::supply::stock_class_of(Department::Botany, db.reagents.get(*id))
+                    == Some(class)
+            }) {
+                let _ = part.add(id, rest.remove(id, amount));
+            }
+            (class, part, units)
+        })
+        .collect();
+    if let Some((_, part, _)) = parts.iter_mut().find(|(class, ..)| *class == most) {
+        let _ = rest.transfer_to(part, rest.total_volume());
+    }
+    for (class, part, units) in parts.into_iter().filter(|(.., units)| units.is_positive()) {
+        if class == Remedy::Fertiliser {
+            stock_tank(state, supplies.as_deref_mut(), &part, units, db);
+        } else {
+            stock_shelf(state, class, part, units, db);
+        }
+    }
 }
 
 /// Whether this crop is one of the poisonous ones, which Service never cooks.
@@ -2980,6 +3240,87 @@ mod tests {
         vale_sent
     }
 
+    /// Whether a bed seen crawling with pests sends a botanist to the window
+    /// while its shelf holds `treatments`.
+    fn sends_for_the_bed(treatments: u32) -> bool {
+        let mut state = BotanyWorkState::default();
+        state.plots[0].pests = TROUBLE_NOTICED;
+        state.plots[0].awaiting = Some(Remedy::Pesticide);
+        state.shelves.insert(
+            Remedy::Pesticide,
+            TreatmentShelf::holding(TREATMENT * treatments as i32),
+        );
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(db())
+            .insert_resource(state)
+            .init_resource::<super::super::aid::AidIntakes>()
+            .init_resource::<super::super::supply::DepartmentSupplies>()
+            .init_resource::<BotanyAsks>()
+            .add_systems(Update, ask_for_botany_remedies);
+        app.world_mut().spawn((
+            CrewMember {
+                name: BOTANY_SECOND_CORE.into(),
+                role: "Botany".into(),
+            },
+            crate::body::Body::default(),
+            crate::body::Bloodstream::default(),
+            StationResident,
+            Ambient::new(5.0),
+            Transform::default(),
+        ));
+        app.update();
+        let request = format!("{REQUEST}{}", BEDS[0].0);
+        let world = app.world_mut();
+        let mut sent = world.query::<&crate::orders::RetainsDelivery>();
+        let asked = sent.iter(world).any(|retains| retains.request == request);
+        asked
+    }
+
+    /// A bed its shelf can treat is treated in-house; only a bare shelf sends
+    /// Botany to the window. Falsified by asking Chemistry for what the shelf
+    /// already holds.
+    #[test]
+    fn only_a_bare_shelf_sends_botany_to_the_window_for_a_bed() {
+        assert!(!sends_for_the_bed(1), "the shelf has it");
+        assert!(sends_for_the_bed(0), "bare");
+    }
+
+    /// A worker who sees pests treats the bed from the shelf: one treatment
+    /// off it, and its share of what does not get used up, a poison, into
+    /// the soil. Falsified by treating without drawing the shelf, or by a
+    /// poison vanishing instead of staying in the food.
+    #[test]
+    fn a_bed_is_treated_from_its_shelf_and_keeps_the_poison() {
+        let db = db();
+        let mut state = BotanyWorkState::default();
+        let mut bottle = Solution::unbounded();
+        let _ = bottle.add(db.reagent("amanitin"), Units::whole(10));
+        stock_shelf(&mut state, Remedy::Pesticide, bottle, Units::whole(10), &db);
+        assert_eq!(state.treatments(Remedy::Pesticide), 2, "one to start, one stocked");
+
+        state.plots[0].pests = TROUBLE_NOTICED;
+        assert!(state.complete(0, BotanyJobKind::InspectPlot));
+        assert_eq!(state.work_for(&state.plots[0]), Some(BotanyJobKind::TreatPlot));
+        assert!(state.complete(0, BotanyJobKind::TreatPlot));
+        assert_eq!((state.plots[0].trouble(), state.plots[0].awaiting), (0.0, None));
+        assert_eq!(state.treatments(Remedy::Pesticide), 1);
+        assert_eq!(
+            state.plots[0].residue.volume_of(db.reagent("amanitin")),
+            Units::whole(5),
+            "half the shelf's amanitin for half its treatments"
+        );
+
+        // The last one goes too, and the next bed waits on the window.
+        for bed in [1, 2] {
+            state.plots[bed].pests = TROUBLE_NOTICED;
+            assert!(state.complete(bed, BotanyJobKind::InspectPlot));
+        }
+        assert!(state.complete(1, BotanyJobKind::TreatPlot));
+        assert_ne!(state.work_for(&state.plots[2]), Some(BotanyJobKind::TreatPlot));
+        assert_eq!(state.plots[2].awaiting, Some(Remedy::Pesticide));
+    }
+
     /// A low tank is the chemist's to fill through Botany's supply intake.
     /// Only one too dry to feed a bed sends Botany to the window, and the
     /// dregs below one feed count as dry: a bed must never starve with nobody
@@ -3030,6 +3371,7 @@ mod tests {
                 patience: 300.0,
                 waited: 0.0,
                 remedy: Some(Remedy::Fertiliser),
+                preferred_form: None,
             };
             let context = crate::order_intake::RequestContext {
                 id: 1,

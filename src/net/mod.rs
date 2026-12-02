@@ -63,7 +63,7 @@ pub mod steam;
 /// Explicit revision for replicated Rust types that are not represented by
 /// the authored chemistry catalogs below. Bump it when one of those wire
 /// shapes changes incompatibly.
-const PROTOCOL_REVISION: u64 = 66;
+const PROTOCOL_REVISION: u64 = 69;
 
 /// FNV-1a is deliberately small and `const`: the protocol id is derived at
 /// compile time from every catalog whose list position crosses the wire.
@@ -1042,8 +1042,6 @@ fn register_replication(app: &mut App) {
         .replicate::<Deterrent>()
         // Tech Lindqvist's overclock tool — same reasoning as `Deterrent`.
         .replicate::<Overclock>()
-        // A packager carton from the mailbox — same reasoning again.
-        .replicate::<crate::machines::packaging::Carton>()
         // A bought wrench or baton — same reasoning as `Deterrent`.
         .replicate::<crate::combat::MeleeWeapon>()
         // The replacement Spy's public projection: fixtures, the loose
@@ -1371,6 +1369,7 @@ mod tests {
             patience: 180.0,
             waited: 0.0,
             remedy: None,
+            preferred_form: None,
         };
         let npc = server
             .world_mut()

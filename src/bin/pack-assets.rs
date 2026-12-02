@@ -13,7 +13,12 @@ use asset_pack_format::{decode_key, write_pack, PackFile};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-const RUNTIME_EXTENSIONS: &[&str] = &["glb", "map", "ogg", "png", "ron"];
+const RUNTIME_EXTENSIONS: &[&str] = &["glb", "map", "ogg", "png", "ron", "ttf"];
+const PUBLIC_NOTEBOOK_FILES: &[&str] = &[
+    "ui/fonts/AtkinsonHyperlegible-Regular.ttf",
+    "ui/fonts/AtkinsonHyperlegible-Bold.ttf",
+    "ui/fonts/OFL.txt",
+];
 
 #[derive(Debug, Deserialize)]
 struct Manifest {
@@ -107,10 +112,13 @@ fn run() -> Result<(), String> {
 
     let mut public = collect_rules(&asset_root, &manifest.public)?;
     public.retain(|path| !ignored.contains(path));
+    let mut public_audio_count = 0;
     for path in &public {
         classify(&mut classification, path, "public")?;
-        if Path::new(path).extension().and_then(|ext| ext.to_str()) != Some("ogg") {
-            return Err(format!("public asset is not credited audio: {path}"));
+        if Path::new(path).extension().and_then(|ext| ext.to_str()) == Some("ogg") {
+            public_audio_count += 1;
+        } else if !PUBLIC_NOTEBOOK_FILES.contains(&path.as_str()) {
+            return Err(format!("public asset is not on the credits list: {path}"));
         }
     }
 
@@ -164,7 +172,7 @@ fn run() -> Result<(), String> {
     let credits_path = repo_root.join("CREDITS.md");
     let credits = fs::read_to_string(&credits_path)
         .map_err(|error| format!("could not read {}: {error}", credits_path.display()))?;
-    let count_marker = format!("{} `.ogg` files", public.len());
+    let count_marker = format!("{public_audio_count} `.ogg` files");
     if !credits.contains(&count_marker) {
         return Err(format!(
             "CREDITS.md does not declare the public audio count ({count_marker})"
@@ -255,7 +263,7 @@ fn run() -> Result<(), String> {
 
     let source_only = all_files.len().saturating_sub(classification.len());
     println!(
-        "staged {} public credited sounds and CREDITS.md; omitted {} authoring/source files",
+        "staged {} public assets and CREDITS.md; omitted {} authoring/source files",
         public.len(),
         source_only + ignored.len()
     );
@@ -398,7 +406,10 @@ fn path_to_forward_slashes(path: &Path) -> Result<String, String> {
 }
 
 fn check_audio_credits(credits: &str, required: &[String]) -> Result<(), String> {
-    for path in required {
+    for path in required
+        .iter()
+        .filter(|path| !PUBLIC_NOTEBOOK_FILES.contains(&path.as_str()))
+    {
         let name = path
             .strip_prefix("sounds/")
             .ok_or_else(|| format!("public audio is outside sounds/: {path}"))?;

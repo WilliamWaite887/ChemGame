@@ -2977,6 +2977,7 @@ mod tests {
         finish_look(&mut app);
 
         assert_eq!(state(&app), AppState::Playing);
+        assert!(app.world().contains_resource::<crate::ui::NewSoloCareer>());
         assert!(
             app.world().get_resource::<CampaignChoice>().is_none(),
             "the menu must not decide, or the whole reveal is spoiled before the lab loads"
@@ -3017,6 +3018,7 @@ mod tests {
         assert_ne!(state(&app), AppState::Lobby);
         finish_look(&mut app);
         assert_eq!(state(&app), AppState::Lobby);
+        assert!(!app.world().contains_resource::<crate::ui::NewSoloCareer>());
         assert!(app.world().resource::<crate::player::ChosenLook>().0.is_some());
     }
 
@@ -3188,6 +3190,7 @@ mod tests {
         let mut app = menu_app();
         click(&mut app, MenuAction::ChooseSolo);
         click(&mut app, MenuAction::LoadSave("Chemist".into()));
+        assert!(!app.world().contains_resource::<crate::ui::NewSoloCareer>());
 
         assert!(
             app.world().get_resource::<CampaignChoice>().is_none(),

@@ -15,6 +15,7 @@ pub(crate) fn sample_order() -> Order {
         patience: 150.0,
         waited: 0.0,
         remedy: None,
+        preferred_form: None,
     }
 }
 

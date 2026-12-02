@@ -468,6 +468,7 @@ mod tests {
             patience: 600.0,
             waited: 0.0,
             remedy: None,
+            preferred_form: None,
         });
 
         wait(&mut app, GRACE_SECONDS + INTERVAL_SECONDS * 5.0);

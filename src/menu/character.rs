@@ -261,15 +261,23 @@ pub(super) fn handle_creator_clicks(
             CreatorAction::Done => {
                 chosen.0 = Some(creator.look);
                 match &creator.then {
-                    Then::Start { slot, campaign } => super::start(
-                        &mut commands,
-                        slot.clone(),
-                        pending.0,
-                        *campaign,
-                        &mut mode,
-                        &mut app_state,
-                        &mut screen,
-                    ),
+                    Then::Start { slot, campaign } => {
+                        if pending.0 == LaunchMode::Singleplayer
+                            && campaign.is_none()
+                            && matches!(&creator.back, Back::NameCareer { .. })
+                        {
+                            commands.init_resource::<crate::ui::NewSoloCareer>();
+                        }
+                        super::start(
+                            &mut commands,
+                            slot.clone(),
+                            pending.0,
+                            *campaign,
+                            &mut mode,
+                            &mut app_state,
+                            &mut screen,
+                        );
+                    }
                     Then::Lobby => {
                         commands.remove_resource::<crate::net::steam::NeedsLook>();
                         screen.set(MenuScreen::Lobby);

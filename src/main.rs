@@ -96,7 +96,7 @@ fn main() {
     let mut app = App::new();
 
     // A Steam build has no loose fallback for original data, maps, models or
-    // textures. Credited sounds remain normal files under assets/sounds.
+    // textures. Credited sounds and licensed fonts remain loose files.
     // Register before DefaultPlugins installs AssetPlugin.
     #[cfg(feature = "packed-assets")]
     release_assets::register(&mut app);
@@ -132,30 +132,48 @@ fn main() {
         }
     };
 
-    app.add_plugins(
-        DefaultPlugins
-            // TrenchBroom's station surfaces are deliberately low-resolution
-            // sprite art. Keep their texels crisp instead of blurring panel
-            // seams and hazard marks between pixels.
-            .set(ImagePlugin::default_nearest())
-            .set(WindowPlugin {
-                primary_window: Some(Window {
-                    title: "ChemGame — Chemistry Lab".into(),
-                    ..default()
-                }),
-                ..default()
-            })
-            // Mirrors every warn!/error! onto the co-op debug log
-            // (net::diagnostics), so a networking bug report carries the
-            // actual failure line, not just "a client disconnected". Has to
-            // be set here, not in `NetPlugin`: by the time any plugin
-            // builds, `LogPlugin`'s global subscriber already exists.
-            .set(bevy::log::LogPlugin {
-                custom_layer: net::diagnostics::tracing_layer,
+    let plugins = DefaultPlugins
+        // TrenchBroom's station surfaces are deliberately low-resolution
+        // sprite art. Keep their texels crisp instead of blurring panel
+        // seams and hazard marks between pixels.
+        .set(ImagePlugin::default_nearest())
+        .set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "ChemGame — Chemistry Lab".into(),
                 ..default()
             }),
-    )
-    .init_state::<AppState>();
+            ..default()
+        })
+        // Mirrors every warn!/error! onto the co-op debug log
+        // (net::diagnostics), so a networking bug report carries the
+        // actual failure line, not just "a client disconnected". Has to
+        // be set here, not in `NetPlugin`: by the time any plugin
+        // builds, `LogPlugin`'s global subscriber already exists.
+        .set(bevy::log::LogPlugin {
+            custom_layer: net::diagnostics::tracing_layer,
+            ..default()
+        });
+    // Keep a launch-time escape hatch for machines with Vulkan startup faults.
+    // An explicit WGPU_BACKEND still takes precedence.
+    #[cfg(target_os = "windows")]
+    let plugins = if std::env::args().any(|arg| arg == "--dx12")
+        && std::env::var_os("WGPU_BACKEND").is_none()
+    {
+        use bevy::render::{
+            settings::{Backends, RenderCreation, WgpuSettings},
+            RenderPlugin,
+        };
+        plugins.set(RenderPlugin {
+            render_creation: RenderCreation::Automatic(Box::new(WgpuSettings {
+                backends: Some(Backends::DX12),
+                ..default()
+            })),
+            ..default()
+        })
+    } else {
+        plugins
+    };
+    app.add_plugins(plugins).init_state::<AppState>();
 
     // Before the plugins, so `NetPlugin` sees a mode already chosen and the
     // loader knows whether there is a menu to show.

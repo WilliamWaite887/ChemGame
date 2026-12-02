@@ -448,6 +448,7 @@ fn generate_addict_visits(
                 patience,
                 waited: 0.0,
                 remedy: None,
+                preferred_form: None,
             },
             context,
         ),

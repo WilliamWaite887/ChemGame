@@ -69,6 +69,7 @@ impl InstructionBindings {
         );
         for (token, action, entry) in [
             ("{social}", Action::Crew, "Crew"),
+            ("{label}", Action::Label, "Label"),
             ("{drop}", Action::Drop, "Drop"),
             ("{drink}", Action::Drink, "Drink"),
             ("{apply}", Action::Apply, "Apply"),

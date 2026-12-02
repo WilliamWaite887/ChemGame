@@ -254,6 +254,7 @@ fn log_snapshot(
     shift: Option<Res<crate::orders::Shift>>,
     stability: Option<Res<crate::instability::Instability>>,
     supplies: Option<Res<crate::utility_ai::DepartmentSupplies>>,
+    botany: Option<Res<crate::utility_ai::BotanyWorkState>>,
     incidents: Option<Res<crate::utility_ai::IncidentLedger>>,
     cases: Option<Res<crate::utility_ai::MedicalCaseLedger>>,
     areas: Option<Res<crate::lab::WalkableAreas>>,
@@ -306,7 +307,17 @@ fn log_snapshot(
             } else {
                 String::new()
             };
-            format!("{department:?}: stock {stock} standing {standing}{blob}")
+            let shelves: String = botany
+                .as_deref()
+                .filter(|_| department == Department::Botany)
+                .map(|botany| {
+                    crate::utility_ai::SHELVES
+                        .into_iter()
+                        .map(|class| format!(" {class:?} {}", botany.treatments(class)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            format!("{department:?}: stock {stock}{shelves} standing {standing}{blob}")
         })
         .collect();
     log.write(&format!("SNAP   departments | {}", departments.join(" | ")));

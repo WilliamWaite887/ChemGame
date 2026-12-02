@@ -28,6 +28,9 @@ pub(crate) fn resources(app: &mut App) {
     if !app.is_plugin_added::<ImagePlugin>() {
         app.add_plugins(ImagePlugin::default());
     }
+    if app.world().contains_resource::<Assets<Font>>() {
+        app.add_systems(Startup, reference::load_fonts);
+    }
     let data = chem_sim::ChemData::from_ron(
         include_str!("../../assets/data/chem.reagents.ron"),
         include_str!("../../assets/data/chem.reactions.ron"),
@@ -46,6 +49,9 @@ pub(crate) fn resources(app: &mut App) {
         })
         .init_resource::<BookView>()
         .init_resource::<BookIconAssets>()
+        .init_resource::<reference::Fonts>()
+        .init_resource::<reference::Scrolls>()
+        .init_resource::<reference::guide::Readout>()
         .init_resource::<HplcView>()
         .init_resource::<ShopView>()
         .init_resource::<SocialView>()
@@ -60,9 +66,12 @@ pub(crate) fn resources(app: &mut App) {
         .add_systems(
             Update,
             (
+                reference::mentor::update,
                 crate::recipe_focus::evaluate_local,
+                reference::guide::update,
                 sync_panel,
                 focus_card::patch,
+                reference::update_readouts,
                 restore_panel_scroll,
                 crew_directory::restore_state,
             )
@@ -83,6 +92,32 @@ pub(crate) fn open_directory(app: &mut App, department: Department, resident: Op
     ));
 }
 
+pub(crate) fn bench_notebook_preview(world: &mut World, mode: InteractionMode, open: bool) {
+    let mut book = world.resource_mut::<BookView>();
+    book.notebook.tab = reference::Tab::Guide;
+    book.notebook.drawer = open.then_some(mode);
+}
+
+pub(crate) fn bench_beaker_previews(app: &mut App) {
+    app.add_systems(Update, animate_beaker_previews.after(crate::bench::ui::BenchUiUpdate));
+}
+
+pub(crate) fn assert_visible_notebook_action(world: &mut World) {
+    let bounds = |node: &ComputedNode, transform: &UiGlobalTransform| {
+        Rect::from_center_size(transform.translation, node.size())
+    };
+    let (node, transform) = world.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<reference::NotebookScroll>>()
+        .single(world).expect("one notebook page");
+    let pane = bounds(node, transform);
+    let (node, transform) = world.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<reference::NextAction>>()
+        .single(world).expect("one next action");
+    let action = bounds(node, transform);
+    assert!(action.width() > 0.0 && action.height() > 0.0
+        && action.min.cmpge(pane.min - Vec2::ONE).all()
+        && action.max.cmple(pane.max + Vec2::ONE).all(),
+        "next action {action:?} is clipped by notebook page {pane:?}");
+}
+
 fn request(world: &mut World, name: &str, role: &str, seconds: f32) -> Entity {
     let reagent = world.resource::<ChemDb>().reagent("dylovene");
     world
@@ -101,6 +136,7 @@ fn request(world: &mut World, name: &str, role: &str, seconds: f32) -> Entity {
                 patience: 240.0,
                 waited: 240.0 - seconds,
                 remedy: Some(crate::orders::Remedy::Treat(crate::orders::Need::Poisoning)),
+                preferred_form: None,
             },
             crate::order_intake::AcceptedOrder { sequence: 1 },
         ))
@@ -156,6 +192,14 @@ fn carried(world: &mut World, player: Entity) {
                 .insert(crate::labels::Label("Dylovene batch".into()));
         }
     }
+}
+
+fn show_notebook_order(world: &mut World, entity: Entity) {
+    let sequence = world.get::<crate::order_intake::AcceptedOrder>(entity).unwrap().sequence;
+    let mut book = world.resource_mut::<BookView>();
+    book.focused_order = Some(entity);
+    book.notebook.tab = reference::Tab::Orders;
+    book.notebook.order = Some(reference::guide::OrderKey { entity, sequence });
 }
 
 fn medical_intake_fixture(world: &mut World, player: Entity, case: &str) {
@@ -297,6 +341,7 @@ pub(super) fn prepare(app: &mut App, case: &str) {
     }
     *world.resource_mut::<LastPanel>() = default();
     *world.resource_mut::<BookView>() = default();
+    *world.resource_mut::<reference::Scrolls>() = default();
     *world.resource_mut::<ShopView>() = default();
     *world.resource_mut::<SocialView>() = default();
     *world.resource_mut::<Shift>() = default();
@@ -304,7 +349,7 @@ pub(super) fn prepare(app: &mut App, case: &str) {
     let mut knowledge = Knowledge::new(&db.0);
     if !matches!(
         case,
-        "mixing-unknown-order" | "mixing-botany-pests" | "mixing-botany-allergy"
+        "mixing-start" | "mixing-unknown-order" | "mixing-botany-pests" | "mixing-botany-allergy"
     ) && !case.starts_with("recipe-copy-")
     {
         knowledge.unlock_all(&db.0);
@@ -312,6 +357,7 @@ pub(super) fn prepare(app: &mut App, case: &str) {
     world.insert_resource(knowledge);
     world.remove_resource::<Campaign>();
     world.remove_resource::<crate::security_case::SecurityCaseSummary>();
+    world.remove_resource::<NewSoloCareer>();
     if world.contains_resource::<crate::local_input::ActionWheelState>() {
         crate::local_input::set_design_preview(world, None);
     }
@@ -319,6 +365,10 @@ pub(super) fn prepare(app: &mut App, case: &str) {
         .spawn((Fixture, LocalPlayer, InteractionMode::Roaming))
         .id();
     match case {
+        "mentor-offer" | "mentor-choices" | "mentor-walking" | "mentor-pours"
+        | "mentor-packager" | "mentor-intake" => {
+            mentor_fixture(world, player, case);
+        }
         "medical-comparison" => {
             let accepted = request(world, "Dr. Vance", "Medical", 240.0);
             let kelotane = world.resource::<ChemDb>().reagent("kelotane");
@@ -595,8 +645,10 @@ pub(super) fn prepare(app: &mut App, case: &str) {
             carried(world, player);
         }
         "chemmaster-empty"
+        | "mixing-start"
         | "mixing-empty"
         | "mixing-orders"
+        | "mixing-order-methods"
         | "mixing-busy"
         | "mixing-unknown-order"
         | "mixing-botany-pests"
@@ -621,6 +673,10 @@ pub(super) fn prepare(app: &mut App, case: &str) {
             view.rail_recipe = Some(recipe);
             view.rail_category = Some(Category::Trauma);
             view.rail_categories_open = case == "mixing-category-picker";
+            if case == "mixing-start" || case == "mixing-category-picker" {
+                view.rail_recipe = None;
+                view.rail_category = None;
+            }
             if case.starts_with("mixing-botany-") {
                 view.rail_recipe = None;
                 view.rail_category = None;
@@ -640,7 +696,7 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                     if (case == "mixing-botany-pests")
                         == (remedy == crate::orders::Remedy::Pesticide)
                     {
-                        world.resource_mut::<BookView>().focused_order = Some(accepted);
+                        show_notebook_order(world, accepted);
                     }
                 }
             } else if case == "mixing-unknown-order" {
@@ -652,8 +708,8 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                 order.reagent = dermaline;
                 order.specific = true;
                 order.remedy = None;
-                world.resource_mut::<BookView>().focused_order = Some(accepted);
-            } else if case == "mixing-orders" || case == "mixing-busy" {
+                show_notebook_order(world, accepted);
+            } else if matches!(case, "mixing-orders" | "mixing-busy" | "mixing-order-methods") {
                 let mut first = None;
                 for (index, (name, role)) in [
                     ("Dr. Vance", "Medical"),
@@ -676,15 +732,25 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                     if index == 0 {
                         first = Some(accepted);
                         let mut order = world.get_mut::<Order>(accepted).unwrap();
-                        order.reagent = mannitol;
-                        order.remedy = Some(crate::orders::Remedy::Stock(
-                            crate::orders::Need::Concussion,
-                        ));
+                        if case == "mixing-order-methods" {
+                            order.preferred_form = Some(ContainerKind::Pill);
+                        } else {
+                            order.reagent = mannitol;
+                            order.remedy = Some(crate::orders::Remedy::Stock(
+                                crate::orders::Need::Concussion,
+                            ));
+                        }
                     }
                 }
                 let mut view = world.resource_mut::<BookView>();
                 view.focused_order = first;
                 view.rail_category = None;
+                if case == "mixing-orders" {
+                    view.notebook.tab = reference::Tab::Orders;
+                }
+                if case == "mixing-order-methods" {
+                    show_notebook_order(world, first.expect("order preview has a requester"));
+                }
                 carried(world, player);
             }
         }
@@ -714,7 +780,11 @@ pub(super) fn prepare(app: &mut App, case: &str) {
             }
             let mut view = world.resource_mut::<BookView>();
             view.recipe_focus.focus(bicaridine);
+            if case == "mixing-focus" {
+                view.recipe_focus.pin(bicaridine);
+            }
             view.rail_category = None;
+            view.notebook.tab = reference::Tab::Guide;
             carried(world, player);
         }
         "reaction-chamber" => {
@@ -846,6 +916,87 @@ pub(super) fn prepare(app: &mut App, case: &str) {
             ));
         }
         _ => panic!("unknown preview case"),
+    }
+    let compact = world.get_resource::<UiScale>().is_some_and(|scale| scale.0 > 1.0);
+    if compact && (case.starts_with("mixing-") || case == "reaction-chamber") {
+        let mode = *world.get::<InteractionMode>(player).unwrap();
+        world.resource_mut::<BookView>().notebook.drawer = Some(mode);
+    }
+}
+
+fn mentor_fixture(world: &mut World, player: Entity, case: &str) {
+    use bevy::ecs::system::RunSystemOnce;
+    use crate::lab::MachineSpotId;
+    use crate::utility_ai::{AidIntakes, PublicAidStatus, StockLevel, StockReading};
+
+    world.init_resource::<NewSoloCareer>();
+    world.insert_resource(AidIntakes::default());
+    world.spawn((Fixture, PublicAidStatus {
+        department: Department::Medical,
+        state: None,
+        claimed_label: None,
+        stock: vec![StockReading {
+            injury: "Burns".into(),
+            level: StockLevel::Low,
+            doses: 1,
+            remaining: crate::utility_ai::medical_stock::DOSE,
+            partial: Units::ZERO,
+            incoming: Units::ZERO,
+            shared: false,
+        }],
+        notice: None,
+    }));
+    world.run_system_once(reference::mentor::update).unwrap();
+    if case == "mentor-choices" {
+        let mode = InteractionMode::ReadingBook(None);
+        world.entity_mut(player).insert(mode);
+        world.resource_mut::<BookView>().open_guide_in_book(mode);
+    } else if case != "mentor-offer" {
+        let mut book = world.resource_mut::<BookView>();
+        assert!(book.notebook.mentor.start());
+        book.notebook.tab = reference::Tab::Guide;
+        let kelotane = world.resource::<ChemDb>().reagent("kelotane");
+        let machine = match case {
+            "mentor-walking" | "mentor-pours" => {
+                let machine = world.spawn((Fixture, Machine::new(MachineKind::ChemMaster5000))).id();
+                world.spawn((Fixture, Container::new(ContainerKind::Beaker), InSlot(machine)));
+                machine
+            }
+            "mentor-packager" => {
+                let mut vessel = chem_sim::Solution::unbounded();
+                let _ = vessel.add(kelotane, Units::whole(10));
+                let machine = world.spawn((
+                    Fixture,
+                    Machine::new(MachineKind::Packager),
+                    crate::machines::Buffer(vessel),
+                    crate::machines::ContainerStock::starting(),
+                )).id();
+                world.spawn((Fixture, Container::new(ContainerKind::Beaker), InSlot(machine)));
+                machine
+            }
+            "mentor-intake" => {
+                let machine = world.spawn((
+                    Fixture,
+                    Machine::new(MachineKind::SupplyIntake),
+                    crate::machines::IntakeDepartment(Department::Medical),
+                    MachineSpotId("medical.supply_intake".into()),
+                )).id();
+                let mut bottle = Container::new(ContainerKind::Bottle);
+                let _ = bottle.solution.add(kelotane, Units::whole(10));
+                world.spawn((
+                    Fixture,
+                    bottle,
+                    crate::containers::Stored(machine),
+                    crate::containers::LoadedBy(vec![player]),
+                    crate::labels::Label("Kelotane".into()),
+                ));
+                machine
+            }
+            _ => unreachable!("unexpected mentor preview"),
+        };
+        if case != "mentor-walking" {
+            world.entity_mut(player).insert(InteractionMode::UsingMachine(machine));
+        }
     }
 }
 
@@ -1395,7 +1546,7 @@ fn render_ui_design_previews() {
     crate::local_input::install_design_preview(&mut app);
     app.add_systems(
         Startup,
-        (spawn_order_queue, bookmarks::spawn_bookmarks, spawn_hotbar),
+        (spawn_order_queue, bookmarks::spawn_bookmarks, spawn_hotbar, reference::spawn_reminder),
     )
     .add_systems(
         Update,
@@ -1476,6 +1627,42 @@ fn render_ui_design_previews() {
     }
     fn layout(app: &mut App, case: &str, viewport: Vec2) {
         let world = app.world_mut();
+        if case.starts_with("mentor-") {
+            let check_bounds = |node: &ComputedNode, transform: &UiGlobalTransform| {
+                let bounds = Rect::from_center_size(transform.translation, node.size());
+                assert!(node.size().min_element() > 0.0);
+                assert!(bounds.min.cmpge(-Vec2::ONE).all() && bounds.max.cmple(viewport + Vec2::ONE).all(),
+                    "{case}: mentor content outside the viewport: {bounds:?}");
+            };
+            match case {
+                "mentor-offer" | "mentor-walking" => {
+                    let (node, transform, children) = world.query_filtered::<(&ComputedNode, &UiGlobalTransform, &Children), With<reference::Reminder>>()
+                        .single(world).unwrap();
+                    check_bounds(node, transform);
+                    assert!(children.iter().all(|child| world.get::<Button>(child).is_none()));
+                    assert!(children.iter().any(|child| {
+                        world.get::<Text>(child).is_some_and(|text| text.starts_with("Open Guide ["))
+                    }));
+                }
+                "mentor-choices" => {
+                    for start in [true, false] {
+                        let (node, transform) = world.query::<(&PanelAction, &ComputedNode, &UiGlobalTransform)>()
+                            .iter(world)
+                            .find_map(|(action, node, transform)| {
+                                matches!((action, start), (PanelAction::StartMentor, true) | (PanelAction::DismissMentor, false))
+                                    .then_some((node, transform))
+                            })
+                            .expect("mentor choice is present");
+                        check_bounds(node, transform);
+                    }
+                }
+                _ => {
+                    let (node, transform) = world.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<reference::NextAction>>()
+                        .single(world).unwrap();
+                    check_bounds(node, transform);
+                }
+            }
+        }
         if case == "packager" {
             let (finish, size, transform) = world
                 .query::<(Entity, &PanelAction, &ComputedNode, &UiGlobalTransform)>()
@@ -1526,7 +1713,7 @@ fn render_ui_design_previews() {
             visible_text >= 10,
             "{case}: the production UI has no measured content"
         );
-        if case.starts_with("mixing-") || case == "chemmaster-empty" {
+        if case.starts_with("mixing-") || case == "chemmaster-empty" || case == "reaction-chamber" {
             let (node, transform) = world
                 .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<MachineReferenceRail>>()
                 .single(world)
@@ -1536,40 +1723,14 @@ fn render_ui_design_previews() {
                 rail.min.cmpge(Vec2::ZERO).all() && rail.max.cmple(viewport + Vec2::ONE).all(),
                 "{case}: reference outside viewport: {rail:?}"
             );
-            // Both are always built and hidden when empty; only a shown one
-            // is measured.
-            let detail = world.query_filtered::<(&Node, &ComputedNode, &UiGlobalTransform), With<reference::RecipeDetail>>().iter(world).find(|(style, ..)| style.display != Display::None).map(|(_, node, transform)| Rect::from_center_size(transform.translation, node.size()));
-            let orders = world
-                .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<reference::OrderList>>()
-                .iter(world)
-                .find(|(node, _)| node.size().y > 0.0)
-                .map(|(node, transform)| {
-                    Rect::from_center_size(transform.translation, node.size())
-                });
-            if let Some(detail) = detail {
-                assert!(
-                    detail.height() >= 100.0,
-                    "{case}: orders squeezed out the recipe: {detail:?}"
-                );
-                if let Some(orders) = orders {
-                    assert!(
-                        detail.max.y <= orders.min.y + 1.0 && orders.max.y <= rail.max.y,
-                        "{case}: recipe and orders overlap or clip"
-                    );
-                }
+            let (pane, transform) = world
+                .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<reference::NotebookScroll>>()
+                .single(world).expect("the notebook has one scrolling page");
+            let pane = Rect::from_center_size(transform.translation, pane.size());
+            assert!(pane.height() >= 100.0, "{case}: notebook has too little reading space");
+            if case.starts_with("mixing-focus") {
+                assert_visible_notebook_action(world);
             }
-            let attention = world
-                .query_filtered::<Entity, With<reference::FullBookAttention>>()
-                .iter(world)
-                .count();
-            assert_eq!(
-                attention,
-                usize::from(matches!(
-                    case,
-                    "mixing-unknown-order" | "mixing-botany-pests" | "mixing-botany-allergy"
-                )),
-                "{case}: wrong full-book highlight"
-            );
         }
         if case.starts_with("medical-intake") {
             for (_, node, transform) in world
@@ -1680,8 +1841,13 @@ fn render_ui_design_previews() {
         }
     }
     let mut shop_tab_anchor: Option<Vec2> = None;
-    let mut bench_category_anchor: Option<Vec2> = None;
     for case in [
+        "mentor-offer",
+        "mentor-choices",
+        "mentor-walking",
+        "mentor-pours",
+        "mentor-packager",
+        "mentor-intake",
         "menus",
         "backpack",
         "medical-comparison",
@@ -1713,8 +1879,10 @@ fn render_ui_design_previews() {
         "order-hud-busy",
         "delivery-window",
         "chemmaster-empty",
+        "mixing-start",
         "mixing-empty",
         "mixing-orders",
+        "mixing-order-methods",
         "mixing-busy",
         "mixing-unknown-order",
         "mixing-botany-pests",
@@ -1773,21 +1941,6 @@ fn render_ui_design_previews() {
             }
         }
         layout(&mut app, case, Vec2::new(1366.0, 768.0));
-        if case.starts_with("mixing-") || case == "chemmaster-empty" {
-            let world = app.world_mut();
-            let position = world
-                .query::<(&PanelAction, &UiGlobalTransform)>()
-                .iter(world)
-                .find(|(action, _)| matches!(action, PanelAction::ToggleRailCategories))
-                .unwrap()
-                .1
-                .translation;
-            let anchor = *bench_category_anchor.get_or_insert(position);
-            assert!(
-                position.distance(anchor) < 0.5,
-                "{case}: reference category picker moved: {position:?} vs {anchor:?}"
-            );
-        }
         if case.ends_with("-board") || case.ends_with("-shop") {
             // Sweeping across the tabs must not mean re-aiming at each one.
             let world = app.world_mut();
@@ -1837,6 +1990,12 @@ fn render_ui_design_previews() {
         .entity_mut(camera)
         .insert(RenderTarget::Image(deck.clone().into()));
     for case in [
+        "mentor-offer",
+        "mentor-choices",
+        "mentor-walking",
+        "mentor-pours",
+        "mentor-packager",
+        "mentor-intake",
         "backpack",
         "botany-shop",
         "engineering-shop",
@@ -1877,6 +2036,12 @@ fn render_ui_design_previews() {
     for scale in [1.25, 1.5] {
         app.world_mut().resource_mut::<UiScale>().0 = scale;
         for case in [
+            "mentor-offer",
+            "mentor-choices",
+            "mentor-walking",
+            "mentor-pours",
+            "mentor-packager",
+            "mentor-intake",
             "backpack",
             "menus",
             "medical-comparison",
@@ -1893,6 +2058,9 @@ fn render_ui_design_previews() {
             "locker-full",
             "delivery-window",
             "mixing-busy",
+            "mixing-start",
+            "mixing-order-methods",
+            "mixing-focus-chain",
             "mixing-unknown-order",
             "reaction-chamber",
             "recipe-book-fertiliser",

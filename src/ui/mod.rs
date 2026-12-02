@@ -67,6 +67,7 @@ mod supply_intake;
 pub(crate) use shop::accent as department_accent;
 pub(crate) mod packager;
 mod reference;
+pub(crate) use reference::mentor::NewSoloCareer;
 
 #[cfg(debug_assertions)]
 pub(crate) fn show_medical_playtest_status(world: &mut World, player: Entity) {
@@ -99,6 +100,7 @@ mod recipe_book;
 mod toasts;
 mod vitals;
 use analyzer::*;
+pub(crate) use beaker::{beaker_preview_sized, instrument_preview, InstrumentGlass};
 use beaker::*;
 use board::*;
 use carry_grid::*;
@@ -215,12 +217,6 @@ pub(crate) fn category_color(category: Option<Category>) -> Color {
     }
 }
 
-/// A heading's hue faded toward `TEXT_DIM`: still recognisable as that heading
-/// on an unselected tab, without every tab shouting at once.
-fn category_color_muted(category: Option<Category>) -> Color {
-    category_color(category).mix(&TEXT_DIM, 0.45)
-}
-
 /// Each workstation's identity colour: its panel frame, and the "Workstation"
 /// chip in the book, so a recipe card's chip and the machine it names match.
 pub(crate) fn machine_accent(kind: MachineKind) -> Color {
@@ -319,6 +315,8 @@ impl Plugin for UiPlugin {
                 spawn_room_label,
                 bookmarks::spawn_bookmarks,
                 reset_social_view,
+                reference::spawn_reminder,
+                reference::waypoint::spawn,
             ),
         )
         .add_systems(
@@ -327,7 +325,7 @@ impl Plugin for UiPlugin {
                 (crew_directory::capture_state, handle_panel_clicks).chain(),
                 drag_thermostat_slider,
                 step_thermostat_slider,
-                button_feedback,
+                (button_feedback, reference::button_feedback),
                 // Before `sync_panel`: it reads `BookmarkFlight` to decide
                 // whether the screen a tab is turning into may draw yet, and a
                 // frame-stale answer there shows the panel one frame early.
@@ -337,6 +335,8 @@ impl Plugin for UiPlugin {
                     bookmarks::animate_bookmarks,
                 ),
                 (
+                    reference::mentor::update,
+                    reference::guide::update.after(crate::recipe_focus::evaluate_local),
                     sync_panel,
                     restore_panel_scroll,
                     crew_directory::restore_state,
@@ -359,6 +359,8 @@ impl Plugin for UiPlugin {
                     packager::update_live_readouts,
                     update_reward_bars,
                     focus_card::patch,
+                    reference::update_readouts,
+                    reference::waypoint::update.after(reference::guide::update),
                 ),
                 update_phase_banner,
                 (update_order_queue, update_ai_request_slot, fit_order_queue).chain(),
@@ -393,8 +395,12 @@ impl Plugin for UiPlugin {
         // Normalize presentation text after every state-specific UI system so
         // authored prose and live readouts cannot render missing-glyph boxes.
         .add_systems(Last, normalize_changed_ui_text)
+        .add_systems(Startup, reference::load_fonts)
         .init_resource::<BookView>()
         .init_resource::<BookIconAssets>()
+        .init_resource::<reference::Fonts>()
+        .init_resource::<reference::Scrolls>()
+        .init_resource::<reference::guide::Readout>()
         .init_resource::<TooltipState>()
         .init_resource::<packager::PackagingDraft>()
         .init_resource::<packager::AmountDraft>()
@@ -406,6 +412,14 @@ impl Plugin for UiPlugin {
                 .before(handle_panel_clicks)
                 .run_if(in_state(AppState::Playing)),
         )
+        .add_systems(
+            Update,
+            reference::type_search
+                .before(crate::interaction::panel_input)
+                .before(handle_panel_clicks)
+                .run_if(in_state(AppState::Playing)),
+        )
+        .add_systems(OnExit(AppState::Playing), reference::reset)
         .init_resource::<HplcView>()
         .init_resource::<SocialView>()
         .init_resource::<crew_directory::DirectoryState>()
@@ -522,6 +536,23 @@ pub(crate) enum PanelAction {
     /// Stay on one step of the focused chain instead of following missing
     /// prerequisites.
     PinFocusStep(ReactionId),
+    ResumeFocusStep,
+    OpenNotebook,
+    OpenNotebookGuide,
+    StartMentor,
+    DismissMentor,
+    CloseNotebook,
+    NotebookTab(reference::Tab),
+    NotebookDetails,
+    NotebookOrders,
+    NotebookOrder(reference::guide::OrderKey),
+    NotebookAlternatives,
+    NotebookStudy(ReactionId),
+    GuideOrder(reference::guide::OrderGoal),
+    ContinueNotebookRecipe,
+    ToggleNotebookReminder,
+    SearchNotebook,
+    ClearNotebookSearch,
     ShowBookTab(BookTab),
     /// Click a carry slot: picks it up if nothing is picked up, otherwise
     /// moves what is picked up into it. Clicking the picked-up slot again puts
@@ -846,6 +877,8 @@ struct BookOrder {
     entity: Entity,
     label: String,
     wanted: crate::orders::Wanted,
+    /// How much was asked for, so a recipe can be shown at that size.
+    amount: Units,
     /// What a clean delivery of a potency-1 medicine would move standing by
     /// right now. Falls as the requester waits, so it is in the panel
     /// signature: the glow recolours when a tier is lost.
@@ -972,7 +1005,7 @@ fn update_reward_bars(
     book: Res<BookView>,
     containers: Query<&Container>,
     buffers: Query<&Buffer>,
-    orders: Query<(Entity, &CrewMember, &Order), With<crate::order_intake::AcceptedOrder>>,
+    orders: Query<(Entity, &CrewMember, &Order, &crate::order_intake::AcceptedOrder)>,
     mut bars: Query<(
         &RewardBar,
         &Children,
@@ -990,6 +1023,9 @@ fn update_reward_bars(
         return;
     }
     let steps = steps.get_or_insert_with(|| db.synthesis_steps());
+    let focused_order = book.matching_order(|key| {
+        orders.get(key.entity).is_ok_and(|(_, _, _, accepted)| accepted.sequence == key.sequence)
+    });
     let mut accepted: Vec<_> = orders.iter().collect();
     accepted.sort_by_key(|(entity, ..)| *entity);
     for (bar, children, mut visibility, mut fill, mut edge, mut tip) in &mut bars {
@@ -1008,12 +1044,11 @@ fn update_reward_bars(
             .and_then(|(solution, kind)| {
                 let predict =
                     |order: &Order| crate::orders::predict(order, solution, kind, &db, steps);
-                let focused = book
-                    .focused_order
+                let focused = focused_order
                     .and_then(|focus| accepted.iter().find(|(entity, ..)| *entity == focus));
-                let (_, member, order) = focused
+                let (_, member, order, _) = focused
                     .or_else(|| {
-                        accepted.iter().find(|(_, _, order)| {
+                        accepted.iter().find(|(_, _, order, _)| {
                             predict(order).outcome != crate::orders::Outcome::Wrong
                         })
                     })
@@ -1102,6 +1137,69 @@ pub(crate) struct BookView {
     /// field above: paging, filtering or opening another recipe never moves
     /// it, only the focus controls do.
     pub(crate) recipe_focus: crate::recipe_focus::RecipeFocus,
+    notebook: reference::State,
+}
+
+impl BookView {
+    pub(crate) fn active_recipe_focus(&self) -> crate::recipe_focus::RecipeFocus {
+        let Some(restock) = self.notebook.mentor.restock() else {
+            return self.recipe_focus;
+        };
+        crate::recipe_focus::RecipeFocus { root: Some(restock.recipe), pinned: None }
+    }
+
+    pub(crate) fn focus_batch(&self, db: &ChemDb) -> Option<(ReagentId, Units)> {
+        if let Some(restock) = self.notebook.mentor.restock() {
+            return Some(restock.batch());
+        }
+        let root = self.recipe_focus.root?;
+        if let Some(goal) = self.notebook.goal.filter(|goal| goal.method.reaction() == Some(root)) {
+            return Some((goal.method.product()?, goal.amount));
+        }
+        let recipe = db.reactions.get(root);
+        Some((recipe.product_ids().next()?, ContainerKind::Bottle.capacity()))
+    }
+
+    pub(crate) fn notebook_search(&self) -> Option<&str> {
+        self.notebook.searching.then_some(&self.notebook.search)
+    }
+
+    pub(crate) fn dismiss_reference(&mut self, mode: InteractionMode) -> bool {
+        if !self.reference_open(mode) {
+            return false;
+        }
+        self.notebook.drawer = None;
+        self.notebook.searching = false;
+        true
+    }
+
+    pub(crate) fn reference_open(&self, mode: InteractionMode) -> bool {
+        self.notebook.drawer == Some(mode)
+    }
+
+    pub(crate) fn guide_active(&self) -> bool {
+        self.notebook.goal.is_some()
+            || self.active_recipe_focus().root.is_some()
+            || self.notebook.mentor.instruction().is_some()
+    }
+
+    pub(crate) fn open_guide_in_book(&mut self, mode: InteractionMode) {
+        let mentor = self.notebook.mentor.offered() || self.notebook.mentor.instruction().is_some();
+        let walking_guide = mode == InteractionMode::ReadingBook(None) && self.guide_active();
+        if matches!(mode, InteractionMode::ReadingBook(_))
+            && (mentor || walking_guide)
+        {
+            self.notebook.tab = reference::Tab::Guide;
+            self.notebook.drawer = Some(mode);
+        }
+    }
+
+    fn matching_order(&self, still_open: impl FnOnce(reference::guide::OrderKey) -> bool) -> Option<Entity> {
+        match self.notebook.goal.map(|goal| goal.key).or(self.notebook.order) {
+            Some(key) => still_open(key).then_some(key.entity),
+            None => self.focused_order,
+        }
+    }
 }
 
 /// The analyzer band this player has highlighted.
@@ -1137,11 +1235,17 @@ struct PanelViews<'w, 's> {
     accepted: Query<
         'w,
         's,
-        (Entity, &'static CrewMember, &'static Order),
+        (Entity, &'static CrewMember, &'static Order, &'static crate::order_intake::AcceptedOrder),
         With<crate::order_intake::AcceptedOrder>,
     >,
     focus: Option<Res<'w, crate::recipe_focus::FocusEvaluation>>,
     tanks: Query<'w, 's, (Entity, &'static crate::machines::tanks::StockTank)>,
+    notebook_fonts: Option<Res<'w, reference::Fonts>>,
+    notebook_scrolls: Option<ResMut<'w, reference::Scrolls>>,
+    notebook_panes: Query<'w, 's, &'static ScrollPosition, With<reference::NotebookScroll>>,
+    guide: Option<Res<'w, reference::guide::Readout>>,
+    cameras: Query<'w, 's, &'static Camera>,
+    ui_scale: Option<Res<'w, UiScale>>,
 }
 
 /// Scroll offsets of the panel `sync_panel` just tore down, depth-first, for
@@ -1291,6 +1395,11 @@ struct PanelSignature {
     rail_recipe: Option<ReactionId>,
     rail_category: Option<Category>,
     rail_categories_open: bool,
+    notebook: reference::State,
+    notebook_orders: Vec<reference::guide::OrderPage>,
+    notebook_advice: Option<reference::guide::Advice>,
+    notebook_phase: Option<reference::guide::Phase>,
+    notebook_wide: bool,
     /// The focused recipe, the step being guided and any unrecorded recipe it
     /// waits on: these change the focus card's layout. Its amounts and status
     /// are patched in place by `recipe_focus::patch_card`, so a reading
@@ -1418,6 +1527,11 @@ impl Default for PanelSignature {
             rail_recipe: None,
             rail_category: None,
             rail_categories_open: false,
+            notebook: reference::State::default(),
+            notebook_orders: Vec::new(),
+            notebook_advice: None,
+            notebook_phase: None,
+            notebook_wide: false,
             recipe_focus: (None, None, None),
             department_standing: Vec::new(),
             ivy_standing: i32::MIN,
@@ -2347,7 +2461,7 @@ fn sync_panel(
             let mut orders: Vec<_> = views
                 .accepted
                 .iter()
-                .map(|(entity, member, order)| BookOrder {
+                .map(|(entity, member, order, _)| BookOrder {
                     entity,
                     label: format!(
                         "{}: {}",
@@ -2355,6 +2469,7 @@ fn sync_panel(
                         crate::order_intake::requirements(order, &db)
                     ),
                     wanted: crate::orders::wanted_for(order, crate::orders::OrderKind::Normal, &db),
+                    amount: order.amount,
                     success_base: crate::orders::reputation_delta(
                         crate::orders::Outcome::Success,
                         order.waited,
@@ -2396,6 +2511,16 @@ fn sync_panel(
     let tanks: Vec<(Entity, &Container)> = tanks.into_iter().map(|(_, e, c)| (e, c)).collect();
 
     let focus = views.focus.as_deref().and_then(|focus| focus.0.as_ref());
+    let focused_order = views.book.matching_order(|key| {
+        views.accepted.get(key.entity).is_ok_and(|(_, _, _, accepted)| accepted.sequence == key.sequence)
+    });
+    let default_guide = reference::guide::Readout::default();
+    let guide = views.guide.as_deref().unwrap_or(&default_guide);
+    let viewport = views.cameras.iter().filter(|camera| camera.is_active)
+        .find_map(Camera::logical_viewport_size).unwrap_or(Vec2::new(1280.0, 800.0));
+    let wide = reference::can_dock(viewport, views.ui_scale.as_deref().map_or(1.0, |scale| scale.0));
+    let drawer = views.book.notebook.drawer == Some(mode);
+    let rail = !drawer && machine_parts.is_some_and(|(machine, ..)| reference::is_docked(machine.kind, wide));
     let signature = PanelSignature {
         packaging: views.packaging.clone(),
         amount_draft: views.amount.clone(),
@@ -2474,7 +2599,7 @@ fn sync_panel(
             .iter()
             .map(|order| (order.entity, order.label.clone(), order.success_base))
             .collect(),
-        book_focus: views.book.focused_order,
+        book_focus: focused_order,
         book_tab: views.book.tab,
         book_held_slot: views.book.held_slot,
         carried: carried.clone(),
@@ -2488,8 +2613,13 @@ fn sync_panel(
         rail_recipe: views.book.rail_recipe,
         rail_category: views.book.rail_category,
         rail_categories_open: views.book.rail_categories_open,
+        notebook: views.book.notebook.clone(),
+        notebook_orders: guide.orders.clone(),
+        notebook_advice: guide.advice.clone(),
+        notebook_phase: guide.phase(),
+        notebook_wide: wide,
         recipe_focus: (
-            views.book.recipe_focus.root,
+            views.book.active_recipe_focus().root,
             focus.map(crate::recipe_focus::Evaluation::step),
             focus.and_then(|evaluation| evaluation.unknown),
         ),
@@ -2557,7 +2687,6 @@ fn sync_panel(
         && previous.0.book_filter == signature.book_filter
         && previous.0.book_page == signature.book_page
         && previous.0.book_recipe == signature.book_recipe
-        && previous.0.rail_category == signature.rail_category
         && previous.0.social_view.department == signature.social_view.department
         && previous.0.social_view.compact == signature.social_view.compact
         && previous.0.shop_tab == signature.shop_tab
@@ -2579,6 +2708,37 @@ fn sync_panel(
     for panel in &existing {
         commands.entity(panel).despawn();
     }
+    let fallback_fonts = reference::Fonts::default();
+    let fonts = views.notebook_fonts.as_deref().unwrap_or(&fallback_fonts);
+    let notebook_scroll = views.notebook_scrolls.as_deref_mut().map_or(0.0, |scrolls| {
+        if let Some(pane) = views.notebook_panes.iter().next() {
+            scrolls.remember(pane.y);
+        }
+        scrolls.open((rail || drawer).then(|| views.book.notebook.page(&views.book, focus)))
+    });
+    let book_key = crate::local_input::presentation::binding_label(
+        "{book}",
+        views.settings.as_deref().map_or(KeyCode::KeyB, |settings| settings.bindings.book),
+        views.instructions.as_deref(),
+    );
+    let notebook_accent = mode.claimed_machine()
+        .and_then(|entity| machines.get(entity).ok())
+        .map_or(BOOK_ACCENT, |(machine, ..)| machine_accent(machine.kind));
+    let notebook = reference::Notebook {
+        db: &db,
+        knowledge: &knowledge,
+        book: &views.book,
+        fonts,
+        icons: &views.icons,
+        readout: guide,
+        focus,
+        book_key: &book_key,
+        scroll: notebook_scroll,
+        accent: notebook_accent,
+    };
+    if drawer {
+        notebook.drawer(&mut commands, matches!(mode, InteractionMode::ReadingBook(_)));
+    }
 
     // The book covers the machine panel rather than sitting beside it: there is
     // one screen's worth of room, and a chemist reading a recipe is reading,
@@ -2596,6 +2756,7 @@ fn sync_panel(
             entrance,
             &carried,
             &book_orders,
+            focused_order,
         );
         return;
     }
@@ -2624,13 +2785,6 @@ fn sync_panel(
     if machine.kind == MachineKind::SynthesisBench {
         return;
     }
-    // Only the machines that actually run a recipe. The packager, grinder,
-    // analyzer, locker, delivery window and standing board have nothing to
-    // read a formula against.
-    let rail = matches!(
-        machine.kind,
-        MachineKind::ChemMaster5000 | MachineKind::ReactionChamber
-    );
     // The packager docks just above the hotbar at its own height, leaving the
     // machine itself in view above it.
     let docked = machine.kind == MachineKind::Packager;
@@ -2718,6 +2872,11 @@ fn sync_panel(
                         ))
                         .with_children(|panel| {
                             let accent = machine_accent(machine.kind);
+                            let show_guide = guide.at_handoff(machine.kind)
+                                || (views.book.notebook.mentor.restock().is_some()
+                                    && (machine.kind == MachineKind::Packager
+                                        || (!rail && machine.kind == MachineKind::ChemMaster5000)
+                                        || donation_box.as_ref().is_some_and(|box_| box_.department == Department::Medical)));
                             panel
                                 .spawn(Node {
                                     width: percent(100),
@@ -2751,13 +2910,22 @@ fn sync_panel(
                                             },
                                         )));
                                     });
-                                    header.spawn(styled_button(
-                                        "Close  (Esc)",
-                                        PanelAction::Close,
-                                        ButtonTone::Utility,
-                                    ));
+                                    header.spawn(wrap_row()).with_children(|controls| {
+                                        if !show_guide && !rail && matches!(machine.kind, MachineKind::ChemMaster5000 | MachineKind::ReactionChamber) {
+                                            controls.spawn(styled_button("Bench Reference", PanelAction::OpenNotebook, ButtonTone::Utility));
+                                        }
+                                        if show_guide {
+                                            controls.spawn(styled_button("Guide", PanelAction::OpenNotebookGuide, ButtonTone::Utility));
+                                        }
+                                        controls.spawn(styled_button("Close  (Esc)", PanelAction::Close, ButtonTone::Utility));
+                                    });
                                 });
                             panel.spawn(accent_rule(accent));
+                            if show_guide {
+                                if let Some(instruction) = &guide.instruction {
+                                    reference::next_action(panel, fonts, instruction);
+                                }
+                            }
                             panel
                                 .spawn((
                                     Node {
@@ -2974,24 +3142,7 @@ fn sync_panel(
                         });
 
                     if rail {
-                        let book_key = crate::local_input::presentation::binding_label(
-                            "{book}",
-                            views
-                                .settings
-                                .as_deref()
-                                .map_or(KeyCode::KeyB, |settings| settings.bindings.book),
-                            views.instructions.as_deref(),
-                        );
-                        reference::rail(
-                            screen,
-                            &db,
-                            &knowledge,
-                            &views.book,
-                            &views.icons,
-                            &book_key,
-                            &book_orders,
-                            views.focus.as_deref().and_then(|focus| focus.0.as_ref()),
-                        );
+                        notebook.panel(screen, false, false);
                     }
                 });
         });
@@ -3781,6 +3932,7 @@ fn handle_panel_clicks(
     mut packaging: ResMut<packager::PackagingDraft>,
     mut amount_draft: ResMut<packager::AmountDraft>,
     activation: crate::menu::ControlActivation,
+    accepted: Query<&crate::order_intake::AcceptedOrder>,
 ) {
     let (mut social_view, mut shop_view) = directories;
     let Some((player, mut mode)) = modes.iter_mut().next() else {
@@ -3834,30 +3986,142 @@ fn handle_panel_clicks(
                 continue;
             }
             PanelAction::FocusOrder(order) => {
-                // Focusing opens the whole manual, where what glows is sorted
-                // first; it is rarely all under one heading.
-                if book.focused_order == Some(*order) {
-                    book.focused_order = None;
-                } else {
+                if let Ok(accepted) = accepted.get(*order) {
                     book.focused_order = Some(*order);
-                    book.category = BookSection::All;
-                    book.rail_category = None;
-                    book.page = 0;
-                    book.open_recipe = None;
+                    book.notebook.tab = reference::Tab::Orders;
+                    book.notebook.order = Some(reference::guide::OrderKey {
+                        entity: *order, sequence: accepted.sequence,
+                    });
+                    book.notebook.alternatives = false;
+                    book.notebook.drawer = Some(*mode);
                 }
                 continue;
             }
             PanelAction::FocusRecipe(reaction) => {
+                book.notebook.mentor.dismiss();
                 book.recipe_focus.focus(*reaction);
+                book.notebook.goal = None;
+                book.notebook.tab = reference::Tab::Guide;
+                book.notebook.details = false;
+                if matches!(*mode, InteractionMode::ReadingBook(_)) {
+                    book.notebook.drawer = Some(*mode);
+                }
                 continue;
             }
             PanelAction::ClearRecipeFocus => {
+                book.notebook.mentor.dismiss();
                 book.recipe_focus = default();
+                book.notebook.goal = None;
                 continue;
             }
             PanelAction::PinFocusStep(reaction) => {
                 book.recipe_focus.pin(*reaction);
                 continue;
+            }
+            PanelAction::ResumeFocusStep => {
+                book.recipe_focus.pinned = None;
+                continue;
+            }
+            PanelAction::OpenNotebook | PanelAction::OpenNotebookGuide => {
+                if matches!(action, PanelAction::OpenNotebookGuide) {
+                    book.notebook.tab = reference::Tab::Guide;
+                }
+                if mode.is_roaming() {
+                    *mode = mode.toggled_book();
+                }
+                book.notebook.drawer = Some(*mode);
+                continue;
+            }
+            PanelAction::StartMentor | PanelAction::DismissMentor => {
+                if matches!(action, PanelAction::StartMentor) {
+                    if !book.notebook.mentor.start() {
+                        continue;
+                    }
+                    book.notebook.reminder_collapsed = false;
+                    book.notebook.details = false;
+                } else {
+                    book.notebook.mentor.dismiss();
+                }
+                book.dismiss_reference(*mode);
+                if matches!(*mode, InteractionMode::ReadingBook(_)) {
+                    *mode = mode.toggled_book();
+                }
+                continue;
+            }
+            PanelAction::CloseNotebook => {
+                book.dismiss_reference(*mode);
+                continue;
+            }
+            PanelAction::NotebookTab(tab) => {
+                book.notebook.tab = *tab;
+                book.notebook.searching = false;
+                book.rail_categories_open = false;
+                continue;
+            }
+            PanelAction::NotebookDetails => {
+                book.notebook.details = !book.notebook.details;
+                continue;
+            }
+            PanelAction::NotebookOrders => {
+                book.notebook.tab = reference::Tab::Orders;
+                book.notebook.order = None;
+                book.focused_order = None;
+                continue;
+            }
+            PanelAction::NotebookOrder(order) => {
+                book.notebook.order = Some(*order);
+                book.notebook.alternatives = false;
+                book.focused_order = Some(order.entity);
+                continue;
+            }
+            PanelAction::NotebookAlternatives => {
+                book.notebook.alternatives = !book.notebook.alternatives;
+                continue;
+            }
+            PanelAction::GuideOrder(goal) => {
+                if accepted.get(goal.key.entity).is_ok_and(|accepted| accepted.sequence == goal.key.sequence) {
+                    book.notebook.mentor.dismiss();
+                    book.recipe_focus = default();
+                    if let Some(recipe) = goal.method.reaction() {
+                        book.recipe_focus.focus(recipe);
+                    }
+                    book.focused_order = Some(goal.key.entity);
+                    book.notebook.goal = Some(*goal);
+                    book.notebook.tab = reference::Tab::Guide;
+                    book.notebook.details = false;
+                }
+                continue;
+            }
+            PanelAction::ContinueNotebookRecipe => {
+                book.notebook.goal = None;
+                book.focused_order = None;
+                book.recipe_focus.pinned = None;
+                continue;
+            }
+            PanelAction::ToggleNotebookReminder => {
+                book.notebook.reminder_collapsed = !book.notebook.reminder_collapsed;
+                continue;
+            }
+            PanelAction::SearchNotebook => {
+                book.notebook.searching = true;
+                book.rail_categories_open = false;
+                continue;
+            }
+            PanelAction::ClearNotebookSearch => {
+                book.notebook.search.clear();
+                book.notebook.searching = false;
+                continue;
+            }
+            PanelAction::NotebookStudy(reaction) => {
+                book.notebook.drawer = None;
+                book.notebook.searching = false;
+                book.tab = BookTab::Recipes;
+                book.open_recipe = Some(*reaction);
+                book.tree_open.clear();
+                if !matches!(*mode, InteractionMode::ReadingBook(_)) {
+                    *mode = mode.toggled_book();
+                }
+                return;
             }
             PanelAction::ShowBookTab(tab) => {
                 book.tab = *tab;
@@ -3889,6 +4153,7 @@ fn handle_panel_clicks(
             PanelAction::OpenRecipe(reaction) => {
                 book.open_recipe = Some(*reaction);
                 book.tree_open.clear();
+                book.notebook.ignore_book_recipe = false;
                 continue;
             }
             PanelAction::CloseRecipe => {
@@ -3910,10 +4175,14 @@ fn handle_panel_clicks(
             PanelAction::ShowRailRecipe(reaction) => {
                 book.rail_recipe = Some(*reaction);
                 book.rail_categories_open = false;
+                book.notebook.details = false;
+                book.notebook.searching = false;
                 continue;
             }
             PanelAction::CloseRailRecipe => {
                 book.rail_recipe = None;
+                book.notebook.ignore_book_recipe = true;
+                book.notebook.details = false;
                 continue;
             }
             PanelAction::ShowRailCategory(category) => {
@@ -3927,6 +4196,8 @@ fn handle_panel_clicks(
             }
             PanelAction::OpenBook | PanelAction::CloseBook => {
                 book.rail_categories_open = false;
+                book.notebook.drawer = None;
+                book.notebook.searching = false;
                 *mode = mode.toggled_book();
                 return;
             }
@@ -4209,6 +4480,23 @@ fn handle_panel_clicks(
             | PanelAction::FocusRecipe(_)
             | PanelAction::ClearRecipeFocus
             | PanelAction::PinFocusStep(_)
+            | PanelAction::ResumeFocusStep
+            | PanelAction::OpenNotebook
+            | PanelAction::OpenNotebookGuide
+            | PanelAction::StartMentor
+            | PanelAction::DismissMentor
+            | PanelAction::CloseNotebook
+            | PanelAction::NotebookTab(_)
+            | PanelAction::NotebookDetails
+            | PanelAction::NotebookOrders
+            | PanelAction::NotebookOrder(_)
+            | PanelAction::NotebookAlternatives
+            | PanelAction::NotebookStudy(_)
+            | PanelAction::GuideOrder(_)
+            | PanelAction::ContinueNotebookRecipe
+            | PanelAction::ToggleNotebookReminder
+            | PanelAction::SearchNotebook
+            | PanelAction::ClearNotebookSearch
             | PanelAction::ShowBookTab(_)
             | PanelAction::CarrySlotClicked(_, _)
             | PanelAction::ShowBookFilter(_)

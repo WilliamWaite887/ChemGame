@@ -395,6 +395,7 @@ fn afflict_victim(
             patience: deadline,
             waited: 0.0,
             remedy: None,
+            preferred_form: None,
         },
         CrisisOrder,
         // Carried on the casualty rather than held in a "current crisis"

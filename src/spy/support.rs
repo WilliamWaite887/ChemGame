@@ -242,6 +242,7 @@ pub(super) fn request_support(
                 patience: def.patience_seconds,
                 waited: 0.0,
                 remedy: None,
+                preferred_form: None,
             },
             context,
         ),

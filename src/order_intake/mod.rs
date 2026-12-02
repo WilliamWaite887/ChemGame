@@ -625,11 +625,14 @@ pub(crate) fn withdraw_unheard(commands: &mut Commands, visitor: Entity) {
 }
 
 pub fn requirements(order: &Order, db: &crate::chem_data::ChemDb) -> String {
+    let form = order
+        .preferred_form
+        .map_or_else(String::new, |form| format!(", {}", crate::orders::form_ask(form)));
     if let Some(remedy) = order.remedy {
         if remedy == crate::orders::Remedy::Analysis {
             return remedy.need();
         }
-        return format!("{} {}", order.amount, remedy.need());
+        return format!("{} {}{form}", order.amount, remedy.need());
     }
     let want = if order.specific {
         db.reagents.get(order.reagent).name.clone()
@@ -644,7 +647,7 @@ pub fn requirements(order: &Order, db: &crate::chem_data::ChemDb) -> String {
     } else {
         String::new()
     };
-    format!("{} {}{}", order.amount, want, quality)
+    format!("{} {}{}{form}", order.amount, want, quality)
 }
 
 #[derive(SystemParam)]

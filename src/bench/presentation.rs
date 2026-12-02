@@ -1044,6 +1044,18 @@ fn focus_camera(world: &mut World) {
         for (entity, _) in &docks {
             position_ui(world, *entity, dock, false);
         }
+        // Leave space for the glassware and connectors above the controls.
+        // Compact views scroll the lower readouts inside their instrument card.
+        let card_height = (dock.min.y - bar.max.y - 76.0).max(120.0);
+        for (entity, socket, _) in &cards {
+            sizes[socket.index()].y = sizes[socket.index()].y.min(card_height);
+            if let Some(mut node) = world.get_mut::<Node>(*entity) {
+                let maximum = px(card_height);
+                if node.max_height != maximum {
+                    node.max_height = maximum;
+                }
+            }
+        }
         let fitted = super::layout::fit(viewport, fov, sizes, kinds, bar, dock, &obstacles)
             // Oversized modal overlays may occupy the whole screen. Retain a
             // usable underlying bench layout while that higher layer is open.

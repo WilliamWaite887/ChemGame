@@ -574,6 +574,8 @@ fn project_department_status(
         state.active_incidents = ledger.active_in_domain(domain).count();
 
         let (condition, reason) = state.condition();
+        // The worst of the department's treatment shelves and its reserve.
+        let shelves = aid.and_then(|aid| aid.stock.iter().map(|reading| reading.level).min());
         let next = PublicDepartmentStatus {
             department: row.0,
             condition,
@@ -581,23 +583,23 @@ fn project_department_status(
             workers_present: state.workers_available,
             workers_total: state.workers_total,
             supply: if row.0 == crate::orders::Department::Medical {
-                aid.and_then(|aid| aid.stock.iter().map(|reading| reading.level).min())
-                    .unwrap_or(super::StockLevel::Out)
+                shelves.unwrap_or(super::StockLevel::Out)
             } else {
                 supplies
                     .as_deref()
                     .map_or(super::StockLevel::Stocked, |supplies| {
                         supplies.reading(row.0)
                     })
+                    .min(shelves.unwrap_or(super::StockLevel::Stocked))
             },
             supply_percent: supplies
                 .as_deref()
                 .filter(|_| row.0 != crate::orders::Department::Medical)
                 .map(|s| (s.level(row.0) * 100.0).round() as u8),
             takes_stock: row.0 == crate::orders::Department::Medical
-                || supplies.as_deref().is_some_and(|supplies| {
-                    !super::supply::stock_classes(row.0).is_empty() && supplies.online(row.0)
-                }),
+                || supplies
+                    .as_deref()
+                    .is_some_and(|supplies| supplies.takes_stock(row.0)),
         };
         // Change detection drives replication, so only write on a real change.
         if *status != next {

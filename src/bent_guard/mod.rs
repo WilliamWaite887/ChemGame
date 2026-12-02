@@ -232,6 +232,7 @@ fn generate_bent_guard_visit(
                 patience,
                 waited: 0.0,
                 remedy: None,
+                preferred_form: None,
             },
             context,
         ),

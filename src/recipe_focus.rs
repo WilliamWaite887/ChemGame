@@ -2,17 +2,14 @@
 //! recorded prerequisites it needs, and how far the chemist's own batches
 //! have got.
 //!
-//! "Own" is the game's existing honesty rule, not a tracker of its own: a
-//! container counts when this chemist loaded it (`LoadedBy`, which follows the
-//! vessel wherever it is carried and is forgotten when it empties) or when it
-//! sits in the instrument they have open. Nothing here is replicated or saved;
-//! each client focuses for itself.
+//! A reading comes from the chemist's inventory, glassware they filled, or
+//! the instrument they have open. Focus belongs to the local session.
 use crate::{
     chem_data::ChemDb,
     containers::{Container, InSlot, InSlotB, InSlotC, LoadedBy},
     interaction::InteractionMode,
     knowledge::Knowledge,
-    machines::{AgitationRun, Buffer, MachineKind},
+    machines::{AgitationRun, Buffer, Machine, MachineKind},
     player::LocalPlayer,
 };
 use bevy::prelude::*;
@@ -20,6 +17,59 @@ use chem_sim::{
     Blocker, Reaction, ReactionActivation, ReactionId, ReactionProcess, ReagentId, Solution, Units,
 };
 use std::collections::HashSet;
+
+/// A recipe scaled to whole-unit pours without rounding each input separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Batch {
+    pub output: Units,
+    units_per_part: i64,
+    part: i64,
+}
+
+pub(crate) fn common_amount(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        a.abs()
+    } else {
+        common_amount(b, a % b)
+    }
+}
+
+pub(crate) fn part_size(inputs: &[(ReagentId, Units)]) -> Units {
+    let raw = inputs.iter().fold(0, |gcd, (_, amount)| {
+        common_amount(gcd, i64::from(amount.raw()))
+    });
+    Units::from_raw(raw.max(1) as i32)
+}
+
+impl Batch {
+    pub(crate) fn for_product(
+        reaction: &Reaction,
+        product: ReagentId,
+        target: Units,
+    ) -> Option<Self> {
+        let &(_, made) = reaction
+            .products
+            .iter()
+            .find(|(id, amount)| *id == product && amount.is_positive())?;
+        let part = i64::from(part_size(&reaction.reactants).raw());
+        let made_per_whole_part = i64::from(Units::SCALE) * i64::from(made.raw());
+        let units_per_part = ((i64::from(target.raw()) * part + made_per_whole_part - 1)
+            / made_per_whole_part)
+            .max(1);
+        let output = i32::try_from(units_per_part.checked_mul(made_per_whole_part)? / part).ok()?;
+        Some(Self {
+            output: Units::from_raw(output),
+            units_per_part,
+            part,
+        })
+    }
+
+    pub(crate) fn input(self, authored: Units) -> Option<Units> {
+        let numerator = i64::from(authored.raw()).checked_mul(self.units_per_part)?;
+        let raw = numerator.checked_mul(i64::from(Units::SCALE))? / self.part;
+        Some(Units::from_raw(i32::try_from(raw).ok()?))
+    }
+}
 
 pub struct RecipeFocusPlugin;
 impl Plugin for RecipeFocusPlugin {
@@ -78,6 +128,7 @@ pub struct FocusEvaluation(pub Option<Evaluation>);
 pub struct Observed<'a> {
     pub solution: &'a Solution,
     pub activation: Option<&'a ReactionActivation>,
+    pub(crate) machine: Option<(Entity, MachineKind)>,
     /// In the instrument the chemist has open, so preferred for readings.
     pub open: bool,
     /// Catalysts it reacts over without containing them: the catalyst bed of
@@ -111,6 +162,10 @@ pub struct Input {
     pub source: Source,
     /// The most of it in any one observed vessel.
     pub have: Units,
+    /// Available in glassware or a working catalyst bed, ready for the batch.
+    pub(crate) gathered: Units,
+    /// Amount this batch needs. Catalysts keep their authored threshold.
+    pub(crate) need: Option<Units>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -143,6 +198,9 @@ pub struct Evaluation {
     /// An unrecorded recipe the current step is waiting on.
     pub unknown: Option<ReactionId>,
     pub workstation: Option<MachineKind>,
+    pub(crate) blocked_at: Option<(Entity, MachineKind)>,
+    pub(crate) product: Option<ReagentId>,
+    pub(crate) target: Option<Units>,
 }
 
 impl Evaluation {
@@ -171,6 +229,18 @@ fn have(observed: &[Observed], reagent: ReagentId) -> Units {
         .map(|o| o.solution.volume_of(reagent))
         .max()
         .unwrap_or(Units::ZERO)
+}
+
+fn gathered(vessels: &[Observed], reagent: ReagentId, catalyst: bool) -> Units {
+    let held = have(vessels, reagent);
+    if !catalyst {
+        return held;
+    }
+    vessels
+        .iter()
+        .flat_map(|vessel| vessel.nearby)
+        .filter(|(id, _, _)| *id == reagent)
+        .fold(held, |amount, (_, in_bed, _)| amount.max(*in_bed))
 }
 
 fn ingredients(reaction: &Reaction) -> impl Iterator<Item = (ReagentId, Units, bool)> + '_ {
@@ -211,21 +281,32 @@ fn path_to(
     })
 }
 
+#[cfg(test)]
 pub fn evaluate(
     db: &ChemDb,
     knowledge: &Knowledge,
     focus: RecipeFocus,
     observed: &[Observed],
 ) -> Option<Evaluation> {
+    evaluate_for(db, knowledge, focus, observed, None)
+}
+
+fn evaluate_for(
+    db: &ChemDb,
+    knowledge: &Knowledge,
+    focus: RecipeFocus,
+    observed: &[Observed],
+    target: Option<(ReagentId, Units)>,
+) -> Option<Evaluation> {
     let root = focus.root.filter(|root| knowledge.is_known(*root))?;
     let vessels: Vec<Observed> = observed.iter().filter(|o| !o.stock).copied().collect();
-    let stocked = |reagent| {
+    let stocked = |reagent, need| {
         observed
             .iter()
-            .any(|o| o.stock && o.solution.volume_of(reagent).is_positive())
+            .any(|o| o.stock && o.solution.volume_of(reagent) >= need)
     };
-    let source = |db: &ChemDb, knowledge: &Knowledge, reagent| {
-        if stocked(reagent) {
+    let source = |db: &ChemDb, knowledge: &Knowledge, reagent, need: Option<Units>| {
+        if stocked(reagent, need.unwrap_or(Units::from_raw(1))) {
             Source::Stock
         } else {
             source(db, knowledge, reagent)
@@ -235,6 +316,24 @@ pub fn evaluate(
         .pinned
         .and_then(|pin| path_to(db, knowledge, root, pin, &mut HashSet::new()));
     let mut path = pinned.clone().unwrap_or_else(|| vec![root]);
+    let required = |current: ReactionId, target: Option<(ReagentId, Units)>, amount, catalyst| {
+        if catalyst {
+            Some(amount)
+        } else {
+            let (product, target) = target?;
+            Batch::for_product(db.reactions.get(current), product, target)?.input(amount)
+        }
+    };
+    let mut target = target;
+    for pair in path.windows(2) {
+        target = ingredients(db.reactions.get(pair[0])).find_map(|(id, amount, catalyst)| {
+            if self::source(db, knowledge, id) == Source::Make(pair[1]) {
+                required(pair[0], target, amount, catalyst).map(|need| (id, need))
+            } else {
+                None
+            }
+        });
+    }
     // Follow missing recorded prerequisites unless the chemist pinned a step,
     // or the step in hand is already under way: a running batch consumes its
     // reactants, and that must not send the chemist back to make more.
@@ -242,51 +341,76 @@ pub fn evaluate(
         let mut visited: HashSet<_> = path.iter().copied().collect();
         loop {
             let current = db.reactions.get(*path.last().unwrap());
-            if matches!(
-                status(db, current, &vessels),
-                Status::Reacting | Status::Formed(_) | Status::Paused { .. }
-            ) {
+            let (status, _) = status_for(db, current, &vessels, target.map(|(product, _)| product));
+            if matches!(status, Status::Reacting | Status::Paused { .. })
+                || matches!(status, Status::Blocked(blocker) if is_operating_blocker(blocker))
+                || match target {
+                    Some((product, need)) => have(&vessels, product) >= need,
+                    None => matches!(status, Status::Formed(_)),
+                }
+            {
                 break;
             }
-            let next = ingredients(current).find_map(|(reagent, ..)| {
-                match source(db, knowledge, reagent) {
+            let next = ingredients(current).find_map(|(reagent, amount, catalyst)| {
+                let need = required(current.id, target, amount, catalyst);
+                match source(db, knowledge, reagent, need) {
                     Source::Make(next)
-                        if have(observed, reagent) == Units::ZERO && !visited.contains(&next) =>
+                        if need.map_or_else(
+                            || gathered(&vessels, reagent, catalyst) == Units::ZERO,
+                            |need| gathered(&vessels, reagent, catalyst) < need,
+                        ) && !visited.contains(&next) =>
                     {
-                        Some(next)
+                        Some((next, need.map(|need| (reagent, need))))
                     }
                     _ => None,
                 }
             });
-            let Some(next) = next else { break };
+            let Some((next, next_target)) = next else {
+                break;
+            };
             visited.insert(next);
             path.push(next);
+            target = next_target;
         }
     }
     let step = db.reactions.get(*path.last().unwrap());
     let inputs: Vec<Input> = ingredients(step)
-        .map(|(reagent, ratio, catalyst)| Input {
-            reagent,
-            ratio,
-            catalyst,
-            source: source(db, knowledge, reagent),
-            have: have(observed, reagent),
+        .map(|(reagent, ratio, catalyst)| {
+            let need = required(step.id, target, ratio, catalyst);
+            let gathered = gathered(&vessels, reagent, catalyst);
+            Input {
+                reagent,
+                ratio,
+                catalyst,
+                source: source(db, knowledge, reagent, need),
+                have: have(observed, reagent).max(gathered),
+                gathered,
+                need,
+            }
         })
         .collect();
     let unknown = inputs.iter().find_map(|input| match input.source {
-        Source::Unknown(reaction) if input.have == Units::ZERO => Some(reaction),
+        Source::Unknown(reaction) if input.gathered < input.need.unwrap_or(Units::from_raw(1)) => {
+            Some(reaction)
+        }
         _ => None,
     });
-    let status = status(db, step, &vessels);
+    let product = target
+        .map(|(product, _)| product)
+        .or_else(|| step.product_ids().next());
+    let (status, blocked_at) = status_for(db, step, &vessels, product);
     let workstation = workstation(step, &status, &inputs);
     Some(Evaluation {
         root,
-        yields: yields(step, &working(step, &vessels)),
+        yields: yields(step, &working(&vessels, product), product),
         path,
         inputs,
         status,
         unknown,
         workstation,
+        blocked_at,
+        product,
+        target: target.map(|(_, target)| target),
     })
 }
 
@@ -342,32 +466,73 @@ fn prepared_pair<'a, 'b>(
     })
 }
 
-/// Vessels still in work for `reaction`. One already holding its product is
-/// a finished batch: it reports `Formed`, and its leftovers are not read as
-/// the start of another. Bottling one and setting up the next must not
-/// leave the guide stuck on the bottle.
-fn working<'a>(reaction: &Reaction, observed: &[Observed<'a>]) -> Vec<Observed<'a>> {
+/// Vessels being prepared for a fresh batch. A bottle with leftovers must
+/// not compete with the working vessel or count toward a new yield estimate.
+fn working<'a>(observed: &[Observed<'a>], product: Option<ReagentId>) -> Vec<Observed<'a>> {
     observed
         .iter()
         .copied()
-        .filter(|o| {
-            reaction
-                .products
-                .first()
-                .is_none_or(|(product, _)| !o.solution.volume_of(*product).is_positive())
-        })
+        .filter(|o| product.is_none_or(|id| !o.solution.volume_of(id).is_positive()))
         .collect()
 }
 
-pub fn status(db: &ChemDb, reaction: &Reaction, observed: &[Observed]) -> Status {
-    if observed.iter().any(|o| reacting(db, reaction, o)) {
-        return Status::Reacting;
+pub(crate) fn is_operating_blocker(blocker: Blocker) -> bool {
+    matches!(
+        blocker,
+        Blocker::TooCold(_)
+            | Blocker::TooHot(_)
+            | Blocker::TooAcidic(_)
+            | Blocker::TooBasic(_)
+            | Blocker::Impure(_)
+    )
+}
+
+fn has_input(vessel: &Observed, id: ReagentId, amount: Units, catalyst: bool) -> bool {
+    if catalyst {
+        vessel.solution.contains_at_least(id, amount)
+            || vessel
+                .nearby
+                .iter()
+                .any(|&(near, have, _)| near == id && have >= amount)
+    } else {
+        vessel.solution.volume_of(id).is_positive()
     }
-    let formed = reaction
-        .products
-        .first()
-        .map_or(Units::ZERO, |(product, _)| have(observed, *product));
-    let observed = &working(reaction, observed)[..];
+}
+
+fn status_for(
+    db: &ChemDb,
+    reaction: &Reaction,
+    observed: &[Observed],
+    product: Option<ReagentId>,
+) -> (Status, Option<(Entity, MachineKind)>) {
+    let product = product.or_else(|| reaction.product_ids().next());
+    if observed.iter().any(|o| reacting(db, reaction, o)) {
+        return (Status::Reacting, None);
+    }
+    // A partly converted batch can still have every input it needs. Inspect it
+    // before treating the material already made as a finished batch.
+    if let Some((vessel, blocker)) = product
+        .filter(|_| !matches!(reaction.process, ReactionProcess::Staged))
+        .and_then(|product| {
+            observed
+                .iter()
+                .filter(|vessel| {
+                    vessel.solution.volume_of(product).is_positive()
+                        && allowed(reaction, vessel.activation)
+                        && ingredients(reaction)
+                            .all(|(id, amount, catalyst)| has_input(vessel, id, amount, catalyst))
+                })
+                .filter_map(|vessel| {
+                    let blocker = reaction.limit_near(vessel.solution, vessel.nearby).err()?;
+                    is_operating_blocker(blocker).then_some((vessel, blocker))
+                })
+                .max_by_key(|(vessel, _)| (vessel.open, vessel.solution.volume_of(product)))
+        })
+    {
+        return (Status::Blocked(blocker), vessel.machine);
+    }
+    let formed = product.map_or(Units::ZERO, |id| have(observed, id));
+    let observed = &working(observed, product)[..];
     let stage_materials = db
         .reactions
         .stages(reaction.id)
@@ -377,7 +542,7 @@ pub fn status(db: &ChemDb, reaction: &Reaction, observed: &[Observed]) -> Status
         .chain(stage_materials)
         .any(|id| have(observed, id).is_positive());
     if formed.is_positive() && !started {
-        return Status::Formed(formed);
+        return (Status::Formed(formed), None);
     }
     if matches!(reaction.process, ReactionProcess::Staged) {
         // The latest stage whose intermediate is present is where it stalled.
@@ -391,33 +556,29 @@ pub fn status(db: &ChemDb, reaction: &Reaction, observed: &[Observed]) -> Status
                 continue;
             };
             let next = stages.get(index + 1).unwrap_or(stage);
-            return Status::Paused {
-                stage: next
-                    .stage
-                    .as_ref()
-                    .map_or_else(String::new, |s| s.title.clone()),
-                blocker: next.limit_near(vessel.solution, vessel.nearby).err(),
-            };
+            return (
+                Status::Paused {
+                    stage: next
+                        .stage
+                        .as_ref()
+                        .map_or_else(String::new, |s| s.title.clone()),
+                    blocker: next.limit_near(vessel.solution, vessel.nearby).err(),
+                },
+                vessel.machine,
+            );
         }
     }
     if prepared_pair(db, reaction, observed).is_some() {
-        return Status::Prepared;
+        return (Status::Prepared, None);
     }
     let Some(vessel) = best(reaction, observed) else {
-        return Status::Missing(reaction.reactants.iter().map(|(id, _)| *id).collect());
+        return (
+            Status::Missing(reaction.reactants.iter().map(|(id, _)| *id).collect()),
+            None,
+        );
     };
     let missing: Vec<_> = ingredients(reaction)
-        .filter(|&(id, amount, catalyst)| {
-            if catalyst {
-                !vessel.solution.contains_at_least(id, amount)
-                    && !vessel
-                        .nearby
-                        .iter()
-                        .any(|&(near, have, _)| near == id && have >= amount)
-            } else {
-                !vessel.solution.volume_of(id).is_positive()
-            }
-        })
+        .filter(|&(id, amount, catalyst)| !has_input(vessel, id, amount, catalyst))
         .map(|(id, ..)| id)
         .collect();
     // A staged recipe feeds some inputs from vessels of their own, so an
@@ -429,10 +590,13 @@ pub fn status(db: &ChemDb, reaction: &Reaction, observed: &[Observed]) -> Status
                 .any(|o| o.solution.volume_of(*id).is_positive())
         });
     if fed && !missing.is_empty() {
-        return Status::Prepared;
+        return (Status::Prepared, None);
     }
     if !missing.is_empty() {
-        return Status::Missing(missing);
+        return (Status::Missing(missing), None);
+    }
+    if !allowed(reaction, vessel.activation) {
+        return (Status::Combined, None);
     }
     let checked = match reaction.process {
         ReactionProcess::Staged => db
@@ -445,19 +609,18 @@ pub fn status(db: &ChemDb, reaction: &Reaction, observed: &[Observed]) -> Status
         _ => reaction.limit_near(vessel.solution, vessel.nearby),
     };
     match checked {
-        Err(blocker) => Status::Blocked(blocker),
-        Ok(_)
-            if !allowed(reaction, vessel.activation)
-                && !matches!(reaction.process, ReactionProcess::Staged) =>
-        {
-            Status::Combined
-        }
-        Ok(_) => Status::Prepared,
+        Err(blocker) => (Status::Blocked(blocker), vessel.machine),
+        Ok(_) => (Status::Prepared, None),
     }
 }
 
-fn yields(reaction: &Reaction, observed: &[Observed]) -> Option<(Units, ReagentId)> {
-    let &(_, amount) = reaction.products.first()?;
+fn yields(
+    reaction: &Reaction,
+    observed: &[Observed],
+    product: Option<ReagentId>,
+) -> Option<(Units, ReagentId)> {
+    let product = product?;
+    let &(_, amount) = reaction.products.iter().find(|(id, _)| *id == product)?;
     let limited = |solution: &Solution| {
         reaction
             .limit(solution)
@@ -501,33 +664,20 @@ pub fn workstation(reaction: &Reaction, status: &Status, inputs: &[Input]) -> Op
                 None
             }
         }
-        Status::Blocked(Blocker::TooCold(_) | Blocker::TooHot(_)) => {
-            Some(MachineKind::ReactionChamber)
+        Status::Blocked(Blocker::Impure(_)) => Some(MachineKind::Analyzer),
+        Status::Blocked(_) if !reaction.catalysts.is_empty() || !reaction.process.is_ambient() => {
+            Some(MachineKind::SynthesisBench)
         }
-        Status::Blocked(Blocker::TooAcidic(_) | Blocker::TooBasic(_)) => {
-            Some(MachineKind::ChemMaster5000)
+        Status::Blocked(blocker) if is_operating_blocker(*blocker) => {
+            Some(MachineKind::ReactionChamber)
         }
         Status::Paused { .. } => Some(MachineKind::SynthesisBench),
         Status::Combined | Status::Prepared
-            if !matches!(reaction.process, ReactionProcess::Ambient) =>
+            if !matches!(reaction.process, ReactionProcess::Ambient) || !reaction.catalysts.is_empty() =>
         {
             Some(MachineKind::SynthesisBench)
         }
         _ => None,
-    }
-}
-
-/// Short wording for a blocker, naming what the reaction needs.
-pub fn blocker_text(db: &ChemDb, blocker: Blocker) -> String {
-    match blocker {
-        Blocker::TooCold(min) => format!("Too cold - needs {:.0}K or more", min.0),
-        Blocker::TooHot(max) => format!("Too hot - needs {:.0}K or less", max.0),
-        Blocker::TooAcidic(min) => format!("Too acidic - needs pH {min:.1} or above"),
-        Blocker::TooBasic(max) => format!("Too basic - needs pH {max:.1} or below"),
-        Blocker::Impure(min) => format!("Inputs too impure - needs {:.0}%", min * 100.0),
-        Blocker::Catalyst(id) => format!("Needs {} as a catalyst", db.reagents.get(id).name),
-        Blocker::Missing(id) => format!("Needs {}", db.reagents.get(id).name),
-        Blocker::NoReactants => "Nothing to react".into(),
     }
 }
 
@@ -538,6 +688,7 @@ pub(crate) fn evaluate_local(
     knowledge: Option<Res<Knowledge>>,
     book: Option<Res<crate::ui::BookView>>,
     players: Query<(Entity, &InteractionMode), With<LocalPlayer>>,
+    machines: Query<&Machine>,
     containers: Query<(
         Entity,
         &Container,
@@ -547,6 +698,7 @@ pub(crate) fn evaluate_local(
         Option<&InSlotC>,
         Option<&crate::bench::InBench>,
         Option<&crate::bench::BenchAgitation>,
+        Option<&crate::containers::InventorySlot>,
     )>,
     buffers: Query<(Entity, &Buffer)>,
     runs: Query<&AgitationRun>,
@@ -555,7 +707,7 @@ pub(crate) fn evaluate_local(
     let (Some(knowledge), Some(book)) = (knowledge, book) else {
         return;
     };
-    let focus = book.recipe_focus;
+    let focus = book.active_recipe_focus();
     if focus.root.is_none() {
         if out.0.is_some() {
             out.0 = None;
@@ -565,7 +717,7 @@ pub(crate) fn evaluate_local(
     let local = players.iter().next();
     let open = local.and_then(|(_, mode)| mode.claimed_machine());
     let player = local.map(|(entity, _)| entity);
-    let in_open = |slots: [Option<Entity>; 4]| open.is_some_and(|m| slots.contains(&Some(m)));
+    let machine_at = |entity| Some((entity, machines.get(entity).ok()?.kind));
     let activations: Vec<_> = runs
         .iter()
         .map(|run| (run.destination, &run.activation))
@@ -579,7 +731,7 @@ pub(crate) fn evaluate_local(
     // Each bench's catalyst bed, for the vessels that pour over it.
     let beds: Vec<(Entity, Vec<_>)> = containers
         .iter()
-        .filter_map(|(_, container, _, _, _, _, bench, _)| {
+        .filter_map(|(_, container, _, _, _, _, bench, _, _)| {
             let bed = &container.solution;
             bench
                 .filter(|slot| slot.socket == crate::bench::BenchSocket::Catalyst)
@@ -604,22 +756,29 @@ pub(crate) fn evaluate_local(
     };
     let mut observed: Vec<Observed> = containers
         .iter()
-        .filter_map(|(entity, container, loaded, a, b, c, bench, bench_run)| {
-            let open = in_open([
-                a.map(|s| s.0),
-                b.map(|s| s.0),
-                c.map(|s| s.0),
-                bench.map(|s| s.bench),
-            ]);
-            let stock = container.kind == crate::containers::ContainerKind::StockTank;
-            (stock || open || crate::inspection::loaded_by(loaded, player)).then(|| Observed {
-                solution: &container.solution,
-                activation: bench_run.map(|r| &r.0).or_else(|| activation_of(entity)),
-                open,
-                nearby: bed_of(bench),
-                stock,
-            })
-        })
+        .filter_map(
+            |(entity, container, loaded, a, b, c, bench, bench_run, inventory)| {
+                let mounted = a
+                    .map(|slot| slot.0)
+                    .or_else(|| b.map(|slot| slot.0))
+                    .or_else(|| c.map(|slot| slot.0))
+                    .or_else(|| bench.map(|slot| slot.bench));
+                let open = mounted.is_some() && mounted == open;
+                let stock = container.kind == crate::containers::ContainerKind::StockTank;
+                let personal = inventory.map_or_else(
+                    || crate::inspection::loaded_by(loaded, player),
+                    |slot| player == Some(slot.owner),
+                );
+                (stock || open || personal).then(|| Observed {
+                    solution: &container.solution,
+                    activation: bench_run.map(|r| &r.0).or_else(|| activation_of(entity)),
+                    machine: mounted.and_then(machine_at),
+                    open,
+                    nearby: bed_of(bench),
+                    stock,
+                })
+            },
+        )
         .collect();
     observed.extend(
         buffers
@@ -628,12 +787,13 @@ pub(crate) fn evaluate_local(
             .map(|(entity, buffer)| Observed {
                 solution: &buffer.0,
                 activation: activation_of(entity),
+                machine: machine_at(entity),
                 open: true,
                 nearby: &[],
                 stock: false,
             }),
     );
-    let next = evaluate(&db, &knowledge, focus, &observed);
+    let next = evaluate_for(&db, &knowledge, focus, &observed, book.focus_batch(&db));
     if out.0 != next {
         out.0 = next;
     }
@@ -667,6 +827,7 @@ mod tests {
             .map(|solution| Observed {
                 solution,
                 activation: None,
+                machine: None,
                 open: false,
                 nearby: &[],
                 stock: false,
@@ -715,6 +876,7 @@ mod tests {
         let over_bed = [Observed {
             solution: &batch[0],
             activation: None,
+            machine: None,
             open: true,
             nearby: &bed,
             stock: false,
@@ -728,6 +890,30 @@ mod tests {
             "{:?}",
             evaluation.status
         );
+    }
+
+    #[test]
+    fn a_target_batch_follows_a_prerequisite_until_enough_is_prepared() {
+        let (db, mut knowledge) = data();
+        let bicaridine = reaction(&db, "bicaridine");
+        let inaprovaline = reaction(&db, "inaprovaline");
+        knowledge.learn(bicaridine);
+        let target = Some((db.reagent("bicaridine"), Units::whole(30)));
+        let partial = [vessel(&db, &[("inaprovaline", 5)])];
+        let prep = evaluate_for(
+            &db,
+            &knowledge,
+            focused(bicaridine),
+            &seen(&partial),
+            target,
+        )
+        .unwrap();
+        assert_eq!(prep.step(), inaprovaline);
+        assert!(prep.target.unwrap() > Units::whole(5));
+        let enough = [vessel(&db, &[("inaprovaline", 30)])];
+        let ready =
+            evaluate_for(&db, &knowledge, focused(bicaridine), &seen(&enough), target).unwrap();
+        assert_eq!(ready.step(), bicaridine);
     }
 
     #[test]
@@ -752,6 +938,7 @@ mod tests {
         let stock = Observed {
             solution: &tank,
             activation: None,
+            machine: None,
             open: false,
             nearby: &[],
             stock: true,
@@ -816,6 +1003,7 @@ mod tests {
         let running = [Observed {
             solution: &together[0],
             activation: Some(&activation),
+            machine: None,
             open: true,
             nearby: &[],
             stock: false,
@@ -840,6 +1028,7 @@ mod tests {
         let running = [Observed {
             solution: &late,
             activation: Some(&activation),
+            machine: None,
             open: false,
             nearby: &[],
             stock: false,

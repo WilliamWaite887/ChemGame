@@ -40,10 +40,14 @@
     // copied separately to the install root by the packer.
     public: [
         (root: "sounds", extensions: ["ogg"]),
+        (root: "ui/fonts", extensions: ["ttf", "txt"]),
     ],
 
-    // Cult audio and the approved Fulpstation imports stay public; every clip must be present.
+    // Credited audio and notebook fonts ship as original files.
     required_public_files: [
+        "ui/fonts/AtkinsonHyperlegible-Regular.ttf",
+        "ui/fonts/AtkinsonHyperlegible-Bold.ttf",
+        "ui/fonts/OFL.txt",
         "sounds/cult/notice.ogg",
         "sounds/cult/attack_windup.ogg",
         "sounds/cult/ward_break.ogg",

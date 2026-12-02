@@ -877,10 +877,11 @@ impl NpcRequisitionKind {
             | NpcRequisitionKind::LindqvistWrench
             | NpcRequisitionKind::BexBaton
             | NpcRequisitionKind::BexStaff
-            | NpcRequisitionKind::LindqvistAxe
-            | NpcRequisitionKind::SatoCarton(..) => vec![None],
-            // Fitted on purchase; nothing is posted.
-            NpcRequisitionKind::LindqvistBench(_) | NpcRequisitionKind::LindqvistTank => Vec::new(),
+            | NpcRequisitionKind::LindqvistAxe => vec![None],
+            // Fitted or shelved on purchase; nothing is posted.
+            NpcRequisitionKind::LindqvistBench(_)
+            | NpcRequisitionKind::LindqvistTank
+            | NpcRequisitionKind::SatoCarton(..) => Vec::new(),
         }
     }
 
@@ -989,16 +990,11 @@ pub fn apply_npc_requisition(
             restock::queue_glassware_purchase(pending, pack.beakers, pack.large);
             true
         }
-        NpcRequisitionKind::LindqvistBench(_) | NpcRequisitionKind::LindqvistTank => true,
-        NpcRequisitionKind::SatoCarton(form, count) => {
-            // `price` above already refused an unsold form or a bad count.
-            let carton = machines::packaging::spawn_carton(
-                commands,
-                machines::packaging::Carton { form, count },
-            );
-            post(commands, mail, carton, None);
-            true
-        }
+        // The caller fits or shelves these once the purchase stands. A
+        // carton's form and count were already checked by `price` above.
+        NpcRequisitionKind::LindqvistBench(_)
+        | NpcRequisitionKind::LindqvistTank
+        | NpcRequisitionKind::SatoCarton(..) => true,
         NpcRequisitionKind::LindqvistOverclock => {
             if let Some(mut existing) = overclocks.iter_mut().next() {
                 existing.charges += machines::OVERCLOCK_CHARGES;
@@ -1189,9 +1185,10 @@ fn handle_npc_requisition(
     mut botany: Option<ResMut<crate::utility_ai::BotanyWorkState>>,
     mut radio: ResMut<RadioLog>,
     mut knowledge: Option<ResMut<Knowledge>>,
-    (racks, tanks): (
+    (racks, tanks, mut stocks): (
         Query<(Entity, &Transform, &Machine)>,
         Query<&machines::tanks::StockTank>,
+        Query<(&Machine, &mut machines::ContainerStock)>,
     ),
 ) {
     // Only `StationData` is unconditionally required — `catalog` is Ivy-only
@@ -1228,6 +1225,14 @@ fn handle_npc_requisition(
         {
             continue;
         }
+        // Empties go straight onto the packager's shelves, so there must be one.
+        let packager = stocks
+            .iter_mut()
+            .find(|(machine, _)| machine.kind == MachineKind::Packager)
+            .map(|(_, stock)| stock);
+        if matches!(request.kind, NpcRequisitionKind::SatoCarton(..)) && packager.is_none() {
+            continue;
+        }
         let already_present = produce::courier_present(request.kind.owner(), &present_crew);
         let needs = request
             .kind
@@ -1262,6 +1267,11 @@ fn handle_npc_requisition(
         }
         if let (NpcRequisitionKind::LindqvistTank, Some((rack, at, _))) = (request.kind, rack) {
             owned.extend(machines::tanks::hang_tank(&mut commands, rack, at, &owned));
+        }
+        if let (NpcRequisitionKind::SatoCarton(form, count), Some(mut stock)) =
+            (request.kind, packager)
+        {
+            stock.add(form, count);
         }
         radio.push(
             RadioEntry::new(
@@ -3329,11 +3339,25 @@ mod tests {
     }
 
     #[test]
-    fn a_carton_is_posted_at_satos_price_and_an_unsold_form_costs_nothing() {
-        use machines::packaging::{unit_price, Carton, MAX_CARTON};
+    fn a_carton_is_shelved_at_satos_price_and_an_unsold_form_costs_nothing() {
+        use machines::packaging::{unit_price, MAX_CARTON};
         let each = unit_price(ContainerKind::SprayBottle).unwrap();
         let (mut app, board) = with_npc_standing("Miner Sato", 0);
         app.world_mut().resource_mut::<Shift>().credits = 7 * each;
+        // No packager to shelve them on: refused before the wallet is touched.
+        npc_requisition(
+            &mut app,
+            board,
+            NpcRequisitionKind::SatoCarton(ContainerKind::SprayBottle, 7),
+        );
+        assert_eq!(app.world().resource::<Shift>().credits, 7 * each);
+        let packager = app
+            .world_mut()
+            .spawn((
+                Machine::new(MachineKind::Packager),
+                machines::ContainerStock(vec![]),
+            ))
+            .id();
         // An unsold form, an empty carton and an oversized one: all refused.
         for refused in [
             NpcRequisitionKind::SatoCarton(ContainerKind::Beaker, 7),
@@ -3349,19 +3373,9 @@ mod tests {
         );
 
         assert_eq!(app.world().resource::<Shift>().credits, 0);
-        let world = app.world_mut();
-        let posted: Vec<Carton> = world
-            .query_filtered::<&Carton, With<crate::containers::Stored>>()
-            .iter(world)
-            .copied()
-            .collect();
-        assert_eq!(
-            posted,
-            [Carton {
-                form: ContainerKind::SprayBottle,
-                count: 7,
-            }]
-        );
+        let stock = app.world().get::<machines::ContainerStock>(packager).unwrap();
+        assert_eq!(stock.count(ContainerKind::SprayBottle), 7);
+        assert_eq!(stock.count(ContainerKind::Beaker), 0);
     }
 
     #[test]
@@ -3633,6 +3647,7 @@ mod tests {
                 patience: 120.0,
                 waited: 0.0,
                 remedy: None,
+                preferred_form: None,
             })
             .id()
     }

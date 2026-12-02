@@ -59,6 +59,7 @@ pub(super) fn register(app: &mut App) {
         (stage, look_for_figure)
             .chain()
             .in_set(GalleryUpdate)
+            .after(crate::bench::ensure_fixed_vessels)
             .run_if(in_state(AppState::Playing))
             .run_if(resource_exists::<MapReady>)
             .run_if(resource_exists::<AssetTour>)
@@ -153,6 +154,7 @@ fn stage(
         (Entity, &MachineSpotId, &mut Machine, Option<&mut Buffer>),
         Without<LocalPlayer>,
     >,
+    mut bench_vessels: Query<(&InBench, &mut Container)>,
 ) {
     let index = tour.shot.min(tour.saved);
     let Some(&(_, eye, _)) = VIEWS.get(index) else {
@@ -164,7 +166,13 @@ fn stage(
     let Ok((player, mut position, mut mode, mut blood)) = local.single_mut() else {
         return;
     };
-    *active = Some(index);
+    if active.replace(index) == Some(4) {
+        for (slot, mut vessel) in &mut bench_vessels {
+            if slot.socket.is_feed() {
+                vessel.solution.clear();
+            }
+        }
+    }
     for entity in &previous {
         commands.entity(entity).try_despawn();
     }
@@ -203,32 +211,28 @@ fn stage(
                     crate::until_we_leave_the_lab(),
                 ));
             } else {
-                for socket in [
-                    BenchSocket::FeedA,
-                    BenchSocket::FeedB,
-                    BenchSocket::Collection,
-                ] {
-                    let mut glass = Container::new(ContainerKind::Beaker);
-                    match socket {
-                        BenchSocket::FeedA => {
-                            let _ = glass.solution.add(db.reagent("carbon"), Units::whole(20));
-                        }
-                        BenchSocket::FeedB => {
-                            let _ = glass.solution.add(db.reagent("silicon"), Units::whole(20));
-                        }
-                        _ => {}
-                    }
-                    commands.spawn((
-                        Staged,
-                        glass,
-                        InBench {
-                            bench: entity,
-                            socket,
-                        },
-                        Transform::default(),
-                        crate::until_we_leave_the_lab(),
-                    ));
+                for (slot, mut feed) in bench_vessels
+                    .iter_mut()
+                    .filter(|(slot, _)| slot.bench == entity)
+                {
+                    let reagent = match slot.socket {
+                        BenchSocket::FeedA => "carbon",
+                        BenchSocket::FeedB => "silicon",
+                        _ => continue,
+                    };
+                    feed.solution.clear();
+                    let _ = feed.solution.add(db.reagent(reagent), Units::whole(20));
                 }
+                commands.spawn((
+                    Staged,
+                    Container::new(ContainerKind::Beaker),
+                    InBench {
+                        bench: entity,
+                        socket: BenchSocket::Collection,
+                    },
+                    Transform::default(),
+                    crate::until_we_leave_the_lab(),
+                ));
             }
         }
     }

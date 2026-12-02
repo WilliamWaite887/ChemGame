@@ -122,6 +122,9 @@ pub struct AidBatch {
     /// Validated at intake. Proportional dose draws preserve measured purity.
     pub verified: Option<crate::analysis_reports::AnalysisReport>,
     pub contributor_account: Option<crate::net::AccountId>,
+    /// The amount actually shelved, before a medic can draw from it. This
+    /// authority-local receipt is only needed during the live session.
+    pub(crate) single_reagent_shelved: Option<(chem_sim::ReagentId, chem_sim::Units)>,
 }
 
 impl AidBatch {
@@ -191,6 +194,7 @@ impl AidIntakes {
                 consequences_applied: false,
                 verified: None,
                 contributor_account: None,
+                single_reagent_shelved: None,
             },
         );
         self.occupied.entry(domain).or_default().push(id);
@@ -398,7 +402,12 @@ impl AidIntakes {
             // else poured it into their tank or kit when it was paid for.
             let batch = self.batches.get_mut(id).expect("settled batch exists");
             batch.state = match (*domain, batch.contents.is_empty()) {
-                (JobDomain::Medical, false) => AidState::Stored,
+                (JobDomain::Medical, false) => {
+                    if batch.contents.len() == 1 {
+                        batch.single_reagent_shelved = batch.contents.iter().next();
+                    }
+                    AidState::Stored
+                }
                 (JobDomain::Medical, true) => AidState::Disposed,
                 _ => AidState::Used,
             };
@@ -571,6 +580,7 @@ impl AidIntakes {
                     consequences_applied: record.consequences_applied,
                     verified: record.verified.clone(),
                     contributor_account: record.contributor_account,
+                    single_reagent_shelved: None,
                 },
             );
             if !on_shelf {
@@ -591,11 +601,14 @@ pub struct PublicAidStatus {
     pub department: crate::orders::Department,
     pub state: Option<AidState>,
     pub claimed_label: Option<String>,
-    /// How ready the department's shelf is for each injury it treats from
-    /// stock. Empty for departments that keep no treatment shelf.
+    /// How ready the department's shelf is for each class it treats from
+    /// stock: Medical's injuries, Botany's pests and rot. Empty for
+    /// departments that keep no treatment shelf.
     ///
-    /// Counted from **labels**, exactly as staff choose stock — never from
-    /// contents, or the menu would tell a client which bottle is really water.
+    /// Medical's is counted from **labels**, exactly as staff choose stock —
+    /// never from contents, or the menu would tell a client which bottle is
+    /// really water. Botany pours its bottles out, so it counts what did the
+    /// job.
     #[serde(default)]
     pub stock: Vec<StockReading>,
     #[serde(default)]
@@ -726,6 +739,7 @@ struct AidOfferContext<'w, 's> {
     stored: Query<'w, 's, (Entity, &'static crate::containers::Stored)>,
     supplies: Option<Res<'w, super::supply::DepartmentSupplies>>,
     incoming: Option<Res<'w, super::medical_stock::MedicalIncoming>>,
+    botany: Option<Res<'w, super::botany::BotanyWorkState>>,
     physical: Query<
         'w,
         's,
@@ -757,6 +771,7 @@ fn handle_aid_offers(
         stored,
         supplies,
         incoming,
+        botany,
         physical,
     } = context;
     // The despawn below is deferred, so a second offer this frame would still
@@ -845,6 +860,7 @@ fn handle_aid_offers(
             &intakes,
             incoming.as_deref(),
             supplies.as_deref(),
+            botany.as_deref(),
             db.as_deref(),
         ) {
             intakes.feedback(domain, &reason);
@@ -949,6 +965,7 @@ fn stock_refusal(
     intakes: &AidIntakes,
     incoming: Option<&super::medical_stock::MedicalIncoming>,
     supplies: Option<&super::supply::DepartmentSupplies>,
+    botany: Option<&super::botany::BotanyWorkState>,
     db: Option<&crate::chem_data::ChemDb>,
 ) -> Option<String> {
     if department == crate::orders::Department::Medical {
@@ -976,8 +993,45 @@ fn stock_refusal(
     if super::supply::stock_classes(department).is_empty() {
         return Some(format!("{} takes no stock from Chemistry.", department.label()));
     }
-    (supplies?.room_units(department) < 1.0)
-        .then(|| format!("{}'s stock is full.", department.label()))
+    // Refused only when every store something in the box would go into is
+    // full. A box nothing in which does a job is the assessor's to turn down.
+    let db = db?;
+    let mut full = None;
+    for (_, contents) in bottles {
+        for (id, _) in contents.iter() {
+            let Some(class) = super::supply::stock_class_of(department, db.reagents.get(id)) else {
+                continue;
+            };
+            if class_room(department, class, supplies, botany)
+                .is_none_or(|room| room >= chem_sim::Units::whole(1))
+            {
+                return None;
+            }
+            full.get_or_insert(class);
+        }
+    }
+    full.map(|class| {
+        format!(
+            "{}'s {} stock is full.",
+            department.label(),
+            super::supply::class_name(class).to_lowercase()
+        )
+    })
+}
+
+/// Working units a non-Medical stock class has room for: a treatment shelf
+/// counts its own, a reserve its level. `None`: nothing to measure it by.
+fn class_room(
+    department: crate::orders::Department,
+    class: crate::orders::Remedy,
+    supplies: Option<&super::supply::DepartmentSupplies>,
+    botany: Option<&super::botany::BotanyWorkState>,
+) -> Option<chem_sim::Units> {
+    if super::botany::SHELVES.contains(&class) {
+        botany.map(|botany| botany.shelf_room(class))
+    } else {
+        supplies.map(|supplies| chem_sim::Units::from_f64(f64::from(supplies.room_units(department))))
+    }
 }
 
 /// Which of Medical's classes a label treats, by index into `CLASSES`.
@@ -1381,42 +1435,59 @@ fn payout_for(state: AidState) -> Option<(i32, i32)> {
 }
 
 /// What an accepted batch is worth: the units in it that do the department's
-/// job (no more than its store has room for), how much of the bottle they
+/// jobs (no more than each store has room for), how much of the bottle they
 /// are, and the reagent most of them are.
 struct Worth {
     reagent: chem_sim::ReagentId,
     landed: chem_sim::Units,
+    /// What landed in each store, by stock class, in the classes' order.
+    landed_by_class: Vec<(crate::orders::Remedy, chem_sim::Units)>,
     /// Units that would have done the job but did not fit, poured away.
     spilled: chem_sim::Units,
     purity: f32,
 }
 
+/// `room` is what each class's store has room for; `None` takes it all.
 fn worth(
     department: crate::orders::Department,
     contents: &chem_sim::Solution,
     db: &crate::chem_data::ChemDb,
-    room: Option<chem_sim::Units>,
+    room: impl Fn(crate::orders::Remedy) -> Option<chem_sim::Units>,
 ) -> Option<Worth> {
-    let classes = super::supply::stock_classes(department);
-    let working: Vec<(chem_sim::ReagentId, chem_sim::Units)> = contents
+    let mut by_class: Vec<(crate::orders::Remedy, chem_sim::Units)> =
+        super::supply::stock_classes(department)
+            .iter()
+            .map(|class| (*class, chem_sim::Units::ZERO))
+            .collect();
+    let mut most: Option<(chem_sim::ReagentId, chem_sim::Units)> = None;
+    for (id, amount) in contents.iter() {
+        let Some(class) = super::supply::stock_class_of(department, db.reagents.get(id)) else {
+            continue;
+        };
+        if let Some((_, units)) = by_class.iter_mut().find(|(c, _)| *c == class) {
+            *units += amount;
+        }
+        if most.is_none_or(|(_, top)| amount >= top) {
+            most = Some((id, amount));
+        }
+    }
+    let (reagent, _) = most?;
+    let units = by_class
         .iter()
-        .filter(|(id, _)| {
-            let reagent = db.reagents.get(*id);
-            classes.iter().any(|class| class.accepts(reagent))
-        })
+        .fold(chem_sim::Units::ZERO, |sum, (_, units)| sum + *units);
+    let landed_by_class: Vec<_> = by_class
+        .into_iter()
+        .filter(|(_, units)| units.is_positive())
+        .map(|(class, units)| (class, room(class).map_or(units, |room| units.min(room))))
         .collect();
-    let (reagent, _) = working
+    let landed = landed_by_class
         .iter()
-        .copied()
-        .max_by(|a, b| a.1.as_f32().total_cmp(&b.1.as_f32()))?;
-    let units = working
-        .iter()
-        .fold(chem_sim::Units::ZERO, |sum, (_, amount)| sum + *amount);
+        .fold(chem_sim::Units::ZERO, |sum, (_, units)| sum + *units);
     let total = contents.total_volume().as_f32();
-    let landed = room.map_or(units, |room| units.min(room));
     Some(Worth {
         reagent,
         landed,
+        landed_by_class,
         spilled: units - landed,
         purity: if total > 0.0 { units.as_f32() / total } else { 0.0 },
     })
@@ -1513,9 +1584,10 @@ fn pay_out_aid_outcomes(
         }
         if state == AidState::Accepted {
             if let (Some(db), Some(batch)) = (db.as_deref(), intakes.get(id)) {
-                let room = supplies.as_deref().filter(|_| !medical).map(|supplies| {
-                    chem_sim::Units::from_f64(f64::from(supplies.room_units(department)))
-                });
+                let room = |class| {
+                    class_room(department, class, supplies.as_deref(), stores.0.as_deref())
+                        .filter(|_| !medical)
+                };
                 if let Some(worth) = worth(department, &batch.contents, db, room) {
                     landed = worth.landed;
                     handoff.spilled += worth.spilled.as_f32();
@@ -1523,11 +1595,11 @@ fn pay_out_aid_outcomes(
                     match department {
                         crate::orders::Department::Medical => {}
                         crate::orders::Department::Botany if stores.0.is_some() => {
-                            super::botany::stock_tank(
+                            super::botany::stock_botany(
                                 stores.0.as_deref_mut().expect("checked"),
                                 supplies,
                                 &batch.contents,
-                                landed,
+                                &worth.landed_by_class,
                                 db,
                             );
                         }
@@ -1663,13 +1735,21 @@ fn publish_aid_status(
     intakes: Res<AidIntakes>,
     db: Option<Res<crate::chem_data::ChemDb>>,
     incoming: Option<Res<super::medical_stock::MedicalIncoming>>,
+    shelves: (
+        Option<Res<super::botany::BotanyWorkState>>,
+        Option<Res<super::supply::DepartmentSupplies>>,
+    ),
     mut radio: Option<ResMut<crate::radio::RadioLog>>,
     mut rows: Query<(&super::public::DepartmentStatusRow, &mut PublicAidStatus)>,
 ) {
+    let (botany, supplies) = shelves;
     for (row, mut status) in &mut rows {
         let domain = JobDomain::from_department(row.0);
-        let mut stock = match (domain, db.as_deref()) {
-            (JobDomain::Medical, Some(db)) => super::medical::shelf_readiness(&intakes, db),
+        let mut stock = match (domain, db.as_deref(), botany.as_deref()) {
+            (JobDomain::Medical, Some(db), _) => super::medical::shelf_readiness(&intakes, db),
+            (JobDomain::Botany, _, Some(botany)) => {
+                super::botany::shelf_readings(botany, supplies.as_deref())
+            }
             _ => Vec::new(),
         };
         if let Some(incoming) = incoming.as_deref() {
@@ -3707,6 +3787,46 @@ mod tests {
             assert!((level(&app, Department::Botany) - 0.6).abs() < 0.001);
         }
 
+        /// One bottle can stock the tank and both shelves: each reagent goes
+        /// where its first job is, what a shelf has no room for is poured
+        /// away, and the bottle's water settles with the store that took the
+        /// most. Falsified by pouring sulfur into the tank, filing sterilizine
+        /// (toxic enough to count) as pesticide, or overfilling a shelf.
+        #[test]
+        fn a_mixed_box_stocks_the_tank_and_each_shelf_with_what_does_its_job() {
+            use crate::orders::Remedy;
+            use super::super::super::botany::BotanyWorkState;
+            let (mut app, intake) = stocking_app(Department::Botany, 0.6);
+            app.init_resource::<BotanyWorkState>();
+            let db = real_db();
+            let mut mixture = chem_sim::Solution::unbounded();
+            for (key, units) in [("ammonia", 10), ("sulfur", 30), ("sterilizine", 10), ("water", 5)] {
+                let _ = mixture.add(db.reagent(key), chem_sim::Units::whole(units));
+            }
+            app.world_mut().spawn((
+                crate::containers::Container {
+                    kind: crate::containers::ContainerKind::Bottle,
+                    solution: mixture,
+                },
+                crate::containers::Stored(intake),
+            ));
+            donate_and_collect(&mut app, Department::Botany);
+
+            let state = app.world().resource::<BotanyWorkState>();
+            assert_eq!(state.treatments(Remedy::Pesticide), 3, "one, and 20u of the 30u");
+            assert_eq!(state.treatments(Remedy::Sterilant), 2);
+            assert!((level(&app, Department::Botany) - 1.0).abs() < 0.001);
+            assert!(state.tank_residue.volume_of(db.reagent("sulfur")).raw() == 0);
+            assert!(state.shelves[&Remedy::Pesticide]
+                .residue
+                .volume_of(db.reagent("water"))
+                .is_positive());
+            assert_eq!(
+                feedback(&app, Department::Botany).as_deref(),
+                Some("Botany topped up. 10u didn't fit and was poured away.")
+            );
+        }
+
         /// Falsified by judging non-Medical bottles on their label, or by
         /// leaving a refused batch in the intake for the rest of the career.
         #[test]
@@ -3879,7 +3999,10 @@ mod tests {
             offer(&mut app, Department::Botany);
             assert!(app.world().resource::<AidIntakes>().is_empty());
             assert!(app.world().get_entity(bottle).is_ok(), "still in the box");
-            assert_eq!(feedback(&app, Department::Botany).as_deref(), Some("Botany's stock is full."));
+            assert_eq!(
+                feedback(&app, Department::Botany).as_deref(),
+                Some("Botany's fertiliser stock is full.")
+            );
         }
 
         #[test]

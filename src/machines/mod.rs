@@ -853,19 +853,14 @@ fn handle_machine_interact(
     stored: Query<(Entity, &Stored)>,
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
-    (mut opened, mut sounds, players, parts, cartons, mut stocks): (
+    (mut opened, mut sounds, players, parts): (
         MessageWriter<ToClients<MachineOpened>>,
         Option<ResMut<Messages<EmitWorldSfx>>>,
         Query<&Transform, With<Chemist>>,
         StackParts,
-        Query<&packaging::Carton>,
-        Query<&mut ContainerStock>,
     ),
 ) {
     let mut reserved_slots = HashSet::new();
-    // A despawn is deferred, so a repeated request this frame would see the
-    // same carton still in hand and stock it twice.
-    let mut unpacked = HashSet::new();
     // Stores are deferred, so two this frame would both see the same free room.
     let mut stored_now: std::collections::HashMap<Entity, Vec<Option<StackKey>>> = default();
     for request in requests.read() {
@@ -971,21 +966,6 @@ fn handle_machine_interact(
                     emit_world_sfx(&mut sounds, Sfx::BackpackStore, transform.translation);
                     continue;
                 }
-            }
-        }
-
-        // A carton onto the packager's shelves, consumed like produce into a
-        // hopper. No claim needed: either chemist can restock while the
-        // other works the panel.
-        if let Some(item) = carrying {
-            if let (Ok(carton), Ok(mut stock)) = (cartons.get(item), stocks.get_mut(request.target))
-            {
-                if unpacked.insert(item) {
-                    stock.add(carton.form, carton.count);
-                    commands.entity(item).despawn();
-                    emit_world_sfx(&mut sounds, Sfx::BackpackStore, transform.translation);
-                }
-                continue;
             }
         }
 
@@ -5179,64 +5159,6 @@ pub(crate) mod tests {
             *app.world().get::<InteractionMode>(chemist).unwrap(),
             InteractionMode::Roaming,
             "loading the hopper should not also open the panel"
-        );
-    }
-
-    #[test]
-    fn pressing_a_carton_into_the_packager_adds_to_its_stock() {
-        let mut app = test_app();
-        let packager = app
-            .world_mut()
-            .spawn((
-                Machine::new(MachineKind::Packager),
-                ContainerStock(vec![(ContainerKind::Bottle, 1)]),
-                Transform::default(),
-            ))
-            .id();
-        let client = ClientId::Client(app.world_mut().spawn_empty().id());
-        let chemist = app
-            .world_mut()
-            .spawn((
-                InteractionMode::default(),
-                Chemist { client },
-                ActiveHand::default(),
-            ))
-            .id();
-        let carton = app
-            .world_mut()
-            .spawn((
-                packaging::Carton {
-                    form: ContainerKind::SprayBottle,
-                    count: 4,
-                },
-                HeldBy(chemist),
-                InventorySlot {
-                    owner: chemist,
-                    slot: CarrySlot::Hand(Hand::Right),
-                },
-            ))
-            .id();
-
-        for _ in 0..2 {
-            app.world_mut().write_message(FromClient {
-                client_id: client,
-                message: InteractRequested { target: packager },
-            });
-        }
-        app.update();
-
-        let stock = app.world().get::<ContainerStock>(packager).unwrap();
-        assert_eq!(
-            stock.count(ContainerKind::SprayBottle),
-            4,
-            "a carton stocks once, however many presses arrive with it"
-        );
-        assert_eq!(stock.count(ContainerKind::Bottle), 1);
-        assert!(app.world().get_entity(carton).is_err());
-        assert_eq!(
-            *app.world().get::<InteractionMode>(chemist).unwrap(),
-            InteractionMode::Roaming,
-            "restocking should not also open the panel"
         );
     }
 

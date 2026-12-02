@@ -321,6 +321,7 @@ pub fn dispatch_scripted_visit(
                 patience,
                 waited: 0.0,
                 remedy: None,
+                preferred_form: None,
             },
             visit.context,
         ),

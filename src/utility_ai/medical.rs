@@ -2161,6 +2161,7 @@ fn start_pending_medical_requests(
                     remedy: TreatedInjury::of(case.kind)
                         .filter(|_| !tier.exact)
                         .map(|injury| crate::orders::Remedy::Treat(injury.need())),
+                        preferred_form: None,
                 }
             }
             // Only reachable for an injury kind the table does not cover,
@@ -2177,6 +2178,7 @@ fn start_pending_medical_requests(
                 patience: 180.0,
                 waited: 0.0,
                 remedy: None,
+                preferred_form: None,
             },
         };
         super::work_trace::applied(
@@ -3226,6 +3228,7 @@ mod tests {
             patience: 600.0,
             waited: 0.0,
             remedy: None,
+            preferred_form: None,
         };
         for (index, name) in ["Waiting One", "Waiting Two"].into_iter().enumerate() {
             app.world_mut().spawn((

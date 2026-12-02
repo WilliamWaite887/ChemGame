@@ -1208,7 +1208,6 @@ type Pickable<'w, 's> = Query<
         With<crate::social::SocialParcel>,
         With<crate::analysis_reports::AnalysisReport>,
         With<crate::machines::Overclock>,
-        With<crate::machines::packaging::Carton>,
         With<crate::combat::MeleeWeapon>,
         With<crate::spy::AssayCartridge>,
         With<crate::changeling::ContainmentCase>,

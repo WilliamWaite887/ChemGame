@@ -57,6 +57,7 @@ impl ReleaseAssetReader {
 
     fn is_public(path: &Path) -> bool {
         path.as_os_str().is_empty()
+            || path.starts_with("ui/fonts")
             || path
                 .components()
                 .next()

@@ -128,7 +128,7 @@ class ReleaseTests(unittest.TestCase):
         self.repo = self.root / "working tree"
         self.repo.mkdir()
         for name in ("Cargo.toml", "Cargo.lock", "build.rs", "CREDITS.md", "EULA.md", "PRIVACY.md", "release/assets.ron", "assets/sounds/untracked.ogg", "src/main.rs",
-                     "art-source/life-between-departments/inventory.json", "art-source/medical-intake/inventory.json"):
+                     *release.ASSET_INVENTORIES):
             path = self.repo / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(name, encoding="utf-8")
@@ -189,7 +189,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse((self.run / "snapshot.json").exists())
 
     def test_glb_test_inventories_are_frozen_without_other_authoring_files(self):
-        names = ("art-source/life-between-departments/inventory.json", "art-source/medical-intake/inventory.json")
+        names = release.ASSET_INVENTORIES
         for name in names:
             (self.repo / name).with_name("private-source.blend").write_bytes(b"authoring only")
         manifest = self.snapshot()
@@ -202,7 +202,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(release.verify_snapshot(self.source)["snapshot_id"], manifest["snapshot_id"])
 
     def test_missing_glb_test_inventory_fails_before_creating_a_snapshot(self):
-        for name in ("art-source/life-between-departments/inventory.json", "art-source/medical-intake/inventory.json"):
+        for name in release.ASSET_INVENTORIES:
             with self.subTest(inventory=name):
                 inventory = self.repo / name
                 original = inventory.read_bytes()

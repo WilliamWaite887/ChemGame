@@ -246,6 +246,7 @@ fn ask_for_remedies(
             patience: PATIENCE,
             waited: 0.0,
             remedy: Some(remedy),
+            preferred_form: None,
         };
         match send_tech(
             &mut commands,

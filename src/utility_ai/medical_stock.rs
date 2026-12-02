@@ -241,6 +241,7 @@ fn ask_for_stock(
             amount: RESTOCK,
             plea: format!("We need more {medicine}. Please send 30u for Medical's shelf; choose the treatment you want to supply."),
             patience: 300.0, waited: 0.0, remedy: Some(Remedy::Stock(*need)),
+            preferred_form: None,
         };
         if let Some(worker) = super::remedies::send_tech(
             &mut commands,

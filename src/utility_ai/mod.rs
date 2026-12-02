@@ -62,6 +62,7 @@ pub use aid::{
 };
 #[cfg(test)]
 pub(crate) use botany::BEDS;
+pub(crate) use botany::{SHELF_TREATMENTS, SHELVES, TREATMENT};
 pub use botany::{
     BotanyJobCompleted, BotanyPlot, BotanyPlotState, BotanyProduceProvenance, BotanyWorkState,
     BOTANY_SECOND_CORE, CROP_REQUEST_YIELD, MAX_CROP_REQUESTS, TANK_REQUEST,
