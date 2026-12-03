@@ -3,6 +3,7 @@ use super::*;
 use crate::recipe_focus::{Batch, Evaluation};
 use chem_sim::{Reaction, ReactionProcess};
 
+mod analysis;
 pub(super) mod guide;
 pub(super) mod mentor;
 pub(super) mod waypoint;
@@ -970,7 +971,7 @@ impl Notebook<'_> {
             button(page, self.fonts, "Done", PanelAction::DismissMentor, Tone::Quiet);
             return;
         }
-        if step.phase == guide::Phase::Closed {
+        if matches!(step.phase, guide::Phase::Closed | guide::Phase::Returned) {
             if self.book.recipe_focus.root.is_some() {
                 button(
                     page,
@@ -1089,7 +1090,7 @@ fn station_line(recipe: &Reaction) -> &'static str {
 
 fn phase_color(phase: guide::Phase) -> Color {
     match phase {
-        guide::Phase::Complete | guide::Phase::Deliver | guide::Phase::AtWindow | guide::Phase::Restocked => GOOD_TEXT,
+        guide::Phase::Complete | guide::Phase::Deliver | guide::Phase::AtWindow | guide::Phase::ReturnSample | guide::Phase::Returned | guide::Phase::Restocked => GOOD_TEXT,
         guide::Phase::Fix | guide::Phase::Closed => NOTEBOOK_WARNING,
         _ => BOOK_ACCENT,
     }

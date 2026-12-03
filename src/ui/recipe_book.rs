@@ -1753,6 +1753,8 @@ pub(super) enum TreeStep<'a> {
     Input {
         reagent: ReagentId,
         amount: Units,
+        /// The consuming recipe's [`part_size`], so reactants read in parts.
+        part: Units,
         catalyst: bool,
     },
 }
@@ -1812,6 +1814,7 @@ pub(super) fn tree_branch(
                             .iter()
                             .map(|&(id, amount)| (id, amount, true));
                         let all: Vec<_> = reactants.chain(catalysts).collect();
+                        let part = part_size(&reaction.reactants);
                         for (index, &(reagent, amount, catalyst)) in all.iter().enumerate() {
                             // Where this input sits, not which reagent it is:
                             // see `BookView::tree_open`.
@@ -1840,6 +1843,7 @@ pub(super) fn tree_branch(
                                         TreeStep::Input {
                                             reagent,
                                             amount,
+                                            part,
                                             catalyst,
                                         },
                                         depth + 1,
@@ -1934,11 +1938,17 @@ pub(super) fn tree_card(
 ) {
     let (reagent, amount, catalyst) = match step {
         TreeStep::Root(reaction) => (reaction.products.first().map(|(id, _)| *id), None, false),
+        // Catalysts keep real u, as in the formula: they are not a proportion.
         TreeStep::Input {
             reagent,
             amount,
+            part,
             catalyst,
-        } => (Some(reagent), Some(amount), catalyst),
+        } => (
+            Some(reagent),
+            Some(if catalyst { amount.to_string() } else { parts(amount, part) }),
+            catalyst,
+        ),
     };
     let definition = reagent.map(|id| db.reagents.get(id));
     let mut node = section();

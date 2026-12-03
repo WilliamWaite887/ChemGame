@@ -31,6 +31,13 @@ pub(crate) fn binding_label(
         .cloned()
         .unwrap_or_else(|| crate::settings::key_label(keyboard))
 }
+
+pub(crate) fn combine_hands_label(labels: Option<&InstructionBindings>) -> &str {
+    labels
+        .and_then(|labels| labels.0.get("{combine_hands}"))
+        .map_or("Right-click", String::as_str)
+}
+
 impl InstructionBindings {
     fn controller(origins: &BTreeMap<Action, (String, String)>) -> Self {
         let label = |action| {
@@ -49,6 +56,7 @@ impl InstructionBindings {
             ("{pause}", Action::Pause),
             ("{back}", Action::Back),
             ("{switch}", Action::SwitchHand),
+            ("{combine_hands}", Action::CombineHands),
             // The Y wheel carries the menus on a controller; the MENUS tab
             // names it rather than the keyboard-only menu wheel.
             ("{menu_wheel}", Action::Wheel),
@@ -194,6 +202,7 @@ fn fallback(action: Action) -> &'static str {
         Action::PackSlot4 => "D-pad Left",
         // The bundled Steam configs bind it to the left bumper in gameplay.
         Action::SwitchHand => "LB",
+        Action::CombineHands => "RB",
         Action::PackWheel => "Right stick click",
         _ => "Controller",
     }

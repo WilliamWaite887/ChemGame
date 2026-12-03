@@ -784,7 +784,12 @@ pub(crate) fn accept_orders(
     mut intake: ResMut<IntakeState>,
     access: ConversationAccess,
     mut heard: Query<&mut HeardRequests>,
-    mut pending: Query<(&CrewMember, &mut PendingOrder, &AwaitingConversation)>,
+    mut pending: Query<(
+        &CrewMember,
+        &mut PendingOrder,
+        &AwaitingConversation,
+        Option<&crate::orders::RetainsDelivery>,
+    )>,
     db: Res<crate::chem_data::ChemDb>,
     mut social: Option<ResMut<crate::social::SocialState>>,
     shift: Res<Shift>,
@@ -801,7 +806,7 @@ pub(crate) fn accept_orders(
         if !history.0.contains(&key) || accepted.contains(&request.target) {
             continue;
         }
-        let Ok((member, pending, visible)) = pending.get_mut(request.target) else {
+        let Ok((member, pending, visible, retains)) = pending.get_mut(request.target) else {
             continue;
         };
         if pending.context.source == RequestSource::Security
@@ -823,9 +828,20 @@ pub(crate) fn accept_orders(
         if let Some(social) = social.as_mut() {
             social.remember_dialogue(&member.name, &order.plea, Some(shift.station_age_seconds));
         }
-        commands
-            .entity(request.target)
+        let mut visitor = commands.entity(request.target);
+        visitor
             .remove::<(PendingOrder, AwaitingConversation, queue::QueuePosition)>()
+            .remove::<crate::analysis_reports::AnalysisOrder>();
+        if order.remedy == Some(crate::orders::Remedy::Analysis) {
+            if let Some(sample) = retains.and_then(|retains| crate::orders::analysis_sample(&retains.request)) {
+                visitor.insert(crate::analysis_reports::AnalysisOrder {
+                    sequence: intake.next_acceptance,
+                    sample: crate::analysis_reports::SampleId(sample),
+                    returned: false,
+                });
+            }
+        }
+        visitor
             .insert((
                 Interactable::new(format!(
                     "{} — hand over {}",

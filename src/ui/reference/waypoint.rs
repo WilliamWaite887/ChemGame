@@ -9,6 +9,8 @@ pub(super) enum Destination {
     Spot(&'static str),
     Machine(Entity),
     Window(DeliveryLane),
+    Item(Entity),
+    Person(Entity),
 }
 
 impl Destination {
@@ -24,6 +26,7 @@ impl Destination {
             Self::Spot(wanted) => spot.is_some_and(|id| id.0 == wanted),
             Self::Machine(wanted) => entity == wanted,
             Self::Window(wanted) => kind == MachineKind::DeliveryWindow && lane == wanted,
+            Self::Item(_) | Self::Person(_) => false,
         }
     }
 }
@@ -69,6 +72,7 @@ pub(in crate::ui) fn update(
     paused: Option<Res<crate::settings::Paused>>,
     cameras: Query<(&Camera, &GlobalTransform), With<PlayerCamera>>,
     machines: Stations,
+    objects: Query<&GlobalTransform>,
     stations: Option<Res<DeliveryStations>>,
     scale: Res<UiScale>,
     mut marker: Query<&mut Node, With<Waypoint>>,
@@ -83,27 +87,35 @@ pub(in crate::ui) fn update(
         .zip(cameras.iter().next())
         .and_then(|(((player, _), destination), (camera, view))| {
             let viewport = camera.logical_viewport_size()?;
-            let (_, _, _, _, machine) = machines
-                .iter()
-                .filter(|(entity, machine, spot, lane, at)| {
-                    let lane = lane
-                        .copied()
-                        .or_else(|| stations.as_deref()?.lane_at(at.translation()));
-                    destination.matches(*entity, machine.kind, *spot, lane.unwrap_or_default())
-                })
-                .min_by(|(a_entity, a, _, _, a_at), (b_entity, b, _, _, b_at)| {
-                    (!a.available_to(player))
-                        .cmp(&!b.available_to(player))
-                        .then_with(|| {
-                            a_at.translation()
-                                .distance_squared(view.translation())
-                                .total_cmp(&b_at.translation().distance_squared(view.translation()))
-                        })
-                        .then_with(|| a_entity.cmp(b_entity))
-                })?;
-            let spot = camera
-                .world_to_viewport(view, machine.translation() + Vec3::Y * 1.25)
-                .ok()?;
+            let machine_anchor = || {
+                machines
+                    .iter()
+                    .filter(|(entity, machine, spot, lane, at)| {
+                        let lane = lane
+                            .copied()
+                            .or_else(|| stations.as_deref()?.lane_at(at.translation()));
+                        destination.matches(*entity, machine.kind, *spot, lane.unwrap_or_default())
+                    })
+                    .min_by(|(a_entity, a, _, _, a_at), (b_entity, b, _, _, b_at)| {
+                        (!a.available_to(player))
+                            .cmp(&!b.available_to(player))
+                            .then_with(|| {
+                                a_at.translation()
+                                    .distance_squared(view.translation())
+                                    .total_cmp(
+                                        &b_at.translation().distance_squared(view.translation()),
+                                    )
+                            })
+                            .then_with(|| a_entity.cmp(b_entity))
+                    })
+                    .map(|(_, _, _, _, at)| at.translation() + Vec3::Y * 1.25)
+            };
+            let anchor = match destination {
+                Destination::Item(item) => objects.get(item).ok()?.translation() + Vec3::Y * 0.35,
+                Destination::Person(crew) => objects.get(crew).ok()?.translation() + Vec3::Y * 1.9,
+                _ => machine_anchor()?,
+            };
+            let spot = camera.world_to_viewport(view, anchor).ok()?;
             let padding = Vec2::splat(12.0 * scale.0);
             (spot.cmpgt(padding).all() && spot.cmplt(viewport - padding).all()).then_some(spot)
         });

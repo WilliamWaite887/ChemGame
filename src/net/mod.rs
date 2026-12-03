@@ -63,7 +63,7 @@ pub mod steam;
 /// Explicit revision for replicated Rust types that are not represented by
 /// the authored chemistry catalogs below. Bump it when one of those wire
 /// shapes changes incompatibly.
-const PROTOCOL_REVISION: u64 = 69;
+const PROTOCOL_REVISION: u64 = 70;
 
 /// FNV-1a is deliberately small and `const`: the protocol id is derived at
 /// compile time from every catalog whose list position crosses the wire.
@@ -954,6 +954,7 @@ fn register_replication(app: &mut App) {
         .replicate::<Order>()
         .replicate::<crate::order_intake::AwaitingConversation>()
         .replicate::<crate::order_intake::AcceptedOrder>()
+        .replicate::<crate::analysis_reports::AnalysisOrder>()
         .replicate::<DevelopmentOrder>()
         // The one bit of the (deliberately server-side) `CrewRoute::phase` a
         // client's order queue HUD needs — see `crew::AtCounter`'s own doc
@@ -1313,6 +1314,32 @@ mod tests {
             client.world().get::<Transform>(remote).unwrap().translation,
             recovered
         );
+    }
+
+    #[test]
+    fn a_guest_gets_the_accepted_analysis_sample_and_confirmed_return() {
+        use crate::analysis_reports::{AnalysisOrder, SampleId};
+        let (mut server, mut client) = connected_pair();
+        let officer = server
+            .world_mut()
+            .spawn((
+                Replicated,
+                AnalysisOrder {
+                    sequence: 23,
+                    sample: SampleId(71),
+                    returned: false,
+                },
+            ))
+            .id();
+        settle(&mut server, &mut client);
+        let remote = client.world_mut().query_filtered::<Entity, With<AnalysisOrder>>()
+            .single(client.world()).unwrap();
+        let live = client.world().get::<AnalysisOrder>(remote).unwrap();
+        assert_eq!((live.sequence, live.sample), (23, SampleId(71)));
+        assert!(!live.returned);
+        server.world_mut().get_mut::<AnalysisOrder>(officer).unwrap().returned = true;
+        settle(&mut server, &mut client);
+        assert!(client.world().get::<AnalysisOrder>(remote).unwrap().returned);
     }
 
     #[test]

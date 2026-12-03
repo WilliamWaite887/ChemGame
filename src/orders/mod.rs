@@ -664,16 +664,15 @@ pub(crate) fn analysis_sample(request: &str) -> Option<u64> {
 /// bottle the officer gave, with a printed report on that sample clipped to
 /// it. `Err` is what the officer says instead of taking it.
 pub(crate) fn analysis_handover(
-    retains: Option<&RetainsDelivery>,
-    sample: Option<&crate::analysis_reports::SampleId>,
+    wanted: Option<crate::analysis_reports::SampleId>,
+    sample: Option<crate::analysis_reports::SampleId>,
     clipped: Option<&crate::analysis_reports::ClippedReport>,
-) -> Result<crate::analysis_reports::AnalysisReport, &'static str> {
-    let wanted = retains.and_then(|retains| analysis_sample(&retains.request));
-    if wanted.is_none() || sample.map(|sample| sample.0) != wanted {
+) -> Result<&crate::analysis_reports::AnalysisReport, &'static str> {
+    if wanted.is_none() || sample != wanted {
         return Err("That's not the bottle I gave you.");
     }
     match clipped {
-        Some(clipped) if Some(clipped.0.sample) == wanted => Ok(clipped.0.clone()),
+        Some(clipped) if Some(clipped.0.sample) == wanted.map(|sample| sample.0) => Ok(&clipped.0),
         Some(_) => Err("That report's for a different sample."),
         None => Err("Where's the report? I need it with the bottle."),
     }
@@ -2696,6 +2695,10 @@ pub(crate) fn handle_delivery(
         Option<&ControlOwner>,
         Option<&RetainsDelivery>,
         Option<&crate::order_intake::RequestContext>,
+        (
+            Option<&crate::order_intake::AcceptedOrder>,
+            Option<&mut crate::analysis_reports::AnalysisOrder>,
+        ),
     )>,
     mut bodies: Query<(&mut Body, &mut Bloodstream)>,
     containers: Query<(Entity, &Container, &InventorySlot)>,
@@ -2732,6 +2735,7 @@ pub(crate) fn handle_delivery(
             owner,
             retains,
             context,
+            (accepted, analysis_order),
         )) = crew.get_mut(request.target)
         else {
             continue;
@@ -2765,8 +2769,11 @@ pub(crate) fn handle_delivery(
         // An analysis is the paperwork, not the chemistry: the bottle they
         // gave, with its report on it. Nothing to lie about on a label.
         let analysis = if order.remedy == Some(Remedy::Analysis) {
-            match analysis_handover(retains, sample, clipped) {
-                Ok(report) => Some(report),
+            let wanted = retains
+                .and_then(|retains| analysis_sample(&retains.request))
+                .map(crate::analysis_reports::SampleId);
+            match analysis_handover(wanted, sample.copied(), clipped) {
+                Ok(report) => Some(report.clone()),
                 Err(complaint) => {
                     crate::speech::say(
                         &mut commands,
@@ -2810,6 +2817,7 @@ pub(crate) fn handle_delivery(
         .then(|| claimed_reagent(&db, label))
         .flatten();
 
+        let analysis_return = analysis.as_ref().map(|report| report.sample);
         complete_delivery(
             &mut commands,
             &db,
@@ -2836,6 +2844,12 @@ pub(crate) fn handle_delivery(
                 analysis,
             },
         );
+        if let Some(mut analysis_order) = analysis_order.filter(|analysis_order| {
+            analysis_return == Some(analysis_order.sample.0)
+                && accepted.is_some_and(|accepted| accepted.sequence == analysis_order.sequence)
+        }) {
+            analysis_order.returned = true;
+        }
     }
 }
 
@@ -5136,7 +5150,7 @@ mod tests {
     /// bottle.
     #[test]
     fn an_analysis_is_handed_back_as_the_bottle_with_its_report_clipped_on() {
-        use crate::analysis_reports::{AnalysisReport, ClippedReport, SampleId};
+        use crate::analysis_reports::{AnalysisOrder, AnalysisReport, ClippedReport, SampleId};
         use crate::containers::{CarrySlot, Hand};
         let mut app = window_app();
         app.add_message::<FromClient<InteractRequested>>()
@@ -5144,9 +5158,11 @@ mod tests {
             .add_systems(Update, handle_delivery.before(handle_window_delivery));
         let npc = waiting_crew(&mut app, "Patrol Officer Dlamini", "water", 1, 300.0, true);
         app.world_mut().get_mut::<Order>(npc).unwrap().remedy = Some(Remedy::Analysis);
-        app.world_mut().entity_mut(npc).insert(RetainsDelivery {
-            request: analysis_request(7),
-        });
+        app.world_mut().entity_mut(npc).insert((
+            RetainsDelivery { request: analysis_request(7) },
+            crate::order_intake::AcceptedOrder { sequence: 11 },
+            AnalysisOrder { sequence: 11, sample: SampleId(7), returned: false },
+        ));
         let player = app
             .world_mut()
             .spawn((
@@ -5203,6 +5219,7 @@ mod tests {
         hand_over(&mut app);
         assert!(outcomes(&app).is_empty(), "not the bottle they gave");
         assert!(app.world().get::<Order>(npc).is_some(), "still waiting");
+        assert!(!app.world().get::<AnalysisOrder>(npc).unwrap().returned);
 
         app.world_mut().entity_mut(bottle).insert(SampleId(7));
         hand_over(&mut app);
@@ -5215,6 +5232,9 @@ mod tests {
         let receipts: Vec<_> = messages.get_cursor().read(messages).cloned().collect();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].report.as_ref().map(|r| r.sample), Some(7));
+        let analysis = app.world().get::<AnalysisOrder>(npc).unwrap();
+        assert_eq!(analysis.sequence, 11);
+        assert!(analysis.returned);
         assert!(
             app.world().get_entity(bottle).is_err(),
             "the officer kept it"

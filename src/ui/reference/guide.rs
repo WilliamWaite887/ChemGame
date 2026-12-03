@@ -1,8 +1,10 @@
 //! Local advice derived from the same orders and vessels the player can read.
 use super::super::*;
+use super::analysis;
 use super::waypoint::Destination;
 use super::Tab;
 use crate::{
+    analysis_reports::{AnalysisOrder, SampleId},
     crew::AtCounter,
     lab::DeliveryLane,
     order_intake::AcceptedOrder,
@@ -87,6 +89,8 @@ pub(in crate::ui) enum Phase {
     Deliver,
     AtWindow,
     Analyze,
+    ReturnSample,
+    Returned,
     Complete,
     Closed,
     Restock,
@@ -103,6 +107,8 @@ impl Phase {
             Self::Deliver => "Ready to deliver",
             Self::AtWindow => "At the window",
             Self::Analyze => "Analyze the sample",
+            Self::ReturnSample => "Return the sample",
+            Self::Returned => "Sample returned",
             Self::Complete => "Batch ready",
             Self::Closed => "Order closed",
             Self::Restock => "Medical restock",
@@ -142,6 +148,7 @@ pub(in crate::ui) struct Readout {
     pub(in crate::ui) orders: Vec<OrderPage>,
     pub(in crate::ui) advice: Option<Advice>,
     pub(in crate::ui) instruction: Option<Instruction>,
+    returned: Option<OrderKey>,
 }
 
 impl Readout {
@@ -158,6 +165,10 @@ impl Readout {
                     MachineKind::Packager | MachineKind::DeliveryWindow
                 )
                 | (Some(Phase::Analyze), MachineKind::Analyzer)
+                | (
+                    Some(Phase::ReturnSample),
+                    MachineKind::Analyzer | MachineKind::DeliveryWindow
+                )
         )
     }
 }
@@ -172,7 +183,6 @@ type Accepted<'w, 's> = Query<
         &'static AcceptedOrder,
         Option<&'static AtCounter>,
         Has<crate::security_case::OrderHold>,
-        Option<&'static orders::RetainsDelivery>,
     ),
 >;
 
@@ -180,15 +190,8 @@ type Accepted<'w, 's> = Query<
 pub(in crate::ui) struct WorldView<'w, 's> {
     orders: Accepted<'w, 's>,
     players: Query<'w, 's, (Entity, &'static InteractionMode), With<LocalPlayer>>,
-    clipped_samples: Query<
-        'w,
-        's,
-        (
-            &'static InventorySlot,
-            &'static crate::analysis_reports::SampleId,
-            &'static crate::analysis_reports::ClippedReport,
-        ),
-    >,
+    analysis_orders: Query<'w, 's, &'static AnalysisOrder>,
+    analysis: analysis::Lab<'w, 's>,
     containers: Query<
         'w,
         's,
@@ -436,7 +439,7 @@ struct Request<'a> {
     order: &'a Order,
     lane: Option<DeliveryLane>,
     on_hold: bool,
-    analysis_ready: bool,
+    sample: Option<SampleId>,
 }
 
 impl Request<'_> {
@@ -483,27 +486,22 @@ pub(in crate::ui) fn update(
         let mut orders: Vec<_> = world
             .orders
             .iter()
-            .map(
-                |(entity, member, order, accepted, at, on_hold, retains)| Request {
-                    key: OrderKey {
-                        entity,
-                        sequence: accepted.sequence,
-                    },
-                    name: &member.name,
-                    order,
-                    lane: at.map(|counter| counter.0),
-                    on_hold,
-                    analysis_ready: retains.is_some()
-                        && state.goal.is_some_and(|goal| {
-                            goal.key.entity == entity && goal.method == Method::Analysis
-                        })
-                        && world.clipped_samples.iter().any(|(slot, sample, report)| {
-                            slot.owner == player
-                                && orders::analysis_handover(retains, Some(sample), Some(report))
-                                    .is_ok()
-                        }),
+            .map(|(entity, member, order, accepted, at, on_hold)| Request {
+                key: OrderKey {
+                    entity,
+                    sequence: accepted.sequence,
                 },
-            )
+                name: &member.name,
+                order,
+                lane: at.map(|counter| counter.0),
+                on_hold,
+                sample: world
+                    .analysis_orders
+                    .get(entity)
+                    .ok()
+                    .filter(|analysis| analysis.sequence == accepted.sequence)
+                    .map(|analysis| analysis.sample),
+            })
             .collect();
         orders.sort_by_key(|order| (order.key.sequence, order.key.entity));
         if in_reference {
@@ -518,13 +516,37 @@ pub(in crate::ui) fn update(
             .and_then(|focus| focus.0.as_ref())
             .filter(|focus| Some(focus.root) == book.active_recipe_focus().root);
         if selected.is_some() || state.goal.is_some() {
-            let supplies = Supplies::read(&world, player, mode.claimed_machine());
+            let open = mode.claimed_machine();
+            let supplies = if selected
+                .is_some_and(|request| request.order.remedy != Some(Remedy::Analysis))
+                || state
+                    .goal
+                    .is_some_and(|goal| goal.method != Method::Analysis)
+            {
+                Supplies::read(&world, player, open)
+            } else {
+                Supplies::default()
+            };
             let steps = synthesis_steps.get_or_insert_with(|| db.synthesis_steps());
             if let Some(order) = selected {
                 next.advice = Some(advise(&db, &knowledge, order, &supplies, steps));
             }
             if let Some(goal) = state.goal {
-                next.instruction = Some(
+                let returned = goal.method == Method::Analysis
+                    && (readout.returned == Some(goal.key)
+                        || world
+                            .analysis_orders
+                            .get(goal.key.entity)
+                            .is_ok_and(|analysis| {
+                                analysis.sequence == goal.key.sequence && analysis.returned
+                            }));
+                next.returned = returned.then_some(goal.key);
+                next.instruction = Some(if returned {
+                    Instruction::new(
+                        Phase::Returned,
+                        "Security received the original sample and its report.",
+                    )
+                } else {
                     orders
                         .iter()
                         .find(|request| request.key == goal.key)
@@ -536,18 +558,36 @@ pub(in crate::ui) fn update(
                                 )
                             },
                             |order| {
-                                order_instruction(
-                                    &db,
-                                    *order,
-                                    goal.method,
-                                    evaluation,
-                                    &supplies,
-                                    &orders,
-                                    steps,
-                                )
+                                if order.on_hold {
+                                    Instruction::new(
+                                        Phase::Wait,
+                                        format!(
+                                            "This order is on hold. Return when {} is available.",
+                                            order.name
+                                        ),
+                                    )
+                                } else if goal.method == Method::Analysis {
+                                    world.analysis.instruction(
+                                        &db,
+                                        player,
+                                        open,
+                                        (order.key.entity, order.name, order.lane),
+                                        order.sample,
+                                    )
+                                } else {
+                                    order_instruction(
+                                        &db,
+                                        *order,
+                                        goal.method,
+                                        evaluation,
+                                        &supplies,
+                                        &orders,
+                                        steps,
+                                    )
+                                }
                             },
-                        ),
-                );
+                        )
+                });
             }
         }
         if state.goal.is_none() {
@@ -883,27 +923,6 @@ fn order_instruction(
     steps: &HashMap<ReagentId, u32>,
 ) -> Instruction {
     let order = request.order;
-    if request.on_hold {
-        return Instruction::new(
-            Phase::Wait,
-            format!(
-                "This order is on hold. Return when {} is available.",
-                request.name
-            ),
-        );
-    }
-    if method == Method::Analysis {
-        if request.analysis_ready {
-            return Instruction::new(
-                Phase::Deliver,
-                format!("Hold the original sample with its report clipped on and hand it directly to {}.", request.name),
-            );
-        }
-        return Instruction::new(
-            Phase::Analyze,
-            format!("Take the original bottle from {} to the Analyzer. Print its report, clip it to the same bottle, and hand it directly back.", request.name),
-        ).at(MachineKind::Analyzer);
-    }
     if supplies
         .bench
         .is_some_and(|bench| bench.state.collection.running)
@@ -1611,8 +1630,246 @@ mod tests {
             order,
             lane: Some(DeliveryLane::Medical),
             on_hold: false,
-            analysis_ready: false,
+            sample: None,
         }
+    }
+
+    #[test]
+    fn a_guest_guide_follows_the_original_sample_from_pickup_to_confirmed_return() {
+        use crate::analysis_reports::{
+            AnalysisReport, AnalyzerSnapshot, ClippedReport, ReportOutput,
+        };
+        use crate::containers::ActiveHand;
+
+        let (db, knowledge) = fixture();
+        let mut request = order(&db, "water", 1);
+        request.remedy = Some(Remedy::Analysis);
+        let mut sample = Container::new(ContainerKind::Bottle);
+        assert!(sample
+            .solution
+            .add(db.reagent("water"), Units::whole(4))
+            .is_zero());
+        let proof = AnalysisReport::measure(&sample.solution, &db, 71, 1.0, None);
+        let id = SampleId(71);
+        let mut app = App::new();
+        app.insert_resource(db)
+            .insert_resource(knowledge)
+            .init_resource::<BookView>()
+            .init_resource::<Readout>()
+            .add_systems(Update, update);
+        let world = app.world_mut();
+        let player = world
+            .spawn((
+                LocalPlayer,
+                InteractionMode::ReadingBook(None),
+                ActiveHand(Hand::Right),
+            ))
+            .id();
+        let officer = world
+            .spawn((
+                CrewMember {
+                    name: "Officer Bex".into(),
+                    role: "Security".into(),
+                },
+                request,
+                AcceptedOrder { sequence: 1 },
+                AnalysisOrder {
+                    sequence: 1,
+                    sample: id,
+                    returned: false,
+                },
+                AtCounter(DeliveryLane::Public),
+            ))
+            .id();
+        let analyzer = world.spawn(Machine::new(MachineKind::Analyzer)).id();
+        let key = OrderKey {
+            entity: officer,
+            sequence: 1,
+        };
+        {
+            let mut book = world.resource_mut::<BookView>();
+            book.notebook.tab = Tab::Orders;
+            book.notebook.order = Some(key);
+        }
+        app.update();
+        let advice = app.world().resource::<Readout>().advice.as_ref().unwrap();
+        assert_eq!(advice.choices.len(), 1);
+        assert_eq!(advice.choices[0].method, Method::Analysis);
+        assert!(!advice.page.requirements.contains("1u"));
+        app.world_mut().resource_mut::<BookView>().notebook.goal = Some(OrderGoal {
+            key,
+            method: Method::Analysis,
+            amount: Units::ONE,
+        });
+        let set_mode = |app: &mut App, mode| {
+            app.world_mut().entity_mut(player).insert(mode);
+        };
+        set_mode(&mut app, InteractionMode::Roaming);
+        let check = |app: &mut App, expected: &str, destination| {
+            app.update();
+            let step = app
+                .world()
+                .resource::<Readout>()
+                .instruction
+                .as_ref()
+                .unwrap();
+            assert!(step.text.contains(expected), "actual step: {}", step.text);
+            assert_eq!(step.destination, destination);
+        };
+
+        check(
+            &mut app,
+            "delivery counter",
+            Some(Destination::Window(DeliveryLane::Public)),
+        );
+        let other_player = app.world_mut().spawn_empty().id();
+        let original = app
+            .world_mut()
+            .spawn((
+                sample,
+                id,
+                InventorySlot {
+                    owner: other_player,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+            ))
+            .id();
+        check(&mut app, "Someone else has the original sample", None);
+        app.world_mut()
+            .entity_mut(original)
+            .remove::<InventorySlot>();
+        check(
+            &mut app,
+            "pick up the original sample",
+            Some(Destination::Item(original)),
+        );
+        app.world_mut().entity_mut(original).insert(InventorySlot {
+            owner: player,
+            slot: CarrySlot::Hand(Hand::Right),
+        });
+        check(
+            &mut app,
+            "load it into the Analyzer",
+            Some(Destination::Equipment(MachineKind::Analyzer)),
+        );
+        app.world_mut()
+            .entity_mut(original)
+            .remove::<InventorySlot>()
+            .insert(InSlot(analyzer));
+        check(
+            &mut app,
+            "Open the Analyzer",
+            Some(Destination::Machine(analyzer)),
+        );
+        set_mode(&mut app, InteractionMode::UsingMachine(analyzer));
+        check(
+            &mut app,
+            "Press Analyze",
+            Some(Destination::Machine(analyzer)),
+        );
+
+        let mut wrong = proof.clone();
+        wrong.sample = 72;
+        app.world_mut()
+            .entity_mut(analyzer)
+            .insert(AnalyzerSnapshot {
+                item: original,
+                report: wrong.clone(),
+            });
+        check(
+            &mut app,
+            "Press Analyze",
+            Some(Destination::Machine(analyzer)),
+        );
+        app.world_mut()
+            .entity_mut(analyzer)
+            .insert(AnalyzerSnapshot {
+                item: original,
+                report: proof.clone(),
+            });
+        check(
+            &mut app,
+            "Press Print Report",
+            Some(Destination::Machine(analyzer)),
+        );
+        let paper = app
+            .world_mut()
+            .spawn((proof.clone(), ReportOutput(analyzer)))
+            .id();
+        check(
+            &mut app,
+            "pick up the printed report",
+            Some(Destination::Item(paper)),
+        );
+        app.world_mut()
+            .entity_mut(paper)
+            .remove::<ReportOutput>()
+            .insert(InventorySlot {
+                owner: player,
+                slot: CarrySlot::Pack(0),
+            });
+        check(&mut app, "Use Eject", Some(Destination::Machine(analyzer)));
+        set_mode(&mut app, InteractionMode::Roaming);
+        app.world_mut()
+            .entity_mut(original)
+            .remove::<InSlot>()
+            .insert((
+                InventorySlot {
+                    owner: player,
+                    slot: CarrySlot::Hand(Hand::Right),
+                },
+                ClippedReport(wrong),
+            ));
+        check(
+            &mut app,
+            "in one hand and its printed report in the other",
+            None,
+        );
+        app.world_mut().entity_mut(paper).insert(InventorySlot {
+            owner: player,
+            slot: CarrySlot::Hand(Hand::Left),
+        });
+        check(&mut app, "Right-click to clip", None);
+        app.world_mut().despawn(paper);
+        app.world_mut()
+            .entity_mut(original)
+            .insert(ClippedReport(proof));
+        app.world_mut()
+            .entity_mut(player)
+            .insert(ActiveHand(Hand::Left));
+        check(&mut app, "in your active hand", None);
+        app.world_mut()
+            .entity_mut(player)
+            .insert(ActiveHand(Hand::Right));
+        check(
+            &mut app,
+            "Use E on Officer Bex",
+            Some(Destination::Person(officer)),
+        );
+        assert_eq!(
+            app.world().resource::<Readout>().phase(),
+            Some(Phase::ReturnSample)
+        );
+
+        app.world_mut()
+            .entity_mut(officer)
+            .remove::<(Order, AcceptedOrder)>();
+        check(&mut app, "no longer open", None);
+        assert_eq!(
+            app.world().resource::<Readout>().phase(),
+            Some(Phase::Closed)
+        );
+        app.world_mut()
+            .get_mut::<AnalysisOrder>(officer)
+            .unwrap()
+            .returned = true;
+        check(&mut app, "Security received", None);
+        assert_eq!(
+            app.world().resource::<Readout>().phase(),
+            Some(Phase::Returned)
+        );
+        app.world_mut().despawn(officer);
+        check(&mut app, "Security received", None);
     }
 
     #[test]

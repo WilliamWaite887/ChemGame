@@ -310,6 +310,37 @@ pub(super) fn analyzer_body(
                 13.0,
                 TEXT,
             ));
+            let unknown = db
+                .reactions
+                .iter()
+                .filter(|reaction| !knowledge.is_known(reaction.id))
+                .filter(|reaction| {
+                    reaction
+                        .product_ids()
+                        .any(|id| container.solution.volume_of(id).is_positive())
+                })
+                .count();
+            section.spawn(wrap_row()).with_children(|row| {
+                row.spawn(styled_button(
+                    "Analyze",
+                    PanelAction::Analyze,
+                    ButtonTone::Primary,
+                ));
+                row.spawn(styled_button(
+                    "Eject",
+                    PanelAction::Eject(MachineSlot::A),
+                    ButtonTone::Utility,
+                ));
+                row.spawn(label(
+                    if unknown == 0 {
+                        "No unrecorded signatures".to_string()
+                    } else {
+                        format!("{unknown} unrecorded signature(s)")
+                    },
+                    12.0,
+                    if unknown == 0 { TEXT_DIM } else { GOOD_TEXT },
+                ));
+            });
             hplc_graph(section, db, &container.solution, selected);
             section.spawn(wrap_row()).with_children(|legend| {
                 for (name, color) in [
@@ -400,38 +431,6 @@ pub(super) fn analyzer_body(
                         }
                     }
                 });
-
-            let unknown = db
-                .reactions
-                .iter()
-                .filter(|reaction| !knowledge.is_known(reaction.id))
-                .filter(|reaction| {
-                    reaction
-                        .product_ids()
-                        .any(|id| container.solution.volume_of(id).is_positive())
-                })
-                .count();
-            section.spawn(row()).with_children(|row| {
-                row.spawn(styled_button(
-                    "Analyze",
-                    PanelAction::Analyze,
-                    ButtonTone::Primary,
-                ));
-                row.spawn(styled_button(
-                    "Eject",
-                    PanelAction::Eject(MachineSlot::A),
-                    ButtonTone::Utility,
-                ));
-                row.spawn(label(
-                    if unknown == 0 {
-                        "No unrecorded signatures".to_string()
-                    } else {
-                        format!("{unknown} unrecorded signature(s)")
-                    },
-                    12.0,
-                    if unknown == 0 { TEXT_DIM } else { GOOD_TEXT },
-                ));
-            });
         });
 
     if let Some(report) = report {

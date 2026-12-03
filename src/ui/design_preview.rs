@@ -365,6 +365,43 @@ pub(super) fn prepare(app: &mut App, case: &str) {
         .spawn((Fixture, LocalPlayer, InteractionMode::Roaming))
         .id();
     match case {
+        "security-analysis" | "security-analysis-print" => {
+            use crate::analysis_reports::{AnalysisOrder, AnalysisReport, AnalyzerSnapshot, SampleId};
+            use reference::guide::{Method, OrderGoal, OrderKey};
+
+            let officer = request(world, "Officer Bex", "Security", 240.0);
+            {
+                let mut order = world.get_mut::<Order>(officer).unwrap();
+                order.remedy = Some(crate::orders::Remedy::Analysis);
+                order.amount = Units::ONE;
+            }
+            let sample = SampleId(71);
+            world.entity_mut(officer).insert(AnalysisOrder {
+                sequence: 1,
+                sample,
+                returned: false,
+            });
+            let analyzer = world.spawn((
+                Fixture,
+                Machine::new(MachineKind::Analyzer),
+                Buffer(chem_sim::Solution::unbounded()),
+            )).id();
+            let mut bottle = Container::new(ContainerKind::Bottle);
+            let db = world.resource::<ChemDb>();
+            let _ = bottle.solution.add(db.reagent("water"), Units::whole(10));
+            let report = (case == "security-analysis-print")
+                .then(|| AnalysisReport::measure(&bottle.solution, db, sample.0, 1.0, None));
+            let item = world.spawn((Fixture, bottle, sample, InSlot(analyzer))).id();
+            if let Some(report) = report {
+                world.entity_mut(analyzer).insert(AnalyzerSnapshot { item, report });
+            }
+            world.entity_mut(player).insert(InteractionMode::UsingMachine(analyzer));
+            world.resource_mut::<BookView>().notebook.goal = Some(OrderGoal {
+                key: OrderKey { entity: officer, sequence: 1 },
+                method: Method::Analysis,
+                amount: Units::ONE,
+            });
+        }
         "mentor-offer" | "mentor-choices" | "mentor-walking" | "mentor-pours"
         | "mentor-packager" | "mentor-intake" => {
             mentor_fixture(world, player, case);
@@ -1663,14 +1700,20 @@ fn render_ui_design_previews() {
                 }
             }
         }
-        if case == "packager" {
+        if matches!(case, "packager" | "security-analysis" | "security-analysis-print") {
             let (finish, size, transform) = world
                 .query::<(Entity, &PanelAction, &ComputedNode, &UiGlobalTransform)>()
                 .iter(world)
                 .find_map(|(e, action, size, transform)| {
-                    matches!(action, PanelAction::FinishPackage).then_some((e, size, transform))
+                    let guided_action = matches!(
+                        (case, action),
+                        ("packager", PanelAction::FinishPackage)
+                            | ("security-analysis", PanelAction::Analyze)
+                            | ("security-analysis-print", PanelAction::PrintReport(_))
+                    );
+                    guided_action.then_some((e, size, transform))
                 })
-                .expect("filled packager offers its packaging action");
+                .unwrap_or_else(|| panic!("{case}: the guided machine action is missing"));
             let bounds = Rect::from_center_size(transform.translation, size.size());
             let mut parent = world.get::<ChildOf>(finish).map(ChildOf::parent);
             while let Some(entity) = parent {
@@ -1681,7 +1724,7 @@ fn render_ui_design_previews() {
                 ) {
                     if node.overflow.y == OverflowAxis::Scroll {
                         let clip = Rect::from_center_size(transform.translation, size.size());
-                        assert!(bounds.min.y >= clip.min.y - 1.0 && bounds.max.y <= clip.max.y + 1.0, "packaging action must be visible before scrolling: {bounds:?}, clip {clip:?}");
+                        assert!(bounds.min.y >= clip.min.y - 1.0 && bounds.max.y <= clip.max.y + 1.0, "{case}: the guided action must be visible before scrolling: {bounds:?}, clip {clip:?}");
                         break;
                     }
                 }
@@ -1874,6 +1917,8 @@ fn render_ui_design_previews() {
         "packager",
         "packager-empty",
         "packager-water-gun",
+        "security-analysis",
+        "security-analysis-print",
         "grinder",
         "order-hud",
         "order-hud-busy",
@@ -2004,6 +2049,8 @@ fn render_ui_design_previews() {
         "service-shop",
         "mailbox",
         "packager",
+        "security-analysis",
+        "security-analysis-print",
         "medical-intake-assessment",
         "medical-intake-stored",
         "locker-full",
@@ -2055,6 +2102,8 @@ fn render_ui_design_previews() {
             "botany-shop",
             "mailbox",
             "packager",
+            "security-analysis",
+            "security-analysis-print",
             "locker-full",
             "delivery-window",
             "mixing-busy",

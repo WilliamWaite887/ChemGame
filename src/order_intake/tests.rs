@@ -321,6 +321,27 @@ fn a_request_is_heard_and_accepted_through_the_window_being_worked() {
 }
 
 #[test]
+fn accepting_a_security_sample_request_publishes_the_sample_for_that_order() {
+    use crate::analysis_reports::{AnalysisOrder, SampleId};
+    let mut app = app();
+    actor(&mut app, ClientId::Server);
+    let npc = visitor(&mut app, 5);
+    app.world_mut().get_mut::<PendingOrder>(npc).unwrap().order.remedy =
+        Some(crate::orders::Remedy::Analysis);
+    app.world_mut().entity_mut(npc).insert(crate::orders::RetainsDelivery {
+        request: crate::orders::analysis_request(71),
+    });
+    talk(&mut app, ClientId::Server, npc, 5);
+    assert!(app.world().get::<AnalysisOrder>(npc).is_none());
+    accept(&mut app, ClientId::Server, npc, 5);
+    let accepted = app.world().get::<AcceptedOrder>(npc).unwrap();
+    let guide = app.world().get::<AnalysisOrder>(npc).unwrap();
+    assert_eq!(guide.sequence, accepted.sequence);
+    assert_eq!(guide.sample, SampleId(71));
+    assert!(!guide.returned);
+}
+
+#[test]
 fn acceptance_requires_hearing_current_request_in_reach_and_clear_sight() {
     let mut app = app();
     let player = actor(&mut app, ClientId::Server);

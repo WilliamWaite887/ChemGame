@@ -14,6 +14,15 @@ use serde::{Deserialize, Serialize};
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SampleId(pub u64);
 
+/// Public paperwork for an accepted analysis request. Only the sample identity
+/// and the confirmed return belong here. The report and case stay separate.
+#[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) struct AnalysisOrder {
+    pub sequence: u64,
+    pub sample: SampleId,
+    pub returned: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeasuredChemical {
     pub key: String,
