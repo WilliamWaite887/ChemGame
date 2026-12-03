@@ -355,6 +355,8 @@ struct AcceptedOrderSave {
     remedy: Option<crate::orders::Remedy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preferred_form: Option<ContainerKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stock_request: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -500,6 +502,7 @@ enum MachineSlot {
     Tank(u8),
     /// Fluid in a fixed feed vessel. Older snapshots stored removable glassware.
     FixedBenchFeed(crate::bench::BenchSocket),
+    Donation(u8),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1090,6 +1093,9 @@ fn restore_placed_items(
                 Some(MachineSlot::Secondary) => commands.entity(item).insert(InSlotB(machine)),
                 Some(MachineSlot::Tertiary) => commands.entity(item).insert(InSlotC(machine)),
                 Some(MachineSlot::Stored) => commands.entity(item).insert(Stored(machine)),
+                Some(MachineSlot::Donation(slot)) => commands
+                    .entity(item)
+                    .insert((Stored(machine), crate::machines::DonationSlot(slot))),
                 Some(MachineSlot::Bench(socket)) => {
                     if socket.is_feed() {
                         commands.entity(item).insert(crate::bench::LegacyFeedVessel);
@@ -1182,6 +1188,13 @@ fn restore_accepted_orders(
         };
         if let Some(intake) = intake.as_mut() {
             intake.resume_after(saved.context.id, saved.sequence);
+        }
+        if let Some(request) = &saved.stock_request {
+            commands
+                .entity(crew)
+                .insert(crate::orders::RetainsDelivery {
+                    request: request.clone(),
+                });
         }
         // A department's counter request keeps its claim on its arc. Saves
         // from before the step was recorded come back as ordinary orders.
@@ -1403,6 +1416,7 @@ struct SnapshotSource<'w, 's> {
     players: PlayerQuery<'w, 's>,
     items: ItemQuery<'w, 's>,
     slot_c: Query<'w, 's, &'static InSlotC>,
+    donation_slots: Query<'w, 's, &'static crate::machines::DonationSlot>,
     bench_items: Query<'w, 's, &'static crate::bench::InBench>,
     tanks: Query<'w, 's, &'static crate::machines::tanks::StockTank>,
     manufacturing: Query<'w, 's, &'static crate::knowledge::mastery::ManufacturingBatch>,
@@ -1495,6 +1509,7 @@ struct SnapshotSource<'w, 's> {
             &'static crate::orders::Order,
             &'static crate::order_intake::RequestContext,
             &'static crate::order_intake::AcceptedOrder,
+            Option<&'static crate::orders::RetainsDelivery>,
         ),
     >,
     fulfillments: Query<'w, 's, &'static crate::orders::CarryingFulfillment>,
@@ -1767,7 +1782,15 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
                     .ok()
                     .map(|slot| (slot.0, MachineSlot::Tertiary))
             })
-            .or_else(|| stored.map(|stored| (stored.0, MachineSlot::Stored)))
+            .or_else(|| {
+                stored.map(|stored| {
+                    let slot = source.donation_slots.get(_entity).map_or(
+                        MachineSlot::Stored,
+                        |slot| MachineSlot::Donation(slot.0),
+                    );
+                    (stored.0, slot)
+                })
+            })
             .or_else(|| {
                 source
                     .bench_items
@@ -1833,24 +1856,32 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
         // sample) is asked again by whatever raised it. Restored without its
         // remedy it would come back as a plain order for the reference
         // reagent, kept by nobody.
-        .filter(|(_, order, ..)| {
-            order.remedy.is_none() || crate::utility_ai::medical_stock::stock_need(order).is_some()
+        .filter(|(_, order, context, _, retains)| {
+            order.remedy.is_none()
+                || crate::utility_ai::medical_stock::stock_need(order).is_some()
+                || (context.source == crate::order_intake::RequestSource::Restock
+                    && retains.is_some())
         })
-        .map(|(member, order, context, sequence)| AcceptedOrderSave {
-            name: member.name.clone(),
-            role: member.role.clone(),
-            reagent: db.reagents.get(order.reagent).key.clone(),
-            specific: order.specific,
-            minimum_purity: order.minimum_purity,
-            remedy: order.remedy,
-            preferred_form: order.preferred_form,
-            amount_raw: order.amount.raw(),
-            plea: order.plea.clone(),
-            patience: order.patience,
-            waited: order.waited,
-            context: *context,
-            sequence: sequence.sequence,
-        })
+        .map(
+            |(member, order, context, sequence, retains)| AcceptedOrderSave {
+                name: member.name.clone(),
+                role: member.role.clone(),
+                reagent: db.reagents.get(order.reagent).key.clone(),
+                specific: order.specific,
+                minimum_purity: order.minimum_purity,
+                remedy: order.remedy,
+                preferred_form: order.preferred_form,
+                stock_request: retains
+                    .filter(|_| context.source == crate::order_intake::RequestSource::Restock)
+                    .map(|retains| retains.request.clone()),
+                amount_raw: order.amount.raw(),
+                plea: order.plea.clone(),
+                patience: order.patience,
+                waited: order.waited,
+                context: *context,
+                sequence: sequence.sequence,
+            },
+        )
         .collect();
     // Unrestored orders are still owed: a save quit before the lab finished
     // spawning must not silently drop the commitments it just loaded.
@@ -2595,6 +2626,47 @@ mod tests {
             assert_eq!(stored.0, today, "named: {named}");
             assert_eq!(label.0, "Kelotane");
         }
+    }
+
+    #[test]
+    fn a_staged_donation_keeps_its_sample_and_tray_position_across_save() {
+        use crate::analysis_reports::SampleId;
+        use crate::machines::DonationSlot;
+
+        let mut source = World::new();
+        source.insert_resource(db());
+        source.init_resource::<PendingWorldState>();
+        source.init_resource::<CachedWorldState>();
+        let machine = || (Machine::new(MachineKind::SupplyIntake), Transform::default());
+        let intake = source.spawn(machine()).id();
+        let mut bottle = Container::new(ContainerKind::Bottle);
+        let _ = bottle.solution.add(source.resource::<ChemDb>().reagent("kelotane"), Units::whole(7));
+        source.spawn((
+            bottle,
+            Label("Kelotane".into()),
+            Stored(intake),
+            DonationSlot(3),
+            SampleId(79),
+            Transform::default(),
+        ));
+        source.run_system_once(capture_world_cache).unwrap();
+        let save = source.resource::<CachedWorldState>().0.as_ref().unwrap();
+        let decoded: WorldSave = ron::from_str(&ron::to_string(save).unwrap()).unwrap();
+
+        let mut restored = World::new();
+        restored.insert_resource(db());
+        restored.insert_resource(PendingWorldState {
+            placed: decoded.placed,
+            ..default()
+        });
+        let intake = restored.spawn(machine()).id();
+        restored.run_system_once(restore_placed_items).unwrap();
+        let (stored, slot, sample, bottle) = restored
+            .query::<(&Stored, &DonationSlot, &SampleId, &Container)>()
+            .single(&restored)
+            .unwrap();
+        assert_eq!((stored.0, slot.0, sample.0), (intake, 3, 79));
+        assert_eq!(bottle.solution.total_volume(), Units::whole(7));
     }
 
     #[test]

@@ -1,5 +1,4 @@
-//! Opt-in full-game intake, staff navigation, treatment and LAN replication
-//! acceptance. Only installed by --medical-playtest; uses isolated appdata.
+//! Opt-in ticker lookup, intake, staff navigation, treatment and LAN smoke test.
 use super::*;
 use crate::{
     containers::{ActiveHand, CarrySlot, Container, ContainerKind, Hand, InventorySlot},
@@ -19,6 +18,8 @@ struct Checkpoint {
     #[entities]
     intake: Entity,
     #[entities]
+    bottle: Entity,
+    #[entities]
     patient: Entity,
     phase: u8,
 }
@@ -31,6 +32,9 @@ struct Run {
     opened: bool,
     offered: bool,
     visited: bool,
+    pickup_requested: bool,
+    #[cfg(feature = "trenchbroom")]
+    inspect_sent: bool,
     shots: std::collections::HashSet<&'static str>,
 }
 
@@ -73,6 +77,122 @@ fn finish(world: &mut World, message: String) {
     world.write_message(AppExit::Success);
 }
 
+fn face(world: &mut World, player: Entity, eye: Vec3, focus: Vec3) {
+    world.get_mut::<Transform>(player).unwrap().translation = eye;
+    let direction = (focus - eye).normalize();
+    let mut look = world.get_mut::<crate::player::Look>(player).unwrap();
+    look.yaw = (-direction.x).atan2(-direction.z);
+    look.pitch = direction.y.asin();
+}
+
+#[cfg(feature = "trenchbroom")]
+fn view_ticker(world: &mut World, local: Entity, elapsed: f32) {
+    use crate::machines::{Machine, MachineKind};
+
+    let Some(ticker) = world
+        .query_filtered::<&GlobalTransform, With<crate::lab::tb::SupplyBoard>>()
+        .iter(world)
+        .next()
+        .map(GlobalTransform::translation)
+    else {
+        return;
+    };
+    let mut benches: Vec<_> = world
+        .query::<(&Machine, &Transform)>()
+        .iter(world)
+        .filter(|(machine, _)| machine.kind == MachineKind::ChemMaster5000)
+        .map(|(_, at)| at.translation)
+        .collect();
+    benches.sort_by(|a, b| a.x.total_cmp(&b.x));
+    if benches.len() != 2 {
+        return;
+    }
+    let (bench, name, settle) = if elapsed < 5.0 {
+        (benches[0], "ticker-left-chemmaster", 4.0)
+    } else {
+        (benches[1], "ticker-right-chemmaster", 7.0)
+    };
+    let eye = (bench + Vec3::Z * 2.2).with_y(crate::player::EYE_HEIGHT);
+    face(world, local, eye, ticker.with_x(eye.x.lerp(ticker.x, 0.55)));
+    if elapsed > settle {
+        shot(world, name);
+    }
+}
+
+#[cfg(feature = "trenchbroom")]
+fn check_stock_lookup(world: &mut World, local: Entity) {
+    use bevy::input::keyboard::{Key, KeyboardInput, NativeKey};
+    use bevy::input::ButtonState;
+    use bevy::window::PrimaryWindow;
+    use crate::local_input::{Context, LocalInputFrame};
+
+    if matches!(world.get::<InteractionMode>(local), Some(InteractionMode::ReadingBook(_))) {
+        let mut actions = world.query::<&crate::ui::PanelAction>();
+        let db = world.resource::<ChemDb>();
+        let kelotane = db.reagent("kelotane");
+        let link = actions.iter(world).any(|action| match action {
+            crate::ui::PanelAction::NotebookStudy(recipe) => db
+                .reactions
+                .get(*recipe)
+                .product_ids()
+                .any(|product| product == kelotane),
+            _ => false,
+        });
+        let intake_directions = crate::ui::font_safe_text("Medical intake · Shared Storage · north wall");
+        let directions = world.query::<&Text>().iter(world).any(|text| text.0 == intake_directions);
+        if link && directions {
+            shot(world, "ticker-stock-book");
+        }
+        return;
+    }
+
+    let Some((ticker, at)) = world
+        .query_filtered::<(Entity, &GlobalTransform), With<crate::lab::tb::SupplyBoard>>()
+        .iter(world)
+        .next()
+        .map(|(entity, transform)| (entity, transform.translation()))
+    else {
+        return;
+    };
+    let target = at - Vec3::X * 0.95;
+    let eye = (target + Vec3::Z * 1.8).with_y(crate::player::EYE_HEIGHT);
+    face(world, local, eye, target);
+    let window = world.query_filtered::<Entity, With<PrimaryWindow>>().single(world).unwrap();
+    if !world.get::<Window>(window).unwrap().focused {
+        world.get_mut::<Window>(window).unwrap().focused = true;
+        return;
+    }
+    if world.resource::<Run>().inspect_sent
+        || world.resource::<LocalInputFrame>().context != Context::Roaming
+        || !world.get::<crate::interaction::Focus>(local).is_some_and(|focus| focus.target == Some(ticker))
+    {
+        return;
+    }
+    world.write_message(KeyboardInput {
+        key_code: world.resource::<crate::settings::Settings>().bindings.interact,
+        logical_key: Key::Unidentified(NativeKey::Unidentified),
+        state: ButtonState::Pressed,
+        text: None,
+        repeat: false,
+        window,
+    });
+    world.resource_mut::<Run>().inspect_sent = true;
+}
+
+#[cfg(feature = "trenchbroom")]
+fn capture_botany_stock(world: &mut World) {
+    if world.resource::<Run>().shots.contains("botany-stock-list") {
+        return;
+    }
+    world.resource_mut::<crate::ui::BookView>().show_department_stock(
+        Some(crate::orders::Department::Botany),
+        Some(crate::orders::Remedy::Pesticide),
+    );
+    if world.query::<&Text>().iter(world).any(|text| text.0 == "Amanitin") {
+        shot(world, "botany-stock-list");
+    }
+}
+
 fn seed(world: &mut World) -> Option<Checkpoint> {
     let solo = role(world) == "solo";
     let worker = world
@@ -87,9 +207,9 @@ fn seed(world: &mut World) -> Option<Checkpoint> {
         })
         .map(|(entity, _)| entity)?;
     let intake = world
-        .query::<(Entity, &crate::machines::Machine)>()
+        .query::<(Entity, &crate::machines::IntakeDepartment)>()
         .iter(world)
-        .find(|(_, machine)| machine.kind == crate::machines::MachineKind::SupplyIntake)
+        .find(|(_, intake)| intake.0 == crate::orders::Department::Medical)
         .map(|(entity, _)| entity)?;
     let patient = world
         .query::<(Entity, &CrewMember, &super::super::UtilityAgent)>()
@@ -126,7 +246,7 @@ fn seed(world: &mut World) -> Option<Checkpoint> {
         None,
     );
     let at = world.get::<Transform>(worker)?.translation;
-    world.spawn((
+    let bottle = world.spawn((
         Replicated,
         Container {
             kind: ContainerKind::Bottle,
@@ -140,11 +260,12 @@ fn seed(world: &mut World) -> Option<Checkpoint> {
         crate::analysis_reports::SampleId(901),
         crate::analysis_reports::ClippedReport(report),
         crate::until_we_leave_the_lab(),
-    ));
+    )).id();
     world.entity_mut(worker).insert(ActiveHand(Hand::Right));
     Some(Checkpoint {
         worker,
         intake,
+        bottle,
         patient,
         phase: 0,
     })
@@ -177,9 +298,36 @@ fn drive(world: &mut World) {
         .next()
         .map(|(entity, fixture)| (entity, fixture.clone()));
     let Some((entity, mut fixture)) = found else {
+        let solo = role(world) == "solo";
+        #[cfg(feature = "trenchbroom")]
+        if solo {
+            if elapsed < 8.0 {
+                view_ticker(world, local, elapsed);
+                return;
+            }
+            if elapsed < 12.0 {
+                check_stock_lookup(world, local);
+                return;
+            }
+            if elapsed < 14.0 && world.resource::<Run>().shots.contains("ticker-stock-book") {
+                capture_botany_stock(world);
+                return;
+            }
+            if !world.resource::<Run>().shots.contains("ticker-stock-book") {
+                let sent = world.resource::<Run>().inspect_sent;
+                let mode = world.get::<InteractionMode>(local);
+                let focus = world.get::<crate::interaction::Focus>(local).and_then(|focus| focus.target);
+                finish(world, format!("FAIL: ticker lookup did not show the Burns recipe. Inspect sent: {sent}. Mode: {mode:?}. Focus: {focus:?}.\n"));
+                return;
+            }
+            world.entity_mut(local).insert(InteractionMode::Roaming);
+            let interact = world.resource::<crate::settings::Settings>().bindings.interact;
+            world.resource_mut::<ButtonInput<KeyCode>>().release(interact);
+        }
         if authority && elapsed > 3.0 {
             if let Some(fixture) = seed(world) {
                 world.spawn((Replicated, fixture, crate::until_we_leave_the_lab()));
+                world.resource_mut::<Run>().phase_at = elapsed;
             }
         }
         return;
@@ -203,8 +351,7 @@ fn drive(world: &mut World) {
                 transform.translation = stand.with_y(crate::player::EYE_HEIGHT);
             }
         }
-        world.get_mut::<Transform>(local).unwrap().translation =
-            stand.with_y(crate::player::EYE_HEIGHT);
+        face(world, local, stand.with_y(crate::player::EYE_HEIGHT), at);
     }
     match fixture.phase {
         0 => {
@@ -220,9 +367,17 @@ fn drive(world: &mut World) {
             let open = matches!(world.get::<InteractionMode>(local), Some(InteractionMode::UsingMachine(machine)) if *machine == fixture.intake);
             if local == fixture.worker && open && age > 2.0 {
                 shot(world, "1-intake-action");
-                if !world.resource::<Run>().offered {
+                if let Some(review) = world
+                    .get::<crate::utility_ai::DonationReview>(fixture.intake)
+                    .filter(|review| review.can_donate() && !world.resource::<Run>().offered)
+                {
+                    let line = review.bottles.first().expect("one bottle at intake");
+                    assert_eq!((line.take, line.keep), (Units::whole(25), DOSE));
+                    let review = review.revision;
                     world.write_message(super::super::OfferAidRequested {
                         department: crate::orders::Department::Medical,
+                        review,
+                        cancel: false,
                     });
                     world.resource_mut::<Run>().offered = true;
                 }
@@ -260,11 +415,15 @@ fn drive(world: &mut World) {
                     world.resource::<ChemDb>(),
                 )[0]
                 .remaining;
-                if total == Units::whole(40) {
+                if total == Units::whole(30) {
                     assert!(
                         world.resource::<Run>().visited,
                         "staff must reach the intake before storing medicine"
                     );
+                    let mut overflow = world.query::<(&crate::analysis_reports::SampleId, &crate::containers::Stored, &Container)>();
+                    assert!(overflow.iter(world).any(|(sample, stored, bottle)| {
+                        sample.0 == 901 && stored.0 == fixture.intake && bottle.solution.total_volume() == super::DOSE
+                    }), "the original bottle holds the 5u that did not fit");
                     let at = target + Vec3::new(0.0, crate::crew::BODY_OFFSET, 3.0);
                     world
                         .get_mut::<Transform>(fixture.patient)
@@ -295,8 +454,18 @@ fn drive(world: &mut World) {
             }
         }
         2 => {
-            if local == fixture.worker && age > 1.0 {
+            if local == fixture.worker && age > 1.0 && !world.resource::<Run>().pickup_requested {
                 shot(world, "3-stored");
+                if world
+                    .get::<crate::containers::Stored>(fixture.bottle)
+                    .is_some_and(|stored| stored.0 == fixture.intake)
+                {
+                    world.write_message(crate::machines::TakeRequested {
+                        machine: fixture.intake,
+                        item: fixture.bottle,
+                    });
+                    world.resource_mut::<Run>().pickup_requested = true;
+                }
             }
             if authority {
                 let remaining = super::super::medical::shelf_readiness(
@@ -314,10 +483,13 @@ fn drive(world: &mut World) {
                 let resolved = world.resource::<MedicalCaseLedger>().iter().any(|case| {
                     case.patient == fixture.patient && case.status == MedicalCaseStatus::Resolved
                 });
-                if healed && resolved {
+                let reclaimed = world.query::<(&crate::analysis_reports::SampleId, &InventorySlot, &Container)>()
+                    .iter(world)
+                    .any(|(sample, slot, bottle)| sample.0 == 901 && slot.owner == fixture.worker && bottle.solution.total_volume() == DOSE);
+                if healed && resolved && reclaimed {
                     assert_eq!(
                         remaining,
-                        Units::whole(35),
+                        Units::whole(25),
                         "the mild burn must consume exactly one actual 5u dose"
                     );
                     fixture.phase = 3;
@@ -334,8 +506,8 @@ fn drive(world: &mut World) {
                     .find(|status| status.department == crate::orders::Department::Medical)
                     .unwrap();
                 assert_eq!(status.stock.len(), 5);
-                assert_eq!(status.stock[0].remaining, Units::whole(35));
-                assert_eq!(status.stock[0].doses, 7);
+                assert_eq!(status.stock[0].remaining, Units::whole(25));
+                assert_eq!(status.stock[0].doses, 5);
                 let operating_meter = world
                     .query::<&Text>()
                     .iter(world)
@@ -351,7 +523,7 @@ fn drive(world: &mut World) {
                 finish(
                     world,
                     format!(
-                        "PASS\nRole: {}\n30u labelled bottle donated through the real intake action message.\nStaff assessed and stored the actual batch.\nMild burn recovered through medicine; 40u became 35u.\nFive public class cards replicated with 7 complete burn doses and no operating meter.\n",
+                        "PASS\nRole: {}\n30u offered at a shelf with 25u room.\nStaff collected 25u, and the worker reclaimed 5u in the original bottle.\nMild burn recovered using one dose; 30u became 25u.\nFive class readings replicated with five burn doses.\n",
                         role
                     ),
                 );

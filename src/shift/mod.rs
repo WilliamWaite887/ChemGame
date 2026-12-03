@@ -1593,8 +1593,16 @@ impl Plugin for ProgressPlugin {
             )
             .add_systems(
                 Update,
-                (persist_progress, record_thwarting)
+                record_thwarting
                     .after(crate::cult::aftermath::AftermathUpdate)
+                    .run_if(in_state(AppState::Playing))
+                    .run_if(crate::session::career_session)
+                    .run_if(is_authority),
+            )
+            .add_systems(
+                PostUpdate,
+                // The physical snapshot captures this frame's bottle transfers here too.
+                persist_progress
                     .run_if(in_state(AppState::Playing))
                     .run_if(crate::session::career_session)
                     .run_if(is_authority),
@@ -1767,6 +1775,8 @@ struct ProgressSave {
     /// `utility_ai::supply`.
     #[serde(default)]
     department_supply: HashMap<Department, f32>,
+    #[serde(default)]
+    department_stock: crate::utility_ai::supply::ClassStock,
     /// Botany's beds: what each grows and how far along, dry or starved.
     /// `None` in a save from before the beds were real, which starts fresh.
     /// See `utility_ai::botany`.
@@ -2126,9 +2136,11 @@ fn load_progress(
     // the payout goes to the *department*, which is what `AidRecord` documents.
     if let Some(aid) = covert.aid.as_mut() {
         aid.restore(&save.department_aid, Entity::PLACEHOLDER);
+        aid.restart_collection_grace(covert.time.as_deref().map_or(0.0, Time::elapsed_secs));
     }
     if let Some(supplies) = covert.supplies.as_mut() {
         supplies.restore(&save.department_supply);
+        supplies.restore_classes(&save.department_stock);
     }
     if let (Some(beds), Some(saved)) = (covert.botany.as_mut(), save.botany_beds.as_ref()) {
         beds.restore(saved);
@@ -2213,6 +2225,7 @@ pub struct CovertPersistence<'w> {
     pub changeling: Option<ResMut<'w, crate::changeling::ChangelingState>>,
     pub admission: Option<ResMut<'w, crate::arc::director::Admission>>,
     medical_db: Option<Res<'w, crate::chem_data::ChemDb>>,
+    time: Option<Res<'w, Time>>,
 }
 
 /// Maps a holder entity to the crew name custody is saved under, and back.
@@ -2365,6 +2378,11 @@ fn persist_progress(
             .supplies
             .as_ref()
             .map(|supplies| supplies.snapshot())
+            .unwrap_or_default(),
+        department_stock: covert
+            .supplies
+            .as_ref()
+            .map(|supplies| supplies.snapshot_classes())
             .unwrap_or_default(),
         botany_beds: covert.botany.as_deref().cloned(),
     };
@@ -4121,6 +4139,8 @@ mod tests {
 
                 verified: None,
                 contributor_account: None,
+                source: None,
+                guarded: false,
             }],
             ..default()
         };
@@ -4154,7 +4174,7 @@ mod tests {
         supplies.restore(&restored.department_supply);
         assert_eq!(
             supplies.reading(Department::Engineering),
-            crate::utility_ai::StockLevel::Low
+            crate::utility_ai::StockLevel::Out
         );
         assert_eq!(
             supplies.reading(Department::Cargo),

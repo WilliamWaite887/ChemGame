@@ -56,13 +56,16 @@ mod tuning;
 mod work_review;
 mod work_trace;
 
+pub(crate) use aid::{DonationReview, MEDICAL_SHELF_DOSES};
+#[cfg(test)]
+pub(crate) use aid::{publish_donation_reviews, BottleReview};
 pub use aid::{
     AidBatch, AidBatchId, AidError, AidIntakes, AidProvenance, AidRecord, AidRefusal, AidState,
     OfferAidRequested, PublicAidStatus, StockLevel, StockReading,
 };
 #[cfg(test)]
 pub(crate) use botany::BEDS;
-pub(crate) use botany::{SHELF_TREATMENTS, SHELVES, TREATMENT};
+pub(crate) use botany::SHELVES;
 pub use botany::{
     BotanyJobCompleted, BotanyPlot, BotanyPlotState, BotanyProduceProvenance, BotanyWorkState,
     BOTANY_SECOND_CORE, CROP_REQUEST_YIELD, MAX_CROP_REQUESTS, TANK_REQUEST,
@@ -122,9 +125,8 @@ pub use service::{
     SERVICE_SECOND_CORE,
 };
 pub use social::{RoomAppeal, RoomAppealReason, SocialCooldowns};
+pub(crate) use supply::stock_classes;
 pub use supply::DepartmentSupplies;
-pub(crate) use aid::MEDICAL_SHELF_DOSES;
-pub(crate) use supply::{class_name, stock_classes, STOCK_PER_UNIT};
 pub use tuning::{
     ActionTuning, AppealWeights, BreakThresholds, NeedRates, NeedsTuning, StartingNeeds,
     TuningError,
@@ -3602,8 +3604,27 @@ fn face_authored_work(
     }
 }
 
+#[derive(Component)]
+pub(super) struct RefrigeratedPrep(ReservationOwner);
+
+fn job_stock(kind: &str) -> Option<crate::orders::Remedy> {
+    use crate::orders::Remedy;
+    Some(match kind {
+        "security.evidence" => Remedy::EvidenceCleaner,
+        cargo_pilot::CARGO_DISPATCH_JOB => Remedy::PackingFoam,
+        "cargo.sort" => Remedy::EquipmentLubricant,
+        janitor::CLEAN_FLOOR_KIND => Remedy::FloorCleaner,
+        "service.prepare" | "bridge.monitor" => Remedy::Refrigerant,
+        "bridge.comms" => Remedy::ContactCleaner,
+        _ => return None,
+    })
+}
+
 fn perform_reference_actions(
+    mut commands: Commands,
     board: Option<Res<JobBoard>>,
+    mut supplies: Option<ResMut<DepartmentSupplies>>,
+    mut started: Local<std::collections::HashMap<Entity, u64>>,
     targets: Query<&Transform>,
     mut agents: Query<(
         Entity,
@@ -3612,10 +3633,16 @@ fn perform_reference_actions(
         Option<&Transform>,
     )>,
 ) {
+    started.retain(|entity, instance| {
+        agents
+            .get(*entity)
+            .is_ok_and(|(_, action, ..)| action.instance == *instance)
+    });
     for (entity, mut action, mut activity, at) in &mut agents {
         if action.phase != ActionPhase::Performing {
             continue;
         }
+        let mut ticket = None;
         if let Some(board) = board
             .as_deref()
             .filter(|_| action.key.action == UtilityActionId::PerformJob)
@@ -3624,15 +3651,15 @@ fn perform_reference_actions(
                 agent: entity,
                 action_instance: action.instance,
             };
-            let valid = board
+            ticket = board
                 .ticket(JobTicketId(action.key.target_key))
-                .is_some_and(|ticket| {
+                .filter(|ticket| {
                     ticket.state == JobTicketState::Claimed(claim)
                         && ticket
                             .subject
                             .is_none_or(|subject| targets.contains(subject))
                 });
-            if !valid {
+            if ticket.is_none() {
                 action.finish(ActionResult::InvalidTarget);
                 continue;
             }
@@ -3655,6 +3682,26 @@ fn perform_reference_actions(
                 if !in_handling_reach(at.translation, destination) {
                     action.finish(ActionResult::Unreachable);
                     continue;
+                }
+            }
+        }
+        if let Some(ticket) = ticket {
+            if let Some(class) = job_stock(&ticket.kind).filter(|_| !started.contains_key(&entity))
+            {
+                started.insert(entity, action.instance);
+                let stocked = supplies
+                    .as_deref_mut()
+                    .and_then(|supplies| supplies.use_class(ticket.domain.department(), class));
+                if ticket.kind == "service.prepare" && stocked == Some(true) {
+                    commands.entity(entity).insert(RefrigeratedPrep(ReservationOwner {
+                        agent: entity,
+                        action_instance: action.instance,
+                    }));
+                } else if stocked == Some(false) {
+                    let extra = action.perform_for * 0.5;
+                    action.perform_for += extra;
+                    action.minimum_commitment += extra;
+                    action.timeout += extra;
                 }
             }
         }
@@ -5371,7 +5418,7 @@ mod tests {
                         .world()
                         .resource::<DepartmentSupplies>()
                         .pace_scale(crate::orders::Department::Cargo);
-                assert!(paced > base);
+                assert_eq!(paced, base);
                 assert_eq!(action.perform_for, paced);
                 assert_eq!(action.minimum_commitment, paced);
             }
@@ -6707,87 +6754,58 @@ mod tests {
     /// dropping the `pace_scale` from `select_reference_actions`: both lengths
     /// come out the same.
     #[test]
-    fn a_department_out_of_supplies_takes_longer_over_the_same_job() {
-        let stocked = job_length_with_cargo_supplies(1.0);
-        assert_eq!(
-            stocked, 4.0,
-            "a stocked department works at the authored pace"
-        );
-        let mut empty = DepartmentSupplies::default();
-        empty.restore(&HashMap::from([(crate::orders::Department::Cargo, 0.0)]));
-        let expected = 4.0 * empty.pace_scale(crate::orders::Department::Cargo);
-        assert!(expected > 4.0);
-        assert_eq!(job_length_with_cargo_supplies(0.0), expected);
-    }
-
-    /// How long a Cargo worker commits to a 4-second job, given Cargo's supply.
-    fn job_length_with_cargo_supplies(level: f32) -> f32 {
-        let mut app = App::new();
-        let areas = crate::lab::WalkableAreas::from_floor_plan();
-        let mut supplies = DepartmentSupplies::default();
-        supplies.restore(&HashMap::from([(crate::orders::Department::Cargo, level)]));
-        app.init_resource::<Time>()
-            .init_resource::<CrewPosts>()
-            .init_resource::<crate::crew::Departments>()
-            .init_resource::<UtilitySpots>()
-            .init_resource::<ReservationBook>()
-            .init_resource::<UtilityDecisionLog>()
-            .init_resource::<JobBoard>()
-            .insert_resource(supplies)
-            .insert_resource(crate::nav::NavGraph::build(&areas, crate::nav::NAV_RADIUS))
-            .insert_resource(areas)
-            .add_message::<UtilityActionResolved>()
-            .add_systems(Update, (select_reference_actions, ApplyDeferred).chain());
-        app.world_mut()
-            .resource_mut::<JobBoard>()
-            .publish(JobTicket {
-                id: JobTicketId(91),
-                domain: JobDomain::Cargo,
-                kind: "cargo.sort".into(),
-                target: ActionTarget::Point(Vec3::new(2.0, 0.0, 0.0)),
-                subject: None,
-                reservation: ReservationKey("utility.spot.cargo.sort".into()),
-                reservation_capacity: 1,
-                bucket: UtilityBucket::Routine,
-                urgency: Normalized::ONE,
-                required_capability: JobCapability::new("cargo.sort"),
-                created_at: 0.0,
-                deadline: None,
-                risk: Normalized::ZERO,
-                perform_seconds: 4.0,
-                state: JobTicketState::Available,
-            })
-            .unwrap();
-        let worker = app
-            .world_mut()
-            .spawn((
-                CrewMember {
-                    name: "Clerk Nwosu".into(),
-                    role: "Cargo".into(),
-                },
-                Transform::from_xyz(-2.0, crate::crew::BODY_OFFSET, 0.0),
-                Body::default(),
-                Bloodstream::default(),
-                CrewRoute::standing(),
-                UtilityControlBundle::new(UtilityAgent::new(23, 0)),
-                NpcJobProfile::new(
-                    JobDomain::Cargo,
-                    NarrativeTier::Support,
-                    [JobCapability::new("cargo.sort")],
-                ),
-            ))
-            .id();
-        for _ in 0..40 {
-            app.world_mut()
-                .resource_mut::<Time>()
-                .advance_by(std::time::Duration::from_secs_f32(0.1));
+    fn cargo_draws_one_unit_when_the_job_starts_and_slows_only_when_its_shelf_is_empty() {
+        use crate::orders::{Department, Remedy};
+        for (level, expected, after) in [(1.0, 4.0, 24), (0.0, 6.0, 0)] {
+            let mut app = App::new();
+            let mut supplies = DepartmentSupplies::default();
+            supplies.restore_classes(&HashMap::from([(
+                Department::Cargo,
+                HashMap::from([(
+                    Remedy::EquipmentLubricant,
+                    chem_sim::Units::from_f64(25.0 * level),
+                )]),
+            )]));
+            app.init_resource::<JobBoard>()
+                .insert_resource(supplies)
+                .add_systems(Update, perform_reference_actions);
+            let id = JobTicketId(91);
+            let mut action = performing_on(UtilityActionId::PerformJob, id);
+            action.perform_for = 4.0;
+            action.minimum_commitment = 4.0;
+            action.target = Some(ActionTarget::Point(Vec3::ZERO));
+            let owner = app
+                .world_mut()
+                .spawn((Transform::default(), action.clone(), NpcActivity::Working))
+                .id();
+            let mut ticket =
+                scale_ticket(id.0, JobDomain::Cargo, &JobCapability::new("cargo.sort"));
+            ticket.kind = "cargo.sort".into();
+            ticket.target = ActionTarget::Point(Vec3::ZERO);
+            let mut board = app.world_mut().resource_mut::<JobBoard>();
+            board.publish(ticket).unwrap();
+            board
+                .claim(
+                    id,
+                    ReservationOwner {
+                        agent: owner,
+                        action_instance: action.instance,
+                    },
+                )
+                .unwrap();
             app.update();
-            if let Some(action) = app.world().get::<CurrentAction>(worker) {
-                assert_eq!(action.key.action, UtilityActionId::PerformJob);
-                return action.perform_for;
-            }
+            app.update();
+            assert_eq!(
+                app.world().get::<CurrentAction>(owner).unwrap().perform_for,
+                expected
+            );
+            assert_eq!(
+                app.world()
+                    .resource::<DepartmentSupplies>()
+                    .class_amount(Department::Cargo, Remedy::EquipmentLubricant),
+                chem_sim::Units::whole(after)
+            );
         }
-        panic!("Clerk Nwosu never took the job");
     }
 
     fn duty_target(post_is_occupied: bool) -> Vec3 {

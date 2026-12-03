@@ -2590,12 +2590,10 @@
 "range" "5.5"
 "shadows_enabled" "false"
 }
-// The Mixing Hall's supply board, hung over the line of the two benches and
-// lettered on both faces: the most pressing department need, and who else is
-// short (`lab::intake_signs`).
+// Department stock ticker on the east wall between the ChemMasters.
 {
 "classname" "supply_board"
-"origin" "88 30 106"
+"origin" "211 80 103"
 "angles" "0 0 0"
 }
 // The Supply Dock.

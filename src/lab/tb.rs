@@ -558,14 +558,13 @@ pub struct RoomSign {
     pub text: String,
 }
 
-/// The Mixing Hall's supply board, hung where the chemist works: the most
-/// pressing department need, and who else is short. Dressed and kept current
+/// The Mixing Hall's wall ticker, above the ChemMasters. Dressed and kept current
 /// by `lab::intake_signs`.
 #[point_class(
     classname("supply_board"),
     base(Transform),
     color(255 160 64),
-    size(-52 -4 -10, 52 4 10),
+    size(-92 -4 -22, 92 4 22),
 )]
 #[derive(Debug, Clone, Default)]
 pub struct SupplyBoard;
@@ -757,6 +756,7 @@ fn glyph_rows(character: char) -> [u8; 7] {
         '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
         '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
         '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
+        '%' => [0b11001, 0b11010, 0b00100, 0b00100, 0b01000, 0b10110, 0b00110],
         '&' => [0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101],
         '/' => [0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b00000, 0b00000],
         '<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],

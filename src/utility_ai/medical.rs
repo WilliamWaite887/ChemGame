@@ -1707,6 +1707,7 @@ pub(super) fn shelf_readiness(
                 partial,
                 incoming: Units::ZERO,
                 shared,
+                ..Default::default()
             }
         })
         .collect()

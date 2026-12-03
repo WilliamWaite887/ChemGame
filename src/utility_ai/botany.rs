@@ -105,7 +105,7 @@ const GROWTH_PER_SECOND: f32 = 1.0 / 300.0;
 /// Below this a bed is watered, or fed.
 const TOP_UP_BELOW: f32 = 0.35;
 /// What one feed takes from the nutrient tank, which is Botany's supply level.
-pub(super) const FEED_DRAW: f32 = 0.05;
+pub(super) const FEED_DRAW: f32 = super::supply::STOCK_PER_UNIT;
 /// Chance per step that a bed picks up pests or blight.
 const OUTBREAK_CHANCE: f64 = 1.0 / 360.0;
 /// A dry or starved bed, or a crop left sitting ripe, is this much likelier to.
@@ -1168,9 +1168,17 @@ fn ask_for_botany_remedies(
     if !tank_dry {
         super::remedies::withdraw_restock(&mut commands, TANK_REQUEST, &visitors);
     }
-    let tank_coming = intakes
-        .as_deref()
-        .is_some_and(|intakes| intakes.stock_on_its_way(JobDomain::Botany, now));
+    let incoming = |class| {
+        intakes.as_deref().map_or(Units::ZERO, |intakes| {
+            intakes.incoming_for(
+                Department::Botany,
+                class,
+                now - super::aid::COLLECTION_GRACE_SECONDS,
+                &db,
+            )
+        })
+    };
+    let tank_coming = incoming(Remedy::Fertiliser).is_positive();
     // Grower Aleksy asks as soon as the tank runs low (`botanist`): while his
     // thread is there, he gets the first minute to ask himself. Nobody asks
     // while someone, Aleksy included, is already at the counter for it.
@@ -1189,8 +1197,13 @@ fn ask_for_botany_remedies(
     let tank_dry = tank_dry && !aleksy_first && !tank_asked && !tank_coming;
     // What each bed needs from the window: only what its shelf cannot give.
     let window = |plot: &BotanyPlot| {
-        plot.awaiting
-            .filter(|remedy| state.treatments(*remedy) == 0)
+        plot.awaiting.filter(|remedy| {
+            let stored = state
+                .shelves
+                .get(remedy)
+                .map_or(Units::ZERO, |shelf| shelf.working);
+            stored < TREATMENT && stored + incoming(*remedy) < TREATMENT
+        })
     };
     for (visitor, retains, _) in &visitors {
         if let Some(plot) = retains
@@ -1379,6 +1392,7 @@ fn receive_botany_remedies(
     mut receipts: MessageReader<DeliveryReceipt>,
     mut state: ResMut<BotanyWorkState>,
     mut supplies: Option<ResMut<super::supply::DepartmentSupplies>>,
+    intakes: Option<Res<super::AidIntakes>>,
     mut asks: ResMut<BotanyAsks>,
     mut radio: Option<ResMut<RadioLog>>,
 ) {
@@ -1402,7 +1416,20 @@ fn receive_botany_remedies(
         let working = units_that_work(&receipt.accepted, remedy, &db);
         let line = if working >= Units::whole(REMEDY_UNITS) {
             if remedy == Remedy::Fertiliser {
-                stock_tank(&mut state, supplies.as_deref_mut(), &receipt.accepted, working, &db);
+                let reserved = intakes.as_deref().map_or(Units::ZERO, |intakes| {
+                    intakes.incoming_for(Department::Botany, remedy, f32::NEG_INFINITY, &db)
+                });
+                let room = supplies.as_deref().map_or(working, |supplies| {
+                    supplies.class_room(Department::Botany, remedy)
+                });
+                let landed = working.min((room - reserved).clamp_non_negative());
+                if landed.is_positive() {
+                    let volume = receipt.accepted.total_volume();
+                    let share =
+                        Units::from_f64(volume.as_f64() * landed.as_f64() / working.as_f64());
+                    let portion = receipt.accepted.clone().split(share);
+                    stock_tank(&mut state, supplies.as_deref_mut(), &portion, landed, &db);
+                }
                 "That'll feed them. Topping the tank up now.".to_string()
             } else {
                 let mut leftover = receipt.accepted.clone();
@@ -1484,7 +1511,9 @@ pub(super) fn shelf_readings(
 ) -> Vec<super::aid::StockReading> {
     SHELVES
         .into_iter()
-        .filter(|class| supplies.is_none_or(|supplies| supplies.class_online(*class)))
+        .filter(|class| {
+            supplies.is_none_or(|supplies| supplies.class_online(Department::Botany, *class))
+        })
         .map(|class| {
             let working = state
                 .shelves
@@ -1499,6 +1528,7 @@ pub(super) fn shelf_readings(
                 partial: working - TREATMENT * treatments as i32,
                 incoming: Units::ZERO,
                 shared: false,
+                ..Default::default()
             }
         })
         .collect()

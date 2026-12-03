@@ -50,6 +50,8 @@ mod hatch;
 #[cfg(feature = "trenchbroom")]
 mod intake_signs;
 #[cfg(feature = "trenchbroom")]
+pub(crate) use intake_signs::ticker_priority;
+#[cfg(feature = "trenchbroom")]
 mod installations;
 
 pub const ROOM_HEIGHT: f32 = 3.2;

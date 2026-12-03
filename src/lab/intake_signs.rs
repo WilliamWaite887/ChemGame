@@ -6,8 +6,8 @@
 //! - the intake's power light, lit by the same reading: steady while stocked,
 //!   a slow amber pulse when low, a fast red one when out, dark while the
 //!   department takes nothing from Chemistry;
-//! - the Mixing Hall's supply board, naming the most pressing need and who
-//!   else is short.
+//! - the Mixing Hall's wall ticker, showing all seven departments and the
+//!   most pressing shortage.
 //!
 //! Presentation only, run on every peer. Everything it reads replicates:
 //! `IntakeDepartment`, `DonationSealed`, and the `PublicDepartmentStatus` and
@@ -16,10 +16,13 @@
 
 use bevy::prelude::*;
 
-use super::tb::{pixel_sign_text_mesh, SupplyBoard, SIGN_TEXT_MARGIN};
+use super::tb::{pixel_sign_text_mesh, SIGN_TEXT_MARGIN};
 use crate::machines::{DonationSealed, IntakeDepartment};
 use crate::orders::Department;
 use crate::utility_ai::{PublicAidStatus, PublicDepartmentStatus, StockLevel};
+
+mod ticker;
+pub(crate) use ticker::priority as ticker_priority;
 
 /// The plaque over a box, and where it hangs on the box's root: centred over
 /// its top edge, flat to the wall behind it.
@@ -27,9 +30,6 @@ const PLAQUE: Vec2 = Vec2::new(1.0, 0.34);
 const PLAQUE_AT: Vec3 = Vec3::new(0.0, 0.6, -0.15);
 const PLAQUE_DEPTH: f32 = 0.04;
 const BAND_HEIGHT: f32 = 0.05;
-/// The supply board: wide enough for a department, its need and its room.
-const BOARD: Vec2 = Vec2::new(2.6, 0.5);
-const BOARD_DEPTH: f32 = 0.06;
 
 /// How a department's stock reads on its signs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -62,11 +62,11 @@ impl Stock {
 
     fn word(self) -> &'static str {
         match self {
-            Stock::Out => "OUT",
+            Stock::Out => "DEPLETED",
             Stock::Low => "LOW",
             Stock::Stocked => "STOCKED",
-            Stock::Unneeded => "NOT NEEDED YET",
-            Stock::Untaken => "TAKES NO STOCK",
+            Stock::Unneeded => "STANDBY",
+            Stock::Untaken => "INTAKE INACTIVE",
         }
     }
 
@@ -85,7 +85,7 @@ impl Stock {
 /// What a box's plaque says under its name.
 fn plaque_line(stock: Stock, sealed: bool) -> &'static str {
     if sealed {
-        "PICKUP PENDING"
+        "COLLECTION PENDING"
     } else {
         stock.word()
     }
@@ -120,12 +120,8 @@ struct SignLine {
     tall: f32,
 }
 
-/// How tall each line's lettering is: a plaque's department and state, and
-/// the supply board's need and its "also" line.
 const NAME_TALL: f32 = 0.1;
 const STATE_TALL: f32 = 0.06;
-const NEED_TALL: f32 = 0.14;
-const ALSO_TALL: f32 = 0.08;
 
 /// Lettering `tall` high and no wider than `width`, centred on the origin.
 fn lettering(text: &str, width: f32, tall: f32) -> Mesh {
@@ -136,30 +132,25 @@ fn lettering(text: &str, width: f32, tall: f32) -> Mesh {
 #[derive(Component)]
 struct PlaqueOf(Entity);
 
-/// Which of the supply board's two lines this is.
-#[derive(Component)]
-struct BoardLine(usize);
-
 #[derive(Resource)]
 struct SignAssets {
     plaque: Handle<Mesh>,
     band: Handle<Mesh>,
-    board: Handle<Mesh>,
     backing: Handle<StandardMaterial>,
     lettering: Handle<StandardMaterial>,
 }
 
 pub(super) fn register(app: &mut App) {
-    app.add_systems(OnEnter(crate::AppState::Playing), load_sign_assets)
+    app.add_systems(OnEnter(crate::AppState::Playing), (load_sign_assets, ticker::load_assets))
         .add_systems(
             Update,
             (
                 find_intake_lamps,
                 drive_intake_lamps,
                 dress_plaques,
-                dress_boards,
+                ticker::dress,
                 write_plaque_lines,
-                write_board_lines,
+                ticker::refresh,
                 redraw_sign_lines,
             )
                 .chain()
@@ -175,7 +166,6 @@ fn load_sign_assets(
     commands.insert_resource(SignAssets {
         plaque: meshes.add(Cuboid::new(PLAQUE.x, PLAQUE.y, PLAQUE_DEPTH)),
         band: meshes.add(Cuboid::new(PLAQUE.x, BAND_HEIGHT, PLAQUE_DEPTH * 0.5)),
-        board: meshes.add(Cuboid::new(BOARD.x, BOARD.y, BOARD_DEPTH)),
         backing: materials.add(StandardMaterial {
             base_color: Color::srgb(0.025, 0.035, 0.045),
             perceptual_roughness: 0.82,
@@ -326,142 +316,40 @@ fn dress_plaques(
     }
 }
 
-/// Letters the supply board on both faces, its two lines kept current by
-/// [`write_board_lines`].
-fn dress_boards(
-    mut commands: Commands,
-    assets: Option<Res<SignAssets>>,
-    boards: Query<Entity, (With<SupplyBoard>, Without<Dressed>)>,
-) {
-    let Some(assets) = assets else {
-        return;
-    };
-    for board in &boards {
-        let face = BOARD_DEPTH * 0.51;
-        commands
-            .entity(board)
-            .insert((Dressed, Visibility::default()))
-            .with_children(|parent| {
-                parent.spawn((
-                    Name::new("supply board"),
-                    Mesh3d(assets.board.clone()),
-                    MeshMaterial3d(assets.backing.clone()),
-                ));
-                for side in [Quat::IDENTITY, Quat::from_rotation_y(std::f32::consts::PI)] {
-                    for (line, (y, tall)) in [(0.09, NEED_TALL), (-0.13, ALSO_TALL)]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        parent.spawn((
-                            BoardLine(line),
-                            SignLine {
-                                shown: String::new(),
-                                width: BOARD.x * 0.94,
-                                tall,
-                            },
-                            Mesh3d::default(),
-                            MeshMaterial3d(assets.lettering.clone()),
-                            Transform::from_translation(side * Vec3::new(0.0, y, face))
-                                .with_rotation(side),
-                        ));
-                    }
-                }
-            });
-    }
-}
-
 fn write_plaque_lines(
     intakes: Query<(&IntakeDepartment, Has<DonationSealed>)>,
     rows: Query<&PublicDepartmentStatus>,
+    aid: Query<&PublicAidStatus>,
     mut lines: Query<(&PlaqueOf, &mut SignLine)>,
 ) {
     for (of, mut line) in &mut lines {
         let Ok((department, sealed)) = intakes.get(of.0) else {
             continue;
         };
-        let text = plaque_line(Stock::of(department.0, status_of(&rows, department.0)), sealed);
-        if line.shown != text {
-            line.shown = text.to_string();
+        let text = if !sealed {
+            ticker_priority(aid.iter().filter(|aid| aid.department == department.0)).map(
+                |(department, class, level)| {
+                    format!(
+                        "{} {}",
+                        crate::utility_ai::supply::stock_name(department, class),
+                        if level == StockLevel::Out { "DEPLETED" } else { "LOW" }
+                    )
+                },
+            )
+        } else {
+            None
         }
-    }
-}
-
-fn write_board_lines(
-    rows: Query<&PublicDepartmentStatus>,
-    aid: Query<&PublicAidStatus>,
-    mut lines: Query<(&BoardLine, &mut SignLine)>,
-) {
-    let statuses: Vec<PublicDepartmentStatus> = rows.iter().copied().collect();
-    let shelves: Vec<&PublicAidStatus> = aid.iter().collect();
-    let (first, second) = board_lines(&statuses, &shelves);
-    for (which, mut line) in &mut lines {
-        let text = if which.0 == 0 { &first } else { &second };
-        if &line.shown != text {
-            line.shown = text.clone();
-        }
-    }
-}
-
-/// The supply board's two lines: the most pressing need (out before low, in
-/// the station's department order), what it takes and how much room it has;
-/// then who else is short. A department short on a treatment shelf names
-/// that shelf's class, as Medical always does.
-fn board_lines(
-    statuses: &[PublicDepartmentStatus],
-    shelves: &[&PublicAidStatus],
-) -> (String, String) {
-    let mut short: Vec<(Stock, Department)> = Department::ALL
-        .into_iter()
-        .filter_map(|department| {
-            let stock = Stock::of(
-                department,
-                statuses.iter().find(|s| s.department == department),
-            );
-            matches!(stock, Stock::Out | Stock::Low).then_some((stock, department))
-        })
-        .collect();
-    short.sort_by_key(|(stock, _)| *stock);
-    let Some(&(stock, department)) = short.first() else {
-        return ("SUPPLIES STOCKED".into(), String::new());
-    };
-    let status = statuses.iter().find(|s| s.department == department);
-    let short_shelf = shelves
-        .iter()
-        .find(|aid| aid.department == department)
-        .and_then(|aid| aid.stock.iter().min_by_key(|reading| reading.level))
-        .filter(|reading| status.is_some_and(|status| reading.level == status.supply));
-    let what = if let Some(reading) = short_shelf {
-        reading.injury.to_uppercase()
-    } else if department == Department::Medical {
-        String::new()
-    } else {
-        let class = crate::utility_ai::stock_classes(department)
-            .first()
-            .map_or("", |class| crate::utility_ai::class_name(*class));
-        let room = status.and_then(|s| s.supply_percent).map(|percent| {
-            (f32::from(100 - percent.min(100)) / 100.0 / crate::utility_ai::STOCK_PER_UNIT).floor()
-                as u32
+        .unwrap_or_else(|| {
+            plaque_line(
+                Stock::of(department.0, status_of(&rows, department.0)),
+                sealed,
+            )
+            .to_string()
         });
-        match room {
-            Some(room) => format!("{} - ROOM {room}U", class.to_uppercase()),
-            None => class.to_uppercase(),
+        if line.shown != text {
+            line.shown = text;
         }
-    };
-    let first = [department.label().to_uppercase(), stock.word().into(), what]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" - ");
-    let others: Vec<String> = short[1..]
-        .iter()
-        .map(|(stock, department)| format!("{} {}", department.label().to_uppercase(), stock.word()))
-        .collect();
-    let second = if others.is_empty() {
-        String::new()
-    } else {
-        format!("ALSO {}", others.join(" - "))
-    };
-    (first, second)
+    }
 }
 
 /// Rebuilds a line's lettering when what it shows has changed. A blank line
@@ -483,6 +371,8 @@ fn redraw_sign_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orders::Remedy;
+    use chem_sim::Units;
 
     /// Builds the schedule, which is where two of a system's own parameters
     /// that clash (B0001) would panic: a clash no build or other test sees.
@@ -494,16 +384,15 @@ mod tests {
             find_intake_lamps,
             drive_intake_lamps,
             dress_plaques,
-            dress_boards,
+            ticker::dress,
             write_plaque_lines,
-            write_board_lines,
+            ticker::refresh,
             redraw_sign_lines,
         ));
         schedule.initialize(&mut world).unwrap();
     }
 
-    /// The board's "also" line is blank most of the time. Falsified by
-    /// giving it an empty mesh, which Bevy logs as a slab use-after-free.
+    /// An empty mesh would cause a slab use-after-free error in Bevy.
     #[test]
     fn a_blank_line_has_no_mesh() {
         let mut app = App::new();
@@ -513,8 +402,8 @@ mod tests {
             app.world_mut().spawn((
                 SignLine {
                     shown: shown.into(),
-                    width: BOARD.x * 0.94,
-                    tall: ALSO_TALL,
+                    width: ticker::BOARD.x * 0.94,
+                    tall: ticker::FOOTER_TALL,
                 },
                 Mesh3d::default(),
             ));
@@ -532,52 +421,84 @@ mod tests {
         }
     }
 
-    /// Out outranks low, and the board says what it takes and how much will
-    /// fit: everything the chemist needs to choose a batch from the bench.
-    #[test]
-    fn the_board_names_the_most_pressing_need_then_who_else_is_short() {
-        let statuses = [
-            status(Department::Security, StockLevel::Low, 20),
-            status(Department::Botany, StockLevel::Out, 2),
-            status(Department::Cargo, StockLevel::Stocked, 90),
-        ];
-        let (first, second) = board_lines(&statuses, &[]);
-        assert_eq!(first, "BOTANY - OUT - FERTILISER - ROOM 24U");
-        assert_eq!(second, "ALSO SECURITY LOW");
-    }
-
-    /// A department short on a treatment shelf, not its reserve, names the
-    /// shelf. Falsified by naming the tank while it is pesticide that is out.
-    #[test]
-    fn a_short_shelf_names_its_class() {
-        let botany = PublicAidStatus {
-            department: Department::Botany,
+    fn shelf(
+        department: Department,
+        stock: Vec<crate::utility_ai::StockReading>,
+    ) -> PublicAidStatus {
+        PublicAidStatus {
+            department,
             state: None,
             claimed_label: None,
-            stock: vec![crate::utility_ai::StockReading {
-                injury: "Pesticide".into(),
-                level: StockLevel::Out,
-                doses: 0,
-                remaining: chem_sim::Units::ZERO,
-                partial: chem_sim::Units::ZERO,
-                incoming: chem_sim::Units::ZERO,
-                shared: false,
-            }],
+            stock,
             notice: None,
-        };
-        let statuses = [status(Department::Botany, StockLevel::Out, 80)];
-        assert_eq!(board_lines(&statuses, &[&botany]).0, "BOTANY - OUT - PESTICIDE");
+        }
+    }
+
+    fn reading(class: Remedy, level: StockLevel) -> crate::utility_ai::StockReading {
+        crate::utility_ai::StockReading {
+            class: Some(class),
+            level,
+            ..default()
+        }
     }
 
     #[test]
-    fn a_department_that_takes_no_stock_never_reaches_the_board() {
-        let untaken = PublicDepartmentStatus {
-            supply: StockLevel::Out,
-            supply_percent: Some(0),
-            takes_stock: false,
-            ..PublicDepartmentStatus::empty(Department::Engineering)
-        };
-        assert_eq!(board_lines(&[untaken], &[]).0, "SUPPLIES STOCKED");
+    fn ticker_prioritizes_an_empty_shelf_without_a_delivery() {
+        let security = shelf(
+            Department::Security,
+            vec![reading(Remedy::Restraint, StockLevel::Low)],
+        );
+        let mut fertilizer = reading(Remedy::Fertiliser, StockLevel::Out);
+        fertilizer.incoming = chem_sim::Units::whole(10);
+        let botany = shelf(
+            Department::Botany,
+            vec![fertilizer, reading(Remedy::Pesticide, StockLevel::Out)],
+        );
+        assert_eq!(
+            ticker_priority([&botany, &security]),
+            Some((Department::Botany, Remedy::Pesticide, StockLevel::Out))
+        );
+        assert_eq!(
+            ticker_priority([
+                &shelf(Department::Botany, vec![botany.stock[0].clone()]),
+                &security
+            ]),
+            Some((Department::Security, Remedy::Restraint, StockLevel::Low))
+        );
+    }
+
+    #[test]
+    fn ticker_bars_use_on_hand_capacity_and_exclude_inbound_stock() {
+        let mut later = reading(Remedy::Sealant, StockLevel::Stocked);
+        later.later = true;
+        later.capacity = Units::whole(25);
+        later.remaining = Units::whole(20);
+        let mut coolant = reading(Remedy::Coolant, StockLevel::Low);
+        coolant.capacity = Units::whole(25);
+        coolant.remaining = Units::whole(10);
+        coolant.incoming = Units::whole(15);
+        assert_eq!(ticker::fill_fraction(&[later, coolant]), Some(0.6));
+        assert_eq!(ticker::fill_fraction(&[]), None);
+    }
+
+    #[test]
+    fn ticker_footer_distinguishes_stock_data_nominal_and_restock() {
+        assert_eq!(
+            ticker::footer(None, false),
+            ("AWAITING STOCK DATA".into(), None)
+        );
+        assert_eq!(
+            ticker::footer(None, true),
+            ("STATION NOMINAL".into(), Some(StockLevel::Stocked))
+        );
+        assert_eq!(
+            ticker::footer(Some((Department::Engineering, Remedy::Coolant, StockLevel::Out)), true),
+            ("RESTOCK REQUIRED - Engineering / Coolant".into(), Some(StockLevel::Out))
+        );
+        assert_eq!(
+            ticker::footer(Some((Department::Engineering, Remedy::Coolant, StockLevel::Low)), true),
+            ("RESTOCK ADVISORY - Engineering / Coolant".into(), Some(StockLevel::Low))
+        );
     }
 
     /// Every sign line reads the right way up: its lettering starts at the
@@ -586,12 +507,17 @@ mod tests {
     /// margin, which drew the plaques' lettering backwards and upside down.
     #[test]
     fn every_sign_line_reads_the_right_way_up_and_fits() {
-        let longest_board = "ENGINEERING - OUT - SUPPRESSANT - ROOM 25U";
+        let longest_board = "RESTOCK REQUIRED - ENGINEERING / FIRE SUPPRESSANT";
         for (text, width, tall, sign) in [
             ("ENGINEERING", PLAQUE.x * 0.9, NAME_TALL, PLAQUE),
-            ("PICKUP PENDING", PLAQUE.x * 0.9, STATE_TALL, PLAQUE),
-            (longest_board, BOARD.x * 0.94, NEED_TALL, BOARD),
-            ("ALSO SECURITY LOW - MEDICAL OUT", BOARD.x * 0.94, ALSO_TALL, BOARD),
+            ("COLLECTION PENDING", PLAQUE.x * 0.9, STATE_TALL, PLAQUE),
+            (longest_board, ticker::BOARD.x * 0.88, ticker::FOOTER_TALL, ticker::BOARD),
+            (
+                "80%",
+                ticker::BOARD.x / 7.0 * 0.91,
+                0.071,
+                ticker::BOARD,
+            ),
         ] {
             let mesh = lettering(text, width, tall);
             let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) =
@@ -624,8 +550,8 @@ mod tests {
             Department::Botany,
             Some(&status(Department::Botany, StockLevel::Out, 0)),
         );
-        assert_eq!(plaque_line(out, true), "PICKUP PENDING");
-        assert_eq!(plaque_line(out, false), "OUT");
+        assert_eq!(plaque_line(out, true), "COLLECTION PENDING");
+        assert_eq!(plaque_line(out, false), "DEPLETED");
         assert!(out.lamp().1 > Stock::Low.lamp().1, "out pulses faster than low");
         assert_eq!(Stock::Untaken.lamp().0, LinearRgba::BLACK);
     }
@@ -633,15 +559,15 @@ mod tests {
     /// A store that has not opened yet says so, rather than that it takes
     /// nothing: its box still accepts a useful bottle.
     #[test]
-    fn an_offline_store_reads_not_needed_yet_and_a_stockless_one_takes_none() {
+    fn an_offline_store_reads_standby() {
         let offline = PublicDepartmentStatus {
             takes_stock: false,
             ..PublicDepartmentStatus::empty(Department::Botany)
         };
-        assert_eq!(Stock::of(Department::Botany, Some(&offline)).word(), "NOT NEEDED YET");
+        assert_eq!(Stock::of(Department::Botany, Some(&offline)).word(), "STANDBY");
         assert_eq!(
             Stock::of(Department::Engineering, None).word(),
-            "TAKES NO STOCK"
+            "STANDBY"
         );
     }
 }

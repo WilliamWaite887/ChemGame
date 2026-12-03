@@ -483,6 +483,10 @@ pub const LOCKER_CAPACITY: usize = 12;
 /// How many bottles a supply intake takes in one donation.
 pub const DONATION_BOX_CAPACITY: usize = 4;
 
+/// The bottle's position in an intake tray, including after partial collection.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DonationSlot(pub u8);
+
 /// A supply intake after a donation was sent: the labels of what went in,
 /// until its department's staff have collected and judged it. Nothing can be
 /// loaded while it is present. Kept in step with the intake by
@@ -850,7 +854,7 @@ fn handle_machine_interact(
     slotted: Query<(Entity, &InSlot)>,
     slotted_b: Query<(Entity, &InSlotB)>,
     slotted_c: Query<(Entity, &InSlotC)>,
-    stored: Query<(Entity, &Stored)>,
+    (stored, donation_positions): (Query<(Entity, &Stored)>, Query<&DonationSlot>),
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
     (mut opened, mut sounds, players, parts): (
@@ -863,6 +867,7 @@ fn handle_machine_interact(
     let mut reserved_slots = HashSet::new();
     // Stores are deferred, so two this frame would both see the same free room.
     let mut stored_now: std::collections::HashMap<Entity, Vec<Option<StackKey>>> = default();
+    let mut staged_items = HashSet::new();
     for request in requests.read() {
         // The sender's identity comes from the connection, never from the
         // message. A client that could name its own player entity could act as
@@ -907,10 +912,11 @@ fn handle_machine_interact(
         };
         if let Some(capacity) = capacity {
             if let Some(item) = carrying.filter(|item| {
-                machine.kind == MachineKind::Locker
-                    || carried
-                        .get(*item)
-                        .is_ok_and(|(_, vessel, _)| vessel.is_some())
+                !staged_items.contains(item)
+                    && (machine.kind == MachineKind::Locker
+                        || carried
+                            .get(*item)
+                            .is_ok_and(|(_, vessel, _)| vessel.is_some()))
             }) {
                 let pending = stored_now.entry(request.target).or_default();
                 let key = stack_key_of(&parts, item);
@@ -918,7 +924,16 @@ fn handle_machine_interact(
                     .iter()
                     .filter(|(_, shut_in)| shut_in.0 == request.target)
                     .map(|(inside, _)| inside);
-                // Only the locker stacks; the donation box counts bottles.
+                let donation_slot = (machine.kind == MachineKind::SupplyIntake)
+                    .then(|| donation_slots(request.target, &stored, &donation_positions))
+                    .and_then(|tray| {
+                        tray.iter()
+                            .enumerate()
+                            .filter(|(_, item)| item.is_none())
+                            .nth(pending.len())
+                            .map(|(index, _)| DonationSlot(index as u8))
+                    });
+                // Only the locker stacks; the donation box has fixed positions.
                 let room = if machine.kind == MachineKind::Locker {
                     spaces(
                         inside
@@ -927,12 +942,13 @@ fn handle_machine_interact(
                             .chain([key]),
                     ) <= capacity
                 } else {
-                    inside.count() + pending.len() < capacity
+                    donation_slot.is_some()
                 };
                 if room {
                     pending.push(key);
-                    commands
-                        .entity(item)
+                    staged_items.insert(item);
+                    let mut bottle = commands.entity(item);
+                    bottle
                         .remove::<HeldBy>()
                         .remove::<InventorySlot>()
                         .remove::<ChildOf>()
@@ -941,6 +957,9 @@ fn handle_machine_interact(
                         // so this only matters for the frame it comes back out
                         // on and for anything that reads a position regardless.
                         .insert(Transform::from_translation(transform.translation));
+                    if let Some(slot) = donation_slot {
+                        bottle.insert(slot);
+                    }
                     emit_world_sfx(&mut sounds, Sfx::BackpackStore, transform.translation);
                     continue;
                 }
@@ -2849,12 +2868,41 @@ pub fn stored_in(locker: Entity, stored: &Query<(Entity, &Stored)>) -> Vec<Entit
     items
 }
 
+pub(crate) fn donation_slots(
+    intake: Entity,
+    stored: &Query<(Entity, &Stored)>,
+    positions: &Query<&DonationSlot>,
+) -> [Option<Entity>; DONATION_BOX_CAPACITY] {
+    let mut slots = [None; DONATION_BOX_CAPACITY];
+    let mut unplaced = Vec::new();
+    for item in stored_in(intake, stored) {
+        let position = positions.get(item).ok().and_then(|slot| {
+            slots.get_mut(usize::from(slot.0)).filter(|slot| slot.is_none())
+        });
+        if let Some(position) = position {
+            *position = Some(item);
+        } else {
+            unplaced.push(item);
+        }
+    }
+    for (slot, item) in slots.iter_mut().filter(|slot| slot.is_none()).zip(unplaced) {
+        *slot = Some(item);
+    }
+    slots
+}
+
 /// Takes one item back out of a locker.
 #[allow(clippy::too_many_arguments)]
-fn handle_take(
+pub(crate) fn handle_take(
     mut commands: Commands,
     mut requests: MessageReader<FromClient<TakeRequested>>,
-    machines: Query<(&Machine, &Transform, &Solid, Option<&Facing>)>,
+    machines: Query<(
+        &Machine,
+        &Transform,
+        &Solid,
+        Option<&Facing>,
+        Has<DonationSealed>,
+    )>,
     chemists: Query<(Entity, &Chemist)>,
     stored: Query<&Stored>,
     containers: Query<&Container>,
@@ -2866,6 +2914,7 @@ fn handle_take(
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     let mut reserved = Vec::new();
+    let mut taken = HashSet::new();
     for request in requests.read() {
         // The item has to be in the locker the message names. Checked rather
         // than trusted: the pair comes off the wire, and without this a client
@@ -2876,9 +2925,12 @@ fn handle_take(
         if shut_in.0 != request.machine {
             continue;
         }
-        let Ok((machine, transform, solid, facing)) = machines.get(request.machine) else {
+        let Ok((machine, transform, solid, facing, sealed)) = machines.get(request.machine) else {
             continue;
         };
+        if sealed {
+            continue;
+        }
         let Some(player) = authorized_machine_actor(
             request.client_id,
             Some(machine),
@@ -2898,13 +2950,24 @@ fn handle_take(
         if from_behind(machine.kind, transform, positions.get(player).ok()) {
             continue;
         }
+        if machine.kind == MachineKind::SupplyIntake
+            && (!positions.get(player).is_ok_and(|at| {
+                crate::interaction::authority_target_in_reach(
+                    at.translation,
+                    transform.translation,
+                    crate::interaction::REACH,
+                )
+            }) || !taken.insert(request.item))
+        {
+            continue;
+        }
 
         let preferred = hands.get(player).ok().map(|hand| CarrySlot::Hand(hand.0));
         let cell = free_carry_slot(player, preferred, &inventory, &reserved);
         if let Some(slot) = cell {
             reserved.push((player, slot));
         }
-        commands.entity(request.item).remove::<Stored>();
+        commands.entity(request.item).remove::<(Stored, DonationSlot)>();
         give_back(
             &mut commands,
             request.item,

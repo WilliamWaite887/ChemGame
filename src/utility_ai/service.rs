@@ -376,17 +376,27 @@ pub(super) fn register(app: &mut App) {
 /// it, whose shelf filled with produce Service no longer took. A spoiled batch
 /// is simply empty, so the existing cleanup job clears it and frees the slot.
 const MEAL_SHELF_LIFE_SECONDS: f32 = 600.0;
+const REFRIGERATED_SHELF_LIFE_SECONDS: f32 = 900.0;
+
+#[derive(Component)]
+struct RefrigeratedMeal;
 
 /// Empties any served batch older than [`MEAL_SHELF_LIFE_SECONDS`].
 ///
 /// Only `Served` batches: one still waiting at the kitchen is served within
 /// moments, and leaving it alone avoids stranding a claimed serving job.
-fn spoil_stale_meals(time: Res<Time>, mut meals: Query<(&mut MealBatch, &MealChemistry)>) {
+fn spoil_stale_meals(
+    time: Res<Time>,
+    mut meals: Query<(&mut MealBatch, &MealChemistry, Has<RefrigeratedMeal>)>,
+) {
     let now = time.elapsed_secs();
-    for (mut batch, chemistry) in &mut meals {
-        if batch.stage == MealStage::Served
-            && now - chemistry.prepared_at >= MEAL_SHELF_LIFE_SECONDS
-        {
+    for (mut batch, chemistry, refrigerated) in &mut meals {
+        let shelf_life = if refrigerated {
+            REFRIGERATED_SHELF_LIFE_SECONDS
+        } else {
+            MEAL_SHELF_LIFE_SECONDS
+        };
+        if batch.stage == MealStage::Served && now - chemistry.prepared_at >= shelf_life {
             batch.servings_remaining = 0;
             batch.stage = MealStage::Empty;
         }
@@ -851,6 +861,7 @@ fn apply_service_job_results(
         Option<&crate::produce::ProduceResidue>,
     )>,
     mut meals: Query<(Entity, &mut MealBatch, &mut MealChemistry, &mut Transform)>,
+    refrigerated: Query<&super::RefrigeratedPrep>,
 ) {
     for result in results.read() {
         if result.key.action != UtilityActionId::PerformJob
@@ -970,6 +981,15 @@ fn apply_service_job_results(
                         crate::until_we_leave_the_lab(),
                     ))
                     .id();
+                if refrigerated
+                    .get(result.agent)
+                    .is_ok_and(|prep| prep.0 == result.claim)
+                {
+                    commands.entity(batch).insert(RefrigeratedMeal);
+                    commands
+                        .entity(result.agent)
+                        .remove::<super::RefrigeratedPrep>();
+                }
                 state.active_batches += 1;
                 state.batches_prepared = state.batches_prepared.saturating_add(1);
                 completed_batch = Some(batch);

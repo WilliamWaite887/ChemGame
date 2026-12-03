@@ -3401,6 +3401,7 @@ fn apply_carried_fulfillments(
         (Without<Container>, Without<CarryingFulfillment>),
     >,
     intakes: Option<ResMut<crate::utility_ai::AidIntakes>>,
+    stations: Option<Res<DeliveryStations>>,
     time: Res<Time>,
     labels: Query<(
         Option<&crate::labels::Label>,
@@ -3572,11 +3573,9 @@ fn apply_carried_fulfillments(
                 offered_at: time.elapsed_secs(),
                 domain: crate::utility_ai::JobDomain::Medical,
             };
-            if let Ok(id) = intakes.offer(
-                crate::utility_ai::JobDomain::Medical,
-                provenance,
-                container.solution.clone(),
-            ) {
+            if let Some(id) =
+                intakes.receive_ordered_medicine(provenance, &mut container.solution, &db)
+            {
                 let account = fulfillment.supplier_account.or_else(|| {
                     fulfillment
                         .supplier
@@ -3585,14 +3584,23 @@ fn apply_carried_fulfillments(
                 });
                 intakes.note_evidence(id, report.map(|report| &report.0), account, &db);
                 intakes.mark_ordered(id);
+            }
+            if container.solution.is_empty() {
                 commands.entity(fulfillment.container).despawn();
                 commands
                     .entity(carrier)
                     .remove::<CarryingFulfillment>()
-                    .remove::<RetainsDelivery>()
                     .remove::<crate::crew::AtCounter>();
-                route.leave();
+            } else {
+                let return_at = stations
+                    .as_deref()
+                    .map_or(carrier_transform.translation.with_y(0.0), |stations| {
+                        stations.station(DeliveryLane::Medical).staff_position()
+                    });
+                abandon_carried_fulfillment(&mut commands, carrier, &fulfillment, return_at);
             }
+            commands.entity(carrier).remove::<RetainsDelivery>();
+            route.leave();
             let _ = need; // The label determines which shelf classes this real batch serves.
             continue;
         }
@@ -6328,12 +6336,12 @@ mod tests {
 
     /// Falsified by drawing from any department while one is short.
     #[test]
-    fn only_a_department_running_short_sends_anyone() {
+    fn an_empty_shelf_does_not_trigger_a_generic_order() {
         use crate::order_intake::RequestSource;
         for _ in 0..20 {
-            let (role, source) = next_visit(&[(Department::Cargo, 0.0)]).expect("one visitor");
-            assert_eq!(role, "Cargo");
-            assert_ne!(source, RequestSource::Personal);
+            if let Some((_, source)) = next_visit(&[(Department::Cargo, 0.0)]) {
+                assert_eq!(source, RequestSource::Personal);
+            }
         }
     }
 

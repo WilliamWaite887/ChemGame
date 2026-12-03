@@ -411,11 +411,11 @@ fn medical_shelf_readiness_is_shown_per_injury_even_before_a_donation() {
                     injury: "Burns".into(),
                     doses: 3,
                     level: StockLevel::Stocked,
-
-                    remaining: chem_sim::Units::ZERO,
+                    remaining: chem_sim::Units::whole(15),
                     partial: chem_sim::Units::ZERO,
                     incoming: chem_sim::Units::ZERO,
                     shared: false,
+                    ..Default::default()
                 },
                 StockReading {
                     injury: "Poison".into(),
@@ -426,14 +426,15 @@ fn medical_shelf_readiness_is_shown_per_injury_even_before_a_donation() {
                     partial: chem_sim::Units::ZERO,
                     incoming: chem_sim::Units::ZERO,
                     shared: false,
+                    ..Default::default()
                 },
             ],
 
             notice: None,
         }),
     })));
-    assert!(visible.contains("Burns: stocked"), "{visible}");
-    assert!(visible.contains("Poison: out"), "{visible}");
+    assert!(visible.contains("Burns\n3\ncomplete doses\n15u remaining\nstocked"), "{visible}");
+    assert!(visible.contains("Poison\n0\ncomplete doses\n0u remaining\nout"), "{visible}");
 }
 
 #[test]
@@ -568,31 +569,26 @@ fn social_navigation_and_shops_do_not_require_an_open_machine_panel() {
     assert_eq!(cursor.read(messages).count(), 0);
 }
 
-/// The box's "Takes" line opens the whole manual on what that box takes,
-/// over the box, so closing the book returns to it; the book's clear button
-/// shows everything again.
 #[test]
-fn a_supply_box_opens_the_book_on_what_it_takes() {
+fn a_supply_box_opens_the_category_over_the_intake() {
+    use crate::orders::Remedy;
     let mut app = panel_click_app();
     let intake = app.world_mut().spawn_empty().id();
     let player = app
         .world_mut()
         .spawn((LocalPlayer, InteractionMode::UsingMachine(intake)))
         .id();
-    {
-        let mut book = app.world_mut().resource_mut::<BookView>();
-        book.category = BookSection::Acids;
-        book.filter = BookFilter::Locked;
-    }
     let button = app
         .world_mut()
-        .spawn((Interaction::Pressed, PanelAction::ShowStock(Some(Department::Botany))))
+        .spawn((Interaction::Pressed, PanelAction::ShowDepartmentStock(
+            Some(Department::Botany), Some(Remedy::Fertiliser),
+        )))
         .id();
     app.update();
     let book = app.world().resource::<BookView>();
-    assert_eq!(book.stock, Some(Department::Botany));
-    assert_eq!(book.category, BookSection::All);
-    assert_eq!(book.filter, BookFilter::All);
+    assert_eq!(book.tab, BookTab::Stock);
+    assert_eq!(book.stock_department, Some(Department::Botany));
+    assert_eq!(book.stock_class, Some(Remedy::Fertiliser));
     assert_eq!(
         *app.world().get::<InteractionMode>(player).unwrap(),
         InteractionMode::ReadingBook(Some(intake))
@@ -600,9 +596,11 @@ fn a_supply_box_opens_the_book_on_what_it_takes() {
 
     app.world_mut().entity_mut(button).despawn();
     app.world_mut()
-        .spawn((Interaction::Pressed, PanelAction::ShowStock(None)));
+        .spawn((Interaction::Pressed, PanelAction::ShowDepartmentStock(Some(Department::Botany), None)));
     app.update();
-    assert_eq!(app.world().resource::<BookView>().stock, None);
+    let book = app.world().resource::<BookView>();
+    assert_eq!(book.stock_department, Some(Department::Botany));
+    assert_eq!(book.stock_class, None);
     assert_eq!(
         *app.world().get::<InteractionMode>(player).unwrap(),
         InteractionMode::ReadingBook(Some(intake)),
@@ -1267,6 +1265,39 @@ fn recipe_cards_tag_the_departments_that_stock_them() {
     assert_eq!(tags("flash_powder"), vec![(Department::Security, "Restraint".to_string())]);
     assert!(!tags("chloral_hydrate").iter().any(|(department, _)| *department == Department::Security));
     assert!(tags("kelotane").iter().any(|(department, _)| *department == Department::Medical));
+}
+
+#[test]
+fn botany_stock_separates_unlinked_chemicals_and_preserves_recipe_links() {
+    let mut app = App::new();
+    design_preview::resources(&mut app);
+    design_preview::prepare(&mut app, "recipe-book");
+    let knowledge = Knowledge::new(app.world().resource::<ChemDb>());
+    app.insert_resource(knowledge);
+    app.world_mut().resource_mut::<BookView>().show_department_stock(
+        Some(Department::Botany),
+        Some(crate::orders::Remedy::Pesticide),
+    );
+    app.update();
+
+    let world = app.world_mut();
+    let mut labels = world.query::<(&Text, &ChildOf)>();
+    let [first_unlinked, next_option, recipe] = ["Amanitin", "Amatoxin", "Lye"].map(|name| {
+        labels.iter(world)
+            .find_map(|(text, parent)| (text.0 == name).then(|| parent.parent()))
+            .unwrap_or_else(|| panic!("{name} is visible on the Pesticide page"))
+    });
+    assert_ne!(first_unlinked, next_option);
+    for option in [first_unlinked, next_option] {
+        assert!(world.get::<PanelAction>(option).is_none());
+        assert_eq!(world.get::<Node>(option).unwrap().padding, UiRect::axes(px(11), px(7)));
+    }
+    assert!(matches!(world.get::<PanelAction>(recipe), Some(PanelAction::NotebookStudy(_))));
+    let group = world.get::<ChildOf>(first_unlinked).unwrap().parent();
+    let layout = world.get::<Node>(group).unwrap();
+    assert_eq!(layout.flex_wrap, FlexWrap::Wrap);
+    assert_eq!(layout.column_gap, px(8));
+    assert_eq!(layout.row_gap, px(6));
 }
 
 // -- the machine reference rail -----------------------------------------

@@ -63,9 +63,11 @@ pub(crate) fn resources(app: &mut App) {
         .init_resource::<packager::PackagingDraft>()
         .init_resource::<packager::AmountDraft>()
         .init_resource::<crate::recipe_focus::FocusEvaluation>()
+        .init_resource::<crate::utility_ai::AidIntakes>()
         .add_systems(
             Update,
             (
+                crate::utility_ai::publish_donation_reviews,
                 reference::mentor::update,
                 crate::recipe_focus::evaluate_local,
                 reference::guide::update,
@@ -298,6 +300,7 @@ fn medical_intake_fixture(world: &mut World, player: Entity, case: &str) {
                     partial: Units::whole(partial),
                     incoming: Units::whole(incoming),
                     shared,
+                    ..Default::default()
                 },
             )
             .collect(),
@@ -968,21 +971,25 @@ fn mentor_fixture(world: &mut World, player: Entity, case: &str) {
 
     world.init_resource::<NewSoloCareer>();
     world.insert_resource(AidIntakes::default());
-    world.spawn((Fixture, PublicAidStatus {
-        department: Department::Medical,
-        state: None,
-        claimed_label: None,
-        stock: vec![StockReading {
-            injury: "Burns".into(),
-            level: StockLevel::Low,
-            doses: 1,
-            remaining: crate::utility_ai::medical_stock::DOSE,
-            partial: Units::ZERO,
-            incoming: Units::ZERO,
-            shared: false,
-        }],
-        notice: None,
-    }));
+    world.spawn((
+        Fixture,
+        PublicAidStatus {
+            department: Department::Medical,
+            state: None,
+            claimed_label: None,
+            stock: vec![StockReading {
+                injury: "Burns".into(),
+                level: StockLevel::Low,
+                doses: 1,
+                remaining: crate::utility_ai::medical_stock::DOSE,
+                partial: Units::ZERO,
+                incoming: Units::ZERO,
+                shared: false,
+                ..Default::default()
+            }],
+            notice: None,
+        },
+    ));
     world.run_system_once(reference::mentor::update).unwrap();
     if case == "mentor-choices" {
         let mode = InteractionMode::ReadingBook(None);
@@ -1125,6 +1132,7 @@ fn directory_fixture(world: &mut World, player: Entity, case: &str) {
                                 partial: chem_sim::Units::ZERO,
                                 incoming: chem_sim::Units::ZERO,
                                 shared: false,
+                                ..Default::default()
                             })
                             .collect()
                     } else {
@@ -1780,10 +1788,7 @@ fn render_ui_design_previews() {
                 .query::<(&PanelAction, &ComputedNode, &UiGlobalTransform)>()
                 .iter(world)
                 .filter(|(action, ..)| {
-                    matches!(
-                        action,
-                        PanelAction::Donate(_) | PanelAction::Close
-                    )
+                    matches!(action, PanelAction::Donate(..) | PanelAction::Close)
                 })
             {
                 let bounds = Rect::from_center_size(transform.translation, node.size());

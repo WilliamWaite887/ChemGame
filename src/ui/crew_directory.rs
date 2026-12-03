@@ -563,7 +563,12 @@ fn stocks(
                 ..default()
             })
             .with_children(|cards| {
-                if department != Department::Medical {
+                if department != Department::Medical
+                    && status
+                        .aid
+                        .as_ref()
+                        .is_none_or(|aid| aid.stock.iter().all(|stock| stock.class.is_none()))
+                {
                     reserve_gauge(cards, department, status, icons);
                 }
                 for stock in status.aid.iter().flat_map(|aid| &aid.stock) {
@@ -714,7 +719,25 @@ fn treatment_gauge(
     stock: &crate::utility_ai::StockReading,
     accent: Color,
 ) {
-    let color = stock_color(stock.level, accent);
+    let color = if stock.later {
+        TEXT_DIM
+    } else {
+        stock_color(stock.level, accent)
+    };
+    let doses = stock.class.is_none()
+        || matches!(
+            stock.class,
+            Some(
+                crate::orders::Remedy::Stock(_)
+                    | crate::orders::Remedy::Sterilant
+                    | crate::orders::Remedy::Pesticide
+            )
+        );
+    let fill = if stock.capacity.is_positive() {
+        (stock.remaining.as_f32() / stock.capacity.as_f32()).clamp(0.0, 1.0) * 100.0
+    } else {
+        (stock.doses.min(2) * 45) as f32
+    };
     parent
         .spawn((
             Node {
@@ -752,7 +775,7 @@ fn treatment_gauge(
                 vial.spawn((
                     Node {
                         width: percent(100),
-                        height: percent((stock.doses.min(2) * 45) as f32),
+                        height: percent(fill),
                         border_radius: BorderRadius::all(px(4)),
                         ..default()
                     },
@@ -767,21 +790,23 @@ fn treatment_gauge(
             })
             .with_children(|text| {
                 text.spawn(label(&stock.injury, 13.0, TEXT_SECONDARY));
-                text.spawn(label(stock.doses.to_string(), 29.0, color));
-                text.spawn(label(
-                    if stock.doses == 1 {
+                if doses {
+                    text.spawn(label(stock.doses.to_string(), 29.0, color));
+                    let count = if stock.doses == 1 {
                         "complete dose"
                     } else {
                         "complete doses"
-                    },
-                    10.0,
-                    TEXT_DIM,
-                ));
-                text.spawn(label(
-                    format!("{} remaining", stock.remaining),
-                    11.0,
-                    TEXT_SECONDARY,
-                ));
+                    };
+                    text.spawn(label(count, 10.0, TEXT_DIM));
+                    text.spawn(label(
+                        format!("{} remaining", stock.remaining),
+                        11.0,
+                        TEXT_SECONDARY,
+                    ));
+                } else {
+                    text.spawn(label(stock.remaining.to_string(), 29.0, color));
+                    text.spawn(label(format!("{} room", stock.room), 11.0, TEXT_SECONDARY));
+                }
                 if stock.partial.is_positive() {
                     text.spawn(label(format!("{} partial", stock.partial), 10.0, TEXT_DIM));
                 }
@@ -792,7 +817,11 @@ fn treatment_gauge(
                     text.spawn(label("Shared stock", 10.0, TEXT_DIM));
                 }
                 text.spawn(label(
-                    format!("{}: {}", stock.injury, stock.level.label()),
+                    if stock.later {
+                        "Later"
+                    } else {
+                        stock.level.label()
+                    },
                     10.0,
                     color,
                 ));

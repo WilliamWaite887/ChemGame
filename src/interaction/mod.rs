@@ -816,7 +816,10 @@ fn request_interaction(
     mut input: Option<ResMut<crate::local_input::LocalInputFrame>>,
     keys: Res<ButtonInput<KeyCode>>,
     controls: Res<crate::settings::Settings>,
-    players: Query<(Entity, &Focus, &InteractionMode), With<LocalPlayer>>,
+    mut players: Query<(&Focus, &mut InteractionMode), With<LocalPlayer>>,
+    #[cfg(feature = "trenchbroom")] stock_boards: Query<(), With<crate::lab::tb::SupplyBoard>>,
+    #[cfg(feature = "trenchbroom")] stocks: Query<&crate::utility_ai::PublicAidStatus>,
+    #[cfg(feature = "trenchbroom")] mut book: Option<ResMut<crate::ui::BookView>>,
     evacuations: Query<(), With<NeedsMedicalEvacuation>>,
     mut requests: MessageWriter<InteractRequested>,
     mut evacuation_requests: MessageWriter<EvacuateCrewRequested>,
@@ -830,11 +833,23 @@ fn request_interaction(
     ) {
         return;
     }
-    for (_player, focus, mode) in &players {
+    for (focus, mut mode) in &mut players {
         if !mode.is_roaming() {
             continue;
         }
         if let Some(target) = focus.target {
+            #[cfg(feature = "trenchbroom")]
+            if stock_boards.contains(target) {
+                if let Some(book) = book.as_deref_mut() {
+                    let priority = crate::lab::ticker_priority(stocks.iter());
+                    book.show_department_stock(
+                        priority.map(|(department, ..)| department),
+                        priority.map(|(_, class, _)| class),
+                    );
+                    *mode = mode.toggled_book();
+                }
+                continue;
+            }
             if evacuations.contains(target) {
                 evacuation_requests.write(EvacuateCrewRequested { target });
             } else if let Ok(waiting) = pending.get(target) {

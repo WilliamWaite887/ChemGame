@@ -1,39 +1,28 @@
-//! Abstract operating reserves for departments without a physical inventory.
+//! Stock categories and operating reserves for department work.
 //!
-//! Completed orders refill these reserves. Shortages slow work, increase
-//! accidents, and eventually cost standing and stability. Medical is excluded
-//! entirely: its five treatment classes come from actual batches in `AidIntakes`.
-//! Botany and Security also manage their own inventory and replenishment.
+//! Crew jobs consume stock. Medical uses real doses, Botany has a nutrient tank
+//! and treatment shelves, and Security has a chemical restraint kit alongside
+//! its other supplies.
 
 use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
+use chem_sim::Units;
 use rand::prelude::*;
 
 use super::aid::StockLevel;
 use super::jobs::JobDomain;
 use crate::instability::StabilityEvent;
-use crate::orders::{Department, Need, OrderKind, OrderResolved, Remedy, Shift};
+use crate::orders::{DeliveryReceipt, Department, Need, Order, Remedy, RetainsDelivery, Shift};
 use crate::radio::{RadioEntry, RadioLog};
 
-/// Seconds after entering the station before anything runs down, so a co-op
-/// group can gather before the first cost lands.
+/// Time for a co-op group to gather before shortages cost standing.
 const GRACE_SECONDS: f32 = 180.0;
-/// How often supplies are drawn down. Stepped rather than per frame so the
-/// saved levels, and therefore `progress.ron`, change at most this often.
+/// How often the station checks the consequences of shortages.
 const TICK_SECONDS: f32 = 10.0;
-/// How long a full store lasts with nothing delivered.
-const FULL_TO_EMPTY_SECONDS: f32 = 40.0 * 60.0;
-/// What one good delivery from a department's own crew puts back.
-const REFILL_PER_ORDER: f32 = 0.4;
 /// Below this a department reads "low" and starts working slower and less
 /// safely. Both effects grow linearly to their worst at empty.
 const LOW: f32 = 0.35;
-/// A department sends someone to the counter only below this, counting the
-/// refill its open orders will bring. No more than [`REFILL_PER_ORDER`], so a
-/// department never has more than one order open for the same shortage.
-const ASK_BELOW: f32 = 0.4;
-const _: () = assert!(ASK_BELOW <= REFILL_PER_ORDER);
 /// Where a fresh career's departments start: see [`DepartmentSupplies::fresh`].
 const FRESH_LEVELS: (f32, f32) = (0.45, 0.9);
 /// How much longer a job takes at empty: 0.6 is 60% longer.
@@ -67,16 +56,9 @@ const STALE_AIR_PACE_COST: f32 = 0.5;
 /// How much likelier an accident is in stale air.
 const STALE_AIR_RISK_BONUS: f32 = 0.5;
 
-/// Departments whose store is something real they draw down and ask for
-/// themselves, so the clock, the generic refill and the generic ask leave
-/// them alone: Botany's nutrient tank (`botany`), Security's restraint kit
-/// (`security_asks`), and Medical's medicine batches (`medical_stock`).
-/// Medical has no numeric reserve or generic shortage penalties.
+/// Departments whose work draws its own stock and asks for specific supplies.
 pub(crate) fn self_stocked(department: Department) -> bool {
-    matches!(
-        department,
-        Department::Botany | Department::Security | Department::Medical
-    )
+    !stock_classes(department).is_empty()
 }
 
 /// What a department stocks from its supply intake: the jobs a donated bottle
@@ -84,12 +66,7 @@ pub(crate) fn self_stocked(department: Department) -> bool {
 /// accepts its bottles by label instead, so its classes only decide what a
 /// donation is worth. Empty: the department takes no stock from Chemistry.
 ///
-/// The first class is the department's reserve, the level its routine work
-/// draws. Botany's others are treatment shelves (`botany::SHELVES`). A
-/// reagent is filed under the first class whose job it does
-/// ([`stock_class_of`]), so the order matters: ammonia and sterilizine are
-/// both toxic enough to count as pesticide, and go to the tank and the
-/// sterilant shelf.
+/// Display order, with the primary class first for legacy save migration.
 pub(crate) fn stock_classes(department: Department) -> &'static [Remedy] {
     const MEDICAL: [Remedy; 5] = [
         Remedy::Stock(Need::Burns),
@@ -101,10 +78,11 @@ pub(crate) fn stock_classes(department: Department) -> &'static [Remedy] {
     match department {
         Department::Medical => &MEDICAL,
         Department::Botany => &[Remedy::Fertiliser, Remedy::Sterilant, Remedy::Pesticide],
-        Department::Security => &[Remedy::Restraint],
-        Department::Engineering | Department::Cargo | Department::Service | Department::Bridge => {
-            &[]
-        }
+        Department::Security => &[Remedy::Restraint, Remedy::EvidenceCleaner],
+        Department::Engineering => &[Remedy::Coolant, Remedy::Suppressant, Remedy::Sealant],
+        Department::Cargo => &[Remedy::PackingFoam, Remedy::EquipmentLubricant],
+        Department::Service => &[Remedy::FloorCleaner, Remedy::Refrigerant],
+        Department::Bridge => &[Remedy::Refrigerant, Remedy::ContactCleaner],
     }
 }
 
@@ -114,6 +92,9 @@ pub(crate) fn stock_class_of(
     department: Department,
     reagent: &chem_sim::Reagent,
 ) -> Option<Remedy> {
+    if department == Department::Engineering && Remedy::Suppressant.accepts(reagent) {
+        return Some(Remedy::Suppressant);
+    }
     stock_classes(department)
         .iter()
         .copied()
@@ -138,6 +119,88 @@ pub(crate) fn class_name(class: Remedy) -> &'static str {
         Remedy::Pesticide => "Pesticide",
         Remedy::Sterilant => "Sterilant",
         Remedy::Analysis => "Analysis",
+        Remedy::EvidenceCleaner => "Evidence Cleaner",
+        Remedy::PackingFoam => "Packing Foam",
+        Remedy::EquipmentLubricant => "Equipment Lubricant",
+        Remedy::FloorCleaner => "Floor Cleaner",
+        Remedy::Refrigerant => "Coolant",
+        Remedy::ContactCleaner => "Contact Cleaner",
+    }
+}
+
+pub(crate) fn stock_name(department: Department, class: Remedy) -> &'static str {
+    match (department, class) {
+        (Department::Engineering, Remedy::Suppressant) => "Fire Suppressant",
+        (Department::Service, Remedy::Refrigerant) => "Kitchen Coolant",
+        (Department::Bridge, Remedy::Refrigerant) => "Console Coolant",
+        _ => class_name(class),
+    }
+}
+
+pub(crate) fn stock_use(department: Department, class: Remedy) -> &'static str {
+    match (department, class) {
+        (_, Remedy::Stock(Need::Burns)) => "Treats burns",
+        (_, Remedy::Stock(Need::Bleeding)) => "Treats traumatic injuries",
+        (_, Remedy::Stock(Need::Poisoning)) => "Treats poisoning",
+        (_, Remedy::Stock(Need::Breathing)) => "Treats breathing trouble",
+        (_, Remedy::Stock(Need::Concussion)) => "Treats concussion",
+        (_, Remedy::Fertiliser) => "Feeds Botany's growing beds",
+        (_, Remedy::Sterilant) => "Treats rot in Botany's beds",
+        (_, Remedy::Pesticide) => "Treats pests in Botany's beds",
+        (_, Remedy::Restraint) => "Supplies Security's restraint kit",
+        (_, Remedy::EvidenceCleaner) => "Speeds up evidence locker audits",
+        (_, Remedy::Coolant) => "Repairs overheating coolant manifolds",
+        (_, Remedy::Suppressant) => "Lets Engineering respond to generator fires",
+        (_, Remedy::Sealant) => "Patches split air-handler lines",
+        (_, Remedy::PackingFoam) => "Speeds up packing freight for dispatch",
+        (_, Remedy::EquipmentLubricant) => "Keeps Cargo's sorting equipment moving",
+        (_, Remedy::FloorCleaner) => "Speeds up cleaning spills",
+        (Department::Service, Remedy::Refrigerant) => "Keeps prepared meals fresh for 15 minutes",
+        (Department::Bridge, Remedy::Refrigerant) => "Speeds up station monitoring",
+        (_, Remedy::ContactCleaner) => "Speeds up communications work",
+        _ => "Supplies department work",
+    }
+}
+
+pub(crate) fn stock_matches(
+    department: Department,
+    class: Remedy,
+    reagent: &chem_sim::Reagent,
+) -> bool {
+    if department == Department::Medical {
+        stock_classes(department).contains(&class) && class.accepts(reagent)
+    } else {
+        stock_class_of(department, reagent) == Some(class)
+    }
+}
+
+pub(crate) fn intake_location(department: Department) -> &'static str {
+    if department == Department::Medical {
+        "Shared Storage · north wall"
+    } else {
+        "Shared Storage · department intakes"
+    }
+}
+
+const CAPACITY: Units = Units::whole(25);
+const STARTER: Units = Units::whole(20);
+
+fn base_reserve(class: Remedy) -> bool {
+    matches!(class, Remedy::Fertiliser | Remedy::Restraint)
+}
+
+pub(crate) fn uses_class_stock(department: Department, class: Remedy) -> bool {
+    department != Department::Medical
+        && !base_reserve(class)
+        && !super::botany::SHELVES.contains(&class)
+        && stock_classes(department).contains(&class)
+}
+
+pub(crate) fn work_draw(department: Department) -> Units {
+    if department == Department::Engineering {
+        Units::whole(super::remedies::REMEDY_UNITS)
+    } else {
+        Units::ONE
     }
 }
 
@@ -174,34 +237,20 @@ pub(crate) const STOCK_PER_UNIT: f32 = 0.04;
 /// one window restock order used to put back.
 pub(crate) const UNITS_PER_DELIVERY: f32 = 10.0;
 
-/// The director pushes a rate here; supplies never inspect director state.
-/// Accumulate weighted seconds so a rate change inside a ten-second stock
-/// tick applies only to the time spent at that rate.
-#[derive(Clone, Debug)]
-struct BackgroundDrain {
-    multiplier: f32,
-    tick: f32,
-}
-
-impl Default for BackgroundDrain {
-    fn default() -> Self {
-        Self {
-            multiplier: 1.0,
-            tick: 0.0,
-        }
-    }
-}
-
 #[derive(Resource, Clone, Debug, Default)]
 pub struct DepartmentSupplies {
     /// Missing means full: a save from before supplies. A fresh career is
     /// seeded part stocked by `reset_supplies`.
     levels: HashMap<Department, f32>,
+    stock: ClassStock,
+    /// Work that actually attempted to draw an empty class.
+    needed: HashSet<(Department, Remedy)>,
     /// Session scratch, never saved. Reloading gives a fresh grace period for
     /// the reason `shift::impatience` gives one.
     session_age: f32,
     tick: f32,
-    background_drain: BackgroundDrain,
+    /// Director adjustment to retries for unanswered category requests.
+    restock_pressure: f32,
     out_for: HashMap<Department, f32>,
     /// How much of each department something hostile has physically covered
     /// (the Blob), 0 to 1. Work slows and accidents rise with it. Session
@@ -217,7 +266,7 @@ pub struct DepartmentSupplies {
     /// is drawn, it never reads low or out, and nobody is sent to the window.
     /// A useful bottle that reaches its box still goes in. Empty by default,
     /// so a store is online until the lab is shown not to have an answer.
-    offline: HashSet<Remedy>,
+    offline: HashSet<(Department, Remedy)>,
     /// Departments whose terminal the rogue AI holds, 0 to 1. Session state,
     /// rewritten every tick by `rogue_ai`; never saved.
     interference: HashMap<Department, f32>,
@@ -226,26 +275,102 @@ pub struct DepartmentSupplies {
     stale_air: HashSet<Department>,
 }
 
+pub(crate) type ClassStock = HashMap<Department, HashMap<Remedy, Units>>;
+
 impl DepartmentSupplies {
-    /// Sets background consumption only. Physical uses, shortage penalties,
-    /// and delivery refills do not consult this rate. It is session scratch,
-    /// excluded from the saved stock snapshot.
-    pub(crate) fn set_background_drain_multiplier(&mut self, multiplier: f32) {
-        self.background_drain.multiplier = if multiplier.is_finite() {
-            multiplier.clamp(0.5, 2.0)
+    pub(crate) fn class_amount(&self, department: Department, class: Remedy) -> Units {
+        if base_reserve(class) {
+            return Units::from_f64(f64::from(self.level(department)) * CAPACITY.as_f64());
+        }
+        self.stock
+            .get(&department)
+            .and_then(|stock| stock.get(&class))
+            .copied()
+            .unwrap_or(STARTER)
+    }
+
+    pub(crate) fn class_room(&self, department: Department, class: Remedy) -> Units {
+        (CAPACITY - self.class_amount(department, class)).clamp_non_negative()
+    }
+
+    pub(super) fn refill_class(
+        &mut self,
+        department: Department,
+        class: Remedy,
+        offered: Units,
+    ) -> Units {
+        let landed = offered.min(self.class_room(department, class));
+        if base_reserve(class) {
+            self.refill(department, landed.as_f32() * STOCK_PER_UNIT);
         } else {
-            1.0
+            let amount = self.class_amount(department, class) + landed;
+            self.stock
+                .entry(department)
+                .or_default()
+                .insert(class, amount);
+            if amount >= work_draw(department) {
+                self.needed.remove(&(department, class));
+            }
+        }
+        landed
+    }
+
+    pub(super) fn use_class(&mut self, department: Department, class: Remedy) -> Option<bool> {
+        if !self.class_online(department, class) {
+            return None;
+        }
+        let amount = self.class_amount(department, class);
+        let draw = work_draw(department);
+        if amount < draw {
+            self.needed.insert((department, class));
+            return Some(false);
+        }
+        self.stock
+            .entry(department)
+            .or_default()
+            .insert(class, amount - draw);
+        Some(true)
+    }
+
+    pub(crate) fn class_reading(&self, department: Department, class: Remedy) -> StockLevel {
+        let amount = self.class_amount(department, class);
+        let draw = work_draw(department);
+        if amount < draw {
+            StockLevel::Out
+        } else if amount < Units::whole(9).max(draw * 2) {
+            StockLevel::Low
+        } else {
+            StockLevel::Stocked
+        }
+    }
+
+    pub(crate) fn snapshot_classes(&self) -> ClassStock {
+        self.stock.clone()
+    }
+
+    pub(crate) fn restore_classes(&mut self, classes: &ClassStock) {
+        for (department, stock) in classes {
+            self.stock.entry(*department).or_default().extend(stock);
+        }
+    }
+
+    pub(crate) fn set_restock_pressure(&mut self, multiplier: f32) {
+        self.restock_pressure = if multiplier.is_finite() {
+            multiplier.clamp(0.5, 2.0) - 1.0
+        } else {
+            0.0
         };
+    }
+
+    pub(crate) fn restock_retry_seconds(&self) -> f32 {
+        super::remedies::RETRY_SECONDS / (1.0 + self.restock_pressure)
     }
 
     /// A fresh career's: part stocked, each department at its own level, so
     /// the first asks come soon and not all at once.
     pub fn fresh(rng: &mut impl Rng) -> Self {
         let mut supplies = Self::default();
-        for department in Department::ALL
-            .into_iter()
-            .filter(|department| *department != Department::Medical)
-        {
+        for department in [Department::Botany, Department::Security] {
             supplies.set(
                 department,
                 rng.random_range(FRESH_LEVELS.0..=FRESH_LEVELS.1),
@@ -257,6 +382,10 @@ impl DepartmentSupplies {
     pub fn level(&self, department: Department) -> f32 {
         if department == Department::Medical {
             return 1.0;
+        }
+        let primary = stock_classes(department).first().copied();
+        if let Some(class) = primary.filter(|class| uses_class_stock(department, *class)) {
+            return self.class_amount(department, class).as_f32() / CAPACITY.as_f32();
         }
         self.levels.get(&department).copied().unwrap_or(1.0)
     }
@@ -288,12 +417,12 @@ impl DepartmentSupplies {
     pub(crate) fn online(&self, department: Department) -> bool {
         stock_classes(department)
             .first()
-            .is_none_or(|class| self.class_online(*class))
+            .is_none_or(|class| self.class_online(department, *class))
     }
 
     /// Whether this stock class's store has opened.
-    pub(crate) fn class_online(&self, class: Remedy) -> bool {
-        !self.offline.contains(&class)
+    pub(crate) fn class_online(&self, department: Department, class: Remedy) -> bool {
+        !self.offline.contains(&(department, class))
     }
 
     /// Whether any of the department's stores has opened, so its box wants
@@ -301,12 +430,7 @@ impl DepartmentSupplies {
     pub(crate) fn takes_stock(&self, department: Department) -> bool {
         stock_classes(department)
             .iter()
-            .any(|class| self.class_online(*class))
-    }
-
-    /// How many working units this department's store has room for.
-    pub(crate) fn room_units(&self, department: Department) -> f32 {
-        (1.0 - self.level(department)).max(0.0) / STOCK_PER_UNIT
+            .any(|class| self.class_online(department, *class))
     }
 
     /// Takes `amount` from this department's store, if it has that much. An
@@ -336,12 +460,26 @@ impl DepartmentSupplies {
         if department == Department::Medical {
             return;
         }
-        self.levels.insert(department, level.clamp(0.0, 1.0));
+        let level = level.clamp(0.0, 1.0);
+        if let Some(&class) = stock_classes(department)
+            .first()
+            .filter(|&&class| uses_class_stock(department, class))
+        {
+            let amount = Units::from_f64(f64::from(level) * CAPACITY.as_f64());
+            self.stock
+                .entry(department)
+                .or_default()
+                .insert(class, amount);
+        } else {
+            self.levels.insert(department, level);
+        }
     }
 
     /// `0` at or above [`LOW`], `1` when empty, and `0` while offline.
     fn shortage(&self, department: Department) -> f32 {
-        if !self.online(department) {
+        if !self.online(department)
+            || !matches!(department, Department::Botany | Department::Security)
+        {
             return 0.0;
         }
         ((LOW - self.level(department)) / LOW).clamp(0.0, 1.0)
@@ -368,13 +506,25 @@ impl DepartmentSupplies {
         1.0 + NEED_BOOST * (1.0 - self.level(department))
     }
 
-    /// Whether this department needs to send someone, given `open` orders of
-    /// its own already on their way.
+    /// Whether a job needs a restock and has nobody already at the window.
     pub fn asking(&self, department: Department, open: usize) -> bool {
-        self.level(department) + REFILL_PER_ORDER * (open as f32) < ASK_BELOW
+        open == 0
+            && stock_classes(department).iter().any(|&class| {
+                self.needed.contains(&(department, class)) && self.class_online(department, class)
+            })
     }
 
     pub fn reading(&self, department: Department) -> StockLevel {
+        if let Some(&class) = stock_classes(department)
+            .first()
+            .filter(|&&class| uses_class_stock(department, class))
+        {
+            return if self.class_online(department, class) {
+                self.class_reading(department, class)
+            } else {
+                StockLevel::Stocked
+            };
+        }
         let level = self.level(department);
         if !self.online(department) {
             StockLevel::Stocked
@@ -464,67 +614,27 @@ fn reset_supplies(mut supplies: ResMut<DepartmentSupplies>) {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_supplies(
     time: Res<Time>,
-    mut resolved: MessageReader<OrderResolved>,
     mut supplies: ResMut<DepartmentSupplies>,
     mut problems: ResMut<super::DepartmentProblemDirector>,
     mut stability: MessageWriter<StabilityEvent>,
     mut shift: Option<ResMut<Shift>>,
     mut radio: Option<ResMut<RadioLog>>,
 ) {
-    // Only honest, completed work for the department's own crew: an illicit
-    // or antagonist order is not the department being supplied.
-    for report in resolved.read() {
-        if report.kind != OrderKind::Normal || !report.outcome.is_good() {
-            continue;
-        }
-        let Some(department) = Department::from_role(&report.role) else {
-            continue;
-        };
-        // Botany's tank is refilled by fertiliser it asked for, Security's kit
-        // by what subdues, not by any order their crew happens to place.
-        if self_stocked(department) {
-            continue;
-        }
-        let level = supplies.level(department);
-        supplies.set(department, level + REFILL_PER_ORDER);
-        supplies.out_for.remove(&department);
-    }
-
     let dt = time.delta_secs();
     supplies.session_age += dt;
     supplies.tick += dt;
-    let multiplier = supplies.background_drain.multiplier;
-    supplies.background_drain.tick += dt * multiplier;
     if supplies.tick >= TICK_SECONDS {
         let elapsed = std::mem::take(&mut supplies.tick);
-        let background_elapsed = std::mem::take(&mut supplies.background_drain.tick);
         if supplies.session_age >= GRACE_SECONDS {
             let debrief = shift.as_ref().is_some_and(|shift| shift.called);
-            let background_elapsed = if debrief {
-                background_elapsed / DEBRIEF_SLOWDOWN
-            } else {
-                background_elapsed
-            };
             let elapsed = if debrief {
                 elapsed / DEBRIEF_SLOWDOWN
             } else {
                 elapsed
             };
             for department in Department::ALL {
-                // Medical has no operating-supply resource. Its real medicine
-                // batches and patients own both readiness and consequences.
-                if department == Department::Medical {
-                    supplies.out_for.remove(&department);
+                if !matches!(department, Department::Botany | Department::Security) {
                     continue;
-                }
-                // Drawn down by real work (feeding beds, checking kit), not
-                // by the clock.
-                if !self_stocked(department) && supplies.online(department) {
-                    let level = supplies.level(department);
-                    supplies.set(
-                        department,
-                        level - background_elapsed / FULL_TO_EMPTY_SECONDS,
-                    );
                 }
                 if !supplies.run_out(department) {
                     supplies.out_for.remove(&department);
@@ -570,12 +680,8 @@ pub(crate) fn run_supplies(
             (StockLevel::Out, Department::Security) => {
                 "the restraint kit's empty. If anyone needs subduing, we'll be shouting at them."
             }
-            (StockLevel::Low, _) => {
-                "we're running low on what Chemistry sends us. Work's slowing down."
-            }
-            (StockLevel::Out, _) => {
-                "we're out of Chemistry supplies. Everything's taking longer and people are getting careless."
-            }
+            (StockLevel::Low, _) => "a stock shelf is running low. Check the supply board.",
+            (StockLevel::Out, _) => "a stock shelf ran out. Check the supply board.",
             (StockLevel::Stocked, _) => continue,
         };
         if let Some(radio) = radio.as_mut() {
@@ -609,6 +715,7 @@ const ONLINE_CHECK_SECONDS: f32 = 5.0;
 // ponytail: first guesses; tune from fresh-career playtests.
 fn opens_by(class: Remedy) -> u32 {
     match class {
+        Remedy::Stock(_) => 0,
         Remedy::Fertiliser => 5 * 60,
         Remedy::Sterilant => 10 * 60,
         Remedy::Restraint => 15 * 60,
@@ -642,17 +749,21 @@ fn mark_offline_reserves(
     let made = knowledge.available_reagents(&db);
     let studied = knowledge.development_reagents(&db);
     let age = shift.map_or(0, |shift| shift.station_age_seconds);
-    let takes = |class: Remedy, reagents: &HashSet<chem_sim::ReagentId>| {
+    let takes = |department, class, reagents: &HashSet<chem_sim::ReagentId>| {
         reagents
             .iter()
-            .any(|reagent| class.accepts(db.reagents.get(*reagent)))
+            .any(|reagent| stock_matches(department, class, db.reagents.get(*reagent)))
     };
-    let offline: HashSet<Remedy> = Department::ALL
+    let offline: HashSet<(Department, Remedy)> = Department::ALL
         .into_iter()
-        .filter(|department| *department != Department::Medical)
-        .flat_map(|department| stock_classes(department).iter().copied())
-        .filter(|class| {
-            !takes(*class, &made) && !(age >= opens_by(*class) && takes(*class, &studied))
+        .flat_map(|department| {
+            stock_classes(department)
+                .iter()
+                .map(move |&class| (department, class))
+        })
+        .filter(|&(department, class)| {
+            !takes(department, class, &made)
+                && !(age >= opens_by(class) && takes(department, class, &studied))
         })
         .collect();
     if supplies.offline != offline {
@@ -660,19 +771,208 @@ fn mark_offline_reserves(
     }
 }
 
+pub(super) const STOCK_REQUEST_PREFIX: &str = "stock:";
+
+fn request_key(department: Department, class: Remedy) -> String {
+    format!("{STOCK_REQUEST_PREFIX}{}:{class:?}", department.label())
+}
+
+#[derive(Resource, Default)]
+struct ClassRequests {
+    asks: super::remedies::Asks,
+    receipts: HashSet<u64>,
+}
+
+fn ask_for_classes(
+    mut commands: Commands,
+    time: Res<Time>,
+    db: Option<Res<crate::chem_data::ChemDb>>,
+    knowledge: Option<Res<crate::knowledge::Knowledge>>,
+    shift: Option<Res<Shift>>,
+    supplies: Res<DepartmentSupplies>,
+    intakes: Res<super::AidIntakes>,
+    mut requests: ResMut<ClassRequests>,
+    visiting: Query<
+        (
+            Entity,
+            &RetainsDelivery,
+            Option<&crate::order_intake::PendingOrder>,
+        ),
+        Or<(With<Order>, With<crate::order_intake::PendingOrder>)>,
+    >,
+    crew: Query<&crate::crew::CrewMember>,
+    mut intake: crate::order_intake::Intake,
+    mut residents: crate::crew::AvailableResidents,
+) {
+    let (Some(db), Some(knowledge)) = (db.as_deref(), knowledge.as_deref()) else {
+        return;
+    };
+    let ready = knowledge.available_reagents(db);
+    let now = time.elapsed_secs();
+    for department in [
+        Department::Security,
+        Department::Cargo,
+        Department::Service,
+        Department::Bridge,
+    ] {
+        let prefix = format!("{STOCK_REQUEST_PREFIX}{}:", department.label());
+        let mut visiting_for_stock = false;
+        for (entity, retains, pending) in &visiting {
+            if retains.request.starts_with(&prefix) {
+                let still_short = stock_classes(department).iter().any(|&class| {
+                    retains.request == request_key(department, class)
+                        && supplies.needed.contains(&(department, class))
+                        && supplies.class_online(department, class)
+                });
+                if !still_short && pending.is_some() {
+                    crate::order_intake::withdraw_unheard(&mut commands, entity);
+                }
+                visiting_for_stock = true;
+            }
+        }
+        if visiting_for_stock
+            || shift
+                .as_deref()
+                .is_some_and(|shift| !shift.accepting_orders)
+        {
+            continue;
+        }
+        if department == Department::Security
+            && (supplies.run_out(department)
+                || visiting
+                    .iter()
+                    .any(|(_, retains, _)| retains.request == super::security_asks::KIT_REQUEST))
+        {
+            continue;
+        }
+        for &class in stock_classes(department) {
+            if !supplies.needed.contains(&(department, class))
+                || !supplies.class_online(department, class)
+            {
+                continue;
+            }
+            let incoming = intakes.incoming_for(
+                department,
+                class,
+                now - super::aid::COLLECTION_GRACE_SECONDS,
+                db,
+            );
+            if supplies.class_amount(department, class) + incoming >= work_draw(department) {
+                continue;
+            }
+            let reagent = db.reagents.iter().find(|reagent| {
+                ready.contains(&reagent.id) && stock_matches(department, class, reagent)
+            });
+            let Some(reagent) = reagent else { continue };
+            let key = request_key(department, class);
+            let retry = supplies.restock_retry_seconds();
+            if !requests
+                .asks
+                .ready(&key, now, retry, |tech| visiting.contains(tech))
+            {
+                continue;
+            }
+            let name = stock_name(department, class);
+            let amount = crate::orders::deliverable_amount(
+                db,
+                reagent.id,
+                Units::whole(super::remedies::REMEDY_UNITS),
+            );
+            let order = Order {
+                reagent: reagent.id,
+                specific: false,
+                minimum_purity: 0.0,
+                amount,
+                plea: format!(
+                    "We're out of {name}. We need {amount} for {}'s stock. {}.",
+                    department.label(),
+                    stock_use(department, class)
+                ),
+                patience: super::remedies::PATIENCE,
+                waited: 0.0,
+                remedy: Some(class),
+                preferred_form: None,
+            };
+            if let Some(tech) = super::remedies::send_tech(
+                &mut commands,
+                &mut intake,
+                &mut residents,
+                &crew,
+                department.label(),
+                order,
+                key.clone(),
+                "stock request",
+            ) {
+                requests.asks.sent(&key, tech, now, retry);
+            } else {
+                requests.asks.later(&key, now + 2.0);
+            }
+            break;
+        }
+    }
+}
+
+fn receive_class_stock(
+    mut receipts: MessageReader<DeliveryReceipt>,
+    db: Option<Res<crate::chem_data::ChemDb>>,
+    intakes: Res<super::AidIntakes>,
+    mut supplies: ResMut<DepartmentSupplies>,
+    mut requests: ResMut<ClassRequests>,
+) {
+    let Some(db) = db.as_deref() else { return };
+    for receipt in receipts.read() {
+        let Some((role, _)) = receipt
+            .request
+            .strip_prefix(STOCK_REQUEST_PREFIX)
+            .and_then(|key| key.split_once(':'))
+        else {
+            continue;
+        };
+        let Some(department) = Department::from_role(role) else {
+            continue;
+        };
+        let Some(&class) = stock_classes(department)
+            .iter()
+            .find(|&&class| request_key(department, class) == receipt.request)
+        else {
+            continue;
+        };
+        if !uses_class_stock(department, class) || !requests.receipts.insert(receipt.id) {
+            continue;
+        }
+        let working: Units = receipt
+            .accepted
+            .iter()
+            .filter(|(id, _)| stock_matches(department, class, db.reagents.get(*id)))
+            .map(|(_, amount)| amount)
+            .sum();
+        let reserved = intakes.incoming_for(department, class, f32::NEG_INFINITY, db);
+        let room = (supplies.class_room(department, class) - reserved).clamp_non_negative();
+        supplies.refill_class(department, class, working.min(room));
+    }
+}
+
 pub(super) fn register(app: &mut App) {
     app.init_resource::<DepartmentSupplies>()
-        .add_message::<OrderResolved>()
+        .init_resource::<ClassRequests>()
+        .add_message::<DeliveryReceipt>()
         .add_message::<StabilityEvent>()
         .add_systems(
             OnEnter(crate::AppState::Playing),
-            reset_supplies
+            (reset_supplies, |mut requests: ResMut<ClassRequests>| {
+                *requests = default()
+            })
                 .in_set(super::UtilityResetSet)
                 .run_if(crate::net::is_authority),
         )
         .add_systems(
             Update,
-            (mark_offline_reserves, run_supplies)
+            (
+                mark_offline_reserves,
+                receive_class_stock,
+                ask_for_classes,
+                run_supplies,
+            )
                 .chain()
                 .after(crate::arc::director::DirectorDecisions)
                 .run_if(crate::net::is_authority)
@@ -684,6 +984,7 @@ pub(super) fn register(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orders::{OrderKind, OrderResolved};
 
     #[derive(Resource, Default)]
     struct Charged(usize);
@@ -749,7 +1050,9 @@ mod tests {
     fn an_offline_store_is_never_drawn_short_or_charged() {
         let mut supplies = DepartmentSupplies::default();
         supplies.use_up(Department::Security, 0.99);
-        supplies.offline.insert(Remedy::Restraint);
+        supplies
+            .offline
+            .insert((Department::Security, Remedy::Restraint));
         let level = supplies.level(Department::Security);
         assert!(supplies.draw(Department::Security, 0.5), "the work goes ahead");
         supplies.use_up(Department::Security, 0.5);
@@ -792,8 +1095,15 @@ mod tests {
         let supplies = app.world().resource::<DepartmentSupplies>();
         [Department::Botany, Department::Security]
             .into_iter()
-            .flat_map(|department| stock_classes(department).iter().copied())
-            .filter(|class| supplies.class_online(*class))
+            .flat_map(|department| {
+                stock_classes(department)
+                    .iter()
+                    .copied()
+                    .map(move |class| (department, class))
+            })
+            .filter_map(|(department, class)| {
+                supplies.class_online(department, class).then_some(class)
+            })
             .collect()
     }
 
@@ -858,44 +1168,16 @@ mod tests {
         assert!(!supplies.run_out(Department::Botany), "one bottle recovers it");
     }
 
-    /// The AFK run that asked for this: nothing delivered, lab never opened.
-    /// Falsified by removing the drain, or the penalty loop.
     #[test]
-    fn a_department_nobody_supplies_runs_out_then_costs_standing_and_stability() {
+    fn elapsed_time_does_not_use_job_supplies() {
         let mut app = app();
-        let standing = app.world().resource::<Shift>().standing(Department::Cargo);
-
-        run_for(&mut app, GRACE_SECONDS as u32 - 10);
+        run_for(&mut app, 3000);
         let supplies = app.world().resource::<DepartmentSupplies>();
         assert_eq!(
-            supplies.level(Department::Cargo),
-            1.0,
-            "the grace was spent"
+            supplies.class_amount(Department::Cargo, Remedy::PackingFoam),
+            STARTER
         );
-
-        run_for(&mut app, 10 + FULL_TO_EMPTY_SECONDS as u32 + 10);
-        let supplies = app.world().resource::<DepartmentSupplies>();
-        for department in Department::ALL {
-            if !self_stocked(department) {
-                assert_eq!(supplies.reading(department), StockLevel::Out);
-            }
-        }
-        assert_eq!(
-            app.world().resource::<Charged>().0,
-            0,
-            "charged before any wait"
-        );
-
-        run_for(&mut app, 2 * OUT_PENALTY_SECONDS as u32);
-        assert_eq!(
-            app.world().resource::<Shift>().standing(Department::Cargo),
-            standing - 2,
-        );
-        assert_eq!(
-            app.world().resource::<Charged>().0,
-            2 * (Department::ALL.len() - 3),
-            "each department out of supplies costs the station",
-        );
+        assert_eq!(app.world().resource::<Charged>().0, 0);
     }
 
     /// Botany's store is its nutrient tank and Security's its restraint kit:
@@ -907,10 +1189,7 @@ mod tests {
         for department in [Department::Botany, Department::Security] {
             let mut app = app();
             let standing = app.world().resource::<Shift>().standing(department);
-            run_for(
-                &mut app,
-                GRACE_SECONDS as u32 + FULL_TO_EMPTY_SECONDS as u32 + 10,
-            );
+            run_for(&mut app, GRACE_SECONDS as u32 + 2400 + 10);
             assert_eq!(
                 app.world()
                     .resource::<DepartmentSupplies>()
@@ -935,7 +1214,7 @@ mod tests {
     /// Falsified by refilling every department, or by counting illicit or
     /// personal work.
     #[test]
-    fn a_completed_order_refills_only_the_department_whose_crew_placed_it() {
+    fn unrelated_orders_do_not_refill_any_shelf() {
         let mut app = app();
         let low: HashMap<_, _> = Department::ALL.map(|department| (department, 0.1)).into();
         app.world_mut()
@@ -952,7 +1231,7 @@ mod tests {
         app.update();
 
         let supplies = app.world().resource::<DepartmentSupplies>();
-        assert!((supplies.level(Department::Engineering) - 0.5).abs() < 1e-5);
+        assert!((supplies.level(Department::Engineering) - 0.1).abs() < 1e-5);
         assert!(
             (supplies.level(Department::Security) - 0.1).abs() < 1e-5,
             "the kit refills only from what subdues"
@@ -963,62 +1242,35 @@ mod tests {
     }
 
     #[test]
-    fn a_rate_change_inside_a_stock_tick_only_applies_to_its_own_elapsed_time() {
-        let mut app = app();
-        run_for(&mut app, GRACE_SECONDS as u32);
-        let before = app
-            .world()
-            .resource::<DepartmentSupplies>()
-            .level(Department::Cargo);
-        app.world_mut()
-            .resource_mut::<DepartmentSupplies>()
-            .set_background_drain_multiplier(2.0);
-        run_for(&mut app, 5);
-        app.world_mut()
-            .resource_mut::<DepartmentSupplies>()
-            .set_background_drain_multiplier(0.5);
-        run_for(&mut app, 5);
-        let supplies = app.world().resource::<DepartmentSupplies>();
-        assert!(
-            (before - supplies.level(Department::Cargo) - 12.5 / FULL_TO_EMPTY_SECONDS).abs()
-                < 1e-5
-        );
-        assert_eq!(supplies.level(Department::Botany), 1.0);
-    }
-
-    #[test]
-    fn a_stocked_department_is_untouched_and_an_empty_one_pays_in_full() {
-        let mut supplies = DepartmentSupplies::default();
-        supplies.restore(&HashMap::from([
-            (Department::Cargo, LOW),
-            (Department::Service, 0.0),
-        ]));
-        for stocked in [Department::Botany, Department::Cargo] {
-            assert_eq!(supplies.pace_scale(stocked), 1.0);
-            assert_eq!(supplies.risk_scale(stocked), 1.0);
-        }
-        assert_eq!(
-            supplies.pace_scale(Department::Service),
-            1.0 + EMPTY_PACE_COST
-        );
-        assert_eq!(
-            supplies.risk_scale(Department::Service),
-            1.0 + EMPTY_RISK_BONUS
-        );
-        assert_eq!(supplies.order_weight(Department::Service), 1.0 + NEED_BOOST);
-        assert_eq!(supplies.order_weight(Department::Botany), 1.0);
-    }
-
-    /// Falsified by counting no refill for an open order: a department would
-    /// then keep sending people for one shortage, past the HUD's rows.
-    /// (`ASK_BELOW <= REFILL_PER_ORDER` is checked where they are declared.)
-    #[test]
-    fn a_department_asks_once_per_shortage() {
+    fn a_job_uses_its_own_shelf_and_an_empty_shelf_flags_only_its_request() {
         let mut supplies = DepartmentSupplies::default();
         supplies.restore(&HashMap::from([(Department::Cargo, 0.0)]));
+        assert_eq!(
+            supplies.use_class(Department::Cargo, Remedy::PackingFoam),
+            Some(false)
+        );
         assert!(supplies.asking(Department::Cargo, 0));
         assert!(!supplies.asking(Department::Cargo, 1));
-        assert!(!supplies.asking(Department::Botany, 0), "full never asks");
+        assert_eq!(supplies.pace_scale(Department::Cargo), 1.0);
+        assert_eq!(supplies.risk_scale(Department::Cargo), 1.0);
+        assert_eq!(
+            supplies.use_class(Department::Cargo, Remedy::EquipmentLubricant),
+            Some(true)
+        );
+        assert_eq!(
+            supplies.class_amount(Department::Cargo, Remedy::EquipmentLubricant),
+            Units::whole(19)
+        );
+        supplies.refill_class(Department::Cargo, Remedy::PackingFoam, Units::whole(10));
+        assert!(!supplies.asking(Department::Cargo, 0));
+        assert_eq!(
+            supplies.use_class(Department::Cargo, Remedy::PackingFoam),
+            Some(true)
+        );
+        assert_eq!(
+            supplies.class_amount(Department::Cargo, Remedy::PackingFoam),
+            Units::whole(9)
+        );
     }
 
     /// Falsified by starting full again, or by seeding over a restored save.

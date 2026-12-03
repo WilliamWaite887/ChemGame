@@ -930,7 +930,10 @@ fn register_replication(app: &mut App) {
         .replicate::<crate::mailbox::Parcel>()
         // A supply intake's lock and department, which both ends' panels draw.
         .replicate::<crate::machines::DonationSealed>()
+        .replicate::<crate::machines::DonationSlot>()
         .replicate::<crate::machines::IntakeDepartment>()
+        .replicate::<crate::utility_ai::DonationReview>()
+        .replicate::<crate::utility_ai::PublicAidStatus>()
         .replicate::<Machine>()
         .replicate::<crate::bench::BenchState>()
         .replicate::<crate::bench::BenchAgitation>()
@@ -1877,6 +1880,70 @@ mod tests {
             "Evacuate Down Patient to Medical",
             "the remote input router needs both the visible prompt and its dedicated action marker",
         );
+    }
+
+    #[test]
+    fn the_stock_review_and_shelf_amounts_replicate_with_the_bottle() {
+        use crate::orders::{Department, Remedy};
+        use crate::utility_ai::{BottleReview, DonationReview, PublicAidStatus, StockReading};
+        let (mut server, mut client) = connected_pair();
+        let bottle = server
+            .world_mut()
+            .spawn((
+                Replicated,
+                Container::new(ContainerKind::Bottle),
+                crate::machines::DonationSlot(2),
+            ))
+            .id();
+        server.world_mut().spawn((
+            Replicated,
+            DonationReview {
+                revision: 37,
+                pending: false,
+                bottles: vec![BottleReview {
+                    bottle,
+                    take: Units::whole(5),
+                    keep: Units::whole(7),
+                    problem: None,
+                }],
+            },
+        ));
+        server.world_mut().spawn((
+            Replicated,
+            PublicAidStatus {
+                department: Department::Engineering,
+                state: None,
+                claimed_label: None,
+                stock: vec![StockReading {
+                    class: Some(Remedy::Coolant),
+                    remaining: Units::whole(20),
+                    room: Units::whole(5),
+                    ..default()
+                }],
+                notice: None,
+            },
+        ));
+        settle(&mut server, &mut client);
+        let world = client.world_mut();
+        let review = world
+            .query::<&DonationReview>()
+            .single(world)
+            .unwrap()
+            .clone();
+        assert_eq!(review.revision, 37);
+        let remote = &review.bottles[0];
+        assert!(world.get::<Container>(remote.bottle).is_some());
+        assert_eq!(
+            world.get::<crate::machines::DonationSlot>(remote.bottle),
+            Some(&crate::machines::DonationSlot(2))
+        );
+        assert_eq!(
+            (remote.take, remote.keep),
+            (Units::whole(5), Units::whole(7))
+        );
+        let shelf = world.query::<&PublicAidStatus>().single(world).unwrap();
+        assert_eq!(shelf.stock[0].class, Some(Remedy::Coolant));
+        assert_eq!(shelf.stock[0].room, Units::whole(5));
     }
 
     #[test]

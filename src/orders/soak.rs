@@ -1089,22 +1089,9 @@ fn director_soak_restores_routine_demand_and_eases_scripted_emergencies() {
     let mut adaptive = Tally::default();
     run_once(bot, false, 30.0, 7, false, true, &mut constant);
     run_once(bot, false, 30.0, 7, true, true, &mut adaptive);
-    let asked = |tally: &Tally| tally.departments.values().map(|row| row.asked).sum::<u32>();
-    // Over a few seeds: with Botany and Security on their own stores, only
-    // five departments drain on the clock, and one seed's handful of asks
-    // can tie.
-    let (mut quiet_constant, mut quiet_adaptive) = (asked(&constant), asked(&adaptive));
-    for seed in [8, 9] {
-        let (mut constant, mut adaptive) = (Tally::default(), Tally::default());
-        run_once(bot, false, 30.0, seed, false, true, &mut constant);
-        run_once(bot, false, 30.0, seed, true, true, &mut adaptive);
-        quiet_constant += asked(&constant);
-        quiet_adaptive += asked(&adaptive);
+    for tally in [&constant, &adaptive] {
+        assert!(tally.departments.values().all(|row| row.asked == 0));
     }
-    assert!(
-        quiet_adaptive > quiet_constant,
-        "quiet-period demand: adaptive {quiet_adaptive} <= constant {quiet_constant}"
-    );
     assert_eq!(adaptive.emergency_seconds, 420.0);
     assert_eq!(adaptive.modes["peak"], 420.0);
     assert!(adaptive.modes["relax"] >= 149.0); // The run ends a minute into the second relax.

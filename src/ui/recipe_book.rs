@@ -95,6 +95,7 @@ pub(super) fn spawn_reference_book(
     carried: &[(CarrySlot, StoredItem)],
     orders: &[BookOrder],
     focused_order: Option<Entity>,
+    stock: &StationStatusSnapshot,
 ) {
     let focused = focused_order
         .and_then(|entity| orders.iter().find(|order| order.entity == entity));
@@ -153,7 +154,7 @@ pub(super) fn spawn_reference_book(
                                     PanelAction::ShowBookTab(tab),
                                     tab.label(),
                                     tab.explanation(),
-                                    86.0,
+                                    if tab == BookTab::Stock { 128.0 } else { 86.0 },
                                     52.0,
                                 ));
                                 entity.insert(crate::menu::NavigationTab(0, index));
@@ -261,6 +262,9 @@ pub(super) fn spawn_reference_book(
                     .with_children(|columns| {
                         match (view.tab, view.open_recipe) {
                             (BookTab::Backpack, _) => backpack_body(columns, view, carried, icons),
+                            (BookTab::Stock, _) => {
+                                stock_book(columns, db, knowledge, &progress, view, stock)
+                            }
                             (BookTab::Recipes, Some(id)) => spawn_recipe_tree(
                                 columns,
                                 db,
@@ -483,6 +487,194 @@ pub(super) fn filter_matches(filter: BookFilter, state: RecipeState) -> bool {
 
 /// The browse screen: category navigation stays fixed at the left while the
 /// right side holds state filters, a bounded page of large cards and paging.
+fn stock_controls() -> Node {
+    Node {
+        align_items: AlignItems::Center,
+        flex_wrap: FlexWrap::Wrap,
+        column_gap: px(8),
+        row_gap: px(6),
+        ..default()
+    }
+}
+
+fn stock_book(
+    columns: &mut ChildSpawnerCommands,
+    db: &ChemDb,
+    knowledge: &Knowledge,
+    progress: &RecipeProgress,
+    view: &BookView,
+    station: &StationStatusSnapshot,
+) {
+    use crate::utility_ai::supply::{intake_location, stock_matches, stock_name, stock_use};
+
+    let department = view.stock_department.unwrap_or(Department::Medical);
+    let shelf = station
+        .get(department)
+        .and_then(|snapshot| snapshot.aid.as_ref());
+    columns
+        .spawn(Node {
+            flex_direction: FlexDirection::Column,
+            flex_grow: 1.0,
+            align_self: AlignSelf::Stretch,
+            min_width: px(0),
+            min_height: px(0),
+            row_gap: px(8),
+            ..default()
+        })
+        .with_children(|page| {
+            page.spawn(stock_controls()).with_children(|tabs| {
+                for choice in Department::ALL {
+                    tabs.spawn(styled_button(
+                        choice.label(),
+                        PanelAction::ShowDepartmentStock(Some(choice), None),
+                        if choice == department {
+                            ButtonTone::Primary
+                        } else {
+                            ButtonTone::Utility
+                        },
+                    ));
+                }
+            });
+            page.spawn(stock_controls()).with_children(|header| {
+                header.spawn(label(
+                    format!(
+                        "{} intake · {}",
+                        department.label(),
+                        intake_location(department)
+                    ),
+                    15.0,
+                    TEXT_SECONDARY,
+                ));
+                if view.stock_class.is_some() {
+                    header.spawn(styled_button(
+                        "View all categories",
+                        PanelAction::ShowDepartmentStock(Some(department), None),
+                        ButtonTone::Utility,
+                    ));
+                }
+            });
+            page.spawn((
+                Node {
+                    min_height: px(0),
+                    flex_grow: 1.0,
+                    flex_direction: FlexDirection::Column,
+                    overflow: Overflow::scroll_y(),
+                    row_gap: px(8),
+                    ..default()
+                },
+                ScrollPosition::default(),
+                ScrollPane,
+            ))
+            .with_children(|categories| {
+                for &class in crate::utility_ai::stock_classes(department) {
+                    if view.stock_class.is_some_and(|focus| focus != class) {
+                        continue;
+                    }
+                    let name = stock_name(department, class);
+                    let status = shelf.and_then(|shelf| {
+                        shelf
+                            .stock
+                            .iter()
+                            .find(|reading| reading.class == Some(class) || reading.injury == name)
+                    });
+                    let fixed = view.stock_class == Some(class);
+                    categories
+                        .spawn((
+                            Node { flex_shrink: 0.0, row_gap: px(6), ..section() },
+                            BackgroundColor(INSET_BG),
+                        ))
+                        .with_children(|card| {
+                            card.spawn(stock_controls()).with_children(|heading| {
+                                heading.spawn(styled_button(
+                                    name,
+                                    PanelAction::ShowDepartmentStock(
+                                        Some(department),
+                                        (!fixed).then_some(class),
+                                    ),
+                                    if fixed {
+                                        ButtonTone::Primary
+                                    } else {
+                                        ButtonTone::Utility
+                                    },
+                                ));
+                                if let Some(stock) = status {
+                                    let state = supply_intake::stock_status(stock);
+                                    let label_text = format!(
+                                        "{state} · {} free · {} inbound",
+                                        stock.room,
+                                        stock.incoming
+                                    );
+                                    heading.spawn(label(label_text, 14.0, TEXT_SECONDARY));
+                                }
+                            });
+                            card.spawn(label(stock_use(department, class), 14.0, TEXT_SECONDARY));
+                            if fixed || view.stock_class.is_none() {
+                                for (group, products, requires_research) in [
+                                    ("Available chemicals", &progress.available, false),
+                                    ("Research available", &progress.ready_products, true),
+                                ] {
+                                    let mut options: Vec<_> = db
+                                        .reagents
+                                        .iter()
+                                        .filter(|r| {
+                                            products.contains(&r.id)
+                                                && stock_matches(department, class, r)
+                                                && (!requires_research
+                                                    || !progress.available.contains(&r.id))
+                                        })
+                                        .collect();
+                                    options.sort_by(|a, b| a.name.cmp(&b.name));
+                                    if options.is_empty() {
+                                        continue;
+                                    }
+                                    card.spawn(label(group, 13.0, BOOK_ACCENT));
+                                    card.spawn(stock_controls()).with_children(|row| {
+                                        for reagent in options {
+                                            let recipe = db
+                                                .reactions
+                                                .iter()
+                                                .filter(|recipe| {
+                                                    recipe.product_ids().any(|id| id == reagent.id)
+                                                })
+                                                .filter(|recipe| {
+                                                    matches!(
+                                                        progress.state(knowledge, recipe),
+                                                        RecipeState::Recorded | RecipeState::Ready
+                                                    )
+                                                })
+                                                .min_by_key(|recipe| {
+                                                    (
+                                                        progress.state(knowledge, recipe),
+                                                        recipe.reactants.len(),
+                                                    )
+                                                });
+                                            if let Some(recipe) = recipe {
+                                                row.spawn(styled_button_with_node(
+                                                    reagent.name.as_str(),
+                                                    PanelAction::NotebookStudy(recipe.id),
+                                                    ButtonTone::Utility,
+                                                    Node { margin: UiRect::ZERO, ..machine_button_node() },
+                                                ));
+                                            } else {
+                                                row.spawn((
+                                                    Node {
+                                                        padding: UiRect::axes(px(11), px(7)),
+                                                        border_radius: BorderRadius::all(px(4)),
+                                                        ..default()
+                                                    },
+                                                    BackgroundColor(SECTION_BG),
+                                                )).with_child(label(reagent.name.as_str(), 14.0, TEXT_SECONDARY));
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                }
+            });
+        });
+}
+
 pub(super) fn book_entries(
     columns: &mut ChildSpawnerCommands,
     db: &ChemDb,
@@ -502,18 +694,7 @@ pub(super) fn book_entries(
     };
     let tier =
         |reaction: &chem_sim::Reaction| focused.and_then(|order| order.tier_of(db, reaction));
-    let all: Vec<_> = recipes_in(db, knowledge, view.category)
-        .into_iter()
-        .filter(|reaction| {
-            view.stock.is_none_or(|department| {
-                reaction.products.first().is_some_and(|(id, _)| {
-                    stocked_by(db.reagents.get(*id))
-                        .iter()
-                        .any(|(stocks, _)| *stocks == department)
-                })
-            })
-        })
-        .collect();
+    let all = recipes_in(db, knowledge, view.category);
     let state_count = |wanted| {
         all.iter()
             .filter(|reaction| progress.state(knowledge, reaction) == wanted)
@@ -673,12 +854,6 @@ pub(super) fn book_entries(
                                 ));
                             });
                         heading_row.spawn(label(title, 20.0, view.category.color()));
-                        if let Some(department) = view.stock {
-                            heading_row.spawn(button(
-                                format!("× {} stock", department.label()),
-                                PanelAction::ShowStock(None),
-                            ));
-                        }
                     });
                     pane.spawn(accent_rule(view.category.color()));
 
@@ -877,10 +1052,14 @@ pub(super) fn book_entry(
             }
             for (department, takes) in product.map(stocked_by).unwrap_or_default() {
                 badges
-                    .spawn(icon_badge(format!("{} stock", department.label()), takes, 30.0))
+                    .spawn(icon_badge(
+                        format!("{} stock", department.label()),
+                        takes.clone(),
+                        30.0,
+                    ))
                     .with_children(|badge| {
                         badge.spawn(label(
-                            department.label().to_uppercase(),
+                            format!("{} · {}", department.label(), takes),
                             12.0,
                             department_accent(department),
                         ));
@@ -1007,13 +1186,10 @@ pub(super) fn stocked_by(product: &chem_sim::Reagent) -> Vec<(Department, String
         .filter_map(|department| {
             let takes: Vec<&str> = crate::utility_ai::stock_classes(department)
                 .iter()
-                .filter(|class| class.accepts(product))
-                .take(if department == Department::Medical {
-                    usize::MAX
-                } else {
-                    1
+                .filter(|&&class| {
+                    crate::utility_ai::supply::stock_matches(department, class, product)
                 })
-                .map(|class| crate::utility_ai::class_name(*class))
+                .map(|&class| crate::utility_ai::supply::stock_name(department, class))
                 .collect();
             (!takes.is_empty()).then(|| (department, takes.join(", ")))
         })

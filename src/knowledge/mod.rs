@@ -150,7 +150,6 @@ impl Plugin for KnowledgePlugin {
                         learn_from_experiments,
                         mastery::record_manufacture,
                         mastery::clear_empty_batches,
-                        persist_knowledge,
                         broadcast_knowledge,
                     )
                         .chain()
@@ -158,6 +157,12 @@ impl Plugin for KnowledgePlugin {
                         .run_if(is_authority),
                     apply_knowledge.run_if(in_state(ClientState::Connected)),
                 )
+                    .run_if(in_state(AppState::Playing)),
+            )
+            .add_systems(
+                PostUpdate,
+                persist_knowledge
+                    .run_if(is_authority)
                     .run_if(in_state(AppState::Playing)),
             );
     }

@@ -120,7 +120,10 @@ pub(crate) fn send_tech(
     let context = intake.admit(
         if request.starts_with("medical:stock:") {
             crate::order_intake::RequestSource::MedicalStock
-        } else if request == super::TANK_REQUEST || request == super::security_asks::KIT_REQUEST {
+        } else if request == super::TANK_REQUEST
+            || request == super::security_asks::KIT_REQUEST
+            || request.starts_with(super::supply::STOCK_REQUEST_PREFIX)
+        {
             crate::order_intake::RequestSource::Restock
         } else {
             crate::order_intake::RequestSource::Engineering
@@ -174,6 +177,7 @@ fn describe(asset: &str, remedy: Remedy) -> (&'static str, String) {
         Remedy::Fertiliser => "starving".into(),
         Remedy::Restraint => "nearly empty".into(),
         Remedy::Analysis => "unidentified".into(),
+        other => other.need(),
     };
     (name, trouble)
 }
@@ -204,7 +208,11 @@ fn ask_for_remedies(
     mut commands: Commands,
     time: Res<Time>,
     db: Option<Res<ChemDb>>,
-    state: Res<EngineeringWorkState>,
+    mut state: ResMut<EngineeringWorkState>,
+    mut supplies: Option<ResMut<super::supply::DepartmentSupplies>>,
+    donations: Option<Res<super::AidIntakes>>,
+    pending: Query<(Entity, &RetainsDelivery), With<crate::order_intake::PendingOrder>>,
+    accepted: Query<&RetainsDelivery, With<Order>>,
     asking: Query<(), Or<(With<crate::order_intake::PendingOrder>, With<Order>)>>,
     crew: Query<&CrewMember>,
     mut asks: ResMut<RemedyAsks>,
@@ -215,14 +223,51 @@ fn ask_for_remedies(
         return;
     };
     let now = time.elapsed_secs();
-    for asset in &state.assets {
+    for asset in &mut state.assets {
         let EngineeringAssetState::AwaitingRemedy {
-            severity, remedy, ..
+            incident,
+            severity,
+            remedy,
+            ..
         } = asset.state
         else {
             asks.0.forget(&asset.id);
             continue;
         };
+        let department = crate::orders::Department::Engineering;
+        let request = format!("{REQUEST}{}", asset.id);
+        if super::supply::uses_class_stock(department, remedy)
+            && !accepted.iter().any(|order| order.request == request)
+        {
+            if supplies
+                .as_deref_mut()
+                .and_then(|stock| stock.use_class(department, remedy))
+                == Some(true)
+            {
+                asset.state = EngineeringAssetState::Faulted { incident, severity };
+                asks.0.forget(&asset.id);
+                for (visitor, order) in &pending {
+                    if order.request == request {
+                        crate::order_intake::withdraw_unheard(&mut commands, visitor);
+                    }
+                }
+                continue;
+            }
+            let coming = donations.as_deref().map_or(Units::ZERO, |intakes| {
+                intakes.incoming_for(
+                    department,
+                    remedy,
+                    now - super::aid::COLLECTION_GRACE_SECONDS,
+                    &db,
+                )
+            });
+            let at_hand = supplies
+                .as_deref()
+                .map_or(Units::ZERO, |stock| stock.class_amount(department, remedy));
+            if coming.is_positive() && at_hand + coming >= super::supply::work_draw(department) {
+                continue;
+            }
+        }
         if !asks
             .0
             .ready(&asset.id, now, RETRY_SECONDS, |tech| asking.contains(tech))
@@ -255,7 +300,7 @@ fn ask_for_remedies(
             &crew,
             "Engineering",
             order,
-            format!("{REQUEST}{}", asset.id),
+            request,
             "repair request",
         ) {
             Some(tech) => asks.0.sent(&asset.id, tech, now, RETRY_SECONDS),
@@ -386,6 +431,59 @@ mod tests {
             breaker(&app),
             EngineeringAssetState::Faulted { .. }
         ));
+    }
+
+    #[test]
+    fn the_coolant_shelf_covers_a_repair_then_the_empty_shelf_uses_the_window() {
+        use crate::orders::Department;
+        use crate::utility_ai::DepartmentSupplies;
+
+        let mut app = App::new();
+        app.insert_resource(db())
+            .init_resource::<Time>()
+            .init_resource::<EngineeringWorkState>()
+            .init_resource::<DepartmentSupplies>()
+            .init_resource::<RemedyAsks>()
+            .init_resource::<crate::order_intake::IntakeState>()
+            .add_systems(Update, ask_for_remedies);
+        app.world_mut().spawn((
+            CrewMember { name: "Mechanic Torres".into(), role: "Engineering".into() },
+            crate::crew::StationResident,
+            crate::crew::Ambient::new(0.0),
+            crate::body::Body::default(),
+            crate::body::Bloodstream::default(),
+        ));
+        let asset = "engineering.asset.coolant";
+        let fault = EngineeringAssetState::AwaitingRemedy {
+            incident: IncidentId(3),
+            severity: Normalized::new(0.4).unwrap(),
+            remedy: Remedy::Coolant,
+            since: 0.0,
+        };
+        for remaining in [10, 0] {
+            app.world_mut().resource_mut::<EngineeringWorkState>()
+                .asset_mut(asset).unwrap().state = fault;
+            app.update();
+            assert!(matches!(
+                app.world().resource::<EngineeringWorkState>().asset(asset).unwrap().state,
+                EngineeringAssetState::Faulted { .. }
+            ));
+            assert_eq!(
+                app.world().resource::<DepartmentSupplies>()
+                    .class_amount(Department::Engineering, Remedy::Coolant),
+                Units::whole(remaining)
+            );
+        }
+        app.world_mut().resource_mut::<EngineeringWorkState>()
+            .asset_mut(asset).unwrap().state = fault;
+        app.update();
+        app.update();
+
+        let world = app.world_mut();
+        let (visit, delivery) = world.query::<(&crate::order_intake::PendingOrder, &RetainsDelivery)>()
+            .single(world).expect("one repair visit for the empty shelf");
+        assert_eq!(visit.order.remedy, Some(Remedy::Coolant));
+        assert_eq!(delivery.request, format!("{REQUEST}{asset}"));
     }
 
     #[test]

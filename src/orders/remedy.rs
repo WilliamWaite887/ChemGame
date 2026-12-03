@@ -44,6 +44,12 @@ pub enum Remedy {
     Analysis,
     /// Bulk medicine for Medical's shelf, measured into doses by staff.
     Stock(Need),
+    EvidenceCleaner,
+    PackingFoam,
+    EquipmentLubricant,
+    FloorCleaner,
+    Refrigerant,
+    ContactCleaner,
 }
 
 /// What a casualty's body needs treated, read off the body itself (see
@@ -161,6 +167,12 @@ impl Remedy {
                     )
                 }) || has(|e| matches!(e, WorldEffect::Flash { .. }))
             }
+            Remedy::EvidenceCleaner => matches!(reagent.key.as_str(), "space_cleaner" | "sterilizine"),
+            Remedy::PackingFoam => matches!(reagent.key.as_str(), "chemical_foam" | "metal_foam"),
+            Remedy::EquipmentLubricant => matches!(reagent.key.as_str(), "glycerol" | "space_lube"),
+            Remedy::FloorCleaner => matches!(reagent.key.as_str(), "space_cleaner" | "absorbent_powder" | "sterilizine"),
+            Remedy::Refrigerant => matches!(reagent.key.as_str(), "ice" | "cryostylane"),
+            Remedy::ContactCleaner => matches!(reagent.key.as_str(), "drying_agent" | "space_cleaner"),
             Remedy::Analysis => false,
             Remedy::Treat(_) | Remedy::Stock(_) => unreachable!("handled above"),
         }
@@ -192,6 +204,12 @@ impl Remedy {
             Remedy::Fertiliser => "for an empty nutrient tank".into(),
             Remedy::Restraint => "for Security's restraint kit".into(),
             Remedy::Analysis => "a found sample analysed: the bottle back with its report".into(),
+            Remedy::EvidenceCleaner => "to clean the evidence bench".into(),
+            Remedy::PackingFoam => "to cushion cargo for dispatch".into(),
+            Remedy::EquipmentLubricant => "to lubricate Cargo's sorting equipment".into(),
+            Remedy::FloorCleaner => "for Service to clean up spills".into(),
+            Remedy::Refrigerant => "to cool equipment".into(),
+            Remedy::ContactCleaner => "to clean the communications equipment".into(),
         }
     }
 
@@ -225,6 +243,11 @@ impl Remedy {
             Remedy::Sterilant => "sterilizine",
             Remedy::Fertiliser => "ammonia",
             Remedy::Restraint => "pax",
+            Remedy::EvidenceCleaner | Remedy::FloorCleaner => "space_cleaner",
+            Remedy::PackingFoam => "chemical_foam",
+            Remedy::EquipmentLubricant => "space_lube",
+            Remedy::Refrigerant => "ice",
+            Remedy::ContactCleaner => "drying_agent",
             // Only fills `Order::reagent`; an analysis is never graded on it.
             Remedy::Analysis => "water",
         }

@@ -509,7 +509,8 @@ pub(crate) enum PanelAction {
     /// Fill, draw from or drain one stock tank at the open ChemMaster.
     Tank(Entity, crate::machines::tanks::TankOp),
     /// Send what is loaded in this department's supply intake.
-    Donate(Department),
+    Donate(Department, u64),
+    CancelDonation(Department, u64),
     /// Hear a visitor's request through the delivery window being worked.
     HearRequest(Entity, u64),
     FocusPackageLabel,
@@ -584,7 +585,7 @@ pub(crate) enum PanelAction {
     OpenBook,
     /// A supply box's way into the manual, showing only what that box takes;
     /// `None` shows everything again.
-    ShowStock(Option<Department>),
+    ShowDepartmentStock(Option<Department>, Option<crate::orders::Remedy>),
     CloseBook,
     ToggleAcceptingOrders,
     CallItAShift,
@@ -650,15 +651,17 @@ fn reset_social_view(
 enum BookTab {
     #[default]
     Recipes,
+    Stock,
     Backpack,
 }
 
 impl BookTab {
-    const ALL: [Self; 2] = [Self::Recipes, Self::Backpack];
+    const ALL: [Self; 3] = [Self::Recipes, Self::Stock, Self::Backpack];
 
     fn label(self) -> &'static str {
         match self {
             Self::Recipes => "Recipes",
+            Self::Stock => "Department Stock",
             Self::Backpack => "Backpack",
         }
     }
@@ -666,6 +669,7 @@ impl BookTab {
     fn icon(self) -> BookIcon {
         match self {
             Self::Recipes => BookIcon::Book,
+            Self::Stock => BookIcon::Orders,
             Self::Backpack => BookIcon::Inputs,
         }
     }
@@ -673,6 +677,7 @@ impl BookTab {
     fn explanation(self) -> &'static str {
         match self {
             Self::Recipes => "Browse recipes and research clues.",
+            Self::Stock => "See what the departments need and which chemicals they take.",
             Self::Backpack => {
                 "What you are carrying. Move things between your hands and your pack."
             }
@@ -1100,9 +1105,8 @@ pub(crate) struct BookView {
     /// order is gone, which reads as nothing focused.
     focused_order: Option<Entity>,
     filter: BookFilter,
-    /// Only what this department's supply box takes: the book opened from
-    /// the box's "Takes" line.
-    stock: Option<Department>,
+    stock_department: Option<Department>,
+    stock_class: Option<crate::orders::Remedy>,
     page: usize,
     /// The recipe whose tree screen is open, if any. `None` is the list.
     open_recipe: Option<ReactionId>,
@@ -1141,6 +1145,19 @@ pub(crate) struct BookView {
 }
 
 impl BookView {
+    pub(crate) fn show_department_stock(
+        &mut self,
+        department: Option<Department>,
+        class: Option<crate::orders::Remedy>,
+    ) {
+        self.tab = BookTab::Stock;
+        self.stock_department = department;
+        self.stock_class = class;
+        self.open_recipe = None;
+        self.notebook.drawer = None;
+        self.notebook.searching = false;
+    }
+
     pub(crate) fn active_recipe_focus(&self) -> crate::recipe_focus::RecipeFocus {
         let Some(restock) = self.notebook.mentor.restock() else {
             return self.recipe_focus;
@@ -1368,6 +1385,7 @@ struct PanelSignature {
     /// Which half of the manual is open, and which slot is picked up inside
     /// the backpack half. Same rationale as `book_category`.
     book_tab: BookTab,
+    book_stock: (Option<Department>, Option<crate::orders::Remedy>),
     book_held_slot: Option<CarrySlot>,
     /// What the local chemist is carrying, already rendered to the lines the
     /// backpack draws. The finished strings rather than the entity ids, for
@@ -1515,6 +1533,7 @@ impl Default for PanelSignature {
             book_orders: Vec::new(),
             book_focus: None,
             book_tab: BookTab::Recipes,
+            book_stock: (None, None),
             book_held_slot: None,
             carried: Vec::new(),
             donation_box: None,
@@ -1828,6 +1847,8 @@ struct StorageView<'w, 's> {
     stored: Query<'w, 's, (Entity, &'static Stored)>,
     /// A supply intake's lock, and whose box it is.
     sealed: Query<'w, 's, &'static crate::machines::DonationSealed>,
+    donation_reviews: Query<'w, 's, &'static crate::utility_ai::DonationReview>,
+    donation_slots: Query<'w, 's, &'static crate::machines::DonationSlot>,
     intake_departments: Query<'w, 's, &'static crate::machines::IntakeDepartment>,
     /// The crosshair label every pickable thing already carries. Reading the
     /// name from here rather than matching on the item's type is what lets a
@@ -2601,6 +2622,7 @@ fn sync_panel(
             .collect(),
         book_focus: focused_order,
         book_tab: views.book.tab,
+        book_stock: (views.book.stock_department, views.book.stock_class),
         book_held_slot: views.book.held_slot,
         carried: carried.clone(),
         donation_box: donation_box.clone(),
@@ -2635,6 +2657,10 @@ fn sync_panel(
         social_residents: social_residents.clone(),
         social_conditions: if matches!(mode, InteractionMode::Social { .. }) {
             board.station_snapshot(board.social_view.department)
+        } else if matches!(mode, InteractionMode::ReadingBook(_))
+            && views.book.tab == BookTab::Stock
+        {
+            board.station_snapshot(views.book.stock_department.unwrap_or(Department::Medical))
         } else if let Some(donation) = &donation_box {
             board.station_snapshot(donation.department)
         } else {
@@ -2683,6 +2709,7 @@ fn sync_panel(
     let same_view = previous.0.mode == signature.mode
         && previous.0.book_category == signature.book_category
         && previous.0.book_tab == signature.book_tab
+        && previous.0.book_stock == signature.book_stock
         && previous.0.book_held_slot == signature.book_held_slot
         && previous.0.book_filter == signature.book_filter
         && previous.0.book_page == signature.book_page
@@ -2757,6 +2784,7 @@ fn sync_panel(
             &carried,
             &book_orders,
             focused_order,
+            &board.station_snapshot(views.book.stock_department.unwrap_or(Department::Medical)),
         );
         return;
     }
@@ -4201,19 +4229,11 @@ fn handle_panel_clicks(
                 *mode = mode.toggled_book();
                 return;
             }
-            PanelAction::ShowStock(department) => {
-                book.stock = *department;
-                book.page = 0;
-                book.open_recipe = None;
-                if department.is_none() {
-                    continue;
+            PanelAction::ShowDepartmentStock(department, class) => {
+                book.show_department_stock(*department, *class);
+                if !matches!(*mode, InteractionMode::ReadingBook(_)) {
+                    *mode = mode.toggled_book();
                 }
-                // The whole manual, so nothing the box takes is filed away
-                // under a heading or status the chemist left it on.
-                book.category = BookSection::All;
-                book.filter = BookFilter::All;
-                book.rail_categories_open = false;
-                *mode = mode.toggled_book();
                 return;
             }
             PanelAction::ShowSocialDepartment(department) => {
@@ -4347,9 +4367,11 @@ fn handle_panel_clicks(
                     id: *id,
                 });
             }
-            PanelAction::Donate(department) => {
+            PanelAction::Donate(department, review) | PanelAction::CancelDonation(department, review) => {
                 out.donate.write(crate::utility_ai::OfferAidRequested {
                     department: *department,
+                    review: *review,
+                    cancel: matches!(action, PanelAction::CancelDonation(..)),
                 });
             }
             PanelAction::Take(item) => {
@@ -4510,7 +4532,7 @@ fn handle_panel_clicks(
             | PanelAction::ToggleRailCategories
             | PanelAction::OpenBook
             | PanelAction::CloseBook
-            | PanelAction::ShowStock(_)
+            | PanelAction::ShowDepartmentStock(..)
             | PanelAction::ShowSocialDepartment(_)
             | PanelAction::ShowShopTab(_)
             | PanelAction::SelectSocialResident(_)

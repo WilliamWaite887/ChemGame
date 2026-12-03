@@ -13,20 +13,24 @@ pub(super) struct DonationBox {
     loaded: Vec<BoxedBottle>,
     /// The labels of a sent donation still waiting for the department's staff.
     sealed: Option<Vec<String>>,
+    review: Option<crate::utility_ai::DonationReview>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct BoxedBottle {
+    slot: usize,
     item: StoredItem,
     amount: Units,
     /// Why the department would refuse it. The server judges the same things
     /// again.
-    problem: Option<&'static str>,
+    problem: Option<String>,
+    split: Option<(Units, Units)>,
 }
 
 /// What one of the box's positions shows.
 enum Tile<'a> {
     Loaded(&'a BoxedBottle),
+    Sealed(&'a BoxedBottle),
     Sent(&'a str),
     Empty,
 }
@@ -39,9 +43,12 @@ impl DonationBox {
             .map_or(Department::Medical, |owner| owner.0);
         // Only Medical stocks by label.
         let needs_label = department == Department::Medical;
-        let loaded = stored_in(intake, &view.stored)
+        let review = view.donation_reviews.get(intake).ok();
+        let loaded = crate::machines::donation_slots(intake, &view.stored, &view.donation_slots)
             .into_iter()
-            .map(|item| {
+            .enumerate()
+            .filter_map(|(slot, item)| {
+                let item = item?;
                 let container = containers.get(item).ok().map(|(container, _)| container);
                 let labelled = view
                     .written
@@ -51,32 +58,51 @@ impl DonationBox {
                 let problem = if !amount.is_positive() {
                     Some("Empty")
                 } else if needs_label && !labelled {
-                    Some("No label")
+                    Some("Treatment label required")
                 } else if container
                     .is_some_and(|c| chem_sim::is_reacting(&c.solution, &view.db.reactions))
                 {
-                    Some("Still reacting")
+                    Some("Reaction in progress")
                 } else {
                     None
                 };
-                BoxedBottle {
+                let line = review
+                    .and_then(|review| review.bottles.iter().find(|line| line.bottle == item));
+                Some(BoxedBottle {
+                    slot,
                     item: describe_item(item, view, containers),
                     amount,
-                    problem,
-                }
+                    problem: problem
+                        .map(str::to_string)
+                        .or_else(|| line.and_then(|line| line.problem.clone())),
+                    split: line
+                        .filter(|line| line.take.is_positive() && line.keep.is_positive())
+                        .map(|line| (line.take, line.keep)),
+                })
             })
             .collect();
         Self {
             department,
             loaded,
             sealed: view.sealed.get(intake).ok().map(|sealed| sealed.0.clone()),
+            review: review.cloned(),
         }
     }
 
     fn can_donate(&self) -> bool {
         self.sealed.is_none()
-            && !self.loaded.is_empty()
-            && self.loaded.iter().all(|bottle| bottle.problem.is_none())
+            && self.review.as_ref().is_some_and(|review| {
+                review.can_donate()
+                    && review.bottles.len() == self.loaded.len()
+                    && self
+                        .loaded
+                        .iter()
+                        .zip(&review.bottles)
+                        .all(|(bottle, line)| {
+                            bottle.item.item == line.bottle
+                                && bottle.amount == line.take + line.keep
+                        })
+            })
     }
 }
 
@@ -88,7 +114,7 @@ fn box_tile(row: &mut ChildSpawnerCommands, icons: &BookIconAssets, tile: Tile, 
     let mut cell = match &tile {
         Tile::Loaded(bottle) => row.spawn(icon_control(
             PanelAction::Take(bottle.item.item),
-            format!("Take {}", bottle.item.name),
+            format!("Retrieve {}", bottle.item.name),
             bottle.item.detail.clone(),
             WIDTH,
             TILE_HEIGHT,
@@ -111,11 +137,13 @@ fn box_tile(row: &mut ChildSpawnerCommands, icons: &BookIconAssets, tile: Tile, 
         ..default()
     });
     let (caption, caption_color) = match &tile {
-        Tile::Loaded(bottle) => match bottle.problem {
-            Some(problem) => (problem.to_string(), warning),
-            None => (bottle.amount.to_string(), TEXT_DIM),
+        Tile::Loaded(bottle) => match (&bottle.problem, bottle.split) {
+            (Some(problem), _) => (problem.clone(), warning),
+            (_, Some((take, keep))) => (format!("Transfer {take}\nRetain {keep}"), warning),
+            _ => (bottle.amount.to_string(), TEXT_DIM),
         },
-        Tile::Sent(_) => ("Sent".to_string(), warning),
+        Tile::Sealed(_) => ("Sealed".to_string(), warning),
+        Tile::Sent(_) => ("Submitted".to_string(), warning),
         Tile::Empty => (String::new(), TEXT_DIM),
     };
     let name_chars = ((WIDTH - 14.0) / 7.2) as usize;
@@ -129,17 +157,19 @@ fn box_tile(row: &mut ChildSpawnerCommands, icons: &BookIconAssets, tile: Tile, 
             ..default()
         })
         .with_children(|icon| match &tile {
-            Tile::Loaded(bottle) => stored_portrait(icon, icons, &bottle.item, 40.0, SLOT_ICON_ROW),
+            Tile::Loaded(bottle) | Tile::Sealed(bottle) => {
+                stored_portrait(icon, icons, &bottle.item, 40.0, SLOT_ICON_ROW)
+            }
             Tile::Sent(_) => {
                 icon.spawn(slot_glass());
             }
             Tile::Empty => {}
         });
         let (text, color) = match &tile {
-            Tile::Loaded(bottle) if bottle.item.name.starts_with('"') => {
+            Tile::Loaded(bottle) | Tile::Sealed(bottle) if bottle.item.name.starts_with('"') => {
                 (bottle.item.name.clone(), LABEL_INK)
             }
-            Tile::Loaded(bottle) => (bottle.item.name.clone(), TEXT),
+            Tile::Loaded(bottle) | Tile::Sealed(bottle) => (bottle.item.name.clone(), TEXT),
             Tile::Sent("") => ("Unlabelled".to_string(), TEXT_DIM),
             Tile::Sent(claim) => (format!("\"{claim}\""), LABEL_INK),
             Tile::Empty => ("Empty".to_string(), TEXT_DIM.with_alpha(0.6)),
@@ -154,15 +184,29 @@ fn box_tile(row: &mut ChildSpawnerCommands, icons: &BookIconAssets, tile: Tile, 
     });
 }
 
+pub(super) fn stock_status(reading: &crate::utility_ai::StockReading) -> &'static str {
+    use crate::utility_ai::StockLevel;
+    if reading.later {
+        return "Standby";
+    }
+    match reading.level {
+        StockLevel::Out => "Depleted",
+        StockLevel::Low => "Low",
+        StockLevel::Stocked => "Stocked",
+    }
+}
+
 fn stock_columns() -> Node {
     Node {
         width: percent(100),
         display: Display::Grid,
         grid_template_columns: vec![
             GridTrack::fr(1.0),
-            GridTrack::fr(0.65),
+            GridTrack::fr(0.75),
             GridTrack::fr(1.35),
             GridTrack::fr(0.8),
+            GridTrack::fr(1.0),
+            GridTrack::fr(1.35),
         ],
         align_items: AlignItems::Center,
         column_gap: px(12),
@@ -185,12 +229,7 @@ pub(super) fn intake_body(
         .and_then(|department| department.aid.as_ref());
     // What the department has and takes comes first, so the chemist can
     // choose a batch before filling bottles for it.
-    if donation.department != Department::Medical {
-        store_header(panel, icons, donation.department, status);
-    }
-    if donation.department == Department::Medical || aid.is_some_and(|aid| !aid.stock.is_empty()) {
-        treatment_shelf(panel, donation.department, aid, accent, warning);
-    }
+    treatment_shelf(panel, donation.department, aid, accent, warning);
     panel
         .spawn((
             Node {
@@ -215,10 +254,10 @@ pub(super) fn intake_body(
                     ..default()
                 })
                 .with_children(|header| {
-                    header.spawn(label("DONATION BOX", 12.0, accent));
+                    header.spawn(label("SUBMISSION TRAY", 12.0, accent));
                     match &donation.sealed {
                         Some(_) => header.spawn(label(
-                            format!("Waiting for {}", donation.department.label()),
+                            "Collection pending",
                             13.0,
                             warning,
                         )),
@@ -230,27 +269,52 @@ pub(super) fn intake_body(
                     };
                 });
             for index in 0..DONATION_BOX_CAPACITY {
-                let tile = match &donation.sealed {
-                    Some(sent) => sent.get(index).map_or(Tile::Empty, |c| Tile::Sent(c)),
-                    None => donation.loaded.get(index).map_or(Tile::Empty, Tile::Loaded),
+                let bottle = donation.loaded.iter().find(|bottle| bottle.slot == index);
+                let tile = match (&donation.sealed, bottle) {
+                    (Some(_), Some(bottle)) => Tile::Sealed(bottle),
+                    (Some(sent), None) if donation.loaded.is_empty() => {
+                        sent.get(index).map_or(Tile::Empty, |claim| Tile::Sent(claim))
+                    }
+                    (None, Some(bottle)) => Tile::Loaded(bottle),
+                    _ => Tile::Empty,
                 };
                 box_tile(handoff, icons, tile, warning);
             }
-            // A sent box has nothing to press until its staff collect it.
             if donation.sealed.is_none() {
+                let review = donation.review.as_ref();
                 handoff.spawn(styled_button(
-                    "Donate",
-                    PanelAction::Donate(donation.department),
+                    if review.is_some_and(|review| review.can_donate() && review.leaves_bottles()) {
+                        "Submit partial donation"
+                    } else {
+                        "Submit donation"
+                    },
+                    PanelAction::Donate(
+                        donation.department,
+                        review.map_or(0, |review| review.revision),
+                    ),
                     if donation.can_donate() {
                         ButtonTone::Primary
                     } else {
                         ButtonTone::Disabled
                     },
                 ));
+            } else if let Some(review) = donation.review.as_ref().filter(|review| review.pending) {
+                handoff.spawn(styled_button(
+                    "Cancel submission",
+                    PanelAction::CancelDonation(donation.department, review.revision),
+                    ButtonTone::Utility,
+                ));
             }
         });
 
     let who = donation.department.label();
+    if donation.sealed.is_none() && donation.loaded.is_empty() {
+        panel.spawn(label(
+            "Load a bottle from the active hand to review capacity.",
+            13.0,
+            TEXT_SECONDARY,
+        ));
+    }
     if let Some(aid) = aid {
         if let Some(notice) = &aid.notice {
             panel
@@ -265,45 +329,59 @@ pub(super) fn intake_body(
                 })
                 .with_children(|notice_box| {
                     notice_box.spawn(label(notice, 13.0, warning));
+                    if donation.sealed.is_none()
+                        && !donation.loaded.is_empty()
+                        && notice.starts_with("Shelved ")
+                    {
+                        let retained: Units = donation.loaded.iter().map(|bottle| bottle.amount).sum();
+                        notice_box.spawn(label(
+                            format!("{retained} retained · Select a bottle to retrieve it"),
+                            13.0,
+                            TEXT_SECONDARY,
+                        ));
+                    }
                 });
         }
         // While the box is shut it already says the donation is waiting.
-        if let Some(state) = aid.state.filter(|_| donation.sealed.is_none()) {
+        if let Some(state) = aid.state.filter(|state| {
+            donation.sealed.is_none()
+                && (aid.notice.is_some() || *state != AidState::Stored)
+        }) {
             let (title, detail, color) = match state {
                 AidState::AwaitingAssessment => (
-                    "Received / Awaiting assessment",
-                    "Staff will assess this batch before shelving it.".to_string(),
+                    "Assessment pending",
+                    "Staff assessment is required for stock transfer.".to_string(),
                     warning,
                 ),
                 AidState::Accepted => (
-                    "Accepted / Shelving",
-                    "Staff are moving this batch into stock.".to_string(),
+                    "Transfer in progress",
+                    "The submitted batch cleared assessment.".to_string(),
                     accent,
                 ),
                 AidState::Stored => ("Stored", "Available for use.".to_string(), GOOD_TEXT),
                 AidState::ReservedForUse => (
-                    "In use",
+                    "Assigned",
                     format!("{who} has reserved this batch for use."),
                     accent,
                 ),
                 AidState::Used => (
-                    "Used",
-                    "This batch has been used up.".to_string(),
+                    "Consumed",
+                    "The batch has been issued in full.".to_string(),
                     TEXT_SECONDARY,
                 ),
                 AidState::Returned => (
                     "Returned",
-                    format!("{who} has returned this batch."),
+                    format!("Available for retrieval from the {who} intake."),
                     warning,
                 ),
                 AidState::Rejected => (
                     "Rejected",
-                    format!("{who} has set this batch aside."),
+                    format!("The batch was declined by {who}."),
                     ERROR_TEXT,
                 ),
                 AidState::Quarantined => (
                     "Quarantined",
-                    format!("{who} has set this batch aside."),
+                    format!("{who} isolated this batch for review."),
                     ERROR_TEXT,
                 ),
                 AidState::Disposed => (
@@ -344,44 +422,6 @@ pub(super) fn intake_body(
     }
 }
 
-/// A department's store over its box: how full it is, what it takes and how
-/// much more will fit.
-fn store_header(
-    panel: &mut ChildSpawnerCommands,
-    icons: &BookIconAssets,
-    department: Department,
-    status: &StationStatusSnapshot,
-) {
-    let Some(snapshot) = status.get(department) else {
-        return;
-    };
-    super::crew_directory::reserve_gauge(panel, department, snapshot, icons);
-    let classes = crate::utility_ai::stock_classes(department);
-    if classes.is_empty() {
-        panel.spawn(label(
-            format!("{} takes no stock from Chemistry.", department.label()),
-            14.0,
-            TEXT_SECONDARY,
-        ));
-        return;
-    }
-    // The reserve is the first class; any treatment shelves have their own
-    // table below.
-    let line = {
-        let takes = crate::utility_ai::class_name(classes[0]);
-        match snapshot.status.as_ref().and_then(|status| status.supply_percent) {
-            Some(percent) => format!(
-                "Takes {takes} · room for {}u",
-                (f32::from(100 - percent.min(100)) / 100.0 / crate::utility_ai::STOCK_PER_UNIT)
-                    .floor() as u32
-            ),
-            None => format!("Takes {takes}"),
-        }
-    };
-    // Opens the book on everything this box takes.
-    panel.spawn(button(line, PanelAction::ShowStock(Some(department))));
-}
-
 /// A treatment shelf: Medical's complete doses per class and what is on its
 /// way, or Botany's treatments.
 fn treatment_shelf(
@@ -397,20 +437,16 @@ fn treatment_shelf(
         (
             "MEDICINE SHELF",
             format!(
-                "1 complete dose = 5u · holds {} a class",
+                "5u per complete dose · {} doses per category",
                 crate::utility_ai::MEDICAL_SHELF_DOSES
             ),
             "DOSES",
         )
     } else {
         (
-            "TREATMENT SHELF",
-            format!(
-                "1 treatment = {} · holds {} a class",
-                crate::utility_ai::TREATMENT,
-                crate::utility_ai::SHELF_TREATMENTS
-            ),
-            "TREATMENTS",
+            "DEPARTMENT STOCK",
+            "Free capacity accounts for inbound stock".to_string(),
+            "STATUS",
         )
     };
     panel
@@ -447,13 +483,13 @@ fn treatment_shelf(
                     ..stock_columns()
                 })
                 .with_children(|head| {
-                    for title in ["CLASS", count, "ON SHELF", "INCOMING"] {
+                    for title in ["CATEGORY", count, "ON HAND", "INBOUND", "FREE CAPACITY", ""] {
                         head.spawn(label(title, 12.0, TEXT_SECONDARY));
                     }
                 });
             let Some(aid) = aid.filter(|aid| !aid.stock.is_empty()) else {
                 shelf.spawn(label(
-                    format!("Waiting for {}'s stock report...", department.label()),
+                    format!("Awaiting stock data from {}", department.label()),
                     14.0,
                     TEXT_SECONDARY,
                 ));
@@ -488,13 +524,17 @@ fn treatment_shelf(
                                 color
                             },
                         ));
-                        let doses = match reading.level {
-                            StockLevel::Out if reading.remaining.is_positive() => {
-                                "0 / partial".to_string()
+                        let doses = if !medical || reading.later {
+                            stock_status(reading).to_string()
+                        } else {
+                            match reading.level {
+                                StockLevel::Out if reading.remaining.is_positive() => {
+                                    "0 / partial".to_string()
+                                }
+                                StockLevel::Out => "0 / depleted".to_string(),
+                                StockLevel::Low => format!("{} / low", reading.doses),
+                                StockLevel::Stocked => reading.doses.to_string(),
                             }
-                            StockLevel::Out => "0 / out".to_string(),
-                            StockLevel::Low => format!("{} / low", reading.doses),
-                            StockLevel::Stocked => reading.doses.to_string(),
                         };
                         row.spawn(label(doses, 14.0, color));
                         let volume = if reading.partial.is_positive() {
@@ -515,6 +555,21 @@ fn treatment_shelf(
                             } else {
                                 TEXT_DIM
                             },
+                        ));
+                        row.spawn(label(reading.room.to_string(), 14.0, TEXT));
+                        let category = reading.class.or_else(|| {
+                            crate::utility_ai::stock_classes(department)
+                                .iter()
+                                .copied()
+                                .find(|&class| {
+                                    crate::utility_ai::supply::stock_name(department, class)
+                                        == reading.injury
+                                })
+                        });
+                        row.spawn(styled_button(
+                            "View chemicals",
+                            PanelAction::ShowDepartmentStock(Some(department), category),
+                            ButtonTone::Utility,
                         ));
                     });
             }
@@ -555,7 +610,7 @@ mod tests {
             app.world_mut()
                 .query::<(&PanelAction, &ButtonTone)>()
                 .iter(app.world())
-                .find(|(action, _)| matches!(action, PanelAction::Donate(Department::Medical)))
+                .find(|(action, _)| matches!(action, PanelAction::Donate(Department::Medical, _)))
                 .map(|(_, tone)| *tone)
         };
         app.update();
@@ -582,14 +637,14 @@ mod tests {
         assert!(!shown.iter().any(|line| line.contains("Water")));
         assert_eq!(donate_tone(&mut app), Some(ButtonTone::Primary));
 
-        // One bottle Medical would refuse holds back the whole box.
+        // The valid bottle can still be sent, while the unlabeled one stays.
         let mut unmarked = Container::new(ContainerKind::Bottle);
         assert_eq!(unmarked.solution.add(water, Units::whole(5)), Units::ZERO);
         app.world_mut()
             .spawn((unmarked, crate::containers::Stored(intake)));
         app.update();
-        assert!(text(&mut app).iter().any(|line| line == "No label"));
-        assert_eq!(donate_tone(&mut app), Some(ButtonTone::Disabled));
+        assert!(text(&mut app).iter().any(|line| line == "Treatment label required"));
+        assert_eq!(donate_tone(&mut app), Some(ButtonTone::Primary));
 
         // Sent: the box lists what went and offers nothing to press.
         let loaded: Vec<Entity> = app
@@ -605,9 +660,9 @@ mod tests {
             .insert(crate::machines::DonationSealed(vec!["Kelotane".into()]));
         app.update();
         let shown = text(&mut app);
-        assert!(shown.iter().any(|line| line == "Waiting for Medical"));
+        assert!(shown.iter().any(|line| line == "Collection pending"));
         assert!(shown.iter().any(|line| line == "\"Kelotane\""));
-        assert!(shown.iter().any(|line| line == "Sent"));
+        assert!(shown.iter().any(|line| line == "Submitted"));
         assert_eq!(donate_tone(&mut app), None);
     }
 
@@ -628,6 +683,7 @@ mod tests {
                 partial: Units::ZERO,
                 incoming: Units::ZERO,
                 shared: false,
+                ..Default::default()
             })
             .collect();
         app.world_mut().spawn((

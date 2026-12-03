@@ -675,6 +675,7 @@ mod tests {
                 partial: Units::ZERO,
                 incoming: Units::ZERO,
                 shared: false,
+                ..Default::default()
             }],
             notice: None,
         });

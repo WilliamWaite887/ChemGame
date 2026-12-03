@@ -337,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn quiet_busy_and_urgent_decisions_reach_the_real_supply_tick_without_a_campaign() {
+    fn quiet_busy_and_urgent_decisions_change_restock_retries_without_draining_shelves() {
         let mut quiet = app();
         let mut busy = app();
         let mut urgent = app();
@@ -348,35 +348,21 @@ mod tests {
             .resource_mut::<PressureLeases>()
             .set(CampaignId(1), true);
         for app in [&mut quiet, &mut busy, &mut urgent] {
-            run_for(app, 170);
+            run_for(app, 300);
             assert_eq!(
                 app.world()
                     .resource::<DepartmentSupplies>()
                     .level(Department::Cargo),
-                1.0
-            );
-            run_for(app, 130);
-            assert_eq!(
-                app.world()
-                    .resource::<DepartmentSupplies>()
-                    .level(Department::Botany),
-                1.0
+                0.8
             );
         }
-        for (app, multiplier) in [(&quiet, 2.0), (&busy, 0.75), (&urgent, 0.5)] {
-            let level = app
-                .world()
+        let retry = |app: &App| {
+            app.world()
                 .resource::<DepartmentSupplies>()
-                .level(Department::Cargo);
-            // No live arc: routine resupply fills the space, within the
-            // supply clamp.
-            let rate = (multiplier * crate::arc::director::load_drain(0)).clamp(0.5, 2.0);
-            // Thirteen ten-second draws from the end of the opening grace.
-            assert!(
-                (level - (1.0 - 130.0 * rate / 2400.0)).abs() < 1e-5,
-                "{multiplier}: {level}"
-            );
-        }
+                .restock_retry_seconds()
+        };
+        assert!(retry(&quiet) < retry(&busy));
+        assert!(retry(&busy) < retry(&urgent));
     }
 
     #[test]
@@ -514,13 +500,11 @@ mod tests {
         run_for(&mut app, 300);
         assert_eq!(app.world().resource::<Campaign>().arcs().count(), 1);
         assert_rate(&app, 0.5);
-        assert!(
-            (app.world()
+        assert_eq!(
+            app.world()
                 .resource::<DepartmentSupplies>()
-                .level(Department::Cargo)
-                - (1.0 - 65.0 / 2400.0))
-                .abs()
-                < 1e-5
+                .restock_retry_seconds(),
+            240.0
         );
     }
 
@@ -559,24 +543,24 @@ mod tests {
     }
 
     #[test]
-    fn emergency_relief_does_not_stop_empty_stock_penalties_or_change_delivery_refills() {
+    fn emergency_relief_keeps_tank_shortages_and_unrelated_orders_do_not_refill() {
         let mut app = app();
         app.world_mut()
             .resource_mut::<DepartmentSupplies>()
-            .restore(&HashMap::from([(Department::Cargo, 0.0)]));
-        let standing = app.world().resource::<Shift>().standing(Department::Cargo);
+            .restore(&HashMap::from([(Department::Botany, 0.0)]));
+        let standing = app.world().resource::<Shift>().standing(Department::Botany);
         app.world_mut()
             .resource_mut::<PressureLeases>()
             .set(CampaignId(1), true);
         run_for(&mut app, 420);
         assert_eq!(app.world().resource::<Charges>().0, 2);
         assert_eq!(
-            app.world().resource::<Shift>().standing(Department::Cargo),
+            app.world().resource::<Shift>().standing(Department::Botany),
             standing - 2
         );
         app.world_mut().write_message(OrderResolved {
-            name: "Cargo crew".into(),
-            role: "Cargo".into(),
+            name: "Botany crew".into(),
+            role: "Botany".into(),
             reagent: None,
             category: None,
             outcome: Outcome::Success,
@@ -588,8 +572,8 @@ mod tests {
         });
         run_for(&mut app, 1);
         let supplies = app.world().resource::<DepartmentSupplies>();
-        assert_eq!(supplies.level(Department::Cargo), 0.4);
-        assert!(!supplies.asking(Department::Cargo, 0));
+        assert_eq!(supplies.level(Department::Botany), 0.0);
+        assert!(!supplies.asking(Department::Botany, 0));
     }
 
     #[test]

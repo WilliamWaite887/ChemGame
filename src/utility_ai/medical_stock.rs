@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use bevy::prelude::*;
 use chem_sim::{Solution, Units};
 
-use super::aid::{AidIntakes, AidProvenance, AidState, StockLevel};
+use super::aid::{AidIntakes, AidProvenance, StockLevel};
 use super::jobs::JobDomain;
 use super::medical::{MedicalCaseLedger, MedicalCaseStatus};
 use crate::chem_data::ChemDb;
@@ -48,7 +48,12 @@ pub(crate) const CLASSES: [(Need, super::IncidentKind, &str, &str); 5] = [
 ];
 
 #[derive(Resource, Default)]
-pub(crate) struct MedicalIncoming(pub HashMap<Need, Units>);
+pub(crate) struct MedicalIncoming {
+    /// Open or carried window requests, for deciding whether to send someone else.
+    pub expected: HashMap<Need, Units>,
+    /// Actual bottles on their way from the window, for reserving shelf room.
+    pub carried: HashMap<Need, Units>,
+}
 
 #[derive(Resource, Default)]
 struct StockRequests {
@@ -119,7 +124,6 @@ fn update_incoming(
     orders: Query<&Order>,
     carried: Query<&CarryingFulfillment>,
     containers: Query<(&crate::containers::Container, Option<&crate::labels::Label>)>,
-    intakes: Res<AidIntakes>,
     db: Option<Res<ChemDb>>,
     mut incoming: ResMut<MedicalIncoming>,
 ) {
@@ -130,41 +134,34 @@ fn update_incoming(
             *next.entry(need).or_insert(Units::ZERO) += order.amount;
         }
     }
+    let mut traveling = HashMap::new();
     for delivery in &carried {
         if let Some(need) = delivery.stock {
             if let Ok((container, label)) = containers.get(delivery.container) {
+                let volume = container.solution.total_volume();
                 let mut labelled = false;
                 if let Some(label) = label {
                     for (class, kind, ..) in CLASSES {
                         if super::medical::label_treats(&db, &label.0, kind) {
-                            *next.entry(class).or_insert(Units::ZERO) +=
-                                container.solution.total_volume();
+                            *traveling.entry(class).or_insert(Units::ZERO) += volume;
                             labelled = true;
                         }
                     }
                 }
                 if !labelled {
-                    *next.entry(need).or_insert(Units::ZERO) += container.solution.total_volume();
+                    *traveling.entry(need).or_insert(Units::ZERO) += volume;
                 }
             }
         }
     }
-    for batch in intakes.on_counter(JobDomain::Medical).filter(|batch| {
-        matches!(
-            batch.state,
-            AidState::AwaitingAssessment | AidState::Accepted
-        )
-    }) {
-        if let Some(label) = batch.provenance.claimed_label.as_deref() {
-            for (need, kind, ..) in CLASSES {
-                if super::medical::label_treats(&db, label, kind) {
-                    *next.entry(need).or_insert(Units::ZERO) += batch.contents.total_volume();
-                }
-            }
-        }
+    for (&need, &amount) in &traveling {
+        *next.entry(need).or_insert(Units::ZERO) += amount;
     }
-    if incoming.0 != next {
-        incoming.0 = next;
+    if incoming.expected != next || incoming.carried != traveling {
+        *incoming = MedicalIncoming {
+            expected: next,
+            carried: traveling,
+        };
     }
 }
 
@@ -175,6 +172,7 @@ fn ask_for_stock(
     db: Option<Res<ChemDb>>,
     intakes: Res<AidIntakes>,
     incoming: Res<MedicalIncoming>,
+    supplies: Option<Res<super::supply::DepartmentSupplies>>,
     cases: Res<MedicalCaseLedger>,
     mut state: ResMut<StockRequests>,
     asking: Query<(), Or<(With<PendingOrder>, With<Order>, With<CarryingFulfillment>)>>,
@@ -199,7 +197,10 @@ fn ask_for_stock(
     {
         return;
     }
-    if incoming.0.values().any(|amount| amount.is_positive())
+    if incoming
+        .expected
+        .values()
+        .any(|amount| amount.is_positive())
         || cases.active().any(|case| {
             matches!(
                 case.status,
@@ -220,6 +221,18 @@ fn ask_for_stock(
         let Some((need, _, _, key)) = CLASSES.iter().find(|entry| entry.2 == reading.injury) else {
             continue;
         };
+        let department = crate::orders::Department::Medical;
+        let class = Remedy::Stock(*need);
+        if supplies.as_ref().is_some_and(|supplies| !supplies.class_online(department, class))
+            || intakes.incoming_for(
+                department,
+                class,
+                time.elapsed_secs() - super::aid::COLLECTION_GRACE_SECONDS,
+                &db,
+            ) >= DOSE
+        {
+            continue;
+        }
         let request = format!("medical:stock:{}", need.label());
         if !state.asks.ready(
             &request,
@@ -472,7 +485,7 @@ mod tests {
         assert!(pending[0].order.plea.contains("more burn medicine"));
         assert!(!pending[0].order.plea.contains("Kelotane"));
         assert_eq!(
-            app.world().resource::<MedicalIncoming>().0[&Need::Burns],
+            app.world().resource::<MedicalIncoming>().expected[&Need::Burns],
             RESTOCK
         );
         for _ in 0..8 {

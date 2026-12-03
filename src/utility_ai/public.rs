@@ -575,7 +575,13 @@ fn project_department_status(
 
         let (condition, reason) = state.condition();
         // The worst of the department's treatment shelves and its reserve.
-        let shelves = aid.and_then(|aid| aid.stock.iter().map(|reading| reading.level).min());
+        let shelves = aid.and_then(|aid| {
+            aid.stock
+                .iter()
+                .filter(|reading| !reading.later)
+                .map(|reading| reading.level)
+                .min()
+        });
         let next = PublicDepartmentStatus {
             department: row.0,
             condition,

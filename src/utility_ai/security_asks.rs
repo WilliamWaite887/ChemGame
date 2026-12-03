@@ -40,7 +40,7 @@ const KIT_KEY: &str = "kit";
 /// What one routine kit check uses, and how often one runs: about forty
 /// minutes from full, the old clock's pace.
 /// ponytail: flat constants; tune from a playtest log.
-pub(super) const KIT_DRAW: f32 = 0.025;
+pub(super) const KIT_DRAW: f32 = super::supply::STOCK_PER_UNIT;
 pub(super) const KIT_CHECK_SECONDS: f32 = 60.0;
 /// What a pursuit or a raid takes out of the kit.
 pub(crate) const KIT_USE_DRAW: f32 = 0.08;
@@ -181,9 +181,10 @@ fn ask_for_security(
     stock: (
         Option<Res<super::aid::AidIntakes>>,
         Query<(Entity, &crate::orders::RetainsDelivery, &PendingOrder)>,
+        Query<&crate::orders::RetainsDelivery, Or<(With<PendingOrder>, With<Order>)>>,
     ),
 ) {
-    let (intakes, visitors) = stock;
+    let (intakes, visitors, active) = stock;
     let Some(db) = db else {
         return;
     };
@@ -196,10 +197,20 @@ fn ask_for_security(
     if !kit_empty {
         super::remedies::withdraw_restock(&mut commands, KIT_REQUEST, &visitors);
     }
-    let kit_coming = intakes
-        .as_deref()
-        .is_some_and(|intakes| intakes.stock_on_its_way(super::jobs::JobDomain::Security, now));
-    if kit_empty && !kit_coming {
+    let kit_coming = intakes.as_deref().is_some_and(|intakes| {
+        intakes
+            .incoming_for(
+                Department::Security,
+                Remedy::Restraint,
+                now - super::aid::COLLECTION_GRACE_SECONDS,
+                &db,
+            )
+            .is_positive()
+    });
+    let other_restock = active
+        .iter()
+        .any(|order| order.request.starts_with("stock:Security:"));
+    if kit_empty && !kit_coming && !other_restock {
         wanted.push((
             KIT_KEY.into(),
             Remedy::Restraint,
@@ -361,6 +372,7 @@ fn receive_security(
     db: Option<Res<ChemDb>>,
     mut receipts: MessageReader<DeliveryReceipt>,
     mut supplies: Option<ResMut<DepartmentSupplies>>,
+    intakes: Option<Res<super::AidIntakes>>,
     mut cases: Option<ResMut<crate::security_case::SecurityCaseState>>,
     lockers: Query<(Entity, &Transform), With<crate::security_case::CaseLocker>>,
     mut state: ResMut<SecurityAsks>,
@@ -374,7 +386,27 @@ fn receive_security(
         let (speaker, line) = if receipt.request == KIT_REQUEST {
             let working = units_that_work(&receipt.accepted, Remedy::Restraint, &db);
             let line = if working >= Units::whole(REMEDY_UNITS) {
-                stock_kit(&mut state, supplies.as_deref_mut(), &receipt.accepted, working, &db);
+                let reserved = intakes.as_deref().map_or(Units::ZERO, |intakes| {
+                    intakes.incoming_for(
+                        Department::Security,
+                        Remedy::Restraint,
+                        f32::NEG_INFINITY,
+                        &db,
+                    )
+                });
+                let room = supplies.as_deref().map_or(working, |supplies| {
+                    supplies.class_room(Department::Security, Remedy::Restraint)
+                });
+                let landed = working.min((room - reserved).clamp_non_negative());
+                if landed.is_positive() {
+                    stock_kit(
+                        &mut state,
+                        supplies.as_deref_mut(),
+                        &receipt.accepted,
+                        landed,
+                        &db,
+                    );
+                }
                 "That'll restock the kit. Cheers, Chemistry.".to_string()
             } else {
                 state

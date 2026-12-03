@@ -540,7 +540,7 @@ fn update_director(
                 .any(|arc| arc.id == *id && arc.outcome.is_none())
         });
     }
-    // Order pacing and the stock rate read this; written only on change,
+    // Order pacing and restock retries read this; written only on change,
     // since `Shift` is replicated on change.
     let concurrent = campaign.as_deref().map_or(0, |campaign| {
         let live = campaign.arcs().filter(|arc| arc.outcome.is_none()).count();
@@ -567,7 +567,7 @@ fn update_director(
     }
     leases.relaxing = phase == DirectorPhase::Relax;
     if let Some(mut supplies) = supplies {
-        supplies.set_background_drain_multiplier(multiplier * load_drain(concurrent));
+        supplies.set_restock_pressure(multiplier * load_drain(concurrent));
     }
     if let Some(mut problems) = problems {
         let cruising =
@@ -578,7 +578,7 @@ fn update_director(
     state.stage = CareerStage::from_progress(shift.succeeded, 0, 0);
 
     // Site claims still require the loaded map. Neither this nor any later
-    // admission rejection can prevent the stock command above.
+    // admission rejection can prevent the restock pacing above.
     let (Some(mut campaign), Some(stability), Some(spots), Some(blob_progress), Some(_)) =
         (campaign, stability, spots, blob_progress, map_ready)
     else {
