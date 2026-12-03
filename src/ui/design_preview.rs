@@ -48,6 +48,7 @@ pub(crate) fn resources(app: &mut App) {
             config: ron::from_str(include_str!("../../assets/data/station.orders.ron")).unwrap(),
         })
         .init_resource::<BookView>()
+        .init_resource::<ManualScrolls>()
         .init_resource::<BookIconAssets>()
         .init_resource::<reference::Fonts>()
         .init_resource::<reference::Scrolls>()
@@ -76,6 +77,7 @@ pub(crate) fn resources(app: &mut App) {
                 reference::update_readouts,
                 restore_panel_scroll,
                 crew_directory::restore_state,
+                recipe_book::restore_focus,
             )
                 .chain(),
         );
@@ -344,6 +346,7 @@ pub(super) fn prepare(app: &mut App, case: &str) {
     }
     *world.resource_mut::<LastPanel>() = default();
     *world.resource_mut::<BookView>() = default();
+    *world.resource_mut::<ManualScrolls>() = default();
     *world.resource_mut::<reference::Scrolls>() = default();
     *world.resource_mut::<ShopView>() = default();
     *world.resource_mut::<SocialView>() = default();
@@ -354,6 +357,7 @@ pub(super) fn prepare(app: &mut App, case: &str) {
         case,
         "mixing-start" | "mixing-unknown-order" | "mixing-botany-pests" | "mixing-botany-allergy"
     ) && !case.starts_with("recipe-copy-")
+        && !case.starts_with("manual-")
     {
         knowledge.unlock_all(&db.0);
     }
@@ -884,7 +888,9 @@ pub(super) fn prepare(app: &mut App, case: &str) {
             let hint = subject.starts_with("hint-");
             let key = if hint { "bicaridine" } else { subject };
             let reaction = world.resource::<ChemDb>().reactions.find(key).unwrap().id;
-            world.resource_mut::<BookView>().open_recipe = Some(reaction);
+            let mut view = world.resource_mut::<BookView>();
+            view.open_recipe = Some(reaction);
+            view.manual.effects_open = case.ends_with("-effects");
             world.resource_scope(|world, mut knowledge: Mut<Knowledge>| {
                 if !hint {
                     knowledge.learn(reaction);
@@ -899,6 +905,20 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                     }
                 }
             });
+        }
+        "manual-search" | "manual-stock" => {
+            world
+                .entity_mut(player)
+                .insert(InteractionMode::ReadingBook(None));
+            let mut view = world.resource_mut::<BookView>();
+            if case == "manual-search" {
+                view.manual.search = "burns".into();
+            } else {
+                view.show_department_stock(
+                    Some(Department::Medical),
+                    Some(crate::orders::Remedy::Stock(crate::orders::Need::Burns)),
+                );
+            }
         }
         "recipe-book" | "recipe-book-fertiliser" | "recipe-book-fertiliser-late" => {
             let fertiliser = case.starts_with("recipe-book-fertiliser");
@@ -1565,6 +1585,13 @@ fn every_order_slot_updates_and_security_holds_keep_the_requirement() {
 #[test]
 #[ignore = "requires a GPU; writes production UI screenshots under target/ui-design-preview"]
 fn render_ui_design_previews() {
+    let manual_only = std::env::var_os("CHEMGAME_FIELD_MANUAL_PREVIEW").is_some();
+    let manual_case = |case: &str| case.starts_with("manual-") || case.starts_with("recipe-");
+    let capture = |case: &str| {
+        !manual_only
+            || manual_case(case)
+            || matches!(case, "mixing-order-methods" | "mixing-focus-chain")
+    };
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -1672,6 +1699,61 @@ fn render_ui_design_previews() {
     }
     fn layout(app: &mut App, case: &str, viewport: Vec2) {
         let world = app.world_mut();
+        if case.starts_with("recipe-") || case.starts_with("manual-") {
+            let (node, transform) = world
+                .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<ManualShell>>()
+                .single(world)
+                .expect("one Field Manual");
+            let shell = Rect::from_center_size(transform.translation, node.size());
+            let panes: Vec<_> = world
+                .query::<(&ManualPane, &ComputedNode, &UiGlobalTransform)>()
+                .iter(world)
+                .filter(|(pane, ..)| !matches!(pane, ManualPane::Map(_)))
+                .map(|(_, node, transform)| {
+                    Rect::from_center_size(transform.translation, node.size())
+                })
+                .collect();
+            assert!(!panes.is_empty(), "{case}: the Manual has no reading pane");
+            for pane in panes {
+                assert!(
+                    pane.height() >= 100.0 && pane.width() >= 190.0,
+                    "{case}: too little space for the Field Manual: {pane:?}"
+                );
+                assert!(
+                    pane.min.cmpge(shell.min - Vec2::ONE).all()
+                        && pane.max.cmple(shell.max + Vec2::ONE).all(),
+                    "{case}: reading pane {pane:?} extends past the Field Manual {shell:?}"
+                );
+            }
+            if case == "recipe-copy-bicaridine" {
+                let (pane, transform) = world
+                    .query::<(&ManualPane, &ComputedNode, &UiGlobalTransform)>()
+                    .iter(world)
+                    .find_map(|(pane, node, transform)| {
+                        matches!(pane, ManualPane::Recipe(_)).then_some((node, transform))
+                    })
+                    .expect("the recorded method has a reading pane");
+                let bounds = Rect::from_center_size(transform.translation, pane.size());
+                let readings: Vec<_> = world
+                    .query::<(&Text, &ComputedNode, &UiGlobalTransform)>()
+                    .iter(world)
+                    .filter(|(text, _, _)| {
+                        text.0.starts_with("Dose warning") || text.0.starts_with("Measure ")
+                    })
+                    .map(|(_, node, transform)| {
+                        Rect::from_center_size(transform.translation, node.size())
+                    })
+                    .collect();
+                assert_eq!(readings.len(), 3);
+                for reading in readings {
+                    assert!(
+                        reading.min.cmpge(bounds.min - Vec2::ONE).all()
+                            && reading.max.cmple(bounds.max + Vec2::ONE).all(),
+                        "{case}: dose warning or quantity is outside the initial recipe view: {reading:?}"
+                    );
+                }
+            }
+        }
         if case.starts_with("mentor-") {
             let check_bounds = |node: &ComputedNode, transform: &UiGlobalTransform| {
                 let bounds = Rect::from_center_size(transform.translation, node.size());
@@ -1959,7 +2041,12 @@ fn render_ui_design_previews() {
         "recipe-copy-hint-paid",
         "recipe-copy-hint-final",
         "recipe-copy-hint-poor",
+        "manual-search",
+        "manual-stock",
     ] {
+        if !capture(case) {
+            continue;
+        }
         prepare(&mut app, case);
         for _ in 0..25 {
             frame(&mut app);
@@ -1978,11 +2065,11 @@ fn render_ui_design_previews() {
         }
         if case.starts_with("recipe-copy-") && case.ends_with("-effects") {
             let world = app.world_mut();
-            for (node, mut position) in world
-                .query::<(&Node, &mut ScrollPosition)>()
+            for (pane, mut position) in world
+                .query::<(&ManualPane, &mut ScrollPosition)>()
                 .iter_mut(world)
             {
-                if node.overflow.y == OverflowAxis::Scroll {
+                if matches!(pane, ManualPane::Recipe(_)) {
                     position.y = 100_000.0;
                 }
             }
@@ -2069,8 +2156,15 @@ fn render_ui_design_previews() {
         "recipe-book",
         "recipe-book-fertiliser",
         "recipe-book-fertiliser-late",
+        "recipe-copy-main",
+        "recipe-copy-bicaridine",
+        "manual-search",
+        "manual-stock",
         "order-hud-busy",
     ] {
+        if !capture(case) {
+            continue;
+        }
         prepare(&mut app, case);
         for _ in 0..12 {
             frame(&mut app);
@@ -2119,8 +2213,16 @@ fn render_ui_design_previews() {
             "reaction-chamber",
             "recipe-book-fertiliser",
             "recipe-book-fertiliser-late",
+            "recipe-copy-main",
+            "recipe-copy-bicaridine",
+            "recipe-copy-hint-free",
+            "manual-search",
+            "manual-stock",
             "order-hud-busy",
         ] {
+            if !capture(case) {
+                continue;
+            }
             prepare(&mut app, case);
             for _ in 0..25 {
                 frame(&mut app);
@@ -2135,6 +2237,10 @@ fn render_ui_design_previews() {
             }
             assert!(path.exists());
         }
+    }
+    if manual_only {
+        println!("Field Manual previews in {}", output.display());
+        return;
     }
     for (width, height, scale) in [
         (1366, 768, 1.0),

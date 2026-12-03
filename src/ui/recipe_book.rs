@@ -1,6 +1,239 @@
 //! The recipe book: sidebar, entries, recipe trees and their text.
 
 use super::*;
+use crate::recipe_focus::Batch;
+use bevy::input_focus::{FocusCause, InputFocus};
+use chem_sim::{Reaction, ReactionProcess};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ManualPicker {
+    Purpose,
+    Status,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ManualDetails {
+    Map,
+    Effects,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ManualOrigin {
+    Experiment,
+    Stock(crate::orders::Remedy),
+    Recipe(ReactionId),
+    Notebook {
+        in_book: bool,
+        drawer: bool,
+        tab: reference::Tab,
+        book_tab: BookTab,
+        book_recipe: Option<ReactionId>,
+        method: Option<reference::guide::Method>,
+        map_open: bool,
+        effects_open: bool,
+    },
+}
+
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ManualFocus {
+    Search,
+    Purpose,
+    Status,
+    PurposeChoice(BookSection),
+    StatusChoice(BookFilter),
+    Return,
+    Index(ReactionId),
+    Experiment(ReactionId),
+    Prerequisite(ReactionId),
+    Stock(ReactionId, crate::orders::Remedy),
+    Notebook(ReactionId, Option<reference::guide::Method>),
+    Guide(ReactionId),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ManualState {
+    pub(super) search: String,
+    pub(super) searching: bool,
+    pub(super) picker: Option<ManualPicker>,
+    pub(super) origins: Vec<ManualOrigin>,
+    pub(super) map_open: bool,
+    pub(super) effects_open: bool,
+    pub(super) example: Option<(ReactionId, Units)>,
+}
+
+impl ManualState {
+    pub(super) fn example(&self, id: ReactionId) -> Option<Units> {
+        self.example
+            .filter(|(recipe, _)| *recipe == id)
+            .map(|(_, amount)| amount)
+    }
+
+    pub(super) fn batch_amount(&self, id: ReactionId, order: Option<Units>) -> Units {
+        self.example(id)
+            .or(order)
+            .unwrap_or_else(|| ContainerKind::Bottle.capacity())
+    }
+}
+
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub(super) enum ManualPane {
+    Index(BookSection, BookFilter, String, usize, Option<ManualPicker>),
+    Recipe(ReactionId),
+    Map(ReactionId),
+    Stock(Department, Option<crate::orders::Remedy>),
+    Backpack,
+}
+
+#[derive(Resource, Default)]
+pub(super) struct ManualScrolls(Vec<(ManualPane, Vec2)>);
+
+impl ManualScrolls {
+    pub(super) fn remember(&mut self, key: &ManualPane, position: &ScrollPosition) {
+        self.0.retain(|(saved, _)| saved != key);
+        self.0
+            .push((key.clone(), Vec2::new(position.x, position.y)));
+        if self.0.len() > 20 {
+            self.0.remove(0);
+        }
+    }
+
+    fn pane(&self, key: ManualPane, node: Node) -> impl Bundle {
+        let mut position = ScrollPosition::default();
+        if let Some((_, offset)) = self.0.iter().find(|(saved, _)| *saved == key) {
+            position.x = offset.x;
+            position.y = offset.y;
+        }
+        (key, node, position, ScrollPane, SkipScrollRestore)
+    }
+}
+
+impl BookView {
+    pub(crate) fn close_manual_view(&mut self) {
+        self.manual.searching = false;
+        self.manual.picker = None;
+        self.manual.origins.clear();
+    }
+
+    pub(super) fn reset_manual_detail(&mut self) {
+        self.open_recipe = None;
+        self.tree_open.clear();
+        self.manual.map_open = false;
+        self.manual.effects_open = false;
+    }
+
+    pub(super) fn open_manual_recipe(&mut self, id: ReactionId, origin: Option<ManualOrigin>) {
+        if let Some(origin) = origin {
+            self.manual.origins.push(origin);
+        } else {
+            self.manual.origins.clear();
+        }
+        self.reset_manual_detail();
+        self.tab = BookTab::Recipes;
+        self.open_recipe = Some(id);
+        self.manual.searching = false;
+        self.manual.picker = None;
+        self.notebook.ignore_book_recipe = false;
+        self.manual_focus = Some(ManualFocus::Return);
+    }
+
+    pub(super) fn open_manual_from_notebook(
+        &mut self,
+        id: ReactionId,
+        method: Option<reference::guide::Method>,
+        mode: &mut InteractionMode,
+    ) {
+        let in_book = matches!(*mode, InteractionMode::ReadingBook(_));
+        let drawer = self.reference_open(*mode);
+        let tab = self.notebook.tab;
+        let origin = ManualOrigin::Notebook {
+            in_book,
+            drawer,
+            tab,
+            book_tab: self.tab,
+            book_recipe: self.open_recipe,
+            method,
+            map_open: self.manual.map_open,
+            effects_open: self.manual.effects_open,
+        };
+        self.notebook.drawer = None;
+        self.notebook.searching = false;
+        self.open_manual_recipe(id, Some(origin));
+        if !in_book {
+            *mode = mode.toggled_book();
+        }
+    }
+
+    pub(crate) fn back_in_manual(&mut self, mode: &mut InteractionMode) -> bool {
+        if !matches!(*mode, InteractionMode::ReadingBook(_)) || self.tab != BookTab::Recipes {
+            return false;
+        }
+        if let Some(picker) = self.manual.picker.take() {
+            self.manual_focus = Some(match picker {
+                ManualPicker::Purpose => ManualFocus::Purpose,
+                ManualPicker::Status => ManualFocus::Status,
+            });
+            return true;
+        }
+        let Some(id) = self.open_recipe else {
+            return false;
+        };
+        self.reset_manual_detail();
+        self.manual_focus = Some(match self.manual.origins.pop() {
+            Some(ManualOrigin::Experiment) => ManualFocus::Experiment(id),
+            Some(ManualOrigin::Stock(class)) => {
+                self.tab = BookTab::Stock;
+                ManualFocus::Stock(id, class)
+            }
+            Some(ManualOrigin::Recipe(parent)) => {
+                self.open_recipe = Some(parent);
+                ManualFocus::Prerequisite(id)
+            }
+            Some(ManualOrigin::Notebook {
+                in_book,
+                drawer,
+                tab,
+                book_tab,
+                book_recipe,
+                method,
+                map_open,
+                effects_open,
+            }) => {
+                if !in_book {
+                    *mode = mode.toggled_book();
+                }
+                self.notebook.tab = tab;
+                self.notebook.drawer = drawer.then_some(*mode);
+                self.tab = book_tab;
+                self.open_recipe = book_recipe;
+                self.manual.map_open = map_open;
+                self.manual.effects_open = effects_open;
+                ManualFocus::Notebook(id, method)
+            }
+            None => ManualFocus::Index(id),
+        });
+        true
+    }
+}
+
+pub(super) fn restore_focus(
+    mut book: ResMut<BookView>,
+    marked: Query<(Entity, &ManualFocus)>,
+    focus: Option<ResMut<InputFocus>>,
+) {
+    if book.manual_focus.is_none() {
+        return;
+    }
+    if let (Some(wanted), Some(mut focus)) = (book.manual_focus.take(), focus) {
+        if let Some((entity, _)) = marked.iter().find(|(_, key)| **key == wanted) {
+            focus.set(entity, FocusCause::Navigated);
+        }
+    }
+}
+
+pub(super) fn compact_manual(viewport: Vec2, scale: f32) -> bool {
+    let effective = viewport / scale.max(0.1);
+    effective.x < 1010.0 || effective.y < 590.0
+}
 
 /// Whether a one-pot recipe needs the Reaction Chamber: only when room
 /// temperature sits outside its window. Helbital's 250-550K, for one, reacts
@@ -57,48 +290,191 @@ pub(super) fn reaction_process_label(reaction: &chem_sim::Reaction) -> &'static 
     }
 }
 
-pub(super) fn filter_color(filter: BookFilter) -> Color {
-    match filter {
-        BookFilter::All => BOOK_ACCENT,
-        BookFilter::Recorded => RecipeState::Recorded.color(),
-        BookFilter::Ready => RecipeState::Ready.color(),
-        BookFilter::Frontier => RecipeState::Frontier.color(),
-        BookFilter::Locked => RecipeState::Locked.color(),
+#[derive(Component)]
+pub(super) struct ManualShell;
+
+fn manual_tint(accent: Color, opacity: f32) -> BackgroundGradient {
+    // Keep the saturated accent on the outline and icon. The reading surface
+    // stays dark even for the brightest categories and an active result.
+    let accent = accent.to_srgba();
+    let pigment = Color::srgb(accent.red * 0.48, accent.green * 0.48, accent.blue * 0.48);
+    BackgroundGradient::from(LinearGradient::to_right(vec![
+        ColorStop::percent(pigment.with_alpha(opacity), 0),
+        ColorStop::percent(pigment.with_alpha(opacity * 0.24), 48),
+        ColorStop::percent(pigment.with_alpha(0.0), 100),
+    ]))
+}
+
+fn manual_state_icon(state: RecipeState) -> BookIcon {
+    match state {
+        RecipeState::Recorded => BookIcon::Recorded,
+        RecipeState::Ready => BookIcon::Ready,
+        RecipeState::Frontier => BookIcon::Frontier,
+        RecipeState::Locked => BookIcon::Locked,
     }
 }
 
-/// The chemist's notes. Known recipes show the full method; locked ones show
-/// only what a chemist would plausibly remember - what it treats, how many
-/// ingredients, and whatever they have worked out so far.
-///
-/// Laid out as a sidebar of headings beside a scrolling pane. The single
-/// column this replaced was written when there were nine recipes; there are
-/// thirty-five now, and a chemist hunting for a burn treatment should not have
-/// to scroll past the explosives to find it.
+fn manual_emblem(icons: &BookIconAssets, icon: BookIcon, accent: Color, size: f32) -> impl Bundle {
+    (
+        Node {
+            width: px(size),
+            height: px(size),
+            flex_shrink: 0.0,
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::Center,
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(6)),
+            ..default()
+        },
+        BackgroundColor(accent.with_alpha(0.13)),
+        BorderColor::all(accent.with_alpha(0.42)),
+        Pickable::IGNORE,
+        children![icon_image(icons, icon, size * 0.65, accent)],
+    )
+}
+
+fn manual_button_node() -> Node {
+    Node {
+        min_width: px(0),
+        min_height: px(44),
+        max_width: percent(100),
+        margin: UiRect::ZERO,
+        column_gap: px(7),
+        ..machine_button_node()
+    }
+}
+
+fn manual_control_icon(
+    parent: &mut ChildSpawnerCommands,
+    control: Entity,
+    icons: &BookIconAssets,
+    icon: BookIcon,
+    color: Color,
+) {
+    let image = parent.spawn(icon_image(icons, icon, 17.0, color)).id();
+    parent
+        .commands()
+        .entity(control)
+        .insert_children(0, &[image]);
+}
+
+fn manual_purpose(section: BookSection) -> (BookIcon, Color) {
+    match section {
+        BookSection::All => (BookIcon::All, BOOK_ACCENT),
+        BookSection::Heading(category) => (
+            BookIcon::category(Some(category)),
+            category_color(Some(category)),
+        ),
+        BookSection::Acids => (BookIcon::Ph, Color::srgb(1.0, 0.42, 0.26)),
+        BookSection::Bases => (BookIcon::Ph, Color::srgb(0.59, 0.62, 1.0)),
+    }
+}
+
+fn manual_button(
+    parent: &mut ChildSpawnerCommands,
+    fonts: &reference::Fonts,
+    text: impl Into<String>,
+    action: PanelAction,
+    tone: ButtonTone,
+    selected: bool,
+) -> Entity {
+    let text = text.into();
+    let (background, border) = button_colors(tone, Interaction::None, selected);
+    let mut control = parent.spawn((
+        Button,
+        action,
+        tone,
+        manual_button_node(),
+        BackgroundColor(background),
+        BorderColor::all(border),
+        accessibility_label(&text, Role::Button),
+    ));
+    if selected {
+        control.insert(Selected);
+    }
+    control.with_child((
+        reference::words(fonts, text, 16.0, TEXT, selected),
+        TextLayout::linebreak(LineBreak::WordOrCharacter),
+    ));
+    control.id()
+}
+
+fn manual_column() -> Node {
+    Node {
+        flex_direction: FlexDirection::Column,
+        row_gap: px(8),
+        min_width: px(0),
+        min_height: px(0),
+        ..default()
+    }
+}
+
+fn manual_row() -> Node {
+    Node {
+        column_gap: px(8),
+        row_gap: px(6),
+        ..wrap_row()
+    }
+}
+
+fn manual_scroller() -> Node {
+    Node {
+        flex_basis: px(0),
+        flex_grow: 1.0,
+        padding: UiRect::right(px(4)),
+        overflow: Overflow::scroll_y(),
+        ..manual_column()
+    }
+}
+
+struct Manual<'a> {
+    db: &'a ChemDb,
+    knowledge: &'a Knowledge,
+    progress: RecipeProgress,
+    view: &'a BookView,
+    icons: &'a BookIconAssets,
+    fonts: &'a reference::Fonts,
+    scrolls: &'a ManualScrolls,
+    focused: Option<&'a BookOrder>,
+    compact: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_reference_book(
     commands: &mut Commands,
     db: &ChemDb,
     knowledge: &Knowledge,
     view: &BookView,
-    // Opened over a machine panel, which the same key closes back onto. Only
-    // the header line differs, but it is the line that tells the player they
-    // have not just walked away from the machine.
     at_machine: bool,
     career_stage: CareerStage,
     successes: u32,
     icons: &BookIconAssets,
-    // Fades and settles the shell when a bookmark tab just handed off to it;
-    // `settled` for an ordinary rebuild, which must not replay the entrance.
     entrance: bookmarks::PanelEntrance,
-    // Empty unless the backpack tab is open - `sync_panel` only reads it then.
     carried: &[(CarrySlot, StoredItem)],
     orders: &[BookOrder],
     focused_order: Option<Entity>,
     stock: &StationStatusSnapshot,
+    fonts: &reference::Fonts,
+    scrolls: &ManualScrolls,
+    compact: bool,
 ) {
-    let focused = focused_order
-        .and_then(|entity| orders.iter().find(|order| order.entity == entity));
+    let manual = Manual {
+        db,
+        knowledge,
+        view,
+        icons,
+        fonts,
+        scrolls,
+        compact,
+        progress: RecipeProgress::new(db, knowledge),
+        focused: focused_order
+            .and_then(|entity| orders.iter().find(|order| order.entity == entity)),
+    };
+    let accent = match view.tab {
+        BookTab::Recipes => manual_purpose(view.category).1,
+        BookTab::Stock => department_accent(view.stock_department.unwrap_or(Department::Medical)),
+        BookTab::Backpack => LABEL_INK,
+    };
     commands
         .spawn((
             Node {
@@ -118,275 +494,151 @@ pub(super) fn spawn_reference_book(
         .with_children(|screen| {
             screen
                 .spawn((
+                    ManualShell,
                     Node {
                         width: percent(95),
                         max_width: px(1360),
-                        height: vh(92),
-                        flex_direction: FlexDirection::Column,
-                        padding: UiRect::all(px(16)),
-                        row_gap: px(8),
-                        border: UiRect::all(px(2)),
-                        border_radius: BorderRadius::all(px(10)),
-                        ..default()
+                        height: percent(92),
+                        padding: UiRect::all(px(if compact { 10.0 } else { 15.0 })),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(9)),
+                        overflow: Overflow::clip(),
+                        ..manual_column()
                     },
                     BackgroundColor(PANEL_BG),
-                    shell_chrome(view.category.color()),
+                    shell_chrome(accent),
                 ))
-                .with_children(|book| {
-                    book.spawn(Node {
-                        width: percent(100),
-                        flex_direction: FlexDirection::Row,
-                        align_items: AlignItems::Center,
+                .with_children(|page| {
+                    page.spawn(Node {
                         justify_content: JustifyContent::SpaceBetween,
-                        ..default()
+                        flex_shrink: 0.0,
+                        ..manual_row()
                     })
                     .with_children(|header| {
-                        header.spawn(row()).with_children(|title| {
-                            title.spawn(icon_image(icons, BookIcon::Book, 30.0, BOOK_ACCENT));
-                            title.spawn(heading("CHEMISTRY FIELD MANUAL"));
+                        header.spawn(manual_row()).with_children(|title| {
+                            title.spawn(manual_emblem(icons, BookIcon::Book, accent, 38.0));
+                            title.spawn(reference::words(
+                                fonts,
+                                "Chemistry Field Manual",
+                                25.0,
+                                TEXT,
+                                true,
+                            ));
                         });
-                        // The two halves of the manual. `NavigationTab(0, _)`
-                        // puts them on the controller's first tab row, ahead
-                        // of the state filters at row 1.
-                        header.spawn(row()).with_children(|tabs| {
-                            for (index, tab) in BookTab::ALL.into_iter().enumerate() {
-                                let mut entity = tabs.spawn(icon_control(
-                                    PanelAction::ShowBookTab(tab),
-                                    tab.label(),
-                                    tab.explanation(),
-                                    if tab == BookTab::Stock { 128.0 } else { 86.0 },
-                                    52.0,
+                        header.spawn(manual_row()).with_children(|tools| {
+                            if compact && view.tab == BookTab::Recipes && view.open_recipe.is_some()
+                            {
+                                manual.back_button(tools);
+                            }
+                            if !compact && view.tab == BookTab::Recipes {
+                                tools.spawn(icon_image(icons, BookIcon::Recorded, 17.0, GOOD_TEXT));
+                                tools.spawn(reference::words(
+                                    fonts,
+                                    format!(
+                                        "{}/{} recorded",
+                                        knowledge.known_count(),
+                                        db.reactions.recipe_count()
+                                    ),
+                                    15.0,
+                                    TEXT_SECONDARY,
+                                    false,
                                 ));
-                                entity.insert(crate::menu::NavigationTab(0, index));
-                                entity.with_children(|control| {
-                                    control.spawn(icon_image(
-                                        icons,
-                                        tab.icon(),
-                                        20.0,
-                                        if tab == view.tab {
-                                            BOOK_ACCENT
-                                        } else {
-                                            TEXT_DIM
-                                        },
-                                    ));
-                                    control.spawn(label(tab.label(), 12.0, TEXT));
-                                });
-                                if tab == view.tab {
-                                    entity.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
-                                }
+                                tools.spawn(icon_image(icons, BookIcon::Research, 17.0, LABEL_INK));
+                                tools.spawn(reference::words(
+                                    fonts,
+                                    format!("{} research", knowledge.research_points),
+                                    15.0,
+                                    TEXT_SECONDARY,
+                                    false,
+                                ));
                             }
+                            manual_button(
+                                tools,
+                                fonts,
+                                if at_machine {
+                                    "Back to machine"
+                                } else {
+                                    "Back to lab"
+                                },
+                                PanelAction::CloseBook,
+                                ButtonTone::Utility,
+                                false,
+                            );
                         });
-                        header.spawn(button(
-                            if at_machine {
-                                "‹ Back to machine"
-                            } else {
-                                "‹ Back to lab"
-                            },
-                            PanelAction::CloseBook,
-                        ));
                     });
-                    book.spawn((
-                        Node {
-                            width: percent(100),
-                            flex_direction: FlexDirection::Row,
-                            flex_wrap: FlexWrap::Wrap,
-                            align_items: AlignItems::Center,
-                            column_gap: px(6),
-                            row_gap: px(5),
-                            padding: UiRect::axes(px(8), px(6)),
-                            border_radius: BorderRadius::all(px(6)),
-                            ..default()
-                        },
-                        BackgroundColor(BOOK_PAPER),
-                    ))
-                    .with_children(|strip| {
-                        fact_chip(
-                            strip,
-                            icons,
-                            BookIcon::Book,
-                            career_stage.label(),
-                            "Career stage",
-                            career_stage.expectation(),
-                            BOOK_ACCENT,
-                        );
-                        fact_chip(
-                            strip,
-                            icons,
-                            BookIcon::Orders,
-                            successes.to_string(),
-                            "Successful orders",
-                            "Completed deliveries advance the lab's career expectations.",
-                            GOOD_TEXT,
-                        );
-                        fact_chip(
-                            strip,
-                            icons,
-                            BookIcon::Recorded,
-                            format!(
-                                "{} / {}",
-                                knowledge.known_count(),
-                                db.reactions.recipe_count()
-                            ),
-                            "Recipes recorded",
-                            "Recipes recorded in this career.",
-                            GOOD_TEXT,
-                        );
-                        fact_chip(
-                            strip,
-                            icons,
-                            BookIcon::Research,
-                            knowledge.research_points.to_string(),
-                            "Research",
-                            "Spend research to reveal the next recipe hint.",
-                            Color::srgb(0.76, 0.68, 0.96),
-                        );
-                    });
-                    book.spawn(wrap_row()).with_children(|links| {
-                        links.spawn(styled_button("Bench Reference", PanelAction::OpenNotebook, ButtonTone::Utility));
-                        if view.guide_active() {
-                            links.spawn(styled_button("Resume guide", PanelAction::OpenNotebookGuide, ButtonTone::Utility));
-                        }
-                    });
-                    if view.tab == BookTab::Recipes && !orders.is_empty() {
-                        order_strip(book, orders, focused.map(|order| order.entity));
-                    }
-
-                    let progress = RecipeProgress::new(db, knowledge);
-                    book.spawn(Node {
-                        column_gap: px(16),
-                        align_items: AlignItems::Start,
-                        flex_grow: 1.0,
-                        min_height: px(0),
-                        ..default()
-                    })
-                    .with_children(|columns| {
-                        match (view.tab, view.open_recipe) {
-                            (BookTab::Backpack, _) => backpack_body(columns, view, carried, icons),
-                            (BookTab::Stock, _) => {
-                                stock_book(columns, db, knowledge, &progress, view, stock)
-                            }
-                            (BookTab::Recipes, Some(id)) => spawn_recipe_tree(
-                                columns,
-                                db,
-                                knowledge,
-                                &progress,
-                                db.reactions.get(id),
-                                &view.tree_open,
-                                view.recipe_focus.root,
-                                icons,
-                                focused,
-                            ),
-                            (BookTab::Recipes, None) => {
-                                book_sidebar(columns, db, knowledge, view.category, icons);
-                                book_entries(
-                                    columns, db, knowledge, &progress, view, icons, focused,
+                    if !(compact && view.tab == BookTab::Recipes && view.open_recipe.is_some()) {
+                        page.spawn(manual_row()).with_children(|tabs| {
+                            for (index, tab) in BookTab::ALL.into_iter().enumerate() {
+                                let item = manual_button(
+                                    tabs,
+                                    fonts,
+                                    tab.label(),
+                                    PanelAction::ShowBookTab(tab),
+                                    ButtonTone::Utility,
+                                    tab == view.tab,
+                                );
+                                tabs.commands()
+                                    .entity(item)
+                                    .insert(crate::menu::NavigationTab(0, index));
+                                let icon = match tab {
+                                    BookTab::Recipes => BookIcon::Book,
+                                    BookTab::Stock => BookIcon::Orders,
+                                    BookTab::Backpack => BookIcon::Inputs,
+                                };
+                                manual_control_icon(
+                                    tabs,
+                                    item,
+                                    icons,
+                                    icon,
+                                    if tab == view.tab {
+                                        accent
+                                    } else {
+                                        TEXT_SECONDARY
+                                    },
                                 );
                             }
+                            manual_button(
+                                tabs,
+                                fonts,
+                                "Bench Reference",
+                                PanelAction::OpenNotebook,
+                                ButtonTone::Utility,
+                                false,
+                            );
+                            if view.guide_active() {
+                                manual_button(
+                                    tabs,
+                                    fonts,
+                                    "Resume guide",
+                                    PanelAction::OpenNotebookGuide,
+                                    ButtonTone::Primary,
+                                    false,
+                                );
+                            }
+                        });
+                    }
+                    page.spawn(accent_rule(accent.with_alpha(0.85)));
+                    page.spawn(Node {
+                        flex_grow: 1.0,
+                        flex_basis: px(0),
+                        min_height: px(0),
+                        min_width: px(0),
+                        column_gap: px(12),
+                        overflow: Overflow::clip(),
+                        ..default()
+                    })
+                    .with_children(|content| match view.tab {
+                        BookTab::Backpack => {
+                            content
+                                .spawn(scrolls.pane(ManualPane::Backpack, manual_scroller()))
+                                .with_children(|pane| backpack_body(pane, view, carried, icons));
+                        }
+                        BookTab::Stock => stock_book(content, &manual, stock),
+                        BookTab::Recipes => {
+                            manual.recipes(content, career_stage, successes, orders)
                         }
                     });
                 });
-        });
-}
-
-/// The accepted orders link to the matching-method page in the notebook.
-pub(super) fn order_strip(
-    book: &mut ChildSpawnerCommands,
-    orders: &[BookOrder],
-    focused: Option<Entity>,
-) {
-    book.spawn(wrap_row()).with_children(|strip| {
-        strip.spawn(label("ORDERS", 12.0, ORDER_ACCENT));
-        for order in orders {
-            let mut entity = strip.spawn(button(
-                order.label.clone(),
-                PanelAction::FocusOrder(order.entity),
-            ));
-            if focused == Some(order.entity) {
-                entity.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
-            }
-        }
-    });
-}
-
-/// The column of headings, each with how much of it the chemist has recorded.
-pub(super) fn book_sidebar(
-    columns: &mut ChildSpawnerCommands,
-    db: &ChemDb,
-    knowledge: &Knowledge,
-    selected: BookSection,
-    icons: &BookIconAssets,
-) {
-    columns
-        .spawn((
-            Node {
-                width: px(154),
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                align_content: AlignContent::FlexStart,
-                column_gap: px(4),
-                row_gap: px(4),
-                padding: UiRect::all(px(3)),
-                flex_shrink: 0.0,
-                border_radius: BorderRadius::all(px(7)),
-                ..default()
-            },
-            BackgroundColor(BOOK_INSET),
-        ))
-        .with_children(|sidebar| {
-            for (index, tab) in BookSection::sidebar().enumerate() {
-                let (known, total) = category_counts(db, knowledge, tab);
-                let mut entity = sidebar.spawn(icon_control(
-                    PanelAction::ShowCategory(tab),
-                    tab.name(),
-                    tab.blurb(),
-                    72.0,
-                    52.0,
-                ));
-                entity.insert(crate::menu::NavigationTab(0, index));
-                entity.with_children(|control| {
-                    control.spawn(icon_image(
-                        icons,
-                        tab.icon(),
-                        25.0,
-                        if tab == selected {
-                            tab.color()
-                        } else {
-                            tab.muted()
-                        },
-                    ));
-                    control.spawn(label(format!("{known}/{total}"), 12.0, TEXT));
-                    // How much of the heading is recorded, as a bar in its colour.
-                    control
-                        .spawn((
-                            Node {
-                                position_type: PositionType::Absolute,
-                                left: px(6),
-                                right: px(6),
-                                bottom: px(4),
-                                height: px(2),
-                                border_radius: BorderRadius::all(px(1)),
-                                ..default()
-                            },
-                            BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.07)),
-                            Pickable::IGNORE,
-                        ))
-                        .with_child((
-                            Node {
-                                width: percent(100.0 * known as f32 / total.max(1) as f32),
-                                height: percent(100),
-                                border_radius: BorderRadius::all(px(1)),
-                                ..default()
-                            },
-                            BackgroundColor(tab.color()),
-                            Pickable::IGNORE,
-                        ));
-                });
-                // Same marker the dispense-amount row uses, so `button_feedback`
-                // colours the open tab with no extra code.
-                if tab == selected {
-                    entity.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
-                }
-            }
         });
 }
 
@@ -485,29 +737,25 @@ pub(super) fn filter_matches(filter: BookFilter, state: RecipeState) -> bool {
         )
 }
 
-/// The browse screen: category navigation stays fixed at the left while the
-/// right side holds state filters, a bounded page of large cards and paging.
-fn stock_controls() -> Node {
-    Node {
-        align_items: AlignItems::Center,
-        flex_wrap: FlexWrap::Wrap,
-        column_gap: px(8),
-        row_gap: px(6),
-        ..default()
-    }
-}
-
 fn stock_book(
     columns: &mut ChildSpawnerCommands,
-    db: &ChemDb,
-    knowledge: &Knowledge,
-    progress: &RecipeProgress,
-    view: &BookView,
+    manual: &Manual,
     station: &StationStatusSnapshot,
 ) {
     use crate::utility_ai::supply::{intake_location, stock_matches, stock_name, stock_use};
 
+    let Manual {
+        db,
+        knowledge,
+        progress,
+        view,
+        fonts,
+        icons,
+        scrolls,
+        ..
+    } = manual;
     let department = view.stock_department.unwrap_or(Department::Medical);
+    let accent = department_accent(department);
     let shelf = station
         .get(department)
         .and_then(|snapshot| snapshot.aid.as_ref());
@@ -522,48 +770,77 @@ fn stock_book(
             ..default()
         })
         .with_children(|page| {
-            page.spawn(stock_controls()).with_children(|tabs| {
-                for choice in Department::ALL {
-                    tabs.spawn(styled_button(
+            page.spawn(manual_row()).with_children(|tabs| {
+                for (index, choice) in Department::ALL.into_iter().enumerate() {
+                    let tab = manual_button(
+                        tabs,
+                        fonts,
                         choice.label(),
                         PanelAction::ShowDepartmentStock(Some(choice), None),
-                        if choice == department {
-                            ButtonTone::Primary
-                        } else {
-                            ButtonTone::Utility
-                        },
-                    ));
-                }
-            });
-            page.spawn(stock_controls()).with_children(|header| {
-                header.spawn(label(
-                    format!(
-                        "{} intake · {}",
-                        department.label(),
-                        intake_location(department)
-                    ),
-                    15.0,
-                    TEXT_SECONDARY,
-                ));
-                if view.stock_class.is_some() {
-                    header.spawn(styled_button(
-                        "View all categories",
-                        PanelAction::ShowDepartmentStock(Some(department), None),
                         ButtonTone::Utility,
-                    ));
+                        choice == department,
+                    );
+                    tabs.commands()
+                        .entity(tab)
+                        .insert(crate::menu::NavigationTab(1, index));
                 }
             });
             page.spawn((
                 Node {
-                    min_height: px(0),
-                    flex_grow: 1.0,
-                    flex_direction: FlexDirection::Column,
-                    overflow: Overflow::scroll_y(),
-                    row_gap: px(8),
-                    ..default()
+                    padding: UiRect::axes(px(9), px(6)),
+                    border: UiRect {
+                        left: px(3),
+                        ..UiRect::all(px(1))
+                    },
+                    border_radius: BorderRadius::all(px(5)),
+                    justify_content: JustifyContent::SpaceBetween,
+                    ..manual_row()
                 },
-                ScrollPosition::default(),
-                ScrollPane,
+                manual_tint(accent, 0.24),
+                BorderColor {
+                    left: accent,
+                    ..BorderColor::all(accent.with_alpha(0.40))
+                },
+            ))
+            .with_children(|header| {
+                header.spawn(manual_row()).with_children(|identity| {
+                    identity.spawn(manual_emblem(icons, BookIcon::Orders, accent, 34.0));
+                    identity
+                        .spawn(Node {
+                            row_gap: px(0),
+                            ..manual_column()
+                        })
+                        .with_children(|text| {
+                            text.spawn(reference::words(
+                                fonts,
+                                format!("{} intake", department.label()),
+                                21.0,
+                                TEXT,
+                                true,
+                            ));
+                            text.spawn(reference::words(
+                                fonts,
+                                intake_location(department),
+                                16.0,
+                                TEXT_SECONDARY,
+                                false,
+                            ));
+                        });
+                });
+                if view.stock_class.is_some() {
+                    manual_button(
+                        header,
+                        fonts,
+                        "View all categories",
+                        PanelAction::ShowDepartmentStock(Some(department), None),
+                        ButtonTone::Utility,
+                        false,
+                    );
+                }
+            });
+            page.spawn(scrolls.pane(
+                ManualPane::Stock(department, view.stock_class),
+                manual_scroller(),
             ))
             .with_children(|categories| {
                 for &class in crate::utility_ai::stock_classes(department) {
@@ -580,38 +857,56 @@ fn stock_book(
                     let fixed = view.stock_class == Some(class);
                     categories
                         .spawn((
-                            Node { flex_shrink: 0.0, row_gap: px(6), ..section() },
+                            Node {
+                                flex_shrink: 0.0,
+                                row_gap: px(6),
+                                border: UiRect::all(px(1)),
+                                ..section()
+                            },
                             BackgroundColor(INSET_BG),
+                            BorderColor::all(accent.with_alpha(0.28)),
+                            manual_tint(accent, 0.11),
                         ))
                         .with_children(|card| {
-                            card.spawn(stock_controls()).with_children(|heading| {
-                                heading.spawn(styled_button(
+                            card.spawn(manual_row()).with_children(|heading| {
+                                manual_button(
+                                    heading,
+                                    fonts,
                                     name,
                                     PanelAction::ShowDepartmentStock(
                                         Some(department),
                                         (!fixed).then_some(class),
                                     ),
-                                    if fixed {
-                                        ButtonTone::Primary
-                                    } else {
-                                        ButtonTone::Utility
-                                    },
-                                ));
+                                    ButtonTone::Utility,
+                                    fixed,
+                                );
                                 if let Some(stock) = status {
                                     let state = supply_intake::stock_status(stock);
                                     let label_text = format!(
-                                        "{state} · {} free · {} inbound",
+                                        "{state} · Space for {} · {} inbound",
                                         stock.room,
                                         stock.incoming
                                     );
-                                    heading.spawn(label(label_text, 14.0, TEXT_SECONDARY));
+                                    heading.spawn(reference::words(
+                                        fonts,
+                                        label_text,
+                                        16.0,
+                                        TEXT_SECONDARY,
+                                        false,
+                                    ));
                                 }
                             });
-                            card.spawn(label(stock_use(department, class), 14.0, TEXT_SECONDARY));
+                            card.spawn(reference::words(
+                                fonts,
+                                stock_use(department, class),
+                                16.0,
+                                TEXT_SECONDARY,
+                                false,
+                            ));
                             if fixed || view.stock_class.is_none() {
                                 for (group, products, requires_research) in [
-                                    ("Available chemicals", &progress.available, false),
-                                    ("Research available", &progress.ready_products, true),
+                                    ("Available to make or obtain", &progress.available, false),
+                                    ("Ready to study", &progress.ready_products, true),
                                 ] {
                                     let mut options: Vec<_> = db
                                         .reagents
@@ -627,8 +922,14 @@ fn stock_book(
                                     if options.is_empty() {
                                         continue;
                                     }
-                                    card.spawn(label(group, 13.0, BOOK_ACCENT));
-                                    card.spawn(stock_controls()).with_children(|row| {
+                                    card.spawn(reference::words(
+                                        fonts,
+                                        group,
+                                        16.0,
+                                        BOOK_ACCENT,
+                                        true,
+                                    ));
+                                    card.spawn(manual_row()).with_children(|row| {
                                         for reagent in options {
                                             let recipe = db
                                                 .reactions
@@ -649,12 +950,17 @@ fn stock_book(
                                                     )
                                                 });
                                             if let Some(recipe) = recipe {
-                                                row.spawn(styled_button_with_node(
+                                                let item = manual_button(
+                                                    row,
+                                                    fonts,
                                                     reagent.name.as_str(),
-                                                    PanelAction::NotebookStudy(recipe.id),
+                                                    PanelAction::OpenStockRecipe(recipe.id, class),
                                                     ButtonTone::Utility,
-                                                    Node { margin: UiRect::ZERO, ..machine_button_node() },
-                                                ));
+                                                    false,
+                                                );
+                                                row.commands()
+                                                    .entity(item)
+                                                    .insert(ManualFocus::Stock(recipe.id, class));
                                             } else {
                                                 row.spawn((
                                                     Node {
@@ -663,7 +969,14 @@ fn stock_book(
                                                         ..default()
                                                     },
                                                     BackgroundColor(SECTION_BG),
-                                                )).with_child(label(reagent.name.as_str(), 14.0, TEXT_SECONDARY));
+                                                ))
+                                                .with_child(reference::words(
+                                                    fonts,
+                                                    reagent.name.as_str(),
+                                                    16.0,
+                                                    TEXT_SECONDARY,
+                                                    false,
+                                                ));
                                             }
                                         }
                                     });
@@ -675,247 +988,330 @@ fn stock_book(
         });
 }
 
-pub(super) fn book_entries(
-    columns: &mut ChildSpawnerCommands,
-    db: &ChemDb,
-    knowledge: &Knowledge,
-    progress: &RecipeProgress,
-    view: &BookView,
-    icons: &BookIconAssets,
-    // The focused order, if one is.
-    focused: Option<&BookOrder>,
-) {
-    let (title, blurb) = match view.category {
-        BookSection::All => (
-            "All chemistry",
-            "Browse every recorded and discoverable method.",
-        ),
-        section => (section.name(), section.blurb()),
-    };
-    let tier =
-        |reaction: &chem_sim::Reaction| focused.and_then(|order| order.tier_of(db, reaction));
-    let all = recipes_in(db, knowledge, view.category);
-    let state_count = |wanted| {
-        all.iter()
-            .filter(|reaction| progress.state(knowledge, reaction) == wanted)
-            .count()
-    };
-    let recorded = state_count(RecipeState::Recorded);
-    let ready = state_count(RecipeState::Ready);
-    let frontier = state_count(RecipeState::Frontier);
-    let locked = state_count(RecipeState::Locked);
-    let mut visible: Vec<_> = all
-        .into_iter()
-        .filter(|reaction| filter_matches(view.filter, progress.state(knowledge, reaction)))
-        .collect();
-    visible.sort_by_key(|reaction| {
-        (
-            // Best reward first; what the order would not take last.
-            std::cmp::Reverse(tier(reaction)),
-            progress.state(knowledge, reaction),
-            crate::knowledge::product_name(db, reaction.id),
-        )
-    });
-
-    let (page, page_count, first, last) = book_page_window(visible.len(), view.page);
-
-    columns
-        .spawn(Node {
-            flex_grow: 1.0,
-            min_width: px(0),
-            flex_direction: FlexDirection::Column,
-            row_gap: px(8),
-            ..default()
-        })
-        .with_children(|entries| {
-            // Filters and pager sit above the scroll pane, not in it: under a
-            // category's blurb and a page of cards they rode up and down with
-            // the content, so clicking through them meant re-aiming each time.
-            entries
-                .spawn(Node {
-                    width: percent(100),
-                    flex_wrap: FlexWrap::Wrap,
-                    justify_content: JustifyContent::SpaceBetween,
-                    align_items: AlignItems::Center,
-                    row_gap: px(6),
-                    flex_shrink: 0.0,
-                    ..default()
-                })
-                .with_children(|toolbar| {
-                    toolbar.spawn(row()).with_children(|filters| {
-                        for (index, filter) in BookFilter::ALL.into_iter().enumerate() {
-                            let count = match filter {
-                                BookFilter::All => recorded + ready + frontier + locked,
-                                BookFilter::Recorded => recorded,
-                                BookFilter::Ready => ready,
-                                BookFilter::Frontier => frontier,
-                                BookFilter::Locked => locked,
-                            };
-                            let mut entity = filters.spawn(icon_control(
-                                PanelAction::ShowBookFilter(filter),
-                                filter.label(),
-                                filter.explanation(),
-                                62.0,
-                                62.0,
-                            ));
-                            entity.insert(crate::menu::NavigationTab(1, index));
-                            entity.with_children(|control| {
-                                control.spawn(icon_image(
-                                    icons,
-                                    filter.icon(),
-                                    22.0,
-                                    if filter == view.filter {
-                                        filter_color(filter)
-                                    } else {
-                                        TEXT_DIM
-                                    },
-                                ));
-                                control.spawn(label(count.to_string(), 12.0, TEXT));
-                            });
-                            if filter == view.filter {
-                                entity.insert((Selected, BackgroundColor(BUTTON_ACTIVE)));
-                            }
-                        }
-                    });
-
-                    // Both buttons always, disabled at the ends, and the label
-                    // a fixed width, so nothing slides sideways between pages.
-                    let tone = |enabled: bool| {
-                        if enabled {
-                            ButtonTone::Choice
-                        } else {
-                            ButtonTone::Disabled
-                        }
-                    };
-                    toolbar.spawn(row()).with_children(|pager| {
-                        pager.spawn(styled_button(
-                            "‹ Previous page",
-                            PanelAction::SetBookPage(page.saturating_sub(1)),
-                            tone(page > 0),
-                        ));
-                        pager.spawn((
-                            label(
-                                if visible.is_empty() {
-                                    "Page 1/1  ·  none".to_string()
-                                } else {
-                                    format!(
-                                        "Page {}/{}  ·  {}–{} of {}",
-                                        page + 1,
-                                        page_count,
-                                        first + 1,
-                                        last,
-                                        visible.len()
-                                    )
-                                },
-                                13.0,
-                                TEXT_DIM,
-                            ),
-                            Node {
-                                // Fits the widest "Page 25/25  ·  145–147 of 147".
-                                width: px(245),
-                                ..default()
-                            },
-                            TextLayout {
-                                linebreak: LineBreak::NoWrap,
-                                ..default()
-                            },
-                        ));
-                        pager.spawn(styled_button(
-                            "Next page ›",
-                            PanelAction::SetBookPage(page + 1),
-                            tone(page + 1 < page_count),
-                        ));
-                    });
-                });
-
-            entries
-                .spawn((
-                    Node {
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(8),
-                        // vh(69) before the toolbar moved out above it.
-                        max_height: vh(60),
-                        overflow: Overflow::scroll_y(),
-                        ..default()
-                    },
-                    ScrollPosition::default(),
-                    ScrollPane,
-                ))
-                .with_children(|pane| {
-                    pane.spawn(row()).with_children(|heading_row| {
-                        heading_row
-                            .spawn(icon_badge(title, blurb, 36.0))
-                            .with_children(|badge| {
-                                badge.spawn(icon_image(
-                                    icons,
-                                    view.category.icon(),
-                                    23.0,
-                                    view.category.color(),
-                                ));
-                            });
-                        heading_row.spawn(label(title, 20.0, view.category.color()));
-                    });
-                    pane.spawn(accent_rule(view.category.color()));
-
-                    if let Some((state, reaction)) = progress.recommendation(db, knowledge) {
-                        let guidance = match state {
-                            RecipeState::Ready => "all inputs are obtainable now",
-                            RecipeState::Frontier => "discover ingredient recipes first",
-                            _ => unreachable!("recommendations only use actionable states"),
-                        };
-                        pane.spawn((
-                            Node {
-                                width: percent(100),
-                                padding: UiRect::axes(px(10), px(7)),
-                                align_items: AlignItems::Center,
-                                column_gap: px(8),
-                                border: UiRect::left(px(3)),
-                                border_radius: BorderRadius::all(px(5)),
-                                ..default()
-                            },
-                            BackgroundColor(Color::srgba(0.11, 0.20, 0.27, 0.88)),
-                            BorderColor::from(state.color()),
-                        ))
-                        .with_children(|next| {
-                            next.spawn(icon_image(icons, state.icon(), 24.0, state.color()));
-                            next.spawn(label("NEXT EXPERIMENT", 13.0, state.color()));
-                            next.spawn(label(product_name(db, reaction.id), 15.0, TEXT));
-                            next.spawn(label(guidance, 12.0, TEXT_DIM));
-                        });
-                    }
-
-                    if visible.is_empty() {
-                        pane.spawn(label(
-                            "No methods match this view. Try another status or category.",
-                            14.0,
-                            TEXT_DIM,
-                        ));
-                        return;
-                    }
-
-                    pane.spawn(Node {
-                        flex_direction: FlexDirection::Row,
-                        flex_wrap: FlexWrap::Wrap,
-                        align_content: AlignContent::FlexStart,
-                        column_gap: px(10),
-                        row_gap: px(10),
-                        ..default()
+impl Manual<'_> {
+    fn recipes(
+        &self,
+        content: &mut ChildSpawnerCommands,
+        stage: CareerStage,
+        successes: u32,
+        orders: &[BookOrder],
+    ) {
+        if let Some(id) = self.view.open_recipe.filter(|_| self.compact) {
+            self.recipe(content, self.db.reactions.get(id));
+            return;
+        }
+        let view = self.view;
+        let tier = |reaction: &Reaction| {
+            self.focused
+                .and_then(|order| order.tier_of(self.db, reaction))
+        };
+        let mut visible: Vec<_> = recipes_in(self.db, self.knowledge, view.category)
+            .into_iter()
+            .filter(|recipe| {
+                filter_matches(view.filter, self.progress.state(self.knowledge, recipe))
+            })
+            .filter(|recipe| book::matches_query(self.db, recipe, &view.manual.search))
+            .collect();
+        visible.sort_by_cached_key(|recipe| {
+            (
+                std::cmp::Reverse(tier(recipe)),
+                book::query_rank(self.db, recipe, &view.manual.search),
+                self.progress.state(self.knowledge, recipe),
+                product_name(self.db, recipe.id),
+            )
+        });
+        let (page, pages, first, last) = book_page_window(visible.len(), view.page);
+        let selected = view
+            .open_recipe
+            .or_else(|| visible.get(first).map(|recipe| recipe.id));
+        content
+            .spawn(Node {
+                width: percent(if self.compact { 100.0 } else { 36.0 }),
+                flex_shrink: 0.0,
+                ..manual_column()
+            })
+            .with_children(|index| {
+                self.search_controls(index);
+                index
+                    .spawn(Node {
+                        justify_content: JustifyContent::SpaceBetween,
+                        flex_shrink: 0.0,
+                        ..manual_row()
                     })
-                    .with_children(|cards| {
-                        for reaction in &visible[first..last] {
-                            book_entry(
-                                cards,
-                                db,
-                                knowledge,
-                                progress,
-                                reaction,
-                                icons,
-                                tier(reaction),
+                    .with_children(|summary| {
+                        let count = match visible.len() {
+                            1 => "1 recipe".into(),
+                            count => format!("{count} recipes"),
+                        };
+                        summary.spawn(reference::words(
+                            self.fonts,
+                            count,
+                            16.0,
+                            TEXT_SECONDARY,
+                            false,
+                        ));
+                        if !orders.is_empty() {
+                            manual_button(
+                                summary,
+                                self.fonts,
+                                format!("Orders ({})", orders.len()),
+                                PanelAction::OpenManualOrders,
+                                ButtonTone::Utility,
+                                false,
                             );
                         }
                     });
-                });
+                index
+                    .spawn(self.scrolls.pane(
+                        ManualPane::Index(
+                            view.category,
+                            view.filter,
+                            view.manual.search.clone(),
+                            page,
+                            view.manual.picker,
+                        ),
+                        manual_scroller(),
+                    ))
+                    .with_children(|results| {
+                        if let Some(picker) = view.manual.picker {
+                            self.picker(results, picker);
+                            return;
+                        }
+                        if let Some(order) = self.focused {
+                            results.spawn(reference::words(
+                                self.fonts,
+                                format!("Matching {}", order.label),
+                                15.0,
+                                ORDER_ACCENT,
+                                true,
+                            ));
+                        }
+                        let unfiltered = view.manual.search.trim().is_empty()
+                            && view.category == BookSection::All
+                            && view.filter == BookFilter::All;
+                        if unfiltered && self.focused.is_none() {
+                            if let Some((_, recipe)) =
+                                self.progress.recommendation(self.db, self.knowledge)
+                            {
+                                let choice = manual_button(
+                                    results,
+                                    self.fonts,
+                                    format!(
+                                        "Next experiment · {}",
+                                        product_name(self.db, recipe.id)
+                                    ),
+                                    PanelAction::OpenManualExperiment(recipe.id),
+                                    ButtonTone::Utility,
+                                    false,
+                                );
+                                results
+                                    .commands()
+                                    .entity(choice)
+                                    .insert(ManualFocus::Experiment(recipe.id));
+                            }
+                        }
+                        if visible.is_empty() {
+                            results.spawn(reference::words(
+                                self.fonts,
+                                "No recipes match. Try a different search or filter.",
+                                16.0,
+                                TEXT_SECONDARY,
+                                false,
+                            ));
+                        }
+                        for recipe in &visible[first..last] {
+                            self.result(
+                                results,
+                                recipe,
+                                tier(recipe),
+                                !self.compact && selected == Some(recipe.id),
+                            );
+                        }
+                        if unfiltered {
+                            if self.compact {
+                                results.spawn(reference::words(
+                                    self.fonts,
+                                    format!(
+                                        "{} of {} recorded · {} research",
+                                        self.knowledge.known_count(),
+                                        self.db.reactions.recipe_count(),
+                                        self.knowledge.research_points
+                                    ),
+                                    15.0,
+                                    TEXT_SECONDARY,
+                                    false,
+                                ));
+                            }
+                            results.spawn((
+                                reference::words(
+                                    self.fonts,
+                                    format!("{} · {successes} completed orders", stage.label()),
+                                    15.0,
+                                    TEXT_SECONDARY,
+                                    false,
+                                ),
+                                TooltipSource::new(stage.label(), stage.expectation()),
+                            ));
+                        }
+                    });
+                if pages > 1 && view.manual.picker.is_none() {
+                    index.spawn(manual_row()).with_children(|pager| {
+                        let tone = |enabled| {
+                            if enabled {
+                                ButtonTone::Utility
+                            } else {
+                                ButtonTone::Disabled
+                            }
+                        };
+                        manual_button(
+                            pager,
+                            self.fonts,
+                            "Previous",
+                            PanelAction::SetBookPage(page.saturating_sub(1)),
+                            tone(page > 0),
+                            false,
+                        );
+                        pager.spawn(reference::words(
+                            self.fonts,
+                            format!("Page {}/{}", page + 1, pages),
+                            15.0,
+                            TEXT_SECONDARY,
+                            false,
+                        ));
+                        manual_button(
+                            pager,
+                            self.fonts,
+                            "Next",
+                            PanelAction::SetBookPage(page + 1),
+                            tone(page + 1 < pages),
+                            false,
+                        );
+                    });
+                }
+            });
+        if !self.compact {
+            if let Some(id) = selected {
+                self.recipe(content, self.db.reactions.get(id));
+            }
+        }
+    }
+
+    fn search_controls(&self, index: &mut ChildSpawnerCommands) {
+        let view = self.view;
+        let query = &view.manual.search;
+        let field = if view.manual.searching {
+            format!("Search  {query}|")
+        } else if query.is_empty() {
+            "Search by name or use".into()
+        } else {
+            format!("Search  {query}")
+        };
+        index.spawn(manual_row()).with_children(|controls| {
+            let search = manual_button(
+                controls,
+                self.fonts,
+                field,
+                PanelAction::SearchManual,
+                ButtonTone::Utility,
+                view.manual.searching,
+            );
+            controls.commands().entity(search).insert((
+                ManualFocus::Search,
+                Node {
+                    flex_grow: 1.0,
+                    justify_content: JustifyContent::Start,
+                    ..manual_button_node()
+                },
+            ));
+            manual_control_icon(
+                controls,
+                search,
+                self.icons,
+                BookIcon::Research,
+                BOOK_ACCENT,
+            );
+            if !query.is_empty() {
+                manual_button(
+                    controls,
+                    self.fonts,
+                    "Clear search",
+                    PanelAction::ClearManualSearch,
+                    ButtonTone::Utility,
+                    false,
+                );
+            }
         });
+        index.spawn(manual_row()).with_children(|controls| {
+            for (picker, caption, focus) in [
+                (
+                    ManualPicker::Purpose,
+                    format!("Purpose · {}", view.category.name()),
+                    ManualFocus::Purpose,
+                ),
+                (
+                    ManualPicker::Status,
+                    format!("Status · {}", view.filter.label()),
+                    ManualFocus::Status,
+                ),
+            ] {
+                let control = manual_button(
+                    controls,
+                    self.fonts,
+                    caption,
+                    PanelAction::ShowManualPicker(picker),
+                    ButtonTone::Utility,
+                    view.manual.picker == Some(picker),
+                );
+                controls.commands().entity(control).insert(focus);
+                if picker == ManualPicker::Purpose {
+                    let (icon, accent) = manual_purpose(view.category);
+                    manual_control_icon(controls, control, self.icons, icon, accent);
+                }
+            }
+        });
+    }
+
+    fn picker(&self, results: &mut ChildSpawnerCommands, picker: ManualPicker) {
+        match picker {
+            ManualPicker::Purpose => {
+                for (index, purpose) in BookSection::sidebar().enumerate() {
+                    let (known, total) = category_counts(self.db, self.knowledge, purpose);
+                    let option = manual_button(
+                        results,
+                        self.fonts,
+                        format!("{} · {known}/{total} recorded", purpose.name()),
+                        PanelAction::ShowCategory(purpose),
+                        ButtonTone::Utility,
+                        self.view.category == purpose,
+                    );
+                    let (icon, accent) = manual_purpose(purpose);
+                    manual_control_icon(results, option, self.icons, icon, accent);
+                    results.commands().entity(option).insert((
+                        crate::menu::NavigationTab(1, index),
+                        ManualFocus::PurposeChoice(purpose),
+                        TooltipSource::new(purpose.name(), purpose.blurb()),
+                    ));
+                }
+            }
+            ManualPicker::Status => {
+                for (index, filter) in BookFilter::ALL.into_iter().enumerate() {
+                    let option = manual_button(
+                        results,
+                        self.fonts,
+                        filter.label(),
+                        PanelAction::ShowBookFilter(filter),
+                        ButtonTone::Utility,
+                        self.view.filter == filter,
+                    );
+                    results.commands().entity(option).insert((
+                        crate::menu::NavigationTab(2, index),
+                        ManualFocus::StatusChoice(filter),
+                        TooltipSource::new(filter.label(), filter.explanation()),
+                    ));
+                }
+            }
+        }
+    }
 }
 
 pub(super) fn book_page_window(
@@ -953,226 +1349,143 @@ pub(super) fn order_match_outline(parent: &mut ChildSpawnerCommands, tier: Medal
     ));
 }
 
-pub(super) fn book_entry(
-    pane: &mut ChildSpawnerCommands,
-    db: &ChemDb,
-    knowledge: &Knowledge,
-    progress: &RecipeProgress,
-    reaction: &chem_sim::Reaction,
-    icons: &BookIconAssets,
-    // Would satisfy the focused order, and what a clean batch would earn.
-    // The frame and badge share the reward tier's colour.
-    matched: Option<Medal>,
-) {
-    let state = progress.state(knowledge, reaction);
-    let title = product_name(db, reaction.id);
-    let product = reaction
-        .products
-        .first()
-        .map(|(id, _)| db.reagents.get(*id));
-    let presentation = RecipePresentation::new(reaction, product);
-    let categories = reaction_categories(db, reaction.id);
-    let hue = category_color(categories.first().copied());
-    let mut card = section();
-    card.width = percent(48.5);
-    card.min_height = px(148);
-    card.border = UiRect::all(px(1));
-    card.padding.left = px(14);
-
-    let mut entry = pane.spawn((
-        Button,
-        card,
-        BackgroundColor(SECTION_BG),
-        BorderColor::all(Color::srgba(0.25, 0.31, 0.38, 0.78)),
-        // A child of its own, not the card's colours: `button_feedback`
-        // repaints the card's background and border on every hover.
-        BackgroundGradient::from(LinearGradient::to_right(vec![
-            ColorStop::percent(hue.with_alpha(0.12), 0),
-            ColorStop::percent(hue.with_alpha(0.0), 60),
-        ])),
-        accessibility_label(format!("Open {title}"), Role::Button),
-        PanelAction::OpenRecipe(reaction.id),
-    ));
-    entry.with_children(|entry| {
-        if let Some(tier) = matched {
-            order_match_outline(entry, tier);
-        }
-        entry.spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                left: px(0),
-                top: px(0),
-                bottom: px(0),
-                width: px(4),
-                border_radius: BorderRadius::left(px(5)),
-                ..default()
-            },
-            BackgroundColor(if state == RecipeState::Locked {
-                hue.mix(&TEXT_DIM, 0.6)
-            } else {
-                hue
-            }),
-            Pickable::IGNORE,
-        ));
-        entry.spawn(row()).with_children(|top| {
-            status_seal(top, icons, state);
-            if let Some(product) = product {
-                let [r, g, b] = product.color;
-                top.spawn(swatch_chip(Color::srgb(r, g, b)));
-            }
-            top.spawn(label(title, 18.0, TEXT));
+impl Manual<'_> {
+    fn result(
+        &self,
+        pane: &mut ChildSpawnerCommands,
+        recipe: &Reaction,
+        matched: Option<Medal>,
+        selected: bool,
+    ) {
+        let state = self.progress.state(self.knowledge, recipe);
+        let title = product_name(self.db, recipe.id);
+        let category = reaction_categories(self.db, recipe.id).first().copied();
+        let accent = category_color(category);
+        let product = recipe
+            .product_ids()
+            .next()
+            .map(|id| self.db.reagents.get(id));
+        let purpose = product.and_then(|r| r.treats.as_deref()).or_else(|| {
+            reaction_categories(self.db, recipe.id)
+                .first()
+                .map(|category| category.label())
         });
-
-        entry.spawn(wrap_row()).with_children(|badges| {
+        let mut card = pane.spawn((
+            Button,
+            ButtonTone::Utility,
+            Node {
+                flex_shrink: 0.0,
+                padding: UiRect::axes(px(11), px(8)),
+                border: UiRect {
+                    left: px(3),
+                    ..UiRect::all(px(1))
+                },
+                border_radius: BorderRadius::all(px(5)),
+                row_gap: px(3),
+                ..manual_column()
+            },
+            BackgroundColor(if selected { BUTTON_ACTIVE } else { SECTION_BG }),
+            BorderColor {
+                left: accent,
+                ..BorderColor::all(if selected {
+                    BOOK_ACCENT
+                } else {
+                    accent.with_alpha(0.38)
+                })
+            },
+            manual_tint(accent, if selected { 0.30 } else { 0.22 }),
+            accessibility_label(format!("{title}, {}", state.label()), Role::Button),
+            PanelAction::OpenRecipe(recipe.id),
+            ManualFocus::Index(recipe.id),
+        ));
+        if selected {
+            card.insert(Selected);
+        }
+        card.with_children(|row| {
+            row.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(3),
+                    bottom: px(3),
+                    width: px(3),
+                    border_radius: BorderRadius::all(px(2)),
+                    ..default()
+                },
+                BackgroundColor(accent),
+                Pickable::IGNORE,
+            ));
             if let Some(tier) = matched {
-                badges
+                order_match_outline(row, tier);
+            }
+            row.spawn(manual_row()).with_children(|name| {
+                name.spawn(icon_image(
+                    self.icons,
+                    BookIcon::category(category),
+                    18.0,
+                    accent,
+                ));
+                if let Some(product) = product {
+                    let [r, g, b] = product.color;
+                    name.spawn(swatch_chip(Color::srgb(r, g, b)));
+                }
+                name.spawn(reference::words(self.fonts, title, 18.0, TEXT, true));
+            });
+            if let Some(purpose) = purpose {
+                row.spawn(reference::words(
+                    self.fonts,
+                    purpose,
+                    15.0,
+                    TEXT_SECONDARY,
+                    false,
+                ));
+            }
+            row.spawn(manual_row()).with_children(|status| {
+                status
                     .spawn((
                         Node {
-                            padding: UiRect::axes(px(8), px(5)),
+                            padding: UiRect::axes(px(6), px(2)),
                             border_radius: BorderRadius::all(px(4)),
-                            ..default()
+                            ..manual_row()
                         },
-                        BackgroundColor(tier.color()),
+                        BackgroundColor(INSET_BG),
                     ))
-                    .with_children(|badge| {
-                        badge.spawn(label(tier.label().to_uppercase(), 12.0, INSET_BG));
-                    });
-            }
-            for category in categories {
-                badges
-                    .spawn(icon_badge(category.label(), category.blurb(), 30.0))
-                    .with_children(|badge| {
-                        badge.spawn(icon_image(
-                            icons,
-                            BookIcon::category(Some(*category)),
-                            17.0,
-                            category_color(Some(*category)),
+                    .with_children(|stamp| {
+                        stamp.spawn(icon_image(
+                            self.icons,
+                            manual_state_icon(state),
+                            14.0,
+                            state.color(),
+                        ));
+                        stamp.spawn(reference::words(
+                            self.fonts,
+                            state.label(),
+                            14.0,
+                            state.color(),
+                            true,
                         ));
                     });
-            }
-            for (department, takes) in product.map(stocked_by).unwrap_or_default() {
-                badges
-                    .spawn(icon_badge(
-                        format!("{} stock", department.label()),
-                        takes.clone(),
-                        30.0,
-                    ))
-                    .with_children(|badge| {
-                        badge.spawn(label(
-                            format!("{} · {}", department.label(), takes),
-                            12.0,
-                            department_accent(department),
+                if let Some(tier) = matched {
+                    status
+                        .spawn((
+                            Node {
+                                padding: UiRect::axes(px(6), px(2)),
+                                border_radius: BorderRadius::all(px(4)),
+                                ..default()
+                            },
+                            BackgroundColor(tier.color()),
+                        ))
+                        .with_child(reference::words(
+                            self.fonts,
+                            tier.label().to_uppercase(),
+                            13.0,
+                            INSET_BG,
+                            true,
                         ));
-                    });
-            }
-        });
-
-        if let Some(treats) = product.and_then(|p| p.treats.as_ref()) {
-            entry.spawn(label(treats.clone(), 13.0, TEXT_SECONDARY));
-        }
-
-        entry.spawn(wrap_row()).with_children(|facts| {
-            fact_chip(
-                facts,
-                icons,
-                BookIcon::Inputs,
-                presentation.input_count.to_string(),
-                "Inputs",
-                "Number of reactants and catalysts required by this method.",
-                TEXT_DIM,
-            );
-            fact_chip(
-                facts,
-                icons,
-                reaction_process_icon(reaction),
-                reaction_process_label(reaction),
-                "Workstation",
-                preparation_line(db, reaction),
-                reaction_process_color(reaction),
-            );
-            if presentation.catalyst_count > 0 {
-                fact_chip(
-                    facts,
-                    icons,
-                    BookIcon::Catalyst,
-                    presentation.catalyst_count.to_string(),
-                    "Catalyst",
-                    "Required for the reaction but not consumed by it.",
-                    Color::srgb(0.82, 0.70, 0.38),
-                );
-            }
-            if reaction.min_temp.is_some() || reaction.max_temp.is_some() {
-                fact_chip(
-                    facts,
-                    icons,
-                    BookIcon::Temperature,
-                    presentation.temperature.clone(),
-                    "Temperature",
-                    "The valid reaction temperature envelope. Exact limits remain printed here.",
-                    Color::srgb(0.92, 0.52, 0.34),
-                );
-            }
-            if let Some(ph) = &presentation.ph {
-                fact_chip(
-                    facts,
-                    icons,
-                    BookIcon::Ph,
-                    ph.clone(),
-                    "pH window",
-                    "The batch must remain inside this acidity range.",
-                    Color::srgb(0.64, 0.76, 0.96),
-                );
-            }
-            if let Some(minimum) = &presentation.minimum_purity {
-                fact_chip(
-                    facts,
-                    icons,
-                    BookIcon::Purity,
-                    minimum.clone(),
-                    "Minimum purity",
-                    "Consumed inputs below this purity prevent the method from starting.",
-                    GOOD_TEXT,
-                );
-            }
-            if let (Some(threshold), Some(overheat)) =
-                (reaction.overheat_temp, presentation.overheat.as_ref())
-            {
-                fact_chip(
-                    facts,
-                    icons,
-                    BookIcon::Explosive,
-                    format!(">{threshold}"),
-                    "Overheat hazard",
-                    overheat.clone(),
-                    Color::srgb(0.94, 0.38, 0.28),
-                );
-            }
-            if let Some(profile) = &presentation.profile {
-                if profile.controlled {
-                    fact_chip(
-                        facts,
-                        icons,
-                        BookIcon::Controlled,
-                        "controlled",
-                        "Controlled substance",
-                        "Station policy treats this product as controlled material.",
-                        Color::srgb(0.86, 0.60, 0.38),
-                    );
                 }
-                if profile.explosive {
-                    fact_chip(
-                        facts,
-                        icons,
-                        BookIcon::Explosive,
-                        "energetic",
-                        "Energetic product",
-                        "The product carries its own temperature-triggered explosive profile.",
-                        Color::srgb(0.94, 0.38, 0.28),
-                    );
-                }
-            }
+            });
         });
-    });
+    }
 }
 
 /// The departments whose supply box takes `product`, each with what it takes
@@ -1214,6 +1527,8 @@ pub(super) fn ph_value(reaction: &chem_sim::Reaction) -> String {
             format!("{min:.1}–{max:.1}  ◇{optimum:.1}")
         }
         (Some(min), _, Some(max)) => format!("{min:.1}–{max:.1}"),
+        (Some(min), _, None) => format!("≥{min:.1}"),
+        (None, _, Some(max)) => format!("≤{max:.1}"),
         _ => "unrestricted".to_string(),
     }
 }
@@ -1244,7 +1559,7 @@ pub(super) fn recipe_complexity_line(reaction: &chem_sim::Reaction) -> String {
     )];
     // Named like the reference rail and the bench name them: a two-sided
     // recipe never starts with everything poured into one beaker.
-    traits.push(reaction_process_label(reaction).to_string());
+    traits.push(book::recipe_station(reaction).to_string());
     match reaction.process {
         chem_sim::ReactionProcess::Agitated { .. } => traits.push("Beaker A + Beaker B".into()),
         chem_sim::ReactionProcess::Staged => traits.push("staged feed".into()),
@@ -1285,43 +1600,6 @@ pub(super) fn section_header(
 
 /// A reagent chip: its colour, how much (parts, or u for a catalyst; none for
 /// a product, whose yield follows it), and its name.
-pub(super) fn reagent_token(
-    parent: &mut ChildSpawnerCommands,
-    db: &ChemDb,
-    reagent: ReagentId,
-    quantity: Option<String>,
-) {
-    let definition = db.reagents.get(reagent);
-    let [r, g, b] = definition.color;
-    parent
-        .spawn((
-            Node {
-                min_height: px(36),
-                padding: UiRect::axes(px(8), px(5)),
-                align_items: AlignItems::Center,
-                column_gap: px(6),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(5)),
-                ..default()
-            },
-            BackgroundColor(BOOK_INSET),
-            BorderColor::all(Color::srgb(
-                0.28 + r * 0.42,
-                0.28 + g * 0.42,
-                0.28 + b * 0.42,
-            )),
-        ))
-        .with_children(|token| {
-            token.spawn(swatch_chip(Color::srgb(r, g, b)));
-            if let Some(quantity) = quantity {
-                token.spawn(label(quantity, 16.0, TEXT));
-            }
-            token.spawn(label(definition.name.clone(), 13.0, TEXT));
-        });
-}
-
-/// Which recipe the rail's detail block is showing, if any.
-///
 /// The player's own rail pick wins; otherwise the book's open recipe carries
 /// over, which is what makes "open it in the manual, press Esc, keep working"
 /// do the obvious thing - [`BookView::open_recipe`] already survives that
@@ -1374,173 +1652,11 @@ pub(super) fn rail_recipes<'a>(
 #[derive(Component)]
 pub(crate) struct MachineReferenceRail;
 
-pub(super) fn formula_strip(
-    parent: &mut ChildSpawnerCommands,
-    db: &ChemDb,
-    reaction: &chem_sim::Reaction,
-    icons: &BookIconAssets,
-    batch: Option<(String, bool)>,
-) {
-    let part = part_size(&reaction.reactants);
-    card(parent, "FORMULA", |formula| {
-        formula.spawn(wrap_row()).with_children(|line| {
-            for (index, &(reagent, amount)) in reaction.reactants.iter().enumerate() {
-                if index > 0 {
-                    line.spawn(label("+", 18.0, TEXT_DIM));
-                }
-                reagent_token(line, db, reagent, Some(parts(amount, part)));
-            }
-            line.spawn(label("→", 24.0, BOOK_ACCENT));
-            for (index, &(reagent, amount)) in reaction.products.iter().enumerate() {
-                if index > 0 {
-                    line.spawn(label("+", 18.0, TEXT_DIM));
-                }
-                reagent_token(line, db, reagent, None);
-                line.spawn(label(yield_text(reaction, amount), 13.0, TEXT_DIM));
-            }
-        });
-        if let Some((text, for_order)) = batch {
-            formula.spawn(label(text, 14.0, if for_order { ORDER_ACCENT } else { TEXT_SECONDARY }));
-        }
-        if !reaction.catalysts.is_empty() {
-            formula.spawn(row()).with_children(|catalysts| {
-                catalysts
-                    .spawn(icon_badge(
-                        "Catalyst",
-                        "Required for the reaction but not consumed by it.",
-                        34.0,
-                    ))
-                    .with_children(|badge| {
-                        badge.spawn(icon_image(
-                            icons,
-                            BookIcon::Catalyst,
-                            19.0,
-                            Color::srgb(0.82, 0.70, 0.38),
-                        ));
-                    });
-                catalysts.spawn(label("NOT CONSUMED", 12.0, Color::srgb(0.82, 0.70, 0.38)));
-                for &(reagent, amount) in &reaction.catalysts {
-                    reagent_token(catalysts, db, reagent, Some(amount.to_string()));
-                }
-            });
-        }
-    });
-}
-
-pub(super) fn process_dashboard(
-    parent: &mut ChildSpawnerCommands,
-    db: &ChemDb,
-    reaction: &chem_sim::Reaction,
-    icons: &BookIconAssets,
-) {
-    let presentation = RecipePresentation::new(reaction, None);
-    card(parent, "PROCESS & LIMITS", |process| {
-        process.spawn(wrap_row()).with_children(|facts| {
-            fact_chip(
-                facts,
-                icons,
-                reaction_process_icon(reaction),
-                reaction_process_label(reaction),
-                "Workstation",
-                preparation_line(db, reaction),
-                reaction_process_color(reaction),
-            );
-            fact_chip(
-                facts,
-                icons,
-                match reaction.process {
-                    chem_sim::ReactionProcess::Staged | chem_sim::ReactionProcess::Agitated { .. } => BookIcon::Agitate,
-                    chem_sim::ReactionProcess::Ambient => BookIcon::DirectMix,
-                },
-                match reaction.process {
-                    chem_sim::ReactionProcess::Staged => "feed / condition / finish",
-                    chem_sim::ReactionProcess::Agitated { .. } => "staged agitation",
-                    chem_sim::ReactionProcess::Ambient => "combine",
-                },
-                "Procedure",
-                preparation_line(db, reaction),
-                Color::srgb(0.66, 0.80, 0.93),
-            );
-            fact_chip(
-                facts,
-                icons,
-                BookIcon::Duration,
-                presentation.processing.clone(),
-                "Processing time",
-                "Instant methods resolve on contact; timed methods consume reaction units each second.",
-                Color::srgb(0.76, 0.68, 0.96),
-            );
-            fact_chip(
-                facts,
-                icons,
-                BookIcon::Temperature,
-                presentation.temperature.clone(),
-                "Temperature",
-                "Valid reaction temperature. Overheat limits are shown separately.",
-                Color::srgb(0.92, 0.52, 0.34),
-            );
-            if let Some(ph) = &presentation.ph {
-                fact_chip(
-                    facts,
-                    icons,
-                    BookIcon::Ph,
-                    ph.clone(),
-                    "pH window",
-                    "Range and optimum acidity for this method.",
-                    Color::srgb(0.64, 0.76, 0.96),
-                );
-            }
-            if let Some(minimum) = &presentation.minimum_purity {
-                fact_chip(
-                    facts,
-                    icons,
-                    BookIcon::Purity,
-                    minimum.clone(),
-                    "Minimum purity",
-                    "Consumed inputs must meet this purity before the reaction begins.",
-                    GOOD_TEXT,
-                );
-            }
-            if let (Some(threshold), Some(overheat)) =
-                (reaction.overheat_temp, presentation.overheat.as_ref())
-            {
-                fact_chip(
-                    facts,
-                    icons,
-                    BookIcon::Explosive,
-                    format!(">{threshold}"),
-                    "Overheat consequence",
-                    overheat.clone(),
-                    Color::srgb(0.94, 0.38, 0.28),
-                );
-            }
-        });
-
-        if matches!(reaction.process, chem_sim::ReactionProcess::Staged) {
-            process.spawn(label(preparation_line(db, reaction), 13.0, TEXT_SECONDARY));
-        }
-        if let chem_sim::ReactionProcess::Agitated { side_a, side_b } = &reaction.process {
-            process.spawn(label("PREPARE SEPARATELY", 12.0, TEXT_DIM));
-            let part = part_size(&reaction.reactants);
-            process.spawn(wrap_row()).with_children(|sides| {
-                sides.spawn(label("A", 13.0, BOOK_ACCENT));
-                for &(reagent, amount) in side_a {
-                    reagent_token(sides, db, reagent, Some(parts(amount, part)));
-                }
-                sides.spawn(label("/  B", 13.0, BOOK_ACCENT));
-                for &(reagent, amount) in side_b {
-                    reagent_token(sides, db, reagent, Some(parts(amount, part)));
-                }
-            });
-        }
-    });
-}
-
 pub(super) fn processing_value(reaction: &chem_sim::Reaction) -> String {
     match (&reaction.process, reaction.rate) {
         (chem_sim::ReactionProcess::Staged, _) => "Feed, condition, then finish".to_string(),
         (chem_sim::ReactionProcess::Agitated { .. }, Some(rate)) => {
-            format!("4–8s  /  {rate}/s")
+            format!("Agitation at {rate}/s")
         }
         (_, Some(rate)) => format!("{rate}/s"),
         (_, None) => "instant".to_string(),
@@ -1579,7 +1695,7 @@ pub(super) fn effects_dashboard(
 ) {
     let coverage = ProfileCoverage::new(product);
     card(parent, "EFFECTS & HANDLING", |effects| {
-        effects.spawn(wrap_row()).with_children(|facts| {
+        effects.spawn(manual_row()).with_children(|facts| {
             profile_fact(
                 facts,
                 icons,
@@ -1701,7 +1817,7 @@ pub(super) fn effects_dashboard(
             10.0,
             Color::srgb(0.60, 0.74, 0.92),
         ));
-        effects.spawn(wrap_row()).with_children(|routes| {
+        effects.spawn(manual_row()).with_children(|routes| {
             if !coverage.has_body_routes {
                 fact_chip(
                     routes,
@@ -1758,7 +1874,7 @@ pub(super) fn effects_dashboard(
 
         if coverage.world_effects > 0 {
             effects.spawn(label("WORLD BEHAVIOR", 13.0, Color::srgb(0.60, 0.74, 0.92)));
-            effects.spawn(wrap_row()).with_children(|world| {
+            effects.spawn(manual_row()).with_children(|world| {
                 for effect in &product.world_effects {
                     let (icon, title, color) = world_effect_icon(effect);
                     fact_chip(
@@ -1834,90 +1950,711 @@ pub(super) fn world_effect_icon(effect: &chem_sim::WorldEffect) -> (BookIcon, &'
     }
 }
 
-/// The formula screen for one recipe: a horizontal dependency tree reading
-/// left to right into the product, then the product's full write-up.
-///
-/// Only the product's direct inputs show at first; a made-not-dispensed input
-/// opens its own recipe and inputs when clicked. Drawing every step at once
-/// repeated a shared precursor (sulphuric acid) at full size on every branch
-/// and buried the chain. A locked step never opens: its ingredients stay the
-/// same spoiler the hint system withholds everywhere else.
-pub(super) fn spawn_recipe_tree(
-    columns: &mut ChildSpawnerCommands,
-    db: &ChemDb,
-    knowledge: &Knowledge,
-    progress: &RecipeProgress,
-    root: &chem_sim::Reaction,
-    open: &[u64],
-    focus: Option<ReactionId>,
-    icons: &BookIconAssets,
-    focused: Option<&BookOrder>,
-) {
-    columns
-        .spawn(Node {
-            flex_direction: FlexDirection::Column,
-            flex_grow: 1.0,
-            row_gap: px(8),
-            ..default()
-        })
-        .with_children(|screen| {
-            screen.spawn(row()).with_children(|row| {
-                row.spawn(button("‹ Back to list", PanelAction::CloseRecipe));
-                if knowledge.is_known(root.id) {
-                    row.spawn(focus_card::focus_button(root.id, focus));
+impl Manual<'_> {
+    fn back_button(&self, row: &mut ChildSpawnerCommands) {
+        let caption = match self.view.manual.origins.last() {
+            Some(ManualOrigin::Stock(class)) => format!(
+                "Back to {} stock",
+                crate::utility_ai::supply::stock_name(
+                    self.view.stock_department.unwrap_or(Department::Medical), *class,
+                )
+            ),
+            Some(ManualOrigin::Recipe(parent)) => {
+                format!("Back to {}", product_name(self.db, *parent))
+            }
+            Some(ManualOrigin::Notebook { .. }) => "Back to Bench Reference".into(),
+            _ => "Back to results".into(),
+        };
+        let back = manual_button(
+            row,
+            self.fonts,
+            caption,
+            PanelAction::CloseRecipe,
+            ButtonTone::Utility,
+            false,
+        );
+        row.commands().entity(back).insert(ManualFocus::Return);
+    }
+
+    fn recipe(&self, content: &mut ChildSpawnerCommands, recipe: &Reaction) {
+        content
+            .spawn((
+                Node {
+                    flex_basis: px(0),
+                    flex_grow: 1.0,
+                    padding: UiRect::all(px(if self.compact { 8.0 } else { 13.0 })),
+                    border_radius: BorderRadius::all(px(6)),
+                    overflow: Overflow::clip(),
+                    ..manual_column()
+                },
+                BackgroundColor(INSET_BG),
+            ))
+            .with_children(|page| {
+                if !self.compact && self.view.open_recipe.is_some() {
+                    page.spawn(manual_row())
+                        .with_children(|row| self.back_button(row));
                 }
-            });
-            screen
-                .spawn((
-                    Node {
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(6),
-                        max_height: vh(67),
-                        overflow: Overflow::scroll_y(),
-                        ..default()
-                    },
-                    ScrollPosition::default(),
-                    ScrollPane,
-                ))
+                page.spawn(
+                    self.scrolls
+                        .pane(ManualPane::Recipe(recipe.id), manual_scroller()),
+                )
                 .with_children(|pane| {
-                    if knowledge.is_known(root.id) {
-                        section_header(
-                            pane,
-                            icons,
-                            BookIcon::Dependency,
-                            "DEPENDENCY MAP",
-                            "Inputs flow left into the product on the right. Click a made ingredient to show its recipe.",
-                        );
-                        pane.spawn((
-                            Node {
-                                flex_direction: FlexDirection::Row,
-                                flex_shrink: 0.0,
-                                padding: UiRect::vertical(px(6)),
-                                overflow: Overflow::scroll_x(),
-                                ..default()
+                    let state = self.progress.state(self.knowledge, recipe);
+                    let product = recipe
+                        .product_ids()
+                        .next()
+                        .map(|id| self.db.reagents.get(id));
+                    let category = reaction_categories(self.db, recipe.id).first().copied();
+                    let accent = category_color(category);
+                    pane.spawn((
+                        Node {
+                            flex_shrink: 0.0,
+                            row_gap: px(4),
+                            padding: UiRect::axes(px(11), px(8)),
+                            border: UiRect {
+                                left: px(3),
+                                ..UiRect::all(px(1))
                             },
-                            ScrollPosition::default(),
-                            ScrollPane,
-                        ))
-                        .with_children(|tree| {
-                            let mut visited = HashSet::new();
-                            tree_branch(
-                                tree,
-                                db,
-                                knowledge,
-                                progress,
-                                open,
-                                TreeStep::Root(root),
-                                0,
-                                0,
-                                &mut visited,
-                                icons,
-                            );
-                        });
+                            border_radius: BorderRadius::all(px(6)),
+                            ..manual_column()
+                        },
+                        BackgroundColor(SECTION_BG),
+                        BorderColor {
+                            left: accent,
+                            ..BorderColor::all(accent.with_alpha(0.44))
+                        },
+                        manual_tint(accent, 0.28),
+                    ))
+                    .with_children(|identity| {
+                        identity
+                            .spawn(Node {
+                                justify_content: JustifyContent::SpaceBetween,
+                                ..manual_row()
+                            })
+                            .with_children(|heading| {
+                                heading.spawn(manual_row()).with_children(|name| {
+                                    name.spawn(manual_emblem(
+                                        self.icons,
+                                        BookIcon::category(category),
+                                        accent,
+                                        36.0,
+                                    ));
+                                    if let Some(product) = product {
+                                        let [r, g, b] = product.color;
+                                        name.spawn(swatch_chip(Color::srgb(r, g, b)));
+                                    }
+                                    name.spawn(reference::words(
+                                        self.fonts,
+                                        product_name(self.db, recipe.id),
+                                        30.0,
+                                        TEXT,
+                                        true,
+                                    ));
+                                });
+                                heading
+                                    .spawn((
+                                        Node {
+                                            padding: UiRect::axes(px(7), px(3)),
+                                            border_radius: BorderRadius::all(px(4)),
+                                            ..manual_row()
+                                        },
+                                        BackgroundColor(INSET_BG),
+                                    ))
+                                    .with_children(|record| {
+                                        record.spawn(icon_image(
+                                            self.icons,
+                                            manual_state_icon(state),
+                                            16.0,
+                                            state.color(),
+                                        ));
+                                        record.spawn(reference::words(
+                                            self.fonts,
+                                            state.label(),
+                                            15.0,
+                                            state.color(),
+                                            true,
+                                        ));
+                                    });
+                            });
+                        if let Some(use_case) = product
+                            .and_then(|definition| definition.treats.as_deref())
+                            .or_else(|| category.map(Category::label))
+                        {
+                            identity
+                                .spawn(reference::words(self.fonts, use_case, 17.0, TEXT, false));
+                        }
+                    });
+                    if self.knowledge.is_known(recipe.id) {
+                        self.recorded_recipe(pane, recipe, product);
+                    } else {
+                        self.study(pane, recipe, state);
                     }
-                    recipe_detail(pane, db, knowledge, progress, root, icons, focused);
                 });
+            });
+    }
+
+    fn recorded_recipe(
+        &self,
+        pane: &mut ChildSpawnerCommands,
+        recipe: &Reaction,
+        product: Option<&chem_sim::Reagent>,
+    ) {
+        let order = book::order_amount(self.db, recipe, self.focused);
+        let amount = self.view.manual.batch_amount(recipe.id, order);
+        let goal = self
+            .focused
+            .and_then(|order| order.recipe_goal(self.db, recipe))
+            .filter(|goal| goal.amount == amount);
+        if let Some(order) = self.focused.filter(|_| self.compact && order.is_some()) {
+            pane.spawn(reference::words(
+                self.fonts,
+                order.label.clone(),
+                16.0,
+                ORDER_ACCENT,
+                false,
+            ));
+        }
+        let same_guide = self.view.recipe_focus.root == Some(recipe.id)
+            && self
+                .view
+                .focus_batch(self.db)
+                .is_some_and(|(_, target)| target == amount)
+            && goal.is_none_or(|goal| self.view.notebook.goal == Some(goal));
+        let procedure = match recipe.process {
+            ReactionProcess::Ambient if recipe.catalysts.is_empty() => {
+                "Combine the inputs in one vessel."
+            }
+            ReactionProcess::Ambient => "Combine the inputs over the catalyst.",
+            ReactionProcess::Agitated { .. } => {
+                "Prepare Feed A and Feed B separately, then agitate."
+            }
+            ReactionProcess::Staged => "Run the stages in order.",
+        };
+        pane.spawn(Node {
+            justify_content: JustifyContent::SpaceBetween,
+            ..manual_row()
+        })
+        .with_children(|row| {
+            let accent = reaction_process_color(recipe);
+            row.spawn(Node { row_gap: px(2), ..manual_column() }).with_children(|method| {
+                method.spawn(manual_row()).with_children(|station| {
+                    station.spawn(icon_image(self.icons, reaction_process_icon(recipe), 21.0, accent));
+                    station.spawn(reference::words(self.fonts, book::recipe_station(recipe), 18.0, BOOK_ACCENT, true));
+                });
+                method.spawn(reference::words(self.fonts, procedure, 16.0, TEXT, false));
+            });
+            let guide = manual_button(
+                row,
+                self.fonts,
+                if same_guide {
+                    "Resume guide"
+                } else if goal.is_some() {
+                    "Guide this order"
+                } else {
+                    "Guide recipe"
+                },
+                if same_guide {
+                    PanelAction::OpenNotebookGuide
+                } else if let Some(goal) = goal {
+                    PanelAction::GuideOrder(goal)
+                } else {
+                    PanelAction::GuideRecipeBatch(recipe.id, amount)
+                },
+                ButtonTone::Primary,
+                false,
+            );
+            row.commands()
+                .entity(guide)
+                .insert(ManualFocus::Guide(recipe.id));
         });
+        let facts = RecipePresentation::new(recipe, None);
+        if let Some(overdose) = product.and_then(|definition| definition.overdose) {
+            self.warning(
+                pane,
+                BookIcon::Overdose,
+                format!("Dose warning · Overdose above {overdose} in one dose."),
+            );
+        }
+        if let Some(warning) = facts.overheat.as_deref() {
+            self.warning(
+                pane,
+                BookIcon::Heat,
+                format!("Overheat warning · {warning}"),
+            );
+        }
+        self.formula(pane, recipe, amount, order);
+        self.conditions(pane, recipe, product, facts);
+        self.prerequisites(pane, recipe);
+        if let Some(product) = product {
+            self.effects(pane, recipe.id, product);
+        }
+    }
+
+    fn formula(
+        &self,
+        pane: &mut ChildSpawnerCommands,
+        recipe: &Reaction,
+        amount: Units,
+        order: Option<Units>,
+    ) {
+        let batch = recipe
+            .product_ids()
+            .next()
+            .and_then(|id| Batch::for_product(recipe, id, amount));
+        let part = part_size(&recipe.reactants);
+        pane.spawn((
+            Node {
+                flex_shrink: 0.0,
+                row_gap: px(5),
+                padding: UiRect::axes(px(10), px(7)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(6)),
+                ..manual_column()
+            },
+            BackgroundColor(Color::srgb(0.055, 0.095, 0.13)),
+            BorderColor::all(BOOK_ACCENT.with_alpha(0.40)),
+            manual_tint(BOOK_ACCENT, 0.10),
+        ))
+        .with_children(|formula| {
+            formula
+                .spawn(Node {
+                    justify_content: JustifyContent::SpaceBetween,
+                    ..manual_row()
+                })
+                .with_children(|toolbar| {
+                    toolbar.spawn(manual_row()).with_children(|title| {
+                        title.spawn(icon_image(self.icons, BookIcon::Inputs, 20.0, BOOK_ACCENT));
+                        title.spawn(label("FORMULA", 15.0, BOOK_ACCENT));
+                    });
+                    toolbar.spawn(manual_row()).with_children(|batch_controls| {
+                        batch_controls.spawn(reference::words(
+                            self.fonts,
+                            "Example batch",
+                            16.0,
+                            TEXT_SECONDARY,
+                            false,
+                        ));
+                        if let Some(target) = order {
+                            manual_button(
+                                batch_controls,
+                                self.fonts,
+                                format!("Order · {target}"),
+                                PanelAction::SetManualBatch(recipe.id, None),
+                                ButtonTone::Utility,
+                                target == amount,
+                            );
+                        }
+                        for size in [
+                            Units::whole(10),
+                            Units::whole(20),
+                            ContainerKind::Bottle.capacity(),
+                        ] {
+                            if Some(size) != order {
+                                manual_button(
+                                    batch_controls,
+                                    self.fonts,
+                                    size.to_string(),
+                                    PanelAction::SetManualBatch(recipe.id, Some(size)),
+                                    ButtonTone::Utility,
+                                    size == amount,
+                                );
+                            }
+                        }
+                    });
+                });
+            for group in book::recipe_inputs(self.db, recipe) {
+                let accent = if group.catalyst {
+                    LABEL_INK
+                } else {
+                    BOOK_ACCENT
+                };
+                formula.spawn(reference::words(
+                    self.fonts,
+                    if group.catalyst {
+                        "Catalyst · not consumed".into()
+                    } else {
+                        group.title
+                    },
+                    16.0,
+                    accent,
+                    true,
+                ));
+                for (reagent, authored) in group.inputs {
+                    let definition = self.db.reagents.get(reagent);
+                    let [r, g, b] = definition.color;
+                    formula
+                        .spawn((
+                            Node {
+                                justify_content: JustifyContent::SpaceBetween,
+                                padding: UiRect::axes(px(7), px(3)),
+                                border_radius: BorderRadius::all(px(4)),
+                                ..manual_row()
+                            },
+                            BackgroundColor(Color::srgba(0.48, 0.68, 0.83, 0.065)),
+                        ))
+                        .with_children(|row| {
+                            row.spawn(manual_row()).with_children(|ingredient| {
+                                ingredient.spawn(swatch_chip(Color::srgb(r, g, b)));
+                                ingredient.spawn(reference::words(
+                                    self.fonts,
+                                    &definition.name,
+                                    17.0,
+                                    TEXT,
+                                    false,
+                                ));
+                                if !group.catalyst {
+                                    ingredient.spawn(reference::words(
+                                        self.fonts,
+                                        parts(authored, part),
+                                        16.0,
+                                        TEXT_SECONDARY,
+                                        false,
+                                    ));
+                                }
+                            });
+                            let measure = if group.catalyst {
+                                Some(authored)
+                            } else {
+                                batch.and_then(|batch| batch.input(authored))
+                            };
+                            if let Some(measure) = measure {
+                                row.spawn(reference::words(
+                                    self.fonts,
+                                    format!("Measure {measure}"),
+                                    16.0,
+                                    TEXT,
+                                    true,
+                                ));
+                            }
+                        });
+                }
+            }
+            formula.spawn(accent_rule(BOOK_ACCENT.with_alpha(0.44)));
+            for &(id, authored) in &recipe.products {
+                let quantity = batch
+                    .and_then(|batch| batch.input(authored))
+                    .map_or_else(|| yield_text(recipe, authored), |made| made.to_string());
+                formula.spawn(reference::words(
+                    self.fonts,
+                    format!("Makes {quantity} {}", self.db.reagents.get(id).name),
+                    16.0,
+                    TEXT,
+                    true,
+                ));
+            }
+        });
+    }
+
+    fn conditions(
+        &self,
+        pane: &mut ChildSpawnerCommands,
+        recipe: &Reaction,
+        product: Option<&chem_sim::Reagent>,
+        facts: RecipePresentation,
+    ) {
+        pane.spawn(manual_row()).with_children(|row| {
+            self.reading(
+                row,
+                BookIcon::Duration,
+                Color::srgb(0.76, 0.68, 0.96),
+                format!("Processing · {}", facts.processing),
+            );
+            if recipe.min_temp.is_some() || recipe.max_temp.is_some() {
+                self.reading(
+                    row,
+                    BookIcon::Temperature,
+                    HPLC_IMPURITY,
+                    format!("Temperature · {}", facts.temperature),
+                );
+            }
+            if let Some(ph) = facts.ph {
+                self.reading(row, BookIcon::Ph, BOOK_ACCENT, format!("pH · {ph}"));
+            }
+            if let Some(purity) = facts.minimum_purity {
+                self.reading(
+                    row,
+                    BookIcon::Purity,
+                    GOOD_TEXT,
+                    format!("Input purity · {purity}"),
+                );
+            }
+        });
+        if matches!(recipe.process, ReactionProcess::Staged) {
+            for stage in preparation_line(self.db, recipe).lines() {
+                pane.spawn(reference::words(self.fonts, stage, 16.0, TEXT, false));
+            }
+        }
+        if let Some(product) = product {
+            for behavior in self.db.reactions.iter().filter(|r| {
+                r.residue && !r.material_only && r.reactants.iter().any(|(id, _)| *id == product.id)
+            }) {
+                let hazard = behavior
+                    .hints
+                    .first()
+                    .map_or("Leaves residue.", String::as_str);
+                self.warning(pane, BookIcon::Harm, format!("Reaction hazard · {hazard}"));
+            }
+        }
+    }
+
+    fn reading(
+        &self,
+        pane: &mut ChildSpawnerCommands,
+        icon: BookIcon,
+        accent: Color,
+        text: String,
+    ) {
+        pane.spawn((
+            Node {
+                padding: UiRect::axes(px(8), px(5)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+                ..manual_row()
+            },
+            BackgroundColor(accent.with_alpha(0.07)),
+            BorderColor::all(accent.with_alpha(0.32)),
+        ))
+        .with_children(|reading| {
+            reading.spawn(icon_image(self.icons, icon, 16.0, accent));
+            reading.spawn(reference::words(self.fonts, text, 16.0, TEXT, false));
+        });
+    }
+
+    fn warning(&self, pane: &mut ChildSpawnerCommands, icon: BookIcon, text: String) {
+        pane.spawn((
+            Node {
+                padding: UiRect::axes(px(8), px(6)),
+                border: UiRect {
+                    left: px(3),
+                    ..UiRect::all(px(1))
+                },
+                border_radius: BorderRadius::all(px(5)),
+                ..manual_row()
+            },
+            BackgroundColor(HPLC_IMPURITY.with_alpha(0.09)),
+            BorderColor {
+                left: HPLC_IMPURITY,
+                ..BorderColor::all(HPLC_IMPURITY.with_alpha(0.32))
+            },
+        ))
+        .with_children(|warning| {
+            warning.spawn(icon_image(self.icons, icon, 19.0, HPLC_IMPURITY));
+            warning.spawn(reference::words(self.fonts, text, 16.0, TEXT, true));
+        });
+    }
+
+    fn prerequisites(&self, pane: &mut ChildSpawnerCommands, recipe: &Reaction) {
+        let mut shown = HashSet::new();
+        for &(input, _) in recipe.reactants.iter().chain(&recipe.catalysts) {
+            let Some(producer) = self.db.reactions.producer_of(input) else {
+                continue;
+            };
+            if producer.id == recipe.id || !shown.insert(producer.id) {
+                continue;
+            }
+            if shown.len() == 1 {
+                pane.spawn(reference::words(
+                    self.fonts,
+                    "Prerequisite recipes",
+                    17.0,
+                    TEXT,
+                    true,
+                ));
+            }
+            let verb = if self.knowledge.is_known(producer.id) {
+                "View"
+            } else {
+                "Study"
+            };
+            let link = manual_button(
+                pane,
+                self.fonts,
+                format!("{verb} {}", self.db.reagents.get(input).name),
+                PanelAction::OpenManualPrerequisite(recipe.id, producer.id),
+                ButtonTone::Utility,
+                false,
+            );
+            pane.commands()
+                .entity(link)
+                .insert(ManualFocus::Prerequisite(producer.id));
+        }
+        let open = self.view.open_recipe == Some(recipe.id) && self.view.manual.map_open;
+        let map = manual_button(
+            pane,
+            self.fonts,
+            if open {
+                "Hide dependency map"
+            } else {
+                "Show dependency map"
+            },
+            PanelAction::ToggleManualDetails(recipe.id, ManualDetails::Map),
+            ButtonTone::Utility,
+            false,
+        );
+        manual_control_icon(pane, map, self.icons, BookIcon::Dependency, BOOK_ACCENT);
+        pane.commands().entity(map).insert(Node {
+            justify_content: JustifyContent::Start,
+            ..manual_button_node()
+        });
+        if open {
+            pane.spawn(reference::words(
+                self.fonts,
+                "Inputs feed into the product on the right.",
+                16.0,
+                TEXT_SECONDARY,
+                false,
+            ));
+            pane.spawn(self.scrolls.pane(
+                ManualPane::Map(recipe.id),
+                Node {
+                    flex_shrink: 0.0,
+                    padding: UiRect::vertical(px(6)),
+                    overflow: Overflow::scroll_x(),
+                    ..default()
+                },
+            ))
+            .with_children(|tree| {
+                tree_branch(
+                    tree,
+                    self.db,
+                    self.knowledge,
+                    &self.progress,
+                    &self.view.tree_open,
+                    TreeStep::Root(recipe),
+                    0,
+                    0,
+                    &mut HashSet::new(),
+                    self.icons,
+                );
+            });
+        }
+    }
+
+    fn effects(
+        &self,
+        pane: &mut ChildSpawnerCommands,
+        recipe: ReactionId,
+        product: &chem_sim::Reagent,
+    ) {
+        let open = self.view.open_recipe == Some(recipe) && self.view.manual.effects_open;
+        let details = manual_button(
+            pane,
+            self.fonts,
+            if open {
+                "Hide effects and properties"
+            } else {
+                "Show effects and properties"
+            },
+            PanelAction::ToggleManualDetails(recipe, ManualDetails::Effects),
+            ButtonTone::Utility,
+            false,
+        );
+        manual_control_icon(pane, details, self.icons, BookIcon::Status, BOOK_ACCENT);
+        pane.commands().entity(details).insert(Node {
+            justify_content: JustifyContent::Start,
+            ..manual_button_node()
+        });
+        if !open {
+            return;
+        }
+        let properties = product.material.description();
+        if !properties.is_empty() {
+            pane.spawn(reference::words(
+                self.fonts,
+                properties,
+                16.0,
+                TEXT_SECONDARY,
+                false,
+            ));
+        }
+        if crate::knowledge::mastery::candidate(self.db, product.id) {
+            let mastery = &self.knowledge.mastery;
+            pane.spawn(reference::words(
+                self.fonts,
+                if mastery.is_mastered(&product.key) {
+                    "Ingredient mastered".into()
+                } else {
+                    format!(
+                        "Ingredient mastery · {}/3 downstream batches",
+                        mastery.progress(&product.key)
+                    )
+                },
+                16.0,
+                GOOD_TEXT,
+                false,
+            ));
+        }
+        for (department, use_case) in stocked_by(product) {
+            pane.spawn(reference::words(
+                self.fonts,
+                format!("{} stock · {use_case}", department.label()),
+                16.0,
+                TEXT_SECONDARY,
+                false,
+            ));
+        }
+        effects_dashboard(pane, product, self.icons);
+    }
+
+    fn study(&self, pane: &mut ChildSpawnerCommands, recipe: &Reaction, state: RecipeState) {
+        pane.spawn(reference::words(
+            self.fonts,
+            state.explanation(),
+            17.0,
+            TEXT,
+            false,
+        ));
+        pane.spawn(reference::words(
+            self.fonts,
+            recipe_complexity_line(recipe),
+            16.0,
+            BOOK_ACCENT,
+            false,
+        ));
+        let hints = self.knowledge.visible_hints(self.db, recipe.id);
+        if !hints.is_empty() {
+            pane.spawn(reference::words(
+                self.fonts,
+                "Research hints",
+                18.0,
+                TEXT,
+                true,
+            ));
+            for hint in hints {
+                pane.spawn(reference::words(self.fonts, hint, 16.0, TEXT, false));
+            }
+        }
+        let points = self.knowledge.research_points;
+        pane.spawn(reference::words(
+            self.fonts,
+            format!("{points} research available"),
+            16.0,
+            TEXT_SECONDARY,
+            false,
+        ));
+        if self.knowledge.hint_available(self.db, recipe.id) {
+            if points >= HINT_COST {
+                pane.spawn(manual_row()).with_children(|row| {
+                    manual_button(
+                        row,
+                        self.fonts,
+                        format!("Reveal hint · {HINT_COST} research"),
+                        PanelAction::BuyHint(recipe.id),
+                        ButtonTone::Primary,
+                        false,
+                    );
+                });
+            } else {
+                pane.spawn(reference::words(
+                    self.fonts,
+                    format!("{HINT_COST} research required to reveal a hint."),
+                    16.0,
+                    TEXT_SECONDARY,
+                    false,
+                ));
+            }
+        }
+    }
 }
 
 /// What a [`tree_branch`] is drawing.
@@ -2186,7 +2923,7 @@ pub(super) fn tree_card(
         }
         if knowledge.is_known(reaction.id) {
             card.spawn(label(recipe_line(db, reaction), 12.0, TEXT));
-            card.spawn(wrap_row()).with_children(|facts| {
+            card.spawn(manual_row()).with_children(|facts| {
                 fact_chip(
                     facts,
                     icons,
@@ -2202,122 +2939,6 @@ pub(super) fn tree_card(
         }
         if depth > 0 {
             card.spawn(label("- hide recipe", 12.0, BOOK_ACCENT));
-        }
-    });
-}
-
-/// The product's full write-up under the tree: properties, formula, process,
-/// overdose and effects while known; state, hints and the study button while
-/// not.
-pub(super) fn recipe_detail(
-    pane: &mut ChildSpawnerCommands,
-    db: &ChemDb,
-    knowledge: &Knowledge,
-    progress: &RecipeProgress,
-    reaction: &chem_sim::Reaction,
-    icons: &BookIconAssets,
-    focused: Option<&BookOrder>,
-) {
-    let known = knowledge.is_known(reaction.id);
-    let state = progress.state(knowledge, reaction);
-    let title = product_name(db, reaction.id);
-    let product = reaction
-        .products
-        .first()
-        .map(|(id, _)| db.reagents.get(*id));
-
-    let mut node = section();
-    node.border = UiRect::left(px(2.0));
-
-    pane.spawn((
-        node,
-        BackgroundColor(SECTION_BG),
-        BorderColor::from(TEXT_DIM),
-    ))
-    .with_children(|entry| {
-        entry.spawn(row()).with_children(|heading| {
-            status_seal(heading, icons, state);
-            if let Some(product) = product {
-                let [r, g, b] = product.color;
-                heading.spawn(swatch_chip(Color::srgb(r, g, b)));
-            }
-            heading.spawn(label(title.clone(), 22.0, TEXT));
-        });
-
-        if let Some(product) = product {
-            let properties = product.material.description();
-            if !properties.is_empty() { entry.spawn(label(properties, 13.0, TEXT_DIM)); }
-            for behavior in db.reactions.iter().filter(|r| r.residue && !r.material_only && r.reactants.iter().any(|(id,_)| *id == product.id)) {
-                entry.spawn(label(format!("Reaction hazard: {}", behavior.hints.first().map_or("Leaves residue.", String::as_str)), 12.0, HPLC_IMPURITY));
-            }
-        }
-        if let Some(treats) = product.and_then(|p| p.treats.as_ref()) {
-            entry.spawn(label(treats.clone(), 15.0, TEXT_DIM));
-        }
-
-        if known {
-            formula_strip(entry, db, reaction, icons, batch_line(db, reaction, focused));
-            process_dashboard(entry, db, reaction, icons);
-            if let Some((product,_)) = reaction.products.first() {
-                if crate::knowledge::mastery::candidate(db,*product) {
-                    let key=&db.reagents.get(*product).key;
-                    entry.spawn(label(if knowledge.mastery.is_mastered(key) {"Mastered".to_string()}else{format!("Ingredient mastery: {}/3 successful downstream batches",knowledge.mastery.progress(key))},13.0,GOOD_TEXT));
-                }
-            }
-            if let Some(overdose) = product.and_then(|p| p.overdose) {
-                entry.spawn(wrap_row()).with_children(|warning| {
-                    fact_chip(
-                        warning,
-                        icons,
-                        BookIcon::Overdose,
-                        format!(">{overdose} / dose"),
-                        "Overdose threshold",
-                        "A single administered dose above this quantity activates overdose effects.",
-                        Color::srgb(0.90, 0.62, 0.45),
-                    );
-                });
-            }
-            if let Some(product) = product {
-                effects_dashboard(entry, product, icons);
-            }
-            return;
-        }
-
-        entry.spawn(label(
-            state.explanation(),
-            14.0,
-            TEXT_DIM,
-        ));
-        entry.spawn(label(
-            recipe_complexity_line(reaction),
-            14.0,
-            reaction_process_color(reaction),
-        ));
-        for hint in knowledge.visible_hints(db, reaction.id) {
-            entry.spawn(label(
-                format!("· {hint}"),
-                13.0,
-                Color::srgb(0.70, 0.78, 0.62),
-            ));
-        }
-        // Only offer the purchase when it can actually go through; a button
-        // that silently does nothing is worse than none.
-        if knowledge.hint_available(db, reaction.id) {
-            let affordable = knowledge.research_points >= HINT_COST;
-            entry.spawn(row()).with_children(|row| {
-                if affordable {
-                    row.spawn(button(
-                        format!("Reveal hint · {HINT_COST} research"),
-                        PanelAction::BuyHint(reaction.id),
-                    ));
-                } else {
-                    row.spawn(label(
-                        format!("{HINT_COST} research required to reveal a hint."),
-                        12.0,
-                        TEXT_DIM,
-                    ));
-                }
-            });
         }
     });
 }
@@ -2393,41 +3014,6 @@ fn in_parts(db: &ChemDb, side: &[(ReagentId, Units)], part: Units) -> String {
         .map(|(id, amount)| format!("{} {}", parts(*amount, part), db.reagents.get(*id).name))
         .collect::<Vec<_>>()
         .join(" + ")
-}
-
-/// What to pour for one package of the product: the focused order's amount
-/// when it would take this product, otherwise a bottle. Whole units, rounded
-/// up together so the proportions hold. True when it is for the order.
-pub(super) fn batch_line(
-    db: &ChemDb,
-    reaction: &chem_sim::Reaction,
-    order: Option<&BookOrder>,
-) -> Option<(String, bool)> {
-    let &(product, _) = reaction.products.first()?;
-    let order = order.filter(|order| order.wanted.accepts(db, product));
-    let target = order.map_or(ContainerKind::Bottle.capacity(), |order| order.amount);
-    let batch = crate::recipe_focus::Batch::for_product(reaction, product, target)?;
-    let pour = |side: &[(ReagentId, Units)]| -> Option<String> {
-        Some(side.iter()
-            .map(|(id, amount)| {
-                let amount = batch.input(*amount)?;
-                Some(format!("{amount} {}", db.reagents.get(*id).name))
-            })
-            .collect::<Option<Vec<_>>>()?
-            .join(" · "))
-    };
-    let inputs = match &reaction.process {
-        chem_sim::ReactionProcess::Agitated { side_a, side_b } => {
-            format!("{}  |  {}", pour(side_a)?, pour(side_b)?)
-        }
-        _ => pour(&reaction.reactants)?,
-    };
-    let makes = batch.output;
-    let heading = match order {
-        Some(_) => format!("For this order ({target})"),
-        None => format!("For a bottle ({target})"),
-    };
-    Some((format!("{heading}: {inputs}  →  {makes}"), order.is_some()))
 }
 
 /// Workstation and provenance instructions for a known recipe, with its

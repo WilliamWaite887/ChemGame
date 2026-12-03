@@ -717,6 +717,7 @@ fn advise(
     let wanted = orders::wanted_for(order, OrderKind::Normal, db);
     let book_order = BookOrder {
         entity: request.key.entity,
+        sequence: request.key.sequence,
         label: String::new(),
         wanted,
         amount: order.amount,
@@ -1373,7 +1374,7 @@ fn recipe_instruction(
                 "Make {amount}{name} first, then return to {product}. Use the recipe steps below."
             )),
             Source::Unknown(_) => fix(format!(
-                "Study how to make {name} in the Full Book before continuing."
+                "Study how to make {name} in the Field Manual before continuing."
             )),
             Source::Elsewhere => fix(format!("Find a source of {amount}{name} to continue.")),
         };

@@ -420,6 +420,11 @@ pub(crate) fn panel_input(
             *mode = mode.toggled_social();
         } else if book && !matches!(*mode, InteractionMode::Labelling(_)) {
             crate::ui::dismiss_social_popup(social_view.as_deref_mut());
+            if matches!(*mode, InteractionMode::ReadingBook(_)) {
+                if let Some(reference) = overlays.reference.as_deref_mut() {
+                    reference.close_manual_view();
+                }
+            }
             *mode = mode.toggled_book();
             if let Some(reference) = overlays.reference.as_deref_mut() {
                 reference.open_guide_in_book(*mode);
@@ -429,6 +434,14 @@ pub(crate) fn panel_input(
         if mode.is_roaming() {
             // fall through to the roaming cursor handling below
         } else if escape {
+            if overlays
+                .reference
+                .as_deref_mut()
+                .is_some_and(|view| view.back_in_manual(&mut mode))
+            {
+                panel_open = !mode.is_roaming();
+                continue;
+            }
             // Escape steps back one screen rather than straight to the floor:
             // out of the book onto the panel it was opened over, and only then
             // out of the machine. Closing both at once would silently drop a

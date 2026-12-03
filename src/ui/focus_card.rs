@@ -1,4 +1,4 @@
-//! Guide controls shared with the Full Book and live recipe readouts.
+//! Live recipe readouts for the guide.
 use super::*;
 use crate::recipe_focus::{Evaluation, FocusEvaluation, Status};
 
@@ -7,23 +7,6 @@ pub(crate) struct FocusAmount(ReagentId);
 
 #[derive(Component)]
 pub(crate) struct FocusYield;
-
-pub(super) fn focus_button(reaction: ReactionId, focus: Option<ReactionId>) -> impl Bundle {
-    let focused = focus == Some(reaction);
-    styled_button(
-        if focused {
-            "Open guide"
-        } else {
-            "Guide recipe"
-        },
-        if focused {
-            PanelAction::OpenNotebookGuide
-        } else {
-            PanelAction::FocusRecipe(reaction)
-        },
-        ButtonTone::Utility,
-    )
-}
 
 pub(super) fn amount(line: &mut ChildSpawnerCommands, reagent: ReagentId) {
     line.spawn((FocusAmount(reagent), label("", 13.0, TEXT_SECONDARY)));

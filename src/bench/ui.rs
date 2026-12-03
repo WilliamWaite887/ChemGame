@@ -334,7 +334,7 @@ fn draw(
                         ));
                     }
                     header.spawn((
-                        styled_button("Full book", Action::Book, ButtonTone::Utility),
+                        styled_button("Field Manual", Action::Book, ButtonTone::Utility),
                         BookButton,
                     ));
 
@@ -1399,7 +1399,7 @@ fn readouts(
     for children in &book_buttons {
         for child in children {
             if let Ok(mut text) = captions.get_mut(*child) {
-                set_text(&mut text, format!("Full book  ·  {book_key}"));
+                set_text(&mut text, format!("Field Manual  ·  {book_key}"));
             }
         }
     }
@@ -1799,9 +1799,10 @@ mod tests {
                 "missing measured content {expected}: {text:?}"
             );
         }
-        assert!(text
-            .iter()
-            .any(|t| t.contains("Full book") && t.contains('J')));
+        assert!(
+            text.iter()
+                .any(|t| t.contains("Field Manual") && t.contains('J'))
+        );
         assert!(text.iter().any(|t| t == "Eject"));
         assert!(!text.iter().any(|t| t == "Agitate" || t == "Agitating"));
         assert!(text.iter().any(|t| t == "Acidic -1 pH"));

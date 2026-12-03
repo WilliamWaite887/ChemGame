@@ -1236,19 +1236,148 @@ fn a_recipe_reads_in_parts_and_scales_to_the_order() {
     assert_eq!(super::recipe_book::yield_text(kelotane, kelotane.products[0].1), "as much as goes in");
     let order = BookOrder {
         entity: Entity::PLACEHOLDER,
+        sequence: 1,
         label: String::new(),
         wanted: crate::orders::Wanted::Exact(db.reagent("kelotane")),
         amount: Units::whole(15),
         success_base: 0,
     };
-    let (line, for_order) = super::recipe_book::batch_line(&db, kelotane, Some(&order)).unwrap();
-    assert!(for_order);
-    assert_eq!(line, "For this order (15u): 8u Silicon · 8u Carbon  →  16u");
+    let requested = book::order_amount(&db, kelotane, Some(&order));
+    assert_eq!(requested, Some(Units::whole(15)));
+    let batch = crate::recipe_focus::Batch::for_product(
+        kelotane,
+        kelotane.products[0].0,
+        requested.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(batch.output, Units::whole(16));
+    assert_eq!(batch.input(kelotane.reactants[0].1), Some(Units::whole(8)));
     // Not this order's product: a bottle instead.
     let order = BookOrder { wanted: crate::orders::Wanted::Exact(db.reagent("dylovene")), ..order };
-    let (line, for_order) = super::recipe_book::batch_line(&db, kelotane, Some(&order)).unwrap();
-    assert!(!for_order);
-    assert!(line.starts_with("For a bottle (30u): 15u Silicon"), "{line}");
+    let requested = book::order_amount(&db, kelotane, Some(&order));
+    assert!(requested.is_none());
+    assert_eq!(
+        ManualState::default().batch_amount(kelotane.id, requested),
+        ContainerKind::Bottle.capacity()
+    );
+}
+
+#[test]
+fn manual_search_matches_public_purpose_and_preserves_research_clues() {
+    let (db, knowledge) = book_fixture();
+    let kelotane = db.reactions.find("kelotane").unwrap();
+    let bicaridine = db.reactions.find("bicaridine").unwrap();
+    let ammonia = db.reactions.find("ammonia").unwrap();
+    assert!(book::matches_query(&db, kelotane, "BURNS kelo"));
+    assert_eq!(book::query_rank(&db, kelotane, "burns"), 1);
+    assert!(book::matches_query(&db, ammonia, "fertiliser"));
+    assert!(book::matches_query(&db, bicaridine, "physical"));
+    assert!(!knowledge.is_known(bicaridine.id));
+    assert!(!book::matches_query(&db, bicaridine, "inaprovaline carbon"));
+
+    let mut app = App::new();
+    design_preview::resources(&mut app);
+    design_preview::prepare(&mut app, "recipe-copy-hint-free");
+    app.update();
+    let world = app.world_mut();
+    assert!(!world.query::<&PanelAction>().iter(world).any(|action| {
+        matches!(action, PanelAction::GuideRecipeBatch(id, _) if *id == bicaridine.id)
+    }));
+    assert!(
+        !world
+            .query::<&TooltipSource>()
+            .iter(world)
+            .any(|tooltip| { tooltip.body.contains("1 part Inaprovaline") })
+    );
+}
+
+#[test]
+fn compact_manual_back_restores_the_scrolled_result_and_focus() {
+    use bevy::input_focus::InputFocus;
+
+    let mut app = App::new();
+    design_preview::resources(&mut app);
+    app.init_resource::<InputFocus>()
+        .insert_resource(UiScale(1.5));
+    design_preview::prepare(&mut app, "recipe-copy-main");
+    let world = app.world_mut();
+    let kelotane = world
+        .resource::<ChemDb>()
+        .reactions
+        .find("kelotane")
+        .unwrap()
+        .id;
+    {
+        let mut view = world.resource_mut::<BookView>();
+        view.manual.search = "burns".into();
+        view.filter = BookFilter::Recorded;
+    }
+    app.update();
+    let world = app.world_mut();
+    let index = world
+        .query::<(Entity, &ManualPane)>()
+        .iter(world)
+        .find_map(|(entity, pane)| matches!(pane, ManualPane::Index(..)).then_some(entity))
+        .unwrap();
+    world.get_mut::<ScrollPosition>(index).unwrap().y = 37.0;
+    world
+        .resource_mut::<BookView>()
+        .open_manual_recipe(kelotane, None);
+    app.update();
+    let world = app.world_mut();
+    assert!(
+        !world
+            .query::<&ManualPane>()
+            .iter(world)
+            .any(|pane| matches!(pane, ManualPane::Index(..)))
+    );
+    let mut mode = InteractionMode::ReadingBook(None);
+    assert!(world.resource_mut::<BookView>().back_in_manual(&mut mode));
+    app.update();
+    let world = app.world_mut();
+    let index = world
+        .query::<(&ManualPane, &ScrollPosition)>()
+        .iter(world)
+        .find_map(|(pane, position)| matches!(pane, ManualPane::Index(..)).then_some(position))
+        .unwrap();
+    assert_eq!(index.y, 37.0);
+    assert_eq!(world.resource::<BookView>().manual.search, "burns");
+    let focused = world.resource::<InputFocus>().get().unwrap();
+    assert_eq!(
+        world.get::<ManualFocus>(focused),
+        Some(&ManualFocus::Index(kelotane))
+    );
+}
+
+#[test]
+fn manual_links_return_to_the_same_stock_category_and_bench_drawer() {
+    let (db, _) = book_fixture();
+    let recipe = db.reactions.find("kelotane").unwrap().id;
+    let class = crate::orders::Remedy::Stock(crate::orders::Need::Burns);
+    let mut view = BookView::default();
+    view.show_department_stock(Some(Department::Medical), Some(class));
+    view.open_manual_recipe(recipe, Some(ManualOrigin::Stock(class)));
+    let mut mode = InteractionMode::ReadingBook(None);
+    assert!(view.back_in_manual(&mut mode));
+    assert_eq!(
+        (view.tab, view.stock_department, view.stock_class),
+        (BookTab::Stock, Some(Department::Medical), Some(class))
+    );
+    assert_eq!(view.manual_focus, Some(ManualFocus::Stock(recipe, class)));
+
+    let machine = World::new().spawn_empty().id();
+    mode = InteractionMode::UsingMachine(machine);
+    view.notebook.drawer = Some(mode);
+    view.notebook.tab = reference::Tab::Orders;
+    let method = reference::guide::Method::UseBatch(db.reagent("kelotane"));
+    view.open_manual_from_notebook(recipe, Some(method), &mut mode);
+    assert_eq!(mode, InteractionMode::ReadingBook(Some(machine)));
+    assert_eq!(view.open_recipe, Some(recipe));
+    assert!(view.back_in_manual(&mut mode));
+    assert_eq!(mode, InteractionMode::UsingMachine(machine));
+    assert_eq!(view.notebook.drawer, Some(mode));
+    assert_eq!(view.notebook.tab, reference::Tab::Orders);
+    assert_eq!(view.manual_focus, Some(ManualFocus::Notebook(recipe, Some(method))));
 }
 
 /// A recipe card is tagged with the departments whose box takes its
@@ -1292,7 +1421,10 @@ fn botany_stock_separates_unlinked_chemicals_and_preserves_recipe_links() {
         assert!(world.get::<PanelAction>(option).is_none());
         assert_eq!(world.get::<Node>(option).unwrap().padding, UiRect::axes(px(11), px(7)));
     }
-    assert!(matches!(world.get::<PanelAction>(recipe), Some(PanelAction::NotebookStudy(_))));
+    assert!(matches!(
+        world.get::<PanelAction>(recipe),
+        Some(PanelAction::OpenStockRecipe(..))
+    ));
     let group = world.get::<ChildOf>(first_unlinked).unwrap().parent();
     let layout = world.get::<Node>(group).unwrap();
     assert_eq!(layout.flex_wrap, FlexWrap::Wrap);
@@ -1476,6 +1608,7 @@ fn the_glow_is_the_tier_a_clean_batch_would_earn() {
     use crate::orders::{Need, Remedy, Wanted};
     let order = |success_base| BookOrder {
         entity: Entity::PLACEHOLDER,
+        sequence: 1,
         label: String::new(),
         wanted: Wanted::Remedy(Remedy::Treat(Need::Poisoning)),
         amount: Units::whole(10),

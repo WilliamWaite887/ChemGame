@@ -340,6 +340,7 @@ impl Plugin for UiPlugin {
                     sync_panel,
                     restore_panel_scroll,
                     crew_directory::restore_state,
+                    recipe_book::restore_focus,
                     tick_hold_buttons,
                 )
                     .chain(),
@@ -397,6 +398,7 @@ impl Plugin for UiPlugin {
         .add_systems(Last, normalize_changed_ui_text)
         .add_systems(Startup, reference::load_fonts)
         .init_resource::<BookView>()
+        .init_resource::<recipe_book::ManualScrolls>()
         .init_resource::<BookIconAssets>()
         .init_resource::<reference::Fonts>()
         .init_resource::<reference::Scrolls>()
@@ -530,15 +532,15 @@ pub(crate) enum PanelAction {
     UpgradeDispenser,
     ShowCategory(BookSection),
     /// Focus an accepted order in the manual, or unfocus it if it already is.
-    FocusOrder(Entity),
     /// Work toward a recorded recipe - see [`crate::recipe_focus`].
-    FocusRecipe(ReactionId),
+    GuideRecipeBatch(ReactionId, Units),
     ClearRecipeFocus,
     /// Stay on one step of the focused chain instead of following missing
     /// prerequisites.
     PinFocusStep(ReactionId),
     ResumeFocusStep,
     OpenNotebook,
+    OpenManualOrders,
     OpenNotebookGuide,
     StartMentor,
     DismissMentor,
@@ -548,12 +550,17 @@ pub(crate) enum PanelAction {
     NotebookOrders,
     NotebookOrder(reference::guide::OrderKey),
     NotebookAlternatives,
-    NotebookStudy(ReactionId),
+    ViewManualRecipe(ReactionId, Option<reference::guide::Method>),
     GuideOrder(reference::guide::OrderGoal),
     ContinueNotebookRecipe,
     ToggleNotebookReminder,
     SearchNotebook,
     ClearNotebookSearch,
+    SearchManual,
+    ClearManualSearch,
+    ShowManualPicker(ManualPicker),
+    SetManualBatch(ReactionId, Option<Units>),
+    ToggleManualDetails(ReactionId, ManualDetails),
     ShowBookTab(BookTab),
     /// Click a carry slot: picks it up if nothing is picked up, otherwise
     /// moves what is picked up into it. Clicking the picked-up slot again puts
@@ -566,6 +573,9 @@ pub(crate) enum PanelAction {
     ShowBookFilter(BookFilter),
     SetBookPage(usize),
     OpenRecipe(ReactionId),
+    OpenManualExperiment(ReactionId),
+    OpenManualPrerequisite(ReactionId, ReactionId),
+    OpenStockRecipe(ReactionId, crate::orders::Remedy),
     CloseRecipe,
     /// Open or close a made ingredient's recipe in the tree screen, by its
     /// place in the tree - see [`BookView::tree_open`].
@@ -665,24 +675,6 @@ impl BookTab {
             Self::Backpack => "Backpack",
         }
     }
-
-    fn icon(self) -> BookIcon {
-        match self {
-            Self::Recipes => BookIcon::Book,
-            Self::Stock => BookIcon::Orders,
-            Self::Backpack => BookIcon::Inputs,
-        }
-    }
-
-    fn explanation(self) -> &'static str {
-        match self {
-            Self::Recipes => "Browse recipes and research clues.",
-            Self::Stock => "See what the departments need and which chemicals they take.",
-            Self::Backpack => {
-                "What you are carrying. Move things between your hands and your pack."
-            }
-        }
-    }
 }
 
 /// Which heading the reference book is open at. `None` is the "All" tab.
@@ -711,21 +703,11 @@ impl BookFilter {
 
     fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
+            Self::All => "All statuses",
             Self::Recorded => "Recorded",
-            Self::Ready => "Ready",
-            Self::Frontier => "Frontier",
+            Self::Ready => "Ready to study",
+            Self::Frontier => "Needs a prerequisite",
             Self::Locked => "Locked",
-        }
-    }
-
-    fn icon(self) -> BookIcon {
-        match self {
-            Self::All => BookIcon::All,
-            Self::Recorded => BookIcon::Recorded,
-            Self::Ready => BookIcon::Ready,
-            Self::Frontier => BookIcon::Frontier,
-            Self::Locked => BookIcon::Locked,
         }
     }
 
@@ -754,10 +736,10 @@ enum RecipeState {
 impl RecipeState {
     fn label(self) -> &'static str {
         match self {
-            Self::Recorded => "RECORDED",
-            Self::Ready => "READY TO STUDY",
-            Self::Frontier => "ON THE FRONTIER",
-            Self::Locked => "LOCKED",
+            Self::Recorded => "Recorded",
+            Self::Ready => "Ready to study",
+            Self::Frontier => "Needs a prerequisite",
+            Self::Locked => "Locked",
         }
     }
 
@@ -767,15 +749,6 @@ impl RecipeState {
             Self::Ready => Color::srgb(0.42, 0.76, 0.94),
             Self::Frontier => Color::srgb(0.90, 0.72, 0.34),
             Self::Locked => TEXT_DIM,
-        }
-    }
-
-    fn icon(self) -> BookIcon {
-        match self {
-            Self::Recorded => BookIcon::Recorded,
-            Self::Ready => BookIcon::Ready,
-            Self::Frontier => BookIcon::Frontier,
-            Self::Locked => BookIcon::Locked,
         }
     }
 
@@ -815,16 +788,12 @@ impl BookSection {
             .chain([Self::Acids, Self::Bases])
     }
 
-    fn category(self) -> Option<Category> {
-        match self {
-            Self::Heading(category) => Some(category),
-            Self::All | Self::Acids | Self::Bases => None,
-        }
-    }
-
     fn name(self) -> &'static str {
         match self {
             Self::All => "All recipes",
+            Self::Heading(Category::Trauma) => "Physical injuries",
+            Self::Heading(Category::Antitoxins) => "Poisoning treatments",
+            Self::Heading(Category::Airloss) => "Breathing and stabilization",
             Self::Heading(category) => category.label(),
             Self::Acids => "Acids",
             Self::Bases => "Bases",
@@ -856,30 +825,12 @@ impl BookSection {
             Self::Bases => ph() >= chem_sim::BASE_PH,
         }
     }
-
-    fn color(self) -> Color {
-        match self {
-            Self::Acids => Color::srgb(1.00, 0.36, 0.20),
-            Self::Bases => Color::srgb(0.40, 0.46, 1.00),
-            Self::All | Self::Heading(_) => category_color(self.category()),
-        }
-    }
-
-    fn muted(self) -> Color {
-        self.color().mix(&TEXT_DIM, 0.45)
-    }
-
-    fn icon(self) -> BookIcon {
-        match self {
-            Self::Acids | Self::Bases => BookIcon::Ph,
-            Self::All | Self::Heading(_) => BookIcon::category(self.category()),
-        }
-    }
 }
 
 /// An accepted order, as the manual's order strip shows it.
 struct BookOrder {
     entity: Entity,
+    sequence: u64,
     label: String,
     wanted: crate::orders::Wanted,
     /// How much was asked for, so a recipe can be shown at that size.
@@ -891,6 +842,24 @@ struct BookOrder {
 }
 
 impl BookOrder {
+    fn recipe_goal(
+        &self,
+        db: &ChemDb,
+        reaction: &chem_sim::Reaction,
+    ) -> Option<reference::guide::OrderGoal> {
+        let product = reaction.product_ids().next()?;
+        self.wanted
+            .accepts(db, product)
+            .then_some(reference::guide::OrderGoal {
+                key: reference::guide::OrderKey {
+                    entity: self.entity,
+                    sequence: self.sequence,
+                },
+                method: reference::guide::Method::Recipe(reaction.id, product),
+                amount: self.amount,
+            })
+    }
+
     /// The tier a clean, full batch of `product` would earn for this order
     /// now, or `None` if the order would not take it. The same standing
     /// `orders::predict` gives a perfect beaker, so the glow and the bar
@@ -1105,6 +1074,8 @@ pub(crate) struct BookView {
     /// order is gone, which reads as nothing focused.
     focused_order: Option<Entity>,
     filter: BookFilter,
+    manual: recipe_book::ManualState,
+    manual_focus: Option<ManualFocus>,
     stock_department: Option<Department>,
     stock_class: Option<crate::orders::Remedy>,
     page: usize,
@@ -1141,6 +1112,7 @@ pub(crate) struct BookView {
     /// field above: paging, filtering or opening another recipe never moves
     /// it, only the focus controls do.
     pub(crate) recipe_focus: crate::recipe_focus::RecipeFocus,
+    manual_guide_amount: Option<(ReactionId, Units)>,
     notebook: reference::State,
 }
 
@@ -1153,7 +1125,10 @@ impl BookView {
         self.tab = BookTab::Stock;
         self.stock_department = department;
         self.stock_class = class;
-        self.open_recipe = None;
+        self.reset_manual_detail();
+        self.manual.origins.clear();
+        self.manual.searching = false;
+        self.manual.picker = None;
         self.notebook.drawer = None;
         self.notebook.searching = false;
     }
@@ -1174,11 +1149,25 @@ impl BookView {
             return Some((goal.method.product()?, goal.amount));
         }
         let recipe = db.reactions.get(root);
-        Some((recipe.product_ids().next()?, ContainerKind::Bottle.capacity()))
+        let amount = self
+            .manual_guide_amount
+            .filter(|(reaction, _)| *reaction == root)
+            .map_or_else(
+                || self.manual.batch_amount(root, None),
+                |(_, amount)| amount,
+            );
+        Some((recipe.product_ids().next()?, amount))
     }
 
-    pub(crate) fn notebook_search(&self) -> Option<&str> {
-        self.notebook.searching.then_some(&self.notebook.search)
+    pub(crate) fn recipe_search(&self) -> Option<(crate::local_input::text_entry::Target, &str)> {
+        use crate::local_input::text_entry::Target;
+        if self.notebook.searching {
+            Some((Target::NotebookSearch, &self.notebook.search))
+        } else {
+            self.manual
+                .searching
+                .then_some((Target::ManualSearch, &self.manual.search))
+        }
     }
 
     pub(crate) fn dismiss_reference(&mut self, mode: InteractionMode) -> bool {
@@ -1187,6 +1176,11 @@ impl BookView {
         }
         self.notebook.drawer = None;
         self.notebook.searching = false;
+        if matches!(mode, InteractionMode::ReadingBook(_))
+            && self.notebook.tab == reference::Tab::Guide
+        {
+            self.manual_focus = self.open_recipe.map(ManualFocus::Guide);
+        }
         true
     }
 
@@ -1260,6 +1254,8 @@ struct PanelViews<'w, 's> {
     notebook_fonts: Option<Res<'w, reference::Fonts>>,
     notebook_scrolls: Option<ResMut<'w, reference::Scrolls>>,
     notebook_panes: Query<'w, 's, &'static ScrollPosition, With<reference::NotebookScroll>>,
+    manual_scrolls: Option<ResMut<'w, ManualScrolls>>,
+    manual_panes: Query<'w, 's, (&'static ManualPane, &'static ScrollPosition)>,
     guide: Option<Res<'w, reference::guide::Readout>>,
     cameras: Query<'w, 's, &'static Camera>,
     ui_scale: Option<Res<'w, UiScale>>,
@@ -1380,7 +1376,7 @@ struct PanelSignature {
     book_category: BookSection,
     /// The order strip and which order is focused: an order arriving or
     /// leaving changes the strip, and focusing changes what glows.
-    book_orders: Vec<(Entity, String, i32)>,
+    book_orders: Vec<(Entity, u64, String, i32)>,
     book_focus: Option<Entity>,
     /// Which half of the manual is open, and which slot is picked up inside
     /// the backpack half. Same rationale as `book_category`.
@@ -1404,6 +1400,8 @@ struct PanelSignature {
     deliveries: Deliveries,
     book_filter: BookFilter,
     book_page: usize,
+    manual: ManualState,
+    manual_compact: bool,
     /// The recipe whose tree screen is open, if any - same rationale as
     /// `book_category`: opening or closing it changes what the panel shows.
     book_recipe: Option<ReactionId>,
@@ -1418,6 +1416,7 @@ struct PanelSignature {
     notebook_advice: Option<reference::guide::Advice>,
     notebook_phase: Option<reference::guide::Phase>,
     notebook_wide: bool,
+    manual_guide_amount: Option<(ReactionId, Units)>,
     /// The focused recipe, the step being guided and any unrecorded recipe it
     /// waits on: these change the focus card's layout. Its amounts and status
     /// are patched in place by `recipe_focus::patch_card`, so a reading
@@ -1541,6 +1540,8 @@ impl Default for PanelSignature {
             deliveries: Deliveries::default(),
             book_filter: BookFilter::All,
             book_page: 0,
+            manual: default(),
+            manual_compact: false,
             book_recipe: None,
             book_tree_open: Vec::new(),
             rail_recipe: None,
@@ -1551,6 +1552,7 @@ impl Default for PanelSignature {
             notebook_advice: None,
             notebook_phase: None,
             notebook_wide: false,
+            manual_guide_amount: None,
             recipe_focus: (None, None, None),
             department_standing: Vec::new(),
             ivy_standing: i32::MIN,
@@ -2482,8 +2484,9 @@ fn sync_panel(
             let mut orders: Vec<_> = views
                 .accepted
                 .iter()
-                .map(|(entity, member, order, _)| BookOrder {
+                .map(|(entity, member, order, accepted)| BookOrder {
                     entity,
+                    sequence: accepted.sequence,
                     label: format!(
                         "{}: {}",
                         member.name,
@@ -2539,7 +2542,9 @@ fn sync_panel(
     let guide = views.guide.as_deref().unwrap_or(&default_guide);
     let viewport = views.cameras.iter().filter(|camera| camera.is_active)
         .find_map(Camera::logical_viewport_size).unwrap_or(Vec2::new(1280.0, 800.0));
-    let wide = reference::can_dock(viewport, views.ui_scale.as_deref().map_or(1.0, |scale| scale.0));
+    let scale = views.ui_scale.as_deref().map_or(1.0, |scale| scale.0);
+    let wide = reference::can_dock(viewport, scale);
+    let compact = recipe_book::compact_manual(viewport, scale);
     let drawer = views.book.notebook.drawer == Some(mode);
     let rail = !drawer && machine_parts.is_some_and(|(machine, ..)| reference::is_docked(machine.kind, wide));
     let signature = PanelSignature {
@@ -2618,7 +2623,14 @@ fn sync_panel(
         book_category: views.book.category,
         book_orders: book_orders
             .iter()
-            .map(|order| (order.entity, order.label.clone(), order.success_base))
+            .map(|order| {
+                (
+                    order.entity,
+                    order.sequence,
+                    order.label.clone(),
+                    order.success_base,
+                )
+            })
             .collect(),
         book_focus: focused_order,
         book_tab: views.book.tab,
@@ -2630,6 +2642,8 @@ fn sync_panel(
         deliveries: deliveries.clone(),
         book_filter: views.book.filter,
         book_page: views.book.page,
+        manual: views.book.manual.clone(),
+        manual_compact: compact,
         book_recipe: views.book.open_recipe,
         book_tree_open: views.book.tree_open.clone(),
         rail_recipe: views.book.rail_recipe,
@@ -2640,6 +2654,7 @@ fn sync_panel(
         notebook_advice: guide.advice.clone(),
         notebook_phase: guide.phase(),
         notebook_wide: wide,
+        manual_guide_amount: views.book.manual_guide_amount,
         recipe_focus: (
             views.book.active_recipe_focus().root,
             focus.map(crate::recipe_focus::Evaluation::step),
@@ -2737,6 +2752,14 @@ fn sync_panel(
     }
     let fallback_fonts = reference::Fonts::default();
     let fonts = views.notebook_fonts.as_deref().unwrap_or(&fallback_fonts);
+    let mut fallback_manual_scrolls = ManualScrolls::default();
+    let manual_scrolls = views
+        .manual_scrolls
+        .as_deref_mut()
+        .unwrap_or(&mut fallback_manual_scrolls);
+    for (key, position) in &views.manual_panes {
+        manual_scrolls.remember(key, position);
+    }
     let notebook_scroll = views.notebook_scrolls.as_deref_mut().map_or(0.0, |scrolls| {
         if let Some(pane) = views.notebook_panes.iter().next() {
             scrolls.remember(pane.y);
@@ -2755,6 +2778,8 @@ fn sync_panel(
         db: &db,
         knowledge: &knowledge,
         book: &views.book,
+        order: focused_order
+            .and_then(|entity| book_orders.iter().find(|order| order.entity == entity)),
         fonts,
         icons: &views.icons,
         readout: guide,
@@ -2785,6 +2810,9 @@ fn sync_panel(
             &book_orders,
             focused_order,
             &board.station_snapshot(views.book.stock_department.unwrap_or(Department::Medical)),
+            fonts,
+            manual_scrolls,
+            compact,
         );
         return;
     }
@@ -3177,7 +3205,6 @@ fn sync_panel(
 }
 
 pub(crate) const BOOK_ACCENT: Color = Color::srgb(0.34, 0.66, 0.82);
-const BOOK_PAPER: Color = Color::srgba(0.10, 0.12, 0.14, 0.98);
 const BOOK_INSET: Color = Color::srgba(0.075, 0.085, 0.105, 0.96);
 
 fn icon_control<A: Component>(
@@ -3277,15 +3304,6 @@ fn sized_fact_chip(
         .with_children(|chip| {
             chip.spawn(icon_image(icons, icon, 18.0, color));
             chip.spawn(label(value.into(), 12.0, TEXT));
-        });
-}
-
-fn status_seal(parent: &mut ChildSpawnerCommands, icons: &BookIconAssets, state: RecipeState) {
-    parent
-        .spawn(icon_badge(state.label(), state.explanation(), 34.0))
-        .with_children(|seal| {
-            seal.spawn(icon_image(icons, state.icon(), 19.0, state.color()));
-            seal.spawn(label(state.label(), 13.0, state.color()));
         });
 }
 
@@ -3479,7 +3497,7 @@ pub(crate) fn row() -> impl Bundle {
     }
 }
 
-pub(crate) fn wrap_row() -> impl Bundle {
+pub(crate) fn wrap_row() -> Node {
     Node {
         flex_direction: FlexDirection::Row,
         flex_wrap: FlexWrap::Wrap,
@@ -4010,22 +4028,20 @@ fn handle_panel_clicks(
             PanelAction::ShowCategory(category) => {
                 book.category = *category;
                 book.page = 0;
-                book.open_recipe = None;
+                book.reset_manual_detail();
+                book.manual.origins.clear();
+                book.manual.picker = None;
+                book.manual_focus = Some(ManualFocus::Purpose);
                 continue;
             }
-            PanelAction::FocusOrder(order) => {
-                if let Ok(accepted) = accepted.get(*order) {
-                    book.focused_order = Some(*order);
-                    book.notebook.tab = reference::Tab::Orders;
-                    book.notebook.order = Some(reference::guide::OrderKey {
-                        entity: *order, sequence: accepted.sequence,
-                    });
-                    book.notebook.alternatives = false;
-                    book.notebook.drawer = Some(*mode);
+            PanelAction::GuideRecipeBatch(reaction, amount) => {
+                if matches!(*mode, InteractionMode::ReadingBook(_))
+                    && !book.reference_open(*mode)
+                    && book.open_recipe != Some(*reaction)
+                {
+                    book.open_manual_recipe(*reaction, None);
                 }
-                continue;
-            }
-            PanelAction::FocusRecipe(reaction) => {
+                book.manual_guide_amount = Some((*reaction, *amount));
                 book.notebook.mentor.dismiss();
                 book.recipe_focus.focus(*reaction);
                 book.notebook.goal = None;
@@ -4039,6 +4055,7 @@ fn handle_panel_clicks(
             PanelAction::ClearRecipeFocus => {
                 book.notebook.mentor.dismiss();
                 book.recipe_focus = default();
+                book.manual_guide_amount = None;
                 book.notebook.goal = None;
                 continue;
             }
@@ -4050,9 +4067,14 @@ fn handle_panel_clicks(
                 book.recipe_focus.pinned = None;
                 continue;
             }
-            PanelAction::OpenNotebook | PanelAction::OpenNotebookGuide => {
+            PanelAction::OpenNotebook
+            | PanelAction::OpenNotebookGuide
+            | PanelAction::OpenManualOrders => {
+                book.manual.searching = false;
                 if matches!(action, PanelAction::OpenNotebookGuide) {
                     book.notebook.tab = reference::Tab::Guide;
+                } else if matches!(action, PanelAction::OpenManualOrders) {
+                    book.notebook.tab = reference::Tab::Orders;
                 }
                 if mode.is_roaming() {
                     *mode = mode.toggled_book();
@@ -4110,13 +4132,23 @@ fn handle_panel_clicks(
                 if accepted.get(goal.key.entity).is_ok_and(|accepted| accepted.sequence == goal.key.sequence) {
                     book.notebook.mentor.dismiss();
                     book.recipe_focus = default();
+                    book.manual_guide_amount = None;
                     if let Some(recipe) = goal.method.reaction() {
+                        if matches!(*mode, InteractionMode::ReadingBook(_))
+                            && !book.reference_open(*mode)
+                            && book.open_recipe != Some(recipe)
+                        {
+                            book.open_manual_recipe(recipe, None);
+                        }
                         book.recipe_focus.focus(recipe);
                     }
                     book.focused_order = Some(goal.key.entity);
                     book.notebook.goal = Some(*goal);
                     book.notebook.tab = reference::Tab::Guide;
                     book.notebook.details = false;
+                    if matches!(*mode, InteractionMode::ReadingBook(_)) {
+                        book.notebook.drawer = Some(*mode);
+                    }
                 }
                 continue;
             }
@@ -4140,19 +4172,62 @@ fn handle_panel_clicks(
                 book.notebook.searching = false;
                 continue;
             }
-            PanelAction::NotebookStudy(reaction) => {
-                book.notebook.drawer = None;
-                book.notebook.searching = false;
-                book.tab = BookTab::Recipes;
-                book.open_recipe = Some(*reaction);
-                book.tree_open.clear();
-                if !matches!(*mode, InteractionMode::ReadingBook(_)) {
-                    *mode = mode.toggled_book();
-                }
+            PanelAction::SearchManual => {
+                book.manual.searching = true;
+                book.manual.picker = None;
+                continue;
+            }
+            PanelAction::ClearManualSearch => {
+                book.manual.search.clear();
+                book.manual.searching = false;
+                book.page = 0;
+                book.reset_manual_detail();
+                book.manual.origins.clear();
+                book.manual_focus = Some(ManualFocus::Search);
+                continue;
+            }
+            PanelAction::ShowManualPicker(picker) => {
+                book.manual.searching = false;
+                book.manual.picker = if book.manual.picker == Some(*picker) {
+                    None
+                } else {
+                    Some(*picker)
+                };
+                book.manual_focus = Some(match (picker, book.manual.picker.is_some()) {
+                    (ManualPicker::Purpose, true) => ManualFocus::PurposeChoice(book.category),
+                    (ManualPicker::Status, true) => ManualFocus::StatusChoice(book.filter),
+                    (ManualPicker::Purpose, false) => ManualFocus::Purpose,
+                    (ManualPicker::Status, false) => ManualFocus::Status,
+                });
+                continue;
+            }
+            PanelAction::SetManualBatch(reaction, amount) => {
+                book.manual.example = amount.map(|amount| (*reaction, amount));
+                continue;
+            }
+            PanelAction::ToggleManualDetails(recipe, details) => {
+                book.open_recipe = Some(*recipe);
+                let open = match details {
+                    ManualDetails::Map => &mut book.manual.map_open,
+                    ManualDetails::Effects => &mut book.manual.effects_open,
+                };
+                *open = !*open;
+                continue;
+            }
+            PanelAction::ViewManualRecipe(reaction, method) => {
+                book.open_manual_from_notebook(*reaction, *method, &mut mode);
                 return;
+            }
+            PanelAction::OpenStockRecipe(reaction, class) => {
+                book.open_manual_recipe(*reaction, Some(ManualOrigin::Stock(*class)));
+                continue;
             }
             PanelAction::ShowBookTab(tab) => {
                 book.tab = *tab;
+                book.reset_manual_detail();
+                book.manual.origins.clear();
+                book.manual.searching = false;
+                book.manual.picker = None;
                 // A selection is meaningless once the backpack is off screen,
                 // and leaving one set would have the tab open mid-move next
                 // time with no way to see what is picked up.
@@ -4171,23 +4246,34 @@ fn handle_panel_clicks(
             PanelAction::ShowBookFilter(filter) => {
                 book.filter = *filter;
                 book.page = 0;
-                book.open_recipe = None;
+                book.reset_manual_detail();
+                book.manual.origins.clear();
+                book.manual.picker = None;
+                book.manual_focus = Some(ManualFocus::Status);
                 continue;
             }
             PanelAction::SetBookPage(page) => {
                 book.page = *page;
+                book.reset_manual_detail();
+                book.manual.origins.clear();
                 continue;
             }
             PanelAction::OpenRecipe(reaction) => {
-                book.open_recipe = Some(*reaction);
-                book.tree_open.clear();
-                book.notebook.ignore_book_recipe = false;
+                book.open_manual_recipe(*reaction, None);
+                continue;
+            }
+            PanelAction::OpenManualExperiment(reaction) => {
+                book.manual.origins.clear();
+                book.open_manual_recipe(*reaction, Some(ManualOrigin::Experiment));
+                continue;
+            }
+            PanelAction::OpenManualPrerequisite(parent, reaction) => {
+                book.open_manual_recipe(*reaction, Some(ManualOrigin::Recipe(*parent)));
                 continue;
             }
             PanelAction::CloseRecipe => {
-                book.open_recipe = None;
-                book.tree_open.clear();
-                continue;
+                book.back_in_manual(&mut mode);
+                return;
             }
             PanelAction::ToggleTreeNode(path) => {
                 if book.tree_open.contains(path) {
@@ -4226,6 +4312,7 @@ fn handle_panel_clicks(
                 book.rail_categories_open = false;
                 book.notebook.drawer = None;
                 book.notebook.searching = false;
+                book.close_manual_view();
                 *mode = mode.toggled_book();
                 return;
             }
@@ -4498,12 +4585,12 @@ fn handle_panel_clicks(
             | PanelAction::UpgradeDispenser
             | PanelAction::UnlockAll
             | PanelAction::ShowCategory(_)
-            | PanelAction::FocusOrder(_)
-            | PanelAction::FocusRecipe(_)
+            | PanelAction::GuideRecipeBatch(..)
             | PanelAction::ClearRecipeFocus
             | PanelAction::PinFocusStep(_)
             | PanelAction::ResumeFocusStep
             | PanelAction::OpenNotebook
+            | PanelAction::OpenManualOrders
             | PanelAction::OpenNotebookGuide
             | PanelAction::StartMentor
             | PanelAction::DismissMentor
@@ -4513,17 +4600,25 @@ fn handle_panel_clicks(
             | PanelAction::NotebookOrders
             | PanelAction::NotebookOrder(_)
             | PanelAction::NotebookAlternatives
-            | PanelAction::NotebookStudy(_)
+            | PanelAction::ViewManualRecipe(..)
             | PanelAction::GuideOrder(_)
             | PanelAction::ContinueNotebookRecipe
             | PanelAction::ToggleNotebookReminder
             | PanelAction::SearchNotebook
             | PanelAction::ClearNotebookSearch
+            | PanelAction::SearchManual
+            | PanelAction::ClearManualSearch
+            | PanelAction::ShowManualPicker(_)
+            | PanelAction::SetManualBatch(..)
+            | PanelAction::ToggleManualDetails(..)
             | PanelAction::ShowBookTab(_)
             | PanelAction::CarrySlotClicked(_, _)
             | PanelAction::ShowBookFilter(_)
             | PanelAction::SetBookPage(_)
             | PanelAction::OpenRecipe(_)
+            | PanelAction::OpenManualExperiment(_)
+            | PanelAction::OpenManualPrerequisite(..)
+            | PanelAction::OpenStockRecipe(..)
             | PanelAction::CloseRecipe
             | PanelAction::ToggleTreeNode(_)
             | PanelAction::ShowRailRecipe(_)

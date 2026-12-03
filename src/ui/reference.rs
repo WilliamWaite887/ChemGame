@@ -84,6 +84,7 @@ pub(super) fn reset(
     mut commands: Commands,
     mut book: ResMut<BookView>,
     mut scrolls: ResMut<Scrolls>,
+    manual_scrolls: Option<ResMut<ManualScrolls>>,
     mut readout: ResMut<guide::Readout>,
 ) {
     commands.remove_resource::<mentor::NewSoloCareer>();
@@ -92,7 +93,13 @@ pub(super) fn reset(
     book.rail_recipe = None;
     book.rail_category = None;
     book.rail_categories_open = false;
-    book.open_recipe = None;
+    book.reset_manual_detail();
+    book.manual = default();
+    book.manual_focus = None;
+    book.manual_guide_amount = None;
+    if let Some(mut scrolls) = manual_scrolls {
+        *scrolls = default();
+    }
     *scrolls = Scrolls::default();
     *readout = guide::Readout::default();
 }
@@ -103,28 +110,45 @@ pub(super) fn type_search(
     modes: Query<&InteractionMode, With<LocalPlayer>>,
 ) {
     use crate::local_input::text_entry::Target;
-    if !book.notebook.searching {
+    let Some((target, text)) = book.recipe_search() else {
         return;
-    }
-    if !modes.iter().any(|mode| {
-        matches!(
-            mode,
-            InteractionMode::UsingMachine(_) | InteractionMode::ReadingBook(_)
-        )
-    }) {
+    };
+    let manual = target == Target::ManualSearch;
+    let visible = modes.iter().any(|mode| match mode {
+        InteractionMode::ReadingBook(_) if manual => {
+            book.tab == BookTab::Recipes && !book.reference_open(*mode)
+        }
+        InteractionMode::ReadingBook(_) | InteractionMode::UsingMachine(_) => !manual,
+        _ => false,
+    });
+    if !visible {
         book.notebook.searching = false;
+        book.manual.searching = false;
         return;
     }
     let Some(mut editor) = editor else { return };
-    let mut draft = book.notebook.search.clone();
-    let Some((_, outcome)) = editor.apply(Target::NotebookSearch, &mut draft) else {
+    let mut draft = text.to_owned();
+    let Some((_, outcome)) = editor.apply(target, &mut draft) else {
         return;
     };
-    if draft != book.notebook.search {
-        book.notebook.search = draft;
-    }
-    if outcome.is_some() {
-        book.notebook.searching = false;
+    if manual {
+        if draft != book.manual.search {
+            book.manual.search = draft;
+            book.page = 0;
+            book.reset_manual_detail();
+            book.manual.origins.clear();
+        }
+        if outcome.is_some() {
+            book.manual.searching = false;
+            book.manual_focus = Some(ManualFocus::Search);
+        }
+    } else {
+        if book.notebook.search != draft {
+            book.notebook.search = draft;
+        }
+        if outcome.is_some() {
+            book.notebook.searching = false;
+        }
     }
 }
 
@@ -200,7 +224,7 @@ pub(super) fn is_docked(kind: MachineKind, wide: bool) -> bool {
     )
 }
 
-fn words(
+pub(super) fn words(
     fonts: &Fonts,
     text: impl Into<String>,
     size: f32,
@@ -312,6 +336,7 @@ pub(super) struct Notebook<'a> {
     pub(super) db: &'a ChemDb,
     pub(super) knowledge: &'a Knowledge,
     pub(super) book: &'a BookView,
+    pub(super) order: Option<&'a BookOrder>,
     pub(super) fonts: &'a Fonts,
     pub(super) icons: &'a BookIconAssets,
     pub(super) readout: &'a guide::Readout,
@@ -391,7 +416,7 @@ impl Notebook<'_> {
                                 button(
                                     controls,
                                     self.fonts,
-                                    format!("Full book  {}", self.book_key),
+                                    format!("Field Manual  {}", self.book_key),
                                     PanelAction::OpenBook,
                                     Tone::Quiet,
                                 );
@@ -469,7 +494,7 @@ impl Notebook<'_> {
             let search = if state.searching {
                 format!("Search  {}|", state.search)
             } else if state.search.is_empty() {
-                "Search by name".into()
+                "Search by name or use".into()
             } else {
                 format!("Search  {}", state.search)
             };
@@ -516,20 +541,12 @@ impl Notebook<'_> {
             });
             return;
         }
-        let query = state.search.trim().to_lowercase();
         let recipes = rail_recipes(self.db, self.knowledge, self.book.rail_category);
         let mut empty = true;
-        for recipe in recipes.into_iter().filter(|recipe| {
-            query.is_empty()
-                || recipe.product_ids().any(|id| {
-                    self.db
-                        .reagents
-                        .get(id)
-                        .name
-                        .to_lowercase()
-                        .contains(&query)
-                })
-        }) {
+        for recipe in recipes
+            .into_iter()
+            .filter(|recipe| book::matches_query(self.db, recipe, &state.search))
+        {
             empty = false;
             let name = product_name(self.db, recipe.id);
             let item = button(
@@ -547,7 +564,7 @@ impl Notebook<'_> {
                     }
                     station.spawn(words(
                         self.fonts,
-                        station_line(recipe),
+                        book::recipe_station(recipe),
                         14.0,
                         TEXT_SECONDARY,
                         false,
@@ -590,33 +607,82 @@ impl Notebook<'_> {
         }
         page.spawn(words(
             self.fonts,
-            station_line(recipe),
+            book::recipe_station(recipe),
             16.0,
             BOOK_ACCENT,
             false,
         ));
-        let focused = self.book.recipe_focus.root == Some(recipe.id);
+        let amount = self
+            .book
+            .manual
+            .batch_amount(recipe.id, book::order_amount(self.db, recipe, self.order));
+        let goal = self
+            .order
+            .and_then(|order| order.recipe_goal(self.db, recipe))
+            .filter(|goal| goal.amount == amount);
+        let focused = self.book.recipe_focus.root == Some(recipe.id)
+            && self
+                .book
+                .focus_batch(self.db)
+                .is_some_and(|(_, target)| target == amount)
+            && goal.is_none_or(|goal| self.book.notebook.goal == Some(goal));
         button(
             page,
             self.fonts,
             if focused {
                 "Open guide"
+            } else if goal.is_some() {
+                "Guide this order"
             } else {
                 "Guide recipe"
             },
             if focused {
                 PanelAction::NotebookTab(Tab::Guide)
+            } else if let Some(goal) = goal {
+                PanelAction::GuideOrder(goal)
             } else {
-                PanelAction::FocusRecipe(recipe.id)
+                PanelAction::GuideRecipeBatch(recipe.id, amount)
             },
             Tone::Primary,
         );
+        self.manual_link(page, recipe.id, None, Tone::Quiet);
         let batch = recipe
             .product_ids()
             .next()
-            .and_then(|id| Batch::for_product(recipe, id, ContainerKind::Bottle.capacity()));
+            .and_then(|id| Batch::for_product(recipe, id, amount));
         self.ingredients(page, recipe, batch, None);
         self.details_button(page, recipe);
+    }
+
+    fn manual_link(
+        &self,
+        page: &mut ChildSpawnerCommands,
+        recipe: ReactionId,
+        method: Option<guide::Method>,
+        tone: Tone,
+    ) {
+        let caption = if self.knowledge.is_known(recipe) {
+            "View in Field Manual"
+        } else {
+            "Study in Field Manual"
+        };
+        let item = button(
+            page,
+            self.fonts,
+            caption,
+            PanelAction::ViewManualRecipe(recipe, method),
+            tone,
+        );
+        page.commands()
+            .entity(item)
+            .insert(ManualFocus::Notebook(recipe, method));
+    }
+
+    fn order_recipe(&self, method: guide::Method) -> Option<ReactionId> {
+        method.reaction().or_else(|| {
+            let recipe = self.db.reactions.producer_of(method.product()?)?;
+            self.knowledge.is_known(recipe.id).then_some(recipe.id)
+        })
     }
 
     fn details_button(&self, page: &mut ChildSpawnerCommands, recipe: &Reaction) {
@@ -677,9 +743,6 @@ impl Notebook<'_> {
     ) {
         let input_group =
             |page: &mut ChildSpawnerCommands, heading, inputs: &[(ReagentId, Units)], catalyst| {
-                if inputs.is_empty() {
-                    return;
-                }
                 page.spawn(card()).with_children(|group| {
                     group.spawn(words(self.fonts, heading, 16.0, BOOK_ACCENT, true));
                     let part = part_size(&recipe.reactants);
@@ -719,13 +782,6 @@ impl Notebook<'_> {
                     }
                 });
             };
-        let side = |reagents: &[(ReagentId, Units)]| {
-            reagents
-                .iter()
-                .copied()
-                .filter(|(id, _)| !recipe.catalysts.iter().any(|(catalyst, _)| catalyst == id))
-                .collect::<Vec<_>>()
-        };
         if focus.is_none() {
             if let Some(batch) = batch {
                 page.spawn(words(
@@ -737,47 +793,9 @@ impl Notebook<'_> {
                 ));
             }
         }
-        match &recipe.process {
-            ReactionProcess::Agitated { side_a, side_b } => {
-                input_group(page, "Feed A", &side(side_a), false);
-                input_group(page, "Feed B", &side(side_b), false);
-            }
-            ReactionProcess::Staged => {
-                let mut previous = std::collections::HashSet::new();
-                for stage in self.db.reactions.stages(recipe.id) {
-                    let denominator = stage
-                        .stage
-                        .as_ref()
-                        .map_or(Units::ONE, |stage| stage.public_scale_denominator);
-                    let inputs = stage
-                        .reactants
-                        .iter()
-                        .copied()
-                        .filter(|(id, _)| !previous.contains(id))
-                        .map(|(id, units)| {
-                            (
-                                id,
-                                Units::from_raw(
-                                    (i64::from(units.raw()) * i64::from(denominator.raw())
-                                        / i64::from(Units::SCALE))
-                                        as i32,
-                                ),
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    previous.extend(stage.product_ids());
-                    let title = stage
-                        .stage
-                        .as_ref()
-                        .map_or("Stage", |stage| stage.title.as_str());
-                    input_group(page, title, &inputs, false);
-                }
-            }
-            ReactionProcess::Ambient => {
-                input_group(page, "In one vessel", &recipe.reactants, false)
-            }
+        for group in book::recipe_inputs(self.db, recipe) {
+            input_group(page, group.title, &group.inputs, group.catalyst);
         }
-        input_group(page, "Catalyst", &recipe.catalysts, true);
     }
 
     fn orders(&self, page: &mut ChildSpawnerCommands) {
@@ -819,6 +837,9 @@ impl Notebook<'_> {
                         }),
                         Tone::Primary,
                     );
+                    if let Some(recipe) = self.order_recipe(first.method) {
+                        self.manual_link(card, recipe, Some(first.method), Tone::Quiet);
+                    }
                 });
                 if !alternatives.is_empty() {
                     let open = self.book.notebook.alternatives;
@@ -865,6 +886,9 @@ impl Notebook<'_> {
                                     TEXT_SECONDARY,
                                     false,
                                 ));
+                                if let Some(recipe) = self.order_recipe(choice.method) {
+                                    self.manual_link(option, recipe, Some(choice.method), Tone::Quiet);
+                                }
                             });
                         }
                     }
@@ -874,13 +898,7 @@ impl Notebook<'_> {
                     page.spawn(words(self.fonts, missing, 16.0, NOTEBOOK_WARNING, false));
                 }
                 if let Some(study) = advice.study {
-                    button(
-                        page,
-                        self.fonts,
-                        "Study in the Full Book",
-                        PanelAction::NotebookStudy(study),
-                        Tone::Primary,
-                    );
+                    self.manual_link(page, study, None, Tone::Primary);
                 }
             }
         } else if self.readout.orders.is_empty() {
@@ -1048,13 +1066,9 @@ impl Notebook<'_> {
                 }
             }
             if let Some(unknown) = focus.unknown {
-                button(
-                    page,
-                    self.fonts,
-                    "Study in the Full Book",
-                    PanelAction::NotebookStudy(unknown),
-                    Tone::Quiet,
-                );
+                self.manual_link(page, unknown, None, Tone::Quiet);
+            } else {
+                self.manual_link(page, recipe.id, None, Tone::Quiet);
             }
             self.details_button(page, recipe);
         }
@@ -1078,13 +1092,6 @@ impl Notebook<'_> {
                 Tone::Quiet,
             );
         });
-    }
-}
-
-fn station_line(recipe: &Reaction) -> &'static str {
-    match reaction_process_label(recipe) {
-        "On contact" => "ChemMaster 5000 / mix in one vessel",
-        station => station,
     }
 }
 

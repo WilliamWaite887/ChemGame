@@ -131,7 +131,7 @@ fn check_stock_lookup(world: &mut World, local: Entity) {
         let db = world.resource::<ChemDb>();
         let kelotane = db.reagent("kelotane");
         let link = actions.iter(world).any(|action| match action {
-            crate::ui::PanelAction::NotebookStudy(recipe) => db
+            crate::ui::PanelAction::OpenStockRecipe(recipe, _) => db
                 .reactions
                 .get(*recipe)
                 .product_ids()

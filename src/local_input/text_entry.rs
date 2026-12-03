@@ -15,6 +15,7 @@ pub(crate) enum Target {
     SaveName,
     NewCareerName,
     NotebookSearch,
+    ManualSearch,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -71,6 +72,14 @@ impl Session {
         match key {
             KeyCode::Enter | KeyCode::NumpadEnter => self.finish(Outcome::Submit),
             KeyCode::Escape => self.finish(Outcome::Cancel),
+            KeyCode::Tab
+                if matches!(
+                    self.target,
+                    Some(Target::ManualSearch | Target::NotebookSearch)
+                ) =>
+            {
+                self.finish(Outcome::Submit);
+            }
             KeyCode::Tab
                 if matches!(
                     self.target,
@@ -244,8 +253,11 @@ fn select_and_edit(
                     crate::labels::MAX_LABEL,
                 )
             })
-        } else if let Some(text) = notebook.as_deref().and_then(crate::ui::BookView::notebook_search) {
-            Some((Target::NotebookSearch, text.into(), 64))
+        } else if let Some((target, text)) = notebook
+            .as_deref()
+            .and_then(crate::ui::BookView::recipe_search)
+        {
+            Some((target, text.into(), 64))
         } else {
             bench
                 .as_ref()
