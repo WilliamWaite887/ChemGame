@@ -461,6 +461,7 @@ pub(super) fn open_cases(
     mut state: ResMut<SpyState>,
     incidents: Option<ResMut<crate::utility_ai::IncidentLedger>>,
     mut created: Option<ResMut<Messages<crate::utility_ai::IncidentCreated>>>,
+    mut resolved: Option<ResMut<Messages<crate::utility_ai::IncidentResolved>>>,
     mut cases: ResMut<SpyCases>,
     devices: Query<(Entity, &SpyDevice, &Transform)>,
 ) {
@@ -482,7 +483,11 @@ pub(super) fn open_cases(
             .into_iter()
             .flatten()
         {
-            let _ = incidents.resolve(id);
+            if incidents.resolve(id).is_ok() {
+                if let Some(resolved) = resolved.as_deref_mut() {
+                    resolved.write(crate::utility_ai::IncidentResolved { id });
+                }
+            }
         }
         return;
     }

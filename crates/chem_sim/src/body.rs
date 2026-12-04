@@ -292,10 +292,10 @@ impl Bloodstream {
         self.status(StatusKind::Sedated).intensity >= 2.0
     }
 
-    /// Takes a blow to the head: two minutes of concussion that sheds only a
-    /// tenth of a second per second, so it outlasts the shift's next errand.
+    /// Takes a blow to the head: twenty minutes of concussion, real seconds on
+    /// the readout, so it outlasts the shift's next errand.
     pub fn concuss(&mut self) {
-        self.add_status(StatusKind::Concussed, 120.0, 1.0);
+        self.add_status(StatusKind::Concussed, 1200.0, 1.0);
     }
 
     pub fn concussed(&self) -> bool {

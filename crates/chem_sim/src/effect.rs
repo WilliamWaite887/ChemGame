@@ -199,7 +199,6 @@ impl StatusKind {
             StatusKind::Burning => 0.6,
             StatusKind::Chilled => 0.7,
             StatusKind::Mutating => 0.5,
-            StatusKind::Concussed => 0.1,
             _ => 1.0,
         }
     }

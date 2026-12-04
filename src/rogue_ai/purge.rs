@@ -248,6 +248,9 @@ fn deliver_bargain(
     // It spends what it was given either way.
     progress.sync_left = (progress.sync_left - script.bargain_sync_cost).max(0.0);
     let department = format!("{:?}", bargain.department);
+    // The receipt shows the price: the transfer's new share, kept or broken.
+    let percent = progress.percent(script).to_string();
+    let pairs = [("department", department.as_str()), ("percent", &percent)];
     if bargain.honest {
         progress
             .ceasefires
@@ -256,19 +259,18 @@ fn deliver_bargain(
             department: bargain.department,
             left: script.ceasefire_seconds,
         });
-        let operational = fill(&script.lines.bargain_kept, &[("department", &department)]);
         Some(station.response(
             script,
             dialogue::Phase::Hostile,
             dialogue::Event::BargainKept,
-            &operational,
+            &fill(&script.lines.bargain_kept, &pairs),
         ))
     } else {
         Some(station.response(
             script,
             dialogue::Phase::Hostile,
             dialogue::Event::BargainBroken,
-            &script.lines.bargain_broken,
+            &fill(&script.lines.bargain_broken, &pairs),
         ))
     }
 }

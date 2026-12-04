@@ -111,15 +111,16 @@ fn lane_for(role: &str) -> DeliveryLane {
     }
 }
 
-/// Every sighting goes in the playtest log. An arc's first sends its witness,
-/// unless one is already on the way or has been (`CampaignArc::witness_came`,
-/// saved with the career).
+/// Every sighting goes in the playtest log and marks its arc
+/// `CampaignArc::sighted`. An arc's first sends its witness, unless one is
+/// already on the way or has been (`CampaignArc::witness_came`, saved with
+/// the career).
 #[allow(clippy::too_many_arguments)]
 fn dispatch(
     mut commands: Commands,
     time: Res<Time>,
     script: Option<Res<Script>>,
-    campaign: Option<Res<Campaign>>,
+    mut campaign: Option<ResMut<Campaign>>,
     areas: Option<Res<crate::lab::WalkableAreas>>,
     mut sighted: MessageReader<Sighted>,
     mut notes: MessageWriter<ArcLogLine>,
@@ -140,6 +141,14 @@ fn dispatch(
                 witness.name, witness.role, sighting.at.x, sighting.at.z, sighting.text
             ),
         });
+        // Said aloud, so the chemist has heard of it, witness or not.
+        if let Some(arc) = campaign
+            .as_deref_mut()
+            .and_then(|campaign| campaign.active_by_antag_mut(sighting.antag))
+            .filter(|arc| arc.outcome.is_none())
+        {
+            arc.sighted = true;
+        }
         let first = campaign
             .as_deref()
             .and_then(|campaign| campaign.active_by_antag(sighting.antag))
@@ -621,8 +630,14 @@ mod tests {
             app.update();
         };
         let came = |app: &App| app.world().resource::<Campaign>().sole().witness_came;
+        let heard_of = |app: &App| app.world().resource::<Campaign>().sole().sighted;
 
+        assert!(!heard_of(&app));
         sighting(&mut app, "Porter Lin");
+        assert!(
+            heard_of(&app),
+            "known from the first report, before anyone walks"
+        );
         let visit = app
             .world()
             .get::<WitnessVisit>(first)

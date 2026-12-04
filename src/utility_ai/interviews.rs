@@ -29,8 +29,8 @@ use bevy::prelude::*;
 use super::perception::{Modality, NpcMemory, StimulusKind};
 use super::{
     stable_text_key, ActionResult, ActionTarget, IncidentId, IncidentKind, IncidentLedger,
-    JobBoard, JobCapability, JobDomain, JobTicket, JobTicketId, JobTicketState, Normalized,
-    ReservationKey, UtilityActionResolved, UtilityAgent, UtilityBucket,
+    IncidentStatus, JobBoard, JobCapability, JobDomain, JobTicket, JobTicketId, JobTicketState,
+    Normalized, ReservationKey, UtilityActionResolved, UtilityAgent, UtilityBucket,
 };
 use crate::crew::CrewMember;
 
@@ -262,6 +262,7 @@ pub(super) fn open_investigations(
 #[allow(clippy::type_complexity)]
 pub(super) fn publish_interview_tickets(
     time: Res<Time>,
+    incidents: Res<IncidentLedger>,
     mut ledger: ResMut<InvestigationLedger>,
     mut board: ResMut<JobBoard>,
     crew: Query<(Entity, &CrewMember, &Transform), With<UtilityAgent>>,
@@ -273,10 +274,23 @@ pub(super) fn publish_interview_tickets(
     let open: Vec<IncidentId> = ledger.active().map(|case| case.incident).collect();
 
     for incident in open {
+        let ticket_id = interview_ticket_id(incident);
+        // A closed incident ends its canvass. The spy's clamp closes with the
+        // arc, and Security went on asking the Bridge about it for five
+        // minutes after the arrest (2026-12-03). A poisoning is the
+        // exception: Medical closes it when the patient is discharged, and
+        // whoever did it is still out there.
+        let over = incidents.get(incident).is_none_or(|record| {
+            record.status != IncidentStatus::Active && record.kind != IncidentKind::Poisoning
+        });
+        if over {
+            board.cancel(ticket_id);
+            close_case(&mut ledger, incident);
+            continue;
+        }
         let Some(case) = ledger.get(incident) else {
             continue;
         };
-        let ticket_id = interview_ticket_id(incident);
         if board.ticket(ticket_id).is_some() {
             continue;
         }
@@ -294,12 +308,7 @@ pub(super) fn publish_interview_tickets(
         //  is what makes an investigation terminate: the
         // publisher is the system that can see the roster is exhausted.
         if candidates.is_empty() || case.interviewed.len() >= MAX_INTERVIEWS {
-            if let Some(case) = ledger.get_mut(incident) {
-                case.status = match case.suspect() {
-                    Some(named) => InvestigationStatus::Identified(named),
-                    None => InvestigationStatus::Unsolved,
-                };
-            }
+            close_case(&mut ledger, incident);
             continue;
         }
         candidates.sort_by(|(_, a, a_at), (_, b, b_at)| {
@@ -487,6 +496,86 @@ fn record_findings(
     }
 }
 
+/// Ends a canvass on whatever it gathered.
+fn close_case(ledger: &mut InvestigationLedger, incident: IncidentId) {
+    if let Some(case) = ledger.get_mut(incident) {
+        case.status = match case.suspect() {
+            Some(named) => InvestigationStatus::Identified(named),
+            None => InvestigationStatus::Unsolved,
+        };
+    }
+}
+
+/// How long a witness stays put after the last question, in seconds.
+const WITNESS_RELEASE_SECONDS: f32 = 0.5;
+
+/// A witness stops while they are questioned.
+///
+/// The kernel fails a job whose entity target leaves handling reach mid-work,
+/// and nothing kept the witness still: on 2026-12-03, 7 of 14 interviews ended
+/// `Unreachable` a second or two after the officer arrived, because the
+/// witness walked on with their own errand. Only witnesses already standing
+/// at a post ever finished one.
+///
+/// Held on the decision clock the selector already waits on, so they pick up
+/// their day within [`WITNESS_RELEASE_SECONDS`] of the officer finishing.
+/// Someone answering an emergency is left alone; the case can ask them later.
+#[allow(clippy::type_complexity)]
+pub(super) fn hold_witnesses(
+    mut commands: Commands,
+    board: Res<JobBoard>,
+    interviewers: Query<&super::CurrentAction>,
+    mut witnesses: Query<(
+        &super::ControlOwner,
+        Option<&super::CurrentAction>,
+        Option<&mut super::LocomotionOwner>,
+        Option<&mut super::DecisionClock>,
+    )>,
+) {
+    let held: Vec<Entity> = interviewers
+        .iter()
+        .filter(|action| {
+            action.phase == super::ActionPhase::Performing
+                && action.key.action == super::UtilityActionId::PerformJob
+        })
+        .filter_map(|action| board.ticket(JobTicketId(action.key.target_key)))
+        .filter(|ticket| incident_from_interview_ticket(&ticket.kind).is_some())
+        .filter_map(|ticket| match ticket.target {
+            ActionTarget::Entity(witness) => Some(witness),
+            ActionTarget::Point(_) => None,
+        })
+        .collect();
+
+    for witness in held {
+        let Ok((owner, action, locomotion, clock)) = witnesses.get_mut(witness) else {
+            continue;
+        };
+        if *owner != super::ControlOwner::UtilityAction {
+            continue;
+        }
+        if let Some(action) = action {
+            if action.bucket == UtilityBucket::Emergency {
+                continue;
+            }
+            // Already standing at their own work: let it run, and only keep
+            // them from leaving once it ends.
+            if action.phase != super::ActionPhase::Performing {
+                if let Some(mut locomotion) = locomotion {
+                    super::abandon_utility_action(&mut commands, witness, action, &mut locomotion);
+                }
+            }
+        }
+        match clock {
+            Some(mut clock) => clock.remaining = clock.remaining.max(WITNESS_RELEASE_SECONDS),
+            None => {
+                commands.entity(witness).insert(super::DecisionClock {
+                    remaining: WITNESS_RELEASE_SECONDS,
+                });
+            }
+        }
+    }
+}
+
 /// Stable ticket id for one investigation's current interview.
 fn interview_ticket_id(incident: IncidentId) -> JobTicketId {
     JobTicketId(stable_text_key("security.interview") ^ incident.0.rotate_left(17))
@@ -513,7 +602,11 @@ pub(super) fn register(app: &mut App) {
         )
         .add_systems(
             Update,
-            (open_investigations, publish_interview_tickets)
+            (
+                open_investigations,
+                publish_interview_tickets,
+                hold_witnesses,
+            )
                 .chain()
                 .in_set(super::UtilityAiSet::BuildContext)
                 .run_if(crate::net::is_authority)
@@ -988,5 +1081,109 @@ mod tests {
             Some(real),
             "a known culprit must survive a contradicting investigation"
         );
+    }
+
+    /// The spy's clamp closes with the arc. Its canvass must close with it,
+    /// while a poisoning, closed by Medical on discharge, keeps asking.
+    #[test]
+    fn a_closed_incident_ends_its_canvass_unless_it_was_a_poisoning() {
+        for (kind, keeps_asking) in [
+            (IncidentKind::Tampering, false),
+            (IncidentKind::Poisoning, true),
+        ] {
+            let mut app = app();
+            let subject = crew_at(&mut app, 1, 1.0);
+            crew_at(&mut app, 2, 2.0);
+            let incident = app
+                .world_mut()
+                .resource_mut::<IncidentLedger>()
+                .create(
+                    kind,
+                    JobDomain::Security,
+                    subject,
+                    None,
+                    Vec3::ZERO,
+                    Normalized::new(0.5).unwrap(),
+                    0.0,
+                )
+                .unwrap();
+            app.update();
+            let ticket = interview_ticket_id(incident);
+            assert!(app.world().resource::<JobBoard>().ticket(ticket).is_some());
+
+            app.world_mut()
+                .resource_mut::<IncidentLedger>()
+                .resolve(incident)
+                .unwrap();
+            app.update();
+
+            let canvassing = app
+                .world()
+                .resource::<InvestigationLedger>()
+                .get(incident)
+                .is_some_and(|case| case.status == InvestigationStatus::Canvassing);
+            let ticket_up = app.world().resource::<JobBoard>().ticket(ticket).is_some();
+            assert_eq!(canvassing, keeps_asking, "{kind:?}");
+            assert_eq!(ticket_up, keeps_asking, "{kind:?}");
+        }
+    }
+
+    /// The witness stops for the question. Before this, half of all live
+    /// interviews ended `Unreachable` as the witness walked on.
+    #[test]
+    fn a_witness_is_held_only_while_an_officer_is_questioning_them() {
+        use super::super::{ActionPhase, CurrentAction, DecisionClock, UtilityActionId};
+        use bevy::ecs::system::RunSystemOnce;
+
+        // (officer performing?, witness bucket, expect held)
+        for (questioning, bucket, held) in [
+            (true, UtilityBucket::Routine, true),
+            // Positive controls: an officer still walking over holds nobody,
+            // and a witness answering an emergency is not stopped.
+            (false, UtilityBucket::Routine, false),
+            (true, UtilityBucket::Emergency, false),
+        ] {
+            let mut app = app();
+            let subject = crew_at(&mut app, 1, 5.0);
+            let witness = crew_at(&mut app, 2, 0.0);
+            let incident = tampering(&mut app, subject);
+            app.update();
+            let ticket = app
+                .world()
+                .resource::<JobBoard>()
+                .ticket(interview_ticket_id(incident))
+                .cloned()
+                .expect("an interview was published");
+            assert_eq!(ticket.target, ActionTarget::Entity(witness));
+
+            let mut officer_action: CurrentAction = super::super::action_for_ticket(&ticket);
+            officer_action.phase = if questioning {
+                ActionPhase::Performing
+            } else {
+                ActionPhase::Traveling
+            };
+            app.world_mut().spawn(officer_action);
+            let mut errand = super::super::action_for_ticket(&ticket);
+            errand.key.action = UtilityActionId::MaintainPost;
+            errand.bucket = bucket;
+            errand.phase = ActionPhase::Traveling;
+            app.world_mut().entity_mut(witness).insert(errand);
+
+            app.world_mut().run_system_once(hold_witnesses).unwrap();
+
+            let world = app.world();
+            assert_eq!(
+                world.get::<CurrentAction>(witness).is_none(),
+                held,
+                "{questioning} {bucket:?}: the witness's walk"
+            );
+            assert_eq!(
+                world
+                    .get::<DecisionClock>(witness)
+                    .is_some_and(|clock| clock.remaining >= WITNESS_RELEASE_SECONDS),
+                held,
+                "{questioning} {bucket:?}: the witness's next decision"
+            );
+        }
     }
 }

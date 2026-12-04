@@ -14,22 +14,41 @@ const COMFORT_SECONDS: f32 = 90.0;
 const RELAX_SECONDS: f32 = 90.0;
 const RATE_DOWN_PER_SECOND: f32 = 0.15;
 const RATE_UP_PER_SECOND: f32 = 0.025;
-/// Routine orders on the counter that make the station Busy. Not scaled by
-/// headcount: a team gets solo pacing.
-const BUSY_BACKLOG: usize = 2;
+
+// ponytail: untuned load weights, from the 2026-12-03 playtest where an
+// experienced player was overwhelmed while stability read 100. Tune from the
+// rosterlog's `intensity`. Not scaled by headcount: a team gets solo pacing.
+/// Load from each routine order on the counter.
+const ORDER_WEIGHT: f32 = 0.15;
+/// Load from each live arc the players know about ([`Load::known_arcs`]).
+/// Above [`CALM_AT`] on purpose: on a Stable station a known story keeps the
+/// next one out (William, 2026-12-04).
+const ARC_WEIGHT: f32 = 0.25;
+/// Load from the most-hurt chemist, scaled by their damage share of collapse.
+const HURT_WEIGHT: f32 = 0.5;
+/// Below this the lab is calm: one order on the counter still is.
+const CALM_AT: f32 = ORDER_WEIGHT * 1.5;
+/// Two routine orders make the station Busy.
+const BUSY_AT: f32 = ORDER_WEIGHT * 2.0;
+/// Load that is a peak in itself, such as two known arcs and two orders.
+const PEAK_AT: f32 = 0.75;
+/// How fast intensity falls once the load eases, per second. It rises at once.
+const INTENSITY_DECAY: f32 = 0.05;
 
 /// Where the station is in the director's cycle. Host-only, not saved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DirectorPhase {
-    /// Something urgent is on the counter or an arc holds a pressure lease.
+    /// Something urgent is on the counter, an arc holds a pressure lease, or
+    /// the players' load has reached [`PEAK_AT`].
     Peak,
     /// A peak the players resolved without a mistake earns a breather: no new
     /// pressure for [`RELAX_SECONDS`]. A peak that cost stability earns none.
     Relax,
-    /// Build-up, with a backlog of routine work.
+    /// Build-up, with load at [`BUSY_AT`] or more.
     Busy,
-    /// Nothing on the counter for a while, with the lab open and the
-    /// opening over: the station is cruising, so the director pushes.
+    /// Load under [`CALM_AT`] for a while, with the lab open and the opening
+    /// over: the station is cruising, so the director pushes, and the career
+    /// stage's extra arc slots open.
     Comfort,
     /// Build-up.
     #[default]
@@ -61,6 +80,10 @@ impl DirectorPhase {
 #[derive(Resource, Debug)]
 pub(super) struct StockPacing {
     multiplier: f32,
+    /// The players' load, 0..1: rises to the measured load at once and falls
+    /// at [`INTENSITY_DECAY`].
+    intensity: f32,
+    /// How long load has stayed under [`CALM_AT`] with the lab open.
     quiet_for: f32,
     relax_left: f32,
     in_peak: bool,
@@ -73,6 +96,7 @@ impl Default for StockPacing {
     fn default() -> Self {
         Self {
             multiplier: 1.0,
+            intensity: 0.0,
             quiet_for: 0.0,
             relax_left: 0.0,
             in_peak: false,
@@ -84,13 +108,13 @@ impl Default for StockPacing {
 
 impl StockPacing {
     /// `can_idle`: the lab is open and the director's opening is over, so
-    /// an empty counter counts toward Comfort. `stumbled`: stability fell
+    /// a calm lab counts toward Comfort. `stumbled`: stability fell
     /// this frame. That forfeits the current peak's breather and ends a
     /// running one, because a mistake must not buy the player a rest.
     pub(super) fn advance(
         &mut self,
         dt: f32,
-        work: Workload,
+        load: Load,
         urgent_lease: bool,
         can_idle: bool,
         stumbled: bool,
@@ -104,7 +128,13 @@ impl StockPacing {
             self.peak_stumbled |= self.in_peak;
             self.relax_left = 0.0;
         }
-        let urgent = work.urgent || urgent_lease;
+        let measured = load.score();
+        self.intensity = if measured >= self.intensity {
+            measured
+        } else {
+            (self.intensity - INTENSITY_DECAY * dt).max(measured)
+        };
+        let urgent = load.work.urgent || urgent_lease || self.intensity >= PEAK_AT;
         if urgent {
             self.quiet_for = 0.0;
             self.in_peak = true;
@@ -116,7 +146,7 @@ impl StockPacing {
                     RELAX_SECONDS
                 };
             }
-            self.quiet_for = if work.routine == 0 && can_idle {
+            self.quiet_for = if self.intensity < CALM_AT && can_idle {
                 self.quiet_for + dt
             } else {
                 0.0
@@ -127,7 +157,7 @@ impl StockPacing {
             DirectorPhase::Peak
         } else if self.relax_left > 0.0 {
             DirectorPhase::Relax
-        } else if work.routine >= BUSY_BACKLOG {
+        } else if self.intensity >= BUSY_AT {
             DirectorPhase::Busy
         } else if self.quiet_for >= COMFORT_SECONDS {
             DirectorPhase::Comfort
@@ -145,6 +175,17 @@ impl StockPacing {
 
     pub(super) fn phase(&self) -> DirectorPhase {
         self.mode
+    }
+
+    pub(super) fn intensity(&self) -> f32 {
+        self.intensity
+    }
+
+    /// A peak that has not cost stability holds new arcs back. A stumble
+    /// releases it, as it forfeits the Relax: a mistake never holds a story
+    /// back.
+    pub(super) fn holds_arrivals(&self) -> bool {
+        self.mode == DirectorPhase::Peak && !self.peak_stumbled
     }
 
     pub(super) fn mode(&self) -> &'static str {
@@ -168,6 +209,27 @@ pub(super) fn reset(mut pacing: ResMut<StockPacing>, mut leases: ResMut<super::P
 pub(super) struct Workload {
     routine: usize,
     urgent: bool,
+}
+
+/// What the players are carrying right now. Stability only shows results; a
+/// player straining to keep it at 100 looks exactly like one who is bored.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Load {
+    pub(super) work: Workload,
+    /// Live arcs the players know about (`director::known_to_player`). One
+    /// nobody has noticed weighs nothing yet.
+    pub(super) known_arcs: usize,
+    /// The most-hurt chemist's damage as a share of collapse, 0..1.
+    pub(super) hurt: f32,
+}
+
+impl Load {
+    fn score(&self) -> f32 {
+        (ORDER_WEIGHT * self.work.routine as f32
+            + ARC_WEIGHT * self.known_arcs as f32
+            + HURT_WEIGHT * self.hurt.clamp(0.0, 1.0))
+        .min(1.0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -448,10 +510,10 @@ mod tests {
         let hostile = pending(&mut app, 6, RequestSource::Cult);
         app.world_mut().entity_mut(hostile).insert(HostileOrder);
         run_for(&mut app, 120);
-        assert_eq!(mode(&app), DirectorPhase::Routine);
-        assert_rate(&app, 1.0);
+        // All of that is one piece of work: still calm, and one more is Busy.
+        assert_eq!(mode(&app), DirectorPhase::Comfort);
         pending(&mut app, 7, RequestSource::Engineering);
-        run_for(&mut app, 5);
+        run_for(&mut app, 10);
         assert_eq!(mode(&app), DirectorPhase::Busy);
         assert_rate(&app, 0.75);
         // A second chemist does not raise the backlog threshold.
@@ -579,27 +641,129 @@ mod tests {
     #[test]
     fn joyeuses_separate_request_is_work_without_consuming_a_department_order_slot() {
         let mut app = app();
-        let core = app
-            .world_mut()
-            .spawn(crate::rogue_ai::AiRequestCard {
-                reagent: "Kelotane".into(),
-                units: 20,
-                seconds: 120,
-            })
-            .id();
+        app.world_mut().spawn(crate::rogue_ai::AiRequestCard {
+            reagent: "Kelotane".into(),
+            units: 20,
+            seconds: 120,
+        });
         run_for(&mut app, 150);
-        assert_eq!(mode(&app), DirectorPhase::Routine);
-        assert_rate(&app, 1.0);
+        assert_eq!(mode(&app), DirectorPhase::Comfort, "one request is calm");
         assert_eq!(
             app.world_mut().query::<&Order>().iter(app.world()).count(),
             0
         );
-        app.world_mut()
-            .entity_mut(core)
-            .remove::<crate::rogue_ai::AiRequestCard>();
-        run_for(&mut app, 89);
-        assert_eq!(mode(&app), DirectorPhase::Routine);
+        pending(&mut app, 1, RequestSource::Ordinary);
         run_for(&mut app, 1);
-        assert_eq!(mode(&app), DirectorPhase::Comfort);
+        assert_eq!(mode(&app), DirectorPhase::Busy, "the card counted as one");
+    }
+
+    // -- The load score, on `advance` alone ---------------------------------
+
+    fn load(routine: usize, known_arcs: usize, hurt: f32) -> Load {
+        Load {
+            work: Workload {
+                routine,
+                urgent: false,
+            },
+            known_arcs,
+            hurt,
+        }
+    }
+
+    fn step(pacing: &mut StockPacing, load: Load, seconds: u32) {
+        for _ in 0..seconds {
+            pacing.advance(1.0, load, false, true, false);
+        }
+    }
+
+    #[test]
+    fn known_stories_make_a_peak_that_holds_arrivals_and_fades_into_an_earned_relax() {
+        let mut pacing = StockPacing::default();
+        step(&mut pacing, load(2, 2, 0.0), 1);
+        assert_eq!(
+            pacing.phase(),
+            DirectorPhase::Peak,
+            "two known arcs, two orders"
+        );
+        assert!(pacing.holds_arrivals());
+        step(&mut pacing, load(1, 2, 0.0), RELAX_SECONDS as u32 + 10);
+        assert_eq!(
+            pacing.phase(),
+            DirectorPhase::Busy,
+            "one order fewer is not"
+        );
+        assert!(!pacing.holds_arrivals());
+
+        let mut pacing = StockPacing::default();
+        step(&mut pacing, load(0, 4, 0.0), 1);
+        step(&mut pacing, load(0, 0, 0.0), 4);
+        assert_eq!(
+            pacing.phase(),
+            DirectorPhase::Peak,
+            "intensity fades, not drops"
+        );
+        step(&mut pacing, load(0, 0, 0.0), 2);
+        assert_eq!(
+            pacing.phase(),
+            DirectorPhase::Relax,
+            "a clean peak earns a rest"
+        );
+        assert!(!pacing.holds_arrivals());
+        step(&mut pacing, load(0, 0, 0.0), RELAX_SECONDS as u32 - 10);
+        assert_eq!(pacing.phase(), DirectorPhase::Relax);
+        step(&mut pacing, load(0, 0, 0.0), 20);
+        assert_ne!(pacing.phase(), DirectorPhase::Relax);
+
+        let mut pacing = StockPacing::default();
+        step(&mut pacing, load(0, 3, 0.0), 1);
+        pacing.advance(1.0, load(0, 3, 0.0), false, true, true);
+        assert_eq!(pacing.phase(), DirectorPhase::Peak);
+        assert!(
+            !pacing.holds_arrivals(),
+            "a mistake never holds a story back"
+        );
+    }
+
+    #[test]
+    fn one_order_is_calm_two_are_busy_and_one_known_story_is_not_calm() {
+        let mut pacing = StockPacing::default();
+        step(&mut pacing, load(1, 0, 0.0), COMFORT_SECONDS as u32 - 1);
+        assert_eq!(pacing.phase(), DirectorPhase::Routine);
+        step(&mut pacing, load(1, 0, 0.0), 1);
+        assert_eq!(pacing.phase(), DirectorPhase::Comfort);
+        step(&mut pacing, load(2, 0, 0.0), 1);
+        assert_eq!(pacing.phase(), DirectorPhase::Busy);
+
+        let mut pacing = StockPacing::default();
+        step(&mut pacing, load(0, 1, 0.0), 600);
+        assert_eq!(pacing.phase(), DirectorPhase::Routine);
+        let mut pacing = StockPacing::default();
+        step(&mut pacing, load(0, 0, 0.0), 600);
+        assert_eq!(pacing.phase(), DirectorPhase::Comfort, "control");
+    }
+
+    #[test]
+    fn a_hurt_chemist_counts_toward_load() {
+        let mut pacing = StockPacing::default();
+        step(&mut pacing, load(0, 0, 1.0), 1);
+        assert_eq!(pacing.phase(), DirectorPhase::Busy);
+        step(&mut pacing, load(0, 1, 1.0), 1);
+        assert_eq!(pacing.phase(), DirectorPhase::Peak);
+    }
+
+    #[test]
+    fn intensity_rises_at_once_and_decays_steadily() {
+        let mut pacing = StockPacing::default();
+        step(&mut pacing, load(4, 0, 0.0), 1);
+        assert!((pacing.intensity() - 0.6).abs() < 1e-5);
+        step(&mut pacing, load(0, 0, 0.0), 2);
+        assert!((pacing.intensity() - (0.6 - 2.0 * INTENSITY_DECAY)).abs() < 1e-5);
+        step(&mut pacing, load(1, 0, 0.0), 60);
+        assert!(
+            (pacing.intensity() - ORDER_WEIGHT).abs() < 1e-5,
+            "never under the load"
+        );
+        step(&mut pacing, load(9, 9, 9.0), 1);
+        assert_eq!(pacing.intensity(), 1.0);
     }
 }

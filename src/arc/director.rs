@@ -30,7 +30,7 @@ use bevy::prelude::*;
 use rand::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::{AntagId, ArcOutcome, Campaign, CampaignId};
+use super::{AntagId, ArcOutcome, Campaign, CampaignArc, CampaignId, Reveal};
 use crate::instability::StabilityBand;
 use crate::player::Chemist;
 use crate::shift::CareerStage;
@@ -41,10 +41,13 @@ pub(crate) struct DirectorDecisions;
 
 /// A lower band must hold this long before its extra slot counts.
 pub const BAND_SETTLE_SECONDS: f32 = 60.0;
+// ponytail: both raised after the 2026-12-03 playtest, where every freed slot
+// refilled one second after a 90 s quiet. Untuned beyond that.
 /// Minimum gap between two major arrivals.
-pub const ARRIVAL_SPACING_SECONDS: f32 = 120.0;
-/// Quiet after any major arc resolves.
-pub const QUIET_AFTER_RESOLUTION_SECONDS: f32 = 90.0;
+pub const ARRIVAL_SPACING_SECONDS: f32 = 300.0;
+/// Quiet after any major arc resolves, before a freed slot or a fresh
+/// roster (`arc::reroll_campaign`) takes another.
+pub const QUIET_AFTER_RESOLUTION_SECONDS: f32 = 240.0;
 /// How long an antagonist that just resolved is kept from walking back in
 /// through a freed slot.
 pub const SAME_TYPE_RETURN_SECONDS: f32 = 300.0;
@@ -73,11 +76,17 @@ pub fn opening(shift: &crate::orders::Shift) -> bool {
     age < GRACE_MAX_AGE_SECONDS && (age < GRACE_AGE_SECONDS || shift.succeeded < GRACE_DELIVERIES)
 }
 
-/// Most unresolved major arcs permitted. A career further along carries
-/// more stories at once, and a worse band admits more beside those: falling
+/// Most unresolved major arcs permitted. A worse band admits more: falling
 /// stability is a consequence, never relief. `Evacuating` admits nothing.
-pub fn ceiling(band: StabilityBand, stage: CareerStage) -> usize {
+///
+/// A career further along carries more stories at once, but only into a calm
+/// lab (`cruising`, the director's Comfort). Handed out on delivery count
+/// alone, the 10th delivery in the 2026-12-03 playtest let the Spy in beside a
+/// Blob the player was already fighting, and an experienced player was
+/// overwhelmed.
+pub fn ceiling(band: StabilityBand, stage: CareerStage, cruising: bool) -> usize {
     let grown = match stage {
+        _ if !cruising => 1,
         CareerStage::Fundamentals => 1,
         CareerStage::Intermediate => 2,
         CareerStage::Advanced | CareerStage::Expert | CareerStage::Mastery => 3,
@@ -90,6 +99,15 @@ pub fn ceiling(band: StabilityBand, stage: CareerStage) -> usize {
         StabilityBand::Evacuating => return 0,
     };
     (grown + pressure).min(AntagId::ALL.len())
+}
+
+/// Whether the players know this story is happening: crew have reported
+/// seeing it (a witness only ever follows a sighting), the station suspects
+/// or named it, or evidence exposed a step. Only a known arc weighs on the
+/// director's load; one nobody has noticed is still free to be joined by
+/// another. All three are saved.
+pub fn known_to_player(arc: &CampaignArc) -> bool {
+    arc.sighted || arc.reveal != Reveal::Hidden || !arc.exposed.is_empty()
 }
 
 // ponytail: untuned load tables, indexed by live arcs (3 = three or more).
@@ -163,12 +181,18 @@ impl PressureLeases {
 pub enum Rejection {
     Evacuating,
     Paused,
+    /// The service sign is down. Nothing new arrives into a closed lab; the
+    /// arcs already running carry on.
+    ShopClosed,
     /// A resolved arc still holds its roster slot: its ending report and the
     /// re-roll cooldown are still playing out.
     EndingPending,
     AtCeiling,
     /// The station is relaxing after a peak the players resolved.
     Relaxing,
+    /// The players are in a peak that has not cost stability. A stumble
+    /// releases it: a mistake never holds a story back.
+    Peaking,
     BandSettling,
     ArrivalSpacing,
     Quiet,
@@ -217,6 +241,13 @@ pub struct Admission {
     /// saved totals every frame by `update_director`, so never saved itself.
     #[serde(skip)]
     pub stage: CareerStage,
+    /// The director is in Comfort, which opens the stage's extra slots.
+    /// Mirrored every frame by `update_director`, like `stage`.
+    #[serde(skip)]
+    pub cruising: bool,
+    /// The service sign is down. Mirrored every frame by `update_director`.
+    #[serde(skip)]
+    pub shop_closed: bool,
 }
 
 impl Admission {
@@ -283,9 +314,11 @@ impl Admission {
             Err(Rejection::Evacuating)
         } else if paused {
             Err(Rejection::Paused)
+        } else if self.shop_closed {
+            Err(Rejection::ShopClosed)
         } else if ending_pending {
             Err(Rejection::EndingPending)
-        } else if unresolved >= ceiling(self.band, self.stage) {
+        } else if unresolved >= ceiling(self.band, self.stage, self.cruising) {
             Err(Rejection::AtCeiling)
         } else if self.band_seconds < BAND_SETTLE_SECONDS {
             Err(Rejection::BandSettling)
@@ -517,7 +550,7 @@ fn update_director(
     slot: Option<Res<crate::saves::SaveSlot>>,
     (arc_script, blob, spy, spots, blob_progress): Scripts,
     mut shift: ResMut<crate::orders::Shift>,
-    chemists: Query<(), With<Chemist>>,
+    chemists: Query<Option<&crate::body::Body>, With<Chemist>>,
     mut state: ResMut<Admission>,
     mut log: ResMut<RosterLog>,
     mut leases: ResMut<PressureLeases>,
@@ -553,10 +586,26 @@ fn update_director(
     let stumbled = stability_events.read().fold(false, |any, event| {
         any | (crate::instability::event_delta(event) < 0.0)
     });
+    let known_arcs = campaign.as_deref().map_or(0, |campaign| {
+        campaign
+            .arcs()
+            .filter(|arc| arc.outcome.is_none() && known_to_player(arc))
+            .count()
+    });
+    let hurt = chemists
+        .iter()
+        .flatten()
+        .map(|body| (body.0.damage.total().as_f32() / chem_sim::COLLAPSE.as_f32()).clamp(0.0, 1.0))
+        .fold(0.0, f32::max);
+    let load = stock_pacing::Load {
+        work: requests.measure(),
+        known_arcs,
+        hurt,
+    };
     let previous_mode = pacing.mode();
     let multiplier = pacing.advance(
         time.delta_secs(),
-        requests.measure(),
+        load,
         !leases.held.is_empty(),
         shift.accepting_orders && !opening(&shift),
         stumbled,
@@ -576,6 +625,8 @@ fn update_director(
     }
     // Recipes never move the ceiling: Mastery shares Advanced's.
     state.stage = CareerStage::from_progress(shift.succeeded, 0, 0);
+    state.cruising = phase == DirectorPhase::Comfort;
+    state.shop_closed = !shift.accepting_orders;
 
     // Site claims still require the loaded map. Neither this nor any later
     // admission rejection can prevent the restock pacing above.
@@ -601,8 +652,9 @@ fn update_director(
     let now = time.elapsed_secs();
     if previous_mode != pacing.mode() {
         log.write(&format!(
-            "PACING t={now:.1}s mode={} multiplier={multiplier:.3}",
+            "PACING t={now:.1}s mode={} multiplier={multiplier:.3} intensity={:.2}",
             pacing.mode(),
+            pacing.intensity(),
         ));
     }
     for event in &events {
@@ -633,6 +685,7 @@ fn update_director(
     let decision = match decide(&state, &arcs, time.is_paused(), &eligible, &claims) {
         // A breather the players earned is no time for a new story.
         Ok(Decision::Admit(_)) if leases.relaxing => Err(Rejection::Relaxing),
+        Ok(Decision::Admit(_)) if pacing.holds_arrivals() => Err(Rejection::Peaking),
         decision => decision,
     };
     match &decision {
@@ -675,7 +728,7 @@ fn update_director(
     let verdict = format!(
         "band={:?} ceiling={} unresolved=[{}] urgent=[{}] gate={} candidates=[{}] decision={}",
         state.band,
-        ceiling(state.band, state.stage),
+        ceiling(state.band, state.stage, state.cruising),
         ids.join(", "),
         urgent.join(", "),
         gate.map_or_else(|why| format!("{why:?}"), |()| "open".into()),
@@ -702,13 +755,14 @@ fn update_director(
         .collect();
     let chemists = chemists.iter().count();
     let snap = format!(
-        "SNAP t={now:.1}s stability={:.0} band={:?} for {:.0}s | chemists={} pressure_budget={} | stock_pacing={} multiplier={multiplier:.3} | next_id={} since_arrival={} since_resolution={} | history=[{}]",
+        "SNAP t={now:.1}s stability={:.0} band={:?} for {:.0}s | chemists={} pressure_budget={} | stock_pacing={} multiplier={multiplier:.3} intensity={:.2} known_arcs={known_arcs} hurt={hurt:.2} | next_id={} since_arrival={} since_resolution={} | history=[{}]",
         stability.value,
         state.band,
         state.band_seconds,
         chemists,
         pressure_budget(chemists),
         pacing.mode(),
+        pacing.intensity(),
         state.next_id,
         clock(state.since_arrival),
         clock(state.since_resolution),
@@ -732,27 +786,78 @@ mod tests {
     #[test]
     fn ceilings_rise_as_stability_falls_and_evacuation_admits_nothing() {
         use StabilityBand::*;
-        let caps: Vec<_> = [Stable, Strained, Unstable, Critical, Evacuating]
-            .map(|band| ceiling(band, CareerStage::Fundamentals))
-            .into();
-        assert_eq!(caps, [1, 2, 3, 5, 0]);
+        for cruising in [false, true] {
+            let caps: Vec<_> = [Stable, Strained, Unstable, Critical, Evacuating]
+                .map(|band| ceiling(band, CareerStage::Fundamentals, cruising))
+                .into();
+            assert_eq!(caps, [1, 2, 3, 5, 0]);
+        }
     }
 
     #[test]
-    fn a_career_further_along_carries_more_stories_and_failing_never_lowers_the_ceiling() {
+    fn a_career_further_along_carries_more_stories_only_into_a_calm_lab() {
         use CareerStage::*;
         use StabilityBand::*;
         let stages = [Fundamentals, Intermediate, Advanced, Expert, Mastery];
-        assert_eq!(stages.map(|stage| ceiling(Stable, stage)), [1, 2, 3, 3, 3]);
-        for stage in stages {
-            let caps = [Stable, Strained, Unstable, Critical].map(|band| ceiling(band, stage));
-            assert!(
-                caps.windows(2).all(|pair| pair[0] <= pair[1]),
-                "{stage:?}: {caps:?}"
-            );
-            assert_eq!(ceiling(Evacuating, stage), 0);
+        assert_eq!(
+            stages.map(|stage| ceiling(Stable, stage, true)),
+            [1, 2, 3, 3, 3]
+        );
+        assert_eq!(
+            stages.map(|stage| ceiling(Stable, stage, false)),
+            [1, 1, 1, 1, 1]
+        );
+        for cruising in [false, true] {
+            for stage in stages {
+                let caps = [Stable, Strained, Unstable, Critical]
+                    .map(|band| ceiling(band, stage, cruising));
+                assert!(
+                    caps.windows(2).all(|pair| pair[0] <= pair[1]),
+                    "{stage:?} cruising={cruising}: {caps:?}"
+                );
+                assert_eq!(ceiling(Evacuating, stage, cruising), 0);
+            }
         }
-        assert_eq!(ceiling(Critical, Mastery), AntagId::ALL.len());
+        assert_eq!(ceiling(Critical, Mastery, true), AntagId::ALL.len());
+    }
+
+    #[test]
+    fn a_second_story_waits_for_a_calm_station() {
+        let mut state = settled(StabilityBand::Stable);
+        state.stage = CareerStage::Intermediate;
+        assert_eq!(
+            state.station_gate(1, false, false),
+            Err(Rejection::AtCeiling)
+        );
+        state.cruising = true;
+        assert_eq!(state.station_gate(1, false, false), Ok(()));
+    }
+
+    #[test]
+    fn a_closed_shop_admits_nobody() {
+        let mut state = settled(StabilityBand::Critical);
+        assert_eq!(state.station_gate(0, false, false), Ok(()));
+        state.shop_closed = true;
+        assert_eq!(
+            state.station_gate(0, false, false),
+            Err(Rejection::ShopClosed)
+        );
+    }
+
+    #[test]
+    fn only_a_story_the_players_have_noticed_counts_as_known() {
+        let campaign = Campaign::new(AntagId::Blob, super::super::Mode::Chemist, 3);
+        let hidden = campaign.arcs().next().unwrap().clone();
+        assert!(!known_to_player(&hidden));
+        let mut sighted = hidden.clone();
+        sighted.sighted = true;
+        let mut suspected = hidden.clone();
+        suspected.reveal = Reveal::Suspected;
+        let mut exposed = hidden.clone();
+        exposed.exposed.push("vent".into());
+        for arc in [sighted, suspected, exposed] {
+            assert!(known_to_player(&arc), "{arc:?}");
+        }
     }
 
     #[test]
@@ -792,9 +897,7 @@ mod tests {
                 concurrent_arcs: arcs,
                 ..default()
             };
-            crate::shift::current_rules(&config, &shift)
-                .gap_seconds
-                .0
+            crate::shift::current_rules(&config, &shift).gap_seconds.0
         };
         for arcs in 0..=4 {
             let gaps = [Stable, Strained, Unstable, Critical].map(|band| gap(band, arcs));
@@ -1097,11 +1200,15 @@ mod tests {
         assert_eq!(roster.len(), 1);
     }
 
+    /// Long enough on a Stable station that only the band holds a partner back.
+    const LEAD: u32 = ARRIVAL_SPACING_SECONDS as u32;
+    const SETTLE: u32 = BAND_SETTLE_SECONDS as u32;
+
     #[test]
     fn descent_admits_one_partner_once_the_band_has_settled() {
         let (mut state, mut roster) = spy_career();
-        run(&mut state, &mut roster, StabilityBand::Stable, 200);
-        run(&mut state, &mut roster, StabilityBand::Strained, 58);
+        run(&mut state, &mut roster, StabilityBand::Stable, LEAD);
+        run(&mut state, &mut roster, StabilityBand::Strained, SETTLE - 2);
         assert_eq!(roster.len(), 1, "a new band must hold for a minute first");
         run(&mut state, &mut roster, StabilityBand::Strained, 3);
         assert_eq!(live(&roster), [AntagId::Spy, AntagId::Blob]);
@@ -1116,8 +1223,8 @@ mod tests {
     #[test]
     fn recovery_keeps_both_arcs_and_a_freed_slot_waits_out_the_quiet() {
         let (mut state, mut roster) = spy_career();
-        run(&mut state, &mut roster, StabilityBand::Stable, 200);
-        run(&mut state, &mut roster, StabilityBand::Strained, 61);
+        run(&mut state, &mut roster, StabilityBand::Stable, LEAD);
+        run(&mut state, &mut roster, StabilityBand::Strained, SETTLE + 1);
         assert_eq!(roster.len(), 2);
 
         // Stability recovers: nothing already running is taken away.
@@ -1125,8 +1232,9 @@ mod tests {
         assert_eq!(live(&roster), [AntagId::Spy, AntagId::Blob]);
 
         // The Spy is stopped. Its slot stays held through the quiet interval.
+        let quiet = QUIET_AFTER_RESOLUTION_SECONDS as u32;
         roster[0].2 = Some(ArcOutcome::StoppedDirectly);
-        run(&mut state, &mut roster, StabilityBand::Strained, 89);
+        run(&mut state, &mut roster, StabilityBand::Strained, quiet - 1);
         assert_eq!(roster.len(), 2);
         run(&mut state, &mut roster, StabilityBand::Strained, 2);
         assert_eq!(live(&roster), [AntagId::Blob]);
@@ -1134,9 +1242,10 @@ mod tests {
 
         // The slot is free and the band settled, but the Spy does not walk
         // straight back in.
-        run(&mut state, &mut roster, StabilityBand::Strained, 200);
+        let back = SAME_TYPE_RETURN_SECONDS as u32 - (quiet + 1);
+        run(&mut state, &mut roster, StabilityBand::Strained, back - 2);
         assert_eq!(roster.len(), 1);
-        run(&mut state, &mut roster, StabilityBand::Strained, 10);
+        run(&mut state, &mut roster, StabilityBand::Strained, 4);
         assert_eq!(live(&roster), [AntagId::Blob, AntagId::Spy]);
     }
 
@@ -1199,8 +1308,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_live_system_admits_a_partner_and_paces_orders_for_it() {
+    /// A Strained, open station with one live Spy, ready for a partner.
+    fn live_app() -> App {
         let mut app = App::new();
         let script: crate::arc::ArcScript =
             ron::from_str(include_str!("../../assets/data/station.arc.ron")).unwrap();
@@ -1226,7 +1335,10 @@ mod tests {
                 band: StabilityBand::Strained,
                 ..default()
             })
-            .init_resource::<crate::orders::Shift>()
+            .insert_resource(crate::orders::Shift {
+                accepting_orders: true,
+                ..default()
+            })
             .init_resource::<Time<Virtual>>()
             .init_resource::<PressureLeases>()
             .init_resource::<stock_pacing::StockPacing>()
@@ -1240,6 +1352,44 @@ mod tests {
                 ..default()
             })
             .add_systems(Update, update_director);
+        app
+    }
+
+    /// Runs one frame of `update_director` one second on, so pacing advances
+    /// and the verdict is due again.
+    fn second(app: &mut App) {
+        app.world_mut()
+            .resource_mut::<Time<Virtual>>()
+            .advance_by(std::time::Duration::from_secs(1));
+        app.update();
+    }
+
+    #[test]
+    fn a_clean_peak_holds_a_new_story_and_a_stumble_releases_it() {
+        let arcs = |app: &App| app.world().resource::<Campaign>().arcs().count();
+        let mut app = live_app();
+        app.world_mut()
+            .resource_mut::<PressureLeases>()
+            .set(CampaignId(1), true);
+        second(&mut app);
+        assert_eq!(arcs(&app), 1);
+        assert!(
+            app.world()
+                .resource::<RosterLog>()
+                .last_verdict
+                .ends_with("decision=Peaking"),
+            "{}",
+            app.world().resource::<RosterLog>().last_verdict
+        );
+        app.world_mut()
+            .write_message(crate::instability::StabilityEvent::SupplyShortage);
+        second(&mut app);
+        assert_eq!(arcs(&app), 2, "a mistake never holds a story back");
+    }
+
+    #[test]
+    fn the_live_system_admits_a_partner_and_paces_orders_for_it() {
+        let mut app = live_app();
         app.update();
         let roster = app.world().resource::<Campaign>();
         let arcs: Vec<_> = roster.arcs().map(|a| (a.antag, a.module_owned())).collect();

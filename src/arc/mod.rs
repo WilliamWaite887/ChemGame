@@ -257,6 +257,11 @@ pub struct CampaignArc {
     /// (`witness_visit`). Last field, because the wire format is positional.
     #[serde(default)]
     pub witness_came: bool,
+    /// A crew member has seen it and said so, which is how the chemist hears
+    /// of it. Read by the director's `known_to_player`. Last field, because
+    /// the wire format is positional.
+    #[serde(default)]
+    pub sighted: bool,
 }
 
 /// Whether the shared spine or the antagonist's own module ends this arc.
@@ -368,6 +373,8 @@ struct ArcRecord {
     lifecycle: ArcLifecycle,
     #[serde(default)]
     witness_came: bool,
+    #[serde(default)]
+    sighted: bool,
 }
 
 impl ArcRecord {
@@ -387,6 +394,7 @@ impl ArcRecord {
                 exposed: self.exposed,
                 lifecycle: self.lifecycle,
                 witness_came: self.witness_came,
+                sighted: self.sighted,
             },
             self.history,
         )
@@ -525,6 +533,7 @@ impl<'de> Deserialize<'de> for CampaignRoster {
                     exposed: Vec::new(),
                     lifecycle: ArcLifecycle::Legacy,
                     witness_came: false,
+                    sighted: false,
                 }],
                 max_active: 1,
                 cult_aftermath: compat.cult_aftermath,
@@ -587,6 +596,7 @@ impl CampaignArc {
             exposed: Vec::new(),
             lifecycle,
             witness_came: false,
+            sighted: false,
         }
     }
 
@@ -1011,8 +1021,13 @@ fn assign_campaign(
         return;
     };
     let choice = choice.map(|c| *c);
-    // The director's opening holds the story back; a forced debug save skips it.
-    if choice.and_then(|c| c.antag).is_none() && shift.as_deref().is_some_and(director::opening) {
+    // The director's opening holds the story back, and nothing arrives into a
+    // closed lab; a forced debug save skips both.
+    if choice.and_then(|c| c.antag).is_none()
+        && shift
+            .as_deref()
+            .is_some_and(|shift| director::opening(shift) || !shift.accepting_orders)
+    {
         return;
     }
     let second = choice.and_then(|c| c.with);
@@ -1083,14 +1098,10 @@ fn admit_pair(
     Ok(())
 }
 
-/// How long a resolved campaign sits quiet before a fresh one rolls in.
-/// Long enough not to read as relentless, short enough that "a resolved arc
-/// just goes quiet forever" — the problem this exists to fix — does not
-/// simply move a few minutes out. A starting constant; not playtested.
-const REROLL_COOLDOWN_SECONDS: f32 = 180.0;
-
-/// Re-rolls a resolved campaign into a fresh one, after a cooldown, so a
-/// resolved arc does not sit quiet for the rest of the career.
+/// Re-rolls a resolved campaign into a fresh one, after the director's quiet
+/// interval ([`director::QUIET_AFTER_RESOLUTION_SECONDS`]), so a resolved arc
+/// does not sit quiet for the rest of the career. A closed lab holds it until
+/// the sign goes back up.
 ///
 /// The sibling of [`assign_campaign`], not a branch inside it — the two
 /// conditions (`None` vs `Some(resolved)`) are mutually exclusive by
@@ -1101,6 +1112,7 @@ fn reroll_campaign(
     campaign: Option<ResMut<Campaign>>,
     thwarted: Res<ThwartedAntags>,
     ai_ready: Option<Res<crate::rogue_ai::AiReady>>,
+    shift: Option<Res<crate::orders::Shift>>,
     mut cooldown: Local<Option<Timer>>,
 ) {
     let (Some(script), Some(mut campaign)) = (script, campaign) else {
@@ -1116,9 +1128,15 @@ fn reroll_campaign(
         return;
     }
 
-    let timer = cooldown
-        .get_or_insert_with(|| Timer::from_seconds(REROLL_COOLDOWN_SECONDS, TimerMode::Once));
-    if !timer.tick(time.delta()).just_finished() {
+    let timer = cooldown.get_or_insert_with(|| {
+        Timer::from_seconds(director::QUIET_AFTER_RESOLUTION_SECONDS, TimerMode::Once)
+    });
+    // `is_finished`, not `just_finished`: a quiet that ends while the sign is
+    // down must still be finished when it goes back up.
+    let closed = shift
+        .as_deref()
+        .is_some_and(|shift| !shift.accepting_orders);
+    if !timer.tick(time.delta()).is_finished() || closed {
         return;
     }
 
@@ -2226,7 +2244,7 @@ mod tests {
             arc.plot = PLOT_MAX;
         }
         app.update();
-        advance(&mut app, REROLL_COOLDOWN_SECONDS + 1.0);
+        advance(&mut app, director::QUIET_AFTER_RESOLUTION_SECONDS + 1.0);
         let roster = app.world().resource::<Campaign>();
         let done: Vec<_> = roster.completed.iter().map(|arc| arc.id).collect();
         assert_eq!(done, vec![CampaignId(1), CampaignId(2)]);
@@ -2675,7 +2693,7 @@ mod tests {
             "the old arc should have resolved first"
         );
 
-        advance(&mut app, REROLL_COOLDOWN_SECONDS + 1.0);
+        advance(&mut app, director::QUIET_AFTER_RESOLUTION_SECONDS + 1.0);
 
         let campaign = app.world().resource::<Campaign>();
         assert_eq!(
@@ -2705,7 +2723,7 @@ mod tests {
         app.world_mut().resource_mut::<Campaign>().sole_mut().plot = PLOT_MAX;
         app.update();
 
-        advance(&mut app, REROLL_COOLDOWN_SECONDS - 1.0);
+        advance(&mut app, director::QUIET_AFTER_RESOLUTION_SECONDS - 1.0);
 
         let campaign = app.world().resource::<Campaign>();
         assert_eq!(
@@ -2714,6 +2732,29 @@ mod tests {
             "the resolved arc should still be sitting there, not yet replaced"
         );
         assert!(campaign.completed.is_empty());
+    }
+
+    #[test]
+    fn a_closed_shop_holds_the_reroll_until_it_opens() {
+        let mut app = arc_app(AntagId::Cult);
+        app.world_mut().resource_mut::<Campaign>().sole_mut().plot = PLOT_MAX;
+        app.update();
+        close_the_sign(&mut app);
+        advance(&mut app, director::QUIET_AFTER_RESOLUTION_SECONDS + 1.0);
+        advance(&mut app, 600.0);
+        assert_eq!(
+            app.world().resource::<Campaign>().sole().outcome,
+            Some(ArcOutcome::PlotSucceeded),
+            "no new story while the sign is down"
+        );
+
+        app.world_mut().resource_mut::<Shift>().accepting_orders = true;
+        app.update();
+        assert_eq!(
+            app.world().resource::<Campaign>().sole().outcome,
+            None,
+            "the held reroll lands on the first open frame"
+        );
     }
 
     #[test]
@@ -2730,7 +2771,7 @@ mod tests {
         ];
         app.update();
 
-        advance(&mut app, REROLL_COOLDOWN_SECONDS + 1.0);
+        advance(&mut app, director::QUIET_AFTER_RESOLUTION_SECONDS + 1.0);
 
         assert_eq!(
             app.world().resource::<Campaign>().sole().antag,
@@ -2743,7 +2784,7 @@ mod tests {
     fn an_unresolved_campaign_never_re_arcs() {
         let mut app = arc_app(AntagId::Cult);
 
-        advance(&mut app, REROLL_COOLDOWN_SECONDS * 2.0);
+        advance(&mut app, director::QUIET_AFTER_RESOLUTION_SECONDS * 2.0);
 
         let campaign = app.world().resource::<Campaign>();
         assert_eq!(
@@ -3006,7 +3047,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_save_rolls_its_story_only_after_the_directors_opening() {
+    fn a_new_save_rolls_its_story_only_after_the_directors_opening_with_the_shop_open() {
         let mut app = App::new();
         app.insert_resource(threat::Authored(script()))
             .init_resource::<ThwartedAntags>()
@@ -3022,6 +3063,16 @@ mod tests {
         let mut shift = app.world_mut().resource_mut::<crate::orders::Shift>();
         shift.station_age_seconds = director::GRACE_AGE_SECONDS;
         shift.succeeded = director::GRACE_DELIVERIES;
+        shift.accepting_orders = false;
+        app.update();
+        assert!(
+            app.world().get_resource::<Campaign>().is_none(),
+            "the opening is over, but the sign is down"
+        );
+
+        app.world_mut()
+            .resource_mut::<crate::orders::Shift>()
+            .accepting_orders = true;
         app.update();
         assert!(app.world().get_resource::<Campaign>().is_some());
     }
@@ -3142,7 +3193,7 @@ mod tests {
             .unwrap()
             .outcome = Some(ArcOutcome::PlotSucceeded);
         app.update();
-        advance(&mut app, REROLL_COOLDOWN_SECONDS + 1.0);
+        advance(&mut app, director::QUIET_AFTER_RESOLUTION_SECONDS + 1.0);
         let roster = app.world().resource::<Campaign>();
         let arcs: Vec<_> = roster.arcs().map(|arc| (arc.antag, arc.outcome)).collect();
         assert_eq!(
@@ -3160,7 +3211,7 @@ mod tests {
             .unwrap()
             .outcome = Some(ArcOutcome::StoppedDirectly);
         app.update();
-        advance(&mut app, REROLL_COOLDOWN_SECONDS + 1.0);
+        advance(&mut app, director::QUIET_AFTER_RESOLUTION_SECONDS + 1.0);
         let roster = app.world().resource::<Campaign>();
         assert_eq!(roster.sole().id, CampaignId(3));
         assert_eq!(roster.completed.len(), 2);
@@ -3198,7 +3249,7 @@ mod tests {
                 .sole_mut()
                 .outcome = Some(ArcOutcome::StoppedDirectly);
             app.update();
-            advance(&mut app, REROLL_COOLDOWN_SECONDS + 1.0);
+            advance(&mut app, director::QUIET_AFTER_RESOLUTION_SECONDS + 1.0);
             assert_ne!(
                 app.world().resource::<Campaign>().sole().antag,
                 AntagId::Blob
@@ -3214,7 +3265,7 @@ mod tests {
             .sole_mut()
             .outcome = Some(ArcOutcome::StoppedDirectly);
         app.update();
-        advance(&mut app, REROLL_COOLDOWN_SECONDS + 1.0);
+        advance(&mut app, director::QUIET_AFTER_RESOLUTION_SECONDS + 1.0);
         let campaign = app.world().resource::<Campaign>();
         assert_eq!(campaign.sole().id, CampaignId(2));
         assert_eq!(

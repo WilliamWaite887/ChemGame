@@ -1895,7 +1895,7 @@ fn real_intake_records_completed_upkeep_odd_requests_and_bargain_outcomes_once()
     assert_eq!(app.world().resource::<AiProgress>().fed, 1);
     assert_eq!(app.world().resource::<AiStation>().trust, trust);
 
-    for honest in [true, false] {
+    for (delivered, honest) in [true, false].into_iter().enumerate() {
         let mut progress = rogue_progress(&ai_campaign());
         progress.bargain = Some(Bargain {
             reagent: "silicon".into(),
@@ -1925,6 +1925,20 @@ fn real_intake_records_completed_upkeep_odd_requests_and_bargain_outcomes_once()
         assert_eq!(
             app.world().resource::<AiProgress>().sync_left,
             600.0 - script().bargain_sync_cost
+        );
+        let receipt = format!(
+            "transfer advanced to {}%",
+            app.world().resource::<AiProgress>().percent(&script())
+        );
+        assert_eq!(
+            app.world()
+                .resource::<RadioLog>()
+                .entries
+                .iter()
+                .filter(|line| line.text.contains(&receipt))
+                .count(),
+            delivered + 1,
+            "kept or broken, the receipt shows what the bargain cost the transfer"
         );
         pour(&mut app);
         assert_eq!(
