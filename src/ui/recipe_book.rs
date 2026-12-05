@@ -6,6 +6,8 @@ use crate::recipe_focus::Batch;
 use bevy::input_focus::{FocusCause, InputFocus};
 use chem_sim::{Reaction, ReactionProcess};
 
+pub(super) mod incident_page;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ManualPicker {
     Purpose,
@@ -23,6 +25,10 @@ pub(super) enum ManualOrigin {
     Experiment,
     Stock(crate::orders::Remedy),
     Recipe(ReactionId),
+    Incident {
+        id: crate::arc::CampaignId,
+        example: Option<(ReactionId, Units)>,
+    },
     Notebook {
         in_book: bool,
         drawer: bool,
@@ -49,6 +55,7 @@ pub(super) enum ManualFocus {
     Stock(ReactionId, crate::orders::Remedy),
     Notebook(ReactionId, Option<reference::guide::Method>),
     Guide(ReactionId),
+    IncidentRecipe(ReactionId),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -83,6 +90,7 @@ pub(super) enum ManualPane {
     Map(ReactionId),
     Stock(Department, Option<crate::orders::Remedy>),
     Backpack,
+    Incident(Option<crate::arc::CampaignId>),
 }
 
 #[derive(Resource, Default)]
@@ -137,6 +145,18 @@ impl BookView {
         self.manual_focus = Some(ManualFocus::Return);
     }
 
+    pub(super) fn open_incident(&mut self, id: crate::arc::CampaignId) {
+        self.tab = BookTab::Incidents;
+        self.incident = Some(id);
+        self.returning_to_incident = false;
+        self.reset_manual_detail();
+        self.manual.origins.clear();
+        self.manual.searching = false;
+        self.manual.picker = None;
+        self.held_slot = None;
+        self.notebook.drawer = None;
+    }
+
     pub(super) fn open_manual_from_notebook(
         &mut self,
         id: ReactionId,
@@ -181,6 +201,13 @@ impl BookView {
         self.reset_manual_detail();
         self.manual_focus = Some(match self.manual.origins.pop() {
             Some(ManualOrigin::Experiment) => ManualFocus::Experiment(id),
+            Some(ManualOrigin::Incident { id: incident, example }) => {
+                self.tab = BookTab::Incidents;
+                self.incident = Some(incident);
+                self.returning_to_incident = true;
+                self.manual.example = example;
+                ManualFocus::IncidentRecipe(id)
+            }
             Some(ManualOrigin::Stock(class)) => {
                 self.tab = BookTab::Stock;
                 ManualFocus::Stock(id, class)
@@ -458,6 +485,7 @@ pub(super) fn spawn_reference_book(
     fonts: &reference::Fonts,
     scrolls: &ManualScrolls,
     compact: bool,
+    incidents: &incident_page::Shelf,
 ) {
     let manual = Manual {
         db,
@@ -475,6 +503,7 @@ pub(super) fn spawn_reference_book(
         BookTab::Recipes => manual_purpose(view.category).1,
         BookTab::Stock => department_accent(view.stock_department.unwrap_or(Department::Medical)),
         BookTab::Backpack => LABEL_INK,
+        BookTab::Incidents => incident_page::ACCENT,
     };
     commands
         .spawn((
@@ -570,6 +599,9 @@ pub(super) fn spawn_reference_book(
                     if !(compact && view.tab == BookTab::Recipes && view.open_recipe.is_some()) {
                         page.spawn(manual_row()).with_children(|tabs| {
                             for (index, tab) in BookTab::ALL.into_iter().enumerate() {
+                                if tab == BookTab::Incidents && !incidents.available() {
+                                    continue;
+                                }
                                 let item = manual_button(
                                     tabs,
                                     fonts,
@@ -585,6 +617,7 @@ pub(super) fn spawn_reference_book(
                                     BookTab::Recipes => BookIcon::Book,
                                     BookTab::Stock => BookIcon::Orders,
                                     BookTab::Backpack => BookIcon::Inputs,
+                                    BookTab::Incidents => BookIcon::Critical,
                                 };
                                 manual_control_icon(
                                     tabs,
@@ -635,6 +668,7 @@ pub(super) fn spawn_reference_book(
                                 .with_children(|pane| backpack_body(pane, view, carried, icons));
                         }
                         BookTab::Stock => stock_book(content, &manual, stock),
+                        BookTab::Incidents => incident_page::body(content, &manual, incidents),
                         BookTab::Recipes => {
                             manual.recipes(content, career_stage, successes, orders)
                         }
@@ -1964,6 +1998,7 @@ impl Manual<'_> {
                 format!("Back to {}", product_name(self.db, *parent))
             }
             Some(ManualOrigin::Notebook { .. }) => "Back to Bench Reference".into(),
+            Some(ManualOrigin::Incident { .. }) => "Back to incident".into(),
             _ => "Back to results".into(),
         };
         let back = manual_button(

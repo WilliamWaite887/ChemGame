@@ -174,7 +174,7 @@
         cornered: "You should have kept walking.",
         recovered: "Back off. I'm not finished here.",
         secured: "Operative secured and the cartridge accounted for. Security is taking them off your hands.",
-        withdrawn: "The {noun} walked off through Cargo and hasn't come back. Whatever they were after, they didn't get it.",
+        withdrawn: "The assay cartridge is still aboard. The {noun} got away through Receiving, but the theft was prevented.",
         extracted: "Cargo's last shipment just went out. The assay cartridge was in it, and the {noun} is nowhere to be found.",
         clamp_tag: "The dead clamp has a pairing tag on it. It matches a routing tag on something in Cargo's outgoing freight.",
         crate_tag: "The searched Cargo crate has residue around its routing tag. Security will send Chemistry a swab; the tag alone does not identify who handled it.",

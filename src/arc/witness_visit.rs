@@ -17,6 +17,7 @@ use serde::Deserialize;
 
 use super::discovery::{where_seen, ArcLogLine, Sighted};
 use super::{AntagId, Campaign, CampaignId};
+use super::discovery::WitnessFollowup;
 use crate::analysis_reports::{AnalyzerSnapshot, SampleFindings};
 use crate::body::{Bloodstream, Body};
 use crate::containers::{Container, ContainerKind};
@@ -147,7 +148,12 @@ fn dispatch(
             .and_then(|campaign| campaign.active_by_antag_mut(sighting.antag))
             .filter(|arc| arc.outcome.is_none())
         {
-            arc.sighted = true;
+            if !arc.sighted {
+                arc.sighted = true;
+            }
+        }
+        if sighting.followup == WitnessFollowup::RadioOnly {
+            continue;
         }
         let first = campaign
             .as_deref()
@@ -179,6 +185,7 @@ fn dispatch(
             .evidence
             .iter()
             .find(|def| def.antag == sighting.antag)
+            .filter(|_| sighting.followup == WitnessFollowup::Sample)
             .filter(|_| mail.reserve(&[None], &[]).is_some());
         let account = match evidence {
             Some(def) => format!("{}\n\n{}", sighting.text, def.posted),
@@ -494,23 +501,18 @@ mod tests {
         )
     }
 
-    /// Falsified by a typo'd reagent key, which would post an empty bottle,
-    /// or an antagonist with no sample to leave.
+    /// A typo'd reagent key would post an empty bottle.
     #[test]
-    fn every_antagonist_leaves_a_sample_of_real_chemistry() {
+    fn every_authored_sample_contains_real_chemistry() {
         let script = script();
         let db = db();
-        for antag in AntagId::ALL {
-            let def = script
-                .evidence
-                .iter()
-                .find(|def| def.antag == antag)
-                .unwrap_or_else(|| panic!("{antag:?} leaves nothing to find"));
+        assert!(script.evidence.iter().all(|def| def.antag != AntagId::Spy));
+        for def in &script.evidence {
             assert!(def.label.contains("{where}"));
             for (key, units) in &def.contents {
                 assert!(
                     db.reagents.id_of(key).is_some(),
-                    "{antag:?}: no reagent '{key}'"
+                    "{:?}: no reagent '{key}'", def.antag,
                 );
                 assert!(*units > 0);
             }
@@ -617,7 +619,7 @@ mod tests {
         };
         let first = resident(&mut app, "Porter Lin");
         let second = resident(&mut app, "Porter Abe");
-        let sighting = |app: &mut App, name: &str| {
+        let sighting = |app: &mut App, name: &str, followup: WitnessFollowup| {
             app.world_mut().write_message(Sighted {
                 antag: AntagId::Blob,
                 witness: super::super::discovery::Witness {
@@ -626,6 +628,7 @@ mod tests {
                 },
                 at: Vec3::ZERO,
                 text: "It's warm.".into(),
+                followup,
             });
             app.update();
         };
@@ -633,11 +636,13 @@ mod tests {
         let heard_of = |app: &App| app.world().resource::<Campaign>().sole().sighted;
 
         assert!(!heard_of(&app));
-        sighting(&mut app, "Porter Lin");
+        sighting(&mut app, "Porter Lin", WitnessFollowup::RadioOnly);
         assert!(
             heard_of(&app),
             "known from the first report, before anyone walks"
         );
+        assert!(app.world().get::<WitnessVisit>(first).is_none());
+        sighting(&mut app, "Porter Lin", WitnessFollowup::Sample);
         let visit = app
             .world()
             .get::<WitnessVisit>(first)
@@ -649,7 +654,7 @@ mod tests {
             "its room held on the way"
         );
 
-        sighting(&mut app, "Porter Abe");
+        sighting(&mut app, "Porter Abe", WitnessFollowup::Sample);
         assert!(
             app.world().get::<WitnessVisit>(second).is_none(),
             "one witness per arc, even while the first is still walking"
@@ -669,7 +674,7 @@ mod tests {
 
         // Their visit over (or the game reloaded), the arc still sends nobody.
         app.world_mut().entity_mut(first).remove::<WitnessVisit>();
-        sighting(&mut app, "Porter Abe");
+        sighting(&mut app, "Porter Abe", WitnessFollowup::Sample);
         assert!(app.world().get::<WitnessVisit>(second).is_none());
     }
 

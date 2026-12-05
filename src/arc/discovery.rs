@@ -89,6 +89,14 @@ pub struct Sighted {
     pub witness: Witness,
     pub at: Vec3,
     pub text: String,
+    pub followup: WitnessFollowup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WitnessFollowup {
+    RadioOnly,
+    Account,
+    Sample,
 }
 
 /// One line for an antagonist's playtest log (`spylog.txt`, `cultlog.txt`…).
@@ -113,6 +121,7 @@ impl Sightings<'_> {
         witness: &Witness,
         at: Vec3,
         text: impl Into<String>,
+        followup: WitnessFollowup,
     ) {
         if let Some(sighted) = self.sighted.as_mut() {
             sighted.write(Sighted {
@@ -120,6 +129,7 @@ impl Sightings<'_> {
                 witness: witness.clone(),
                 at,
                 text: text.into(),
+                followup,
             });
         }
     }
@@ -131,9 +141,10 @@ impl Sightings<'_> {
         witness: &Witness,
         at: Vec3,
         text: impl Into<String>,
+        followup: WitnessFollowup,
     ) -> crate::radio::RadioEntry {
         let text = text.into();
-        self.saw(antag, witness, at, text.clone());
+        self.saw(antag, witness, at, text.clone(), followup);
         report(witness, text)
     }
 }

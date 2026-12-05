@@ -183,6 +183,8 @@ pub struct MissingLine {
     /// Seconds after the victim was left.
     pub after: f32,
     pub line: String,
+    #[serde(default)]
+    pub localized: bool,
 }
 
 /// `{victim}` is the resident it fed on and `{where}` the room they were left
@@ -229,7 +231,7 @@ pub struct Lines {
 
 impl Lines {
     /// What the board says, from what the station has actually found out.
-    fn lead(&self, op: &Operation, victim: &str, victim_room: &str) -> Option<String> {
+    fn lead(&self, op: &Operation, script: &ChangelingScript, victim: &str, victim_room: &str) -> Option<String> {
         let line = if op.resolved() {
             return None;
         } else if op.revealed {
@@ -244,6 +246,8 @@ impl Lines {
             &self.lead_attack
         } else if op.victim_found {
             &self.lead_found
+        } else if op.localized_report(script) {
+            return Some(format!("{victim} was last seen {victim_room}."));
         } else if op.missing_said > 0 {
             &self.lead_missing
         } else {
@@ -258,7 +262,7 @@ fn fill(line: &str, victim: &str, place: &str) -> String {
 }
 
 impl ChangelingScript {
-    fn site(&self, spots: &CrisisSpots, role: SiteRole) -> Option<Vec3> {
+    pub(crate) fn site(&self, spots: &CrisisSpots, role: SiteRole) -> Option<Vec3> {
         let def = self.sites.iter().find(|site| site.role == role)?;
         spots.get(&def.spot).map(|transform| transform.translation)
     }
@@ -395,6 +399,10 @@ pub struct Watch {
 }
 
 impl Operation {
+    pub(crate) fn localized_report(&self, script: &ChangelingScript) -> bool {
+        script.missing.iter().take(usize::from(self.missing_said)).any(|report| report.localized)
+    }
+
     fn new(campaign: CampaignId, script: &ChangelingScript) -> Self {
         Self {
             campaign,
@@ -1205,9 +1213,9 @@ fn drive_operation(
 
     // The victim: missing until somebody finds them, then a patient like
     // anyone else; awake, they say what happened.
-    let left_in = script
-        .site(&spots, SiteRole::Victim)
-        .map_or_else(String::new, where_seen);
+    use crate::arc::discovery::WitnessFollowup;
+    let victim_site = script.site(&spots, SiteRole::Victim);
+    let left_in = victim_site.map_or_else(String::new, where_seen);
     if let Ok((victim, at, body, blood, member, unannounced, collapse_reported)) = victims.single()
     {
         op.victim_damage = body.0.damage;
@@ -1260,9 +1268,21 @@ fn drive_operation(
                 if !awake {
                     let line = say_it(&script.lines.victim_found);
                     let entry = match finder.and_then(|finder| crew.get(finder).ok()) {
-                        Some((_, finder, ..)) => {
-                            RadioEntry::new(crate::radio::channel_for(&finder.role), line)
-                                .speaker(finder.name.clone())
+                        Some((_, finder, from, _)) => {
+                            let witness = crate::arc::discovery::Witness {
+                                name: finder.name.clone(),
+                                role: finder.role.clone(),
+                            };
+                            let followup = if victim_site.is_some_and(|site| {
+                                at.translation.distance(site) <= 2.0
+                                    && clear_line(from.translation, site, &solids)
+                                    && !smoke.hides(from.translation, site)
+                            }) {
+                                WitnessFollowup::Sample
+                            } else {
+                                WitnessFollowup::RadioOnly
+                            };
+                            sightings.report(AntagId::Changeling, &witness, at.translation, line, followup)
                         }
                         None => RadioEntry::new(RadioChannel::Medical, line),
                     };
@@ -1325,6 +1345,7 @@ fn drive_operation(
                             },
                             seen_from.translation,
                             line.clone(),
+                            WitnessFollowup::RadioOnly,
                         );
                         crate::speech::say(
                             &mut commands,
@@ -1360,6 +1381,7 @@ fn drive_operation(
                                 &witness,
                                 at.translation,
                                 line.replace("{where}", &where_seen(at.translation)),
+                                WitnessFollowup::RadioOnly,
                             )
                             .negative(),
                     );
@@ -1524,6 +1546,7 @@ fn drive_operation(
                                 .lines
                                 .departure_seen
                                 .replace("{where}", &where_seen(at)),
+                            WitnessFollowup::RadioOnly,
                         )
                         .negative(),
                 );
@@ -1689,7 +1712,7 @@ fn sync_world(
         crate::arc::discovery::where_seen(areas.as_deref(), site)
     });
     let victim = op.victim_name.as_deref().unwrap_or("Someone");
-    let wanted_lead = ChangelingLead(script.lines.lead(op, victim, &victim_room));
+    let wanted_lead = ChangelingLead(script.lines.lead(op, script, victim, &victim_room));
     match (scraps.single_mut().ok(), op.resolved()) {
         (Some((scrap, ..)), true) => commands.entity(scrap).despawn(),
         (Some((_, mut lead)), false) => {

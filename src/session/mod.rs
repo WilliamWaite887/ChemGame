@@ -143,6 +143,7 @@ pub(crate) fn clear_session_state(world: &mut World) {
     world.remove_resource::<crate::saves::SaveSlot>();
     // Armed fresh on the way back in by each thread's own `arm_spawner`.
     world.remove_resource::<crate::showdown::Showdown>();
+    world.remove_resource::<crate::showdown::SavedRitual>();
 }
 
 /// Puts one resource back to its default, if the app has it at all.

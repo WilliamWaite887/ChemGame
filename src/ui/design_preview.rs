@@ -940,6 +940,39 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                 );
             }
         }
+        "manual-incident" => {
+            use crate::arc::{AntagId, CampaignId, Mode};
+            use crate::arc::incidents::{Incident, Step, Supply};
+
+            let mut roster = Campaign::new(AntagId::Blob, Mode::Chemist, 0);
+            let blob = roster.sole().id;
+            let cult = CampaignId(roster.next_id);
+            let mut second = Campaign::new(AntagId::Cult, Mode::Chemist, 0).active.remove(0);
+            second.id = cult;
+            roster.active.push(second);
+            roster.next_id += 1;
+            roster.remember_incident(AntagId::Blob, blob);
+            roster.remember_incident(AntagId::Cult, cult);
+            roster.active_by_id_mut(blob).unwrap().incident = Some(Incident {
+                clue: "A rubbery sheath protects the living tissue underneath.".into(),
+                place: "Lower maintenance under Service, via the south stair".into(),
+                step: Step::OpenGrowth,
+                confirmed: false,
+                progress: None,
+                supplies: vec![Supply { key: "space_cleaner".into(), amount: Some(Units::ONE) }],
+            });
+            roster.active_by_id_mut(cult).unwrap().incident = Some(Incident {
+                clue: "The station is collecting reports of strange markings.".into(),
+                place: "Standing board and department requests".into(),
+                step: Step::FindWard,
+                confirmed: false,
+                progress: None,
+                supplies: Vec::new(),
+            });
+            world.insert_resource(roster);
+            world.entity_mut(player).insert(InteractionMode::ReadingBook(None));
+            world.resource_mut::<BookView>().open_incident(blob);
+        }
         "recipe-book" | "recipe-book-fertiliser" | "recipe-book-fertiliser-late" => {
             let fertiliser = case.starts_with("recipe-book-fertiliser");
             let order = if fertiliser {
@@ -1748,6 +1781,24 @@ fn render_ui_design_previews() {
                     "{case}: reading pane {pane:?} extends past the Field Manual {shell:?}"
                 );
             }
+            if case == "manual-incident" {
+                let (row, recipe) = world
+                    .query::<(&PanelAction, &ComputedNode, &UiGlobalTransform, &ChildOf)>()
+                    .iter(world)
+                    .find_map(|(action, node, transform, parent)| {
+                        matches!(action, PanelAction::OpenIncidentRecipe(..)).then(|| {
+                            (parent.parent(), Rect::from_center_size(transform.translation, node.size()))
+                        })
+                    })
+                    .expect("the current incident links to its recipe");
+                let card = world.get::<ChildOf>(row).unwrap().parent();
+                let card = Rect::from_center_size(
+                    world.get::<UiGlobalTransform>(card).unwrap().translation,
+                    world.get::<ComputedNode>(card).unwrap().size(),
+                );
+                assert!(recipe.height() > 0.0 && recipe.min.cmpge(card.min - Vec2::ONE).all()
+                    && recipe.max.cmple(card.max + Vec2::ONE).all(), "recipe {recipe:?} overflows {card:?}");
+            }
             if case == "recipe-copy-bicaridine" {
                 let (pane, transform) = world
                     .query::<(&ManualPane, &ComputedNode, &UiGlobalTransform)>()
@@ -2070,6 +2121,7 @@ fn render_ui_design_previews() {
         "recipe-copy-hint-poor",
         "manual-search",
         "manual-stock",
+        "manual-incident",
     ] {
         if !capture(case) {
             continue;
@@ -2190,6 +2242,7 @@ fn render_ui_design_previews() {
         "recipe-copy-bicaridine",
         "manual-search",
         "manual-stock",
+        "manual-incident",
         "order-hud-busy",
     ] {
         if !capture(case) {
@@ -2248,6 +2301,7 @@ fn render_ui_design_previews() {
             "recipe-copy-hint-free",
             "manual-search",
             "manual-stock",
+            "manual-incident",
             "order-hud-busy",
         ] {
             if !capture(case) {

@@ -9,7 +9,7 @@ use rand::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::*;
-use crate::arc::discovery::{crew_sighting, SIGHT_METRES};
+use crate::arc::discovery::{crew_sighting, WitnessFollowup, SIGHT_METRES};
 use crate::body::Body;
 use crate::crew::CrewMember;
 use crate::lab::Solid;
@@ -71,7 +71,9 @@ pub(super) fn report(
                     return;
                 };
                 let text = fill(line, &[("where", &console::fixture_room(&fixture.id))]);
-                radio.push(sightings.report(AntagId::Ai, &witness, at, text));
+                radio.push(sightings.report(
+                    AntagId::Ai, &witness, at, text, WitnessFollowup::RadioOnly,
+                ));
                 progress.drift_reported = true;
                 return;
             }
@@ -91,7 +93,13 @@ pub(super) fn report(
                         let core = lines.core.clone();
                         radio.push(
                             sightings
-                                .report(AntagId::Ai, &witness, at.translation, core)
+                                .report(
+                                    AntagId::Ai,
+                                    &witness,
+                                    at.translation,
+                                    core,
+                                    WitnessFollowup::RadioOnly,
+                                )
                                 .urgent(),
                         );
                         progress.reported.push(CORE.into());
@@ -129,9 +137,19 @@ pub(super) fn report(
                     DeviceRole::CameraHub => &lines.camera_hub,
                     DeviceRole::Core => &lines.core,
                 };
-                let text = fill(line, &[("where", &console::fixture_room(&spot))]);
+                let mut text = fill(line, &[("where", &console::fixture_room(&spot))]);
                 let seen_at = attacks::emitter(at);
-                radio.push(sightings.report(AntagId::Ai, &witness, seen_at, text));
+                let burned = role == DeviceRole::Terminal
+                    && progress.fixture(&spot).is_some_and(|fixture| {
+                        matches!(fixture.attack, AttackPhase::Recovery { .. })
+                    });
+                let followup = if burned {
+                    text.push_str(" There's fresh scorch on the casing.");
+                    WitnessFollowup::Sample
+                } else {
+                    WitnessFollowup::RadioOnly
+                };
+                radio.push(sightings.report(AntagId::Ai, &witness, seen_at, text, followup));
                 progress.reported.push(spot);
                 progress.discovered = true;
                 return;

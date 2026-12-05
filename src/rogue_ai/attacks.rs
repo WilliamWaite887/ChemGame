@@ -292,8 +292,10 @@ pub(super) fn attacks(
         };
         progress.fixtures[index].attack = next;
     }
-    let urgent = progress.phase == AiPhase::Purge
-        || progress
+    let answering = (progress.phase == AiPhase::Purge
+        || (progress.phase == AiPhase::Rogue && progress.transfer_warned))
+        && leases.as_deref().is_none_or(|leases| leases.room_for(id, headcount.max(1)));
+    let urgent = answering || progress
             .fixtures
             .iter()
             .any(|fixture| fixture.live() && matches!(fixture.attack, AttackPhase::Warning { .. }));

@@ -107,7 +107,7 @@ pub fn ceiling(band: StabilityBand, stage: CareerStage, cruising: bool) -> usize
 /// director's load; one nobody has noticed is still free to be joined by
 /// another. All three are saved.
 pub fn known_to_player(arc: &CampaignArc) -> bool {
-    arc.sighted || arc.reveal != Reveal::Hidden || !arc.exposed.is_empty()
+    arc.incident.is_some() || arc.sighted || arc.reveal != Reveal::Hidden || !arc.exposed.is_empty()
 }
 
 // ponytail: untuned load tables, indexed by live arcs (3 = three or more).

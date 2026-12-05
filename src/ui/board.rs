@@ -1143,6 +1143,11 @@ pub(super) fn draw_arc_evidence(panel: &mut ChildSpawnerCommands, arc: &ArcHeadl
     if let (Some(case), None) = (&arc.case_line, arc.resolved) {
         panel.spawn(label(format!("Case file: {case}"), 14.0, TEXT));
     }
+    if let Some(id) = arc.incident_guide {
+        panel.spawn(wrap_row()).with_children(|row| {
+            row.spawn(styled_button("Open incident in Field Manual", PanelAction::OpenIncident(id), ButtonTone::Primary));
+        });
+    }
     if !arc.exposed.is_empty() && arc.resolved.is_none() {
         panel.spawn(label(
             format!("Persons of interest: {}.", arc.exposed.join(", ")),

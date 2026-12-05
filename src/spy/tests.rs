@@ -2083,7 +2083,7 @@ fn an_unnoticed_crate_raises_no_alarm_and_no_security() {
     assert!(op(&app).crate_noticed);
     assert!(radio_has(&app, "One of the outgoing crates"));
     assert!(walking(&app, reyes));
-    assert_eq!(lead(&mut app), Some(SpyLead::CrateLoaded));
+    assert!(matches!(lead(&mut app), Some(SpyLead::CrateLoaded(_))));
 }
 
 // -- Medical: treatment is not capture ----------------------------------------

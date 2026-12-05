@@ -196,6 +196,7 @@ pub(crate) const LAB_TERMINAL: &str = "ai.terminal.chemistry";
 /// The reactions that answer the purge's countermeasures: the EMP that drops
 /// the shield and the coolant that ends the thermal surge.
 const COUNTER_REACTIONS: [&str; 2] = ["emp", "cryostylane"];
+const FINAL_TRANSFER_SECONDS: f32 = 60.0;
 
 /// Whether the chemists could make both of [`COUNTER_REACTIONS`] from what
 /// they can dispense or produce now. Until they can, the arc roll never
@@ -457,6 +458,9 @@ pub struct AiProgress {
     #[serde(default)]
     pub fixtures: Vec<RogueFixture>,
     pub sync_left: f32,
+    /// The Bridge has aired the final transfer warning for this operation.
+    #[serde(default)]
+    pub transfer_warned: bool,
     /// Paused while an EMP has the core.
     #[serde(default)]
     pub sync_paused: f32,
@@ -516,6 +520,7 @@ impl Default for AiProgress {
             drift_total: 0.0,
             fixtures: Vec::new(),
             sync_left: 0.0,
+            transfer_warned: false,
             sync_paused: 0.0,
             discovered: false,
             reported: Vec::new(),
@@ -728,7 +733,7 @@ pub struct WitnessLines {
 }
 
 impl AiScript {
-    fn choice_line(&self) -> String {
+    pub(crate) fn choice_line(&self) -> String {
         fill(
             &self.lines.purge_choice,
             &[(
@@ -939,6 +944,7 @@ fn advance(
     mut radio: ResMut<RadioLog>,
     mut shift: Option<ResMut<crate::orders::Shift>>,
     chemists: Query<(), With<crate::player::Chemist>>,
+    mut leases: Option<ResMut<crate::arc::director::PressureLeases>>,
 ) {
     let Some(mut campaign) = campaign else { return };
     if !running(&campaign, &progress) {
@@ -999,18 +1005,61 @@ fn advance(
                     progress.bargain = None;
                 }
             }
+            let final_window = script.sync_seconds.min(FINAL_TRANSFER_SECONDS);
+            let at_final_window = progress.sync_left <= final_window;
+            if !progress.discovered
+                && !at_final_window
+                && progress.sync_left <= script.sync_seconds * 0.5
+            {
+                progress.discovered = true;
+                radio.push(
+                    RadioEntry::new(
+                        RadioChannel::Bridge,
+                        "The Bridge command core is reporting an unauthorized transfer. The command console is on the Bridge.",
+                    )
+                    .urgent()
+                    .station_wide(),
+                );
+            }
+            let can_run_final = at_final_window
+                && progress.campaign.is_some_and(|id| {
+                    leases.as_deref().is_none_or(|leases| leases.room_for(id, chemists))
+                });
+            if at_final_window && !progress.transfer_warned {
+                // Bargains and older saves can bring the transfer below the
+                // checkpoint before the station has issued its warning.
+                progress.sync_left = final_window;
+                if can_run_final {
+                    progress.transfer_warned = true;
+                    progress.discovered = true;
+                    radio.push(
+                        RadioEntry::new(
+                            RadioChannel::Bridge,
+                            "Unauthorized transfer at the Bridge command core. Lockdown is imminent. Bring up the core's manual purge.",
+                        )
+                        .urgent()
+                        .station_wide(),
+                    );
+                }
+            }
+            if can_run_final {
+                if let (Some(leases), Some(id)) = (leases.as_deref_mut(), progress.campaign) {
+                    leases.set(id, true);
+                }
+            }
             if progress.sync_paused > 0.0 {
                 progress.sync_paused = (progress.sync_paused - dt).max(0.0);
-            } else {
+            } else if !at_final_window || can_run_final {
                 // A purge in progress fights the transfer: it runs at half speed.
                 let rate = if progress.phase == AiPhase::Purge {
                     0.5
                 } else {
                     1.0
                 };
-                progress.sync_left = (progress.sync_left - dt * rate).max(0.0);
+                let floor = if can_run_final { 0.0 } else { final_window };
+                progress.sync_left = (progress.sync_left - dt * rate).max(floor);
             }
-            if progress.sync_left <= 0.0 {
+            if can_run_final && progress.sync_left <= 0.0 {
                 progress.phase = AiPhase::Lockdown;
                 progress.lockdown_left = script.lockdown_seconds;
                 progress.purge = Purge::default();

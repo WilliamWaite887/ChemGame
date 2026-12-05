@@ -23,13 +23,14 @@
 //! test as anyone else's. Nothing is aired when they set off.
 
 use bevy::prelude::*;
+use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 
 use super::{
     spy_active, CartridgeCustody, CrateState, OperativeCustody, Script, SpyDevice, SpyOperative,
     SpyPhase, SpyState, TamperState,
 };
-use crate::arc::discovery::{crew_sighting, where_seen, SIGHT_METRES};
+use crate::arc::discovery::{crew_sighting, where_seen, WitnessFollowup, SIGHT_METRES};
 use crate::arc::{AntagId, Campaign};
 use crate::body::Body;
 use crate::crew::CrewMember;
@@ -82,13 +83,14 @@ pub enum SpyLead {
     OperativeStranded,
     OperativeSurrendered,
     #[serde(alias = "RelayTransmitting")]
-    CrateLoaded,
+    CrateLoaded(Option<u32>),
+    CartridgeStolen,
 }
 
 impl SpyLead {
     /// What the station has observed, in its own words. Hints, never orders.
-    pub fn text(self) -> Option<&'static str> {
-        Some(match self {
+    pub fn text(self) -> Option<Cow<'static, str>> {
+        let text = match self {
             SpyLead::None => return None,
             SpyLead::ClampOnLocker => {
                 "Someone has fitted a clamp to a panel on the Bridge. Nobody signed for the work."
@@ -109,19 +111,24 @@ impl SpyLead {
                 "The person of interest is hanging around Cargo with nowhere left to go."
             }
             SpyLead::OperativeSurrendered => "The person of interest has stopped resisting.",
-            SpyLead::CrateLoaded => {
+            SpyLead::CrateLoaded(Some(remaining)) => return Some(format!(
+                "A tagged crate in Cargo carries the cartridge. Cargo dispatches until it ships: {remaining}."
+            ).into()),
+            SpyLead::CrateLoaded(None) => {
                 "One of the crates waiting to ship out of Cargo carries a tag that isn't on any manifest."
             }
-        })
+            SpyLead::CartridgeStolen => "Security confirmed that the assay cartridge was taken from the Bridge. It has not left the station yet.",
+        };
+        Some(text.into())
     }
 }
 
-fn lead(op: &super::SpyOperation) -> SpyLead {
+pub(crate) fn lead(op: &super::SpyOperation) -> SpyLead {
     if op.phase == SpyPhase::Resolved {
         return SpyLead::None;
     }
     if op.freight == CrateState::Loaded && op.crate_noticed {
-        return SpyLead::CrateLoaded;
+        return SpyLead::CrateLoaded(op.dispatches_left);
     }
     if op.identified() {
         match op.custody {
@@ -138,6 +145,9 @@ fn lead(op: &super::SpyOperation) -> SpyLead {
     }
     if op.cartridge == CartridgeCustody::World {
         return SpyLead::CartridgeSafe;
+    }
+    if op.pulled_out && matches!(op.cartridge, CartridgeCustody::Operative | CartridgeCustody::Crate) {
+        return SpyLead::CartridgeStolen;
     }
     match op.tamper {
         TamperState::Installing | TamperState::Armed if op.tamper_reported => {
@@ -215,6 +225,7 @@ pub(super) fn update_case(
                             .lines
                             .tamper_report
                             .replace("{where}", &where_seen(areas.as_deref(), at)),
+                        WitnessFollowup::Account,
                     ),
                 );
             }
@@ -233,7 +244,7 @@ pub(super) fn update_case(
                     .cover(script)
                     .fill(&script.lines.witnessed_carrying)
                     .replace("{where}", &where_seen(areas.as_deref(), at));
-                radio.push(sightings.report(AntagId::Spy, &witness, at, text).urgent());
+                radio.push(sightings.report(AntagId::Spy, &witness, at, text, WitnessFollowup::Account).urgent());
             }
         }
         // A loaded crate is noticed by Cargo's own people, who know what
@@ -255,6 +266,7 @@ pub(super) fn update_case(
                                 .lines
                                 .crate_notice
                                 .replace("{where}", &where_seen(areas.as_deref(), at)),
+                            WitnessFollowup::Account,
                         )
                         .urgent(),
                 );
@@ -597,7 +609,9 @@ mod tests {
             "nobody has heard it yet"
         );
         op.crate_noticed = true;
-        assert_eq!(lead(&op), SpyLead::CrateLoaded);
+        op.dispatches_left = Some(2);
+        assert_eq!(lead(&op), SpyLead::CrateLoaded(Some(2)));
+        assert!(lead(&op).text().unwrap().contains("ships: 2"));
         op.phase = SpyPhase::Resolved;
         assert_eq!(lead(&op), SpyLead::None);
     }
@@ -612,7 +626,8 @@ mod tests {
             SpyLead::OperativeLoose,
             SpyLead::OperativeStranded,
             SpyLead::OperativeSurrendered,
-            SpyLead::CrateLoaded,
+            SpyLead::CrateLoaded(Some(2)),
+            SpyLead::CartridgeStolen,
         ] {
             let text = lead.text().expect("text");
             for order in ["Lead:", "cut it", "seize", "secure them", "Stop"] {

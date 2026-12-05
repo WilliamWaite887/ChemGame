@@ -59,7 +59,7 @@
     missing: [
         (after: 60.0, line: "Has anyone seen {victim}? Stepped out a while ago and never came back."),
         (after: 150.0, line: "Still no sign of {victim}. Not answering the radio, either."),
-        (after: 240.0, line: "Last anyone saw, {victim} was {where}. Somebody should go and look."),
+        (after: 240.0, line: "Last anyone saw, {victim} was {where}. Somebody should go and look.", localized: true),
     ],
     // Security answers a revealed organism: up to two officers chase it, and
     // one standing over it once it is down tries to finish it. Each try is a
@@ -97,12 +97,12 @@
         heard_knock: "There's a tapping in the pipes {where}. Slow. Like someone who can't stop.",
         contained: "The case latch drops. Whatever wore that courier won't be leaving.",
         escaped: "Receiving's hatch cycled shut behind something. It's gone, wearing someone else's face.",
-        scrap: "A fold of pale, ridged skin, still warm. Where it touched the cold deck plating it has gone stiff and still.",
+        scrap: "A fold of pale, ridged skin, still warm. Where it touched the cold deck plating it has gone stiff and still. A torn Service visitor's pass is caught in the folds.",
         // The board's case line: what the station has found out, never what
         // to do.
         lead_missing: "{victim} has gone missing. Their department hasn't seen them in a while.",
         lead_found: "{victim} was found {where}, drained, with a scrap of strange skin beside them.",
-        lead_attack: "{victim} was left for dead {where}. The scrap of skin beside them goes stiff where it's cold.",
+        lead_attack: "{victim} was left for dead {where}. The tissue there goes stiff where it's cold. It was caught on a pass from the Service visitor post.",
         lead_named: "{victim} says the courier waiting in Service did it, and its hand went wrong.",
         lead_departed: "The courier has left Service, heading toward Cargo.",
         lead_hatch: "Receiving's outer hatch is cycling and nobody signed for it.",

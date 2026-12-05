@@ -120,7 +120,7 @@ pub struct RequestShowdown {
 }
 
 /// The live showdown. Absent means none is running.
-#[derive(Resource)]
+#[derive(Resource, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Showdown {
     /// Stable owner so a future second active campaign cannot resolve the
     /// wrong confrontation.
@@ -138,7 +138,22 @@ pub struct Showdown {
     ritual: bool,
 }
 
+/// Saved clock and seal progress. The altar and its defenders are embodied
+/// again by `arm_showdown` once the station map is ready.
+#[derive(Resource, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedRitual(Showdown);
+
+impl SavedRitual {
+    pub(crate) fn campaign(&self) -> crate::arc::CampaignId {
+        self.0.campaign
+    }
+}
+
 impl Showdown {
+    pub(crate) fn save_ritual(&self) -> Option<SavedRitual> {
+        self.ritual.then(|| SavedRitual(self.clone()))
+    }
+
     #[cfg(test)]
     pub(crate) fn test_ritual(
         campaign: crate::arc::CampaignId,
@@ -160,6 +175,10 @@ impl Showdown {
     pub(crate) fn status(&self) -> (f32, Units, Units) {
         (self.deadline, self.treated, self.needed)
     }
+}
+
+pub(crate) fn seal_needed(script: &crate::arc::ArcScript, extra_wards: usize) -> Units {
+    Units::whole((script.showdown.cure_units_needed as i32 - extra_wards as i32 * 2).max(6))
 }
 
 // ---------------------------------------------------------------------------
@@ -272,6 +291,7 @@ fn arm_showdown(
     script: Option<Res<Script>>,
     campaign: Option<Res<Campaign>>,
     live: Option<Res<Showdown>>,
+    restoring: Option<Res<SavedRitual>>,
     mut requested: MessageReader<RequestShowdown>,
     spots: Res<CrisisSpots>,
     mut missing_spot_reported: Local<bool>,
@@ -303,7 +323,8 @@ fn arm_showdown(
         .arcs()
         .filter(|arc| arc.legacy_live())
         .filter(|arc| {
-            forced.contains(&arc.id)
+            restoring.as_ref().is_some_and(|rite| rite.campaign() == arc.id)
+                || forced.contains(&arc.id)
                 || (arc.plot >= script.showdown_at && leases.room_for(arc.id, chemists))
         })
         .min_by_key(|arc| arc.id.0)
@@ -447,14 +468,17 @@ fn arm_showdown(
     });
     let haste = (congregation as f32 * CONVERT_HASTE_SECONDS).min(MAX_CONVERT_HASTE_SECONDS);
     leases.set(campaign.id, true);
+    if let Some(saved) = restoring.filter(|rite| ritual && rite.campaign() == campaign.id) {
+        commands.insert_resource(saved.0.clone());
+        commands.remove_resource::<SavedRitual>();
+        return;
+    }
     commands.insert_resource(Showdown {
         campaign: campaign.id,
         deadline: script.showdown.deadline_seconds + extra_wards as f32 * 8.0 - haste,
         next_vent: script.showdown.gas_every_seconds + extra_wards as f32 * 1.5,
         treated: Units::whole(0),
-        needed: Units::whole(
-            (script.showdown.cure_units_needed as i32 - extra_wards as i32 * 2).max(6),
-        ),
+        needed: seal_needed(&script, extra_wards),
         ritual,
     });
     // Immediate, not delayed: this is the one moment in the game where the
@@ -1009,6 +1033,22 @@ mod tests {
             .map(|(_, _, transform)| transform.translation)
             .collect();
         assert_eq!(spawned, vec![TEST_BREACH_SPOT]);
+    }
+
+    #[test]
+    fn a_saved_ritual_rebuilds_the_altar_with_its_partial_seal_and_timers() {
+        let mut app = showdown_app(AntagId::Cult);
+        let mut ritual = Showdown::test_ritual(
+            crate::arc::CampaignId(1), 47.0, Units::whole(14), Units::whole(38),
+        );
+        ritual.next_vent = 7.5;
+        let saved = ron::to_string(&ritual.save_ritual().unwrap()).unwrap();
+        app.insert_resource(ron::from_str::<SavedRitual>(&saved).unwrap());
+        app.update();
+        assert_eq!(*app.world().resource::<Showdown>(), ritual);
+        assert!(!app.world().contains_resource::<SavedRitual>());
+        let world = app.world_mut();
+        assert_eq!(world.query::<&Breach>().iter(world).count(), 1);
     }
 
     #[test]

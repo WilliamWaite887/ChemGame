@@ -743,6 +743,9 @@ pub(super) fn open(
             continue;
         };
         if device.role.has_console() {
+            if hostile && (device.role == DeviceRole::Core || device.rogue) {
+                progress.discovered = true;
+            }
             if sessions
                 .active
                 .iter()

@@ -598,6 +598,50 @@ fn drift_turns_silently_and_seizes_its_opening_fixtures() {
 }
 
 #[test]
+fn a_final_transfer_waits_for_a_slot_and_airing_the_warning_once() {
+    use crate::arc::director::PressureLeases;
+    let campaign = ai_campaign();
+    let ai = campaign.sole().id;
+    let other = CampaignId(99);
+    let mut progress = rogue_progress(&campaign);
+    progress.sync_left = 2.0;
+    let mut app = phase_app(progress);
+    app.init_resource::<PressureLeases>().add_systems(Update, advance);
+    app.world_mut().resource_mut::<PressureLeases>().set(other, true);
+    app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(250));
+    app.update();
+    let progress = app.world().resource::<AiProgress>();
+    assert_eq!(progress.sync_left, FINAL_TRANSFER_SECONDS);
+    assert!(!progress.transfer_warned);
+    assert!(app.world().resource::<RadioLog>().entries.is_empty());
+
+    app.world_mut().resource_mut::<PressureLeases>().set(other, false);
+    app.update();
+    let progress = app.world().resource::<AiProgress>();
+    assert!(progress.discovered && progress.transfer_warned);
+    assert_eq!(progress.sync_left, FINAL_TRANSFER_SECONDS - 0.25);
+    assert!(!app.world().resource::<PressureLeases>().room_for(other, 1));
+    assert!(app.world().resource::<PressureLeases>().room_for(ai, 1));
+    assert_eq!(lines_containing(&app, "Unauthorized transfer"), 1);
+    app.update();
+    assert_eq!(lines_containing(&app, "Unauthorized transfer"), 1);
+}
+
+#[test]
+fn an_unreported_rogue_core_gives_a_public_lead_before_the_final_window() {
+    let campaign = ai_campaign();
+    let mut progress = rogue_progress(&campaign);
+    progress.sync_left = script().sync_seconds * 0.5;
+    let mut app = phase_app(progress);
+    app.add_systems(Update, advance);
+    app.update();
+    let progress = app.world().resource::<AiProgress>();
+    assert!(progress.discovered);
+    assert!(!progress.transfer_warned);
+    assert_eq!(lines_containing(&app, "reporting an unauthorized transfer"), 1);
+}
+
+#[test]
 fn nobody_reports_the_ai_until_crew_can_see_it() {
     let campaign = ai_campaign();
     let mut app = phase_app(rogue_progress(&campaign));

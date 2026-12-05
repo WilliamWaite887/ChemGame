@@ -143,8 +143,7 @@ pub struct CultProgress {
     pub campaign: Option<crate::arc::CampaignId>,
     /// Department reports earned while no active objective needed one.
     pub banked_intel: usize,
-    /// Once true, reloading may restart the confrontation but never return to
-    /// the investigation phase.
+    /// Once true, the campaign resumes at the confrontation on reload.
     pub finale_started: bool,
     /// How many landed waves have already planted their convert. Behind
     /// `next_stage` only while no eligible resident has been found yet.
@@ -299,7 +298,7 @@ impl CultScript {
     ///
     /// The altar is unconditional — present in the world from the moment the
     /// map loads, gated on no stage — so it is also the very first slot.
-    fn altar_ward_index() -> usize {
+    pub(crate) fn altar_ward_index() -> usize {
         0
     }
 
@@ -310,7 +309,7 @@ impl CultScript {
     /// `save_restore_waits_for_the_map_and_never_wraps_incident_spots`,
     /// which authors more to prove positions stay stable regardless), so the
     /// block size has to come from what a stage actually declares.
-    fn stage_ward_base(&self, stage_index: usize) -> usize {
+    pub(crate) fn stage_ward_base(&self, stage_index: usize) -> usize {
         1 + self.stages[..stage_index]
             .iter()
             .map(|stage| stage.incidents.len() + 1)
@@ -1590,6 +1589,9 @@ fn handle_incident_delivery(
             || !cult_arc(campaign).is_some_and(|cult| cult.outcome.is_none() && cult.id == owner.0)
         {
             continue;
+        }
+        if !progress.reported.contains(&anchor.index) {
+            progress.reported.push(anchor.index);
         }
         let Some(container_entity) = active_hand_item(player, &active, &inventory) else {
             let hint = db

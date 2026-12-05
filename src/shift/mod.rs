@@ -1603,6 +1603,7 @@ impl Plugin for ProgressPlugin {
                 PostUpdate,
                 // The physical snapshot captures this frame's bottle transfers here too.
                 persist_progress
+                    .after(crate::arc::incidents::PublishIncidents)
                     .run_if(in_state(AppState::Playing))
                     .run_if(crate::session::career_session)
                     .run_if(is_authority),
@@ -1700,6 +1701,8 @@ struct ProgressSave {
     cult_banked_intel: usize,
     #[serde(default)]
     cult_finale_started: bool,
+    #[serde(default)]
+    cult_ritual: Option<crate::showdown::SavedRitual>,
     /// How many landed waves have planted their convert. See
     /// `cult::CultProgress::seeded`.
     #[serde(default)]
@@ -2051,7 +2054,7 @@ fn load_progress(
         progress.wave_remaining = save.cult_wave_remaining;
         progress.offered_stage = save.cult_offered_stage;
         progress.banked_intel = save.cult_banked_intel;
-        progress.finale_started = save.cult_finale_started;
+        progress.finale_started = save.cult_finale_started || save.cult_ritual.is_some();
         progress.seeded = save.cult_seeded;
         progress.rite_remaining = save.cult_rite_remaining;
         progress.sacrament = save.cult_sacrament.clone();
@@ -2079,6 +2082,26 @@ fn load_progress(
                 "campaign #{}: old {antag:?} storyline handed to its replacement",
                 id.0
             );
+        }
+        let cult_owner = campaign.active_by_antag(crate::arc::AntagId::Cult).map(|arc| arc.id);
+        let cult_matches = save.cult_campaign.is_none() || save.cult_campaign == cult_owner;
+        crate::arc::incidents::Clues {
+            cult_wards: if cult_matches { &save.cult_reported } else { &[] },
+            cult_rite: cult_matches && (save.cult_finale_started || save.cult_ritual.is_some()),
+            spy: save.spy_operation.as_ref(),
+            blob: Some(&save.blob_progress),
+            ai: Some(&save.ai_progress),
+            changeling: save.changeling_operation.as_ref(),
+            // Before localized reports had an explicit marker, the third
+            // authored call was the first that gave the search area.
+            changeling_localized: save.changeling_operation.as_ref().is_some_and(|op| op.missing_said >= 3),
+        }.restore(&mut campaign);
+        if let Some(rite) = save.cult_ritual.filter(|rite| {
+            campaign.active_by_id(rite.campaign()).is_some_and(|arc| {
+                arc.antag == crate::arc::AntagId::Cult && arc.outcome.is_none()
+            })
+        }) {
+            commands.insert_resource(rite);
         }
         commands.insert_resource(campaign);
     }
@@ -2224,6 +2247,8 @@ pub struct CovertPersistence<'w> {
     /// regeneration or undo a rupture.
     pub changeling: Option<ResMut<'w, crate::changeling::ChangelingState>>,
     pub admission: Option<ResMut<'w, crate::arc::director::Admission>>,
+    showdown: Option<Res<'w, crate::showdown::Showdown>>,
+    restoring_ritual: Option<Res<'w, crate::showdown::SavedRitual>>,
     medical_db: Option<Res<'w, crate::chem_data::ChemDb>>,
     time: Option<Res<'w, Time>>,
 }
@@ -2301,6 +2326,9 @@ fn persist_progress(
             .as_ref()
             .map(|p| p.finale_started)
             .unwrap_or(false),
+        cult_ritual: covert.showdown.as_deref()
+            .and_then(crate::showdown::Showdown::save_ritual)
+            .or_else(|| covert.restoring_ritual.as_deref().cloned()),
         cult_seeded: cult_progress.as_ref().map(|p| p.seeded).unwrap_or(0),
         cult_rite_remaining: cult_progress
             .as_ref()
@@ -4480,6 +4508,15 @@ mod tests {
 
     #[test]
     fn timed_cult_state_survives_a_save_round_trip() {
+        use chem_sim::Units;
+
+        let rite = crate::showdown::Showdown::test_ritual(
+            crate::arc::CampaignId(77),
+            41.5,
+            Units::whole(12),
+            Units::whole(38),
+        )
+        .save_ritual();
         let save = ProgressSave {
             cult_campaign: Some(crate::arc::CampaignId(77)),
             cult_progress: 2,
@@ -4487,6 +4524,7 @@ mod tests {
             cult_offered_stage: Some(2),
             cult_banked_intel: 1,
             cult_finale_started: true,
+            cult_ritual: rite.clone(),
             ..default()
         };
         let text = ron::ser::to_string(&save).unwrap();
@@ -4495,10 +4533,12 @@ mod tests {
         assert_eq!(restored.cult_progress, 2);
         let legacy: ProgressSave = ron::from_str("(cult_progress:2)").unwrap();
         assert_eq!(legacy.cult_campaign, None);
+        assert!(legacy.cult_ritual.is_none());
         assert_eq!(restored.cult_wave_remaining, 317.5);
         assert_eq!(restored.cult_offered_stage, Some(2));
         assert_eq!(restored.cult_banked_intel, 1);
         assert!(restored.cult_finale_started);
+        assert_eq!(restored.cult_ritual, rite);
     }
 
     #[test]

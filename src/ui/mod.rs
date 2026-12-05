@@ -97,6 +97,7 @@ mod locker;
 mod radio_feed;
 mod reaction_chamber;
 mod recipe_book;
+use recipe_book::incident_page;
 mod toasts;
 mod vitals;
 use analyzer::*;
@@ -337,6 +338,7 @@ impl Plugin for UiPlugin {
                 (
                     reference::mentor::update,
                     reference::guide::update.after(crate::recipe_focus::evaluate_local),
+                    incident_page::update_selection,
                     sync_panel,
                     restore_panel_scroll,
                     crew_directory::restore_state,
@@ -375,6 +377,7 @@ impl Plugin for UiPlugin {
                     .chain(),
                 scroll_active_pane,
                 announce_discoveries,
+                incident_page::announce,
                 announce_accepting_toggle,
                 (announce_mailbox_full, show_toasts, expire_toasts).chain(),
                 tooltip::update_tooltips,
@@ -573,6 +576,8 @@ pub(crate) enum PanelAction {
     OpenManualExperiment(ReactionId),
     OpenManualPrerequisite(ReactionId, ReactionId),
     OpenStockRecipe(ReactionId, crate::orders::Remedy),
+    OpenIncident(crate::arc::CampaignId),
+    OpenIncidentRecipe(crate::arc::CampaignId, ReactionId, Option<Units>),
     CloseRecipe,
     /// Open or close a made ingredient's recipe in the tree screen, by its
     /// place in the tree - see [`BookView::tree_open`].
@@ -660,16 +665,18 @@ enum BookTab {
     Recipes,
     Stock,
     Backpack,
+    Incidents,
 }
 
 impl BookTab {
-    const ALL: [Self; 3] = [Self::Recipes, Self::Stock, Self::Backpack];
+    const ALL: [Self; 4] = [Self::Recipes, Self::Stock, Self::Backpack, Self::Incidents];
 
     fn label(self) -> &'static str {
         match self {
             Self::Recipes => "Recipes",
             Self::Stock => "Department Stock",
             Self::Backpack => "Backpack",
+            Self::Incidents => "Incidents",
         }
     }
 }
@@ -1061,6 +1068,8 @@ fn update_reward_bars(
 #[derive(Resource, Default)]
 pub(crate) struct BookView {
     tab: BookTab,
+    incident: Option<crate::arc::CampaignId>,
+    returning_to_incident: bool,
     /// The slot a chemist has picked up from, waiting for somewhere to put it.
     /// Click-to-select then click-to-place rather than drag-and-drop: it is
     /// less code, and it works on a controller without a cursor.
@@ -1378,6 +1387,7 @@ struct PanelSignature {
     /// Which half of the manual is open, and which slot is picked up inside
     /// the backpack half. Same rationale as `book_category`.
     book_tab: BookTab,
+    incident_shelf: incident_page::Shelf,
     book_stock: (Option<Department>, Option<crate::orders::Remedy>),
     book_held_slot: Option<CarrySlot>,
     /// What the local chemist is carrying, already rendered to the lines the
@@ -1525,6 +1535,7 @@ impl Default for PanelSignature {
             book_orders: Vec::new(),
             book_focus: None,
             book_tab: BookTab::Recipes,
+            incident_shelf: default(),
             book_stock: (None, None),
             book_held_slot: None,
             carried: Vec::new(),
@@ -1624,6 +1635,7 @@ pub(crate) struct ArcHeadline {
     exposed: Vec<String>,
     /// A replacement arc's public lead: what is wrong, where, what to do.
     case_line: Option<String>,
+    incident_guide: Option<crate::arc::CampaignId>,
     cleanup_only: bool,
     finale_active: bool,
     support_only: bool,
@@ -1654,6 +1666,7 @@ fn arc_headline_with_case(
     script: Option<&ArcScript>,
     case_line: Option<String>,
 ) -> Option<ArcHeadline> {
+    let incident_guide = roster.incident_guide(campaign).map(|_| campaign.id);
     // A physical ritual anchor is already evidence in the chemist's own lab.
     // It may not identify the Cult by name yet, but hiding the case file after
     // the player has seen it would make the new investigation unreadable.
@@ -1663,6 +1676,7 @@ fn arc_headline_with_case(
         && campaign.exposed.is_empty()
         && roster.cult_aftermath.pending() == 0
         && case_line.is_none()
+        && incident_guide.is_none()
     {
         return None;
     }
@@ -1699,8 +1713,10 @@ fn arc_headline_with_case(
             && campaign.outcome.is_none()
             && campaign.objectives.is_empty()
             && campaign.exposed.is_empty()
-            && case_line.is_none(),
+            && case_line.is_none()
+            && incident_guide.is_none(),
         case_line,
+        incident_guide,
         support_only: script
             .and_then(|script| script.antagonist(campaign.antag))
             .is_some_and(|def| def.counter_role == crate::arc::CounterTrackRole::SupportOnly),
@@ -1725,7 +1741,13 @@ fn board_notices(
             let case = cases
                 .iter()
                 .find(|(antag, _)| *antag == arc.antag)
-                .map(|(_, line)| line.clone());
+                .map(|(_, line)| line.clone())
+                .or_else(|| {
+                    let incident = arc.incident.as_ref()?;
+                    (arc.antag == crate::arc::AntagId::Blob).then(|| {
+                        format!("{} Latest report near {}.", incident.clue, incident.place)
+                    })
+                });
             arc_headline_with_case(roster, arc, script, case)
         })
         .collect();
@@ -2422,6 +2444,11 @@ fn sync_panel(
             &board.case_lines(),
         )
     });
+    let incident_shelf = if matches!(mode, InteractionMode::ReadingBook(_)) {
+        incident_page::Shelf::new(campaign.as_deref(), &views.book)
+    } else {
+        incident_page::Shelf::default()
+    };
     if board
         .ritual
         .iter()
@@ -2642,6 +2669,7 @@ fn sync_panel(
             .collect(),
         book_focus: focused_order,
         book_tab: views.book.tab,
+        incident_shelf: incident_shelf.clone(),
         book_stock: (views.book.stock_department, views.book.stock_class),
         book_held_slot: views.book.held_slot,
         carried: carried.clone(),
@@ -2817,6 +2845,7 @@ fn sync_panel(
             fonts,
             manual_scrolls,
             compact,
+            &incident_shelf,
         );
         return;
     }
@@ -4215,6 +4244,20 @@ fn handle_panel_clicks(
                 book.open_manual_recipe(*reaction, Some(ManualOrigin::Stock(*class)));
                 continue;
             }
+            PanelAction::OpenIncident(id) => {
+                book.open_incident(*id);
+                if !matches!(*mode, InteractionMode::ReadingBook(_)) {
+                    *mode = mode.toggled_book();
+                }
+                continue;
+            }
+            PanelAction::OpenIncidentRecipe(id, reaction, amount) => {
+                let origin = ManualOrigin::Incident { id: *id, example: book.manual.example };
+                book.manual.origins.clear();
+                book.open_manual_recipe(*reaction, Some(origin));
+                book.manual.example = amount.map(|amount| (*reaction, amount));
+                continue;
+            }
             PanelAction::ShowBookTab(tab) => {
                 book.tab = *tab;
                 book.reset_manual_detail();
@@ -4606,6 +4649,8 @@ fn handle_panel_clicks(
             | PanelAction::OpenManualExperiment(_)
             | PanelAction::OpenManualPrerequisite(..)
             | PanelAction::OpenStockRecipe(..)
+            | PanelAction::OpenIncident(_)
+            | PanelAction::OpenIncidentRecipe(..)
             | PanelAction::CloseRecipe
             | PanelAction::ToggleTreeNode(_)
             | PanelAction::ShowRailRecipe(_)

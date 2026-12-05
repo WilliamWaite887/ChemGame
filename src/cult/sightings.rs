@@ -9,7 +9,7 @@
 use bevy::prelude::*;
 
 use super::{CultProgress, Cultist, RitualAnchor, Script};
-use crate::arc::discovery::{crew_sighting, SIGHT_METRES};
+use crate::arc::discovery::{crew_sighting, WitnessFollowup, SIGHT_METRES};
 use crate::body::Body;
 use crate::crew::CrewMember;
 use crate::lab::{MapReady, Solid};
@@ -101,6 +101,7 @@ pub(super) fn report_cult_sightings(
                         &witness,
                         at,
                         spoken(&anchor.clue),
+                        WitnessFollowup::Sample,
                     )
                     .negative(),
             );
@@ -130,7 +131,7 @@ pub(super) fn report_cult_sightings(
             let at = transform.translation;
             radio.push(
                 sightings
-                    .report(crate::arc::AntagId::Cult, &witness, at, clue)
+                    .report(crate::arc::AntagId::Cult, &witness, at, clue, WitnessFollowup::RadioOnly)
                     .negative(),
             );
             seen.push(index);

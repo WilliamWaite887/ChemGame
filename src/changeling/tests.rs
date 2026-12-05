@@ -823,7 +823,7 @@ fn nobody_there_means_nobody_reports_it_leaving() {
 #[test]
 fn the_board_line_follows_only_what_the_station_found_out() {
     let (script, mut op) = fresh();
-    let lead = |op: &Operation| script.lines.lead(op, "Loader Bell", "in the west hall");
+    let lead = |op: &Operation| script.lines.lead(op, &script, "Loader Bell", "in the west hall");
     assert_eq!(lead(&op), None, "nothing found, nothing posted");
     op.missing_said = 1;
     let missing = lead(&op).unwrap();

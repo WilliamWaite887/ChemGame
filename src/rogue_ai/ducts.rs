@@ -431,7 +431,13 @@ pub(super) fn report(
             &script.witness.duct_smoke,
             &[("where", &console::fixture_room(&smoke.vent))],
         );
-        radio.push(sightings.report(AntagId::Ai, &witness, at.translation, text));
+        radio.push(sightings.report(
+            AntagId::Ai,
+            &witness,
+            at.translation,
+            text,
+            crate::arc::discovery::WitnessFollowup::RadioOnly,
+        ));
         commands.entity(cloud).remove::<VentSmoke>();
     }
 }

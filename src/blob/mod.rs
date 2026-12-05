@@ -830,6 +830,10 @@ pub struct BlobProgress {
     pub campaign: Option<CampaignId>,
     pub run: Option<BlobRun>,
     pub announced: bool,
+    /// Actual growth the crew reported or the chemists examined. A new career
+    /// or a new Blob does not know the last operation's route.
+    #[serde(default)]
+    pub(crate) observation: Option<GrowthObservation>,
     /// Sites whose door-pressing has been reported, one bit per site.
     #[serde(default)]
     pub door_warnings: u64,
@@ -842,6 +846,35 @@ pub struct BlobProgress {
     /// Time toward the next chance for growth to injure nearby crew.
     #[serde(default)]
     pub injury_clock: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GrowthObservation {
+    pub site: String,
+    pub place: String,
+    #[serde(default)]
+    pub inspected: bool,
+}
+
+fn observe_growth(
+    site: &SiteDef,
+    areas: Option<&crate::lab::WalkableAreas>,
+    at: Vec3,
+    inspected: bool,
+) -> GrowthObservation {
+    let room = areas.and_then(|areas| areas.room_at(at));
+    let place = match room {
+        Some("Maintenance") | None => match site.id.as_bytes().first() {
+            Some(b'a') => "maintenance by the south stair",
+            Some(b'b') => "maintenance behind Bridge Operations",
+            Some(b'c') => "the east maintenance ring behind Botany",
+            Some(b'd') => "the west maintenance ring behind Engineering",
+            _ => "the maintenance passages",
+        },
+        Some("Lower Maintenance") => "lower maintenance under Service, via the south stair",
+        Some(room) => room,
+    };
+    GrowthObservation { site: site.id.clone(), place: place.into(), inspected }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1025,6 +1058,9 @@ fn inspect_sites(
     actors: Query<(&Transform, &Body)>,
     sites: Query<(&BlobSite, &Transform)>,
     solids: Query<(&Transform, &Solid)>,
+    script: Option<Res<Script>>,
+    areas: Option<Res<crate::lab::WalkableAreas>>,
+    mut progress: ResMut<BlobProgress>,
     mut radio: ResMut<RadioLog>,
 ) {
     let Some(blob_id) = blob_arc(&campaign).map(|arc| arc.id) else {
@@ -1066,6 +1102,11 @@ fn inspect_sites(
                 "A thick knot under a rubbery skin, pumping something along the vein. It shrinks from anything that smells of cleaning fluid."
             }
         };
+        if !matches!(site.stage, BlobVisualStage::Dormant | BlobVisualStage::Spent | BlobVisualStage::Withering) {
+            if let Some(def) = script.as_ref().and_then(|script| script.sites.get(usize::from(site.index))) {
+                progress.observation = Some(observe_growth(def, areas.as_deref(), at.translation, true));
+            }
+        }
         radio.push(RadioEntry::new(RadioChannel::Lab, description).silent());
     }
 }
@@ -1154,6 +1195,7 @@ fn apply_chemistry(
     mut radio: ResMut<RadioLog>,
     mut reactions: MessageWriter<ToClients<BlobReaction>>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
+    areas: Option<Res<crate::lab::WalkableAreas>>,
 ) {
     let (Some(script), Some(db)) = (script, db) else {
         return;
@@ -1164,7 +1206,8 @@ fn apply_chemistry(
     else {
         return;
     };
-    let Some(run) = progress.run.as_mut() else {
+    let BlobProgress { run, observation, .. } = &mut *progress;
+    let Some(run) = run.as_mut() else {
         return;
     };
     let threshold = cleaning_threshold(&script.0, &db);
@@ -1226,6 +1269,7 @@ fn apply_chemistry(
         if dose.is_empty() {
             continue;
         }
+        *observation = Some(observe_growth(&script.sites[index], areas.as_deref(), at.translation, true));
         run.chemical_attempts = run.chemical_attempts.saturating_add(1);
         let treatment = Treatment::of(&dose, &db, &script.0.damage);
         let outcome = run.treat(&script.0, index, &treatment, threshold);
@@ -1637,6 +1681,7 @@ fn drive_front(
         progress.campaign = Some(blob_id);
         progress.run = BlobRun::new(script, core).ok();
         progress.announced = false;
+        progress.observation = None;
         progress.door_warnings = 0;
         progress.infest_reports = 0;
         progress.drain_clock = 0.0;
@@ -1786,7 +1831,7 @@ fn report_sightings(
     smoke: crate::air::SmokeSight,
     mut sightings: crate::arc::discovery::Sightings,
 ) {
-    use crate::arc::discovery::{crew_sighting, where_seen, SIGHT_METRES};
+    use crate::arc::discovery::{crew_sighting, where_seen, WitnessFollowup, SIGHT_METRES};
     let blob = crate::arc::AntagId::Blob;
     *clock += time.delta_secs();
     if *clock < SIGHTING_SECONDS || blob_arc(&campaign).is_none_or(|arc| arc.outcome.is_some()) {
@@ -1798,6 +1843,7 @@ fn report_sightings(
     let BlobProgress {
         run,
         announced,
+        observation,
         infest_reports,
         door_warnings,
         ..
@@ -1817,23 +1863,23 @@ fn report_sightings(
 
     // First sighting of any living growth.
     if !*announced {
-        let living = (0..script.sites.len()).filter(|&index| {
-            !matches!(
-                run.sites[index].stage,
-                SiteStage::Dormant | SiteStage::Spent
-            )
-        });
+        let living = (0..script.sites.len()).filter(|&index| run.sites[index].stage.living());
         for index in living {
             if let Some((witness, at)) = seen(index) {
+                let seen = observe_growth(&script.sites[index], areas.as_deref(), at, false);
                 radio.push(sightings.report(
                     blob,
                     &witness,
                     at,
                     format!(
-                        "There's something growing {}. It's warm, it's moving, and it stinks. The only patch that looked sorry for itself was where somebody's mop bucket slopped on it.",
-                        where_seen(areas.as_deref(), at)
+                        "There's something growing around {}. It's warm, it's moving, and it stinks. The only patch that looked sorry for itself was where somebody's mop bucket slopped on it.",
+                        seen.place,
                     ),
+                    WitnessFollowup::Sample,
                 ));
+                if observation.is_none() {
+                    *observation = Some(seen);
+                }
                 *announced = true;
                 break;
             }
@@ -1862,6 +1908,7 @@ fn report_sightings(
                             &witness,
                             at,
                             format!("Something is leaning on the {door} from the other side. It keeps jerking open on its own."),
+                            WitnessFollowup::RadioOnly,
                         )
                         .urgent(),
                 );
@@ -1885,6 +1932,7 @@ fn report_sightings(
                             "It's in here now, {}, creeping across the floor. It's spreading faster than I can back away from it.",
                             where_seen(areas.as_deref(), at)
                         ),
+                        WitnessFollowup::Sample,
                     )
                     .station_wide(),
                 );
@@ -4153,12 +4201,12 @@ mod tests {
         let entries = &app.world().resource::<RadioLog>().entries;
         assert_eq!(entries.len(), 1, "one report, once");
         assert_eq!(entries[0].speaker.as_deref(), Some("Engineer Petrov"));
+        assert!(entries[0].text.contains("south stair"));
         for spoiler in [
             "Space Cleaner",
             "ammonia",
             "strike",
             "splash",
-            "stair",
             "core",
         ] {
             assert!(!entries[0].text.contains(spoiler), "{}", entries[0].text);

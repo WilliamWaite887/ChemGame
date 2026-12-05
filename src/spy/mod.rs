@@ -535,7 +535,7 @@ impl SpyOperation {
     }
 
     /// A witnessed act remains known; laboratory authorization is replaceable.
-    pub(super) fn identified(&self) -> bool {
+    pub(crate) fn identified(&self) -> bool {
         self.exposed || self.evidence_named
     }
 
@@ -1432,6 +1432,7 @@ fn handle_spy_interactions(
                     if op.tamper != TamperState::Cut =>
                 {
                     op.tamper = TamperState::Cut;
+                    op.tamper_reported = true;
                     radio.push(
                         RadioEntry::new(RadioChannel::Lab, "You cut the clamp loose. It's dead.")
                             .positive(),
@@ -2007,6 +2008,7 @@ mod support;
 pub(crate) mod visual_review;
 
 pub use case::SpyLead;
+pub(crate) use case::lead as public_lead;
 
 #[cfg(test)]
 mod tests;

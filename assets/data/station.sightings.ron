@@ -1,6 +1,6 @@
-// The first time the crew see an antagonist at work, the one who saw it walks
-// to the lab, posts what they picked up in the mailbox, and waits at the window
-// to say what they saw. See `src/arc/witness_visit.rs`.
+// A crew member with an account can visit the lab window. When the observation
+// included physical evidence, they can also leave a sample in the mailbox.
+// See `src/arc/witness_visit.rs`.
 //
 // Hints, never instructions: what they saw and what the sample is like, never
 // where exactly to go or what to make.
@@ -26,13 +26,6 @@
             label: "Found {where}",
             contents: [("slime_jelly", 6), ("organic_slurry", 4)],
             findings: "Living tissue, still feeding: it takes up sugars from the vial and grows while you watch. The cell walls are thin and fatty. Where the sample touched a soapy film on the glass, they had burst.",
-        ),
-        (
-            antag: Spy,
-            posted: "I pulled a smear off the contacts before I backed off. It's in your mailbox.",
-            label: "Found {where}",
-            contents: [("copper", 3), ("lead", 2), ("silicon", 1)],
-            findings: "Solder and contact paste. The alloy is not station stock, and the paste is the kind that holds a clip-on tap against live wiring. Whoever fitted it meant it to stay.",
         ),
         (
             antag: Ai,
