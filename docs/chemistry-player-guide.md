@@ -190,9 +190,9 @@ precise readings.
 
 ### Sample Analyzer / HPLC
 
-The analyzer can separate a selected reagent from contaminants and improve its
-retained purity from the start of a career. Yield is lost during purification;
-the rejected fraction goes to a reject beaker.
+Load a sample and press **Analyze** to measure its composition and see the
+effects of each reagent. **Print Report** makes a paper copy you can inspect or
+clip to the vessel. Scan again after changing the sample to print a new report.
 
 Use HPLC when:
 
@@ -201,11 +201,10 @@ Use HPLC when:
 - an exact order demands cleaner product than the synthesis supplied;
 - a recipe produced an authored inverse that can be recovered and separated.
 
-Purification is not duplication. Always expect less retained volume than the
-starting sample. A clean sample keeps about 90% of the chosen chemical; the more
-of the sample is something else, the more of it leaves with the rejects (about
-79% kept at a quarter junk, 68% at half). The HPLC is the lab's only way to
-separate chemicals, so a careless beaker costs volume here.
+Select a reagent to preview one pass. The product stays in the loaded vessel,
+and the Analyzer permanently discards the waste shown in the preview. An
+uncontaminated sample keeps about 90% of the chosen chemical. The retained
+share drops as contamination rises (about 79% at a quarter junk, 68% at half).
 
 ## Temperature, pH, purity, and reaction speed
 

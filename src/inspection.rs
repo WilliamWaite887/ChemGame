@@ -166,19 +166,20 @@ fn chemical_or_document_description(
     label: Option<&Label>,
     container: Option<&Container>,
     report: Option<&crate::analysis_reports::AnalysisReport>,
-    known: Option<&crate::chem_data::ChemDb>,
+    db: Option<&crate::chem_data::ChemDb>,
+    knows_contents: bool,
 ) -> Option<String> {
     if let Some(label) = label {
         return Some(format!("LABEL\n\n{}", label.0));
     }
     if let Some(report) = report {
-        return Some(report.read());
+        return Some(report.read(db));
     }
     container.map(|container| {
         format!(
             "{}\n\n{}",
             container.kind.label(),
-            container_description(container, known)
+            container_description(container, db.filter(|_| knows_contents))
         )
     })
 }
@@ -247,14 +248,12 @@ fn draw(
                 loaded,
                 clipped,
             )| {
-                let known = db
-                    .as_deref()
-                    .filter(|_| loaded_by(loaded, local.iter().next()));
-                if let Some(description) =
-                    chemical_or_document_description(label, container, report, known)
-                {
+                let knows_contents = loaded_by(loaded, local.iter().next());
+                if let Some(description) = chemical_or_document_description(
+                    label, container, report, db.as_deref(), knows_contents,
+                ) {
                     return match clipped {
-                        Some(clipped) => format!("{description}\n\n{}", clipped.0.read()),
+                        Some(clipped) => format!("{description}\n\n{}", clipped.0.read(db.as_deref())),
                         None => description,
                     };
                 }
@@ -545,19 +544,19 @@ mod tests {
         };
         let label = Label("Definitely drinking water".into());
         assert_eq!(
-            chemical_or_document_description(Some(&label), None, Some(&report), None).unwrap(),
+            chemical_or_document_description(Some(&label), None, Some(&report), None, false).unwrap(),
             "LABEL\n\nDefinitely drinking water"
         );
-        assert!(chemical_or_document_description(None, None, Some(&report), None)
+        assert!(chemical_or_document_description(None, None, Some(&report), None, false)
             .unwrap()
             .contains("pH 12.00"));
         assert_eq!(report.ph, 12.0);
         let paper = Container::new(ContainerKind::PhPaperAcid);
         assert_eq!(
-            chemical_or_document_description(Some(&label), Some(&paper), None, None).unwrap(),
+            chemical_or_document_description(Some(&label), Some(&paper), None, None, false).unwrap(),
             "LABEL\n\nDefinitely drinking water"
         );
-        assert!(chemical_or_document_description(None, Some(&paper), None, None)
+        assert!(chemical_or_document_description(None, Some(&paper), None, None, false)
             .unwrap()
             .contains(ContainerKind::PhPaperAcid.label()));
     }

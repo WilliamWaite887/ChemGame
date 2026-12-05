@@ -30,7 +30,7 @@ use crate::knowledge::{
 };
 use crate::machines::{
     slotted_container, slotted_container_b, slotted_container_c, stored_in, AdjustPhRequested,
-    AnalyzeRequested, Buffer, BufferTransferRequested, DispenseAmount, DispenseRequested,
+    AnalyzeRequested, Buffer, DispenseAmount, DispenseRequested,
     EjectRequested, EmptyRequested, GrindRequested, Hopper, HplcReport, LoadRequested, Machine,
     MachineKind, MachineSlot, PackageRequested, PurifyRequested, SetHeaterPower,
     SetTargetTemperature, TakeRequested, Thermostat, LOCKER_CAPACITY, TEMPERATURE_MAX,
@@ -496,8 +496,6 @@ pub(crate) enum PanelAction {
     /// locker holds many, unlike every slot in the lab, which holds one.
     Take(Entity),
     Empty(MachineSlot),
-    /// Pour one reagent out of the analyzer's reject chamber.
-    ToContainer(ReagentId, Units),
     Package(ContainerKind),
     /// Open, or close again, the restock menu on one form's card.
     Restock(ContainerKind),
@@ -520,10 +518,9 @@ pub(crate) enum PanelAction {
     FocusAmount,
     PrintReport(u64),
     Analyze,
-    /// Locally highlights a band in the analyzer. The actual separation is
-    /// still requested by [`PanelAction::Purify`]'s single Start button.
-    SelectHplc(ReagentId),
-    Purify(ReagentId),
+    /// Locally highlights a reagent in the loaded sample.
+    SelectHplc(Entity, ReagentId),
+    Purify(Entity, HplcReport),
     Grind {
         all: bool,
     },
@@ -1220,7 +1217,7 @@ impl BookView {
 /// authoritative and replicated through [`HplcReport`].
 #[derive(Resource, Default)]
 struct HplcView {
-    selected: Option<ReagentId>,
+    selected: Option<(Entity, ReagentId)>,
 }
 
 /// Local-only panel state bundled so [`sync_panel`] remains within Bevy's
@@ -1236,6 +1233,7 @@ struct PanelViews<'w, 's> {
     amount: Res<'w, packager::AmountDraft>,
     packager_scroll: Query<'w, 's, (&'static packager::ScrollArea, &'static ScrollPosition)>,
     reports: Query<'w, 's, &'static crate::analysis_reports::AnalyzerSnapshot>,
+    report_outputs: Query<'w, 's, &'static crate::analysis_reports::ReportOutput>,
     panes: Query<'w, 's, &'static ScrollPosition, (With<ScrollPane>, Without<SkipScrollRestore>)>,
     children: Query<'w, 's, &'static Children>,
     carried: ResMut<'w, CarriedScroll>,
@@ -1361,7 +1359,6 @@ struct PanelSignature {
     tanks: Vec<(Entity, Vec<(ReagentId, Units)>, (i16, i16))>,
     packaging: packager::PackagingDraft,
     amount_draft: packager::AmountDraft,
-    report: Option<u64>,
     buffer_metrics: Option<(i16, i16)>,
     security_text: String,
     amount: Option<Units>,
@@ -1482,11 +1479,8 @@ struct PanelSignature {
     /// uses for exactly the same reason.
     temperature: Option<i32>,
     powered: bool,
-    /// Latest analyzer result, if this machine has run a separation.
-    hplc_report: Option<HplcReport>,
-    /// Local analyzer band selection. Included so choosing a row immediately
-    /// repaints the chromatogram and Start button without touching chemistry.
-    hplc_selection: Option<ReagentId>,
+    /// Includes the current scan's validity and the exact quoted yield.
+    analyzer: Option<AnalyzerReadout>,
 }
 
 impl Default for PanelSignature {
@@ -1521,7 +1515,6 @@ impl Default for PanelSignature {
             tanks: Vec::new(),
             packaging: default(),
             amount_draft: default(),
-            report: None,
             buffer_metrics: None,
             security_text: String::new(),
             amount: None,
@@ -1577,8 +1570,7 @@ impl Default for PanelSignature {
             arcs: Vec::new(),
             temperature: Some(i32::MAX),
             powered: true,
-            hplc_report: None,
-            hplc_selection: None,
+            analyzer: None,
         }
     }
 }
@@ -2401,6 +2393,25 @@ fn sync_panel(
     let reacting_c =
         loaded_c.is_some_and(|container| chem_sim::is_reacting(&container.solution, &db.reactions));
     let machine_parts = open_machine.and_then(|machine| machines.get(machine).ok());
+    let analyzer_report = open_machine
+        .and_then(|machine| views.reports.get(machine).ok())
+        .filter(|snapshot| loaded_entity == Some(snapshot.item))
+        .map(|snapshot| &snapshot.report);
+    let analyzer = machine_parts
+        .filter(|(machine, ..)| machine.kind == MachineKind::Analyzer)
+        .map(|(_, _, _, _, _, _, last_pass)| {
+            let selection = views.hplc.selected
+                .filter(|(item, _)| Some(*item) == loaded_entity)
+                .map(|(_, reagent)| reagent);
+            AnalyzerReadout::new(
+                &db,
+                loaded,
+                analyzer_report,
+                selection,
+                last_pass.copied(),
+                views.report_outputs.iter().any(|output| Some(output.0) == open_machine),
+            )
+        });
 
     // Built before the signature so both the comparison and the panel body can
     // read it - the signature itself is moved into `previous` on the way past.
@@ -2559,9 +2570,6 @@ fn sync_panel(
             .security
             .as_deref()
             .map_or(String::new(), |s| s.text.clone()),
-        report: open_machine
-            .and_then(|e| views.reports.get(e).ok())
-            .map(|s| s.report.id),
         mode,
         container: loaded_entity,
         contents: loaded
@@ -2697,11 +2705,7 @@ fn sync_panel(
         powered: machine_parts
             .and_then(|(_, _, _, _, thermostat, _, _)| thermostat)
             .is_some_and(|thermostat| thermostat.powered),
-        hplc_report: machine_parts
-            .filter(|(machine, ..)| machine.kind == MachineKind::Analyzer)
-            .and_then(|(_, _, _, _, _, _, report)| report)
-            .copied(),
-        hplc_selection: views.hplc.selected,
+        analyzer,
     };
 
     if signature == previous.0 {
@@ -2732,7 +2736,7 @@ fn sync_panel(
         && previous.0.social_view.department == signature.social_view.department
         && previous.0.social_view.compact == signature.social_view.compact
         && previous.0.shop_tab == signature.shop_tab
-        && previous.0.hplc_selection == signature.hplc_selection;
+        && (analyzer.is_none() || previous.0.container == signature.container);
     previous.into_inner().0 = signature;
 
     let offsets = if same_view {
@@ -2833,7 +2837,7 @@ fn sync_panel(
     if open_machine.is_none() {
         return;
     }
-    let Some((machine, amount, buffer, hopper, thermostat, stock, hplc_report)) = machine_parts
+    let Some((machine, amount, buffer, hopper, thermostat, stock, _)) = machine_parts
     else {
         return;
     };
@@ -2887,7 +2891,13 @@ fn sync_panel(
                     // button in it jumped. The body scrolls instead. The
                     // docked packager too: content-sized, its top edge rose
                     // the moment the vessel held anything.
-                    height: if docked { px(680) } else { percent(90) },
+                    height: if docked {
+                        px(680)
+                    } else if analyzer.is_some() && loaded.is_none() {
+                        px(282)
+                    } else {
+                        percent(90)
+                    },
                     max_height: percent(100),
                     align_items: AlignItems::Stretch,
                     column_gap: px(12),
@@ -2908,6 +2918,8 @@ fn sync_panel(
                                             | MachineKind::Packager
                                     ) {
                                         1040
+                                    } else if machine.kind == MachineKind::Analyzer {
+                                        880
                                     } else {
                                         760
                                     },
@@ -3046,31 +3058,13 @@ fn sync_panel(
                                             );
                                         }
                                         MachineKind::Analyzer => {
-                                            if let Some(snapshot) =
-                                                open_machine.and_then(|e| views.reports.get(e).ok())
-                                            {
-                                                if loaded_entity == Some(snapshot.item)
-                                                    && loaded.is_some_and(|c| {
-                                                        snapshot.report.matches(&c.solution, &db)
-                                                    })
-                                                {
-                                                    body.spawn(styled_button(
-                                                        "Print Report",
-                                                        PanelAction::PrintReport(
-                                                            snapshot.report.id,
-                                                        ),
-                                                        ButtonTone::Primary,
-                                                    ));
-                                                }
-                                            }
                                             analyzer_body(
                                                 body,
                                                 &db,
-                                                &knowledge,
-                                                loaded,
-                                                hplc_report,
-                                                buffer,
-                                                views.hplc.selected,
+                                                loaded_entity.zip(loaded),
+                                                analyzer_report,
+                                                analyzer.expect("Analyzer panel has a readout"),
+                                                machine.disabled_for > 0.0,
                                             );
                                         }
                                         MachineKind::Grinder => {
@@ -3928,7 +3922,6 @@ struct PanelMessages<'w> {
     take: MessageWriter<'w, TakeRequested>,
     donate: MessageWriter<'w, crate::utility_ai::OfferAidRequested>,
     hear: MessageWriter<'w, crate::order_intake::OpenOrderConversation>,
-    transfer: MessageWriter<'w, BufferTransferRequested>,
     package: MessageWriter<'w, PackageRequested>,
     packager_pour: MessageWriter<'w, crate::machines::PackagerPourRequested>,
     tank: MessageWriter<'w, crate::machines::tanks::TankRequested>,
@@ -4469,13 +4462,6 @@ fn handle_panel_clicks(
             }
             // Sent by `tick_hold_buttons` once the hold completes, not on press.
             PanelAction::Empty(_) => {}
-            PanelAction::ToContainer(reagent, amount) => {
-                out.transfer.write(BufferTransferRequested {
-                    machine,
-                    reagent: *reagent,
-                    amount: *amount,
-                });
-            }
             PanelAction::Package(kind) => {
                 packaging.kind = *kind;
                 packaging.editing = false;
@@ -4548,13 +4534,14 @@ fn handle_panel_clicks(
             PanelAction::Analyze => {
                 out.analyze.write(AnalyzeRequested { machine });
             }
-            PanelAction::SelectHplc(reagent) => {
-                hplc_view.selected = Some(*reagent);
+            PanelAction::SelectHplc(item, reagent) => {
+                hplc_view.selected = Some((*item, *reagent));
             }
-            PanelAction::Purify(reagent) => {
+            PanelAction::Purify(item, forecast) => {
                 out.purify.write(PurifyRequested {
                     machine,
-                    reagent: *reagent,
+                    item: *item,
+                    forecast: *forecast,
                 });
             }
             PanelAction::Grind { all } => {

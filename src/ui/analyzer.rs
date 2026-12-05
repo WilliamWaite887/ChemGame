@@ -1,13 +1,12 @@
-//! The Analyzer panel and its HPLC trace.
+//! Sample readout, chromatogram, and single-pass purification controls.
 
 use super::*;
+use crate::analysis_reports::AnalysisReport;
+use crate::machines::hplc::{self, Unavailable};
 
-/// Two beaker slots sharing one buffer, rather than the single slot every
-/// other machine has: pull a reagent from Beaker A into the buffer, then push
-/// it into Beaker B, without ejecting one to swap the other in.
 pub(super) const HPLC_CLEAN: Color = Color::srgb(0.24, 0.86, 0.58);
 pub(super) const HPLC_IMPURITY: Color = Color::srgb(0.96, 0.62, 0.20);
-pub(super) const HPLC_INVERSE: Color = Color::srgb(0.88, 0.12, 0.48);
+const HPLC_INVERSE: Color = Color::srgb(0.88, 0.40, 0.72);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HplcProfile {
@@ -27,19 +26,45 @@ impl HplcProfile {
         }
     }
 
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Clean => "CLEAN",
-            Self::Impure => "IMPURITY",
-            Self::Recoverable => "INVERSE",
-        }
-    }
-
-    pub(super) fn color(self) -> Color {
+    fn color(self) -> Color {
         match self {
             Self::Clean => HPLC_CLEAN,
             Self::Impure => HPLC_IMPURITY,
             Self::Recoverable => HPLC_INVERSE,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct AnalyzerReadout {
+    selected: Option<ReagentId>,
+    scan: Option<(u64, bool)>,
+    paper_at_output: bool,
+    pass: Option<Result<HplcReport, Unavailable>>,
+    last_pass: Option<HplcReport>,
+}
+
+impl AnalyzerReadout {
+    pub(super) fn new(
+        db: &ChemDb,
+        loaded: Option<&Container>,
+        report: Option<&AnalysisReport>,
+        selection: Option<ReagentId>,
+        last_pass: Option<HplcReport>,
+        paper_at_output: bool,
+    ) -> Self {
+        let sample = loaded.map(|container| &container.solution);
+        let selected = sample.and_then(|sample| selected_hplc_reagent(sample, selection));
+        Self {
+            selected,
+            scan: report
+                .zip(sample)
+                .map(|(report, sample)| (report.id, report.matches(sample, db))),
+            paper_at_output,
+            pass: sample
+                .zip(selected)
+                .map(|(sample, reagent)| hplc::pass(db, sample, reagent).map(|pass| pass.report)),
+            last_pass,
         }
     }
 }
@@ -68,446 +93,486 @@ pub(super) fn hplc_cell(
             justify_content: JustifyContent::Center,
             ..default()
         },
-        children![(
-            Text::new(text.into()),
-            TextFont::from_font_size(size),
-            TextColor(color),
-        )],
+        children![label(text, size, color)],
     )
-}
-
-/// A compact chromatogram. The x position is a stable presentation band, not
-/// a fake scientific mass measurement; height is the reagent's share and the
-/// orange cap is the measured impurity fraction. Authored inverse material is
-/// magenta because the HPLC can recover its paired useful reagent.
-pub(super) fn hplc_graph(
-    section: &mut ChildSpawnerCommands,
-    db: &ChemDb,
-    solution: &chem_sim::Solution,
-    selected: ReagentId,
-) {
-    let bands: Vec<_> = solution.iter().collect();
-    let total = solution.total_volume().as_f32().max(0.01);
-
-    section
-        .spawn((
-            Node {
-                position_type: PositionType::Relative,
-                width: percent(100),
-                height: px(164),
-                border_radius: BorderRadius::all(px(3)),
-                ..default()
-            },
-            BackgroundColor(Color::srgb(0.045, 0.052, 0.065)),
-        ))
-        .with_children(|graph| {
-            graph.spawn((
-                Text::new("ABSORBANCE"),
-                TextFont::from_font_size(12.0),
-                TextColor(TEXT_DIM),
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: px(8),
-                    top: px(5),
-                    ..default()
-                },
-            ));
-            graph.spawn((
-                Text::new("RETENTION  →"),
-                TextFont::from_font_size(12.0),
-                TextColor(TEXT_DIM),
-                Node {
-                    position_type: PositionType::Absolute,
-                    right: px(8),
-                    bottom: px(3),
-                    ..default()
-                },
-            ));
-
-            for bottom in [42.0, 82.0, 122.0] {
-                graph.spawn((
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: px(30),
-                        bottom: px(bottom),
-                        width: percent(94),
-                        height: px(1),
-                        ..default()
-                    },
-                    BackgroundColor(Color::srgba(0.50, 0.56, 0.65, 0.14)),
-                ));
-            }
-            graph.spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: px(30),
-                    bottom: px(22),
-                    width: percent(94),
-                    height: px(2),
-                    ..default()
-                },
-                BackgroundColor(Color::srgb(0.70, 0.74, 0.80)),
-            ));
-            graph.spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: px(29),
-                    bottom: px(22),
-                    width: px(2),
-                    height: px(126),
-                    ..default()
-                },
-                BackgroundColor(Color::srgb(0.70, 0.74, 0.80)),
-            ));
-
-            for (index, (reagent, amount)) in bands.iter().copied().enumerate() {
-                let definition = db.reagents.get(reagent);
-                let purity = solution.purity_of(reagent);
-                let profile = HplcProfile::of(purity, definition.recovers_to.is_some());
-                let position = 10.0 + 82.0 * (index as f32 + 0.5) / bands.len() as f32;
-                let height = (34.0 + amount.as_f32() / total * 92.0).clamp(34.0, 126.0);
-
-                if reagent == selected {
-                    graph.spawn((
-                        Node {
-                            position_type: PositionType::Absolute,
-                            left: percent(position - 2.5),
-                            bottom: px(22),
-                            width: percent(5),
-                            height: px(126),
-                            ..default()
-                        },
-                        BackgroundColor(Color::srgba(0.25, 0.92, 0.58, 0.10)),
-                    ));
-                }
-
-                // Total measured band. Impure and inverse-capable material
-                // carry their diagnostic colour behind the clean fraction.
-                graph.spawn((
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: percent(position),
-                        bottom: px(23),
-                        width: px(9),
-                        height: px(height),
-                        ..default()
-                    },
-                    BackgroundColor(profile.color()),
-                ));
-                if profile == HplcProfile::Impure {
-                    graph.spawn((
-                        Node {
-                            position_type: PositionType::Absolute,
-                            left: percent(position),
-                            bottom: px(23),
-                            width: px(5),
-                            height: px((height * purity).max(3.0)),
-                            ..default()
-                        },
-                        BackgroundColor(HPLC_CLEAN),
-                    ));
-                }
-                graph.spawn((
-                    Text::new((index + 1).to_string()),
-                    TextFont::from_font_size(12.0),
-                    TextColor(if reagent == selected {
-                        HPLC_CLEAN
-                    } else {
-                        TEXT_DIM
-                    }),
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: percent(position),
-                        bottom: px(3),
-                        ..default()
-                    },
-                ));
-            }
-        });
 }
 
 pub(super) fn analyzer_body(
     panel: &mut ChildSpawnerCommands,
     db: &ChemDb,
-    knowledge: &Knowledge,
-    loaded: Option<&Container>,
-    report: Option<&HplcReport>,
-    chamber: Option<&Buffer>,
-    requested_selection: Option<ReagentId>,
+    loaded: Option<(Entity, &Container)>,
+    report: Option<&AnalysisReport>,
+    readout: AnalyzerReadout,
+    locked: bool,
 ) {
-    let selected = loaded
-        .and_then(|container| selected_hplc_reagent(&container.solution, requested_selection));
-    // A hint, not the gate: the server re-derives this exactly. Rejects are
-    // everything but the share of the selected band that is kept.
-    let blocked = chamber
-        .zip(loaded)
-        .zip(selected)
-        .is_some_and(|((chamber, loaded), selected)| {
-            let recovers = db.reagents.get(selected).recovers_to.is_some();
-            let kept = crate::machines::hplc::kept(&loaded.solution, selected, recovers);
-            loaded.solution.total_volume() - kept > chamber.0.available_volume()
-        });
+    let Some((item, container)) = loaded else {
+        panel
+            .spawn((section(), BackgroundColor(SECTION_BG)))
+            .with_children(|bay| {
+                bay.spawn(label("Sample bay empty", 18.0, TEXT));
+                bay.spawn(label(
+                    "Load a vessel from your hands or pack.",
+                    14.0,
+                    TEXT_SECONDARY,
+                ));
+            });
+        return;
+    };
 
+    let solution = &container.solution;
+    let ready_report = readout
+        .scan
+        .filter(|(_, current)| *current)
+        .map(|(id, _)| id);
+    let can_print = ready_report.is_some() && !readout.paper_at_output && !locked;
     panel
-        .spawn(Node {
-            width: percent(100),
-            justify_content: JustifyContent::SpaceBetween,
-            align_items: AlignItems::Center,
-            ..default()
-        })
+        .spawn((
+            Node {
+                align_items: AlignItems::Center,
+                column_gap: px(10),
+                padding: UiRect::axes(px(12), px(7)),
+                border_radius: BorderRadius::all(px(5)),
+                ..default()
+            },
+            BackgroundColor(SECTION_BG),
+        ))
         .with_children(|header| {
-            header.spawn(label("HPLC / MASS PROFILE", 12.0, GOOD_TEXT));
-            if let Some(reagent) = selected {
-                let definition = db.reagents.get(reagent);
-                let text = definition
-                    .recovers_to
-                    .as_deref()
-                    .and_then(|key| db.reagents.id_of(key))
-                    .map(|recovered| format!("Recover {}", db.reagents.get(recovered).name))
-                    .unwrap_or_else(|| format!("Purify {}", definition.name));
-                header.spawn(styled_button(
-                    text,
-                    PanelAction::Purify(reagent),
-                    ButtonTone::Primary,
-                ));
-            }
-        });
-
-    panel
-        .spawn((section(), BackgroundColor(SECTION_BG)))
-        .with_children(|section| {
-            let Some(container) = loaded else {
-                section.spawn(label(
-                    "INPUT SAMPLE   -   no container loaded",
-                    14.0,
-                    TEXT_DIM,
-                ));
-                return;
-            };
-            if container.solution.is_empty() {
-                section.spawn(label(
-                    "INPUT SAMPLE   -   container is empty.",
-                    14.0,
-                    TEXT_DIM,
-                ));
-                section.spawn(styled_button(
-                    "Eject",
-                    PanelAction::Eject(MachineSlot::A),
-                    ButtonTone::Utility,
-                ));
-                return;
-            }
-            let selected = selected.expect("a non-empty solution has a selectable reagent");
-
-            section.spawn(label(
-                format!(
-                    "INPUT SAMPLE   {} / {}   •   pH {:.2}   •   {:.0}% average purity",
-                    container.solution.total_volume(),
-                    container.kind.capacity(),
-                    container.solution.ph(),
-                    container.solution.average_purity() * 100.0,
-                ),
-                13.0,
-                TEXT,
-            ));
-            let unknown = db
-                .reactions
-                .iter()
-                .filter(|reaction| !knowledge.is_known(reaction.id))
-                .filter(|reaction| {
-                    reaction
-                        .product_ids()
-                        .any(|id| container.solution.volume_of(id).is_positive())
-                })
-                .count();
-            section.spawn(wrap_row()).with_children(|row| {
-                row.spawn(styled_button(
-                    "Analyze",
-                    PanelAction::Analyze,
-                    ButtonTone::Primary,
-                ));
-                row.spawn(styled_button(
-                    "Eject",
-                    PanelAction::Eject(MachineSlot::A),
-                    ButtonTone::Utility,
-                ));
-                row.spawn(label(
-                    if unknown == 0 {
-                        "No unrecorded signatures".to_string()
-                    } else {
-                        format!("{unknown} unrecorded signature(s)")
-                    },
-                    12.0,
-                    if unknown == 0 { TEXT_DIM } else { GOOD_TEXT },
-                ));
-            });
-            hplc_graph(section, db, &container.solution, selected);
-            section.spawn(wrap_row()).with_children(|legend| {
-                for (name, color) in [
-                    ("■ clean fraction", HPLC_CLEAN),
-                    ("■ impurity", HPLC_IMPURITY),
-                    ("■ recoverable inverse", HPLC_INVERSE),
-                    ("▯ selected band", Color::srgb(0.45, 0.95, 0.68)),
-                ] {
-                    legend.spawn(label(name, 12.0, color));
-                }
-            });
-
-            section
+            beaker_preview_sized(header, Some(item), 38.0, 52.0);
+            header
                 .spawn(Node {
-                    width: percent(100),
-                    padding: UiRect::axes(px(8), px(3)),
+                    flex_grow: 1.0,
+                    min_width: px(0),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(4),
                     ..default()
                 })
-                .with_children(|row| {
-                    row.spawn(hplc_cell("BAND / REAGENT", 250.0, 12.0, TEXT_DIM));
-                    row.spawn(hplc_cell("VOLUME", 100.0, 12.0, TEXT_DIM));
-                    row.spawn(hplc_cell("PURITY", 90.0, 12.0, TEXT_DIM));
-                    row.spawn(hplc_cell("PROFILE", 130.0, 12.0, TEXT_DIM));
+                .with_children(|sample| {
+                    sample.spawn(label(container.kind.label(), 17.0, TEXT));
+                    sample.spawn(label(
+                        format!(
+                            "{} / {}   ·   pH {:.2}   ·   {:.1}% average purity",
+                            solution.total_volume(),
+                            container.kind.capacity(),
+                            solution.ph(),
+                            solution.average_purity() * 100.0,
+                        ),
+                        13.0,
+                        TEXT_SECONDARY,
+                    ));
+                    let (message, color) = if solution.is_empty() {
+                        ("Sample vessel is empty", TEXT_DIM)
+                    } else {
+                        match (readout.scan, readout.paper_at_output) {
+                            (Some((_, false)), _) => {
+                                ("Sample changed. Analyze again.", HPLC_IMPURITY)
+                            }
+                            (Some(_), true) => (
+                                "Pick up the printed report beside the Analyzer.",
+                                HPLC_IMPURITY,
+                            ),
+                            (Some(_), false) => ("Analysis complete", GOOD_TEXT),
+                            (None, _) => ("Analyze to read reagent effects.", TEXT_SECONDARY),
+                        }
+                    };
+                    sample.spawn(label(message, 13.0, color));
                 });
-
-            section
-                .spawn((
-                    Node {
-                        width: percent(100),
-                        max_height: px(154),
-                        flex_direction: FlexDirection::Column,
-                        overflow: Overflow::scroll_y(),
-                        ..default()
-                    },
-                    ScrollPosition::default(),
-                    ScrollPane,
-                ))
-                .with_children(|table| {
-                    for (index, (reagent, amount)) in container.solution.iter().enumerate() {
-                        let definition = db.reagents.get(reagent);
-                        let purity = container.solution.purity_of(reagent);
-                        let profile = HplcProfile::of(purity, definition.recovers_to.is_some());
-                        let is_selected = reagent == selected;
-                        let (background, border) =
-                            button_colors(ButtonTone::Choice, Interaction::None, is_selected);
-                        let mut row = table.spawn((
-                            Button,
-                            Node {
-                                width: percent(100),
-                                min_height: px(30),
-                                padding: UiRect::axes(px(8), px(4)),
-                                align_items: AlignItems::Center,
-                                border: UiRect::all(px(1)),
-                                ..default()
-                            },
-                            BackgroundColor(background),
-                            BorderColor::all(border),
-                            ButtonTone::Choice,
-                            PanelAction::SelectHplc(reagent),
-                        ));
-                        if is_selected {
-                            row.insert(Selected);
-                        }
-                        row.with_children(|row| {
-                            let [r, g, b] = definition.color;
-                            row.spawn(hplc_cell(
-                                format!("{:02}   {}", index + 1, definition.name),
-                                250.0,
-                                13.0,
-                                Color::srgb(0.45 + r * 0.55, 0.45 + g * 0.55, 0.45 + b * 0.55),
-                            ));
-                            row.spawn(hplc_cell(amount.to_string(), 100.0, 13.0, TEXT));
-                            row.spawn(hplc_cell(
-                                format!("{:.0}%", purity * 100.0),
-                                90.0,
-                                13.0,
-                                if purity >= 0.98 {
-                                    GOOD_TEXT
-                                } else {
-                                    HPLC_IMPURITY
-                                },
-                            ));
-                            row.spawn(hplc_cell(profile.label(), 130.0, 12.0, profile.color()));
-                        });
-                        let material = definition.material.description();
-                        if !material.is_empty() {
-                            table.spawn(label(material, 12.0, HPLC_IMPURITY));
-                        }
-                    }
+            header
+                .spawn(Node {
+                    column_gap: px(6),
+                    row_gap: px(4),
+                    justify_content: JustifyContent::End,
+                    max_width: percent(49),
+                    ..wrap_row()
+                })
+                .with_children(|actions| {
+                    actions.spawn(styled_button(
+                        "Analyze",
+                        PanelAction::Analyze,
+                        if locked || solution.is_empty() {
+                            ButtonTone::Disabled
+                        } else if can_print {
+                            ButtonTone::Utility
+                        } else {
+                            ButtonTone::Primary
+                        },
+                    ));
+                    actions.spawn(styled_button(
+                        "Print Report",
+                        PanelAction::PrintReport(ready_report.unwrap_or_default()),
+                        if can_print {
+                            ButtonTone::Primary
+                        } else {
+                            ButtonTone::Disabled
+                        },
+                    ));
+                    actions.spawn(styled_button(
+                        "Eject",
+                        PanelAction::Eject(MachineSlot::A),
+                        if locked {
+                            ButtonTone::Disabled
+                        } else {
+                            ButtonTone::Utility
+                        },
+                    ));
                 });
         });
 
-    if let Some(report) = report {
-        let source = &db.reagents.get(report.source).name;
-        let product = &db.reagents.get(report.product).name;
-        panel.spawn(label(
-            if report.recovered_inverse {
-                format!(
-                    "LAST RUN   {source} {:.0}% → {product} {} at {:.0}%   •   reject {}",
-                    report.input_purity * 100.0,
-                    report.product_amount,
-                    report.product_purity * 100.0,
-                    report.reject_amount,
-                )
-            } else {
-                format!(
-                    "LAST RUN   {source} {} at {:.0}% → {} at {:.0}%   •   reject {}",
-                    report.input_amount,
-                    report.input_purity * 100.0,
-                    report.product_amount,
-                    report.product_purity * 100.0,
-                    report.reject_amount,
-                )
-            },
-            12.0,
-            GOOD_TEXT,
-        ));
-    }
-
-    let Some(chamber) = chamber else {
+    let Some(selected) = readout.selected else {
         return;
     };
     panel
-        .spawn((section(), BackgroundColor(SECTION_BG)))
-        .with_children(|section| {
-            section.spawn(label(
-                format!(
-                    "REJECT CHAMBER   {} / {}   •   pH {:.2}",
-                    chamber.0.total_volume(),
-                    chamber.0.max_volume(),
-                    chamber.0.ph(),
-                ),
-                13.0,
-                TEXT,
-            ));
-            if blocked {
-                section.spawn(label(
-                    "Chamber too full for this run. Pour some into a beaker first.",
-                    12.0,
-                    HPLC_IMPURITY,
-                ));
-            }
-            if chamber.0.is_empty() {
-                section.spawn(label("Empty", 12.0, TEXT_DIM));
-            } else {
-                hold_to_empty(section, "Empty chamber", MachineSlot::C);
-            }
-            for (reagent, amount) in chamber.0.iter() {
-                section.spawn(row()).with_children(|line| {
-                    line.spawn(label(
-                        format!(
-                            "{}  {}  {:.0}%",
-                            db.reagents.get(reagent).name,
-                            amount,
-                            chamber.0.purity_of(reagent) * 100.0
-                        ),
-                        13.0,
-                        TEXT,
-                    ));
-                    if loaded.is_some() {
-                        line.spawn(styled_button(
-                            "To beaker",
-                            PanelAction::ToContainer(reagent, amount),
-                            ButtonTone::Primary,
+        .spawn(Node {
+            width: percent(100),
+            flex_wrap: FlexWrap::Wrap,
+            align_items: AlignItems::Start,
+            column_gap: px(10),
+            row_gap: px(10),
+            ..default()
+        })
+        .with_children(|columns| {
+            let column = || {
+                (
+                    Node {
+                        flex_grow: 1.0,
+                        flex_basis: px(290),
+                        min_width: px(0),
+                        row_gap: px(6),
+                        ..section()
+                    },
+                    BackgroundColor(SECTION_BG),
+                )
+            };
+            columns.spawn(column()).with_children(|composition| {
+                composition.spawn(label("Composition", 16.0, TEXT));
+                chromatogram(composition, db, item, solution, selected);
+                reagent_rows(composition, db, item, solution, selected);
+            });
+            columns.spawn(column()).with_children(|pass| {
+                pass.spawn(label("One-pass forecast", 16.0, TEXT));
+                match readout.pass {
+                    Some(Ok(forecast)) => forecast_card(pass, db, item, forecast, locked),
+                    Some(Err(Unavailable::AlreadyPure)) => {
+                        pass.spawn(label(
+                            "This reagent is already at 100% purity.",
+                            13.0,
+                            TEXT_SECONDARY,
                         ));
                     }
+                    Some(Err(Unavailable::TooSmall)) => {
+                        pass.spawn(label(
+                            "Too little of this reagent to retain a product.",
+                            13.0,
+                            HPLC_IMPURITY,
+                        ));
+                    }
+                    _ => {}
+                }
+                if let Some(last) = readout.last_pass {
+                    pass.spawn(accent_rule(HPLC_CLEAN.with_alpha(0.45)));
+                    let product = &db.reagents.get(last.product).name;
+                    pass.spawn(label("Last pass", 13.0, TEXT_SECONDARY));
+                    pass.spawn(label(
+                        format!(
+                            "Kept {} {product} at {:.1}%",
+                            last.product_amount,
+                            last.product_purity * 100.0
+                        ),
+                        14.0,
+                        GOOD_TEXT,
+                    ));
+                    pass.spawn(label(
+                        format!("Discarded {}", last.waste_amount),
+                        13.0,
+                        HPLC_IMPURITY,
+                    ));
+                }
+            });
+        });
+
+    if let Some(report) = report.filter(|_| ready_report.is_some()) {
+        report_details(panel, db, report, selected);
+    }
+}
+
+fn forecast_card(
+    pane: &mut ChildSpawnerCommands,
+    db: &ChemDb,
+    item: Entity,
+    forecast: HplcReport,
+    locked: bool,
+) {
+    let source = &db.reagents.get(forecast.source).name;
+    let product = &db.reagents.get(forecast.product).name;
+    let lost = forecast.input_amount - forecast.product_amount;
+    pane.spawn(label(
+        format!(
+            "Selected  {} {source} at {:.1}%",
+            forecast.input_amount,
+            forecast.input_purity * 100.0
+        ),
+        14.0,
+        TEXT,
+    ));
+    pane.spawn(label(
+        format!(
+            "Keeps  {} {product} at {:.1}%",
+            forecast.product_amount,
+            forecast.product_purity * 100.0
+        ),
+        14.0,
+        GOOD_TEXT,
+    ));
+    pane.spawn(label(
+        format!(
+            "Discards  {} permanently  ·  {} of {source}",
+            forecast.waste_amount, lost
+        ),
+        13.0,
+        HPLC_IMPURITY,
+    ));
+    let retained = forecast.product_amount.as_f32()
+        / (forecast.product_amount + forecast.waste_amount).as_f32();
+    pane.spawn((
+        Node {
+            height: px(5),
+            width: percent(100),
+            margin: UiRect::vertical(px(3)),
+            border_radius: BorderRadius::all(px(2)),
+            ..default()
+        },
+        BackgroundColor(HPLC_IMPURITY.with_alpha(0.65)),
+    ))
+    .with_children(|bar| {
+        bar.spawn((
+            Node {
+                width: percent(retained * 100.0),
+                height: percent(100),
+                ..default()
+            },
+            BackgroundColor(HPLC_CLEAN),
+        ));
+    });
+    pane.spawn(styled_button(
+        if forecast.recovered_inverse {
+            format!("Recover {product}")
+        } else {
+            format!("Purify {source}")
+        },
+        PanelAction::Purify(item, forecast),
+        if locked {
+            ButtonTone::Disabled
+        } else {
+            ButtonTone::Primary
+        },
+    ));
+}
+
+fn report_details(
+    panel: &mut ChildSpawnerCommands,
+    db: &ChemDb,
+    report: &AnalysisReport,
+    selected: ReagentId,
+) {
+    panel
+        .spawn((
+            Node {
+                row_gap: px(6),
+                ..section()
+            },
+            BackgroundColor(SECTION_BG),
+        ))
+        .with_children(|section| {
+            if let Some(findings) = &report.findings {
+                section.spawn(label("Findings", 16.0, TEXT));
+                section.spawn(label(findings, 14.0, TEXT));
+            }
+            section.spawn(label(
+                format!(
+                    "Reagent effects   ·   pH {:.2} and {:.1} K at scan",
+                    report.ph, report.temperature
+                ),
+                16.0,
+                TEXT,
+            ));
+            let key = &db.reagents.get(selected).key;
+            if let Some(chemical) = report
+                .chemicals
+                .iter()
+                .find(|chemical| &chemical.key == key)
+            {
+                section.spawn(label(chemical.reading(), 14.0, GOOD_TEXT));
+                for line in chemical.effects(Some(db)) {
+                    section.spawn(label(line, 14.0, TEXT_SECONDARY));
+                }
+            }
+        });
+}
+
+fn reagent_rows(
+    panel: &mut ChildSpawnerCommands,
+    db: &ChemDb,
+    item: Entity,
+    solution: &chem_sim::Solution,
+    selected: ReagentId,
+) {
+    panel
+        .spawn((
+            Node {
+                max_height: px(126),
+                flex_direction: FlexDirection::Column,
+                overflow: Overflow::scroll_y(),
+                row_gap: px(3),
+                ..default()
+            },
+            ScrollPosition::default(),
+            ScrollPane,
+        ))
+        .with_children(|rows| {
+            for (reagent, amount) in solution.iter() {
+                let definition = db.reagents.get(reagent);
+                let purity = solution.purity_of(reagent);
+                let profile = HplcProfile::of(purity, definition.recovers_to.is_some());
+                let is_selected = reagent == selected;
+                let (background, border) =
+                    button_colors(ButtonTone::Choice, Interaction::None, is_selected);
+                let mut row = rows.spawn((
+                    Button,
+                    Node {
+                        width: percent(100),
+                        min_height: px(30),
+                        flex_shrink: 0.0,
+                        padding: UiRect::axes(px(8), px(3)),
+                        column_gap: px(8),
+                        align_items: AlignItems::Center,
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(3)),
+                        ..default()
+                    },
+                    BackgroundColor(background),
+                    BorderColor::all(border),
+                    ButtonTone::Choice,
+                    PanelAction::SelectHplc(item, reagent),
+                ));
+                if is_selected {
+                    row.insert(Selected);
+                }
+                row.with_children(|row| {
+                    row.spawn((
+                        Node {
+                            width: px(5),
+                            height: px(12),
+                            flex_shrink: 0.0,
+                            ..default()
+                        },
+                        BackgroundColor(profile.color()),
+                    ));
+                    row.spawn(label(&definition.name, 14.0, TEXT)).insert(Node {
+                        flex_grow: 1.0,
+                        min_width: px(0),
+                        ..default()
+                    });
+                    row.spawn(hplc_cell(amount.to_string(), 54.0, 13.0, TEXT));
+                    row.spawn(hplc_cell(
+                        format!("{:.1}%", purity * 100.0),
+                        56.0,
+                        13.0,
+                        profile.color(),
+                    ));
                 });
             }
         });
+}
+
+/// The bars follow the same order as the reagent rows. Their height shows
+/// volume share and their colour separates the pure and impure fractions.
+fn chromatogram(
+    pane: &mut ChildSpawnerCommands,
+    db: &ChemDb,
+    item: Entity,
+    solution: &chem_sim::Solution,
+    selected: ReagentId,
+) {
+    let total = solution.total_volume().as_f32();
+    pane.spawn((
+        Node {
+            width: percent(100),
+            height: px(78),
+            padding: UiRect::axes(px(10), px(7)),
+            column_gap: px(3),
+            border_radius: BorderRadius::all(px(4)),
+            ..default()
+        },
+        BackgroundColor(Color::srgb(0.045, 0.052, 0.065)),
+    ))
+    .with_children(|graph| {
+        for y in [14, 33, 52] {
+            graph.spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(10),
+                    right: px(10),
+                    bottom: px(y),
+                    height: px(1),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.49, 0.68, 0.73, 0.18)),
+            ));
+        }
+        for (reagent, amount) in solution.iter() {
+            let definition = db.reagents.get(reagent);
+            let purity = solution.purity_of(reagent);
+            let profile = HplcProfile::of(purity, definition.recovers_to.is_some());
+            let height = 8.0 + 53.0 * amount.as_f32() / total;
+            let tint = if reagent == selected {
+                HPLC_CLEAN.with_alpha(0.12)
+            } else {
+                Color::NONE
+            };
+            graph
+                .spawn((
+                    Button,
+                    Node {
+                        flex_grow: 1.0,
+                        flex_basis: px(0),
+                        min_width: px(0),
+                        justify_content: JustifyContent::End,
+                        align_items: AlignItems::Center,
+                        flex_direction: FlexDirection::Column,
+                        ..default()
+                    },
+                    BackgroundColor(tint),
+                    PreserveButtonBackground,
+                    PanelAction::SelectHplc(item, reagent),
+                    TooltipSource::new(
+                        &definition.name,
+                        format!("{amount} · {:.1}% purity", purity * 100.0),
+                    ),
+                ))
+                .with_children(|band| {
+                    band.spawn((
+                        Node {
+                            width: percent(66),
+                            max_width: px(19),
+                            height: px(height),
+                            align_items: AlignItems::End,
+                            border_radius: BorderRadius::top(px(2)),
+                            ..default()
+                        },
+                        BackgroundColor(profile.color()),
+                    ))
+                    .with_children(|bar| {
+                        if profile == HplcProfile::Impure {
+                            bar.spawn((
+                                Node {
+                                    width: percent(100),
+                                    height: percent(purity * 100.0),
+                                    ..default()
+                                },
+                                BackgroundColor(HPLC_CLEAN),
+                            ));
+                        }
+                    });
+                });
+        }
+    });
 }

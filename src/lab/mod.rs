@@ -45,6 +45,7 @@ pub(crate) mod tb_map;
 #[cfg(feature = "trenchbroom")]
 pub mod tb;
 
+mod analyzer;
 mod ceiling;
 mod hatch;
 #[cfg(feature = "trenchbroom")]
@@ -771,6 +772,7 @@ impl Plugin for LabPlugin {
                 (
                     dress_machines.after(reconcile_machine_spots),
                     align_slotted_items.after(dress_machines),
+                    analyzer::show_analyzers,
                     crate::machines::packaging::dress_stock_cabinets,
                     crate::machines::packaging::tick_fills,
                     crate::machines::packaging::show_packagers,
@@ -1989,14 +1991,8 @@ fn spawn_machine_at(commands: &mut Commands, id: &str, placement: &MachinePlacem
         MachineKind::ReactionChamber => {
             commands.entity(machine).insert(Thermostat::default());
         }
-        // The HPLC's reject chamber: one large beaker's worth, so a full one
-        // blocks purifying until the player pours it out.
-        MachineKind::Analyzer => {
-            commands.entity(machine).insert(Buffer(Solution::new(
-                crate::containers::ContainerKind::LargeBeaker.capacity(),
-            )));
-        }
-        MachineKind::DeliveryWindow
+        MachineKind::Analyzer
+        | MachineKind::DeliveryWindow
         | MachineKind::StandingBoard
         | MachineKind::Locker
         | MachineKind::SupplyIntake

@@ -497,7 +497,6 @@ fn panel_click_app() -> App {
         .add_message::<crate::utility_ai::OfferAidRequested>()
         .add_message::<crate::order_intake::OpenOrderConversation>()
         .add_message::<EmptyRequested>()
-        .add_message::<BufferTransferRequested>()
         .add_message::<PackageRequested>()
         .add_message::<crate::machines::PackagerPourRequested>()
         .add_message::<crate::machines::tanks::TankRequested>()

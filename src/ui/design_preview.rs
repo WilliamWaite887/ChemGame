@@ -388,11 +388,7 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                 sample,
                 returned: false,
             });
-            let analyzer = world.spawn((
-                Fixture,
-                Machine::new(MachineKind::Analyzer),
-                Buffer(chem_sim::Solution::unbounded()),
-            )).id();
+            let analyzer = world.spawn((Fixture, Machine::new(MachineKind::Analyzer))).id();
             let mut bottle = Container::new(ContainerKind::Bottle);
             let db = world.resource::<ChemDb>();
             let _ = bottle.solution.add(db.reagent("water"), Units::whole(10));
@@ -408,6 +404,30 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                 method: Method::Analysis,
                 amount: Units::ONE,
             });
+        }
+        "analyzer-empty" | "analyzer-mixed" | "analyzer-completed" => {
+            use crate::analysis_reports::{AnalysisReport, AnalyzerSnapshot};
+            let analyzer = world.spawn((Fixture, Machine::new(MachineKind::Analyzer))).id();
+            world.entity_mut(player).insert(InteractionMode::UsingMachine(analyzer));
+            if case != "analyzer-empty" {
+                let db = world.resource::<ChemDb>();
+                let reagent = db.reagent("kelotane");
+                let mut sample = Container::new(ContainerKind::LargeBeaker);
+                let _ = sample.solution.add_profiled(reagent, Units::whole(20), 0.80, 7.0);
+                let _ = sample.solution.add(db.reagent("water"), Units::whole(20));
+                let report = AnalysisReport::measure(&sample.solution, db, 42, 1.0, None);
+                let last = (case == "analyzer-completed").then(|| {
+                    let pass = crate::machines::hplc::pass(db, &sample.solution, reagent).unwrap();
+                    sample.solution = pass.product;
+                    pass.report
+                });
+                let item = world.spawn((Fixture, sample, InSlot(analyzer))).id();
+                world.entity_mut(analyzer).insert(AnalyzerSnapshot { item, report });
+                if let Some(last) = last {
+                    world.entity_mut(analyzer).insert(last);
+                }
+                world.resource_mut::<HplcView>().selected = Some((item, reagent));
+            }
         }
         "mentor-offer" | "mentor-choices" | "mentor-walking" | "mentor-pours"
         | "mentor-packager" | "mentor-intake" => {
@@ -1586,11 +1606,14 @@ fn every_order_slot_updates_and_security_holds_keep_the_requirement() {
 #[ignore = "requires a GPU; writes production UI screenshots under target/ui-design-preview"]
 fn render_ui_design_previews() {
     let manual_only = std::env::var_os("CHEMGAME_FIELD_MANUAL_PREVIEW").is_some();
+    let analyzer_only = std::env::var_os("CHEMGAME_ANALYZER_PREVIEW").is_some();
     let manual_case = |case: &str| case.starts_with("manual-") || case.starts_with("recipe-");
     let capture = |case: &str| {
-        !manual_only
-            || manual_case(case)
-            || matches!(case, "mixing-order-methods" | "mixing-focus-chain")
+        if analyzer_only {
+            case.starts_with("analyzer-") || case.starts_with("security-analysis")
+        } else {
+            !manual_only || manual_case(case) || matches!(case, "mixing-order-methods" | "mixing-focus-chain")
+        }
     };
     let mut app = App::new();
     app.add_plugins(
@@ -1790,7 +1813,7 @@ fn render_ui_design_previews() {
                 }
             }
         }
-        if matches!(case, "packager" | "security-analysis" | "security-analysis-print") {
+        if matches!(case, "packager" | "security-analysis" | "security-analysis-print" | "analyzer-mixed") {
             let (finish, size, transform) = world
                 .query::<(Entity, &PanelAction, &ComputedNode, &UiGlobalTransform)>()
                 .iter(world)
@@ -1800,6 +1823,7 @@ fn render_ui_design_previews() {
                         ("packager", PanelAction::FinishPackage)
                             | ("security-analysis", PanelAction::Analyze)
                             | ("security-analysis-print", PanelAction::PrintReport(_))
+                            | ("analyzer-mixed", PanelAction::Purify(..))
                     );
                     guided_action.then_some((e, size, transform))
                 })
@@ -2006,6 +2030,9 @@ fn render_ui_design_previews() {
         "packager-water-gun",
         "security-analysis",
         "security-analysis-print",
+        "analyzer-empty",
+        "analyzer-mixed",
+        "analyzer-completed",
         "grinder",
         "order-hud",
         "order-hud-busy",
@@ -2143,6 +2170,9 @@ fn render_ui_design_previews() {
         "packager",
         "security-analysis",
         "security-analysis-print",
+        "analyzer-empty",
+        "analyzer-mixed",
+        "analyzer-completed",
         "medical-intake-assessment",
         "medical-intake-stored",
         "locker-full",
@@ -2238,8 +2268,8 @@ fn render_ui_design_previews() {
             assert!(path.exists());
         }
     }
-    if manual_only {
-        println!("Field Manual previews in {}", output.display());
+    if manual_only || analyzer_only {
+        println!("Selected UI previews in {}", output.display());
         return;
     }
     for (width, height, scale) in [

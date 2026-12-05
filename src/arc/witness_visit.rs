@@ -683,8 +683,8 @@ mod tests {
             0.0,
             None,
         );
-        assert!(!report.read().contains("FINDINGS"));
+        assert!(!report.read(None).contains("FINDINGS"));
         report.findings = Some("Still warm.".into());
-        assert!(report.read().ends_with("FINDINGS\nStill warm."));
+        assert!(report.read(None).ends_with("FINDINGS\nStill warm."));
     }
 }

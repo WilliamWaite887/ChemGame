@@ -2,7 +2,7 @@
 use crate::{
     chem_data::ChemDb,
     containers::{free_carry_slot, CarrySlot, Container, HeldBy, InSlot, InventorySlot},
-    machines::{Machine, MachineKind},
+    machines::{HplcReport, Machine, MachineKind},
     net::is_authority,
     AppState,
 };
@@ -10,6 +10,9 @@ use bevy::{ecs::entity::MapEntities, prelude::*};
 use bevy_replicon::prelude::*;
 use chem_sim::Solution;
 use serde::{Deserialize, Serialize};
+
+#[cfg(debug_assertions)]
+mod playtest;
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SampleId(pub u64);
@@ -30,6 +33,25 @@ pub struct MeasuredChemical {
     pub amount_raw: i32,
     pub purity: f32,
     pub ph: f32,
+}
+
+impl MeasuredChemical {
+    pub(crate) fn reading(&self) -> String {
+        format!(
+            "{}   {}   {:.1}% purity   pH {:.2}",
+            self.name,
+            chem_sim::Units::from_raw(self.amount_raw),
+            self.purity * 100.0,
+            self.ph,
+        )
+    }
+
+    pub(crate) fn effects(&self, db: Option<&ChemDb>) -> Vec<String> {
+        let Some((db, id)) = db.and_then(|db| db.reagents.id_of(&self.key).map(|id| (db, id))) else {
+            return vec!["Effect data unavailable".into()];
+        };
+        crate::chem_data::effect_text::report_effects(db, db.reagents.get(id))
+    }
 }
 
 #[derive(Component, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -88,10 +110,17 @@ impl AnalysisReport {
         }
     }
     pub fn matches(&self, solution: &Solution, db: &ChemDb) -> bool {
-        let measured = Self::measure(solution, db, self.sample, self.scanned_at, self.case);
-        self.chemicals == measured.chemicals
-            && self.ph == measured.ph
-            && self.temperature == measured.temperature
+        self.ph == solution.ph()
+            && self.temperature == solution.temperature.0
+            && self.chemicals.len() == solution.len()
+            && solution.iter().zip(&self.chemicals).all(|((id, amount), chemical)| {
+                let reagent = db.reagents.get(id);
+                chemical.key == reagent.key
+                    && chemical.name == reagent.name
+                    && chemical.amount_raw == amount.raw()
+                    && chemical.purity == solution.purity_of(id)
+                    && chemical.ph == solution.reagent_ph(id)
+            })
     }
     /// A staff-only proportional dose draw changes quantity, not composition.
     /// A clipped report can still certify the remainder's purity; dilution,
@@ -114,30 +143,25 @@ impl AnalysisReport {
             db.reagents.id_of(&chemical.key).is_some_and(|id| solution.volume_of(id).is_positive()))
     }
 
-    pub fn read(&self) -> String {
+    pub fn read(&self, db: Option<&ChemDb>) -> String {
         let lines = self
             .chemicals
             .iter()
             .map(|c| {
-                format!(
-                    "{}   {}   {:.1}% purity",
-                    c.name,
-                    chem_sim::Units::from_raw(c.amount_raw),
-                    c.purity * 100.0
-                )
+                format!("{}\n{}", c.reading(), c.effects(db).join("\n"))
             })
             .collect::<Vec<_>>()
-            .join("\n");
+            .join("\n\n");
         format!(
-            "STATION LABORATORY\nANALYSIS REPORT\n\nReport {:016X}\nSample {:016X}\nScan time {:.1}s{}\n\n{}\n\npH {:.2}   Temperature {:.1}K\n\nMeasured composition at time of scan.{}",
+            "STATION LABORATORY\nANALYSIS REPORT\n\nReport {:016X}\nSample {:016X}\nScan time {:.1}s{}\npH {:.2}   Temperature {:.1}K\n\nCOMPOSITION AT TIME OF SCAN\n\n{}{}",
             self.id,
             self.sample,
             self.scanned_at,
             self.case
                 .map_or(String::new(), |id| format!("\nCase {id:016X}")),
-            lines,
             self.ph,
             self.temperature,
+            lines,
             self.findings
                 .as_ref()
                 .map_or(String::new(), |findings| format!("\n\nFINDINGS\n{findings}")),
@@ -168,6 +192,10 @@ pub struct PrintReportRequested {
 pub struct AnalysisReportPlugin;
 impl Plugin for AnalysisReportPlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(debug_assertions)]
+        if std::env::args().any(|arg| arg == "--analyzer-playtest") {
+            playtest::install(app);
+        }
         app.replicate::<SampleId>()
             .replicate::<AnalysisReport>()
             .replicate::<ClippedReport>()
@@ -180,8 +208,9 @@ impl Plugin for AnalysisReportPlugin {
                 Update,
                 (
                     (
-                        scan.after(crate::machines::handle_analyze),
-                        print,
+                        scan.after(crate::machines::handle_analyze)
+                            .before(crate::machines::handle_purify),
+                        print.after(crate::machines::handle_purify),
                         clear_output,
                         clip_report,
                     )
@@ -234,6 +263,9 @@ pub(crate) fn scan(
         let Ok((container, id, case, findings)) = containers.get(item) else {
             continue;
         };
+        if container.solution.is_empty() {
+            continue;
+        }
         let id = id.copied().unwrap_or_else(|| SampleId(rand::random()));
         commands.entity(item).insert(id);
         let mut report = AnalysisReport::measure(
@@ -264,10 +296,17 @@ fn sample_unloaded(
     event: On<Discard, InSlot>,
     mut commands: Commands,
     snapshots: Query<(Entity, &AnalyzerSnapshot)>,
+    slots: Query<&InSlot>,
+    runs: Query<(), With<HplcReport>>,
 ) {
     for (machine, snapshot) in &snapshots {
         if snapshot.item == event.entity {
             commands.entity(machine).try_remove::<AnalyzerSnapshot>();
+        }
+    }
+    if let Ok(slot) = slots.get(event.entity) {
+        if runs.contains(slot.0) {
+            commands.entity(slot.0).try_remove::<HplcReport>();
         }
     }
 }
@@ -525,6 +564,58 @@ mod tests {
             .iter(app.world())
             .map(|(e, r)| (e, r.clone()))
             .collect()
+    }
+
+    #[test]
+    fn purification_requires_a_new_scan_and_prints_effects_for_the_retained_product() {
+        use crate::machines::{handle_purify, hplc, PurifyRequested};
+        use chem_sim::Units;
+
+        let (mut app, machine, item, client) = fixture();
+        app.add_message::<FromClient<PurifyRequested>>()
+            .add_systems(Update, handle_purify.after(scan).before(print));
+        let db = app.world().resource::<ChemDb>();
+        let kelotane = db.reagent("kelotane");
+        let delayed = db.reagent("epoetin_alfa");
+        let mut sample = app.world_mut().get_mut::<Container>(item).unwrap();
+        let _ = sample.solution.add_profiled(kelotane, Units::whole(8), 0.80, 7.0);
+        let _ = sample.solution.add(delayed, Units::whole(2));
+
+        let original = analyze(&mut app, machine, client);
+        request_print(&mut app, machine, original.id, client);
+        app.update();
+        let original_paper = &reports(&mut app)[0].1;
+        let text = original_paper.read(Some(app.world().resource::<ChemDb>()));
+        for detail in ["Kelotane", "Treats burns.", "Overdose above 15u", "Epoetin Alfa", "after 20s", "slippery underfoot"] {
+            assert!(text.contains(detail), "missing {detail} in {text}");
+        }
+
+        let sample = &app.world().get::<Container>(item).unwrap().solution;
+        let forecast = hplc::pass(app.world().resource::<ChemDb>(), sample, kelotane).unwrap().report;
+        app.world_mut().write_message(FromClient {
+            client_id: client,
+            message: PurifyRequested { machine, item, forecast },
+        });
+        request_print(&mut app, machine, original.id, client);
+        app.update();
+        assert_eq!(reports(&mut app).len(), 1);
+        let refined = analyze(&mut app, machine, client);
+        assert_eq!((refined.sample, refined.case), (original.sample, original.case));
+        assert_eq!(refined.chemicals.len(), 1);
+        assert_eq!(refined.chemicals[0].amount_raw, forecast.product_amount.raw());
+        request_print(&mut app, machine, refined.id, client);
+        app.update();
+
+        let printed = reports(&mut app);
+        assert!(printed.iter().any(|(_, report)| report == &original));
+        let copy = &printed.iter().find(|(_, report)| report.id == refined.id).unwrap().1;
+        let saved: AnalysisReport = ron::from_str(&ron::ser::to_string(&copy).unwrap()).unwrap();
+        let text = saved.read(Some(app.world().resource::<ChemDb>()));
+        assert!(text.contains("95.0% purity") && text.contains("Overdose above 15u"));
+        assert!(!text.contains("Epoetin Alfa"));
+
+        app.world_mut().entity_mut(item).remove::<InSlot>();
+        assert!(app.world().get::<HplcReport>(machine).is_none());
     }
 
     #[test]

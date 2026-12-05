@@ -956,7 +956,11 @@ fn restore_physical_world(
         if let Some(thermostat) = saved.thermostat {
             commands.entity(entity).insert(thermostat);
         }
-        if let Some(mut buffer) = saved.buffer.clone() {
+        // Old Analyzer saves can still contain rejected liquid. A restored
+        // Analyzer has no reservoir, while its slotted vessel restores below.
+        if let Some(mut buffer) = saved.buffer.as_ref()
+            .filter(|_| machine.kind != MachineKind::Analyzer).cloned()
+        {
             buffer.remap_reagents(|id| {
                 saved
                     .reagent_keys
@@ -1955,7 +1959,8 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
                             position: transform.translation.to_array(),
                             id: id.map(|id| id.0.clone()),
                         },
-                        buffer: buffer.map(|b| b.0.clone()),
+                        buffer: buffer.filter(|_| machine.kind != MachineKind::Analyzer)
+                            .map(|b| b.0.clone()),
                         reagent_keys: db.reagents.iter().map(|r| r.key.clone()).collect(),
                         hopper: hopper.map(|h| h.0.clone()),
                         dispense: dispense.map(|d| d.0),
@@ -2308,7 +2313,7 @@ mod tests {
             powered: true,
         };
         world.spawn((
-            Machine::new(MachineKind::Analyzer),
+            Machine::new(MachineKind::Packager),
             Transform::from_xyz(4.0, 0.0, 5.0),
             crate::machines::Buffer(solution.clone()),
             crate::machines::ContainerStock(vec![(ContainerKind::Bottle, 3)]),
@@ -2360,7 +2365,7 @@ mod tests {
             .id();
         let machine = restored
             .spawn((
-                Machine::new(MachineKind::Analyzer),
+                Machine::new(MachineKind::Packager),
                 Transform::from_xyz(4.0, 0.0, 5.0),
             ))
             .id();
@@ -2399,6 +2404,62 @@ mod tests {
                 .0,
             Units::whole(25)
         );
+    }
+
+    #[test]
+    fn legacy_analyzer_discards_saved_rejects_and_restores_its_loaded_sample() {
+        let db = db();
+        let water = db.reagent("water");
+        let locator = MachineLocator {
+            kind: MachineKind::Analyzer,
+            position: [0.0; 3],
+            id: None,
+        };
+        let mut waste = Solution::unbounded();
+        let _ = waste.add(water, Units::whole(12));
+        let mut vessel = Container::new(ContainerKind::Beaker);
+        let _ = vessel.solution.add_profiled(water, Units::whole(7), 0.85, 7.0);
+        let saved = WorldSave {
+            machines: vec![MachineSave {
+                locator: locator.clone(),
+                buffer: Some(waste),
+                reagent_keys: db.reagents.iter().map(|r| r.key.clone()).collect(),
+                bench: None,
+                packaging: None,
+                manufacturing: default(),
+                hopper: None,
+                dispense: None,
+                disabled_for: 0.0,
+                thermostat: None,
+            }],
+            placed: vec![PlacedItemSave {
+                transform: TransformSave::from_transform(&Transform::default()),
+                placement: PlacementSave::Machine { machine: locator, slot: MachineSlot::Primary },
+                item: ItemSave::Annotated {
+                    item: Box::new(ItemSave::Container(ContainerSave::from_live(&vessel, None, &db))),
+                    label: None,
+                    sample: Some(17),
+                    case_sample: Some(42),
+                    custody: None,
+                    clipped: None,
+                    findings: None,
+                },
+            }],
+            ..default()
+        };
+        let decoded: WorldSave = ron::from_str(&ron::ser::to_string(&saved).unwrap()).unwrap();
+        let mut world = World::new();
+        world.insert_resource(db);
+        world.insert_resource(PendingWorldState { machines: decoded.machines, placed: decoded.placed, ..default() });
+        let analyzer = world.spawn((Machine::new(MachineKind::Analyzer), Transform::default())).id();
+        world.run_system_once(restore_physical_world).unwrap();
+        world.run_system_once(restore_placed_items).unwrap();
+        assert!(world.get::<crate::machines::Buffer>(analyzer).is_none());
+        let (slot, sample, container, case) = world.query::<(
+            &InSlot, &crate::analysis_reports::SampleId, &Container, &crate::security_case::CaseSample,
+        )>().single(&world).unwrap();
+        assert_eq!((slot.0, sample.0, case.0), (analyzer, 17, 42));
+        assert_eq!(container.solution, vessel.solution);
     }
 
     /// Falsified by a witness's sample that reloads as plain chemistry, or

@@ -13,6 +13,8 @@ use serde::Deserialize;
 
 use crate::AppState;
 
+pub(crate) mod effect_text;
+
 pub struct ChemDataPlugin;
 
 impl Plugin for ChemDataPlugin {
