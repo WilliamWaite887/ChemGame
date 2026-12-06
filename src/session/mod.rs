@@ -415,7 +415,10 @@ mod tests {
                 );
                 crate::produce::spawn_produce(
                     &mut commands,
-                    crate::produce::ProduceId(0),
+                    crate::produce::Produce(
+                        crate::produce::ProduceId(0),
+                        crate::produce::CropQuality::Good,
+                    ),
                     Vec3::ZERO,
                 );
                 crate::crew::spawn_crew_member(

@@ -24,7 +24,7 @@ use super::{
     IncidentLedger, Normalized, ProblemPermitDecision, ProblemStabilitySnapshot, ReservationKey,
     UtilityActionId, UtilityActionResolved, UtilityAgent, UtilityBucket,
 };
-use crate::containers::HeldBy;
+use crate::containers::{HeldBy, Stored};
 use crate::crew::{Ambient, CrewMember, StationResident};
 use crate::interaction::Interactable;
 use crate::produce::{Produce, ProduceCatalog, ProduceId};
@@ -685,7 +685,7 @@ fn publish_service_tickets(
     state: Res<ServiceWorkState>,
     spots: Res<UtilitySpots>,
     catalog: Option<Res<ProduceCatalog>>,
-    produce: Query<(
+    produce: ReachableProduce<(
         Entity,
         &Produce,
         &super::BotanyProduceProvenance,
@@ -815,13 +815,19 @@ fn publish_service_tickets(
 }
 
 /// The crop's own chemistry, plus whatever its bed's soil put into it.
+/// Produce Service can reach: not a plant shut in a locker or the grinder's
+/// hopper.
+type ReachableProduce<'w, 's, D> = Query<'w, 's, D, Without<Stored>>;
+
 fn solution_from_produce(
     kind: &crate::produce::ProduceKind,
+    quality: crate::produce::CropQuality,
     contaminant: &chem_sim::Solution,
 ) -> chem_sim::Solution {
-    let mut solution = chem_sim::Solution::new(kind.total_yield() + contaminant.total_volume());
-    for (reagent, amount) in &kind.yields {
-        let overflow = solution.add(*reagent, *amount);
+    let mut solution =
+        chem_sim::Solution::new(kind.total_yield(quality) + contaminant.total_volume());
+    for (reagent, amount) in kind.yields_at(quality) {
+        let overflow = solution.add(reagent, amount);
         debug_assert!(overflow.is_zero(), "produce yield capacity was precomputed");
     }
     let _ = contaminant
@@ -854,7 +860,7 @@ fn apply_service_job_results(
     mut state: ResMut<ServiceWorkState>,
     mut board: ResMut<JobBoard>,
     mut witnessed: MessageWriter<super::Stimulus>,
-    produce: Query<(
+    produce: ReachableProduce<(
         &Produce,
         &super::BotanyProduceProvenance,
         Option<&HeldBy>,
@@ -916,6 +922,7 @@ fn apply_service_job_results(
                     id: lot_id,
                     solution: solution_from_produce(
                         produce_kind,
+                        item.1,
                         &dirt.map_or_else(chem_sim::Solution::unbounded, |dirt| dirt.0.clone()),
                     ),
                     provenance: MealIngredientProvenance {
@@ -1330,7 +1337,7 @@ mod tests {
     ) -> Entity {
         app.world_mut()
             .spawn((
-                Produce(produce),
+                Produce(produce, crate::produce::CropQuality::Good),
                 super::super::BotanyProduceProvenance {
                     source_plot: format!("test.plot.{}", produce.0),
                     hazardous,
@@ -1923,13 +1930,14 @@ mod tests {
         let mut contaminant = chem_sim::Solution::unbounded();
         let _ = contaminant.add(amanitin, chem_sim::Units::whole(4));
 
-        let meal = solution_from_produce(corn, &contaminant);
+        let good = crate::produce::CropQuality::Good;
+        let meal = solution_from_produce(corn, good, &contaminant);
         assert_eq!(meal.volume_of(amanitin), chem_sim::Units::whole(4));
         assert_eq!(
             meal.total_volume(),
-            corn.total_yield() + chem_sim::Units::whole(4)
+            corn.total_yield(good) + chem_sim::Units::whole(4)
         );
-        let clean = solution_from_produce(corn, &chem_sim::Solution::unbounded());
+        let clean = solution_from_produce(corn, good, &chem_sim::Solution::unbounded());
         assert_eq!(clean.volume_of(amanitin), chem_sim::Units::ZERO);
     }
 

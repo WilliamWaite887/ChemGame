@@ -758,9 +758,9 @@ pub const STACK_LIMIT: usize = 10;
 /// stacks exist, so nothing that fills, pours, loads or counts an item has to.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub enum StackKey {
-    /// A plant of this kind. Soil residue is server-only and invisible, so it
-    /// does not split a stack.
-    Produce(crate::produce::ProduceId),
+    /// A plant of this kind and quality. Soil residue is server-only and
+    /// invisible, so it does not split a stack.
+    Produce(Produce),
     /// An empty, unlabelled container of this kind.
     Empty(ContainerKind),
 }
@@ -776,7 +776,7 @@ pub fn stack_key(
         return None;
     }
     if let Some(produce) = produce {
-        return Some(StackKey::Produce(produce.0));
+        return Some(StackKey::Produce(*produce));
     }
     let container = container?;
     let labelled = label.is_some_and(|label| !label.0.trim().is_empty());
@@ -1754,23 +1754,28 @@ pub(crate) fn update_liquid_visuals(
 #[cfg(test)]
 mod stack_tests {
     use super::*;
-    use crate::produce::ProduceId;
+    use crate::produce::{CropQuality, ProduceId};
 
     #[test]
-    fn plants_stack_by_kind_and_glass_only_when_empty_and_unlabelled() {
-        let poppy = Produce(ProduceId(0));
-        let aloe = Produce(ProduceId(1));
+    fn plants_stack_by_kind_and_quality_and_glass_only_when_empty_and_unlabelled() {
+        let poppy = Produce(ProduceId(0), CropQuality::Good);
+        let aloe = Produce(ProduceId(1), CropQuality::Good);
+        let prime_poppy = Produce(ProduceId(0), CropQuality::Prime);
         let empty = Container::new(ContainerKind::Beaker);
         let label = crate::labels::Label("mine".into());
         let blank = crate::labels::Label("  ".into());
 
         assert_eq!(
             stack_key(Some(&poppy), None, None, false),
-            Some(StackKey::Produce(ProduceId(0)))
+            Some(StackKey::Produce(poppy))
         );
         assert_ne!(
             stack_key(Some(&poppy), None, None, false),
             stack_key(Some(&aloe), None, None, false)
+        );
+        assert_ne!(
+            stack_key(Some(&poppy), None, None, false),
+            stack_key(Some(&prime_poppy), None, None, false)
         );
         assert_eq!(
             stack_key(None, Some(&empty), None, false),

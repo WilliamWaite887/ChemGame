@@ -27,7 +27,7 @@ use chem_sim::Solution;
 use crate::containers::{Container, InSlot, InSlotB, InSlotC};
 use crate::interaction::Interactable;
 use crate::machines::{
-    Buffer, ContainerSlot, ContainerSlotB, ContainerSlotC, DispenseAmount, Facing, Hopper, Machine,
+    Buffer, ContainerSlot, ContainerSlotB, ContainerSlotC, DispenseAmount, Facing, Machine,
     MachineKind, Thermostat,
 };
 use crate::net::is_authority;
@@ -1978,11 +1978,6 @@ fn spawn_machine_at(commands: &mut Commands, id: &str, placement: &MachinePlacem
                 )),
             ));
         }
-        MachineKind::Grinder => {
-            commands
-                .entity(machine)
-                .insert((Hopper::default(), crate::machines::HopperResidue::default()));
-        }
         MachineKind::SynthesisBench => {
             commands
                 .entity(machine)
@@ -1992,6 +1987,7 @@ fn spawn_machine_at(commands: &mut Commands, id: &str, placement: &MachinePlacem
             commands.entity(machine).insert(Thermostat::default());
         }
         MachineKind::Analyzer
+        | MachineKind::Grinder
         | MachineKind::DeliveryWindow
         | MachineKind::StandingBoard
         | MachineKind::Locker

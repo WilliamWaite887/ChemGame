@@ -594,7 +594,10 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                             .id;
                         world
                             .entity_mut(entity)
-                            .insert(crate::produce::Produce(aloe));
+                            .insert(crate::produce::Produce(
+                                aloe,
+                                crate::produce::CropQuality::Prime,
+                            ));
                     }
                     3 => {
                         world.entity_mut(entity).insert((
@@ -666,16 +669,45 @@ pub(super) fn prepare(app: &mut App, case: &str) {
             *world.resource_mut::<packager::PackagingDraft>() = draft;
             carried(world, player);
         }
-        "grinder" => {
-            let crops: Vec<_> = world
-                .resource::<ProduceCatalog>()
-                .iter()
-                .take(3)
-                .map(|kind| kind.id)
-                .collect();
+        "grinder" | "grinder-full" | "grinder-empty" => {
+            let catalog = world.resource::<ProduceCatalog>();
+            let crops: Vec<_> = match case {
+                // Ambrosia x2, aloe x2, poppy.
+                "grinder" => catalog.iter().take(3).flat_map(|kind| {
+                    std::iter::repeat_n((kind.id, kind.name.clone()), 2 - usize::from(kind.id.0 == 2))
+                }).collect(),
+                // Every space taken, and a beaker too full for the big ones.
+                "grinder-full" => catalog.iter().take(crate::machines::HOPPER_CAPACITY)
+                    .map(|kind| (kind.id, kind.name.clone())).collect(),
+                _ => Vec::new(),
+            };
             let machine = world
-                .spawn((Fixture, Machine::new(MachineKind::Grinder), Hopper(crops)))
+                .spawn((Fixture, Machine::new(MachineKind::Grinder)))
                 .id();
+            // Every grade on show: Botany kept well, kept badly, and bought.
+            let grades = [
+                crate::produce::CropQuality::Prime,
+                crate::produce::CropQuality::Good,
+                crate::produce::CropQuality::Poor,
+                crate::produce::CropQuality::Fair,
+            ];
+            for (kind, name) in crops {
+                world.spawn((
+                    Fixture,
+                    Stored(machine),
+                    Interactable::new(name),
+                    crate::produce::Produce(kind, grades[kind.index() % grades.len()]),
+                ));
+            }
+            if case != "grinder-empty" {
+                let db = world.resource::<ChemDb>();
+                let (dylovene, fibre) = (db.reagent("dylovene"), db.reagent("plant_fibre"));
+                let mut beaker = Container::new(ContainerKind::LargeBeaker);
+                let (extract, junk) = if case == "grinder-full" { (48, 32) } else { (24, 16) };
+                let _ = beaker.solution.add(dylovene, Units::whole(extract));
+                let _ = beaker.solution.add(fibre, Units::whole(junk));
+                world.spawn((Fixture, beaker, InSlot(machine)));
+            }
             world
                 .entity_mut(player)
                 .insert(InteractionMode::UsingMachine(machine));
@@ -1711,9 +1743,13 @@ fn every_order_slot_updates_and_security_holds_keep_the_requirement() {
 fn render_ui_design_previews() {
     let manual_only = std::env::var_os("CHEMGAME_FIELD_MANUAL_PREVIEW").is_some();
     let analyzer_only = std::env::var_os("CHEMGAME_ANALYZER_PREVIEW").is_some();
+    // `CHEMGAME_PREVIEW=grinder,locker` renders only cases with those prefixes.
+    let only = std::env::var("CHEMGAME_PREVIEW").ok();
     let manual_case = |case: &str| case.starts_with("manual-") || case.starts_with("recipe-");
     let capture = |case: &str| {
-        if analyzer_only {
+        if let Some(only) = &only {
+            only.split(',').any(|prefix| case.starts_with(prefix))
+        } else if analyzer_only {
             case.starts_with("analyzer-") || case.starts_with("security-analysis")
         } else {
             !manual_only || manual_case(case) || matches!(case, "mixing-order-methods" | "mixing-focus-chain")
@@ -2156,6 +2192,8 @@ fn render_ui_design_previews() {
         "analyzer-mixed",
         "analyzer-completed",
         "grinder",
+        "grinder-full",
+        "grinder-empty",
         "order-hud",
         "order-hud-busy",
         "delivery-window",

@@ -49,31 +49,22 @@ pub(super) fn deliveries(view: &StorageView) -> Deliveries {
 /// box that looks half empty never surprises anyone by being full.
 pub(super) fn mailbox_body(
     panel: &mut ChildSpawnerCommands,
+    db: &ChemDb,
+    catalog: Option<&ProduceCatalog>,
     stored: &[StoredItem],
     deliveries: &Deliveries,
     icons: &BookIconAssets,
 ) {
-    let accent = machine_accent(MachineKind::Mailbox);
-    let title = section_title_color(MachineKind::Mailbox);
     mailbox_gauge(panel, deliveries);
-    panel.spawn(label("IN THE BOX", 13.0, title));
-    if stored.is_empty() {
-        panel
-            .spawn((
-                Node {
-                    width: percent(100),
-                    padding: UiRect::axes(px(12), px(10)),
-                    border_radius: BorderRadius::all(px(6)),
-                    flex_shrink: 0.0,
-                    ..default()
-                },
-                BackgroundColor(INSET_BG),
-            ))
-            .with_children(|row| {
-                row.spawn(label("Empty", 14.0, TEXT_DIM));
-            });
-    }
-    stored_item_rows(panel, stored, accent, icons);
+    stored_item_grid(
+        panel,
+        db,
+        catalog,
+        stored,
+        crate::mailbox::MAILBOX_CAPACITY,
+        MachineKind::Mailbox,
+        icons,
+    );
 }
 
 /// "7 / 12" over a bar: posted spaces solid, spaces on the way dim.
@@ -510,102 +501,6 @@ pub(super) fn delivery_slot_card(
             format!("Eject tray {slot_name}"),
             "Return this container to the chemist without changing its contents.",
         ));
-    });
-}
-
-/// Shared contents readout for whatever is sitting in the machine's slot.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn container_readout(
-    panel: &mut ChildSpawnerCommands,
-    db: &ChemDb,
-    container_entity: Option<Entity>,
-    loaded: Option<&Container>,
-    marked: Option<&crate::labels::Label>,
-    reacting: bool,
-    show_empty_button: bool,
-) {
-    card(panel, "Loaded container", |section| {
-        section.spawn(row()).with_children(|preview_row| {
-            beaker_preview(preview_row, container_entity);
-            preview_row
-                .spawn(Node {
-                    flex_direction: FlexDirection::Column,
-                    row_gap: px(3),
-                    flex_grow: 1.0,
-                    ..default()
-                })
-                .with_children(|column| {
-                    let Some(container) = loaded else {
-                        column.spawn(label("No container loaded", 14.0, TEXT_DIM));
-                        return;
-                    };
-
-                    column.spawn(label(
-                        format!(
-                            "{}   {} / {}",
-                            container.kind.label(),
-                            container.solution.total_volume(),
-                            container.kind.capacity()
-                        ),
-                        15.0,
-                        TEXT,
-                    ));
-
-                    // Under the real readout, never instead of it. The
-                    // chemist always knows what they made; the label is what
-                    // everyone *else* will read, and seeing both at once is
-                    // the point of showing it here at all.
-                    if let Some(marked) = marked.filter(|marked| !marked.0.trim().is_empty()) {
-                        column.spawn(label(format!("Marked \"{}\"", marked.0), 13.0, LABEL_INK));
-                    }
-
-                    if container.solution.is_empty() {
-                        column.spawn(label("Empty.", 14.0, TEXT_DIM));
-                    } else {
-                        column.spawn(label(
-                            format!(
-                                "pH {:.2}   ·   purity {:.0}%   ·   {}",
-                                container.solution.ph(),
-                                container.solution.average_purity() * 100.0,
-                                container.solution.temperature
-                            ),
-                            13.0,
-                            Color::srgb(0.66, 0.78, 0.92),
-                        ));
-                        for (reagent, quantity) in container.solution.iter() {
-                            column.spawn(label(
-                                format!(
-                                    "{}  {}   ({:.0}% pure)",
-                                    quantity,
-                                    db.reagents.get(reagent).name,
-                                    container.solution.purity_of(reagent) * 100.0
-                                ),
-                                14.0,
-                                TEXT,
-                            ));
-                        }
-                    }
-
-                    // Some recipes take real seconds. The numbers above are already
-                    // moving while one runs - that is the actual readout - but a
-                    // chemist watching them needs to know the difference between
-                    // "not finished yet" and "this is all you are getting".
-                    if reacting {
-                        column.spawn(label("Still reacting…", 13.0, GOOD_TEXT));
-                    }
-
-                    column.spawn(row()).with_children(|row| {
-                        row.spawn(styled_button(
-                            "Eject",
-                            PanelAction::Eject(MachineSlot::A),
-                            ButtonTone::Utility,
-                        ));
-                        if show_empty_button {
-                            hold_to_empty(row, "Empty", MachineSlot::A);
-                        }
-                    });
-                });
-        });
     });
 }
 

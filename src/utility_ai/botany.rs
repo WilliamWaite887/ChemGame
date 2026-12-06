@@ -26,7 +26,7 @@ use crate::containers::{HeldBy, Stored};
 use crate::crew::{Ambient, CrewMember, StationResident};
 use crate::lab::MachineSpotId;
 use crate::orders::{DeliveryReceipt, Department, Order, Remedy};
-use crate::produce::{Produce, ProduceCatalog, ProduceId};
+use crate::produce::{CropQuality, Produce, ProduceCatalog, ProduceId};
 use crate::radio::{channel_for, RadioEntry, RadioLog};
 
 pub const BOTANY_SECOND_CORE: &str = "Agronomist Vale";
@@ -106,6 +106,8 @@ const GROWTH_PER_SECOND: f32 = 1.0 / 300.0;
 const TOP_UP_BELOW: f32 = 0.35;
 /// What one feed takes from the nutrient tank, which is Botany's supply level.
 pub(super) const FEED_DRAW: f32 = super::supply::STOCK_PER_UNIT;
+/// A tank at least this full counts as fully stocked toward crop quality.
+const WELL_FED: f32 = 0.5;
 /// Chance per step that a bed picks up pests or blight.
 const OUTBREAK_CHANCE: f64 = 1.0 / 360.0;
 /// A dry or starved bed, or a crop left sitting ripe, is this much likelier to.
@@ -212,6 +214,13 @@ pub struct BotanyPlot {
     /// the bed goes back to its own crop afterwards.
     #[serde(default)]
     pub for_chemistry: bool,
+    /// Botany's stock score ([`BotanyWorkState::stock_score`]) summed over
+    /// each step this crop has grown, and how many steps that is. Its mean
+    /// is the crop's quality at harvest.
+    #[serde(default)]
+    pub stocked: f32,
+    #[serde(default)]
+    pub stocked_steps: u32,
 }
 
 impl BotanyPlot {
@@ -230,7 +239,18 @@ impl BotanyPlot {
             awaiting: None,
             residue: Solution::unbounded(),
             for_chemistry: false,
+            stocked: 0.0,
+            stocked_steps: 0,
         }
+    }
+
+    /// How well this crop has been grown so far. One grown while nothing of
+    /// Botany's was the chemist's to keep stocked is `Good`.
+    pub fn quality(&self) -> CropQuality {
+        if self.stocked_steps == 0 {
+            return CropQuality::Good;
+        }
+        CropQuality::from_score(self.stocked / self.stocked_steps as f32)
     }
 
     /// The worse of pests and blight.
@@ -267,6 +287,8 @@ impl BotanyPlot {
         self.state = BotanyPlotState::Fallow;
         self.rest = REGROW_SECONDS;
         self.growth = 0.0;
+        self.stocked = 0.0;
+        self.stocked_steps = 0;
         self.pests = 0.0;
         self.blight = 0.0;
         self.awaiting = None;
@@ -515,6 +537,43 @@ impl BotanyWorkState {
         }
         self.requests.push(crop);
         true
+    }
+
+    /// How well Botany is stocked right now, 0 to 1: the nutrient tank is
+    /// worth half, the treatment shelves the other half. A store that has not
+    /// opened is not the chemist's to keep and does not count; with none
+    /// open, `None`.
+    fn stock_score(&self, supplies: Option<&super::supply::DepartmentSupplies>) -> Option<f32> {
+        use super::aid::StockLevel;
+        let supplies = supplies?;
+        let mut parts = Vec::new();
+        if supplies.online(Department::Botany) {
+            let tank = (supplies.level(Department::Botany) / WELL_FED).min(1.0);
+            parts.push((tank, SHELVES.len() as f32));
+        }
+        for class in SHELVES
+            .into_iter()
+            .filter(|class| supplies.class_online(Department::Botany, *class))
+        {
+            let shelf = match StockLevel::from_doses(self.treatments(class)) {
+                StockLevel::Out => 0.0,
+                StockLevel::Low => 0.5,
+                StockLevel::Stocked => 1.0,
+            };
+            parts.push((shelf, 1.0));
+        }
+        let weight: f32 = parts.iter().map(|(_, weight)| weight).sum();
+        (weight > 0.0).then(|| parts.iter().map(|(score, w)| score * w).sum::<f32>() / weight)
+    }
+
+    /// Counts one step of `score` toward every growing crop's quality.
+    fn record_stock(&mut self, score: f32) {
+        for plot in &mut self.plots {
+            if plot.state == BotanyPlotState::Growing {
+                plot.stocked += score;
+                plot.stocked_steps += 1;
+            }
+        }
     }
 
     /// Feeds a bed its share of whatever else is in the tank, at `level`
@@ -1026,6 +1085,7 @@ fn tick_botany_beds(
     db: Option<Res<ChemDb>>,
     knowledge: Option<Res<crate::knowledge::Knowledge>>,
     spots: Option<Res<UtilitySpots>>,
+    supplies: Option<Res<super::supply::DepartmentSupplies>>,
     mut radio: Option<ResMut<RadioLog>>,
 ) {
     use rand::prelude::*;
@@ -1071,6 +1131,9 @@ fn tick_botany_beds(
                     commands.entity(cloud).insert(crate::hazards::Accidental);
                 }
             }
+        }
+        if let Some(score) = state.stock_score(supplies.as_deref()) {
+            state.record_stock(score);
         }
         for event in state.step(STEP_SECONDS, &mut || rng.random(), &reachable) {
             let Some(radio) = radio.as_deref_mut() else {
@@ -1767,6 +1830,7 @@ fn apply_botany_job_results(
             continue;
         }
         let crop = state.plots[plot_index].crop;
+        let quality = state.plots[plot_index].quality();
         let hazardous = crop_hazardous(catalog.as_deref(), crop);
         // The tank may have run dry while the worker walked over.
         if kind == BotanyJobKind::FeedPlot
@@ -1789,8 +1853,8 @@ fn apply_botany_job_results(
                 board.cancel(id);
                 continue;
             };
-            let produce = crop;
-            if !catalog.iter().any(|kind| kind.id == produce) {
+            let produce = Produce(crop, quality);
+            if !catalog.iter().any(|kind| kind.id == crop) {
                 board.cancel(id);
                 continue;
             }
@@ -1867,7 +1931,7 @@ fn apply_botany_job_results(
                         radio.as_deref_mut(),
                         members.get(result.agent).ok(),
                         catalog.as_deref(),
-                        produce,
+                        crop,
                         count,
                     );
                 }
@@ -2750,7 +2814,7 @@ mod tests {
         let locker = spawn_shared_locker(&mut app);
         for _ in 0..in_locker {
             app.world_mut()
-                .spawn((Produce(ProduceId(0)), Stored(locker)));
+                .spawn((Produce(ProduceId(0), CropQuality::Good), Stored(locker)));
         }
         app.update();
         let published = app
@@ -3072,6 +3136,9 @@ mod tests {
             let mut state = app.world_mut().resource_mut::<BotanyWorkState>();
             state.plots[0].state = BotanyPlotState::Harvested;
             state.plots[0].for_chemistry = true;
+            // Grown on a well-stocked Botany.
+            state.plots[0].stocked = 9.0;
+            state.plots[0].stocked_steps = 10;
             // Leftover pesticide in the soil, which used to stay there when
             // the harvest went to Chemistry.
             let sulfur = db().reagents.id_of("sulfur").unwrap();
@@ -3120,14 +3187,52 @@ mod tests {
         let mut stored = world.query::<(&Produce, &Stored)>();
         let in_locker = stored
             .iter(world)
-            .filter(|(produce, inside)| produce.0 == BEDS[0].1 && inside.0 == locker)
+            .filter(|(produce, inside)| {
+                **produce == Produce(BEDS[0].1, CropQuality::Prime) && inside.0 == locker
+            })
             .count();
-        assert_eq!(in_locker, CROP_REQUEST_YIELD);
+        assert_eq!(in_locker, CROP_REQUEST_YIELD, "a prime crop, all of it");
         let mut dirty = world.query::<&crate::produce::ProduceResidue>();
         let carried: Units = dirty.iter(world).map(|dirt| dirt.0.total_volume()).sum();
         assert_eq!(carried, Units::whole(9), "the soil went with the harvest");
         let mut shelf = world.query::<&BotanyProduceProvenance>();
         assert_eq!(shelf.iter(world).count(), 0);
+    }
+
+    #[test]
+    fn crop_quality_follows_how_well_botany_was_stocked_while_it_grew() {
+        use super::super::supply::DepartmentSupplies;
+        let mut stocked = BotanyWorkState::default();
+        for class in SHELVES {
+            stocked.shelves.insert(
+                class,
+                TreatmentShelf::holding(TREATMENT * SHELF_TREATMENTS as i32),
+            );
+        }
+        let mut supplies = DepartmentSupplies::default();
+        assert_eq!(stocked.stock_score(Some(&supplies)), Some(1.0));
+        assert_eq!(stocked.stock_score(None), None);
+
+        let mut bare = BotanyWorkState::default();
+        for class in SHELVES {
+            bare.shelves
+                .insert(class, TreatmentShelf::holding(Units::ZERO));
+        }
+        assert!(supplies.draw(Department::Botany, 1.0));
+        assert_eq!(bare.stock_score(Some(&supplies)), Some(0.0));
+
+        let plot = 0;
+        assert_eq!(stocked.plots[plot].state, BotanyPlotState::Growing);
+        assert_eq!(stocked.plots[plot].quality(), CropQuality::Good);
+        for _ in 0..10 {
+            stocked.record_stock(1.0);
+            bare.record_stock(0.0);
+        }
+        assert_eq!(stocked.plots[plot].quality(), CropQuality::Prime);
+        assert_eq!(bare.plots[plot].quality(), CropQuality::Poor);
+        // The next crop starts its own record.
+        stocked.plots[plot].go_fallow();
+        assert_eq!(stocked.plots[plot].quality(), CropQuality::Good);
     }
 
     /// Botany's supply-box pickup is a Botany ticket the beds do not own.
@@ -3186,9 +3291,9 @@ mod tests {
     #[test]
     fn only_plants_are_requestable() {
         let catalog = produce_catalog();
-        let plantable: Vec<_> = catalog.iter().filter(|kind| kind.plantable).collect();
+        let plantable: Vec<_> = catalog.iter().filter(|kind| kind.plantable()).collect();
         assert_eq!(plantable.len(), 18);
-        for kind in catalog.iter().filter(|kind| !kind.plantable) {
+        for kind in catalog.iter().filter(|kind| !kind.plantable()) {
             assert!(
                 ["Venom", "Pufferfish", "Geode"]
                     .iter()

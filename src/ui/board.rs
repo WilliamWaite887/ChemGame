@@ -700,7 +700,7 @@ pub(super) fn draw_department_sellers(
                         PanelAction::NpcPack(NpcRequisitionKind::IvyPack(pack.id)),
                     )
                 });
-                let crops = catalog.iter().filter(|kind| kind.plantable).map(|kind| {
+                let crops = catalog.iter().filter(|kind| kind.plantable()).map(|kind| {
                     (
                         format!("Grow {}", kind.name),
                         format!(

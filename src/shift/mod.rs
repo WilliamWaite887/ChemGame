@@ -819,7 +819,7 @@ impl NpcRequisitionKind {
             NpcRequisitionKind::IvyCrop(id) => {
                 catalog?
                     .iter()
-                    .find(|kind| kind.id == id && kind.plantable)?;
+                    .find(|kind| kind.id == id && kind.plantable())?;
                 CROP_REQUEST_COST
             }
             NpcRequisitionKind::SatoPack(id) => station.config.supply.pack(id)?.cost,
@@ -857,7 +857,12 @@ impl NpcRequisitionKind {
                 .map_or_else(Vec::new, |pack| {
                     pack.expand_items()
                         .into_iter()
-                        .map(|kind| Some(StackKey::Produce(kind)))
+                        .map(|kind| {
+                            Some(StackKey::Produce(crate::produce::Produce(
+                                kind,
+                                crate::produce::CropQuality::Good,
+                            )))
+                        })
                         .collect()
                 }),
             NpcRequisitionKind::SatoPack(id) => station

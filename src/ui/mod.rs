@@ -31,14 +31,14 @@ use crate::knowledge::{
 use crate::machines::{
     slotted_container, slotted_container_b, slotted_container_c, stored_in, AdjustPhRequested,
     AnalyzeRequested, Buffer, DispenseAmount, DispenseRequested,
-    EjectRequested, EmptyRequested, GrindRequested, Hopper, HplcReport, LoadRequested, Machine,
+    EjectRequested, EmptyRequested, GrindRequested, HplcReport, LoadRequested, Machine,
     MachineKind, MachineSlot, PackageRequested, PurifyRequested, SetHeaterPower,
     SetTargetTemperature, TakeRequested, Thermostat, LOCKER_CAPACITY, TEMPERATURE_MAX,
     TEMPERATURE_MIN,
 };
 use crate::orders::{Department, DevelopmentOrder, GlasswarePackId, Order, Shift, StationData};
 use crate::player::LocalPlayer;
-use crate::produce::{ProduceCatalog, ProduceId};
+use crate::produce::{CropQuality, Produce, ProduceCatalog};
 use crate::radio::{RadioChannel, RadioEntry, RadioLog, RadioPriority, RadioTone};
 use crate::shift::{
     can_call_it, shift_report, CallItAShift, CareerStage, ConditionChange, NpcRequisitionKind,
@@ -525,9 +525,8 @@ pub(crate) enum PanelAction {
     /// Locally highlights a reagent in the loaded sample.
     SelectHplc(Entity, ReagentId),
     Purify(Entity, HplcReport),
-    Grind {
-        all: bool,
-    },
+    /// One of this kind and quality, or everything that fits.
+    Grind(Option<Produce>),
     TogglePower,
     BuyHint(ReactionId),
     UpgradeDispenser,
@@ -1349,7 +1348,6 @@ struct PanelSignature {
     profiles_c: Vec<(ReagentId, i16, i16)>,
     quality_c: Option<(i16, i16)>,
     buffer: Vec<(ReagentId, Units)>,
-    hopper: Vec<ProduceId>,
     /// What the open locker holds, already rendered to the lines the panel
     /// draws. Kept as the finished strings rather than the entity ids because
     /// a beaker's *contents* can change while it sits on the shelf, and the ids
@@ -1517,7 +1515,6 @@ impl Default for PanelSignature {
             profiles_c: Vec::new(),
             quality_c: None,
             buffer: Vec::new(),
-            hopper: Vec::new(),
             stored: Vec::new(),
             reacting: false,
             reacting_b: false,
@@ -1792,7 +1789,7 @@ fn panel_profiles(solution: &chem_sim::Solution) -> Vec<(ReagentId, i16, i16)> {
 }
 
 /// The optional fittings a panel draws from: not every machine has an amount
-/// dial, a buffer or a hopper, and the panel body decides what to do with the
+/// dial, a buffer or a thermostat, and the panel body decides what to do with the
 /// ones its machine happens to carry.
 type MachineParts<'w, 's> = Query<
     'w,
@@ -1801,7 +1798,6 @@ type MachineParts<'w, 's> = Query<
         &'static Machine,
         Option<&'static DispenseAmount>,
         Option<&'static Buffer>,
-        Option<&'static Hopper>,
         Option<&'static Thermostat>,
         Option<&'static crate::machines::ContainerStock>,
         Option<&'static HplcReport>,
@@ -2404,7 +2400,7 @@ fn sync_panel(
         .map(|snapshot| &snapshot.report);
     let analyzer = machine_parts
         .filter(|(machine, ..)| machine.kind == MachineKind::Analyzer)
-        .map(|(_, _, _, _, _, _, last_pass)| {
+        .map(|(_, _, _, _, _, last_pass)| {
             let selection = views.hplc.selected
                 .filter(|(item, _)| Some(*item) == loaded_entity)
                 .map(|(_, reagent)| reagent);
@@ -2469,7 +2465,10 @@ fn sync_panel(
     // whole lab's contents to produce an empty vector.
     let stored = match (open_machine, machine_parts) {
         (Some(locker), Some((machine, ..)))
-            if matches!(machine.kind, MachineKind::Locker | MachineKind::Mailbox) =>
+            if matches!(
+                machine.kind,
+                MachineKind::Locker | MachineKind::Mailbox | MachineKind::Grinder
+            ) =>
         {
             stored_items(locker, &db, &storage, &containers)
         }
@@ -2606,19 +2605,15 @@ fn sync_panel(
             .unwrap_or_default(),
         quality_c: loaded_c.map(|container| panel_quality(&container.solution)),
         buffer: machine_parts
-            .and_then(|(_, _, buffer, _, _, _, _)| buffer)
+            .and_then(|(_, _, buffer, _, _, _)| buffer)
             .map(|buffer| buffer.0.iter().collect())
-            .unwrap_or_default(),
-        hopper: machine_parts
-            .and_then(|(_, _, _, hopper, _, _, _)| hopper)
-            .map(|hopper| hopper.0.clone())
             .unwrap_or_default(),
         stored: stored.clone(),
         reacting,
         reacting_b,
         reacting_c,
         stock: machine_parts
-            .and_then(|(_, _, _, _, _, stock, _)| stock)
+            .and_then(|(_, _, _, _, stock, _)| stock)
             .cloned(),
         tanks: tanks
             .iter()
@@ -2631,7 +2626,7 @@ fn sync_panel(
             })
             .collect(),
         amount: machine_parts
-            .and_then(|(_, amount, _, _, _, _, _)| amount)
+            .and_then(|(_, amount, _, _, _, _)| amount)
             .map(|a| a.0),
         disabled_seconds: machine_parts
             .map(|(machine, ..)| machine.disabled_for.ceil().max(0.0) as u16)
@@ -2714,7 +2709,7 @@ fn sync_panel(
             .and(loaded)
             .map(|container| panel_temperature(container.solution.temperature)),
         powered: machine_parts
-            .and_then(|(_, _, _, _, thermostat, _, _)| thermostat)
+            .and_then(|(_, _, _, thermostat, _, _)| thermostat)
             .is_some_and(|thermostat| thermostat.powered),
         analyzer,
     };
@@ -2849,7 +2844,7 @@ fn sync_panel(
     if open_machine.is_none() {
         return;
     }
-    let Some((machine, amount, buffer, hopper, thermostat, stock, _)) = machine_parts
+    let Some((machine, amount, buffer, thermostat, stock, _)) = machine_parts
     else {
         return;
     };
@@ -2907,6 +2902,15 @@ fn sync_panel(
                         px(680)
                     } else if analyzer.is_some() && loaded.is_none() {
                         px(282)
+                    } else if machine.kind == MachineKind::Grinder {
+                        // The hopper and beaker are one fixed line; at 90% the
+                        // panel was two-thirds empty.
+                        px(486)
+                    } else if machine.kind == MachineKind::Locker {
+                        // Twelve fixed tiles, so a fixed height.
+                        px(500)
+                    } else if machine.kind == MachineKind::Mailbox {
+                        px(548)
                     } else {
                         percent(90)
                     },
@@ -3085,11 +3089,9 @@ fn sync_panel(
                                                 &db,
                                                 &views.icons,
                                                 catalog.as_deref(),
-                                                hopper,
+                                                &stored,
                                                 loaded_entity,
                                                 loaded,
-                                                marked,
-                                                reacting,
                                             );
                                         }
                                         MachineKind::DeliveryWindow => {
@@ -3168,24 +3170,26 @@ fn sync_panel(
                                             );
                                         }
                                         MachineKind::Locker => {
-                                            let store_key =
-                                                crate::local_input::presentation::binding_label(
-                                                    "{interact}",
-                                                    views
-                                                        .settings
-                                                        .as_deref()
-                                                        .map_or(KeyCode::KeyE, |s| {
-                                                            s.bindings.interact
-                                                        }),
-                                                    views.instructions.as_deref(),
-                                                );
-                                            locker_body(body, &stored, &store_key, &views.icons);
+                                            locker_body(
+                                                body,
+                                                &db,
+                                                catalog.as_deref(),
+                                                &stored,
+                                                &views.icons,
+                                            );
                                         }
                                         // Neither opens this panel.
                                         MachineKind::SynthesisBench
                                         | MachineKind::GlasswareRack => {}
                                         MachineKind::Mailbox => {
-                                            mailbox_body(body, &stored, &deliveries, &views.icons);
+                                            mailbox_body(
+                                                body,
+                                                &db,
+                                                catalog.as_deref(),
+                                                &stored,
+                                                &deliveries,
+                                                &views.icons,
+                                            );
                                         }
                                     }
                                 });
@@ -3834,10 +3838,8 @@ fn chip_button<A: Component>(
 }
 
 /// A titled card: a dim heading above a tinted [`section()`] box - the "this
-/// is one coherent group of controls" unit the whole panel now uses.
-/// `container_readout` was the only place this shape already existed; this
-/// pulls it out so every group in a panel (amounts, stock, readouts) is
-/// visibly the same kind of thing instead of four one-off layouts.
+/// is one coherent group of controls" unit the whole panel uses, so every
+/// group (amounts, stock, readouts) is visibly the same kind of thing.
 fn card(
     panel: &mut ChildSpawnerCommands,
     title: impl Into<String>,
@@ -4570,8 +4572,11 @@ fn handle_panel_clicks(
                     forecast: *forecast,
                 });
             }
-            PanelAction::Grind { all } => {
-                out.grind.write(GrindRequested { machine, all: *all });
+            PanelAction::Grind(only) => {
+                out.grind.write(GrindRequested {
+                    machine,
+                    only: *only,
+                });
             }
             PanelAction::TogglePower => {
                 let on = thermostats

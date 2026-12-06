@@ -23,7 +23,7 @@ use crate::labels::Label;
 use crate::machines::{Machine, MachineKind, Overclock};
 use crate::net::{is_authority, AccountId};
 use crate::player::{Chemist, Look, PlayerAccount};
-use crate::produce::{Produce, ProduceId};
+use crate::produce::{CropQuality, Produce, ProduceId};
 use crate::rogue_security::Deterrent;
 use crate::saves::SaveSlot;
 use crate::social::{EvidenceItem, ParcelPayload, SocialParcel};
@@ -317,7 +317,6 @@ struct MachineSave {
     locator: MachineLocator,
     buffer: Option<Solution>,
     reagent_keys: Vec<String>,
-    hopper: Option<Vec<ProduceId>>,
     dispense: Option<Units>,
     disabled_for: f32,
     thermostat: Option<crate::machines::Thermostat>,
@@ -537,7 +536,8 @@ enum ItemSave {
         public: SocialParcel,
         payload: ParcelPayload,
     },
-    Produce(ProduceId),
+    /// A save from before crop quality loads its plants at `Good`.
+    Produce(ProduceId, #[serde(default)] CropQuality),
     Deterrent {
         charges: u32,
     },
@@ -971,11 +971,6 @@ fn restore_physical_world(
                 .entity(entity)
                 .insert(crate::machines::Buffer(buffer));
         }
-        if let Some(hopper) = &saved.hopper {
-            commands
-                .entity(entity)
-                .insert(crate::machines::Hopper(hopper.clone()));
-        }
         if let Some(amount) = saved.dispense {
             commands
                 .entity(entity)
@@ -1342,8 +1337,8 @@ fn spawn_item(
         ItemSave::SocialParcel { public, payload } => {
             entity.insert((public, payload));
         }
-        ItemSave::Produce(id) => {
-            entity.insert(Produce(id));
+        ItemSave::Produce(id, quality) => {
+            entity.insert(Produce(id, quality));
         }
         ItemSave::Deterrent { charges } => {
             entity.insert(Deterrent { charges });
@@ -1480,7 +1475,6 @@ struct SnapshotSource<'w, 's> {
             &'static Machine,
             &'static Transform,
             Option<&'static crate::machines::Buffer>,
-            Option<&'static crate::machines::Hopper>,
             Option<&'static crate::machines::DispenseAmount>,
             Option<&'static crate::machines::Thermostat>,
             Option<&'static crate::lab::MachineSpotId>,
@@ -1545,7 +1539,7 @@ fn item_save(
             container, label, db,
         )))
     } else if let Some(produce) = produce {
-        Some(ItemSave::Produce(produce.0))
+        Some(ItemSave::Produce(produce.0, produce.1))
     } else if let Some(deterrent) = deterrent {
         Some(ItemSave::Deterrent {
             charges: deterrent.charges,
@@ -1935,7 +1929,7 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
             .machine_contents
             .iter()
             .map(
-                |(entity, machine, transform, buffer, hopper, dispense, thermostat, id)| {
+                |(entity, machine, transform, buffer, dispense, thermostat, id)| {
                     MachineSave {
                         bench: source
                             .processes
@@ -1962,7 +1956,6 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
                         buffer: buffer.filter(|_| machine.kind != MachineKind::Analyzer)
                             .map(|b| b.0.clone()),
                         reagent_keys: db.reagents.iter().map(|r| r.key.clone()).collect(),
-                        hopper: hopper.map(|h| h.0.clone()),
                         dispense: dispense.map(|d| d.0),
                         disabled_for: machine.disabled_for,
                         thermostat: thermostat.copied(),
@@ -2427,7 +2420,6 @@ mod tests {
                 bench: None,
                 packaging: None,
                 manufacturing: default(),
-                hopper: None,
                 dispense: None,
                 disabled_for: 0.0,
                 thermostat: None,
@@ -2757,6 +2749,26 @@ mod tests {
             restored.0.status(chem_sim::StatusKind::Sedated),
             blood.0.status(chem_sim::StatusKind::Sedated)
         );
+    }
+
+    #[test]
+    fn a_plant_saved_before_crop_quality_loads_at_good() {
+        #[derive(serde::Serialize)]
+        enum Old {
+            Produce(ProduceId),
+        }
+        let text = ron::to_string(&Old::Produce(ProduceId(3))).unwrap();
+        let loaded: ItemSave = ron::from_str(&text).expect("an old plant still loads");
+        assert!(matches!(
+            loaded,
+            ItemSave::Produce(ProduceId(3), CropQuality::Good)
+        ));
+        let prime = ItemSave::Produce(ProduceId(3), CropQuality::Prime);
+        let decoded: ItemSave = ron::from_str(&ron::to_string(&prime).unwrap()).unwrap();
+        assert!(matches!(
+            decoded,
+            ItemSave::Produce(ProduceId(3), CropQuality::Prime)
+        ));
     }
 
     #[test]

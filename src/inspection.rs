@@ -262,11 +262,11 @@ fn draw(
                 {
                     let kind = catalog.get(produce.0);
                     return format!(
-                        "{}\n\nGrinder yields\n{}",
+                        "{} {}\n\nGrinder yields\n{}",
+                        produce.1.label(),
                         kind.name,
-                        kind.yields
-                            .iter()
-                            .map(|(r, q)| format!("{}  {q}", db.reagents.get(*r).name))
+                        kind.yields_at(produce.1)
+                            .map(|(r, q)| format!("{}  {q}", db.reagents.get(r).name))
                             .collect::<Vec<_>>()
                             .join("\n")
                     );

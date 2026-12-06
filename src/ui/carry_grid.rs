@@ -138,6 +138,13 @@ pub(super) fn carried_footer(
         | MachineKind::GlasswareRack => return,
     };
     panel.spawn(accent_rule(machine_accent(kind)));
+    // A picked-up plant goes in the grinder's hopper, not its beaker slot.
+    let plant = kind == MachineKind::Grinder
+        && held.is_some_and(|slot| {
+            carried.iter().any(|(at, item)| {
+                *at == slot && matches!(item.stack, Some(crate::containers::StackKey::Produce(_)))
+            })
+        });
     // No heading or how-to line: the cells explain themselves on hover, and
     // the load buttons only exist once there is something picked up to load.
     if held.is_some() {
@@ -155,8 +162,10 @@ pub(super) fn carried_footer(
                     .take(trays)
                     .enumerate()
                 {
-                    let verb = if occupied[index] { "Swap" } else { "Load" };
-                    let target = if trays == 1 {
+                    let verb = if occupied[index] && !plant { "Swap" } else { "Load" };
+                    let target = if plant {
+                        "hopper".to_string()
+                    } else if trays == 1 {
                         "machine".to_string()
                     } else {
                         format!("tray {}", ["A", "B", "C"][index])

@@ -125,21 +125,92 @@ pub struct ProduceKind {
     pub id: ProduceId,
     pub name: String,
     pub color: [f32; 3],
+    /// What one item grinds to at [`CropQuality::Good`]; see
+    /// [`Self::yields_at`].
     pub yields: Vec<(ReagentId, Units)>,
     /// Whether any of what it grinds to is a poison. Read off the chemistry,
     /// so a new toxic crop needs no flag of its own. Service never cooks one.
     pub hazardous: bool,
-    /// Whether Botany can grow it: it grinds to plant fibre. A venom sac or
-    /// a geode comes in by crate, not out of a bed.
-    pub plantable: bool,
+    /// The plant fibre it grinds to, if it is a plant. Quality scales
+    /// everything else, never this.
+    fibre: Option<ReagentId>,
 }
 
 impl ProduceKind {
-    /// Everything one item puts into the beaker. Checked against remaining
-    /// capacity before grinding, so a full beaker refuses the item rather than
-    /// swallowing it.
-    pub fn total_yield(&self) -> Units {
-        self.yields.iter().map(|(_, amount)| *amount).sum()
+    /// Whether Botany can grow it: it grinds to plant fibre. A venom sac or
+    /// a geode comes in by crate, not out of a bed.
+    pub fn plantable(&self) -> bool {
+        self.fibre.is_some()
+    }
+
+    /// What one item of this quality puts into the beaker. Only the extract
+    /// scales: a well-kept plant is bigger and cleaner, not more fibrous.
+    pub fn yields_at(&self, quality: CropQuality) -> impl Iterator<Item = (ReagentId, Units)> + '_ {
+        let scale = quality.extract_scale();
+        self.yields.iter().map(move |&(id, amount)| {
+            if scale == 1.0 || Some(id) == self.fibre {
+                (id, amount)
+            } else {
+                (id, Units::whole((amount.as_f64() * scale).round() as i32))
+            }
+        })
+    }
+
+    /// Everything one item of this quality puts into the beaker. Checked
+    /// against remaining capacity before grinding, so a full beaker refuses
+    /// the item rather than swallowing it.
+    pub fn total_yield(&self, quality: CropQuality) -> Units {
+        self.yields_at(quality).map(|(_, amount)| amount).sum()
+    }
+}
+
+/// How well a crop was grown, set by how well Botany was kept stocked while
+/// it grew (`utility_ai::botany`). Bought produce comes in at `Good`.
+#[derive(
+    Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize,
+)]
+pub enum CropQuality {
+    Poor,
+    Fair,
+    #[default]
+    Good,
+    Prime,
+}
+
+impl CropQuality {
+    /// From a bed's mean stock score, 0 (bare) to 1 (fully stocked).
+    pub fn from_score(score: f32) -> Self {
+        match score {
+            s if s < 0.35 => Self::Poor,
+            s if s < 0.6 => Self::Fair,
+            s if s < 0.85 => Self::Good,
+            _ => Self::Prime,
+        }
+    }
+
+    fn extract_scale(self) -> f64 {
+        match self {
+            Self::Poor => 0.6,
+            Self::Fair => 0.8,
+            Self::Good => 1.0,
+            Self::Prime => 1.3,
+        }
+    }
+
+    /// Filled pips out of [`Self::PIPS`].
+    pub fn pips(self) -> usize {
+        self as usize + 1
+    }
+
+    pub const PIPS: usize = 4;
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Poor => "Poor",
+            Self::Fair => "Fair",
+            Self::Good => "Good",
+            Self::Prime => "Prime",
+        }
     }
 }
 
@@ -201,8 +272,9 @@ impl ProduceCatalog {
                         }
                     })
                     .collect();
-                let fibre = reagents.id_of("plant_fibre");
-                let plantable = yields.iter().any(|(id, _)| Some(*id) == fibre);
+                let fibre = reagents
+                    .id_of("plant_fibre")
+                    .filter(|fibre| yields.iter().any(|(id, _)| id == fibre));
                 let hazardous = yields.iter().any(|(id, _)| {
                     reagents
                         .get(*id)
@@ -215,7 +287,7 @@ impl ProduceCatalog {
                     color: def.color,
                     yields,
                     hazardous,
-                    plantable,
+                    fibre,
                 }
             })
             .collect();
@@ -352,18 +424,18 @@ fn promote_produce_data(
 // Items
 // ---------------------------------------------------------------------------
 
-/// A carryable plant, waiting to be ground.
-#[derive(Component, Clone, Copy, Serialize, Deserialize)]
-pub struct Produce(pub ProduceId);
+/// A carryable plant, waiting to be ground, and how well it was grown.
+#[derive(Component, Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+pub struct Produce(pub ProduceId, pub CropQuality);
 
 /// Puts a produce item in the world and returns its entity.
 ///
 /// Which plants are on the counter is shared lab state; the mesh and material
 /// are not, and each end builds those itself in [`dress_produce`].
-pub fn spawn_produce(commands: &mut Commands, kind: ProduceId, position: Vec3) -> Entity {
+pub fn spawn_produce(commands: &mut Commands, produce: Produce, position: Vec3) -> Entity {
     commands
         .spawn((
-            Produce(kind),
+            produce,
             Transform::from_translation(position),
             Replicated,
             crate::until_we_leave_the_lab(),
@@ -392,7 +464,7 @@ fn dress_produce(
             entity,
             assets.mesh.clone(),
             assets.materials[kind.index()].clone(),
-            catalog.get(kind).name.clone(),
+            format!("{} {}", produce.1.label(), catalog.get(kind).name),
         );
     }
 }
@@ -495,7 +567,7 @@ pub fn spawn_named_delivery(
     // claim then lapses at the end of the frame.
     let keys: Vec<_> = items
         .iter()
-        .map(|kind| Some(StackKey::Produce(*kind)))
+        .map(|kind| Some(StackKey::Produce(Produce(*kind, CropQuality::Good))))
         .collect();
     if mail.reserve(&keys, owed).is_none() {
         return false;
@@ -562,7 +634,11 @@ fn unload_produce(
         // No mailbox left to post into: she leaves it at her feet.
         let target = mail.delivery_target();
         for kind in &delivery.items {
-            let item = spawn_produce(&mut commands, *kind, at.translation);
+            let item = spawn_produce(
+                &mut commands,
+                Produce(*kind, CropQuality::Good),
+                at.translation,
+            );
             if let Some((mailbox, box_at)) = target {
                 crate::mailbox::put_in(&mut commands, item, mailbox, box_at);
             }

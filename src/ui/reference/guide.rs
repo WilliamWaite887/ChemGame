@@ -407,7 +407,7 @@ impl<'a> Supplies<'a> {
                 .iter()
                 .filter(|(_, slot)| slot.is_none_or(|slot| slot.owner == player))
             {
-                for &(id, amount) in &catalog.get(produce.0).yields {
+                for (id, amount) in catalog.get(produce.0).yields_at(produce.1) {
                     *supplies.produce.entry(id).or_default() += amount;
                 }
             }

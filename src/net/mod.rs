@@ -39,7 +39,7 @@ use crate::door::{Corroded, Door};
 use crate::hazards::{ActiveHazard, SmokeCloud, SmokeOwner, SmokePayload};
 use crate::interaction::Interactable;
 use crate::machines::{
-    AgitationRun, Buffer, DispenseAmount, Hopper, HplcReport, Machine, Overclock, Overclocked,
+    AgitationRun, Buffer, DispenseAmount, HplcReport, Machine, Overclock, Overclocked,
     Thermostat,
 };
 use crate::orders::{CrisisOrder, DevelopmentOrder, Order};
@@ -948,7 +948,6 @@ fn register_replication(app: &mut App) {
         // Persists the analyzer's latest yield/purity accounting after the
         // source sample has changed, and gives every peer the same result.
         .replicate::<HplcReport>()
-        .replicate::<Hopper>()
         .replicate::<DispenseAmount>()
         // `Order` used to carry a `Timer`, which is not `Serialize` — that is
         // the whole reason it was never on this list, and a joining client's
