@@ -3872,8 +3872,14 @@ mod tests {
     }
 
     mod stocking {
+        use super::super::super::supply::STOCK_PER_UNIT;
         use super::*;
         use crate::orders::Department;
+
+        /// A store level with room for exactly `units`, whatever the capacity.
+        fn room_for(units: f32) -> f32 {
+            1.0 - units * STOCK_PER_UNIT
+        }
 
         /// `department`'s box at SPOT with a chemist beside it, its store at
         /// `level`, and the real chemistry loaded.
@@ -3980,7 +3986,10 @@ mod tests {
             load(&mut app, intake, "ammonia", 10, None);
             let stability = donate_and_collect(&mut app, Department::Botany);
 
-            assert!((level(&app, Department::Botany) - 0.6).abs() < 0.001, "10u of fertiliser is 0.4 of a tank");
+            assert!(
+                (level(&app, Department::Botany) - (0.2 + 10.0 * STOCK_PER_UNIT)).abs() < 0.001,
+                "10u of fertiliser is 10u in the tank"
+            );
             assert!(paid(&app, Department::Botany) > 0, "banked like a delivery");
             assert_eq!(app.world().resource::<crate::orders::Shift>().succeeded, 1);
             assert!(app.world().resource::<crate::knowledge::Knowledge>().research_points > 0);
@@ -4027,7 +4036,7 @@ mod tests {
                 tank.tank_residue.volume_of(db.reagent("water")),
                 chem_sim::Units::whole(5)
             );
-            assert!((level(&app, Department::Botany) - 0.6).abs() < 0.001);
+            assert!((level(&app, Department::Botany) - (0.2 + 10.0 * STOCK_PER_UNIT)).abs() < 0.001);
         }
 
         /// One bottle can stock the tank and both shelves: each reagent goes
@@ -4062,7 +4071,7 @@ mod tests {
                 "one, and 20u of the 30u"
             );
             assert_eq!(state.treatments(Remedy::Sterilant), 1);
-            assert!((level(&app, Department::Botany) - 0.8668).abs() < 0.001);
+            assert!((level(&app, Department::Botany) - (0.6 + 6.67 * STOCK_PER_UNIT)).abs() < 0.001);
             assert!(state.tank_residue.volume_of(db.reagent("sulfur")).raw() == 0);
             assert!(state.shelves[&Remedy::Pesticide]
                 .residue
@@ -4095,7 +4104,7 @@ mod tests {
             use crate::analysis_reports::SampleId;
             use crate::machines::DonationSlot;
 
-            let (mut app, intake) = stocking_app(Department::Botany, 0.8);
+            let (mut app, intake) = stocking_app(Department::Botany, room_for(5.0));
             let bottle = load(&mut app, intake, "ammonia", 12, None);
             app.world_mut().entity_mut(bottle).insert(DonationSlot(2));
             offer(&mut app, Department::Botany);
@@ -4104,7 +4113,7 @@ mod tests {
             let saved = ron::to_string(&saved).unwrap();
             let sample = *app.world().get::<SampleId>(bottle).unwrap();
 
-            let (mut app, intake) = stocking_app(Department::Botany, 0.8);
+            let (mut app, intake) = stocking_app(Department::Botany, room_for(5.0));
             let contributor = app.world_mut().spawn_empty().id();
             let restored = load(&mut app, intake, "ammonia", 12, None);
             assert_ne!(restored, bottle);
@@ -4142,7 +4151,7 @@ mod tests {
         /// and the whole visit counts as one delivery for the station.
         #[test]
         fn a_mixed_box_fills_in_loading_order_and_counts_as_one_handoff() {
-            let (mut app, intake) = stocking_app(Department::Botany, 0.2);
+            let (mut app, intake) = stocking_app(Department::Botany, room_for(20.0));
             load(&mut app, intake, "ammonia", 10, None);
             load(&mut app, intake, "water", 10, None);
             load(&mut app, intake, "ammonia", 10, None);
@@ -4150,7 +4159,7 @@ mod tests {
             // Botany topped the tank up some other way before collecting.
             app.world_mut()
                 .resource_mut::<super::super::super::supply::DepartmentSupplies>()
-                .refill(Department::Botany, 0.2);
+                .refill(Department::Botany, 5.0 * STOCK_PER_UNIT);
             let worker = app.world_mut().spawn_empty().id();
             let mut cursor = app
                 .world()
@@ -4332,7 +4341,7 @@ mod tests {
         #[test]
         fn a_remainder_keeps_its_slot_when_the_bottle_before_it_empties() {
             use crate::machines::DonationSlot;
-            let (mut app, intake) = stocking_app(Department::Botany, 0.8);
+            let (mut app, intake) = stocking_app(Department::Botany, room_for(5.0));
             let full = load(&mut app, intake, "ammonia", 2, None);
             let partial = load(&mut app, intake, "ammonia", 8, None);
             app.world_mut().entity_mut(full).insert(DonationSlot(0));
@@ -4350,7 +4359,7 @@ mod tests {
 
         #[test]
         fn an_overfull_box_takes_five_units_and_keeps_the_original_bottle() {
-            let (mut app, intake) = stocking_app(Department::Botany, 0.8);
+            let (mut app, intake) = stocking_app(Department::Botany, room_for(5.0));
             let bottle = load(&mut app, intake, "ammonia", 12, None);
             app.world_mut()
                 .run_system_once(handoff::publish_reviews)

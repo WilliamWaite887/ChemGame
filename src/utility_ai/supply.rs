@@ -21,10 +21,12 @@ const GRACE_SECONDS: f32 = 180.0;
 /// How often the station checks the consequences of shortages.
 const TICK_SECONDS: f32 = 10.0;
 /// Below this a department reads "low" and starts working slower and less
-/// safely. Both effects grow linearly to their worst at empty.
-const LOW: f32 = 0.35;
-/// Where a fresh career's departments start: see [`DepartmentSupplies::fresh`].
-const FRESH_LEVELS: (f32, f32) = (0.45, 0.9);
+/// safely. Both effects grow linearly to their worst at empty. Counted in
+/// units, so raising [`CAPACITY`] adds cushion above it without moving it.
+const LOW: f32 = 8.75 * STOCK_PER_UNIT;
+/// Where a fresh career's departments start, in units: see
+/// [`DepartmentSupplies::fresh`]. The rest of the store is the chemist's to fill.
+const FRESH_LEVELS: (f32, f32) = (11.25 * STOCK_PER_UNIT, 22.5 * STOCK_PER_UNIT);
 /// How much longer a job takes at empty: 0.6 is 60% longer.
 const EMPTY_PACE_COST: f32 = 0.6;
 /// How much likelier an accident is at empty: 1.5 is two and a half times.
@@ -162,6 +164,16 @@ pub(crate) fn stock_use(department: Department, class: Remedy) -> &'static str {
     }
 }
 
+/// What one draw from a shelf-stocked class holds and is called: Medical's
+/// doses and Botany's treatments. Other stores are counted in units.
+pub(crate) fn stock_portion(class: Remedy) -> Option<(Units, &'static str)> {
+    match class {
+        Remedy::Stock(_) => Some((super::medical_stock::DOSE, "doses")),
+        Remedy::Pesticide | Remedy::Sterilant => Some((super::botany::TREATMENT, "treatments")),
+        _ => None,
+    }
+}
+
 pub(crate) fn stock_matches(
     department: Department,
     class: Remedy,
@@ -182,7 +194,7 @@ pub(crate) fn intake_location(department: Department) -> &'static str {
     }
 }
 
-const CAPACITY: Units = Units::whole(25);
+pub(crate) const CAPACITY: Units = Units::whole(50);
 const STARTER: Units = Units::whole(20);
 
 fn base_reserve(class: Remedy) -> bool {
@@ -229,12 +241,12 @@ fn smallest_draw(department: Department) -> f32 {
     }
 }
 
-/// How much of a department's store one working unit puts back: 25 units
-/// fill it from empty.
-pub(crate) const STOCK_PER_UNIT: f32 = 0.04;
+/// How much of a department's store one working unit puts back: [`CAPACITY`]
+/// units fill it from empty.
+pub(crate) const STOCK_PER_UNIT: f32 = Units::SCALE as f32 / CAPACITY.raw() as f32;
 
-/// Working units a donation needs to pay one delivery: 0.4 of a store, what
-/// one window restock order used to put back.
+/// Working units a donation needs to pay one delivery: what one window
+/// restock order used to put back.
 pub(crate) const UNITS_PER_DELIVERY: f32 = 10.0;
 
 #[derive(Resource, Clone, Debug, Default)]
@@ -1159,7 +1171,10 @@ mod tests {
     #[test]
     fn out_means_too_little_for_the_next_piece_of_work() {
         let mut supplies = DepartmentSupplies::default();
-        supplies.use_up(Department::Botany, 1.0 - super::super::botany::FEED_DRAW);
+        supplies.restore(&HashMap::from([(
+            Department::Botany,
+            super::super::botany::FEED_DRAW,
+        )]));
         assert!(!supplies.run_out(Department::Botany), "exactly one feed left");
         supplies.use_up(Department::Botany, 0.001);
         assert!(supplies.run_out(Department::Botany));

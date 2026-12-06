@@ -4192,7 +4192,11 @@ mod tests {
     #[test]
     fn department_supplies_survive_a_save_round_trip() {
         let save = ProgressSave {
-            department_supply: HashMap::from([(Department::Engineering, 0.2)]),
+            // 5u: under one 10u Engineering draw, whatever the capacity.
+            department_supply: HashMap::from([(
+                Department::Engineering,
+                5.0 * crate::utility_ai::supply::STOCK_PER_UNIT,
+            )]),
             ..default()
         };
         let text = ron::ser::to_string(&save).unwrap();

@@ -410,13 +410,14 @@ mod tests {
             .resource_mut::<PressureLeases>()
             .set(CampaignId(1), true);
         for app in [&mut quiet, &mut busy, &mut urgent] {
-            run_for(app, 300);
-            assert_eq!(
+            let cargo = |app: &App| {
                 app.world()
                     .resource::<DepartmentSupplies>()
-                    .level(Department::Cargo),
-                0.8
-            );
+                    .level(Department::Cargo)
+            };
+            let before = cargo(app);
+            run_for(app, 300);
+            assert_eq!(cargo(app), before);
         }
         let retry = |app: &App| {
             app.world()

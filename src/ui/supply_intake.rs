@@ -157,9 +157,14 @@ fn box_tile(row: &mut ChildSpawnerCommands, icons: &BookIconAssets, tile: Tile, 
             ..default()
         })
         .with_children(|icon| match &tile {
-            Tile::Loaded(bottle) | Tile::Sealed(bottle) => {
-                stored_portrait(icon, icons, &bottle.item, 40.0, SLOT_ICON_ROW)
-            }
+            Tile::Loaded(bottle) | Tile::Sealed(bottle) => stored_portrait(
+                icon,
+                icons,
+                bottle.item.art,
+                bottle.item.liquid,
+                40.0,
+                SLOT_ICON_ROW,
+            ),
             Tile::Sent(_) => {
                 icon.spawn(slot_glass());
             }

@@ -61,7 +61,8 @@ pub(crate) mod design_preview;
 pub(crate) mod focus_card;
 pub(crate) mod icons;
 mod item_art;
-use item_art::{portrait, stored_portrait, ItemArt};
+use item_art::portrait;
+pub(crate) use item_art::{stored_portrait, ItemArt, ItemPortraits};
 mod supply_intake;
 /// A department's identity colour, for its pages here and its signs in the lab.
 pub(crate) use shop::accent as department_accent;
@@ -109,7 +110,7 @@ pub(crate) use carry_grid::{bench_inventory_footer, BenchInventoryPlugin};
 use chemmaster::*;
 use delivery::*;
 use grinder::*;
-pub(crate) use hotbar::carried_item_name;
+pub(crate) use hotbar::Liquid;
 use hotbar::*;
 pub(crate) use hud_orders::spawn_order_queue;
 use hud_orders::*;
@@ -1843,18 +1844,6 @@ struct SlottedView<'w, 's> {
     c: Query<'w, 's, (Entity, &'static InSlotC)>,
 }
 
-/// Item identity beyond the liquid-container component.
-type ItemPortraits<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Option<&'static crate::produce::Produce>,
-        Option<&'static crate::combat::MeleeWeapon>,
-        Has<crate::machines::Overclock>,
-        Has<crate::analysis_reports::AnalysisReport>,
-    ),
->;
-
 /// What a locker's panel reads. Bundled because `sync_panel` is already close
 /// to Bevy's sixteen-parameter ceiling, and because these two are only ever
 /// used together.
@@ -2240,6 +2229,22 @@ fn stored_items(
         .collect()
 }
 
+/// An item's full name, where there is room for it: a shelf line, the pack
+/// wheel's readout. A shelf of identical beakers is exactly what labelling is
+/// for, so what is written on one wins over its kind.
+pub(crate) fn item_name(
+    container: Option<&Container>,
+    interactable: Option<&Interactable>,
+    label: Option<&crate::labels::Label>,
+) -> String {
+    match (label, container, interactable) {
+        (Some(marked), _, _) if !marked.0.trim().is_empty() => format!("\"{}\"", marked.0),
+        (_, Some(container), _) => container.kind.label().to_string(),
+        (_, None, Some(interactable)) => interactable.label.clone(),
+        _ => "Item".to_string(),
+    }
+}
+
 /// Names one item the way a shelf or a backpack lists it.
 ///
 /// Shared by both because they ask the identical question and a beaker on a
@@ -2247,17 +2252,11 @@ fn stored_items(
 fn describe_item(item: Entity, view: &StorageView, containers: &SlotContents) -> StoredItem {
     let entry = containers.get(item).ok();
     let container = entry.map(|(container, _)| container);
-    // A shelf of identical beakers is exactly what labelling is for, so what
-    // is written on one wins over its kind here.
-    let name = view
-        .written
-        .get(item)
-        .ok()
-        .filter(|marked| !marked.0.trim().is_empty())
-        .map(|marked| format!("\"{}\"", marked.0))
-        .or_else(|| container.map(|container| container.kind.label().to_string()))
-        .or_else(|| view.labels.get(item).ok().map(|label| label.label.clone()))
-        .unwrap_or_else(|| "Item".to_string());
+    let name = item_name(
+        container,
+        view.labels.get(item).ok(),
+        view.written.get(item).ok(),
+    );
     let detail = container.map_or_else(String::new, |container| {
         if entry.is_some_and(|(_, label)| label.is_some()) {
             String::new()
@@ -2273,23 +2272,7 @@ fn describe_item(item: Entity, view: &StorageView, containers: &SlotContents) ->
         item,
         name,
         detail,
-        art: container
-            .map(|c| ItemArt::Container(c.kind))
-            .unwrap_or_else(|| {
-                let (produce, weapon, overclock, report) =
-                    view.portraits.get(item).unwrap_or_default();
-                if let Some(produce) = produce {
-                    ItemArt::Produce(produce.0)
-                } else if let Some(weapon) = weapon {
-                    ItemArt::Melee(weapon.0)
-                } else if overclock {
-                    ItemArt::Overclock
-                } else if report {
-                    ItemArt::Document
-                } else {
-                    ItemArt::Parcel
-                }
-            }),
+        art: ItemArt::of(container, view.portraits.get(item).unwrap_or_default()),
         liquid,
         stack: crate::containers::stack_key_of(&view.parts, item),
     }

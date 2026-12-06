@@ -1,8 +1,20 @@
 //! Shared object portraits: the same item in a catalogue, parcel and shelf.
 use super::*;
 
+/// Item identity beyond the liquid-container component.
+pub(crate) type ItemPortraits<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Option<&'static crate::produce::Produce>,
+        Option<&'static crate::combat::MeleeWeapon>,
+        Has<crate::machines::Overclock>,
+        Has<crate::analysis_reports::AnalysisReport>,
+    ),
+>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ItemArt {
+pub(crate) enum ItemArt {
     Container(ContainerKind),
     Produce(crate::produce::ProduceId),
     Melee(crate::combat::MeleeKind),
@@ -13,6 +25,32 @@ pub(super) enum ItemArt {
 }
 
 impl ItemArt {
+    /// The portrait for one item: its glassware kind, else whatever
+    /// [`ItemPortraits`] says it is, else a parcel.
+    pub(crate) fn of(
+        container: Option<&Container>,
+        (produce, weapon, overclock, report): (
+            Option<&crate::produce::Produce>,
+            Option<&crate::combat::MeleeWeapon>,
+            bool,
+            bool,
+        ),
+    ) -> Self {
+        if let Some(container) = container {
+            Self::Container(container.kind)
+        } else if let Some(produce) = produce {
+            Self::Produce(produce.0)
+        } else if let Some(weapon) = weapon {
+            Self::Melee(weapon.0)
+        } else if overclock {
+            Self::Overclock
+        } else if report {
+            Self::Document
+        } else {
+            Self::Parcel
+        }
+    }
+
     pub(super) fn slug(self) -> Option<&'static str> {
         use crate::{bench::BenchModuleKind as B, combat::MeleeKind as M};
         Some(match self {
@@ -131,10 +169,11 @@ pub(super) fn portrait(
 }
 
 /// The shelf keeps chemistry facts beside the portrait; color is a second cue.
-pub(super) fn stored_portrait(
+pub(crate) fn stored_portrait(
     parent: &mut ChildSpawnerCommands,
     icons: &BookIconAssets,
-    item: &StoredItem,
+    art: ItemArt,
+    liquid: Option<Liquid>,
     width: f32,
     height: f32,
 ) {
@@ -153,8 +192,8 @@ pub(super) fn stored_portrait(
             Pickable::IGNORE,
         ))
         .with_children(|stage| {
-            stage.spawn(portrait(icons, item.art, width, height));
-            if let Some(liquid) = item.liquid {
+            stage.spawn(portrait(icons, art, width, height));
+            if let Some(liquid) = liquid {
                 stage
                     .spawn((
                         Node {

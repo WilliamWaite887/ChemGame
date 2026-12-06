@@ -58,6 +58,23 @@ with your hand"
             }
         }
     }
+    fn card_size(self) -> Vec2 {
+        if self == Self::Pack {
+            PACK_TILE
+        } else {
+            CARD_SIZE
+        }
+    }
+    /// Distance from the centre to each card's centre.
+    fn radius(self) -> Vec2 {
+        match self {
+            Self::Actions => Vec2::new(230.0, 196.0),
+            Self::Menus => Vec2::new(216.0, 180.0),
+            // Picture tiles are narrower than menu cards, so they sit closer
+            // in: the pointer's full reach lands well inside each one.
+            Self::Pack => Vec2::new(200.0, 168.0),
+        }
+    }
 }
 
 /// The wedge a direction points at, clockwise from the top (screen y is down).
@@ -139,7 +156,7 @@ fn wheel_input(
                 (wheel.selected as i32 + step).rem_euclid(entries.len() as i32) as usize;
             wheel.aimed = true;
             if wheel.hold.is_some() {
-                wheel.pointer = card_direction(wheel.selected, entries.len()) * POINTER_RADIUS;
+                wheel.pointer = card_direction(wheel.selected, wheel.kind) * POINTER_RADIUS;
             }
         }
         if frame.navigation.length() > 0.6 {
@@ -189,7 +206,8 @@ fn wheel_input(
 struct WheelItem {
     name: String,
     detail: &'static str,
-    occupied: bool,
+    /// A pack cell's picture, and the level of whatever it holds.
+    art: Option<(crate::ui::ItemArt, Option<crate::ui::Liquid>)>,
 }
 
 #[derive(Component)]
@@ -212,7 +230,7 @@ fn wheel_clicks(
     for (interaction, entry) in &buttons {
         if *interaction == Interaction::Pressed {
             wheel.selected = entry.0;
-            wheel.pointer = card_direction(entry.0, wheel.kind.entries().len()) * POINTER_RADIUS;
+            wheel.pointer = card_direction(entry.0, wheel.kind) * POINTER_RADIUS;
             wheel.aimed = true;
             wheel.confirmed = true;
         }
@@ -222,13 +240,18 @@ fn wheel_clicks(
 /// Cards sit outside the central readout, with enough room for item names.
 const CIRCLE: Vec2 = Vec2::new(640.0, 520.0);
 const CARD_SIZE: Vec2 = Vec2::new(172.0, 86.0);
+/// A pack cell is its item's picture: no text until it is aimed at, when the
+/// name shows in the centre readout.
+const PACK_TILE: Vec2 = Vec2::new(128.0, 104.0);
+/// The shop's 4:3 portrait, inside the tile's padding and border.
+const PACK_PORTRAIT: Vec2 = Vec2::new(104.0, 78.0);
 const POINTER_DOT: f32 = 8.0;
 /// A little forgiveness around a card, while the space between cards stays inert.
 const AIM_MARGIN: f32 = 8.0;
 const DOT_RADIUS: f32 = 144.0;
 
-fn card_direction(index: usize, count: usize) -> Vec2 {
-    (entry_center(index, count) - CIRCLE / 2.0).normalize()
+fn card_direction(index: usize, kind: WheelKind) -> Vec2 {
+    (entry_center(index, kind) - CIRCLE / 2.0).normalize()
 }
 
 /// Normalized offset shared by the rendered dot and hit testing.
@@ -277,7 +300,7 @@ fn aimed_card(
         .map(|index| {
             (
                 index,
-                distance_to_card(point, entry_center(index, kind.entries().len()), CARD_SIZE),
+                distance_to_card(point, entry_center(index, kind), kind.card_size()),
             )
         })
         .filter(|(_, distance)| *distance <= AIM_MARGIN)
@@ -293,18 +316,13 @@ fn wheel_accent(kind: WheelKind) -> Color {
     }
 }
 
-fn entry_center(index: usize, count: usize) -> Vec2 {
-    let angle = index as f32 / count as f32 * std::f32::consts::TAU;
-    // The seven-action wheel needs slightly wider spacing than the hold wheels.
-    let radius = if count > 4 {
-        Vec2::new(230.0, 196.0)
-    } else {
-        Vec2::new(216.0, 180.0)
-    };
+fn entry_center(index: usize, kind: WheelKind) -> Vec2 {
+    let angle = index as f32 / kind.entries().len() as f32 * std::f32::consts::TAU;
+    let radius = kind.radius();
     CIRCLE / 2.0 + Vec2::new(angle.sin() * radius.x, -angle.cos() * radius.y)
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn draw_wheel(
     mut commands: Commands,
     wheel: Res<ActionWheelState>,
@@ -318,13 +336,16 @@ fn draw_wheel(
     mut pointer: Query<&mut Node, With<WheelPointer>>,
     mut selection: Query<&mut Text, With<WheelSelection>>,
     icons: Option<Res<crate::ui::BookIconAssets>>,
+    db: Option<Res<crate::chem_data::ChemDb>>,
     local: Query<Entity, With<LocalPlayer>>,
     carried: Query<(
+        Entity,
         &crate::containers::InventorySlot,
         Option<&crate::containers::Container>,
         Option<&crate::interaction::Interactable>,
         Option<&crate::labels::Label>,
     )>,
+    portraits: crate::ui::ItemPortraits,
 ) {
     if !wheel.open {
         for (root, _) in &roots {
@@ -338,23 +359,29 @@ fn draw_wheel(
             let owner = local.single().ok();
             (0..PACK.len() as u8)
                 .map(|cell| {
-                    let item = carried.iter().find(|(slot, ..)| {
+                    let item = carried.iter().find(|(_, slot, ..)| {
                         Some(slot.owner) == owner
                             && slot.slot == crate::containers::CarrySlot::Pack(cell)
                     });
-                    WheelItem {
-                        name: item.map_or_else(
-                            || "Empty slot".to_string(),
-                            |(_, container, interactable, label)| {
-                                crate::ui::carried_item_name(container, interactable, label)
-                            },
-                        ),
-                        detail: if item.is_some() {
-                            "Swap with hand"
-                        } else {
-                            "Store held item"
+                    match item {
+                        Some((entity, _, container, interactable, label)) => WheelItem {
+                            name: crate::ui::item_name(container, interactable, label),
+                            detail: "",
+                            art: Some((
+                                crate::ui::ItemArt::of(
+                                    container,
+                                    portraits.get(entity).unwrap_or_default(),
+                                ),
+                                container.zip(db.as_deref()).and_then(|(container, db)| {
+                                    crate::ui::Liquid::of(container, db)
+                                }),
+                            )),
                         },
-                        occupied: item.is_some(),
+                        None => WheelItem {
+                            name: "Empty slot".to_string(),
+                            detail: "",
+                            art: None,
+                        },
                     }
                 })
                 .collect()
@@ -370,7 +397,7 @@ fn draw_wheel(
                     Action::RadioLog => "Recent messages",
                     _ => "Confirm to use",
                 },
-                occupied: true,
+                art: None,
             })
             .collect(),
     };
@@ -414,7 +441,7 @@ fn draw_wheel(
     let direction = if wheel.pointer.length() > DEAD_ZONE {
         wheel.pointer.normalize()
     } else {
-        card_direction(wheel.selected, items.len())
+        card_direction(wheel.selected, kind)
     };
     let dot = Vec2::splat(50.0) + dot_offset(direction) * 100.0;
     for mut node in &mut pointer {
@@ -519,8 +546,10 @@ fn draw_wheel(
                             TextLayout::justify(Justify::Center),
                         ));
                     });
+                let pack = kind == WheelKind::Pack;
+                let size = kind.card_size();
                 for (i, item) in items.iter().enumerate() {
-                    let position = entry_center(i, items.len()) / CIRCLE * 100.0;
+                    let position = entry_center(i, kind) / CIRCLE * 100.0;
                     let lit = i == wheel.selected && has_selection;
                     circle
                         .spawn((
@@ -531,12 +560,17 @@ fn draw_wheel(
                                 position_type: PositionType::Absolute,
                                 left: percent(position.x),
                                 top: percent(position.y),
-                                width: px(CARD_SIZE.x),
-                                min_height: px(CARD_SIZE.y),
-                                padding: UiRect::all(px(11)),
+                                width: px(size.x),
+                                min_height: px(size.y),
+                                padding: UiRect::all(px(if pack { 10 } else { 11 })),
                                 flex_direction: FlexDirection::Column,
                                 row_gap: px(5),
                                 justify_content: JustifyContent::Center,
+                                align_items: if pack {
+                                    AlignItems::Center
+                                } else {
+                                    AlignItems::Default
+                                },
                                 border: UiRect::all(px(2)),
                                 border_radius: BorderRadius::all(px(8)),
                                 ..default()
@@ -550,19 +584,47 @@ fn draw_wheel(
                             UiTransform::from_translation(Val2::percent(-50.0, -50.0)),
                         ))
                         .with_children(|card| {
+                            if pack {
+                                if let (Some((art, liquid)), Some(icons)) =
+                                    (item.art, icons.as_deref())
+                                {
+                                    crate::ui::stored_portrait(
+                                        card,
+                                        icons,
+                                        art,
+                                        liquid,
+                                        PACK_PORTRAIT.x,
+                                        PACK_PORTRAIT.y,
+                                    );
+                                }
+                                // The digit key that swaps this cell directly.
+                                card.spawn((
+                                    crate::ui::label(
+                                        (i + 1).to_string(),
+                                        12.0,
+                                        if item.art.is_some() {
+                                            accent
+                                        } else {
+                                            accent.with_alpha(0.45)
+                                        },
+                                    ),
+                                    Node {
+                                        position_type: PositionType::Absolute,
+                                        left: px(7),
+                                        top: px(4),
+                                        ..default()
+                                    },
+                                    Pickable::IGNORE,
+                                ));
+                                return;
+                            }
                             card.spawn(Node {
                                 align_items: AlignItems::Center,
                                 column_gap: px(7),
                                 ..default()
                             })
                             .with_children(|title| {
-                                if kind == WheelKind::Pack {
-                                    title.spawn(crate::ui::label(
-                                        format!("SLOT {}", i + 1),
-                                        11.0,
-                                        accent,
-                                    ));
-                                } else if let Some(icons) = icons.as_deref() {
+                                if let Some(icons) = icons.as_deref() {
                                     let icon = match kind.entries()[i].0 {
                                         Action::Book => crate::ui::BookIcon::Book,
                                         Action::Crew => crate::ui::BookIcon::Orders,
@@ -571,25 +633,8 @@ fn draw_wheel(
                                     };
                                     title.spawn(crate::ui::icon_image(icons, icon, 16.0, accent));
                                 }
-                                if kind != WheelKind::Pack {
-                                    title.spawn(crate::ui::label(
-                                        &item.name,
-                                        16.0,
-                                        crate::ui::TEXT,
-                                    ));
-                                }
+                                title.spawn(crate::ui::label(&item.name, 16.0, crate::ui::TEXT));
                             });
-                            if kind == WheelKind::Pack {
-                                card.spawn(crate::ui::label(
-                                    &item.name,
-                                    15.0,
-                                    if item.occupied {
-                                        crate::ui::TEXT
-                                    } else {
-                                        crate::ui::TEXT_SECONDARY
-                                    },
-                                ));
-                            }
                             card.spawn(crate::ui::label(
                                 item.detail,
                                 11.0,
@@ -631,14 +676,15 @@ pub(crate) fn install_design_preview(app: &mut App) {
 
 #[cfg(test)]
 pub(crate) fn set_design_preview(world: &mut World, pack: Option<bool>) {
+    let kind = if pack == Some(true) {
+        WheelKind::Pack
+    } else {
+        WheelKind::Menus
+    };
     *world.resource_mut::<ActionWheelState>() = match pack {
         Some(pack) => ActionWheelState {
             open: true,
-            kind: if pack {
-                WheelKind::Pack
-            } else {
-                WheelKind::Menus
-            },
+            kind,
             hold: Some(if pack {
                 Action::PackWheel
             } else {
@@ -646,8 +692,7 @@ pub(crate) fn set_design_preview(world: &mut World, pack: Option<bool>) {
             }),
             selected: 1,
             aimed: true,
-            pointer: card_direction(1, if pack { PACK.len() } else { MENUS.len() })
-                * POINTER_RADIUS,
+            pointer: card_direction(1, kind) * POINTER_RADIUS,
             ..default()
         },
         None => default(),
@@ -864,12 +909,12 @@ mod tests {
         let right = entries.iter().find(|(_, index)| *index == 1).unwrap().0;
         for (entity, index) in entries {
             let mut node = world.get_mut::<ComputedNode>(entity).unwrap();
-            node.size = CARD_SIZE * scale;
+            node.size = PACK_TILE * scale;
             node.inverse_scale_factor = scale.recip();
             world
                 .entity_mut(entity)
                 .insert(UiGlobalTransform::from_translation(
-                    center + (entry_center(index, PACK.len()) - CIRCLE / 2.0) * scale,
+                    center + (entry_center(index, WheelKind::Pack) - CIRCLE / 2.0) * scale,
                 ));
         }
         world

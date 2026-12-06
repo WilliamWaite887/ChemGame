@@ -11,6 +11,12 @@ const TOOLTIP_DELAY_SECONDS: f32 = 0.2;
 const TOOLTIP_WIDTH: f32 = 286.0;
 const TOOLTIP_ESTIMATED_HEIGHT: f32 = 104.0;
 const TOOLTIP_CURSOR_GAP: f32 = 14.0;
+/// How long a bubble outlives its source being despawned. A panel rebuilt
+/// under a still pointer (any signature change: an order, a standing tick)
+/// respawns every source, and the replacement is not `Hovered` until picking
+/// runs a frame later. Longer than that gap, short enough that a bubble does
+/// not visibly outlast a closed panel.
+const REBUILD_GRACE_SECONDS: f32 = 0.15;
 
 #[derive(Component, Clone, Debug)]
 pub(super) struct TooltipSource {
@@ -35,6 +41,8 @@ pub(super) struct TooltipState {
     hovered: Option<Entity>,
     elapsed: f32,
     visible_for: Option<Entity>,
+    /// Time spent waiting for a despawned source's replacement.
+    orphaned: f32,
 }
 
 pub(super) fn accessibility_label(label: impl Into<String>, role: Role) -> AccessibilityNode {
@@ -75,6 +83,7 @@ pub(super) fn update_tooltips(
     if wheel.read().next().is_some() {
         state.hovered = None;
         state.elapsed = 0.0;
+        state.orphaned = 0.0;
         clear_tooltip(&mut commands, &roots, &mut state);
         return;
     }
@@ -104,8 +113,20 @@ pub(super) fn update_tooltips(
     };
 
     if hovered != state.hovered {
+        // A pointer leaving leaves its source behind; a rebuild despawns it.
+        let rebuilt = state.visible_for.is_some()
+            && state
+                .hovered
+                .is_some_and(|source| !sources.contains(source));
+        if rebuilt && hovered.is_none() && state.orphaned < REBUILD_GRACE_SECONDS {
+            state.orphaned += time.delta_secs();
+            return;
+        }
+        state.orphaned = 0.0;
         state.hovered = hovered;
-        state.elapsed = 0.0;
+        // The replacement redraws this frame, with no hover delay, so the
+        // old bubble and the new one swap without a blank frame between.
+        state.elapsed = if rebuilt { TOOLTIP_DELAY_SECONDS } else { 0.0 };
         clear_tooltip(&mut commands, &roots, &mut state);
     }
 
@@ -252,6 +273,62 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    /// A panel rebuilds under a still pointer whenever its signature moves (an
+    /// order arriving, a standing tick). The bubble must swap to the respawned
+    /// source without a blank frame, and still go once nothing replaces it.
+    #[test]
+    fn a_panel_rebuild_under_the_pointer_never_blinks_the_bubble() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<TooltipState>()
+            .add_message::<MouseWheel>()
+            .add_systems(Update, update_tooltips);
+        let mut window = Window::default();
+        window.set_cursor_position(Some(Vec2::new(320.0, 240.0)));
+        app.world_mut().spawn(window);
+        let source = || {
+            (
+                Interaction::Hovered,
+                TooltipSource::new("Catalyst", "Required, but not consumed."),
+            )
+        };
+        let old = app.world_mut().spawn(source()).id();
+        let frame = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .advance_by(Duration::from_millis(16));
+            app.update();
+            app.world_mut()
+                .query_filtered::<Entity, With<TooltipRoot>>()
+                .iter(app.world())
+                .count()
+        };
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(210));
+        app.update();
+
+        // The rebuild: old source gone, its replacement not yet picked.
+        app.world_mut().entity_mut(old).despawn();
+        let new = app.world_mut().spawn(source()).id();
+        app.world_mut().entity_mut(new).insert(Interaction::None);
+        assert_eq!(frame(&mut app), 1, "the gap frame keeps the bubble");
+        app.world_mut().entity_mut(new).insert(Interaction::Hovered);
+        assert_eq!(frame(&mut app), 1, "the replacement takes over at once");
+        assert_eq!(
+            app.world().resource::<TooltipState>().visible_for,
+            Some(new)
+        );
+
+        // The panel closes: nothing replaces the source.
+        app.world_mut().entity_mut(new).despawn();
+        let mut frames = 0;
+        while frame(&mut app) == 1 {
+            frames += 1;
+            assert!(frames < 20, "a closed panel's bubble must not linger");
+        }
     }
 
     /// A panel that opens under a mouse pointer must not pin a bubble to

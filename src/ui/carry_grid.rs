@@ -463,7 +463,7 @@ pub(super) fn paint_carry_cell(
         })
         .with_children(|icon| {
             if let Some(item) = item {
-                stored_portrait(icon, icons, item, 44.0, SLOT_ICON_ROW);
+                stored_portrait(icon, icons, item.art, item.liquid, 44.0, SLOT_ICON_ROW);
             }
         });
         // The label if it has one, else what the thing is; the contents line

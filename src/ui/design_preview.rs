@@ -449,20 +449,38 @@ pub(super) fn prepare(app: &mut App, case: &str) {
         case if case.starts_with("medical-intake") => medical_intake_fixture(world, player, case),
         "menus" | "backpack" => {
             if case == "backpack" {
-                for (slot, title) in [
-                    (0, "Emergency medical supplies"),
-                    (1, "Calomel sample"),
-                    (3, "Pressure Sprayer"),
-                ] {
-                    world.spawn((
-                        Fixture,
-                        InventorySlot {
-                            owner: player,
-                            slot: CarrySlot::Pack(slot),
-                        },
-                        Interactable::new(title),
-                    ));
-                }
+                // A tool, a labelled bottle, an empty cell, and plain glass:
+                // every way a pack tile can look.
+                let in_pack = |slot| InventorySlot {
+                    owner: player,
+                    slot: CarrySlot::Pack(slot),
+                };
+                let db = world.resource::<ChemDb>();
+                let mut bottle = Container::new(ContainerKind::Bottle);
+                assert_eq!(
+                    bottle
+                        .solution
+                        .add(db.reagent("dylovene"), Units::whole(20)),
+                    Units::ZERO
+                );
+                let mut water = Container::new(ContainerKind::LargeBeaker);
+                assert_eq!(
+                    water.solution.add(db.reagent("water"), Units::whole(25)),
+                    Units::ZERO
+                );
+                world.spawn((
+                    Fixture,
+                    in_pack(0),
+                    Interactable::new("Wrench"),
+                    crate::combat::MeleeWeapon(crate::combat::MeleeKind::Wrench),
+                ));
+                world.spawn((
+                    Fixture,
+                    in_pack(1),
+                    bottle,
+                    crate::labels::Label("Dylovene batch".into()),
+                ));
+                world.spawn((Fixture, in_pack(3), water));
             }
             crate::local_input::set_design_preview(world, Some(case == "backpack"));
         }
@@ -926,19 +944,72 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                 }
             });
         }
-        "manual-search" | "manual-stock" => {
+        "manual-search" => {
             world
                 .entity_mut(player)
                 .insert(InteractionMode::ReadingBook(None));
-            let mut view = world.resource_mut::<BookView>();
-            if case == "manual-search" {
-                view.manual.search = "burns".into();
-            } else {
-                view.show_department_stock(
-                    Some(Department::Medical),
-                    Some(crate::orders::Remedy::Stock(crate::orders::Need::Burns)),
-                );
+            world.resource_mut::<BookView>().manual.search = "burns".into();
+        }
+        case if case.starts_with("manual-stock") => {
+            use crate::orders::{Need, Remedy};
+            use crate::utility_ai::{PublicAidStatus, PublicDepartmentStatus, StockLevel, StockReading};
+            world
+                .entity_mut(player)
+                .insert(InteractionMode::ReadingBook(None));
+            // Every lamp state, inbound stock and a standby class.
+            let reading = |class, level, remaining: f64, capacity, incoming, later| StockReading {
+                injury: crate::utility_ai::supply::class_name(class).into(),
+                class: Some(class),
+                level,
+                doses: crate::utility_ai::supply::stock_portion(class)
+                    .map_or(0, |(unit, _)| (remaining / unit.as_f64()) as u32),
+                remaining: Units::from_f64(remaining),
+                capacity: Units::whole(capacity),
+                incoming: Units::whole(incoming),
+                room: Units::from_f64(capacity as f64 - remaining - incoming as f64),
+                later,
+                ..default()
+            };
+            for (department, stock) in [
+                (
+                    Department::Medical,
+                    vec![
+                        reading(Remedy::Stock(Need::Burns), StockLevel::Low, 5.0, 30, 10, false),
+                        reading(Remedy::Stock(Need::Bleeding), StockLevel::Stocked, 20.0, 30, 0, false),
+                        reading(Remedy::Stock(Need::Poisoning), StockLevel::Out, 2.0, 30, 0, false),
+                        reading(Remedy::Stock(Need::Breathing), StockLevel::Low, 5.0, 30, 0, false),
+                        reading(Remedy::Stock(Need::Concussion), StockLevel::Stocked, 30.0, 30, 0, false),
+                    ],
+                ),
+                (
+                    Department::Botany,
+                    vec![
+                        reading(Remedy::Fertiliser, StockLevel::Stocked, 17.46, 25, 0, true),
+                        reading(Remedy::Sterilant, StockLevel::Stocked, 10.0, 30, 0, true),
+                        reading(Remedy::Pesticide, StockLevel::Low, 10.0, 30, 0, false),
+                    ],
+                ),
+            ] {
+                world.spawn((
+                    Fixture,
+                    PublicDepartmentStatus::empty(department),
+                    PublicAidStatus {
+                        department,
+                        state: None,
+                        claimed_label: None,
+                        notice: None,
+                        stock,
+                    },
+                ));
             }
+            let (department, class) = match case {
+                "manual-stock-botany" => (Department::Botany, None),
+                "manual-stock-pesticide" => (Department::Botany, Some(Remedy::Pesticide)),
+                _ => (Department::Medical, None),
+            };
+            world
+                .resource_mut::<BookView>()
+                .show_department_stock(Some(department), class);
         }
         "manual-incident" => {
             use crate::arc::{AntagId, CampaignId, Mode};
@@ -2121,6 +2192,8 @@ fn render_ui_design_previews() {
         "recipe-copy-hint-poor",
         "manual-search",
         "manual-stock",
+        "manual-stock-botany",
+        "manual-stock-pesticide",
         "manual-incident",
     ] {
         if !capture(case) {
@@ -2301,6 +2374,7 @@ fn render_ui_design_previews() {
             "recipe-copy-hint-free",
             "manual-search",
             "manual-stock",
+            "manual-stock-pesticide",
             "manual-incident",
             "order-hud-busy",
         ] {

@@ -126,7 +126,7 @@ pub(super) fn stored_item_rows(
             border: UiRect::left(px(3)), border_radius: BorderRadius::all(px(6)), ..default()
         }, BackgroundColor(INSET_BG), BorderColor::all(accent.with_alpha(0.4))))
         .with_children(|row| {
-            stored_portrait(row, icons, item, 88.0, 66.0);
+            stored_portrait(row, icons, item.art, item.liquid, 88.0, 66.0);
             row.spawn(Node {
                 flex_direction: FlexDirection::Column, flex_grow: 1.0, flex_basis: px(0),
                 min_width: px(0), row_gap: px(6), ..default()

@@ -665,13 +665,14 @@ mod tests {
         deliver(&mut app, "water", KIT_REQUEST);
         assert!((kit(&app) - 0.1).abs() < 1e-5, "water holds nobody");
         deliver(&mut app, "flash_powder", KIT_REQUEST);
+        let restocked = 0.1 + REMEDY_UNITS as f32 * super::super::supply::STOCK_PER_UNIT;
         assert!(
-            (kit(&app) - 0.5).abs() < 1e-5,
+            (kit(&app) - restocked).abs() < 1e-5,
             "a full ask restocks one order's worth"
         );
         assert_eq!(app.world().resource::<SecurityAsks>().kit(), "flash_powder");
         deliver(&mut app, "pax", "engineering:engineering.asset.breaker");
-        assert!((kit(&app) - 0.5).abs() < 1e-5, "someone else's receipt");
+        assert!((kit(&app) - restocked).abs() < 1e-5, "someone else's receipt");
     }
 
     /// Falsified by filing a trace's report as a find, or not at all.

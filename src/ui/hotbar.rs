@@ -50,13 +50,13 @@ pub(super) const SLOT_ICON_ROW: f32 = 30.0;
 /// can sit in the `Eq` panel signature without rebuilding the panel every frame
 /// over a float that moved in the fourth decimal place.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Liquid {
+pub(crate) struct Liquid {
     pub(super) rgb: [u8; 3],
     pub(super) percent: u8,
 }
 
 impl Liquid {
-    pub(super) fn of(container: &Container, db: &ChemDb) -> Option<Self> {
+    pub(crate) fn of(container: &Container, db: &ChemDb) -> Option<Self> {
         let fill = fill_fraction(container);
         if fill <= 0.0 {
             return None;
@@ -255,10 +255,10 @@ pub(super) fn hotbar_label(marked: &crate::labels::Label) -> String {
     format!("\"{cut}…\"")
 }
 
-/// The short name a carried item shows in a hotbar cell or pack wheel wedge.
+/// The short name a carried item shows in a hotbar cell.
 /// The label wins over the kind: four identical beakers otherwise all read
 /// "Beaker", and telling them apart means opening each one.
-pub(crate) fn carried_item_name(
+pub(super) fn carried_item_name(
     container: Option<&Container>,
     interactable: Option<&Interactable>,
     label: Option<&crate::labels::Label>,

@@ -195,7 +195,8 @@ pub(super) fn shelf_room(
             .map(|&class| {
                 (
                     class,
-                    class_room(department, class, supplies, botany).unwrap_or(Units::whole(25)),
+                    class_room(department, class, supplies, botany)
+                        .unwrap_or(crate::utility_ai::supply::CAPACITY),
                 )
             })
             .collect::<ShelfRoom>()
