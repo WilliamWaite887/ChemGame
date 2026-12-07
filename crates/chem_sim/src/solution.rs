@@ -257,6 +257,21 @@ impl Solution {
         out
     }
 
+    /// Moves every reagent `pick` selects, whole and with its purity and pH,
+    /// into a new solution at the same temperature.
+    pub fn split_where(&mut self, pick: impl Fn(ReagentId) -> bool) -> Solution {
+        let mut out = Solution::unbounded();
+        out.temperature = self.temperature;
+        for (id, amount) in self.contents.clone() {
+            if pick(id) {
+                let (purity, ph) = (self.purity_of(id), self.reagent_ph(id));
+                let removed = self.remove(id, amount);
+                let _ = out.add_profiled(id, removed, purity, ph);
+            }
+        }
+        out
+    }
+
     /// Pours `amount` into `other`, drawing **proportionally** across contents.
     ///
     /// This is the rule that makes mixed containers behave: you cannot pour

@@ -81,6 +81,9 @@ fast-compile = ["bevy/dynamic_linking"]
 # Steam builds replace Bevy's loose-file asset reader with the authenticated
 # pack reader. Development remains loose-file by default.
 packed-assets = []
+# Streams every system's timing to the Tracy profiler. Never ship it: it adds
+# per-system overhead and opens a profiler network port. See README "Profiling".
+tracy = ["bevy/trace_tracy"]
 
 # Bevy is unusably slow to iterate on without this: dependencies get optimised
 # even in debug builds, while our own crates stay fast to recompile.
@@ -118,4 +121,11 @@ opt-level = 1
 lto = true
 codegen-units = 1
 strip = true
+opt-level = 2
+
+# For Tracy runs: release's opt-level so game-code timings are honest (dev's
+# opt-level 1 inflates them), without release's 10-minute LTO link.
+# `cargo run --profile profiling --features tracy`
+[profile.profiling]
+inherits = "dev"
 opt-level = 2

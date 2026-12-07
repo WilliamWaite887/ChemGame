@@ -1304,14 +1304,23 @@ fn apply_chemistry(
                 sounds.write(EmitWorldSfx::new(Sfx::Ignite, touched));
             }
         }
-        // Fuel and fire carry on as real chemistry: the spill under the
-        // tissue can burn, spread, or wait for a spark like any other.
+        // Fuel and fire carry on as real chemistry: the spill on the tissue's
+        // own surface can burn, spread, or wait for a spark like any other.
         if treatment.pyrotechnic {
-            let floor = footing(at, site.mount).foot.y;
-            let point = at.translation.with_y(floor + 0.05);
-            if let Some(spill) =
+            let footing = footing(at, site.mount);
+            let spill = if site.mount == SiteMount::Floor {
+                let point = at.translation.with_y(footing.foot.y + 0.05);
                 crate::chem_world::spawn_puddle(&mut commands, dose, point, Some(player))
-            {
+            } else {
+                crate::chem_world::spawn_film(
+                    &mut commands,
+                    dose,
+                    footing.anchor,
+                    footing.normal,
+                    Some(player),
+                )
+            };
+            if let Some(spill) = spill {
                 commands.entity(spill).insert(DirectRelease);
             }
         }
@@ -1463,7 +1472,15 @@ fn expose_to_world(
         }
         // The strongest flame against it, not the sum of every puddle.
         for (spill, puddle) in &puddles {
-            if puddle.ignited && spill_reaches(spill.translation, puddle.radius, site, at, &solids)
+            if puddle.ignited
+                && spill_reaches(
+                    spill.translation,
+                    puddle.radius,
+                    puddle.normal,
+                    site,
+                    at,
+                    &solids,
+                )
             {
                 around[index] = around[index].max(puddle.ignition_intensity.max(0.75));
             }
@@ -1481,6 +1498,7 @@ fn expose_to_world(
                             if spill_reaches(
                                 spill.translation,
                                 0.65 + strength * purity * 0.45,
+                                puddle.normal,
                                 site,
                                 at,
                                 &solids,
@@ -1492,6 +1510,7 @@ fn expose_to_world(
                             if spill_reaches(
                                 spill.translation,
                                 radius * purity.sqrt(),
+                                puddle.normal,
                                 site,
                                 at,
                                 &solids,
@@ -2399,6 +2418,12 @@ fn tissue_bounds(role: SiteRole) -> (f32, f32) {
     (radius * scale, height * scale)
 }
 
+/// The drawn tissue as a sphere, `(centre, radius)`: what a spray has to
+/// pass through to hit it, wherever it is mounted.
+pub(crate) fn contact_sphere(site: &BlobSite, at: &Transform) -> (Vec3, f32) {
+    (tissue_center(site, at), tissue_bounds(site.role).0)
+}
+
 fn tissue_center(site: &BlobSite, at: &Transform) -> Vec3 {
     let frame = scene_frame(site.mount);
     let normal = at.rotation * (frame.rotation * Vec3::Y);
@@ -2454,20 +2479,31 @@ pub(crate) fn reachable(
     .then_some(to)
 }
 
-/// Whether a floor spill of `radius` at `from` lies against this tissue: the
-/// same deck, close enough, and nothing solid between. Spills never reach
-/// wall or ceiling growth.
+/// Whether a spill of `radius` at `from` lies against this tissue. A floor
+/// spill reaches floor growth on the same deck; a film on a wall or ceiling
+/// (`normal`) reaches growth on that same face where the two overlap. Either
+/// way with nothing solid between.
 fn spill_reaches(
     from: Vec3,
     radius: f32,
+    normal: Option<Vec3>,
     site: &BlobSite,
     at: &Transform,
     solids: &Query<(&Transform, &Solid)>,
 ) -> bool {
-    if site.mount != SiteMount::Floor || radius <= 0.0 {
+    if radius <= 0.0 {
         return false;
     }
     let center = tissue_center(site, at);
+    if let Some(normal) = normal {
+        return site.mount != SiteMount::Floor
+            && footing(at, site.mount).normal.dot(normal) > 0.7
+            && center.distance(from) <= radius + tissue_bounds(site.role).0
+            && !occluded(from + normal * 0.05, center, solids.iter());
+    }
+    if site.mount != SiteMount::Floor {
+        return false;
+    }
     let foot = footing(at, site.mount).foot;
     (foot.y - from.y).abs() <= 0.4
         && Vec2::new(center.x - from.x, center.z - from.z).length()
@@ -4952,6 +4988,45 @@ mod tests {
             "a floor fire never reaches wall tissue"
         );
         assert_eq!(damage(&app, rim), 0.0, "nor through a wall");
+    }
+
+    #[test]
+    fn a_film_reaches_growth_on_its_own_face_and_burns_growth_on_the_ceiling() {
+        for (normal, reached) in [(Vec3::X, true), (Vec3::NEG_X, false)] {
+            let mut app = exposure_app();
+            // `a_feed` grows on a wall facing +X.
+            let feed = place(&mut app, "a_feed", Vec3::new(0.0, 1.75, 1.0));
+            let acid = spill(
+                &mut app,
+                &[("fluorosulfuric_acid", 10.0, 1.0)],
+                Vec3::new(-0.2, 1.75, 1.3),
+                0.0,
+            );
+            app.world_mut()
+                .get_mut::<ChemicalPuddle>(acid)
+                .unwrap()
+                .normal = Some(normal);
+            tick(&mut app, 0.1);
+            assert_eq!(damage(&app, feed) > 0.0, reached, "film facing {normal}");
+        }
+
+        let mut app = exposure_app();
+        let marker = Vec3::new(-1.0, 2.9, 0.0);
+        let gate = place(&mut app, "a_gate", marker);
+        let underside = marker.y + 0.25 - crate::lab::CEILING_PANEL_DROP;
+        let fire = spill(
+            &mut app,
+            &[("welding_fuel", 10.0, 1.0)],
+            Vec3::new(-0.8, underside, 0.0),
+            2.0,
+        );
+        app.world_mut()
+            .get_mut::<ChemicalPuddle>(fire)
+            .unwrap()
+            .normal = Some(Vec3::NEG_Y);
+        tick(&mut app, 0.0);
+        tick(&mut app, 0.2);
+        assert!(damage(&app, gate) > 0.0, "a burning ceiling film burns it");
     }
 
     #[test]

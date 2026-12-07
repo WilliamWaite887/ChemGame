@@ -1032,6 +1032,8 @@ fn register_replication(app: &mut App) {
         // Floor chemistry is shared state: composition, reach, remaining
         // lifetime, attribution and ignition must agree for every player.
         .replicate::<ChemicalPuddle>()
+        // What a spray left on somebody, so every peer sees them drip.
+        .replicate::<crate::chem_world::ChemicalCoat>()
         // A chemist's condition is shared lab state too: the whole point of
         // the second pair of hands is being able to see that the first pair is
         // in trouble.

@@ -34,7 +34,7 @@ use rand::prelude::*;
 use super::status_color;
 use crate::body::Bloodstream;
 use crate::chem_data::ChemDb;
-use crate::chem_world::ChemicalPuddle;
+use crate::chem_world::{ChemicalCoat, ChemicalPuddle};
 use crate::hazards::{SmokeCloud, SmokePayload};
 use crate::player::Player;
 use crate::AppState;
@@ -1071,8 +1071,17 @@ fn strongest_status(blood: &ChemBloodstream) -> Option<(StatusKind, f32)> {
         .map(|(kind, state)| (kind, state.intensity))
 }
 
-fn body_profile(blood: &ChemBloodstream, db: &ChemDb) -> Option<ParticleProfile> {
+fn body_profile(
+    blood: &ChemBloodstream,
+    coat: Option<&ChemicalCoat>,
+    db: &ChemDb,
+) -> Option<ParticleProfile> {
     let status = strongest_status(blood);
+    // A status (flames, frost) outranks wet clothes; wet clothes outrank
+    // what is quietly in the blood.
+    if let Some(coat) = coat.filter(|coat| status.is_none() && !coat.solution.is_empty()) {
+        return Some(coat_profile(coat, db));
+    }
     let reagent = dominant_reagent(&blood.blood, db);
     if status.is_none() && reagent.is_none() {
         return None;
@@ -1124,12 +1133,31 @@ fn body_profile(blood: &ChemBloodstream, db: &ChemDb) -> Option<ParticleProfile>
     })
 }
 
+/// Somebody sprayed or splashed: the coat drips off them in its own colour.
+fn coat_profile(coat: &ChemicalCoat, db: &ChemDb) -> ParticleProfile {
+    let [red, green, blue] = coat.solution.color(&db.reagents);
+    let color = Color::srgb(red, green, blue);
+    ParticleProfile {
+        motion: ParticleMotion::Fall,
+        color,
+        end_color: color,
+        rate: (2.0 + coat.solution.total_volume().as_f32() * 1.2).min(6.0),
+        lifetime: 0.9,
+        size: 0.03,
+        speed: 0.6,
+        spawn_radius: 0.35,
+        min_y: -0.6,
+        max_y: 0.6,
+        emissive: 0.1,
+    }
+}
+
 fn source_profile(
     source: ParticleSource,
     layer: usize,
     db: &ChemDb,
     puddles: &Query<&ChemicalPuddle>,
-    bodies: &Query<&Bloodstream>,
+    bodies: &Query<(&Bloodstream, Option<&ChemicalCoat>)>,
     clouds: &Query<(&SmokeCloud, &SmokePayload)>,
     air: Option<&crate::air::AirSim>,
 ) -> Option<ParticleProfile> {
@@ -1141,7 +1169,7 @@ fn source_profile(
         ParticleSource::Body(entity) => bodies
             .get(entity)
             .ok()
-            .and_then(|blood| body_profile(&blood.0, db)),
+            .and_then(|(blood, coat)| body_profile(&blood.0, coat, db)),
         ParticleSource::Cloud(entity) => clouds.get(entity).ok().map(|(cloud, payload)| {
             let emitting = air.is_some_and(|sim| {
                 sim.plume_of(entity)
@@ -1257,7 +1285,7 @@ fn emit_particles(
     assets: Res<ParticleAssets>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     puddles: Query<&ChemicalPuddle>,
-    bodies: Query<&Bloodstream>,
+    bodies: Query<(&Bloodstream, Option<&ChemicalCoat>)>,
     clouds: Query<(&SmokeCloud, &SmokePayload)>,
     air: Option<Res<crate::air::AirSim>>,
     cameras: Query<&GlobalTransform, With<crate::player::PlayerCamera>>,
@@ -1295,6 +1323,9 @@ fn emit_particles(
         emitter.carry -= count as f32;
         room -= count;
 
+        // World up in the emitter's frame. A film's emitter lies in the wall
+        // or ceiling; its flames and smoke still rise.
+        let up = at.rotation().inverse() * Vec3::Y;
         for _ in 0..count {
             let angle = rng.random_range(0.0..std::f32::consts::TAU);
             let radius = profile.spawn_radius * rng.random::<f32>().sqrt();
@@ -1308,19 +1339,13 @@ fn emit_particles(
             );
             let velocity = match profile.motion {
                 ParticleMotion::Bubble | ParticleMotion::Wisp => {
-                    random_drift * profile.speed + Vec3::Y * profile.speed
+                    random_drift * profile.speed + up * profile.speed
                 }
-                ParticleMotion::Spark => {
-                    random_drift * profile.speed * 0.55 + Vec3::Y * profile.speed
-                }
-                ParticleMotion::Flame => {
-                    random_drift * profile.speed * 0.32 + Vec3::Y * profile.speed
-                }
-                ParticleMotion::Frost => random_drift * profile.speed - Vec3::Y * profile.speed,
-                ParticleMotion::Orbit => tangent * profile.speed + Vec3::Y * profile.speed * 0.12,
-                ParticleMotion::Fall => {
-                    random_drift * profile.speed * 0.5 - Vec3::Y * profile.speed
-                }
+                ParticleMotion::Spark => random_drift * profile.speed * 0.55 + up * profile.speed,
+                ParticleMotion::Flame => random_drift * profile.speed * 0.32 + up * profile.speed,
+                ParticleMotion::Frost => random_drift * profile.speed - up * profile.speed,
+                ParticleMotion::Orbit => tangent * profile.speed + up * profile.speed * 0.12,
+                ParticleMotion::Fall => random_drift * profile.speed * 0.5 - up * profile.speed,
                 ParticleMotion::Arc => Vec3::ZERO,
             };
             let gravity = if profile.motion == ParticleMotion::Spark {
@@ -2344,7 +2369,7 @@ mod tests {
         blood.blood = solution(&db, "uranium");
         blood.add_status(StatusKind::Irradiated, 5.0, 1.0);
 
-        let profile = body_profile(&blood, &db).expect("active uranium should emit");
+        let profile = body_profile(&blood, None, &db).expect("active uranium should emit");
         assert_eq!(profile.motion, ParticleMotion::Orbit);
         let color = profile.color.to_srgba();
         assert!(

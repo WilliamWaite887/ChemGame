@@ -171,6 +171,12 @@ pub struct IncidentSchedule {
     pending: Option<IncidentDef>,
 }
 
+impl IncidentSchedule {
+    pub(crate) fn warning_pending(&self) -> bool {
+        self.warning_in.is_some()
+    }
+}
+
 /// A hazard currently affecting part of the room.
 ///
 /// An entity rather than a resource so replication carries it — the same reason

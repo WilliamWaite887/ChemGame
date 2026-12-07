@@ -1609,6 +1609,7 @@ impl Plugin for ProgressPlugin {
                 // The physical snapshot captures this frame's bottle transfers here too.
                 persist_progress
                     .after(crate::arc::incidents::PublishIncidents)
+                    .after(crate::arc::director::ApplyStockConsumption)
                     .run_if(in_state(AppState::Playing))
                     .run_if(crate::session::career_session)
                     .run_if(is_authority),
@@ -1785,6 +1786,8 @@ struct ProgressSave {
     department_supply: HashMap<Department, f32>,
     #[serde(default)]
     department_stock: crate::utility_ai::supply::ClassStock,
+    #[serde(default)]
+    director_stock: crate::arc::director::StockConsumptionSave,
     /// Botany's beds: what each grows and how far along, dry or starved.
     /// `None` in a save from before the beds were real, which starts fresh.
     /// See `utility_ai::botany`.
@@ -2077,6 +2080,12 @@ fn load_progress(
     if let Some(mut progress) = bent_guard_progress {
         progress.0 = save.bent_guard_progress;
     }
+    if let Some(director) = covert.director_stock.as_mut() {
+        director.restore(
+            save.director_stock,
+            save.campaign.as_ref().map(|campaign| campaign.next_id),
+        );
+    }
     // Inserted rather than assigned: this runs `OnEnter(Playing)`, before the
     // first `Update`, so `arc::assign_campaign` sees a campaign already here
     // and leaves it alone. A save from before campaigns existed carries `None`
@@ -2252,6 +2261,7 @@ pub struct CovertPersistence<'w> {
     /// regeneration or undo a rupture.
     pub changeling: Option<ResMut<'w, crate::changeling::ChangelingState>>,
     pub admission: Option<ResMut<'w, crate::arc::director::Admission>>,
+    director_stock: Option<ResMut<'w, crate::arc::director::StockConsumption>>,
     showdown: Option<Res<'w, crate::showdown::Showdown>>,
     restoring_ritual: Option<Res<'w, crate::showdown::SavedRitual>>,
     medical_db: Option<Res<'w, crate::chem_data::ChemDb>>,
@@ -2416,6 +2426,11 @@ fn persist_progress(
             .supplies
             .as_ref()
             .map(|supplies| supplies.snapshot_classes())
+            .unwrap_or_default(),
+        director_stock: covert
+            .director_stock
+            .as_ref()
+            .map(|stock| stock.snapshot())
             .unwrap_or_default(),
         botany_beds: covert.botany.as_deref().cloned(),
     };
@@ -4254,6 +4269,10 @@ mod tests {
         let save: ProgressSave = ron::from_str(legacy).expect("an older save must still parse");
         assert_eq!(save.succeeded, 12);
         assert!(save.department_aid.is_empty());
+        assert_eq!(
+            save.director_stock,
+            crate::arc::director::StockConsumptionSave::default()
+        );
     }
 
     #[test]

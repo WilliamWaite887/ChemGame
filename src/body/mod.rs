@@ -490,7 +490,9 @@ pub(crate) fn handle_apply_held(
             let nearest_residue = residue
                 .iter()
                 .filter(|(_, at, dirt)| {
-                    (at.translation.y - point.y).abs() < 0.5
+                    dirt.normal.is_none()
+                        && dirt.washable()
+                        && (at.translation.y - point.y).abs() < 0.5
                         && crate::nav::flat_distance(at.translation, point) <= dirt.radius + 0.25
                 })
                 .min_by(|(_, a, _), (_, b, _)| {
@@ -2192,7 +2194,11 @@ mod tests {
             let residue = app
                 .world_mut()
                 .spawn((
-                    FloorResidue { kind, radius: 0.6 },
+                    FloorResidue {
+                        kind,
+                        radius: 0.6,
+                        normal: None,
+                    },
                     Transform::from_xyz(1.0, 0.018, 0.0),
                 ))
                 .id();

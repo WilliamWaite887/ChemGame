@@ -16,6 +16,29 @@ fn mix(db: &ChemData, contents: &[(&str, f64)]) -> Solution {
     }
     s
 }
+#[test]
+fn a_landed_film_runs_off_by_what_each_reagent_is() {
+    let db = data();
+    let runoff = |key: &str| db.reagents.get(db.reagent(key)).runoff(Kelvin::AMBIENT);
+    assert_eq!(runoff("space_cleaner"), Runoff::Evaporates);
+    assert_eq!(runoff("water"), Runoff::Drips);
+    assert_eq!(runoff("sulphuric_acid"), Runoff::Drips);
+    assert_eq!(runoff("welding_fuel"), Runoff::Clings);
+    assert_eq!(runoff("space_lube"), Runoff::Clings);
+    // Past its boiling point anything goes as gas.
+    let plasma = db.reagents.get(db.reagent("plasma"));
+    assert_eq!(plasma.runoff(Kelvin(400.0)), Runoff::Evaporates);
+
+    // A mixture parts per reagent, each keeping its own quality.
+    let mut film = mix(&db, &[("space_cleaner", 2.0), ("sulphuric_acid", 3.0)]);
+    let acid = db.reagent("sulphuric_acid");
+    let gone =
+        film.split_where(|id| db.reagents.get(id).runoff(Kelvin::AMBIENT) == Runoff::Evaporates);
+    assert_eq!(gone.total_volume(), Units::whole(2));
+    assert_eq!(film.total_volume(), Units::whole(3));
+    assert_eq!(film.reagent_ph(acid), db.reagents.get(acid).ph);
+}
+
 fn energy(report: &ResolveReport) -> f32 {
     report.materials.iter().map(|e| e.energy).sum()
 }

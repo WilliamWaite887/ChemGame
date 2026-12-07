@@ -148,6 +148,14 @@ cargo run
 cargo test --workspace
 ```
 
+### Profiling
+
+```powershell
+cargo run --profile profiling --features tracy
+```
+
+Then connect the [Tracy](https://github.com/wolfpld/tracy/releases) viewer: every Bevy system is a zone in every frame. The viewer must be **v0.14.x**, matching the client this `Cargo.lock` pins (`tracy-client-sys` 0.29); a different version refuses to connect. The `profiling` profile builds the game at release's opt-level without release's LTO link, so game-code timings are representative and rebuilds stay incremental. Save a capture (`.tracy`) of a busy shift to compare runs; `tracy-csvexport` from the same release turns one into per-zone statistics.
+
 - [Chemistry simulation](docs/chemistry-simulation.md): accounting, reactions, bodies, and world effects.
 - [NPC and antagonist AI](docs/npc-ai.md): controllers, movement, perception, and consequences.
 - [NPC work visibility](docs/npc-work-visibility.md): physical work and public presentation.

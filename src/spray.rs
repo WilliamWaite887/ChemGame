@@ -1,14 +1,29 @@
 //! Authority-owned airborne chemistry. The visible cloud follows the same
-//! trajectory that decides contact; a missed shot remains liquid on the floor.
+//! trajectory that decides contact. A shot that strikes the floor pools there;
+//! one that strikes a wall or ceiling wets whatever grows or hangs within its
+//! splash, and the rest clings as a film that drips off by what it is.
+use std::collections::HashMap;
+
 use bevy::prelude::*;
 use bevy_replicon::prelude::*;
+use chem_sim::{Runoff, Units};
 use serde::{Deserialize, Serialize};
 
 use crate::body::{ApplyHeldRequested, Body};
 use crate::chem_data::ChemDb;
+use crate::chem_world::ChemicalPuddle;
 use crate::containers::{Container, ContainerKind, Hand};
 use crate::lab::{Solid, SprayBarrier, WalkableAreas};
 use crate::net::is_authority;
+
+/// How often a film lets a drip go. Liquid runs off a wall faster than it
+/// gathers into a drop under a ceiling. First-pass numbers.
+const WALL_DRIP_SECONDS: f32 = 1.0;
+const CEILING_DRIP_SECONDS: f32 = 2.0;
+/// The smallest drip worth a flight; a film's runny part leaves in about three.
+const DRIP: Units = Units::whole(1);
+/// How long fuel, lube and glue hang on before they too start to run.
+const CLING_SECONDS: f32 = 40.0;
 
 pub(crate) struct SprayPlugin;
 impl Plugin for SprayPlugin {
@@ -18,7 +33,7 @@ impl Plugin for SprayPlugin {
             (
                 // After the body handler, so the payload an impact spawns is
                 // flushed before the request that names it is read next frame.
-                advance
+                (advance, drip_films)
                     .run_if(is_authority)
                     .after(crate::body::handle_apply_held),
                 dress,
@@ -39,8 +54,14 @@ pub(crate) struct SprayCloud {
 
 #[derive(Component)]
 pub(crate) struct Flight {
-    actor: Entity,
-    client: ClientId,
+    /// Whose spill it becomes.
+    owner: Option<Entity>,
+    /// Never strikes this: the shooter, for a shot just leaving the nozzle.
+    /// A drip has none, so it can land on the chemist who sprayed it.
+    skip: Option<Entity>,
+    /// The connection to answer for anything it lands on. A drip off a film
+    /// nobody owns has none, and lands only on surfaces.
+    client: Option<ClientId>,
     hand: Hand,
     kind: ContainerKind,
     solution: chem_sim::Solution,
@@ -54,8 +75,11 @@ pub(crate) struct Flight {
 pub(crate) struct ImpactPayload {
     remaining: f32,
     point: Vec3,
-    actor: Entity,
+    owner: Option<Entity>,
     floor: f32,
+    /// The wall or ceiling the shot struck, when it reached its recipient
+    /// through that surface. What the recipient declines clings there.
+    surface: Option<Vec3>,
 }
 
 pub(crate) fn launch(
@@ -103,8 +127,9 @@ pub(crate) fn launch(
             radius: 0.018,
         },
         Flight {
-            actor,
-            client,
+            owner: Some(actor),
+            skip: Some(actor),
+            client: Some(client),
             hand,
             kind,
             solution,
@@ -147,10 +172,14 @@ fn land_syringe(commands: &mut Commands, at: Vec3, leftover: &mut chem_sim::Solu
 }
 
 /// Swept segments avoid tunnelling through thin doors and moving targets.
-fn box_hit(from: Vec3, to: Vec3, center: Vec3, half: Vec3) -> Option<f32> {
+/// Returns how far along the segment it enters, and the face it enters
+/// through as an outward normal.
+fn box_hit(from: Vec3, to: Vec3, center: Vec3, half: Vec3) -> Option<(f32, Vec3)> {
     let delta = to - from;
     let mut enter = 0.0_f32;
     let mut exit = 1.0_f32;
+    // Starting inside, the face is the one it was heading away from.
+    let mut normal = -delta.normalize_or_zero();
     for axis in 0..3 {
         let low = center[axis] - half[axis];
         let high = center[axis] + half[axis];
@@ -161,14 +190,18 @@ fn box_hit(from: Vec3, to: Vec3, center: Vec3, half: Vec3) -> Option<f32> {
         } else {
             let a = (low - from[axis]) / delta[axis];
             let b = (high - from[axis]) / delta[axis];
-            enter = enter.max(a.min(b));
+            if a.min(b) > enter {
+                enter = a.min(b);
+                normal = Vec3::ZERO;
+                normal[axis] = -delta[axis].signum();
+            }
             exit = exit.min(a.max(b));
             if enter > exit {
                 return None;
             }
         }
     }
-    (exit >= 0.0 && enter <= 1.0).then_some(enter.max(0.0))
+    (exit >= 0.0 && enter <= 1.0).then_some((enter.max(0.0), normal))
 }
 
 fn floor_hit(
@@ -210,7 +243,7 @@ type Targets<'w, 's> = Query<
         Option<&'static Solid>,
         Has<Body>,
         Option<&'static Container>,
-        Has<crate::blob::BlobSite>,
+        Option<&'static crate::blob::BlobSite>,
         Has<crate::changeling::ChangelingTissue>,
         Has<crate::rogue_ai::AiDevice>,
         Has<crate::player::Chemist>,
@@ -230,6 +263,57 @@ type Targets<'w, 's> = Query<
     ),
 >;
 
+/// Shares the whole shot among `recipients` through the same request a held
+/// application makes, so every receiver keeps its own rules. What one
+/// declines clings to `surface` if the shot reached it through a wall or
+/// ceiling, and otherwise falls to the floor.
+fn deliver(
+    commands: &mut Commands,
+    requests: &mut MessageWriter<FromClient<ApplyHeldRequested>>,
+    flight: &mut Flight,
+    client: ClientId,
+    recipients: &[Entity],
+    point: Vec3,
+    surface: Option<Vec3>,
+) {
+    let share = Units::from_f64(flight.solution.total_volume().as_f64() / recipients.len() as f64);
+    let last = recipients.len() - 1;
+    for (index, &recipient) in recipients.iter().enumerate() {
+        let amount = if index == last {
+            flight.solution.total_volume()
+        } else {
+            share
+        };
+        let payload = commands
+            .spawn((
+                Container {
+                    kind: flight.kind,
+                    solution: flight.solution.split(amount),
+                },
+                ImpactPayload {
+                    remaining: 0.5,
+                    point,
+                    owner: flight.owner,
+                    floor: flight.floor,
+                    surface,
+                },
+                Visibility::Hidden,
+                crate::until_we_leave_the_lab(),
+            ))
+            .id();
+        requests.write(FromClient {
+            client_id: client,
+            message: ApplyHeldRequested {
+                hand: flight.hand,
+                target: Some(recipient),
+                point: Some(point),
+                aim: None,
+                spray_payload: Some(payload),
+            },
+        });
+    }
+}
+
 pub(crate) fn advance(
     mut commands: Commands,
     time: Res<Time>,
@@ -243,24 +327,52 @@ pub(crate) fn advance(
     for (entity, mut payload, mut container) in &mut payloads {
         payload.remaining -= time.delta_secs();
         if payload.remaining <= 0.0 {
-            // An inactive/unsupported surface may decline the application.
-            // Its unconsumed liquid drains onto the floor instead of vanishing.
-            let below = payload.point.with_y(payload.floor - 10.0);
-            if let Some((_, point)) =
-                floor_hit(payload.point, below, areas.as_deref(), payload.floor)
-            {
-                let solution =
-                    std::mem::replace(&mut container.solution, chem_sim::Solution::unbounded());
-                crate::chem_world::spawn_puddle(
+            // An inactive/unsupported recipient may decline the application.
+            // Its unconsumed liquid stays on the surface it was struck
+            // through, or drains onto the floor, instead of vanishing.
+            let solution =
+                std::mem::replace(&mut container.solution, chem_sim::Solution::unbounded());
+            if let Some(normal) = payload.surface {
+                crate::chem_world::spawn_film(
                     &mut commands,
                     solution,
-                    point,
-                    Some(payload.actor),
+                    payload.point,
+                    normal,
+                    payload.owner,
                 );
+            } else if let Some((_, point)) = floor_hit(
+                payload.point,
+                payload.point.with_y(payload.floor - 10.0),
+                areas.as_deref(),
+                payload.floor,
+            ) {
+                crate::chem_world::spawn_puddle(&mut commands, solution, point, payload.owner);
             }
             commands.entity(entity).despawn();
         }
     }
+    // Whether a wall, door or ceiling panel stands between two points. A
+    // fixture's own collider never hides it.
+    let occluded = |from: Vec3, to: Vec3, except: Entity| {
+        barriers.iter().any(|(at, barrier)| {
+            crate::interaction::authority_segment_blocked(
+                from,
+                to,
+                at.translation,
+                barrier.half_extents,
+            )
+        }) || targets.iter().any(|(wall, wall_at, solid, ..)| {
+            wall != except
+                && solid.is_some_and(|s| {
+                    crate::interaction::authority_segment_blocked(
+                        from,
+                        to,
+                        wall_at.translation,
+                        s.half_extents,
+                    )
+                })
+        })
+    };
     for (entity, mut flight, mut transform, mut cloud) in &mut flights {
         let mut left = time.delta_secs().min(0.25);
         while left > 0.000001 {
@@ -286,22 +398,24 @@ pub(crate) fn advance(
                 (1.0 - direction.z * direction.z).max(0.0).sqrt(),
             ) * width;
             let mut hit = floor_hit(from, to, areas.as_deref(), flight.floor)
-                .map(|(t, p)| (t, p, None, true));
+                .map(|(t, p)| (t, p, None, Vec3::Y));
             for (at, barrier) in &barriers {
-                if let Some(t) = box_hit(from, to, at.translation, barrier.half_extents) {
+                if let Some((t, normal)) = box_hit(from, to, at.translation, barrier.half_extents) {
                     if hit.as_ref().is_none_or(|h| t < h.0) {
-                        let point = from.lerp(to, t);
-                        let top = flight.velocity.y < 0.0
-                            && point.y >= at.translation.y + barrier.half_extents.y - 0.01;
-                        hit = Some((t, point, None, top));
+                        hit = Some((t, from.lerp(to, t), None, normal));
                     }
                 }
             }
             let mut body_hits = Vec::new();
             for (target, at, solid, body, container, blob, tissue, ai, chemist, carried) in &targets
             {
-                if target == flight.actor
-                    || (!body && container.is_none() && !blob && !tissue && !ai && solid.is_none())
+                if Some(target) == flight.skip
+                    || (!body
+                        && container.is_none()
+                        && blob.is_none()
+                        && !tissue
+                        && !ai
+                        && solid.is_none())
                 {
                     continue;
                 }
@@ -310,65 +424,30 @@ pub(crate) fn advance(
                 if container.is_some() && carried {
                     continue;
                 }
-                let responsive = body || blob || tissue || ai || container.is_some();
-                let center = if body && chemist {
-                    at.translation - Vec3::Y * 0.65
-                } else {
-                    at.translation
-                };
-                let half = solid.map_or_else(
-                    || {
-                        if body {
-                            Vec3::new(0.28, 0.8, 0.28)
-                        } else if let Some(container) = container {
-                            let (radius, height) = container.kind.dimensions();
-                            Vec3::new(radius, height * 0.5, radius)
-                        } else {
-                            Vec3::splat(0.48)
-                        }
-                    },
-                    |s| s.half_extents,
-                );
+                let responsive = body || blob.is_some() || tissue || ai || container.is_some();
+                // Anything that answers needs somebody to answer for the shot.
+                if responsive && flight.client.is_none() {
+                    continue;
+                }
+                let (center, half) = contact_box(at, solid, body, chemist, container, blob);
                 // Walls always use their real bounds, rather than the width of
                 // the cloud: a wide cone cannot dose through a neighbouring wall.
                 let half = half + if responsive { transverse } else { Vec3::ZERO };
-                if let Some(t) = box_hit(from, to, center, half) {
-                    if responsive
-                        && (barriers.iter().any(|(at_barrier, barrier)| {
-                            crate::interaction::authority_segment_blocked(
-                                from,
-                                at.translation,
-                                at_barrier.translation,
-                                barrier.half_extents,
-                            )
-                        }) || targets.iter().any(|(wall, wall_at, solid, ..)| {
-                            wall != target
-                                && solid.is_some_and(|s| {
-                                    crate::interaction::authority_segment_blocked(
-                                        from,
-                                        at.translation,
-                                        wall_at.translation,
-                                        s.half_extents,
-                                    )
-                                })
-                        }))
-                    {
+                if let Some((t, normal)) = box_hit(from, to, center, half) {
+                    if responsive && occluded(from, center, target) {
                         continue;
                     }
                     if body {
                         body_hits.push((target, t));
                     }
                     if hit.as_ref().is_none_or(|h| t < h.0) {
-                        let p = from.lerp(to, t);
-                        let top = !responsive
-                            && flight.velocity.y < 0.0
-                            && p.y >= center.y + half.y - 0.01;
-                        hit = Some((t, p, responsive.then_some(target), top));
+                        hit = Some((t, from.lerp(to, t), responsive.then_some(target), normal));
                     }
                 }
             }
-            if let Some((contact, point, target, floor)) = hit {
-                if let Some(target) = target {
+            if let Some((contact, point, target, normal)) = hit {
+                let floor = normal.y > 0.5;
+                if let (Some(target), Some(client)) = (target, flight.client) {
                     let mut recipients = vec![target];
                     if flight.kind.is_cone_spray() && body_hits.iter().any(|(e, _)| *e == target) {
                         // A broad cloud can catch adjacent bodies at the same
@@ -380,70 +459,92 @@ pub(crate) fn advance(
                             .collect();
                         recipients.sort();
                     }
-                    let share = chem_sim::Units::from_f64(
-                        flight.solution.total_volume().as_f64() / recipients.len() as f64,
+                    deliver(
+                        &mut commands,
+                        &mut requests,
+                        &mut flight,
+                        client,
+                        &recipients,
+                        point,
+                        None,
                     );
-                    let last = recipients.len() - 1;
-                    for (index, recipient) in recipients.into_iter().enumerate() {
-                        let amount = if index == last {
-                            flight.solution.total_volume()
-                        } else {
-                            share
-                        };
-                        let solution = flight.solution.split(amount);
-                        let payload = commands
-                            .spawn((
-                                Container {
-                                    kind: flight.kind,
-                                    solution,
-                                },
-                                ImpactPayload {
-                                    remaining: 0.5,
-                                    point,
-                                    actor: flight.actor,
-                                    floor: flight.floor,
-                                },
-                                Visibility::Hidden,
-                                crate::until_we_leave_the_lab(),
-                            ))
-                            .id();
-                        requests.write(FromClient {
-                            client_id: flight.client,
-                            message: ApplyHeldRequested {
-                                hand: flight.hand,
-                                target: Some(recipient),
-                                point: Some(point),
-                                aim: None,
-                                spray_payload: Some(payload),
-                            },
-                        });
-                    }
                     if flight.kind == ContainerKind::SyringeGun {
                         let ground = Vec3::new(point.x, flight.floor, point.z);
                         land_syringe(&mut commands, ground, &mut flight.solution);
                     }
                     commands.entity(entity).despawn();
                     break;
-                } else if floor && flight.kind == ContainerKind::SyringeGun {
-                    land_syringe(&mut commands, point, &mut flight.solution);
-                    commands.entity(entity).despawn();
-                    break;
+                } else if flight.kind == ContainerKind::SyringeGun {
+                    if floor {
+                        land_syringe(&mut commands, point, &mut flight.solution);
+                        commands.entity(entity).despawn();
+                        break;
+                    }
+                    // A dart glances off walls and ceiling undersides and falls.
+                    transform.translation = point - (to - from).normalize_or_zero() * 0.015;
+                    flight.velocity = Vec3::new(0.0, flight.velocity.y.min(0.0), 0.0);
                 } else if floor {
                     let solution =
                         std::mem::replace(&mut flight.solution, chem_sim::Solution::unbounded());
-                    crate::chem_world::spawn_puddle(
-                        &mut commands,
-                        solution,
-                        point,
-                        Some(flight.actor),
-                    );
+                    crate::chem_world::spawn_puddle(&mut commands, solution, point, flight.owner);
                     commands.entity(entity).despawn();
                     break;
                 } else {
-                    // Walls shed liquid downward; ceiling undersides stop its
-                    // upward motion and let it fall. Both retain the payload.
-                    transform.translation = point - (to - from).normalize_or_zero() * 0.015;
-                    flight.velocity = Vec3::new(0.0, flight.velocity.y.min(0.0), 0.0);
+                    // A wall or ceiling. The splash wets what is mounted on
+                    // it, as far as the cloud is wide or the film spreads.
+                    let reach = width.max(crate::chem_world::radius_for(
+                        flight.solution.total_volume(),
+                    ));
+                    let lip = point + normal * 0.05;
+                    let mut fixtures: Vec<Entity> = targets
+                        .iter()
+                        .filter(|(_, _, _, _, _, blob, tissue, ai, ..)| {
+                            blob.is_some() || *tissue || *ai
+                        })
+                        .filter_map(|(target, at, solid, _, _, blob, ..)| {
+                            let (center, radius) = blob.map_or_else(
+                                || {
+                                    (
+                                        at.translation,
+                                        solid.map_or(0.48, |s| s.half_extents.max_element()),
+                                    )
+                                },
+                                |site| crate::blob::contact_sphere(site, at),
+                            );
+                            let toward = center - point;
+                            (toward.length() <= reach + radius
+                                && toward.dot(normal) >= -radius
+                                && !occluded(lip, center, target))
+                            .then_some(target)
+                        })
+                        .collect();
+                    fixtures.sort();
+                    match flight.client.filter(|_| !fixtures.is_empty()) {
+                        Some(client) => deliver(
+                            &mut commands,
+                            &mut requests,
+                            &mut flight,
+                            client,
+                            &fixtures,
+                            point,
+                            Some(normal),
+                        ),
+                        None => {
+                            let solution = std::mem::replace(
+                                &mut flight.solution,
+                                chem_sim::Solution::unbounded(),
+                            );
+                            crate::chem_world::spawn_film(
+                                &mut commands,
+                                solution,
+                                point,
+                                normal,
+                                flight.owner,
+                            );
+                        }
+                    }
+                    commands.entity(entity).despawn();
+                    break;
                 }
             } else {
                 transform.translation = to;
@@ -458,6 +559,121 @@ pub(crate) fn advance(
                 break;
             }
         }
+    }
+}
+
+/// The box a spray has to pass through to strike a target, before a cone's
+/// width is added. Blob tissue is its drawn sphere, wherever it is mounted.
+fn contact_box(
+    at: &Transform,
+    solid: Option<&Solid>,
+    body: bool,
+    chemist: bool,
+    container: Option<&Container>,
+    blob: Option<&crate::blob::BlobSite>,
+) -> (Vec3, Vec3) {
+    if let Some(site) = blob {
+        let (center, radius) = crate::blob::contact_sphere(site, at);
+        return (center, Vec3::splat(radius));
+    }
+    let center = if body && chemist {
+        at.translation - Vec3::Y * 0.65
+    } else {
+        at.translation
+    };
+    let half = solid.map_or_else(
+        || {
+            if body {
+                Vec3::new(0.28, 0.8, 0.28)
+            } else if let Some(container) = container {
+                let (radius, height) = container.kind.dimensions();
+                Vec3::new(radius, height * 0.5, radius)
+            } else {
+                Vec3::splat(0.48)
+            }
+        },
+        |s| s.half_extents,
+    );
+    (center, half)
+}
+
+/// Films on walls and ceilings let go of what runs. What flashes off goes at
+/// once, runny liquid leaves a drip at a time, and fuel, lube and glue hang on
+/// for [`CLING_SECONDS`] first. Each drip is a real shot falling from the
+/// film, so it pools below or lands on whoever is standing underneath.
+fn drip_films(
+    mut commands: Commands,
+    time: Res<Time>,
+    db: Res<ChemDb>,
+    chemists: Query<&crate::player::Chemist>,
+    mut films: Query<(Entity, &Transform, &mut ChemicalPuddle)>,
+    mut clocks: Local<HashMap<Entity, (f32, f32)>>,
+) {
+    let dt = time.delta_secs();
+    clocks.retain(|entity, _| films.contains(*entity));
+    for (entity, at, mut film) in &mut films {
+        let Some(normal) = film.normal else {
+            continue;
+        };
+        let interval = if normal.y < -0.5 {
+            CEILING_DRIP_SECONDS
+        } else {
+            WALL_DRIP_SECONDS
+        };
+        // The first beat is a full interval away, so a new film's one-shot
+        // effects (a cleaner's scrub, an acid's bite) act before it thins.
+        let (age, wait) = clocks.entry(entity).or_insert((0.0, interval));
+        *age += dt;
+        *wait -= dt;
+        if *wait > 0.0 {
+            continue;
+        }
+        *wait = interval;
+        let temperature = film.solution.temperature;
+        let runoff = |id| db.reagents.get(id).runoff(temperature);
+        let _gone = film
+            .solution
+            .split_where(|id| runoff(id) == Runoff::Evaporates);
+        let clung_long_enough = *age >= CLING_SECONDS;
+        let mut runny = film
+            .solution
+            .split_where(|id| clung_long_enough || runoff(id) == Runoff::Drips);
+        let size = Units::from_f64(runny.total_volume().as_f64() / 3.0).max(DRIP);
+        let drip = runny.split(size);
+        let rest = runny.total_volume();
+        runny.transfer_to(&mut film.solution, rest);
+        if drip.is_empty() {
+            continue;
+        }
+        commands.spawn((
+            SprayCloud {
+                color: drip.color(&db.reagents),
+                kind: ContainerKind::SprayBottle,
+                radius: 0.018,
+            },
+            Flight {
+                owner: film.owner,
+                skip: None,
+                client: film
+                    .owner
+                    .and_then(|owner| chemists.get(owner).ok())
+                    .map(|chemist| chemist.client),
+                hand: Hand::Right,
+                kind: ContainerKind::SprayBottle,
+                solution: drip,
+                velocity: Vec3::ZERO,
+                age: 0.0,
+                // Only read without walkable areas, i.e. in headless tests,
+                // where the floor is level at zero.
+                floor: 0.0,
+                travelled: 0.0,
+            },
+            Transform::from_translation(at.translation + normal * 0.03)
+                .with_rotation(Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::NEG_Y)),
+            Replicated,
+            crate::fx::FxOnly,
+            crate::until_we_leave_the_lab(),
+        ));
     }
 }
 
@@ -560,9 +776,8 @@ fn expand_cloud(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chem_world::ChemicalPuddle;
     use bevy::ecs::system::RunSystemOnce;
-    use chem_sim::{ChemData, Units};
+    use chem_sim::ChemData;
 
     fn app() -> App {
         let mut app = App::new();
@@ -576,21 +791,30 @@ mod tests {
             ))
             .add_message::<FromClient<ApplyHeldRequested>>()
             .add_message::<crate::stagecraft::ActionCue>()
-            .add_systems(Update, advance);
+            .add_systems(Update, (advance, drip_films));
         app
     }
 
-    fn fire(app: &mut App, kind: ContainerKind, direction: Vec3, floor: f32) -> Entity {
+    /// One shot of 12u of `key` at 60% purity, from a chemist standing on
+    /// `floor`. Returns the sprayer item.
+    fn fire_with(
+        app: &mut App,
+        kind: ContainerKind,
+        key: &str,
+        direction: Vec3,
+        floor: f32,
+    ) -> Entity {
         let actor = app
             .world_mut()
-            .spawn(Transform::from_xyz(
-                0.0,
-                crate::player::EYE_HEIGHT + floor,
-                0.0,
+            .spawn((
+                Transform::from_xyz(0.0, crate::player::EYE_HEIGHT + floor, 0.0),
+                crate::player::Chemist {
+                    client: ClientId::Server,
+                },
             ))
             .id();
         let mut source = Container::new(kind);
-        let reagent = app.world().resource::<ChemDb>().reagent("space_cleaner");
+        let reagent = app.world().resource::<ChemDb>().reagent(key);
         let _ = source
             .solution
             .add_profiled(reagent, Units::whole(12), 0.6, 7.0);
@@ -619,11 +843,84 @@ mod tests {
         item
     }
 
+    fn fire(app: &mut App, kind: ContainerKind, direction: Vec3, floor: f32) -> Entity {
+        fire_with(app, kind, "water", direction, floor)
+    }
+
     fn tick(app: &mut App, seconds: f32) {
         app.world_mut()
             .resource_mut::<Time>()
             .advance_by(std::time::Duration::from_secs_f32(seconds));
         app.update();
+    }
+
+    fn films(app: &mut App) -> Vec<(ChemicalPuddle, Transform)> {
+        app.world_mut()
+            .query::<(&ChemicalPuddle, &Transform)>()
+            .iter(app.world())
+            .filter(|(spill, _)| !spill.on_floor())
+            .map(|(spill, at)| (spill.clone(), *at))
+            .collect()
+    }
+
+    fn pools(app: &mut App) -> Vec<(ChemicalPuddle, Transform)> {
+        app.world_mut()
+            .query::<(&ChemicalPuddle, &Transform)>()
+            .iter(app.world())
+            .filter(|(spill, _)| spill.on_floor())
+            .map(|(spill, at)| (spill.clone(), *at))
+            .collect()
+    }
+
+    fn pooled(app: &mut App) -> Units {
+        pools(app)
+            .iter()
+            .map(|(spill, _)| spill.solution.total_volume())
+            .sum()
+    }
+
+    /// Runs until every shot has landed and every film has dripped or
+    /// flashed off. Empty films are left for `chem_world` to clear, so a
+    /// film counts as gone once it holds nothing.
+    fn finish_films(app: &mut App) {
+        for _ in 0..1500 {
+            let flying = app
+                .world_mut()
+                .query::<&Flight>()
+                .iter(app.world())
+                .next()
+                .is_some();
+            if !flying && films(app).iter().all(|(film, _)| film.solution.is_empty()) {
+                break;
+            }
+            tick(app, 0.02);
+        }
+        app.update();
+    }
+
+    /// The one item a check expects, failing loudly on none or several.
+    fn only<T>(items: Vec<T>) -> T {
+        assert_eq!(items.len(), 1, "expected exactly one");
+        items.into_iter().next().unwrap()
+    }
+
+    fn requests(app: &mut App) -> Vec<ApplyHeldRequested> {
+        app.world_mut()
+            .resource_mut::<Messages<FromClient<ApplyHeldRequested>>>()
+            .drain()
+            .map(|request| request.message)
+            .collect()
+    }
+
+    fn ceiling(app: &mut App) -> f32 {
+        let underside = 3.0 - crate::lab::CEILING_PANEL_DROP;
+        app.world_mut().spawn((
+            Transform::from_xyz(0.0, underside + 0.1, 0.0),
+            SprayBarrier {
+                half_extents: Vec3::new(4.0, 0.1, 4.0),
+            },
+        ));
+        underside
     }
 
     #[test]
@@ -652,22 +949,12 @@ mod tests {
             .single(app.world())
             .unwrap();
         assert!(at.translation.z < -0.5 && at.translation.y > 1.0);
-        assert_eq!(
-            app.world_mut()
-                .query::<&ChemicalPuddle>()
-                .iter(app.world())
-                .count(),
-            0
-        );
+        assert!(pools(&mut app).is_empty());
         finish_flights(&mut app);
-        let (puddle, at) = app
-            .world_mut()
-            .query::<(&ChemicalPuddle, &Transform)>()
-            .single(app.world())
-            .unwrap();
+        let (puddle, at) = only(pools(&mut app));
         assert_eq!(puddle.solution.total_volume(), Units::whole(3));
-        let reagent = app.world().resource::<ChemDb>().reagent("space_cleaner");
-        assert!((puddle.solution.purity_of(reagent) - 0.6).abs() < 0.00001);
+        let water = app.world().resource::<ChemDb>().reagent("water");
+        assert!((puddle.solution.purity_of(water) - 0.6).abs() < 0.00001);
         assert_eq!(puddle.solution.temperature, chem_sim::Kelvin(310.0));
         assert!(at.translation.y.abs() < 0.001);
         assert!(at.translation.z < -2.0);
@@ -695,17 +982,13 @@ mod tests {
             .unwrap();
         assert!(at.translation.y > 6.0);
         finish_flights(&mut app);
-        let (puddle, at) = app
-            .world_mut()
-            .query::<(&ChemicalPuddle, &Transform)>()
-            .single(app.world())
-            .unwrap();
+        let (puddle, at) = only(pools(&mut app));
         assert!((at.translation.y - 4.0).abs() < 0.001);
         assert_eq!(puddle.solution.total_volume(), Units::whole(3));
     }
 
     #[test]
-    fn every_spray_stops_at_the_ceiling_underside_and_falls_to_the_floor() {
+    fn every_spray_wets_the_ceiling_underside_then_drips_to_the_floor() {
         for kind in [
             ContainerKind::SprayBottle,
             ContainerKind::PressureSprayer,
@@ -713,41 +996,33 @@ mod tests {
             ContainerKind::ChemicalJet,
         ] {
             let mut app = app();
-            let underside = 3.0 - crate::lab::CEILING_PANEL_DROP;
-            app.world_mut().spawn((
-                Transform::from_xyz(0.0, underside + 0.1, 0.0),
-                SprayBarrier {
-                    half_extents: Vec3::new(4.0, 0.1, 4.0),
-                },
-            ));
+            let underside = ceiling(&mut app);
             let item = fire(&mut app, kind, Vec3::Y, 0.0);
-            let mut touched = false;
             for _ in 0..100 {
                 tick(&mut app, 0.02);
                 let mut flights = app.world_mut().query::<(&Flight, &Transform)>();
-                let Some((flight, at)) = flights.iter(app.world()).next() else {
+                let Some((_, at)) = flights.iter(app.world()).next() else {
                     break;
                 };
                 assert!(
                     at.translation.y <= underside + 0.001,
                     "{kind:?} passed through the roof"
                 );
-                if flight.velocity.y <= 0.0 && at.translation.y > underside - 0.08 {
-                    touched = true;
-                }
             }
-            assert!(touched, "{kind:?} never reached the ceiling");
-            finish_flights(&mut app);
-            let (puddle, at) = app
-                .world_mut()
-                .query::<(&ChemicalPuddle, &Transform)>()
-                .single(app.world())
-                .unwrap();
+            let (film, at) = only(films(&mut app));
+            assert_eq!(film.normal, Some(Vec3::NEG_Y), "{kind:?} film faces down");
+            assert!((at.translation.y - underside).abs() < 0.05);
+            assert_eq!(film.solution.total_volume(), kind.application_dose());
+            assert!(pools(&mut app).is_empty(), "{kind:?} clung before it fell");
+
+            finish_films(&mut app);
             assert!(
-                at.translation.y.abs() < 0.001,
+                pools(&mut app)
+                    .iter()
+                    .all(|(_, at)| at.translation.y.abs() < 0.001),
                 "liquid belongs on the floor, not atop the roof"
             );
-            assert_eq!(puddle.solution.total_volume(), kind.application_dose());
+            assert_eq!(pooled(&mut app), kind.application_dose(), "{kind:?}");
             assert_eq!(
                 app.world()
                     .get::<Container>(item)
@@ -771,26 +1046,13 @@ mod tests {
         app.world_mut()
             .spawn((Transform::from_xyz(0.17, 4.03, 0.0), Body::default()));
         fire(&mut app, ContainerKind::PressureSprayer, Vec3::Y, 0.0);
-        finish_flights(&mut app);
-        assert!(app
-            .world_mut()
-            .resource_mut::<Messages<FromClient<ApplyHeldRequested>>>()
-            .drain()
-            .next()
-            .is_none());
-        assert_eq!(
-            app.world_mut()
-                .query::<&ChemicalPuddle>()
-                .single(app.world())
-                .unwrap()
-                .solution
-                .total_volume(),
-            Units::whole(3)
-        );
+        finish_films(&mut app);
+        assert!(requests(&mut app).is_empty());
+        assert_eq!(pooled(&mut app), Units::whole(3));
     }
 
     #[test]
-    fn thin_wall_catches_a_jet_and_its_liquid_runs_down_in_front() {
+    fn thin_wall_catches_a_jet_and_its_film_runs_down_in_front() {
         let mut app = app();
         app.world_mut().spawn((
             Transform::from_xyz(0.0, 1.5, -1.0),
@@ -802,19 +1064,132 @@ mod tests {
             .spawn((Transform::from_xyz(0.0, 0.93, -2.0), Body::default()));
         fire(&mut app, ContainerKind::ChemicalJet, Vec3::NEG_Z, 0.0);
         finish_flights(&mut app);
-        let (puddle, at) = app
+        let (film, at) = only(films(&mut app));
+        assert_eq!(film.normal, Some(Vec3::Z), "faces the shooter");
+        assert!(at.translation.z > -0.985 && at.translation.y > 0.5);
+        finish_films(&mut app);
+        assert_eq!(pooled(&mut app), Units::whole(5));
+        assert!(pools(&mut app)
+            .iter()
+            .all(|(_, at)| at.translation.z > -0.985));
+        assert!(requests(&mut app).is_empty());
+    }
+
+    #[test]
+    fn a_ceiling_strike_wets_growth_hanging_beside_it_and_what_it_refuses_clings() {
+        let mut app = app();
+        let underside = ceiling(&mut app);
+        // Clear of the shot's own path, inside the splash it makes up there.
+        let growth = app
             .world_mut()
-            .query::<(&ChemicalPuddle, &Transform)>()
-            .single(app.world())
-            .unwrap();
-        assert!(at.translation.z > -0.985);
-        assert_eq!(puddle.solution.total_volume(), Units::whole(5));
-        assert!(app
+            .spawn((
+                Transform::from_xyz(1.0, underside - 0.2, 0.0),
+                crate::changeling::ChangelingTissue {
+                    campaign: 0,
+                    state: crate::changeling::TissueState::Live,
+                    rupture: 0,
+                },
+            ))
+            .id();
+        fire(&mut app, ContainerKind::SprayBottle, Vec3::Y, 0.0);
+        finish_flights(&mut app);
+        let request = only(requests(&mut app));
+        assert_eq!(request.target, Some(growth));
+        assert_eq!(
+            app.world()
+                .get::<Container>(request.spray_payload.unwrap())
+                .unwrap()
+                .solution
+                .total_volume(),
+            Units::whole(3)
+        );
+        // Nothing here takes it up, so after a moment it is wet ceiling.
+        tick(&mut app, 0.6);
+        let (film, _) = only(films(&mut app));
+        assert_eq!(film.normal, Some(Vec3::NEG_Y));
+        assert_eq!(film.solution.total_volume(), Units::whole(3));
+    }
+
+    #[test]
+    fn blob_tissue_is_struck_across_its_drawn_mass_not_a_box_round_its_marker() {
+        let mut app = app();
+        // Wall growth facing the shooter. Its marker is far enough aside that
+        // the old 0.48 m marker box missed the shot; its drawn core does not.
+        let site = app
             .world_mut()
-            .resource_mut::<Messages<FromClient<ApplyHeldRequested>>>()
-            .drain()
-            .next()
-            .is_none());
+            .spawn((
+                Transform::from_xyz(-0.55, crate::player::EYE_HEIGHT - 0.3, -2.0),
+                crate::blob::BlobSite {
+                    campaign: 0,
+                    index: 0,
+                    parent: None,
+                    role: crate::blob::SiteRole::Core,
+                    mount: crate::blob::SiteMount::Wall,
+                    stage: crate::blob::BlobVisualStage::Active,
+                    rupture: 0,
+                    warning: false,
+                    spread: 0,
+                    grown: 20,
+                    burn: 0,
+                    phase: 0,
+                    seared: 0,
+                },
+            ))
+            .id();
+        fire(&mut app, ContainerKind::SprayBottle, Vec3::NEG_Z, 0.0);
+        finish_flights(&mut app);
+        let request = only(requests(&mut app));
+        assert_eq!(request.target, Some(site));
+    }
+
+    #[test]
+    fn a_ceiling_drip_lands_on_whoever_stands_beneath() {
+        let mut app = app();
+        ceiling(&mut app);
+        // Angled, so the shot itself lands nowhere near where it will drip.
+        fire(
+            &mut app,
+            ContainerKind::PressureSprayer,
+            Vec3::new(0.0, 1.0, -1.0),
+            0.0,
+        );
+        finish_flights(&mut app);
+        let (_, at) = only(films(&mut app));
+        let beneath = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(at.translation.x, 0.93, at.translation.z),
+                Body::default(),
+            ))
+            .id();
+        finish_films(&mut app);
+        let dripped = requests(&mut app);
+        assert!(!dripped.is_empty());
+        assert!(dripped
+            .iter()
+            .all(|request| request.target == Some(beneath) && request.spray_payload.is_some()));
+    }
+
+    #[test]
+    fn a_cleaner_film_flashes_off_instead_of_pooling() {
+        let mut app = app();
+        app.world_mut().spawn((
+            Transform::from_xyz(0.0, 1.5, -1.0),
+            Solid {
+                half_extents: Vec3::new(2.0, 1.5, 0.015),
+            },
+        ));
+        fire_with(
+            &mut app,
+            ContainerKind::SprayBottle,
+            "space_cleaner",
+            Vec3::NEG_Z,
+            0.0,
+        );
+        finish_flights(&mut app);
+        assert_eq!(films(&mut app).len(), 1);
+        finish_films(&mut app);
+        assert_eq!(pooled(&mut app), Units::ZERO);
     }
 
     #[test]
@@ -826,36 +1201,19 @@ mod tests {
             .id();
         fire(&mut app, ContainerKind::SprayBottle, Vec3::NEG_Z, 0.0);
         tick(&mut app, 0.05);
-        assert!(app
-            .world_mut()
-            .resource_mut::<Messages<FromClient<ApplyHeldRequested>>>()
-            .drain()
-            .next()
-            .is_none());
+        assert!(requests(&mut app).is_empty());
         finish_flights(&mut app);
-        let requests: Vec<_> = app
-            .world_mut()
-            .resource_mut::<Messages<FromClient<ApplyHeldRequested>>>()
-            .drain()
-            .collect();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].target, Some(target));
-        let payload = requests[0].spray_payload.unwrap();
+        let request = only(requests(&mut app));
+        assert_eq!(request.target, Some(target));
         assert_eq!(
             app.world()
-                .get::<Container>(payload)
+                .get::<Container>(request.spray_payload.unwrap())
                 .unwrap()
                 .solution
                 .total_volume(),
             Units::whole(3)
         );
-        assert_eq!(
-            app.world_mut()
-                .query::<&ChemicalPuddle>()
-                .iter(app.world())
-                .count(),
-            0
-        );
+        assert!(pools(&mut app).is_empty());
     }
 
     #[test]
@@ -864,15 +1222,7 @@ mod tests {
         let item = fire(&mut app, ContainerKind::SprayBottle, Vec3::NEG_Z, 0.0);
         app.world_mut().entity_mut(item).despawn();
         finish_flights(&mut app);
-        assert_eq!(
-            app.world_mut()
-                .query::<&ChemicalPuddle>()
-                .single(app.world())
-                .unwrap()
-                .solution
-                .total_volume(),
-            Units::whole(3)
-        );
+        assert_eq!(pooled(&mut app), Units::whole(3));
     }
 
     #[test]
@@ -903,16 +1253,11 @@ mod tests {
             .id();
         fire(&mut app, ContainerKind::SprayBottle, Vec3::NEG_Z, 0.0);
         finish_flights(&mut app);
-        let requests: Vec<_> = app
-            .world_mut()
-            .resource_mut::<Messages<FromClient<ApplyHeldRequested>>>()
-            .drain()
-            .collect();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].target, Some(receiver));
+        let request = only(requests(&mut app));
+        assert_eq!(request.target, Some(receiver));
         assert_eq!(
             app.world()
-                .get::<Container>(requests[0].spray_payload.unwrap())
+                .get::<Container>(request.spray_payload.unwrap())
                 .unwrap()
                 .solution
                 .total_volume(),

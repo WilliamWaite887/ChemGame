@@ -7,7 +7,9 @@
 //! and puddle systems all write the same record, so consent and station
 //! consequences do not depend on which delivery mechanic happened to be used.
 
+mod coat;
 mod reactions;
+pub use coat::ChemicalCoat;
 use reactions::*;
 use std::collections::{HashMap, HashSet};
 
@@ -24,6 +26,7 @@ use crate::net::is_authority;
 use crate::orders::{Department, Order, OrderKind, Shift};
 use crate::player::Chemist;
 use crate::radio::{RadioEntry, RadioLog};
+use crate::utility_ai::janitor::{spawn_residue, FloorResidue, ResidueKind};
 use crate::AppState;
 
 /// A deliberate hand transfer is ten units, but standing in a spill should be
@@ -77,6 +80,8 @@ impl Plugin for ChemWorldPlugin {
                         apply_lingering_effects,
                         age_puddles.after(crate::hazards::ReactionHazards),
                         respond_to_unwanted_exposure.run_if(crate::session::career_session),
+                        coat::coat_from_exposures,
+                        coat::wear_coats,
                     )
                         .chain()
                         .run_if(is_authority),
@@ -133,9 +138,18 @@ pub struct ChemicalPuddle {
     /// evaporates. This preserves any second world effect on the same reagent
     /// (hydrogen peroxide also corrodes) until that one-shot pass runs.
     pub cleaner: bool,
+    /// Out of the wall or ceiling a film clings to; `None` for a floor spill.
+    /// A film is a spill like any other (it reacts, burns, cleans and
+    /// corrodes) but nobody stands in it, and `spray` drips it off.
+    #[serde(default)]
+    pub normal: Option<Vec3>,
 }
 
 impl ChemicalPuddle {
+    pub fn on_floor(&self) -> bool {
+        self.normal.is_none()
+    }
+
     pub fn from_solution(solution: Solution, owner: Option<Entity>) -> Self {
         let radius = radius_for(solution.total_volume());
         Self {
@@ -154,6 +168,7 @@ impl ChemicalPuddle {
             foam_height: 0.0,
             foam_solid: false,
             cleaner: false,
+            normal: None,
         }
     }
 }
@@ -405,7 +420,63 @@ pub fn spawn_puddle(
     )
 }
 
-fn radius_for(volume: Units) -> f32 {
+/// Spawns a film on the wall or ceiling at `point`, facing out along
+/// `normal`. Rotated so its +Y is the normal: the floor-spill disc lies flat
+/// against the surface without a visual of its own.
+/// How far a film sits off the face it wets, so it draws in front of it.
+pub const FILM_LIFT: f32 = 0.01;
+/// Acid marks the station keeps before new spills stop etching.
+const MAX_ETCHES: usize = 64;
+
+/// Both on the floor, or both on one wall or ceiling face. A film never
+/// joins or marks over the floor spill under it.
+fn same_surface(a: Option<Vec3>, b: Option<Vec3>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.dot(b) > 0.9,
+        _ => false,
+    }
+}
+
+pub fn spawn_film(
+    commands: &mut Commands,
+    solution: Solution,
+    point: Vec3,
+    normal: Vec3,
+    owner: Option<Entity>,
+) -> Option<Entity> {
+    if solution.total_volume().is_zero() {
+        return None;
+    }
+    let normal = normal.normalize_or(Vec3::Y);
+    let mut film = ChemicalPuddle::from_solution(solution, owner);
+    film.normal = Some(normal);
+    Some(
+        commands
+            .spawn((
+                film,
+                Transform::from_translation(point + normal * FILM_LIFT)
+                    .with_rotation(Quat::from_rotation_arc(Vec3::Y, normal)),
+                Visibility::default(),
+                Replicated,
+                crate::until_we_leave_the_lab(),
+            ))
+            .id(),
+    )
+}
+
+/// Floor spills reach each other across the floor, whatever the height of
+/// the step between; a film on a wall or ceiling reaches only what is
+/// actually that close, so one on the ceiling never acts on the floor below.
+fn spill_distance(a: Vec3, a_floor: bool, b: Vec3, b_floor: bool) -> f32 {
+    if a_floor && b_floor {
+        horizontal_distance(a, b)
+    } else {
+        a.distance(b)
+    }
+}
+
+pub(crate) fn radius_for(volume: Units) -> f32 {
     (MIN_RADIUS + volume.as_f32().sqrt() * 0.075).clamp(MIN_RADIUS, MAX_RADIUS)
 }
 
@@ -578,7 +649,7 @@ fn extinguish_with_new_puddles(
     )>,
     mut bodies: Query<(&Transform, &mut Bloodstream)>,
 ) {
-    let sources: Vec<(Entity, Vec3, f32, f32)> = sets
+    let sources: Vec<(Entity, Vec3, bool, f32, f32)> = sets
         .p0()
         .iter()
         .filter_map(|(entity, transform, puddle, fresh)| {
@@ -601,15 +672,19 @@ fn extinguish_with_new_puddles(
             (radius > 0.0 && seconds > 0.0).then_some((
                 entity,
                 transform.translation,
+                puddle.on_floor(),
                 radius,
                 seconds,
             ))
         })
         .collect();
 
-    for (source, position, radius, seconds) in sources {
+    for (source, position, floor, radius, seconds) in sources {
         for (entity, transform, mut puddle) in sets.p1().iter_mut() {
-            if entity != source && horizontal_distance(position, transform.translation) <= radius {
+            if entity != source
+                && spill_distance(position, floor, transform.translation, puddle.on_floor())
+                    <= radius
+            {
                 puddle.ignited = false;
                 puddle.ignition_intensity = 0.0;
                 // A game extinguisher removes the heat sustaining this fire;
@@ -618,7 +693,7 @@ fn extinguish_with_new_puddles(
             }
         }
         for (transform, mut blood) in &mut bodies {
-            if horizontal_distance(position, transform.translation) <= radius {
+            if spill_distance(position, floor, transform.translation, floor) <= radius {
                 blood
                     .0
                     .counter_status(StatusKind::Burning, seconds, seconds);
@@ -631,7 +706,9 @@ fn extinguish_with_new_puddles(
 /// it. A `ParamSet` makes the added-cleaner read and all-puddle mutation
 /// explicitly disjoint in time.
 fn clean_with_new_puddles(
+    mut commands: Commands,
     db: Res<ChemDb>,
+    marks: Query<(Entity, &Transform, &FloorResidue)>,
     mut sets: ParamSet<(
         Query<
             (
@@ -645,7 +722,7 @@ fn clean_with_new_puddles(
         Query<(Entity, &Transform, &mut ChemicalPuddle)>,
     )>,
 ) {
-    let cleaners: Vec<(Entity, Vec3, f32)> = sets
+    let cleaners: Vec<(Entity, Vec3, bool, f32)> = sets
         .p0()
         .iter()
         .filter_map(|(entity, transform, puddle, fresh)| {
@@ -665,18 +742,28 @@ fn clean_with_new_puddles(
                         .reduce(f32::max)
                 })
                 .fold(0.0f32, f32::max);
-            (strength > 0.0).then_some((entity, transform.translation, strength))
+            (strength > 0.0).then_some((entity, transform.translation, puddle.on_floor(), strength))
         })
         .collect();
 
-    for (cleaner, position, strength) in cleaners {
+    for (cleaner, position, floor, strength) in cleaners {
+        let reach = 0.75 + strength * 0.35;
+        // Soot and goo wash off with the spill; an etch is in the surface.
+        for (mark, at, residue) in &marks {
+            if residue.washable()
+                && spill_distance(position, floor, at.translation, residue.normal.is_none())
+                    <= reach + residue.radius
+            {
+                commands.entity(mark).despawn();
+            }
+        }
         let targets: Vec<Entity> = sets
             .p1()
             .iter()
-            .filter_map(|(entity, transform, _)| {
+            .filter_map(|(entity, transform, puddle)| {
                 (entity != cleaner
-                    && horizontal_distance(position, transform.translation)
-                        <= 0.75 + strength * 0.35)
+                    && spill_distance(position, floor, transform.translation, puddle.on_floor())
+                        <= reach)
                     .then_some(entity)
             })
             .collect();
@@ -700,6 +787,7 @@ fn clean_with_new_puddles(
 
 /// Corrosion and flash are spatial one-shot effects rather than persistent
 /// puddle properties.
+#[allow(clippy::too_many_arguments)]
 fn affect_world_with_new_puddles(
     mut commands: Commands,
     db: Res<ChemDb>,
@@ -716,10 +804,18 @@ fn affect_world_with_new_puddles(
         (With<ChemicallyReactive>, Without<crate::door::Door>),
     >,
     mut bodies: Query<(&Transform, &mut Bloodstream)>,
+    marks: Query<(&Transform, &FloorResidue)>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
+    let mut etches: Vec<(Vec3, f32, Option<Vec3>)> = marks
+        .iter()
+        .filter(|(_, mark)| mark.kind == ResidueKind::Etched)
+        .map(|(at, mark)| (at.translation, mark.radius, mark.normal))
+        .collect();
     for (transform, puddle, fresh) in &puddles {
         let active = fresh.map_or(&puddle.solution, |fresh| &fresh.0);
+        let floor = puddle.on_floor();
+        let reach = |other: Vec3| spill_distance(transform.translation, floor, other, floor);
         let mut corrosion_heard = false;
         let mut flash_heard = false;
         for (reagent, _) in active.iter() {
@@ -734,11 +830,7 @@ fn affect_world_with_new_puddles(
                         corrosion_heard = true;
                         let radius = 0.65 + strength * 0.45;
                         for (entity, door_transform, corroded) in &mut doors {
-                            if horizontal_distance(
-                                transform.translation,
-                                door_transform.translation,
-                            ) > radius
-                            {
+                            if reach(door_transform.translation) > radius {
                                 continue;
                             }
                             if let Some(mut corroded) = corroded {
@@ -750,11 +842,7 @@ fn affect_world_with_new_puddles(
                             }
                         }
                         for (entity, prop_transform, corroded) in &mut reactive_props {
-                            if horizontal_distance(
-                                transform.translation,
-                                prop_transform.translation,
-                            ) > radius
-                            {
+                            if reach(prop_transform.translation) > radius {
                                 continue;
                             }
                             if let Some(mut corroded) = corroded {
@@ -774,11 +862,7 @@ fn affect_world_with_new_puddles(
                         }
                         flash_heard = true;
                         for (body_transform, mut blood) in &mut bodies {
-                            if horizontal_distance(
-                                transform.translation,
-                                body_transform.translation,
-                            ) <= radius
-                            {
+                            if reach(body_transform.translation) <= radius {
                                 blood.0.add_status(StatusKind::Blurred, seconds, 2.0);
                             }
                         }
@@ -789,6 +873,27 @@ fn affect_world_with_new_puddles(
         }
         if corrosion_heard {
             emit_world_sfx(&mut sounds, Sfx::Corrosion, transform.translation);
+            // The acid bites the surface it lands on; one mark per patch.
+            let surface = transform.translation
+                - puddle
+                    .normal
+                    .map_or(Vec3::Y * 0.018, |normal| normal * FILM_LIFT);
+            // ponytail: a full quota stops new etching; despawn the oldest
+            // instead if a long shift visibly runs out.
+            if etches.len() < MAX_ETCHES
+                && !etches.iter().any(|(at, radius, normal)| {
+                    same_surface(puddle.normal, *normal) && at.distance(surface) <= *radius
+                })
+            {
+                spawn_residue(
+                    &mut commands,
+                    ResidueKind::Etched,
+                    surface,
+                    puddle.radius,
+                    puddle.normal,
+                );
+                etches.push((surface, puddle.radius, puddle.normal));
+            }
         }
         if flash_heard {
             emit_world_sfx(&mut sounds, Sfx::Flash, transform.translation);
@@ -803,10 +908,12 @@ fn spread_puddle_ignition(
     solids: Query<(Entity, &Transform, &crate::lab::Solid)>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
-    let flames: Vec<(Entity, Vec3, f32)> = puddles
+    let flames: Vec<reactions::Spill> = puddles
         .iter()
         .filter(|(_, _, puddle)| puddle.ignited)
-        .map(|(entity, transform, puddle)| (entity, transform.translation, puddle.radius))
+        .map(|(entity, transform, puddle)| {
+            (entity, transform.translation, puddle.radius, puddle.normal)
+        })
         .collect();
     if flames.is_empty() {
         return;
@@ -815,10 +922,11 @@ fn spread_puddle_ignition(
         if puddle.ignited || puddle.flammable_remaining <= 0.0 {
             continue;
         }
-        if flames.iter().any(|(source, position, radius)| {
-            connected(*position, transform.translation, &solids, *source, entity)
-                && touching(*position, *radius, transform.translation, puddle.radius)
-        }) {
+        let this = (entity, transform.translation, puddle.radius, puddle.normal);
+        if flames
+            .iter()
+            .any(|flame| reactions::fire_reaches(*flame, this, &solids))
+        {
             puddle.ignited = true;
             puddle.ignition_intensity = puddle.ignition_intensity.max(puddle.flammable_intensity);
             emit_world_sfx(&mut sounds, Sfx::Ignite, transform.translation);
@@ -836,25 +944,34 @@ fn merge_puddles(
     mut puddles: Query<(Entity, &Transform, &mut ChemicalPuddle)>,
     mut observations: Option<ResMut<crate::security::DrugObservations>>,
 ) {
-    let mut snapshot: Vec<(Entity, Vec3, f32, bool)> = puddles
+    let mut snapshot: Vec<(Entity, Vec3, f32, bool, Option<Vec3>)> = puddles
         .iter()
         .map(|(entity, transform, puddle)| {
-            (entity, transform.translation, puddle.radius, puddle.cleaner)
+            (
+                entity,
+                transform.translation,
+                puddle.radius,
+                puddle.cleaner,
+                puddle.normal,
+            )
         })
         .collect();
-    snapshot.sort_by_key(|(entity, _, _, _)| entity.to_bits());
+    snapshot.sort_by_key(|(entity, ..)| entity.to_bits());
     let mut merged = HashSet::new();
 
-    for (index, &(left, left_position, left_radius, left_cleaner)) in snapshot.iter().enumerate() {
+    for (index, &(left, left_position, left_radius, left_cleaner, left_normal)) in
+        snapshot.iter().enumerate()
+    {
         if merged.contains(&left) || left_cleaner {
             continue;
         }
-        let Some(&(right, _, _, _)) =
+        let Some(&(right, ..)) =
             snapshot[index + 1..]
                 .iter()
-                .find(|(right, position, radius, cleaner)| {
+                .find(|(right, position, radius, cleaner, normal)| {
                     let distance = horizontal_distance(left_position, *position);
                     !*cleaner
+                        && same_surface(left_normal, *normal)
                         && !merged.contains(right)
                         && connected(left_position, *position, &solids, left, *right)
                         && (distance <= left_radius.max(*radius)
@@ -871,11 +988,15 @@ fn merge_puddles(
         };
         let amount = consume.solution.total_volume();
         let kept = keep.solution.total_volume().as_f32();
-        if let Some(&(_, right_position, _, _)) = snapshot.iter().find(|entry| entry.0 == right) {
+        if let Some(&(_, right_position, ..)) = snapshot.iter().find(|entry| entry.0 == right) {
             let share = amount.as_f32() / (kept + amount.as_f32()).max(f32::EPSILON);
-            commands.entity(left).insert(Transform::from_translation(
-                left_position.lerp(right_position, share),
-            ));
+            let rotation = keep.normal.map_or(Quat::IDENTITY, |normal| {
+                Quat::from_rotation_arc(Vec3::Y, normal)
+            });
+            commands.entity(left).insert(
+                Transform::from_translation(left_position.lerp(right_position, share))
+                    .with_rotation(rotation),
+            );
         }
         consume.solution.transfer_to(&mut keep.solution, amount);
         keep.radius = radius_for(keep.solution.total_volume());
@@ -966,6 +1087,31 @@ fn expose_bodies_to_puddles(
 
     for (puddle_transform, mut puddle) in &mut puddles {
         if puddle.solution.is_empty() {
+            continue;
+        }
+        if !puddle.on_floor() {
+            // A burning film licks whoever stands against it; a cold or wet
+            // one only reaches them by dripping.
+            if puddle.ignited {
+                let at = puddle_transform.translation;
+                for (target, body_transform, _, mut blood) in &mut bodies {
+                    let root = body_transform.translation;
+                    let feet = root.y
+                        - if chemists.contains(target) {
+                            crate::player::EYE_HEIGHT
+                        } else {
+                            crate::crew::BODY_OFFSET
+                        };
+                    let nearest = Vec3::new(root.x, at.y.clamp(feet, feet + 1.8), root.z);
+                    if at.distance(nearest) <= puddle.radius + 0.4 {
+                        blood.0.add_status(
+                            StatusKind::Burning,
+                            5.0,
+                            puddle.ignition_intensity.max(0.75),
+                        );
+                    }
+                }
+            }
             continue;
         }
         for (target, body_transform, mut body, mut blood) in &mut bodies {
@@ -1076,6 +1222,7 @@ fn publish_spill_hazards(
     motion.set_hazards(
         puddles
             .iter()
+            .filter(|(_, puddle)| puddle.on_floor())
             .filter_map(|(transform, puddle)| {
                 hazard_extent(puddle, &db).map(|radius| (transform.translation, radius))
             })
@@ -1240,6 +1387,7 @@ fn slip_bodies_in_puddles(
             .iter()
             .filter(|(puddle_transform, puddle)| {
                 puddle.slip_strength > 0.0
+                    && puddle.on_floor()
                     && underfoot(puddle_transform.translation.y, position.y, chemist)
                     && horizontal_distance(puddle_transform.translation, position) <= puddle.radius
             })
@@ -1360,11 +1508,12 @@ fn apply_lingering_effects(
     for (entity, transform, mut body, mut blood) in &mut bodies {
         let chemist = chemists.contains(entity);
         for (puddle_entity, puddle_transform, puddle) in &puddles {
-            let at_feet = underfoot(
-                puddle_transform.translation.y,
-                transform.translation.y,
-                chemist,
-            );
+            let at_feet = puddle.on_floor()
+                && underfoot(
+                    puddle_transform.translation.y,
+                    transform.translation.y,
+                    chemist,
+                );
             // Fumes and radiation reach a little further up and down.
             let height = (puddle_transform.translation.y - transform.translation.y).abs();
             let distance = horizontal_distance(puddle_transform.translation, transform.translation);
@@ -1418,7 +1567,10 @@ fn age_puddles(
     mut puddles: Query<(Entity, &mut ChemicalPuddle)>,
 ) {
     for (entity, mut puddle) in &mut puddles {
-        puddle.remaining -= time.delta_secs();
+        // A film lasts until `spray` has dripped or evaporated it all.
+        if puddle.on_floor() {
+            puddle.remaining -= time.delta_secs();
+        }
         // Fuel only burns down while lit; a laid trap keeps until somebody
         // lights it or it evaporates.
         if puddle.ignited {
@@ -2034,6 +2186,223 @@ mod tests {
                 .intensity,
             0.0
         );
+    }
+
+    fn film(solution: Solution, normal: Vec3) -> ChemicalPuddle {
+        let mut film = ChemicalPuddle::from_solution(solution, None);
+        film.normal = Some(normal);
+        film
+    }
+
+    /// Straight overhead, so a floor spill's horizontal reach would put the
+    /// fire right under it; a film reaches only its real (3 m) distance.
+    #[test]
+    fn an_extinguisher_film_on_the_ceiling_leaves_a_fire_beyond_its_reach_alone() {
+        let db = chemistry();
+        let mut app = App::new();
+        let mut burning = ChemicalPuddle::from_solution(solution(&db, "oil", 10), None);
+        burning.ignited = true;
+        burning.ignition_intensity = 2.0;
+        let fire = app.world_mut().spawn((burning, Transform::default())).id();
+        app.world_mut().spawn((
+            film(solution(&db, "carbon_dioxide", 10), Vec3::NEG_Y),
+            Transform::from_xyz(0.0, 3.5, 0.0),
+        ));
+        app.insert_resource(db)
+            .add_systems(Update, extinguish_with_new_puddles);
+        app.update();
+        assert!(app.world().get::<ChemicalPuddle>(fire).unwrap().ignited);
+    }
+
+    #[test]
+    fn a_film_at_waist_height_is_nobody_s_footing() {
+        let db = chemistry();
+        let mut app = App::new();
+        // Lube on a wall exactly at a crew member's root height: the height a
+        // floor spill would have to be to count as underfoot.
+        let spill = app
+            .world_mut()
+            .spawn((
+                film(solution(&db, "space_lube", 20), Vec3::Z),
+                Transform::from_xyz(0.0, crate::crew::BODY_OFFSET, 0.0),
+            ))
+            .id();
+        let body = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(-0.2, crate::crew::BODY_OFFSET, 0.0),
+                Body::default(),
+                Bloodstream::default(),
+            ))
+            .id();
+        app.insert_resource(db).init_resource::<Time>().add_systems(
+            Update,
+            (
+                seat_puddles,
+                initialize_puddle_profile,
+                slip_bodies_in_puddles,
+            )
+                .chain(),
+        );
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_secs(10));
+        app.update();
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(100));
+        app.world_mut()
+            .get_mut::<Transform>(body)
+            .unwrap()
+            .translation
+            .x += 0.3;
+        app.update();
+        assert!(!app
+            .world()
+            .get::<Bloodstream>(body)
+            .unwrap()
+            .0
+            .knocked_down());
+        assert_eq!(
+            app.world().get::<Transform>(spill).unwrap().translation.y,
+            crate::crew::BODY_OFFSET,
+            "a film stays on its wall"
+        );
+    }
+
+    #[test]
+    fn a_floor_fire_climbs_onto_fuel_on_the_wall_and_across_it_but_not_to_the_ceiling() {
+        let db = chemistry();
+        let mut app = App::new();
+        let mut burning = ChemicalPuddle::from_solution(solution(&db, "oil", 10), None);
+        burning.ignited = true;
+        app.world_mut().spawn((burning, Transform::default()));
+        let mut spill = |normal: Vec3, at: Vec3| {
+            app.world_mut()
+                .spawn((
+                    film(solution(&db, "oil", 10), normal),
+                    Transform::from_translation(at),
+                ))
+                .id()
+        };
+        // Oil on the wall right behind the fire, then a streak above it.
+        let wall = spill(Vec3::Z, Vec3::new(0.0, 0.9, -0.3));
+        let higher = spill(Vec3::Z, Vec3::new(0.0, 2.0, -0.3));
+        let ceiling = spill(Vec3::NEG_Y, Vec3::new(0.0, 2.6, 0.0));
+        app.insert_resource(db).add_systems(
+            Update,
+            (initialize_puddle_profile, spread_puddle_ignition).chain(),
+        );
+        let lit = |app: &App, spill| app.world().get::<ChemicalPuddle>(spill).unwrap().ignited;
+
+        app.update();
+        assert!(lit(&app, wall), "flames lick the wall above the fire");
+        assert!(
+            !lit(&app, higher),
+            "beyond the flames' reach until the wall burns"
+        );
+        app.update();
+        assert!(lit(&app, higher), "fire runs up its own face");
+        assert!(!lit(&app, ceiling));
+    }
+
+    #[test]
+    fn a_burning_wall_film_scorches_whoever_stands_against_it() {
+        let db = chemistry();
+        let mut app = App::new();
+        let mut burning = film(solution(&db, "oil", 10), Vec3::Z);
+        burning.ignited = true;
+        app.world_mut()
+            .spawn((burning, Transform::from_xyz(0.0, 1.2, 0.0)));
+        let mut body = |z: f32| {
+            app.world_mut()
+                .spawn((
+                    Transform::from_xyz(0.0, crate::crew::BODY_OFFSET, z),
+                    Body::default(),
+                    Bloodstream::default(),
+                ))
+                .id()
+        };
+        let near = body(0.5);
+        let far = body(3.0);
+        let mut clock = MetabolismClock::default();
+        clock
+            .0
+            .tick(Duration::from_secs_f32(chem_sim::body::TICK_SECONDS));
+        app.insert_resource(db)
+            .insert_resource(clock)
+            .add_message::<ChemicalExposure>()
+            .add_systems(Update, expose_bodies_to_puddles);
+        app.update();
+        let burning = |body| {
+            app.world()
+                .get::<Bloodstream>(body)
+                .unwrap()
+                .0
+                .status(StatusKind::Burning)
+                .remaining
+        };
+        assert!(burning(near) > 0.0);
+        assert_eq!(burning(far), 0.0);
+    }
+
+    #[test]
+    fn acid_etches_the_face_it_lands_on_once_per_patch() {
+        let db = chemistry();
+        let mut app = App::new();
+        let shot = solution(&db, "sulphuric_acid", 10);
+        let acid = |app: &mut App, x: f32| {
+            app.world_mut().spawn((
+                film(shot.clone(), Vec3::X),
+                Transform::from_xyz(x, 1.0, 0.0),
+            ));
+        };
+        acid(&mut app, 0.0);
+        acid(&mut app, 0.0);
+        app.insert_resource(db)
+            .add_systems(Update, affect_world_with_new_puddles);
+        app.update();
+        acid(&mut app, 0.05);
+        app.update();
+        let world = app.world_mut();
+        let marks: Vec<_> = world
+            .query::<(&Transform, &FloorResidue)>()
+            .iter(world)
+            .map(|(at, mark)| (at.translation, *mark))
+            .collect();
+        assert_eq!(marks.len(), 1, "repeat shots on one patch etch it once");
+        assert_eq!(marks[0].1.kind, ResidueKind::Etched);
+        assert_eq!(marks[0].1.normal, Some(Vec3::X));
+        assert!((marks[0].0.x + FILM_LIFT).abs() < 1e-4, "on the wall face");
+    }
+
+    #[test]
+    fn cleaner_lifts_soot_off_a_wall_but_never_an_etch() {
+        let db = chemistry();
+        let mut app = App::new();
+        let mut mark = |kind| {
+            app.world_mut()
+                .spawn((
+                    FloorResidue {
+                        kind,
+                        radius: 0.5,
+                        normal: Some(Vec3::X),
+                    },
+                    Transform::from_xyz(0.0, 1.0, 0.0),
+                ))
+                .id()
+        };
+        let soot = mark(ResidueKind::BurnMark);
+        let etch = mark(ResidueKind::Etched);
+        app.world_mut().spawn((
+            film(solution(&db, "space_cleaner", 10), Vec3::X),
+            Transform::from_xyz(0.0, 1.0, 0.3),
+        ));
+        app.insert_resource(db)
+            .add_systems(Update, clean_with_new_puddles);
+        app.update();
+        assert!(app.world().get_entity(soot).is_err());
+        assert!(app.world().get_entity(etch).is_ok());
     }
 
     #[test]

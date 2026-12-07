@@ -27,6 +27,8 @@ const MAX_CLEANUP_JOBS: usize = 12;
 pub enum ResidueKind {
     BurnMark,
     BlobGoo,
+    /// Acid bitten into the surface. Permanent: no mop or cleaner lifts it.
+    Etched,
 }
 
 /// Physical remains, separate from transient particles and live infestation.
@@ -35,11 +37,21 @@ pub enum ResidueKind {
 pub struct FloorResidue {
     pub kind: ResidueKind,
     pub radius: f32,
+    /// The wall or ceiling face it marks; `None` is the floor.
+    #[serde(default)]
+    pub normal: Option<Vec3>,
+}
+
+impl FloorResidue {
+    /// Whether a mop or a cleaner lifts it.
+    pub fn washable(&self) -> bool {
+        self.kind != ResidueKind::Etched
+    }
 }
 
 #[derive(Resource, Default)]
 struct ResidueHistory {
-    burns: HashMap<Entity, (Vec3, f32)>,
+    burns: HashMap<Entity, (Vec3, f32, Option<Vec3>)>,
     blob: HashMap<Entity, (Vec3, bool)>,
 }
 
@@ -98,14 +110,26 @@ pub(super) fn register(app: &mut App) {
         .add_systems(Update, dress_residue.in_set(UtilityAiSet::Publish));
 }
 
-pub fn spawn_residue(commands: &mut Commands, kind: ResidueKind, at: Vec3, radius: f32) -> Entity {
+/// A mark on the surface at `at`: the floor, or the wall or ceiling face
+/// whose outward `normal` is given.
+pub fn spawn_residue(
+    commands: &mut Commands,
+    kind: ResidueKind,
+    at: Vec3,
+    radius: f32,
+    normal: Option<Vec3>,
+) -> Entity {
+    let rotation = normal.map_or(Quat::IDENTITY, |normal| {
+        Quat::from_rotation_arc(Vec3::Y, normal)
+    });
     commands
         .spawn((
             FloorResidue {
                 kind,
                 radius: radius.clamp(0.2, 3.0),
+                normal,
             },
-            Transform::from_translation(at),
+            Transform::from_translation(at).with_rotation(rotation),
             Visibility::default(),
             Replicated,
             crate::until_we_leave_the_lab(),
@@ -149,18 +173,24 @@ fn record_burns(
     let burns = &mut history.burns;
     for (entity, at, puddle) in &puddles {
         if puddle.ignited {
-            burns.insert(entity, (at.translation, puddle.radius));
+            burns.insert(entity, (at.translation, puddle.radius, puddle.normal));
         }
     }
-    burns.retain(|entity, (at, radius)| {
+    burns.retain(|entity, (at, radius, normal)| {
         if puddles.contains(*entity) {
             return true;
         }
+        // A film scorches the face it burned on, not the floor beneath it.
+        let surface = normal.map_or_else(
+            || floor_point(areas.as_deref(), *at),
+            |normal| *at - normal * crate::chem_world::FILM_LIFT,
+        );
         spawn_residue(
             &mut commands,
             ResidueKind::BurnMark,
-            floor_point(areas.as_deref(), *at),
+            surface,
             *radius,
+            *normal,
         );
         false
     });
@@ -172,6 +202,7 @@ fn record_burns(
                 ResidueKind::BurnMark,
                 floor,
                 (blast.power.max(0.0).sqrt() * 0.45).max(0.3),
+                None,
             );
         }
     }
@@ -200,6 +231,7 @@ fn record_blob_remains(
                         ResidueKind::BlobGoo,
                         floor_point(areas.as_deref(), *point),
                         0.8,
+                        None,
                     );
                     *emitted = true;
                 }
@@ -216,6 +248,7 @@ fn record_blob_remains(
                 ResidueKind::BlobGoo,
                 floor_point(areas.as_deref(), *point),
                 0.8,
+                None,
             );
         }
         false
@@ -349,10 +382,15 @@ fn cleanup_id(entity: Entity) -> JobTicketId {
     )))
 }
 
-fn dirt_is_safe(puddle: Option<&ChemicalPuddle>) -> bool {
+fn dirt_is_safe(puddle: Option<&ChemicalPuddle>, residue: Option<&FloorResidue>) -> bool {
+    // A film or mark on a wall or ceiling is out of a mop's reach; offering
+    // it would strand the janitor under it.
     puddle.is_none_or(|puddle| {
-        !puddle.ignited && puddle.solution.temperature.0 < 350.0 && !puddle.cleaner
-    })
+        puddle.on_floor()
+            && !puddle.ignited
+            && puddle.solution.temperature.0 < 350.0
+            && !puddle.cleaner
+    }) && residue.is_none_or(|residue| residue.normal.is_none() && residue.washable())
 }
 
 #[allow(clippy::type_complexity)]
@@ -389,7 +427,7 @@ fn offer_cleanup(
             let valid = match job.target {
                 ActionTarget::Entity(entity) => {
                     dirt.get(entity).is_ok_and(|(_, _, puddle, residue)| {
-                        (puddle.is_some() || residue.is_some()) && dirt_is_safe(puddle)
+                        (puddle.is_some() || residue.is_some()) && dirt_is_safe(puddle, residue)
                     })
                 }
                 _ => false,
@@ -406,7 +444,7 @@ fn offer_cleanup(
     let mut targets: Vec<_> = dirt
         .iter()
         .filter(|(_, _, puddle, residue)| {
-            (puddle.is_some() || residue.is_some()) && dirt_is_safe(*puddle)
+            (puddle.is_some() || residue.is_some()) && dirt_is_safe(*puddle, *residue)
         })
         .filter(|(_, at, _, _)| {
             workers.iter().any(|worker| {
@@ -527,7 +565,7 @@ fn apply_cleanup(
             let Ok((target_at, puddle, residue)) = dirt.get(target) else {
                 return ConsequenceResult::Prevented(ConsequenceFailure::InvalidTarget);
             };
-            if (puddle.is_none() && residue.is_none()) || !dirt_is_safe(puddle) {
+            if (puddle.is_none() && residue.is_none()) || !dirt_is_safe(puddle, residue) {
                 return ConsequenceResult::Prevented(ConsequenceFailure::InvalidTarget);
             }
             if !super::in_handling_reach(at.translation, target_at.translation) {
@@ -573,6 +611,7 @@ fn dress_residue(
             base_color: match residue.kind {
                 ResidueKind::BurnMark => Color::srgba(0.05, 0.04, 0.03, 0.7),
                 ResidueKind::BlobGoo => Color::srgba(0.48, 0.62, 0.22, 0.8),
+                ResidueKind::Etched => Color::srgba(0.78, 0.76, 0.66, 0.55),
             },
             base_color_texture: if residue.kind == ResidueKind::BlobGoo {
                 assets
@@ -593,7 +632,8 @@ fn dress_residue(
                 parent.spawn((
                     Mesh3d(meshes.add(Circle::new(residue.radius))),
                     MeshMaterial3d(material),
-                    Transform::from_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
+                    Transform::from_xyz(0.0, 0.006, 0.0)
+                        .with_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
                     Visibility::default(),
                     crate::fx::FxOnly,
                 ));
@@ -638,6 +678,42 @@ mod tests {
         assert_eq!(count(&mut app, ResidueKind::BurnMark), 1);
         app.update();
         assert_eq!(count(&mut app, ResidueKind::BurnMark), 1);
+    }
+
+    #[test]
+    fn a_burnt_out_wall_film_scorches_its_own_face_out_of_the_janitor_s_reach() {
+        let mut app = sources();
+        let mut film = ChemicalPuddle::from_solution(chem_sim::Solution::unbounded(), None);
+        film.normal = Some(Vec3::X);
+        film.ignited = true;
+        let fire = app
+            .world_mut()
+            .spawn((film, Transform::from_xyz(1.0, 1.5, 1.0)))
+            .id();
+        app.update();
+        app.world_mut().despawn(fire);
+        app.update();
+        let world = app.world_mut();
+        let marks: Vec<_> = world
+            .query::<(&Transform, &FloorResidue)>()
+            .iter(world)
+            .map(|(at, mark)| (at.translation, *mark))
+            .collect();
+        assert_eq!(marks.len(), 1);
+        let (at, mark) = marks[0];
+        assert_eq!(mark.kind, ResidueKind::BurnMark);
+        assert_eq!(mark.normal, Some(Vec3::X));
+        assert!(
+            (at.y - 1.5).abs() < 1e-4,
+            "on the wall, not the floor: {at}"
+        );
+        assert!(!dirt_is_safe(None, Some(&mark)));
+        let etch = FloorResidue {
+            kind: ResidueKind::Etched,
+            radius: 0.5,
+            normal: None,
+        };
+        assert!(!dirt_is_safe(None, Some(&etch)), "an etch is no mop's job");
     }
 
     #[test]

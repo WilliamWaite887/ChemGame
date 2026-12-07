@@ -1,7 +1,5 @@
-//! The director's intensity cycle (the Left 4 Dead build-up, peak and relax)
-//! and the department stock rate it sets. There is no observer of director
-//! state: `update_director` invokes this while deciding, then pushes its rate
-//! directly into department supplies.
+//! The director's intensity cycle and the restock retry rate it sets.
+//! `update_director` publishes the phase for background stock consumption.
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;

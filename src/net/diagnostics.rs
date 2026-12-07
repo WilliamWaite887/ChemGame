@@ -183,11 +183,13 @@ impl<S> Layer<S> for NetLogTracingLayer
 where
     S: Subscriber + for<'span> LookupSpan<'span>,
 {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>, _ctx: Context<'_, S>) -> bool {
-        *metadata.level() <= Level::WARN
-    }
-
+    // Filtered here, not in `Layer::enabled`: that one is a *global* filter,
+    // and returning false from it switched off every info span and log line
+    // for the whole game — Tracy's per-system zones included.
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        if *event.metadata().level() > Level::WARN {
+            return;
+        }
         let mut message = String::new();
         let mut visitor = MessageVisitor(&mut message);
         event.record(&mut visitor);

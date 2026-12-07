@@ -493,6 +493,46 @@ impl Reagent {
                     .iter()
                     .any(|effect| effect.is_harmful())
     }
+
+    /// What a thin film of this does once it has landed on a wall, a ceiling
+    /// or somebody's clothes, at the film's `temperature`.
+    ///
+    /// Derived from data every reagent already carries rather than authored
+    /// per reagent: a cleaner flashes off the way a cleaner spill already
+    /// does, anything past its boiling point goes as gas, fuels and slick or
+    /// tacky stuff hang on, and everything else runs.
+    pub fn runoff(&self, temperature: Kelvin) -> Runoff {
+        let effect = |test: fn(&WorldEffect) -> bool| self.world_effects.iter().any(test);
+        if self.boils_at.is_some_and(|point| temperature >= point)
+            || effect(|e| matches!(e, WorldEffect::Clean { .. }))
+        {
+            Runoff::Evaporates
+        } else if self.material.fuel.is_some()
+            || effect(|e| {
+                matches!(
+                    e,
+                    WorldEffect::Flammable { .. }
+                        | WorldEffect::Sticky { .. }
+                        | WorldEffect::ExpandFoam { .. }
+                ) || matches!(e, WorldEffect::Slippery { strength, .. } if *strength >= 1.0)
+            })
+        {
+            Runoff::Clings
+        } else {
+            Runoff::Drips
+        }
+    }
+}
+
+/// See [`Reagent::runoff`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runoff {
+    /// Gone into the air within a few seconds; never pools.
+    Evaporates,
+    /// Runs off a surface and drips onto whatever is below.
+    Drips,
+    /// Hangs on for a long while: fuel, lube, glue, foam.
+    Clings,
 }
 
 /// Owns every known reagent and maps names to ids.

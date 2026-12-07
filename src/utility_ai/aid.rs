@@ -289,17 +289,7 @@ impl AidIntakes {
         self.on_counter(domain).next()
     }
 
-    /// Whether this department has taken anything into its store from its
-    /// supply intake this session.
-    pub fn has_taken_stock(&self, domain: JobDomain) -> bool {
-        self.batches.values().any(|batch| {
-            batch.provenance.domain == domain
-                && batch.state == AidState::Used
-                && batch.consequences_applied
-        })
-    }
-
-    pub(super) fn incoming_for(
+    pub(crate) fn incoming_for(
         &self,
         department: crate::orders::Department,
         class: crate::orders::Remedy,

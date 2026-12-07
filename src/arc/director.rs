@@ -13,12 +13,15 @@
 //! anything by itself. Clocks tick on virtual time, so the singleplayer pause
 //! stops them and a save/reload resumes them where they were.
 //!
-//! This same director also paces background department consumption from its
-//! urgent leases and the lab's outstanding work. It pushes the chosen rate to
-//! supplies before their tick, independently of antagonist admission gates.
+//! The lab's workload also sets the restock retry pace and controls background
+//! use of department stock. Consumption runs after the frame's physical work.
 
+mod stock_consumption;
 mod stock_pacing;
 
+#[cfg(test)]
+pub(crate) use stock_consumption::install_soak_stock_consumption;
+pub(crate) use stock_consumption::{ApplyStockConsumption, StockConsumption, StockConsumptionSave};
 pub use stock_pacing::DirectorPhase;
 
 use std::collections::HashMap;
@@ -75,6 +78,10 @@ pub fn opening(shift: &crate::orders::Shift) -> bool {
     age < GRACE_MAX_AGE_SECONDS && (age < GRACE_AGE_SECONDS || shift.succeeded < GRACE_DELIVERIES)
 }
 
+pub(crate) fn pilot_restock_open(shift: &crate::orders::Shift) -> bool {
+    shift.accepting_orders && !shift.evacuated && !opening(shift)
+}
+
 /// Most unresolved major arcs permitted. A worse band admits more: falling
 /// stability is a consequence, never relief. `Evacuating` admits nothing.
 ///
@@ -110,16 +117,15 @@ pub fn known_to_player(arc: &CampaignArc) -> bool {
 }
 
 // ponytail: untuned load tables, indexed by live arcs (3 = three or more).
-/// Background department consumption per live antagonist arc: routine
-/// resupply makes room for a story and fills the space when there is none.
-const LOAD_DRAIN: [f32; 4] = [1.25, 1.0, 0.75, 0.6];
+/// Shelf request retry pressure per live antagonist arc.
+const LOAD_RESTOCK: [f32; 4] = [1.25, 1.0, 0.75, 0.6];
 /// The gap between ordinary orders per live antagonist arc. See
 /// `shift::current_rules` for the clamp that keeps this from ever relieving
 /// a struggling station.
 const LOAD_GAP: [f32; 4] = [0.85, 1.0, 1.3, 1.6];
 
-pub fn load_drain(arcs: u8) -> f32 {
-    LOAD_DRAIN[usize::from(arcs).min(LOAD_DRAIN.len() - 1)]
+fn load_restock(arcs: u8) -> f32 {
+    LOAD_RESTOCK[usize::from(arcs).min(LOAD_RESTOCK.len() - 1)]
 }
 
 pub fn load_gap(arcs: u8) -> f32 {
@@ -422,6 +428,7 @@ pub fn decide(
 
 pub(super) fn register(app: &mut App) {
     init_resources(app);
+    stock_consumption::register(app);
     app.add_systems(OnEnter(crate::AppState::Playing), stock_pacing::reset)
         .add_systems(
             Update,
@@ -452,7 +459,8 @@ pub(crate) fn install_soak_director(app: &mut App) {
 #[cfg(test)]
 pub(crate) fn stock_pacing_diagnostics(world: &World) -> (&'static str, f32) {
     let pacing = world.resource::<stock_pacing::StockPacing>();
-    (pacing.mode(), pacing.multiplier())
+    let supplies = world.resource::<crate::utility_ai::DepartmentSupplies>();
+    (pacing.mode(), supplies.restock_retry_multiplier())
 }
 
 /// Where each antagonist's authored content stands on this map. `blob_core`
@@ -613,7 +621,7 @@ fn update_director(
     }
     leases.relaxing = phase == DirectorPhase::Relax;
     if let Some(mut supplies) = supplies {
-        supplies.set_restock_pressure(multiplier * load_drain(concurrent));
+        supplies.set_restock_pressure(multiplier * load_restock(concurrent));
     }
     if let Some(mut problems) = problems {
         let cruising =
@@ -879,7 +887,10 @@ mod tests {
 
     #[test]
     fn load_tables_make_room_for_stories_and_fill_the_quiet() {
-        assert_eq!([0, 1, 2, 3, 9].map(load_drain), [1.25, 1.0, 0.75, 0.6, 0.6]);
+        assert_eq!(
+            [0, 1, 2, 3, 9].map(load_restock),
+            [1.25, 1.0, 0.75, 0.6, 0.6]
+        );
         assert_eq!([0, 1, 2, 3, 9].map(load_gap), [0.85, 1.0, 1.3, 1.6, 1.6]);
     }
 

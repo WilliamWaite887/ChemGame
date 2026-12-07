@@ -204,6 +204,7 @@ mod tests {
                         ResidueKind::BlobGoo
                     },
                     radius: 0.7,
+                    normal: None,
                 });
             }
             let start = app.world().get::<Transform>(janitor).unwrap().translation;
@@ -261,6 +262,7 @@ mod tests {
                 FloorResidue {
                     kind: ResidueKind::BlobGoo,
                     radius: 0.7,
+                    normal: None,
                 },
             ))
             .id();

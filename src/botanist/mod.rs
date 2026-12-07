@@ -36,7 +36,7 @@ use serde::Deserialize;
 use crate::antagonist::UnderworldStanding;
 use crate::chem_data::ChemDb;
 use crate::crew::CrewMember;
-use crate::orders::{OrderResolved, Outcome, RetainsDelivery, Shift};
+use crate::orders::{Department, OrderResolved, Outcome, Remedy, RetainsDelivery, Shift};
 use crate::radio::{channel_for, RadioEntry, RadioLog};
 use crate::threat;
 use crate::utility_ai::{
@@ -86,28 +86,6 @@ pub struct BotanistVisitDef {
     pub reagent: String,
     pub amount: u32,
     pub plea: String,
-    /// The first ask's plea when the tank is healthy because the chemist keeps
-    /// it fed from Botany's supply intake: he comes to meet whoever it is.
-    #[serde(default)]
-    pub stocked_plea: Option<String>,
-}
-
-/// Aleksy's first ask, if it is due: when the nutrient tank runs low, or, for
-/// a chemist who keeps it fed so it never does, once the opening is over and
-/// Botany has taken stock from its supply intake. Either way he is met.
-fn first_ask_plea(
-    visit: &BotanistVisitDef,
-    tank_low: bool,
-    stocked_from_the_box: bool,
-    opening: bool,
-) -> Option<&str> {
-    if tank_low {
-        Some(&visit.plea)
-    } else if stocked_from_the_box && !opening {
-        Some(visit.stocked_plea.as_deref().unwrap_or(&visit.plea))
-    } else {
-        None
-    }
 }
 
 impl BotanistScript {
@@ -210,18 +188,17 @@ fn generate_botanist_visit(
     }
     let mut rng = rand::rng();
     let rules = crate::shift::current_rules(&station.config, &shift);
-    // His first ask is feed stock, for Botany's real nutrient tank: it comes
-    // when the tank is actually running low, not on his timer, or once a
-    // chemist keeping it fed has stocked it from the box, and never while
-    // somebody is already at the counter for the tank.
+    // His first ask comes when Botany cannot feed another bed and the tank
+    // still needs stock. The fallback uses the same request key.
     let feeding_the_tank = progress.step == 0;
-    let mut plea = None;
     let visit = if feeding_the_tank {
-        let tank_low = supplies
-            .as_deref()
-            .is_some_and(|supplies| supplies.running_low(crate::orders::Department::Botany));
-        let stocked_from_the_box = intakes.as_deref().is_some_and(|intakes| {
-            intakes.has_taken_stock(crate::utility_ai::JobDomain::Botany)
+        let incoming = intakes.as_deref().map_or(chem_sim::Units::ZERO, |intakes| {
+            intakes.incoming_for(
+                Department::Botany,
+                Remedy::Fertiliser,
+                time.elapsed_secs() - crate::utility_ai::COLLECTION_GRACE_SECONDS,
+                &db,
+            )
         });
         let tank_asked = retained
             .iter()
@@ -229,18 +206,11 @@ fn generate_botanist_visit(
         let Some(visit) = script.visits.first() else {
             return;
         };
-        if !shift.accepting_orders || tank_asked {
+        if tank_asked
+            || !crate::utility_ai::tank_restock_due(supplies.as_deref(), Some(&shift), incoming)
+        {
             return;
         }
-        let Some(due) = first_ask_plea(
-            visit,
-            tank_low,
-            stocked_from_the_box,
-            crate::arc::director::opening(&shift),
-        ) else {
-            return;
-        };
-        plea = Some(due.to_string());
         spawner.timer = threat::roll_next_gap(&mut rng, &rules, script.gap_multiplier);
         visit
     } else {
@@ -283,7 +253,7 @@ fn generate_botanist_visit(
             role: &script.role,
             reagent,
             amount_units: visit.amount,
-            plea: plea.unwrap_or_else(|| visit.plea.clone()),
+            plea: visit.plea.clone(),
         },
     ) else {
         intake.cancel_admission(&script.name);
@@ -330,7 +300,7 @@ impl Plugin for BotanistPlugin {
             .add_systems(
                 Update,
                 (
-                    generate_botanist_visit,
+                    generate_botanist_visit.after(crate::utility_ai::BotanyRestockRequests),
                     track_custody_identity,
                     restore_covert_goal,
                     handle_botanist_resolution,
@@ -1333,20 +1303,34 @@ mod tests {
         schedule.initialize(&mut world).unwrap();
     }
 
-    /// A chemist who keeps the tank fed still meets Aleksy: once the opening
-    /// is over and Botany has taken stock from its box, he comes anyway, with
-    /// a line for a healthy tank. A low tank brings him with the usual one,
-    /// and neither brings him during the opening on the box's account.
     #[test]
-    fn a_chemist_who_keeps_the_tank_fed_still_meets_aleksy() {
-        let script: BotanistScript =
-            ron::from_str(include_str!("../../assets/data/station.botanist.ron")).unwrap();
-        let first = &script.visits[0];
-        let stocked = first.stocked_plea.as_deref().expect("a line for a healthy tank");
-        assert_eq!(first_ask_plea(first, true, false, true), Some(first.plea.as_str()));
-        assert_eq!(first_ask_plea(first, false, true, false), Some(stocked));
-        assert_eq!(first_ask_plea(first, false, true, true), None, "not in the opening");
-        assert_eq!(first_ask_plea(first, false, false, false), None, "nothing to come about");
+    fn aleksys_intro_waits_for_an_uncovered_stockout_after_the_opening() {
+        use crate::arc::director::{GRACE_AGE_SECONDS, GRACE_DELIVERIES};
+        use crate::utility_ai::{tank_restock_due, DepartmentSupplies};
+        use chem_sim::Units;
+        use std::collections::HashMap;
+
+        let mut supplies = DepartmentSupplies::default();
+        let mut shift = Shift {
+            accepting_orders: true,
+            ..default()
+        };
+        supplies.restore(&HashMap::from([(Department::Botany, 0.0)]));
+        assert!(!tank_restock_due(
+            Some(&supplies),
+            Some(&shift),
+            Units::ZERO
+        ));
+        shift.station_age_seconds = GRACE_AGE_SECONDS;
+        shift.succeeded = GRACE_DELIVERIES;
+        assert!(tank_restock_due(Some(&supplies), Some(&shift), Units::ZERO));
+        assert!(!tank_restock_due(Some(&supplies), Some(&shift), Units::ONE));
+        supplies.restore(&HashMap::from([(Department::Botany, 0.15)]));
+        assert!(!tank_restock_due(
+            Some(&supplies),
+            Some(&shift),
+            Units::ZERO
+        ));
     }
 
     /// A save taken mid-sequence resumes on the same ask.

@@ -54,7 +54,7 @@ pub use reaction::{
 };
 pub use reagent::{
     Category, ChemFamily, ExplosiveProfile, Reagent, ReagentDef, ReagentId, ReagentRegistry,
-    DEFAULT_METABOLISM,
+    Runoff, DEFAULT_METABOLISM,
 };
 pub use resolver::resolve_in_environment;
 pub use resolver::{

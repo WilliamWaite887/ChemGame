@@ -13,8 +13,9 @@
 //! - `ORDER_SOAK_SWEEP=1`: instead of the scenarios, a grid of chemist speed
 //!   against accuracy for a new career: what kind of chemist the tuning asks for.
 //!
-//! Each scenario compares constant 1x drain with the production director using
-//! identical seeds. The emergency scenario holds an urgent lease during
+//! Each scenario compares crew use alone with crew use plus the production
+//! director, using identical seeds and scripted Botany and Cargo jobs. The
+//! emergency scenario holds an urgent lease during
 //! minutes 10-13 and 25-29; its chemist pauses routine work in those windows.
 //!
 //! Not covered: orders raised by station events (Medical cases, Engineering
@@ -29,7 +30,8 @@ use chem_sim::ChemData;
 
 use super::*;
 use crate::arc::director::{
-    install_soak_director, stock_pacing_diagnostics, DirectorDecisions, PressureLeases,
+    install_soak_director, install_soak_stock_consumption, pilot_restock_open,
+    stock_pacing_diagnostics, DirectorDecisions, PressureLeases,
 };
 use crate::arc::CampaignId;
 use crate::instability::StabilityEvent;
@@ -38,7 +40,8 @@ use crate::order_intake::{
     GREETING_SECONDS, WAITING_LIMIT,
 };
 use crate::utility_ai::{
-    supply::run_supplies, DepartmentProblemDirector, DepartmentSupplies, StockLevel,
+    supply::{mark_offline_reserves, run_supplies, PilotStock, PilotStockActivity, STOCK_PER_UNIT},
+    BotanyWorkState, DepartmentProblemDirector, DepartmentSupplies, StockLevel,
 };
 
 const STEP_SECONDS: f32 = 0.25;
@@ -166,6 +169,7 @@ struct Tally {
     modes: BTreeMap<String, f32>,
     emergency_seconds: f32,
     emergency_multiplier_seconds: f32,
+    stock_use: [PilotStockActivity; 2],
 }
 
 struct DeptRow {
@@ -541,6 +545,36 @@ fn sample_pacing(world: &mut World) {
     }
 }
 
+fn script_pilot_jobs(
+    time: Res<Time>,
+    shift: Res<Shift>,
+    mut supplies: ResMut<DepartmentSupplies>,
+    mut next_job: Local<[f32; 2]>,
+) {
+    if !pilot_restock_open(&shift) {
+        return;
+    }
+    let now = time.elapsed_secs();
+    for (pilot, interval) in [
+        (PilotStock::Fertiliser, 90.0),
+        (PilotStock::PackingFoam, 120.0),
+    ] {
+        if supplies.pilot_available(pilot) != Some(true) || now < next_job[pilot.index()] {
+            continue;
+        }
+        next_job[pilot.index()] = now + interval;
+        let (department, class) = pilot.category();
+        match pilot {
+            PilotStock::Fertiliser => {
+                supplies.draw(department, STOCK_PER_UNIT);
+            }
+            PilotStock::PackingFoam => {
+                supplies.use_class(department, class);
+            }
+        }
+    }
+}
+
 fn read(path: &str) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{path}: {error}"))
 }
@@ -711,6 +745,8 @@ fn run_once(
         .init_resource::<RadioLog>()
         .init_resource::<IntakeState>()
         .init_resource::<DepartmentProblemDirector>()
+        .init_resource::<BotanyWorkState>()
+        .insert_resource(crate::lab::MapReady)
         .add_message::<OrderResolved>()
         .add_message::<StabilityEvent>()
         .add_systems(PreUpdate, clear_frame_reservations)
@@ -727,10 +763,18 @@ fn run_once(
         )
         .add_systems(
             Update,
-            (run_supplies.after(DirectorDecisions), sample_pacing).chain(),
+            (
+                mark_offline_reserves,
+                script_pilot_jobs,
+                run_supplies,
+                sample_pacing,
+            )
+                .chain()
+                .after(DirectorDecisions),
         );
     if adaptive {
         install_soak_director(&mut app);
+        install_soak_stock_consumption(&mut app);
     }
     let world = app.world_mut();
     world.spawn(Chemist {
@@ -756,6 +800,13 @@ fn run_once(
     let shift = world.resource::<Shift>().clone();
     let crew = world.resource::<StationData>().crew.clone();
     *tally = std::mem::take(&mut world.resource_mut::<Soak>().tally);
+    let supplies = world.resource::<DepartmentSupplies>();
+    for pilot in PilotStock::ALL {
+        let usage = supplies.pilot_activity(pilot);
+        let total = &mut tally.stock_use[pilot.index()];
+        total.crew += usage.crew;
+        total.director += usage.director;
+    }
     if tally.idle_for > 0.0 {
         tally.idle_gaps.push(std::mem::take(&mut tally.idle_for));
     }
@@ -836,11 +887,24 @@ fn report(name: &str, tally: &Tally) -> String {
     );
     let _ = writeln!(
         out,
-        "background drain: mean {:.3}x, min {:.3}x, max {:.3}x",
+        "restock retry multiplier: mean {:.3}x, min {:.3}x, max {:.3}x",
         tally.multiplier_seconds / seconds,
         tally.multiplier_min.unwrap_or(1.0),
         tally.multiplier_max
     );
+    for pilot in PilotStock::ALL {
+        let (department, class) = pilot.category();
+        let used = tally.stock_use[pilot.index()];
+        let scale = f64::from(Units::SCALE) * f64::from(tally.runs.max(1));
+        let _ = writeln!(
+            out,
+            "{} {} per run: {:.2}u crew, {:.2}u director",
+            department.label(),
+            crate::utility_ai::supply::class_name(class),
+            used.crew as f64 / scale,
+            used.director as f64 / scale,
+        );
+    }
     let modes: Vec<_> = tally
         .modes
         .iter()
@@ -850,7 +914,7 @@ fn report(name: &str, tally: &Tally) -> String {
     if tally.emergency_seconds > 0.0 {
         let _ = writeln!(
             out,
-            "scripted urgent phases: {:.0}s per run, mean drain {:.3}x",
+            "scripted urgent phases: {:.0}s per run, mean retry multiplier {:.3}x",
             tally.emergency_seconds / runs,
             tally.emergency_multiplier_seconds / tally.emergency_seconds
         );
@@ -1096,22 +1160,12 @@ fn director_soak_restores_routine_demand_and_eases_scripted_emergencies() {
     assert_eq!(adaptive.emergency_seconds, 420.0);
     assert_eq!(adaptive.modes["peak"], 420.0);
     assert!(adaptive.modes["relax"] >= 149.0); // The run ends a minute into the second relax.
-    assert!(adaptive.emergency_multiplier_seconds / adaptive.emergency_seconds < 0.55);
+    assert!(adaptive.emergency_multiplier_seconds / adaptive.emergency_seconds < 0.68);
     assert_eq!(
         constant.emergency_multiplier_seconds / constant.emergency_seconds,
         1.0
     );
-    assert_eq!(adaptive.multiplier_min, Some(0.5));
+    assert_eq!(adaptive.multiplier_min, Some(0.625));
     assert_eq!(adaptive.multiplier_max, 2.0);
-    // Self-stocked stores ask through their own remedies, never the pool,
-    // and nothing on the clock draws them down.
-    for department in [Department::Botany, Department::Security] {
-        let row = &adaptive.departments[department.label()];
-        assert_eq!(row.asked, 0, "{department:?}");
-        assert!(
-            (row.level_seconds / adaptive.seconds - row.level_min).abs() < 0.0002,
-            "{department:?}"
-        );
-        assert_eq!(row.out_seconds, 0.0, "{department:?}");
-    }
+    assert!(constant.stock_use.iter().all(|used| used.director == 0));
 }

@@ -343,6 +343,7 @@ fn publish_inspections(
         .chain(
             puddles
                 .iter()
+                .filter(|(_, _, puddle)| puddle.on_floor())
                 .map(|(who, at, puddle)| (who, at.translation, &puddle.solution)),
         )
         .collect();

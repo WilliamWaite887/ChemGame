@@ -181,3 +181,5 @@ art-source/steam-refresh/render_key_art.py
 promo-art/Chem-Game-Steam-refresh.zip
 promo-art/steam-refresh/steam-store-copy.md
 promo-art/steam-refresh/README.md
+# Tracy profiler captures (README "Profiling").
+*.tracy

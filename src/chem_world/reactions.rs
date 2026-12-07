@@ -16,9 +16,12 @@ pub(super) fn finish_activations(
 
 pub(super) fn seat_puddles(
     areas: Option<Res<crate::lab::WalkableAreas>>,
-    mut puddles: Query<&mut Transform, Added<ChemicalPuddle>>,
+    mut puddles: Query<(&mut Transform, &ChemicalPuddle), Added<ChemicalPuddle>>,
 ) {
-    for mut transform in &mut puddles {
+    for (mut transform, puddle) in &mut puddles {
+        if !puddle.on_floor() {
+            continue;
+        }
         let point = transform.translation;
         let floor = areas
             .as_ref()
@@ -49,16 +52,77 @@ pub(super) fn connected(
     right: Entity,
 ) -> bool {
     (a.y - b.y).abs() <= 0.15
-        && !solids.iter().any(|(entity, transform, solid)| {
-            entity != left
-                && entity != right
-                && crate::interaction::authority_segment_blocked(
-                    a + Vec3::Y * 0.05,
-                    b + Vec3::Y * 0.05,
-                    transform.translation,
-                    solid.half_extents,
+        && unblocked(a + Vec3::Y * 0.05, b + Vec3::Y * 0.05, solids, left, right)
+}
+
+fn unblocked(
+    a: Vec3,
+    b: Vec3,
+    solids: &Query<(Entity, &Transform, &crate::lab::Solid)>,
+    left: Entity,
+    right: Entity,
+) -> bool {
+    !solids.iter().any(|(entity, transform, solid)| {
+        entity != left
+            && entity != right
+            && crate::interaction::authority_segment_blocked(
+                a,
+                b,
+                transform.translation,
+                solid.half_extents,
+            )
+    })
+}
+
+/// How far above a floor fire its flames lick a wall or ceiling.
+const FLAME_HEIGHT: f32 = 1.2;
+
+/// A spill for fire contact: entity, centre, radius, surface normal.
+pub(super) type Spill = (Entity, Vec3, f32, Option<Vec3>);
+
+/// Whether a fire reaches a spill. Flames rise: a floor fire climbs onto a
+/// film whose lowest edge hangs within `FLAME_HEIGHT` above it, and a film
+/// fire spreads across its own face. Fire only comes back down as a burning
+/// drip.
+pub(super) fn fire_reaches(
+    (source, from, from_radius, from_normal): Spill,
+    (target, to, to_radius, to_normal): Spill,
+    solids: &Query<(Entity, &Transform, &crate::lab::Solid)>,
+) -> bool {
+    let reach = from_radius + to_radius + MERGE_PADDING;
+    match (from_normal, to_normal) {
+        (None, None) => {
+            touching(from, from_radius, to, to_radius)
+                && connected(from, to, solids, source, target)
+        }
+        (None, Some(normal)) => {
+            // A disc's lowest point: a wall film hangs a radius below its
+            // centre, a ceiling film not at all.
+            let lowest = to.y - to_radius * (1.0 - normal.y * normal.y).max(0.0).sqrt();
+            lowest >= from.y - 0.15
+                && lowest - from.y <= FLAME_HEIGHT
+                && horizontal_distance(from, to) <= reach
+                && unblocked(
+                    from + Vec3::Y * 0.05,
+                    to + normal * 0.05,
+                    solids,
+                    source,
+                    target,
                 )
-        })
+        }
+        (Some(face), Some(normal)) => {
+            face.dot(normal) > 0.9
+                && from.distance(to) <= reach
+                && unblocked(
+                    from + face * 0.05,
+                    to + normal * 0.05,
+                    solids,
+                    source,
+                    target,
+                )
+        }
+        (Some(_), None) => false,
+    }
 }
 
 /// Kelvin per second a fire of intensity 1 pours into a spill it touches.
@@ -83,14 +147,12 @@ pub(super) fn react_puddles(
     // Heat is the one way spills light each other: a fire warms whatever it
     // touches, and each chemical's own fuel, detonation or recipe gate decides
     // what that warmth means.
-    let fires: Vec<(Entity, Vec3, f32, f32)> = puddles
+    let fires: Vec<(Spill, f32)> = puddles
         .iter()
         .filter(|(_, _, puddle)| puddle.ignited)
         .map(|(entity, transform, puddle)| {
             (
-                entity,
-                transform.translation,
-                puddle.radius,
+                (entity, transform.translation, puddle.radius, puddle.normal),
                 puddle.ignition_intensity.max(0.75),
             )
         })
@@ -113,13 +175,11 @@ pub(super) fn react_puddles(
     for (entity, transform, mut stored) in &mut puddles {
         let mut puddle = stored.clone();
         if !puddle.ignited {
+            let this = (entity, transform.translation, puddle.radius, puddle.normal);
             let heating: f32 = fires
                 .iter()
-                .filter(|(source, position, radius, _)| {
-                    touching(*position, *radius, transform.translation, puddle.radius)
-                        && connected(*position, transform.translation, &solids, *source, entity)
-                })
-                .map(|(.., intensity)| intensity * FIRE_HEATING)
+                .filter(|(fire, _)| fire_reaches(*fire, this, &solids))
+                .map(|(_, intensity)| intensity * FIRE_HEATING)
                 .sum();
             let coldest = colds
                 .iter()

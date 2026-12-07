@@ -25,7 +25,7 @@ use crate::chem_data::ChemDb;
 use crate::containers::{HeldBy, Stored};
 use crate::crew::{Ambient, CrewMember, StationResident};
 use crate::lab::MachineSpotId;
-use crate::orders::{DeliveryReceipt, Department, Order, Remedy};
+use crate::orders::{DeliveryReceipt, Department, Order, Remedy, Shift};
 use crate::produce::{CropQuality, Produce, ProduceCatalog, ProduceId};
 use crate::radio::{channel_for, RadioEntry, RadioLog};
 
@@ -579,11 +579,16 @@ impl BotanyWorkState {
     /// Feeds a bed its share of whatever else is in the tank, at `level`
     /// before this feed is drawn.
     fn feed_from_tank(&mut self, plot_index: usize, level: f32) {
-        let share = self.tank_residue.total_volume().as_f64() * f64::from(FEED_DRAW)
-            / f64::from(level.max(FEED_DRAW));
-        let mut carried = self.tank_residue.split(Units::from_f64(share));
+        let tank = Units::from_f64(f64::from(level) * super::supply::CAPACITY.as_f64());
+        let mut carried = self.take_tank_residue(Units::ONE, tank);
         let soil = &mut self.plots[plot_index].residue;
         let _ = carried.transfer_to(soil, carried.total_volume());
+    }
+
+    pub(crate) fn take_tank_residue(&mut self, draw: Units, before: Units) -> Solution {
+        let share =
+            self.tank_residue.total_volume().as_f64() * draw.as_f64() / before.max(draw).as_f64();
+        self.tank_residue.split(Units::from_f64(share))
     }
 
     /// Advances every bed by `dt`, drawing `roll` (uniform in `0..1`) for
@@ -844,7 +849,13 @@ impl DepartmentProblemDirector {
 }
 
 #[derive(Resource, Default)]
-struct BotanyAsks(super::remedies::Asks);
+struct BotanyAsks {
+    orders: super::remedies::Asks,
+    tank_short_since: Option<f32>,
+}
+
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct BotanyRestockRequests;
 
 pub(super) fn register(app: &mut App) {
     app.init_resource::<BotanyWorkState>()
@@ -876,7 +887,7 @@ pub(super) fn register(app: &mut App) {
         .add_systems(
             Update,
             (
-                ask_for_botany_remedies,
+                ask_for_botany_remedies.in_set(BotanyRestockRequests),
                 receive_botany_remedies,
                 ask_for_hay_fever,
                 announce_shelves,
@@ -1186,11 +1197,22 @@ fn symptom(remedy: Remedy, crop: &str, bed: &str) -> String {
     }
 }
 
-/// Sends a botanist to the counter for each bed waiting on a treatment its
-/// shelf cannot give, and for the nutrient tank once it has run dry. Keeping
-/// both stocked before then is the chemist's job, through Botany's supply
-/// intake. A bed the shelf can treat after all, restocked while its
-/// botanist waited, sends them home unheard.
+/// A tank visitor is due when even the stock in transit cannot feed the next bed.
+pub(crate) fn tank_restock_due(
+    supplies: Option<&super::supply::DepartmentSupplies>,
+    shift: Option<&Shift>,
+    incoming: Units,
+) -> bool {
+    shift.is_none_or(crate::arc::director::pilot_restock_open)
+        && supplies.is_some_and(|supplies| {
+            supplies.run_out(Department::Botany)
+                && supplies.class_amount(Department::Botany, Remedy::Fertiliser) + incoming
+                    < Units::ONE
+        })
+}
+
+/// Sends a botanist for a bed's missing treatment or for an uncovered shortage
+/// in the nutrient tank. A donation can send an unheard visitor home.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn ask_for_botany_remedies(
     mut commands: Commands,
@@ -1203,7 +1225,7 @@ fn ask_for_botany_remedies(
     crew: Query<&CrewMember>,
     retained: Query<&crate::orders::RetainsDelivery>,
     aleksy: Option<Res<crate::botanist::BotanistProgress>>,
-    mut low_since: Local<Option<f32>>,
+    shift: Option<Res<Shift>>,
     mut asks: ResMut<BotanyAsks>,
     mut intake: crate::order_intake::Intake,
     mut residents: crate::crew::AvailableResidents,
@@ -1222,15 +1244,6 @@ fn ask_for_botany_remedies(
         return;
     };
     let now = time.elapsed_secs();
-    let tank_low = supplies
-        .as_deref()
-        .is_some_and(|supplies| supplies.running_low(Department::Botany));
-    let tank_dry = supplies
-        .as_deref()
-        .is_some_and(|supplies| supplies.run_out(Department::Botany));
-    if !tank_dry {
-        super::remedies::withdraw_restock(&mut commands, TANK_REQUEST, &visitors);
-    }
     let incoming = |class| {
         intakes.as_deref().map_or(Units::ZERO, |intakes| {
             intakes.incoming_for(
@@ -1241,23 +1254,31 @@ fn ask_for_botany_remedies(
             )
         })
     };
-    let tank_coming = incoming(Remedy::Fertiliser).is_positive();
-    // Grower Aleksy asks as soon as the tank runs low (`botanist`): while his
-    // thread is there, he gets the first minute to ask himself. Nobody asks
-    // while someone, Aleksy included, is already at the counter for it.
-    *low_since = if tank_low {
-        Some(low_since.unwrap_or(now))
+    let tank_due = tank_restock_due(
+        supplies.as_deref(),
+        shift.as_deref(),
+        incoming(Remedy::Fertiliser),
+    );
+    if !tank_due {
+        super::remedies::withdraw_restock(&mut commands, TANK_REQUEST, &visitors);
+    }
+    // Aleksy gets the first minute of an actionable shortage. Once that
+    // passes, the regular request is attempted before his visit each frame.
+    asks.tank_short_since = if tank_due {
+        Some(asks.tank_short_since.unwrap_or(now))
     } else {
         None
     };
     let aleksy_first = aleksy
         .as_deref()
         .is_some_and(|progress| progress.step == 0 && !progress.supplied && !progress.closed)
-        && low_since.is_some_and(|since| now - since < ALEKSY_FIRST_CLAIM_SECONDS);
+        && asks
+            .tank_short_since
+            .is_some_and(|since| now - since < ALEKSY_FIRST_CLAIM_SECONDS);
     let tank_asked = retained
         .iter()
         .any(|retains| retains.request == TANK_REQUEST);
-    let tank_dry = tank_dry && !aleksy_first && !tank_asked && !tank_coming;
+    let tank_dry = tank_due && !aleksy_first && !tank_asked;
     // What each bed needs from the window: only what its shelf cannot give.
     let window = |plot: &BotanyPlot| {
         plot.awaiting.filter(|remedy| {
@@ -1294,11 +1315,11 @@ fn ask_for_botany_remedies(
         )));
     for (key, remedy, crop, bed) in wants {
         let Some(remedy) = remedy else {
-            asks.0.forget(key);
+            asks.orders.forget(key);
             continue;
         };
         if !asks
-            .0
+            .orders
             .ready(key, now, RETRY_SECONDS, |tech| asking.contains(tech))
         {
             continue;
@@ -1332,8 +1353,8 @@ fn ask_for_botany_remedies(
             format!("{REQUEST}{key}"),
             "greenhouse request",
         ) {
-            Some(tech) => asks.0.sent(key, tech, now, RETRY_SECONDS),
-            None => asks.0.later(key, now + 2.0),
+            Some(tech) => asks.orders.sent(key, tech, now, RETRY_SECONDS),
+            None => asks.orders.later(key, now + 2.0),
         }
     }
 }
@@ -1501,7 +1522,7 @@ fn receive_botany_remedies(
                 format!("That'll do it. Treating {} now.", bed_name(key))
             }
         } else {
-            asks.0.later(key, time.elapsed_secs() + RETRY_SECONDS);
+            asks.orders.later(key, time.elapsed_secs() + RETRY_SECONDS);
             "That won't touch it. I'll be back.".to_string()
         };
         if let Some(radio) = radio.as_deref_mut() {
@@ -3317,6 +3338,17 @@ mod tests {
         already_asked: bool,
         box_sent: Option<f32>,
     ) -> bool {
+        let mut app = tank_request_fixture(level, aleksy, already_asked, box_sent);
+        app.update();
+        vale_has_tank_order(&mut app)
+    }
+
+    fn tank_request_fixture(
+        level: f32,
+        aleksy: Option<usize>,
+        already_asked: bool,
+        box_sent: Option<f32>,
+    ) -> App {
         let mut app = App::new();
         let mut intakes = super::super::aid::AidIntakes::default();
         if let Some(ago) = box_sent {
@@ -3366,13 +3398,15 @@ mod tests {
             Ambient::new(5.0),
             Transform::default(),
         ));
-        app.update();
+        app
+    }
+
+    fn vale_has_tank_order(app: &mut App) -> bool {
         let world = app.world_mut();
         let mut sent = world.query::<(&CrewMember, &crate::orders::RetainsDelivery)>();
-        let vale_sent = sent.iter(world).any(|(member, retains)| {
+        sent.iter(world).any(|(member, retains)| {
             member.name == BOTANY_SECOND_CORE && retains.request == TANK_REQUEST
-        });
-        vale_sent
+        })
     }
 
     /// Whether a bed seen crawling with pests sends a botanist to the window
@@ -3484,11 +3518,8 @@ mod tests {
         );
     }
 
-    /// Fed from the box while the restock visitor was still waiting to be
-    /// heard: they go home, owed nothing. Aleksy, asking for the same tank
-    /// for his own reasons, stays.
     #[test]
-    fn a_restock_nobody_has_heard_goes_home_once_the_tank_is_fed() {
+    fn either_unheard_tank_request_goes_home_after_a_refill_but_accepted_work_stays() {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .insert_resource(db())
@@ -3538,6 +3569,17 @@ mod tests {
             "Grower Aleksy",
             crate::order_intake::RequestSource::Botanist,
         );
+        let accepted = visitor(
+            &mut app,
+            BOTANY_SECOND_CORE,
+            crate::order_intake::RequestSource::Restock,
+        );
+        let pending = app
+            .world_mut()
+            .entity_mut(accepted)
+            .take::<crate::order_intake::PendingOrder>()
+            .unwrap();
+        app.world_mut().entity_mut(accepted).insert(pending.order);
         app.update();
         assert!(app
             .world()
@@ -3550,18 +3592,55 @@ mod tests {
         assert!(app
             .world()
             .get::<crate::order_intake::PendingOrder>(aleksy)
-            .is_some());
+            .is_none());
+        assert!(app.world().get::<Order>(accepted).is_some());
     }
 
-    /// Aleksy asks as soon as the tank runs low, so when it has gone dry
-    /// Botany still gives him the first claim, and nobody doubles up on an
-    /// ask already made.
     #[test]
     fn aleksy_gets_the_first_claim_on_a_dry_tank() {
         let dry = FEED_DRAW / 2.0;
         assert!(!sends_for_the_tank(dry, Some(0), false), "Aleksy's to make");
-        assert!(sends_for_the_tank(dry, Some(1), false), "past his first ask");
-        assert!(!sends_for_the_tank(dry, None, true), "already being asked for");
+        assert!(
+            sends_for_the_tank(dry, Some(1), false),
+            "past his first ask"
+        );
+        assert!(
+            !sends_for_the_tank(dry, None, true),
+            "already being asked for"
+        );
+    }
+
+    #[test]
+    fn botany_fallback_waits_a_minute_from_the_opening_handoff() {
+        use crate::arc::director::{GRACE_AGE_SECONDS, GRACE_DELIVERIES};
+        use std::time::Duration;
+
+        let mut app = tank_request_fixture(0.0, Some(0), false, None);
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            Duration::from_secs(1),
+        ))
+        .insert_resource(Shift {
+            accepting_orders: true,
+            ..default()
+        });
+        app.world_mut()
+            .resource_mut::<Time<Virtual>>()
+            .set_max_delta(Duration::from_secs(1));
+        for _ in 0..100 {
+            app.update();
+        }
+        assert!(!vale_has_tank_order(&mut app));
+        {
+            let mut shift = app.world_mut().resource_mut::<Shift>();
+            shift.station_age_seconds = GRACE_AGE_SECONDS;
+            shift.succeeded = GRACE_DELIVERIES;
+        }
+        for _ in 0..60 {
+            app.update();
+        }
+        assert!(!vale_has_tank_order(&mut app));
+        app.update();
+        assert!(vale_has_tank_order(&mut app));
     }
 
     #[test]

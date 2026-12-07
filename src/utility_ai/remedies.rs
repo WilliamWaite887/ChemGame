@@ -85,7 +85,9 @@ pub(crate) fn withdraw_restock(
 ) {
     for (visitor, retains, pending) in visitors {
         if retains.request == request
-            && pending.context.source == crate::order_intake::RequestSource::Restock
+            && (pending.context.source == crate::order_intake::RequestSource::Restock
+                || (request == super::TANK_REQUEST
+                    && pending.context.source == crate::order_intake::RequestSource::Botanist))
         {
             crate::order_intake::withdraw_unheard(commands, visitor);
         }

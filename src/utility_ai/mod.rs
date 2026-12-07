@@ -56,16 +56,16 @@ mod tuning;
 mod work_review;
 mod work_trace;
 
-pub(crate) use aid::{DonationReview, MEDICAL_SHELF_DOSES};
 #[cfg(test)]
 pub(crate) use aid::{publish_donation_reviews, BottleReview};
+pub(crate) use aid::{DonationReview, COLLECTION_GRACE_SECONDS, MEDICAL_SHELF_DOSES};
 pub use aid::{
     AidBatch, AidBatchId, AidError, AidIntakes, AidProvenance, AidRecord, AidRefusal, AidState,
     OfferAidRequested, PublicAidStatus, StockLevel, StockReading,
 };
 #[cfg(test)]
 pub(crate) use botany::BEDS;
-pub(crate) use botany::SHELVES;
+pub(crate) use botany::{tank_restock_due, BotanyRestockRequests, SHELVES};
 pub use botany::{
     BotanyJobCompleted, BotanyPlot, BotanyPlotState, BotanyProduceProvenance, BotanyWorkState,
     BOTANY_SECOND_CORE, CROP_REQUEST_YIELD, MAX_CROP_REQUESTS, TANK_REQUEST,
