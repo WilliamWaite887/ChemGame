@@ -182,7 +182,6 @@ pub struct CultScript {
     /// reason `obsessed::ObsessedScript::name` is — see that module doc.
     pub name: String,
     pub role: String,
-    pub color: [f32; 3],
     pub gap_multiplier: (f32, f32),
     /// Ordered — each successful delivery arms the next, higher-stakes
     /// stage. Declining or failing a stage simply grades like any other
@@ -900,7 +899,6 @@ fn generate_cult_visit(
             context,
             name: &script.name,
             role: &script.role,
-            color: script.color,
             reagent,
             amount_units: stage.amount,
             plea: stage.pretext.clone(),
@@ -1052,7 +1050,7 @@ fn spawn_stage_consequences(
             transform,
             Visibility::default(),
             Interactable::new(treatment_prompt(
-                &db,
+                db,
                 &incident.name,
                 &incident.treatment,
                 incident.amount,
@@ -1237,7 +1235,6 @@ fn place_guard(
         // ever shows up as harmless "unrecognised role" behaviour, never a
         // panic. See the callers of `Department::from_role` across the crate.
         role: "Cult".to_string(),
-        color: [0.42, 0.05, 0.10],
     };
     let entity = spawn_crew_member(commands, &def, 0.0);
     commands.entity(entity).remove::<CrewRoute>().insert((
@@ -1457,14 +1454,7 @@ pub(crate) fn guard_sees(
         && player.is_finite()
         && (actor.y - player.y).abs() < 1.5
         && actor.distance_squared(player) <= radius * radius
-        && !solids.iter().any(|(at, solid)| {
-            crate::interaction::authority_segment_blocked(
-                actor,
-                player,
-                at.translation,
-                solid.half_extents,
-            )
-        })
+        && crate::interaction::clear_line(actor, player, solids)
 }
 
 pub(crate) type InteractionActors<'w, 's> = Query<
@@ -1495,14 +1485,7 @@ pub(crate) fn interaction_player(
             target,
             crate::interaction::REACH,
         )
-        || solids.iter().any(|(solid_at, solid)| {
-            crate::interaction::authority_segment_blocked(
-                at.translation,
-                target,
-                solid_at.translation,
-                solid.half_extents,
-            )
-        })
+        || !crate::interaction::clear_line(at.translation, target, solids)
     {
         return None;
     }

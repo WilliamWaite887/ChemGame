@@ -2098,7 +2098,6 @@ mod tests {
                 .map(|(name, role)| crate::crew::CrewDef {
                     name: (*name).into(),
                     role: (*role).into(),
-                    color: [0.5; 3],
                 }),
         );
         // Matches the reported save: 25 residents had no route because utility

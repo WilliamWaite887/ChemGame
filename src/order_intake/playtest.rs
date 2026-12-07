@@ -36,12 +36,7 @@ pub(super) fn install(app: &mut App) {
 }
 
 fn output(world: &World) -> std::path::PathBuf {
-    let role = match world.resource::<LaunchMode>() {
-        LaunchMode::Singleplayer => "solo",
-        LaunchMode::Join(_) => "client",
-        _ => "host",
-    };
-    std::path::PathBuf::from("target/order-playtest").join(role)
+    std::path::PathBuf::from("target/order-playtest").join(world.resource::<LaunchMode>().role())
 }
 
 fn shoot(world: &mut World, id: u8, label: &str) {

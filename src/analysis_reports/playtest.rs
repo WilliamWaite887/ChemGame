@@ -149,10 +149,8 @@ fn drive(world: &mut World) {
     if !authority && local != f.worker {
         return;
     }
-    if local == f.worker && age > 0.65 && !world.resource::<Run>().sent {
-        if send(world, &f) {
-            world.resource_mut::<Run>().sent = true;
-        }
+    if local == f.worker && age > 0.65 && !world.resource::<Run>().sent && send(world, &f) {
+        world.resource_mut::<Run>().sent = true;
     }
     if authority && f.stage < 8 && advanced(world, &f) {
         world.get_mut::<Fixture>(entity).unwrap().stage += 1;

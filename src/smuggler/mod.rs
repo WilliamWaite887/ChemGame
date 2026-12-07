@@ -90,7 +90,6 @@ pub struct SmugglerScript {
     /// identity is: so an ordinary order can never double-book them.
     pub name: String,
     pub role: String,
-    pub color: [f32; 3],
     pub gap_multiplier: (f32, f32),
     pub visits: Vec<SmugglerVisitDef>,
     /// Aired when a visit expires and they take something instead.
@@ -220,7 +219,6 @@ fn loiter_smuggler(
     let def = CrewDef {
         name: script.name.clone(),
         role: script.role.clone(),
-        color: script.color,
     };
     let (resident_exists, resident_busy) = {
         let mut exists = false;
@@ -362,7 +360,6 @@ fn generate_smuggler_visit(
             context,
             name: &identity,
             role: &script.role,
-            color: script.color,
             reagent,
             amount_units: visit.amount,
             plea: visit.plea.clone(),

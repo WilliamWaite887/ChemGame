@@ -1388,7 +1388,7 @@ fn recipe_instruction(
         }
     }
     if let ReactionProcess::Agitated { side_a, side_b } = &reaction.process {
-        return feed_instruction(db, evaluation, bench, &[side_a, side_b], &target);
+        feed_instruction(db, evaluation, bench, &[side_a, side_b], &target)
     } else if staged {
         prepare(format!(
             "Use Add reagent on a feed at the Synthesis Bench to prepare the first stage of {target}."

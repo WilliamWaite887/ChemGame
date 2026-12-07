@@ -33,7 +33,6 @@ struct Run {
     offered: bool,
     visited: bool,
     pickup_requested: bool,
-    #[cfg(feature = "trenchbroom")]
     inspect_sent: bool,
     shots: std::collections::HashSet<&'static str>,
 }
@@ -50,11 +49,7 @@ pub(super) fn install(app: &mut App) {
 }
 
 fn role(world: &World) -> &'static str {
-    match world.resource::<LaunchMode>() {
-        LaunchMode::Singleplayer => "solo",
-        LaunchMode::Join(_) => "client",
-        _ => "host",
-    }
+    world.resource::<LaunchMode>().role()
 }
 
 fn output(world: &World) -> std::path::PathBuf {
@@ -85,7 +80,6 @@ fn face(world: &mut World, player: Entity, eye: Vec3, focus: Vec3) {
     look.pitch = direction.y.asin();
 }
 
-#[cfg(feature = "trenchbroom")]
 fn view_ticker(world: &mut World, local: Entity, elapsed: f32) {
     use crate::machines::{Machine, MachineKind};
 
@@ -119,7 +113,6 @@ fn view_ticker(world: &mut World, local: Entity, elapsed: f32) {
     }
 }
 
-#[cfg(feature = "trenchbroom")]
 fn check_stock_lookup(world: &mut World, local: Entity) {
     use bevy::input::keyboard::{Key, KeyboardInput, NativeKey};
     use bevy::input::ButtonState;
@@ -179,7 +172,6 @@ fn check_stock_lookup(world: &mut World, local: Entity) {
     world.resource_mut::<Run>().inspect_sent = true;
 }
 
-#[cfg(feature = "trenchbroom")]
 fn capture_botany_stock(world: &mut World) {
     if world.resource::<Run>().shots.contains("botany-stock-list") {
         return;
@@ -299,7 +291,6 @@ fn drive(world: &mut World) {
         .map(|(entity, fixture)| (entity, fixture.clone()));
     let Some((entity, mut fixture)) = found else {
         let solo = role(world) == "solo";
-        #[cfg(feature = "trenchbroom")]
         if solo {
             if elapsed < 8.0 {
                 view_ticker(world, local, elapsed);

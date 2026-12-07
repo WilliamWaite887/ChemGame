@@ -11,7 +11,7 @@
 //!
 //! Authority-only and read-only: it never changes the game.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
 use std::time::Instant;
 
@@ -65,44 +65,48 @@ impl GameLog {
             return;
         }
         self.tried = true;
-        let dir = crate::saves::data_root();
-        if let Err(error) = std::fs::create_dir_all(&dir) {
-            warn!(
-                "could not create game log directory {}: {error}",
-                dir.display()
-            );
-            return;
-        }
-        let path = dir.join("gamelog.txt");
-        match OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&path)
-        {
-            Ok(file) => {
-                self.file = Some(file);
-                self.started = Some(Instant::now());
-                self.write(&format!(
-                    "=== ChemGame game log | slot={} ===",
-                    slot.map_or("unknown", crate::saves::SaveSlot::name)
-                ));
-                self.write("Each line: +wall-clock since launch, t=game seconds, then a tag.");
-                self.write("RADIO = radio traffic; SAY = crew speech within earshot of a chemist; ORDER/INCIDENT/STABILITY/CAMPAIGN/SHOP/CHEMIST = events; SNAP = station state every 30s.");
-                self.write("Detail logs beside this file: ailog.txt (crew decisions), spylog.txt, bloblog.txt, cultlog.txt.");
-                info!("game log: {}", path.display());
-            }
-            Err(error) => warn!("could not open {}: {error}", path.display()),
-        }
+        self.file = open_truncated("gamelog.txt");
+        self.started = Some(Instant::now());
+        self.write(&format!(
+            "=== ChemGame game log | slot={} ===",
+            slot.map_or("unknown", crate::saves::SaveSlot::name)
+        ));
+        self.write("Each line: +wall-clock since launch, t=game seconds, then a tag.");
+        self.write("RADIO = radio traffic; SAY = crew speech within earshot of a chemist; ORDER/INCIDENT/STABILITY/CAMPAIGN/SHOP/CHEMIST = events; SNAP = station state every 30s.");
+        self.write("Detail logs beside this file: ailog.txt (crew decisions), spylog.txt, bloblog.txt, cultlog.txt.");
     }
 
     fn write(&mut self, line: &str) {
-        let Some(file) = &mut self.file else { return };
-        let stamp = self
-            .started
-            .map_or(0.0, |start| start.elapsed().as_secs_f64());
-        let _ = writeln!(file, "+{stamp:>8.1}s {line}");
+        if let Some(file) = &mut self.file {
+            write_stamped(file, self.started, line);
+        }
     }
+}
+
+/// Opens `name` beside `saves/`, emptied, for this process's log. Every
+/// diagnostic log (this one, `ailog.txt`, the antagonist and roster logs)
+/// opens through here, so they all land in one directory.
+pub(crate) fn open_truncated(name: &str) -> Option<File> {
+    let dir = crate::saves::data_root();
+    let path = dir.join(name);
+    let opened = std::fs::create_dir_all(&dir).and_then(|()| File::create(&path));
+    match opened {
+        Ok(file) => {
+            info!("diagnostic log: {}", path.display());
+            Some(file)
+        }
+        Err(error) => {
+            warn!("could not open {}: {error}", path.display());
+            None
+        }
+    }
+}
+
+/// Appends `line`, stamped with wall-clock seconds since `started`.
+/// Best-effort: losing a diagnostic line is not worth crashing over.
+pub(crate) fn write_stamped(file: &mut File, started: Option<Instant>, line: &str) {
+    let stamp = started.map_or(0.0, |start| start.elapsed().as_secs_f64());
+    let _ = writeln!(file, "+{stamp:>8.3}s {line}");
 }
 
 #[allow(clippy::too_many_arguments)]

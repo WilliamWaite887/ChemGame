@@ -249,7 +249,7 @@ pub(super) fn reset_shot(world: &mut World) {
         }
         if shot >= 2 {
             let def = CrewDef { name: if shot == 3 { "A Watching Acolyte" } else { "Crew Volunteer" }.into(),
-                role: if shot == 3 { "Cult" } else { "Service" }.into(), color: [0.5,0.5,0.5] };
+                role: if shot == 3 { "Cult" } else { "Service" }.into() };
             let npc = crate::crew::spawn_crew_member(&mut commands, &def, 0.0);
             commands.entity(npc).remove::<(CrewRoute, crate::crew::NeedsDepartmentPlacement)>()
                 .insert((FixtureActor, Transform::from_translation(if shot == 3 { stage } else { actor_at }), crate::crew::Ambient::new(0.0)));

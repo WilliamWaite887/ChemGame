@@ -142,8 +142,7 @@ pub(super) fn respond(
             && op.phase == SpyPhase::TheftAttempt
             && op.custody == OperativeCustody::Free
             && op.recovering <= 0.0
-        {
-            if operatives
+            && operatives
                 .single()
                 .is_ok_and(|(actor_at, body, blood, owner)| {
                     *owner == ControlOwner::UtilityAction
@@ -151,15 +150,14 @@ pub(super) fn respond(
                         && actor_at.translation.distance(at.translation) <= 3.0
                         && sight.can_see(&sight.boxes(), actor_at.translation, at.translation)
                 })
-            {
-                op.rapport = script.mark.conversations;
-                crate::speech::say(
-                    &mut commands,
-                    entity,
-                    &script.mark.dosing.disclosure,
-                    crate::speech::SpeechTone::Friendly,
-                );
-            }
+        {
+            op.rapport = script.mark.conversations;
+            crate::speech::say(
+                &mut commands,
+                entity,
+                &script.mark.dosing.disclosure,
+                crate::speech::SpeechTone::Friendly,
+            );
         }
     } else if !op.has_access(&script) {
         let drug = db.reagent(&script.mark.dosing.drug.reagent);

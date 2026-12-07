@@ -72,9 +72,7 @@ pub(crate) fn launch(
     if !direction.is_finite() || direction.length_squared() < 0.0001 {
         return None;
     }
-    let Some(direction) = direction.try_normalize() else {
-        return None;
-    };
+    let direction = direction.try_normalize()?;
     let kind = source.kind;
     // A dart carries its whole chamber; every other tool a measured dose.
     let (solution, _) = source.mutate(db, |s| {

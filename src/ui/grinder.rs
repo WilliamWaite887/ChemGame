@@ -4,6 +4,7 @@
 use super::*;
 use crate::containers::StackKey;
 use super::locker::{quality_pips, yield_chips, yield_line};
+use super::packager::station;
 use crate::machines::HOPPER_CAPACITY;
 use crate::produce::ProduceKind;
 
@@ -116,30 +117,6 @@ fn header(title: String, color: Color, reading: String) -> impl Bundle {
         },
         children![label(title, 13.0, color), label(reading, 13.0, TEXT)],
     )
-}
-
-/// One titled column of the line, on the section background.
-fn station(
-    line: &mut ChildSpawnerCommands,
-    node: Node,
-    title: impl Bundle,
-    build: impl FnOnce(&mut ChildSpawnerCommands),
-) {
-    line.spawn((
-        Node {
-            min_width: px(0),
-            flex_direction: FlexDirection::Column,
-            row_gap: px(6),
-            padding: UiRect::all(px(10)),
-            border_radius: BorderRadius::all(px(6)),
-            ..node
-        },
-        BackgroundColor(SECTION_BG),
-    ))
-    .with_children(|column| {
-        column.spawn(title);
-        build(column);
-    });
 }
 
 /// One stack in the hopper. The face grinds one of it; the corner button

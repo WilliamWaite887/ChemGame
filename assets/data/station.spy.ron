@@ -17,25 +17,21 @@
         (
             name: "Technician Hale",
             role: "Engineering",
-            color: (0.78, 0.55, 0.20),
             noun: "technician",
         ),
         (
             name: "Rigger Castellan",
             role: "Engineering",
-            color: (0.70, 0.50, 0.24),
             noun: "rigger",
         ),
         (
             name: "Porter Nkemelu",
             role: "Cargo",
-            color: (0.62, 0.48, 0.30),
             noun: "porter",
         ),
         (
             name: "Clerk Aldana",
             role: "Cargo",
-            color: (0.58, 0.52, 0.34),
             noun: "clerk",
         ),
     ],
@@ -178,8 +174,6 @@
         extracted: "Cargo's last shipment just went out. The assay cartridge was in it, and the {noun} is nowhere to be found.",
         clamp_tag: "The dead clamp has a pairing tag on it. It matches a routing tag on something in Cargo's outgoing freight.",
         crate_tag: "The searched Cargo crate has residue around its routing tag. Security will send Chemistry a swab; the tag alone does not identify who handled it.",
-        // Security's canvass came back with a name.
-        canvass_named: "We've asked around. More than one witness puts {name} at it. We're going to have a word.",
     ),
 
     // Rule 4G.2: the order window as a remote control. Once the tampering is

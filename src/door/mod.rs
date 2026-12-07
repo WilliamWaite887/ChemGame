@@ -12,9 +12,7 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::crew::CrewMember;
-use crate::lab::{
-    doorways, DoorPlacement, DoorSpots, Solid, DOOR_HEIGHT, DOOR_WIDTH, WALL_THICKNESS,
-};
+use crate::lab::{DoorPlacement, DoorSpots, Solid, DOOR_HEIGHT, DOOR_WIDTH, WALL_THICKNESS};
 use crate::net::is_authority;
 use crate::player::Chemist;
 use crate::AppState;
@@ -430,7 +428,7 @@ mod tests {
     use bevy_replicon::prelude::ClientId;
 
     use super::*;
-    use crate::lab::ROOMS;
+    use crate::lab::{doorways, ROOMS};
 
     fn test_app() -> App {
         let mut app = App::new();

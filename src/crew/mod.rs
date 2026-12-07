@@ -173,9 +173,6 @@ pub struct Departments {
 }
 
 impl Departments {
-    // Only the map backend has anywhere to put a department, so a plain build
-    // fills this from nothing and never calls it outside tests.
-    #[cfg_attr(not(feature = "trenchbroom"), allow(dead_code))]
     pub fn set(&mut self, department: String, at: Vec3) {
         self.homes.insert(department, at);
     }
@@ -275,7 +272,6 @@ struct Post {
 }
 
 impl CrewPosts {
-    #[cfg_attr(not(feature = "trenchbroom"), allow(dead_code))]
     pub fn set_work(&mut self, occupant: String, at: Vec3) {
         self.work.insert(occupant, at);
     }
@@ -290,12 +286,10 @@ impl CrewPosts {
         (crate::nav::flat_distance(post.at, at) < POST_PROXIMITY).then_some(post.facing)
     }
 
-    #[cfg_attr(not(feature = "trenchbroom"), allow(dead_code))]
     pub fn add_relax(&mut self, at: Vec3) {
         self.relax.push(at);
     }
 
-    #[cfg_attr(not(feature = "trenchbroom"), allow(dead_code))]
     pub fn add_loiter(&mut self, at: Vec3) {
         self.loiter.push(at);
     }
@@ -329,7 +323,6 @@ impl CrewPosts {
         Self::random_of(&self.loiter)
     }
 
-    #[cfg_attr(not(feature = "trenchbroom"), allow(dead_code))]
     pub fn add_visit(&mut self, at: Vec3, marker: Quat) {
         self.visit.push(Post {
             at,
@@ -337,7 +330,6 @@ impl CrewPosts {
         });
     }
 
-    #[cfg_attr(not(feature = "trenchbroom"), allow(dead_code))]
     pub fn add_duty(&mut self, at: Vec3, marker: Quat) {
         self.duty.push(Post {
             at,
@@ -452,10 +444,6 @@ impl CrewPosts {
 pub struct CrewDef {
     pub name: String,
     pub role: String,
-    /// Retained for compatibility with the authored roster; the current
-    /// department outfit system supplies presentation color instead.
-    #[allow(dead_code)]
-    pub color: [f32; 3],
 }
 
 #[derive(Component, Clone, Serialize, Deserialize)]
@@ -665,25 +653,6 @@ impl CrewRoute {
     pub fn queue_to(&mut self, target: Vec3, lane: DeliveryLane) {
         *self = Self::to(target);
         self.delivery_lane = lane;
-    }
-
-    /// A fresh route straight back out of the station.
-    ///
-    /// For a body that has no `CrewRoute` at all to send away — one that has
-    /// just finished an [`Errand`], which took its route off it. Built through
-    /// [`CrewRoute::leave`] rather than beside it so there is still exactly one
-    /// description of what leaving means.
-    ///
-    /// Currently unused: `saboteur` was its only caller, and that thread's
-    /// scripted errand has been replaced by a utility action whose actor stays
-    /// on the station afterwards. Kept because the shape it serves — an errand
-    /// finishing with no route to fall back on — is shared by every thread that
-    /// dispatches one, and `smuggler` and `security` both still do.
-    #[allow(dead_code)]
-    pub fn leaving() -> Self {
-        let mut route = Self::to(Vec3::ZERO);
-        route.leave();
-        route
     }
 
     /// A route that has already finished: standing exactly where they are.
@@ -3013,6 +2982,7 @@ impl Errand {
     }
 
     /// Where it is headed.
+    #[cfg(test)]
     pub fn goal(&self) -> ErrandGoal {
         self.goal
     }
@@ -4029,7 +3999,6 @@ mod tests {
                 &CrewDef {
                     name: "Dr. Vance".into(),
                     role: "Medical".into(),
-                    color: [0.2, 0.4, 0.8],
                 },
                 0.0,
             )

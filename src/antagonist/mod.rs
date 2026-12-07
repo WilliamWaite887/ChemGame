@@ -170,9 +170,8 @@ impl SecuritySuspicion {
 
     /// Sets it outright. Not used by the save — suspicion is deliberately
     /// never persisted, so a reloaded career cannot arm a raid the instant
-    /// the file opens. This exists for tests staging a starting state, hence
-    /// the same test-only annotation `lab::set_bridge_blocked` carries.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// the file opens. This exists for tests staging a starting state.
+    #[cfg(test)]
     pub fn restore(&mut self, level: i32) {
         self.0 = level.clamp(0, SUSPICION_MAX);
     }

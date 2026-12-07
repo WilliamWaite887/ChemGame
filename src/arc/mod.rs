@@ -999,7 +999,6 @@ pub enum ShowdownForm {
         /// Kept off `station.crew.ron` for the same reason every other
         /// synthetic visitor is: so the legitimate roster can never pick it.
         name: String,
-        color: [f32; 3],
     },
 }
 

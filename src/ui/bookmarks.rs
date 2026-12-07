@@ -935,21 +935,27 @@ mod tests {
     fn a_dissolved_ghost_stops_swallowing_clicks() {
         // It really does finish its flight invisible, and well before the end.
         assert_eq!(ghost_alpha(ease_out_cubic(1.0)), 0.0);
-        assert!(
-            HANDOFF_END < 1.0,
-            "the ghost must dissolve before it lands, or there is nothing to fix"
-        );
+        const {
+            assert!(
+                HANDOFF_END < 1.0,
+                "the ghost must dissolve before it lands, or there is nothing to fix"
+            )
+        };
 
         // And where it lands genuinely overlaps the panel it flew out of, so
         // the clicks it was eating were aimed at real controls.
-        assert!(
-            TRAVEL_PERCENT > 0.0 && TRAVEL_PERCENT < 100.0,
-            "the ghost comes to rest over the middle of the open page"
-        );
-        assert!(
-            GROWTH_WIDTH > 0.0 && GROWTH_HEIGHT > 0.0,
-            "and it is much larger there than the ribbon on the edge"
-        );
+        const {
+            assert!(
+                TRAVEL_PERCENT > 0.0 && TRAVEL_PERCENT < 100.0,
+                "the ghost comes to rest over the middle of the open page"
+            )
+        };
+        const {
+            assert!(
+                GROWTH_WIDTH > 0.0 && GROWTH_HEIGHT > 0.0,
+                "and it is much larger there than the ribbon on the edge"
+            )
+        };
 
         // Input stops at the instant the ribbon leaves the edge, not only once
         // its fade and inherited-visibility propagation have caught up.

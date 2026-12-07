@@ -16,7 +16,7 @@ use chem_sim::body::{Health, TICK_SECONDS};
 use chem_sim::{metabolise, DamageKind, Route, Units};
 use serde::{Deserialize, Serialize};
 
-use crate::audio::{EmitWorldSfx, Sfx};
+use crate::audio::{emit_world_sfx, EmitWorldSfx, Sfx};
 use crate::chem_data::ChemDb;
 use crate::chem_world::{
     assess_exposure, order_authorizes_dose, spawn_puddle, ChemicalExposure, ExposureSource,
@@ -61,12 +61,6 @@ const PROJECTOR_FOOTPRINT: f32 = 0.75;
 /// relying on `Time<Fixed>`'s own catch-up keeps the limit somewhere it can be
 /// reasoned about and tested.
 const MAX_CATCHUP_TICKS: u32 = 3;
-
-fn emit_world_sfx(sounds: &mut Option<ResMut<Messages<EmitWorldSfx>>>, sound: Sfx, position: Vec3) {
-    if let Some(sounds) = sounds {
-        sounds.write(EmitWorldSfx::new(sound, position));
-    }
-}
 
 /// Fade completely to black before starting the five-second recovery wait.
 const MEDBAY_FADE_SECONDS: f32 = 0.65;
@@ -467,14 +461,7 @@ pub(crate) fn handle_apply_held(
         };
         if !impact
             && endpoint.is_some_and(|endpoint| {
-                solids.iter().any(|(transform, solid)| {
-                    crate::interaction::authority_segment_blocked(
-                        actor_position,
-                        endpoint,
-                        transform.translation,
-                        solid.half_extents,
-                    )
-                })
+                !crate::interaction::clear_line(actor_position, endpoint, &solids)
             })
         {
             continue;

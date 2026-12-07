@@ -701,14 +701,11 @@ impl ConversationAccess<'_, '_> {
                 at.translation,
                 target.translation,
                 crate::interaction::REACH,
-            ) || self.solids.iter().any(|(t, s)| {
-                crate::interaction::authority_segment_blocked(
-                    at.translation + Vec3::Y * 0.65,
-                    target.translation + Vec3::Y * 0.65,
-                    t.translation,
-                    s.half_extents,
-                )
-            }))
+            ) || !crate::interaction::clear_line(
+                at.translation + Vec3::Y * 0.65,
+                target.translation + Vec3::Y * 0.65,
+                &self.solids,
+            ))
         {
             return None;
         }

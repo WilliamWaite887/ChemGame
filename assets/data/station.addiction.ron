@@ -35,13 +35,6 @@
     // be a punishment for nothing.
     research_per_sale: 6,
 
-    // A third of a suspicion point per second of overlap. `station.security.ron`
-    // raids at a threshold in the tens, so leaving an addict swaying in front
-    // of an officer for a full visit is roughly one successful illicit
-    // delivery's worth of exposure — real, but recoverable, and entirely
-    // avoidable by anyone watching the room.
-    suspicion_per_second: 0.34,
-
     // Five minutes dry. Long enough that an ordinary gap between visits never
     // trips it, short enough that deciding to stop dealing has a consequence
     // inside the same session you decided it in.

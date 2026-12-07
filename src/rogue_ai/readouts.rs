@@ -336,7 +336,7 @@ impl DepartmentData<'_, '_> {
     }
 }
 
-fn capitalize(text: &str) -> String {
+pub(super) fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     chars
         .next()

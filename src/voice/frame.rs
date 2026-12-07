@@ -44,10 +44,6 @@ pub struct FrameAccumulator {
 }
 
 impl FrameAccumulator {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Feeds interleaved samples in, and calls `emit` once per completed frame.
     ///
     /// `channels` is what the device actually granted, not what was asked for.
@@ -83,8 +79,8 @@ impl FrameAccumulator {
         }
     }
 
-    /// Samples held back waiting for a frame to fill. Only for tests and
-    /// diagnostics.
+    /// Samples held back waiting for a frame to fill.
+    #[cfg(test)]
     pub fn pending(&self) -> usize {
         self.pending.len()
     }
@@ -121,7 +117,7 @@ mod tests {
 
     #[test]
     fn a_mono_stream_is_split_into_whole_frames_and_the_remainder_is_kept() {
-        let mut accumulator = FrameAccumulator::new();
+        let mut accumulator = FrameAccumulator::default();
         let mut frames = 0;
         // One and a half frames: one comes out, half stays behind.
         let input = vec![0.5_f32; FRAME_SAMPLES + FRAME_SAMPLES / 2];
@@ -138,7 +134,7 @@ mod tests {
         // The case that matters: a device's block size never divides 960
         // evenly, so a frame is routinely assembled from two callbacks. If the
         // remainder were dropped instead of kept, every boundary would click.
-        let mut accumulator = FrameAccumulator::new();
+        let mut accumulator = FrameAccumulator::default();
         let mut frames = 0;
         accumulator.push(&vec![0.25_f32; 100], 1, |_| frames += 1);
         assert_eq!(frames, 0, "100 samples is not yet a frame");
@@ -154,7 +150,7 @@ mod tests {
     fn stereo_is_averaged_down_to_mono() {
         // The dev machine's default input grants 48 kHz stereo despite being
         // asked for mono, so this path is the normal one, not an edge case.
-        let mut accumulator = FrameAccumulator::new();
+        let mut accumulator = FrameAccumulator::default();
         let mut captured = Vec::new();
         // Left silent, right at 1.0 — a real headset wiring, and the case a
         // "just take channel 0" downmix would turn into silence.
@@ -171,7 +167,7 @@ mod tests {
 
     #[test]
     fn clearing_drops_the_half_collected_tail() {
-        let mut accumulator = FrameAccumulator::new();
+        let mut accumulator = FrameAccumulator::default();
         accumulator.push(&vec![0.1_f32; 200], 1, |_| unreachable!());
         assert_eq!(accumulator.pending(), 200);
         accumulator.clear();

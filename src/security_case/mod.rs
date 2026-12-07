@@ -487,14 +487,7 @@ fn advance(
     let hand = position.translation + Vec3::Y * 0.65;
     if position.translation.xz().distance(at.translation.xz()) > 1.85
         || (hand.y - at.translation.y).abs() > 1.1
-        || world.solids.iter().any(|(solid_at, solid)| {
-            crate::interaction::authority_segment_blocked(
-                hand,
-                at.translation,
-                solid_at.translation,
-                solid.half_extents,
-            )
-        })
+        || !crate::interaction::clear_line(hand, at.translation, &world.solids)
     {
         return;
     }
@@ -1106,12 +1099,11 @@ fn open(
                 .iter()
                 .any(|(r, s)| s.owner == player && r.case == Some(t.id) && r.sample == t.sample)
         });
-        if warden
-            && trace.is_some()
-            && (has_trace_paper
-                || case.is_none_or(|c| !matches!(c.stage, Stage::Custody | Stage::Released)))
-        {
-            let trace = trace.unwrap();
+        if let Some(trace) = trace.filter(|_| {
+            warden
+                && (has_trace_paper
+                    || case.is_none_or(|c| !matches!(c.stage, Stage::Custody | Stage::Released)))
+        }) {
             record_heard(&mut commands, &mut heard, player, trace.id, target);
             let mut response = trace.menu(target);
             evidence::review_links(&mut response, &state);

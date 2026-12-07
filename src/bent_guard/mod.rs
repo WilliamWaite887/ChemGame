@@ -102,7 +102,6 @@ pub struct BentGuardScript {
     /// must not be in that average.
     pub name: String,
     pub role: String,
-    pub color: [f32; 3],
     pub gap_multiplier: (f32, f32),
     pub visits: Vec<BentGuardVisitDef>,
     /// Aired a beat after a sale, when a ward was actually banked.
@@ -210,7 +209,6 @@ fn generate_bent_guard_visit(
     let identity = crate::crew::CrewDef {
         name: name.clone(),
         role: script.role.clone(),
-        color: script.color,
     };
     let patience = rng.random_range(rules.patience_seconds.0..=rules.patience_seconds.1);
     let Some(crew) = recall_or_spawn_crew_member(&mut commands, &mut residents, &identity, 0.0)

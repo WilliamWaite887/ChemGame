@@ -1135,7 +1135,7 @@ fn tick_botany_beds(
         if let Some(score) = state.stock_score(supplies.as_deref()) {
             state.record_stock(score);
         }
-        for event in state.step(STEP_SECONDS, &mut || rng.random(), &reachable) {
+        for event in state.step(STEP_SECONDS, &mut || rng.random(), reachable) {
             let Some(radio) = radio.as_deref_mut() else {
                 continue;
             };

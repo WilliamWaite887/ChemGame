@@ -724,6 +724,7 @@ impl BlobRun {
         script.root_of(index) == self.core
     }
 
+    #[cfg(test)]
     pub fn tick(&mut self, script: &BlobScript, dt: f32) {
         self.tick_with_gates(script, dt, &vec![true; script.sites.len()]);
     }
@@ -1691,7 +1692,7 @@ fn drive_front(
     let Some(run) = progress.run.as_mut() else {
         return;
     };
-    let dt = time.delta_secs().min(0.25).max(0.0);
+    let dt = time.delta_secs().clamp(0.0, 0.25);
     // Budding through a department door is the Blob's urgent phase. While
     // another arc holds the station's attention, department doors stay shut
     // to it and the front grows along the hallways instead.
@@ -1754,14 +1755,7 @@ fn drive_front(
     let origin = origin.translation;
     let can_reach = |at: Vec3| {
         at.distance(origin) <= CORE_ATTACK_METRES
-            && !solids.iter().any(|(transform, solid)| {
-                crate::interaction::authority_segment_blocked(
-                    origin,
-                    at,
-                    transform.translation,
-                    solid.half_extents,
-                )
-            })
+            && crate::interaction::clear_line(origin, at, &solids)
     };
     if !chemists
         .iter_mut()

@@ -16,7 +16,7 @@ use bevy_replicon::prelude::*;
 use chem_sim::{Category, ReagentEffect, Route, Solution, StatusKind, Units, WorldEffect};
 use serde::{Deserialize, Serialize};
 
-use crate::audio::{EmitWorldSfx, Sfx};
+use crate::audio::{emit_world_sfx, EmitWorldSfx, Sfx};
 use crate::body::{Bloodstream, Body, MetabolismClock};
 use crate::chem_data::ChemDb;
 use crate::crew::{CrewMember, CrewRoute};
@@ -37,12 +37,6 @@ const MIN_RADIUS: f32 = 0.28;
 const MAX_RADIUS: f32 = 1.35;
 const MERGE_PADDING: f32 = 0.10;
 const PROP_DISSOLVE_STRENGTH: f32 = 3.0;
-
-fn emit_world_sfx(sounds: &mut Option<ResMut<Messages<EmitWorldSfx>>>, sound: Sfx, position: Vec3) {
-    if let Some(sounds) = sounds {
-        sounds.write(EmitWorldSfx::new(sound, position));
-    }
-}
 
 pub struct ChemWorldPlugin;
 
@@ -2692,8 +2686,8 @@ mod tests {
 
     #[test]
     fn a_wet_floor_only_catches_a_runner() {
-        assert_eq!(cross_spill("water", 3.0).0, false);
-        assert_eq!(cross_spill("water", 6.5).0, true);
+        assert!(!cross_spill("water", 3.0).0);
+        assert!(cross_spill("water", 6.5).0);
     }
 
     #[test]

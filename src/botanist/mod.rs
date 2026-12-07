@@ -63,8 +63,7 @@ pub struct BotanistScript {
     /// can never double-book them.
     pub name: String,
     pub role: String,
-    /// Uniform tint and visit cadence, read by the spawner.
-    pub color: [f32; 3],
+    /// Visit cadence, read by the spawner.
     pub gap_multiplier: (f32, f32),
     pub visits: Vec<BotanistVisitDef>,
     /// Standing cost to Botany each time an ask goes unanswered.
@@ -173,8 +172,8 @@ fn arm_spawner(mut commands: Commands) {
 
 /// Puts Aleksy's next authored ask in front of the player.
 ///
-/// Until now this thread had no spawner at all — its `color` and
-/// `gap_multiplier` were parsed and then ignored, and the only way its final ask
+/// Until now this thread had no spawner at all — its `gap_multiplier` was
+/// parsed and then ignored, and the only way its final ask
 /// reached anyone was the standing conversation `track_custody_identity` opens
 /// whenever he happens to be on the floor. That made the escalation invisible:
 /// the three ordinary horticulture requests that are supposed to establish him
@@ -282,7 +281,6 @@ fn generate_botanist_visit(
             context,
             name: &script.name,
             role: &script.role,
-            color: script.color,
             reagent,
             amount_units: visit.amount,
             plea: plea.unwrap_or_else(|| visit.plea.clone()),

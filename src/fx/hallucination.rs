@@ -21,7 +21,6 @@ use crate::body::Bloodstream;
 use crate::character_animation::CharacterAnimation;
 use crate::containers::{Container, HeldBy, InSlot, Stored};
 use crate::crew::{CrewAssets, CrewMember};
-use crate::interaction::authority_segment_blocked;
 use crate::lab::Solid;
 use crate::player::{LocalPlayer, PlayerCamera};
 use crate::speech::{speech_seconds, Speech, SpeechTone};
@@ -288,9 +287,7 @@ fn summon_phantom(
         .map(|_| phantom_spot(camera, body.translation.y, &mut rng))
         .find(|spot| {
             let chest = *spot + Vec3::Y * 0.5;
-            !solids.iter().any(|(transform, solid)| {
-                authority_segment_blocked(eye, chest, transform.translation, solid.half_extents)
-            })
+            crate::interaction::clear_line(eye, chest, &solids)
         })
     else {
         return;
@@ -487,9 +484,7 @@ fn talking_things(
         let to = spot - eye;
         to.length() < range
             && forward.dot(to.normalize_or_zero()) > 0.6
-            && !solids.iter().any(|(transform, solid)| {
-                authority_segment_blocked(eye, spot, transform.translation, solid.half_extents)
-            })
+            && crate::interaction::clear_line(eye, spot, &solids)
     };
     let nearest = |found: Vec<(Entity, Vec3)>| {
         found.into_iter().min_by(|a, b| {

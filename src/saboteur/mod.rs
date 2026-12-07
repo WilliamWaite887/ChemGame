@@ -106,7 +106,6 @@ pub struct SaboteurScript {
     /// identity is: so an ordinary order can never double-book them.
     pub name: String,
     pub role: String,
-    pub color: [f32; 3],
     pub gap_multiplier: (f32, f32),
     pub visits: Vec<SaboteurVisitDef>,
     /// What gets splashed into an unattended container when they are ignored.
@@ -225,7 +224,6 @@ fn generate_saboteur_visit(
             context,
             name: &script.name,
             role: &script.role,
-            color: script.color,
             reagent,
             amount_units: visit.amount,
             plea: visit.plea.clone(),

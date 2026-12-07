@@ -107,7 +107,6 @@ fn parse() -> Vec<Entity> {
         .entities
 }
 
-#[cfg(feature = "trenchbroom")]
 #[test]
 fn medbay_respawn_is_clear_and_walkable_in_quarantine() {
     let spawn = crate::lab::MEDBAY_DROP;
@@ -483,16 +482,12 @@ pub(crate) fn authored_walkable_areas() -> WalkableAreas {
 /// The exact collider set `LabWorldspawn::spawn_brush_colliders` builds at
 /// runtime, as (center, half_extents) pairs.
 ///
-/// Mirrors that function's own `is_scenery`/`blocks_a_body` filtering exactly
-/// rather than importing it, since it lives behind `feature = "trenchbroom"`
-/// and this needs to run unconditionally like the rest of this module. Exposed
+/// Uses that function's own `is_scenery`/`blocks_a_body` filtering. Exposed
 /// so movement regressions can exercise real collision against the real map
 /// instead of an empty solids query, which would silently stop testing
 /// collision at all.
 pub(crate) fn authored_solid_colliders() -> Vec<(Vec3, Vec3)> {
-    fn is_scenery(texture: &str) -> bool {
-        texture.starts_with("floor_") || matches!(texture, "ceiling" | "stripe")
-    }
+    use super::tb::{blocks_a_body, is_scenery};
 
     let mut colliders = Vec::new();
     for entity in parse()
@@ -508,7 +503,7 @@ pub(crate) fn authored_solid_colliders() -> Vec<(Vec3, Vec3)> {
             }
             let bounds = footprint(brush);
             let (min_y, max_y) = vertical_span(brush);
-            if max_y <= min_y {
+            if !blocks_a_body(min_y, max_y) {
                 continue;
             }
             let min = Vec3::new(bounds.min_x, min_y, bounds.min_z);
@@ -631,9 +626,9 @@ fn collision_and_walkable_brushes_stay_axis_aligned() {
 
 #[test]
 fn the_maps_walkable_rooms_match_the_floor_plan() {
-    // The map and `ROOMS` both describe the lab's floor while the const tables
-    // are still what a plain build uses, and nothing but this notices when they
-    // disagree. It also checks the hand-computed TrenchBroom coordinates of the
+    // The map and `ROOMS` both describe the lab's floor — `ROOMS` still names
+    // Chemistry's rooms at runtime and is the tests' compact lab — and nothing
+    // but this notices when they disagree. It also checks the hand-computed TrenchBroom coordinates of the
     // seeded volumes: an axis flipped or a scale wrong here would put every room
     // somewhere plausible-looking and completely wrong.
     let plan = WalkableAreas::from_floor_plan();
@@ -5597,7 +5592,6 @@ fn decoration_markers_have_known_assets_and_fit_their_rooms() {
         },
         // The three Medical/Quarantine airlocks and the crew standing spot,
         // each a doorway's width of floor that has to stay clear.
-        #[cfg(feature = "trenchbroom")]
         Bounds {
             min_x: crate::lab::MEDBAY_DROP.x - 0.5,
             max_x: crate::lab::MEDBAY_DROP.x + 0.5,
@@ -5800,9 +5794,8 @@ fn station_asset_session_places_all_36_distinct_deliverables() {
 
 #[test]
 fn every_decoration_kind_has_an_exported_glb() {
-    // Written out again rather than read from `tb::DECORATION_KINDS`: that
-    // table only exists behind the `trenchbroom` feature, and a test that
-    // shares its list with the code under test proves nothing about it.
+    // Written out again rather than read from `tb::DECORATION_KINDS`: a test
+    // that shares its list with the code under test proves nothing about it.
     for (kind, path) in [
         (
             "chem.supply_shelf",
@@ -8218,11 +8211,9 @@ fn the_map_still_places_every_machine() {
         ),
     ];
 
-    // The compact fallback lab has no Medical wing, so no Shared Storage:
+    // The legacy spot table has no Medical wing, so no Shared Storage:
     // Medical's hatch and locker, and the six boxes on its south wall, are the
     // map's alone.
-    // ponytail: no-map builds take Medical donations only; give the fallback
-    // the other six boxes if a headless build ever needs them.
     let map_only = |id: &str| {
         matches!(id, "delivery.medical" | "locker.shared")
             || (id.ends_with(".supply_intake") && id != "medical.supply_intake")
@@ -8242,7 +8233,7 @@ fn the_map_still_places_every_machine() {
             .unwrap_or_else(|| panic!("fallback has no machine spot `{id}`"));
         assert_eq!(placement.kind, *kind, "fallback `{id}` changed kind");
         if *id == "medical.supply_intake" {
-            // The compact fallback has no Medical wing; its intake is in Prep.
+            // The legacy table has no Medical wing; its intake is in Prep.
             assert!(
                 placement
                     .transform

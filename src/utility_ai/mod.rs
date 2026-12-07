@@ -2457,7 +2457,7 @@ fn reconsider_active_actions(world: &mut World, mut next_at: Local<HashMap<Entit
                 && action.phase != ActionPhase::Resolving
                 && action.bucket != UtilityBucket::Emergency
         })
-        .map(|(entity, action, agent, _)| (entity, action.clone(), agent.clone()))
+        .map(|(entity, action, agent, _)| (entity, action.clone(), *agent))
         .collect();
     next_at.retain(|entity, _| world.get::<UtilityAgent>(*entity).is_some());
     for (entity, current, agent) in actors {
@@ -3824,6 +3824,29 @@ pub(crate) fn resolve_reference_actions(
             .remove::<CurrentAction>()
             .remove::<Errand>()
             .insert(CrewRoute::standing());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_rite_action(pew: &str, instance: u64, performed: f32) -> CurrentAction {
+    CurrentAction {
+        key: ActionKey {
+            action: UtilityActionId::AttendRite,
+            target_key: stable_text_key(pew),
+        },
+        bucket: UtilityBucket::Routine,
+        phase: ActionPhase::Performing,
+        target: None,
+        reservation: Some(ReservationKey(format!("utility.spot.{pew}"))),
+        reservation_capacity: 1,
+        elapsed: performed,
+        phase_elapsed: performed,
+        perform_for: 210.0,
+        minimum_commitment: 210.0,
+        timeout: 240.0,
+        interrupt_policy: InterruptPolicy::Emergency,
+        instance,
+        result: None,
     }
 }
 
@@ -7929,28 +7952,5 @@ mod tests {
             "a withdrawn offer was still acted on, so the buffer is behaving \
              like a persistent request queue"
         );
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn test_rite_action(pew: &str, instance: u64, performed: f32) -> CurrentAction {
-    CurrentAction {
-        key: ActionKey {
-            action: UtilityActionId::AttendRite,
-            target_key: stable_text_key(pew),
-        },
-        bucket: UtilityBucket::Routine,
-        phase: ActionPhase::Performing,
-        target: None,
-        reservation: Some(ReservationKey(format!("utility.spot.{pew}"))),
-        reservation_capacity: 1,
-        elapsed: performed,
-        phase_elapsed: performed,
-        perform_for: 210.0,
-        minimum_commitment: 210.0,
-        timeout: 240.0,
-        interrupt_policy: InterruptPolicy::Emergency,
-        instance,
-        result: None,
     }
 }

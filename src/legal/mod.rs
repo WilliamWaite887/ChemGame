@@ -27,7 +27,7 @@ use crate::AppState;
 /// A plain constant rather than a cargo feature: flipping it is a one-character
 /// diff reviewed like any other change, it cannot desync between `cargo test`
 /// and a release build the way a default-on feature can, and it needs no
-/// coordination with the existing `packed-assets`/`trenchbroom` feature matrix.
+/// coordination with the existing `packed-assets` feature.
 /// Set it to `false` when the game stops being pre-release; the screen and its
 /// tests stay in the tree for the next early-access build.
 pub const PRE_RELEASE: bool = true;

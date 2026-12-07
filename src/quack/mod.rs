@@ -67,7 +67,6 @@ pub struct QuackScript {
     /// double-book them.
     pub name: String,
     pub role: String,
-    pub color: [f32; 3],
     pub gap_multiplier: (f32, f32),
     pub visits: Vec<QuackVisitDef>,
     /// What they improvise with when nobody fills the order. A real reagent,
@@ -183,7 +182,6 @@ fn generate_quack_visit(
             context,
             name: &identity,
             role: &script.role,
-            color: script.color,
             reagent,
             amount_units: visit.amount,
             plea: visit.plea.clone(),

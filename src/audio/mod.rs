@@ -412,6 +412,18 @@ impl EmitWorldSfx {
     }
 }
 
+/// Writes `sound` at `position` if this app has the message registered at all
+/// (headless tests often do not).
+pub(crate) fn emit_world_sfx(
+    sounds: &mut Option<ResMut<Messages<EmitWorldSfx>>>,
+    sound: Sfx,
+    position: Vec3,
+) {
+    if let Some(sounds) = sounds {
+        sounds.write(EmitWorldSfx::new(sound, position));
+    }
+}
+
 /// The exact positional cue sent by the authority. `variant` is resolved
 /// before transmission so every listener hears the same member of a pool.
 #[derive(Message, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -867,16 +879,8 @@ fn play_world_sfx(
         last_started.insert(request.sound, now);
         let clip = assets.handle(request.sound, request.variant);
         let behind_a_wall = request.sound.through_walls()
-            && ear.is_some_and(|ear| {
-                walls.iter().any(|(wall, solid)| {
-                    crate::interaction::authority_segment_blocked(
-                        ear,
-                        request.position,
-                        wall.translation,
-                        solid.half_extents,
-                    )
-                })
-            });
+            && ear
+                .is_some_and(|ear| !crate::interaction::clear_line(ear, request.position, &walls));
         let muffled_clip = behind_a_wall
             .then(|| muffled_copy(&clip, sources.as_deref(), muffled.as_deref_mut(), &mut made))
             .flatten();

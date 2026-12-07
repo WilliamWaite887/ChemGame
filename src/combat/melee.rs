@@ -237,14 +237,7 @@ pub(crate) fn handle_melee(
             Err(_) => target_at.translation,
         };
         if !crate::interaction::authority_target_in_reach(from, to, swing.reach)
-            || solids.iter().any(|(transform, solid)| {
-                crate::interaction::authority_segment_blocked(
-                    from,
-                    to,
-                    transform.translation,
-                    solid.half_extents,
-                )
-            })
+            || !crate::interaction::clear_line(from, to, &solids)
         {
             continue;
         }

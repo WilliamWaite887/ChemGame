@@ -616,14 +616,7 @@ fn spray_contents(
         let angle = index as f32 / splats as f32 * std::f32::consts::TAU + 0.4;
         let throw = reach * if index % 2 == 0 { 0.25 } else { 0.5 };
         let mut target = origin + Vec3::new(angle.cos(), 0.0, angle.sin()) * throw;
-        if solids.iter().any(|(transform, solid)| {
-            crate::interaction::authority_segment_blocked(
-                origin,
-                target,
-                transform.translation,
-                solid.half_extents,
-            )
-        }) {
+        if !crate::interaction::clear_line(origin, target, solids) {
             target = origin + (target - origin).normalize_or_zero() * 0.3;
         }
         crate::chem_world::spawn_puddle(commands, portion, target, owner);

@@ -8,8 +8,7 @@ use bevy::prelude::*;
 
 use super::department::{control_for_resident, DepartmentRoster};
 use super::jobs::{
-    JobBoard, JobCapability, JobDomain, JobTicket, JobTicketId, JobTicketState, NpcJobProfile,
-    UtilitySpots,
+    JobBoard, JobCapability, JobDomain, JobTicket, JobTicketId, JobTicketState, UtilitySpots,
 };
 use super::{
     stable_text_key, ActionResult, ActionTarget, ControlOwner, DepartmentProblemCandidate,
@@ -266,12 +265,6 @@ fn reset_cargo_pilot(
     }
 }
 
-fn cargo_profile(name: &str) -> Option<NpcJobProfile> {
-    CARGO_ROSTER
-        .profile_for(name)
-        .map(|profile| profile.with_cross_training([JobDomain::Medical]))
-}
-
 fn activate_cargo_pilot(
     mut commands: Commands,
     social: Option<Res<crate::social::SocialState>>,
@@ -516,12 +509,6 @@ fn apply_cargo_workplace_risk(
 /// Stability affects both how often routine work goes wrong and how serious a
 /// resulting injury is. The separate caps keep a struggling station dramatic
 /// without letting one bad roll create an unrecoverable death spiral.
-fn cargo_burn_severity(stability: &crate::instability::StationStability) -> Normalized {
-    cargo_burn_severity_from_health(
-        (stability.value / crate::instability::STABILITY_MAX).clamp(0.0, 1.0),
-    )
-}
-
 fn cargo_burn_severity_from_snapshot(snapshot: ProblemStabilitySnapshot) -> Normalized {
     cargo_burn_severity_from_health(snapshot.health())
 }
@@ -530,12 +517,6 @@ fn cargo_burn_severity_from_health(health: f32) -> Normalized {
     let deterioration = 1.0 - health;
     Normalized::new(0.35 + deterioration * 0.30)
         .expect("the clamped Cargo burn severity is normalized")
-}
-
-fn cargo_burn_damage(stability: &crate::instability::StationStability) -> chem_sim::Units {
-    cargo_burn_damage_from_health(
-        (stability.value / crate::instability::STABILITY_MAX).clamp(0.0, 1.0),
-    )
 }
 
 fn cargo_burn_damage_from_snapshot(snapshot: ProblemStabilitySnapshot) -> chem_sim::Units {
@@ -554,6 +535,7 @@ mod tests {
     use super::*;
     use crate::body::{Bloodstream, Body};
     use crate::crew::{CrewPosts, CrewRoute, ErrandResolved};
+    use crate::utility_ai::NpcJobProfile;
     use crate::utility_ai::{
         begin_reference_actions, consume_utility_arrivals, perform_reference_actions,
         resolve_reference_actions, select_reference_actions, tick_current_actions, LocomotionOwner,
@@ -797,18 +779,18 @@ mod tests {
 
     #[test]
     fn low_stability_makes_cargo_burns_more_severe_but_keeps_them_bounded() {
-        let stable = crate::instability::StationStability::default();
-        let critical = crate::instability::StationStability {
-            value: 0.0,
-            band: crate::instability::StabilityBand::Critical,
-            ..default()
-        };
+        let (stable, critical) = (1.0, 0.0);
 
-        assert_eq!(cargo_burn_severity(&stable).get(), 0.35);
-        assert_eq!(cargo_burn_damage(&stable), chem_sim::Units::whole(18));
-        assert_eq!(cargo_burn_severity(&critical).get(), 0.65);
-        assert_eq!(cargo_burn_damage(&critical), chem_sim::Units::whole(30));
-        assert!(cargo_burn_severity(&critical).get() <= 1.0);
+        assert_eq!(cargo_burn_severity_from_health(stable).get(), 0.35);
+        assert_eq!(
+            cargo_burn_damage_from_health(stable),
+            chem_sim::Units::whole(18)
+        );
+        assert_eq!(cargo_burn_severity_from_health(critical).get(), 0.65);
+        assert_eq!(
+            cargo_burn_damage_from_health(critical),
+            chem_sim::Units::whole(30)
+        );
     }
 
     #[test]
@@ -867,7 +849,10 @@ mod tests {
         }
         let mut worker_entities = Vec::new();
         for (index, name) in CARGO_CORE.into_iter().chain(CARGO_SUPPORT).enumerate() {
-            let profile = cargo_profile(name).unwrap();
+            let profile = CARGO_ROSTER
+                .profile_for(name)
+                .unwrap()
+                .with_cross_training([JobDomain::Medical]);
             let worker = app
                 .world_mut()
                 .spawn((

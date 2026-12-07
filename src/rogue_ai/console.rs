@@ -13,6 +13,7 @@ use bevy_replicon::prelude::*;
 use rand::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::readouts::capitalize;
 use super::*;
 use crate::audio::{EmitWorldSfx, Sfx};
 use crate::body::{Bloodstream, Body};
@@ -552,14 +553,6 @@ fn trace(script: &AiScript, progress: &AiProgress) -> String {
         out.push(lines.trace_none.clone());
     }
     out.join("\n")
-}
-
-fn capitalize(text: &str) -> String {
-    let mut chars = text.chars();
-    chars
-        .next()
-        .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
-        .unwrap_or_default()
 }
 
 pub(super) fn bargain_line(bargain: &Bargain, db: Option<&ChemDb>, line: &str) -> String {

@@ -157,7 +157,6 @@
             // Someone comes to close the loose end personally.
             showdown: Assailant(
                 name: "A Quiet Man",
-                color: (0.22, 0.24, 0.30),
             ),
             showdown_line: "Someone just came through the lab door and they are not on the roster.",
             suspected_line: "Cargo's manifest doesn't add up again. Second crate this month that arrived lighter than it left.",
@@ -217,7 +216,6 @@
             display: "Something Wearing The Crew",
             showdown: Assailant(
                 name: "Nurse Okonkwo?",
-                color: (0.52, 0.74, 0.62),
             ),
             showdown_line: "Okonkwo just walked into the lab. Medbay says Okonkwo has been with them for an hour.",
             suspected_line: "Anyone seen Okonkwo? Because I just did, and she's also on the other end of this line.",

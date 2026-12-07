@@ -426,7 +426,6 @@ mod tests {
                     &crate::crew::CrewDef {
                         name: "Dr. Vance".into(),
                         role: "Medical".into(),
-                        color: [0.0, 0.0, 0.0],
                     },
                     0.0,
                 );

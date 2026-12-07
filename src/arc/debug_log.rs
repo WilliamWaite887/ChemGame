@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Write;
 use std::time::Instant;
 
 use bevy::prelude::*;
@@ -47,23 +46,6 @@ pub fn header(what: &str, slot: Option<&crate::saves::SaveSlot>) -> String {
         slot.map_or("unknown", crate::saves::SaveSlot::name),
         log_session()
     )
-}
-
-/// Opens `name` beside `saves/`, emptied, for a fresh process's log.
-pub(super) fn open_truncated(name: &str) -> Option<File> {
-    let dir = crate::saves::data_root();
-    let path = dir.join(name);
-    let opened = std::fs::create_dir_all(&dir).and_then(|()| File::create(&path));
-    match opened {
-        Ok(file) => {
-            info!("playtest log: {}", path.display());
-            Some(file)
-        }
-        Err(error) => {
-            warn!("could not open {}: {error}", path.display());
-            None
-        }
-    }
 }
 
 fn filename(antag: AntagId) -> Option<&'static str> {
@@ -108,33 +90,16 @@ impl OneLog {
         let Some(name) = filename(antag) else {
             return log;
         };
-        let dir = crate::saves::data_root();
-        if let Err(error) = std::fs::create_dir_all(&dir) {
-            warn!(
-                "could not create antagonist log directory {}: {error}",
-                dir.display()
-            );
-            return log;
-        }
-        let path = dir.join(name);
-        match File::create(&path) {
-            Ok(file) => {
-                log.file = Some(file);
-                log.write(&header(&format!("{antag:?}"), slot));
-                log.write("EVENT = state changed. SNAP = periodic state. t is game seconds; +time is process wall time. Module/Legacy identifies which implementation ran.");
-                info!("antagonist playtest log: {}", path.display());
-            }
-            Err(error) => warn!("could not open {}: {error}", path.display()),
-        }
+        log.file = crate::game_log::open_truncated(name);
+        log.write(&header(&format!("{antag:?}"), slot));
+        log.write("EVENT = state changed. SNAP = periodic state. t is game seconds; +time is process wall time. Module/Legacy identifies which implementation ran.");
         log
     }
 
     fn write(&mut self, line: &str) {
-        let Some(file) = &mut self.file else { return };
-        let stamp = self
-            .started
-            .map_or(0.0, |start| start.elapsed().as_secs_f64());
-        let _ = writeln!(file, "+{stamp:>8.3}s {line}");
+        if let Some(file) = &mut self.file {
+            crate::game_log::write_stamped(file, self.started, line);
+        }
     }
 }
 

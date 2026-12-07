@@ -23,7 +23,6 @@ pub use stock_pacing::DirectorPhase;
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Write;
 use std::time::Instant;
 
 use bevy::prelude::*;
@@ -524,11 +523,9 @@ struct RosterLog {
 
 impl RosterLog {
     fn write(&mut self, line: &str) {
-        let Some(file) = &mut self.file else { return };
-        let stamp = self
-            .started
-            .map_or(0.0, |start| start.elapsed().as_secs_f64());
-        let _ = writeln!(file, "+{stamp:>8.3}s {line}");
+        if let Some(file) = &mut self.file {
+            crate::game_log::write_stamped(file, self.started, line);
+        }
     }
 }
 
@@ -644,7 +641,7 @@ fn update_director(
 
     if log.started.is_none() {
         log.started = Some(Instant::now());
-        log.file = super::debug_log::open_truncated("rosterlog.txt");
+        log.file = crate::game_log::open_truncated("rosterlog.txt");
         let header = super::debug_log::header("Roster director", slot.as_deref());
         log.write(&header);
         log.write("VERDICT = the director's answer now (decision=Retire/Admit acts). EVENT = arrival/resolution/band change/action. SNAP = periodic clocks. t is game seconds.");

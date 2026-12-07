@@ -31,7 +31,6 @@ mod door;
 mod ending;
 mod estrangement;
 /// Cargo's conveyor line. Map-driven, so it has nothing to build without one.
-#[cfg(feature = "trenchbroom")]
 mod freight;
 mod fx;
 mod game_log;
@@ -362,16 +361,13 @@ fn main() {
         ),
     ));
 
-    // Also kept out of the tuple above, because a tuple element cannot carry a
-    // `#[cfg]`. Everything it draws is assembled from `conveyor_spot` markers,
-    // so a `--no-default-features` build has nothing for it to do and does not
-    // compile it in at all.
-    #[cfg(feature = "trenchbroom")]
+    // Kept out of the tuple above, which is near the 16-plugin limit.
+    // Everything it draws is assembled from the map's `conveyor_spot` markers.
     app.add_plugins(freight::FreightPlugin);
 
-    // Kept out of the tuple above for the same "near the 16-plugin limit"
-    // reason as `freight` — a dev-only screenshot tool, unrelated to any of
-    // the groupings above, so it has no natural home in one of them anyway.
+    // Kept out of the tuple above for the same reason as `freight` — a
+    // dev-only screenshot tool, unrelated to any of the groupings above, so it
+    // has no natural home in one of them anyway.
     app.add_plugins(capture::CapturePlugin);
     app.add_plugins((
         stagecraft::StagecraftPlugin,

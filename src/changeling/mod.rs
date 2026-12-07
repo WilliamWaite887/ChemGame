@@ -621,16 +621,6 @@ fn at_site(from: Vec3, site: Vec3) -> bool {
         && (from.y - site.y).abs() < SAME_DECK_BAND
 }
 
-fn clear_line(from: Vec3, to: Vec3, solids: &Query<(&Transform, &Solid)>) -> bool {
-    !solids.iter().any(|(transform, solid)| {
-        crate::interaction::authority_segment_blocked(
-            from,
-            to,
-            transform.translation,
-            solid.half_extents,
-        )
-    })
-}
 
 fn able(body: &Body, blood: Option<&Bloodstream>) -> bool {
     !body.0.collapsed
@@ -715,7 +705,7 @@ fn handle_interactions(
         let (from, at) = (from.translation, at.translation);
         if body.0.collapsed
             || !crate::interaction::authority_target_in_reach(from, at, crate::interaction::REACH)
-            || !clear_line(from, at, &solids)
+            || !crate::interaction::clear_line(from, at, &solids)
         {
             continue;
         }
@@ -840,7 +830,7 @@ fn apply_chemistry(
         let (from, to) = (actor.translation, at.translation);
         if !impact
             && (!crate::interaction::authority_target_in_reach(from, to, kind.reach())
-                || !clear_line(from, to, &solids))
+                || !crate::interaction::clear_line(from, to, &solids))
         {
             continue;
         }
@@ -989,7 +979,7 @@ fn take_victim(
     };
     let watched = chemists.iter().any(|chemist| {
         chemist.translation.distance(transform.translation) <= crate::arc::discovery::SIGHT_METRES
-            && clear_line(chemist.translation, transform.translation, &solids)
+            && crate::interaction::clear_line(chemist.translation, transform.translation, &solids)
     });
     if watched || !free(owner, committed, hurt) {
         return;
@@ -1036,7 +1026,7 @@ fn chemist_finds_victim(
         able(body, *blood)
             && chemist.translation.distance(at) <= crate::arc::discovery::SIGHT_METRES
             && (chemist.translation.y - at.y).abs() < SAME_DECK_BAND
-            && clear_line(chemist.translation, at, &solids)
+            && crate::interaction::clear_line(chemist.translation, at, &solids)
     });
     let Some((chemist, ..)) = finder else {
         return;
@@ -1275,7 +1265,11 @@ fn drive_operation(
                             };
                             let followup = if victim_site.is_some_and(|site| {
                                 at.translation.distance(site) <= 2.0
-                                    && clear_line(from.translation, site, &solids)
+                                    && crate::interaction::clear_line(
+                                        from.translation,
+                                        site,
+                                        &solids,
+                                    )
                                     && !smoke.hides(from.translation, site)
                             }) {
                                 WitnessFollowup::Sample
@@ -1588,7 +1582,7 @@ fn drive_operation(
         let seen = chemists.iter().any(|(chemist, _)| {
             chemist.translation.distance(at) <= script.witness_metres
                 && (chemist.translation.y - at.y).abs() < SAME_DECK_BAND
-                && clear_line(chemist.translation, at, &solids)
+                && crate::interaction::clear_line(chemist.translation, at, &solids)
                 && !smoke.hides(chemist.translation, at)
         });
         if seen {
@@ -1602,7 +1596,7 @@ fn drive_operation(
     let in_reach = |from: Vec3| {
         crate::interaction::authority_target_in_reach(from, at, script.strike.reach)
             && (from.y - at.y).abs() < SAME_DECK_BAND
-            && clear_line(from, at, &solids)
+            && crate::interaction::clear_line(from, at, &solids)
     };
     op.watch.engaged = chemists
         .iter()
@@ -1854,7 +1848,6 @@ fn spawn_impostor(commands: &mut Commands, script: &ChangelingScript, op: &Opera
     let def = CrewDef {
         name: script.impostor.name.clone(),
         role: script.impostor.role.clone(),
-        color: script.impostor.color,
     };
     let entity = crate::crew::spawn_crew_member(commands, &def, 0.0);
     let at = op.impostor_at.map(Vec3::from_array).unwrap_or(Vec3::new(

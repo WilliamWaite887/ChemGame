@@ -253,7 +253,6 @@ fn schedule_rogue_encounter(
     let officer_def = CrewDef {
         name: script.officer_name.clone(),
         role: "Security".to_string(),
-        color: [0.55, 0.18, 0.20],
     };
     let officer = spawn_crew_member(&mut commands, &officer_def, 0.0);
     commands.entity(officer).insert((

@@ -268,6 +268,16 @@ pub enum LaunchMode {
 }
 
 impl LaunchMode {
+    /// What this process is to the session, for naming its logs and playtest
+    /// output: "solo", "host" or "client" (over either transport).
+    pub fn role(&self) -> &'static str {
+        match self {
+            Self::Singleplayer => "solo",
+            Self::Host | Self::HostSteam => "host",
+            Self::Join(_) | Self::JoinSteam(_) => "client",
+        }
+    }
+
     /// Reads `--solo`, `--host`, `--join [addr]`, `--host-steam` or Steam's
     /// own `+connect_lobby <id>` from this process's command line.
     ///
@@ -396,13 +406,6 @@ pub fn parse_speed(args: impl IntoIterator<Item = String>) -> Option<f32> {
 pub fn apply_command_line(app: &mut App) {
     #[cfg(debug_assertions)]
     if crate::capture::asset_tour::output_directory().is_some() {
-        if !cfg!(feature = "trenchbroom") {
-            eprintln!(
-                "--asset-tour requires the trenchbroom feature and the authored station. \
-                 Run cargo run -- --solo --asset-tour <output-directory> with default features."
-            );
-            std::process::exit(2);
-        }
         app.insert_resource(LaunchMode::Singleplayer)
             .insert_resource(LaunchedFromArgs)
             .insert_resource(crate::session::SessionKind::Trailer);

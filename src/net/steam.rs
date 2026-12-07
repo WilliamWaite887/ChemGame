@@ -1174,7 +1174,6 @@ fn dial_host(
 /// Steam's own overlay/friends-list UI without this, since `create_lobby`
 /// alone is enough for Steam to know the lobby exists. This is here for the
 /// in-game "invite" button that's a natural follow-up.
-#[allow(dead_code)]
 pub fn invite_friend(client: &Client, lobby: LobbyId) {
     client.friends().activate_invite_dialog(lobby);
 }

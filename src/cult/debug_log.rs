@@ -13,9 +13,7 @@
 //!   answers "if nobody does anything, do they win, and when".
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs::File;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -47,27 +45,10 @@ pub(super) fn register(app: &mut App) {
         );
 }
 
-fn log_path() -> Option<PathBuf> {
-    let dir = crate::saves::data_root();
-    if let Err(error) = std::fs::create_dir_all(&dir) {
-        warn!("could not create {}: {error}", dir.display());
-        return None;
-    }
-    Some(dir.join("cultlog.txt"))
-}
-
 fn shared_file() -> Option<Arc<Mutex<File>>> {
     static FILE: OnceLock<Option<Arc<Mutex<File>>>> = OnceLock::new();
     FILE.get_or_init(|| {
-        let path = log_path()?;
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&path)
-            .inspect_err(|error| eprintln!("could not open {}: {error}", path.display()))
-            .ok()
-            .map(|file| Arc::new(Mutex::new(file)))
+        crate::game_log::open_truncated("cultlog.txt").map(|file| Arc::new(Mutex::new(file)))
     })
     .clone()
 }
@@ -85,12 +66,9 @@ struct CultLog {
 
 impl CultLog {
     fn write(&self, text: &str) {
-        let stamp = format!("+{:>8.3}s", self.started.elapsed().as_secs_f64());
-        let Ok(mut file) = self.file.lock() else {
-            return;
-        };
-        // Best-effort: losing a diagnostic log is not worth crashing over.
-        let _ = writeln!(file, "{stamp} {text}");
+        if let Ok(mut file) = self.file.lock() {
+            crate::game_log::write_stamped(&mut file, Some(self.started), text);
+        }
     }
 }
 
@@ -117,9 +95,6 @@ fn open_log(mut commands: Commands, time: Res<Time>, slot: Option<Res<crate::sav
          Corwin's visits.",
     );
     log.write("");
-    if let Some(path) = log_path() {
-        info!("cult progress log: {}", path.display());
-    }
     commands.insert_resource(log);
 }
 

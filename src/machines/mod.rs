@@ -13,7 +13,7 @@ use chem_sim::thermal::approach;
 use chem_sim::{Kelvin, ReactionActivation, ReagentId, Solution, Units};
 use serde::{Deserialize, Serialize};
 
-use crate::audio::{EmitWorldSfx, Sfx};
+use crate::audio::{emit_world_sfx, EmitWorldSfx, Sfx};
 use crate::body::ApplyHeldRequested;
 use crate::chem_data::ChemDb;
 #[cfg(test)]
@@ -39,12 +39,6 @@ pub(crate) mod tanks;
 pub use packaging::ContainerStock;
 
 pub struct MachinePlugin;
-
-fn emit_world_sfx(sounds: &mut Option<ResMut<Messages<EmitWorldSfx>>>, sound: Sfx, position: Vec3) {
-    if let Some(sounds) = sounds {
-        sounds.write(EmitWorldSfx::new(sound, position));
-    }
-}
 
 impl Plugin for MachinePlugin {
     fn build(&self, app: &mut App) {
@@ -2274,7 +2268,7 @@ fn finish_fills(
 }
 
 /// The glassware rack has no panel. Pressed with a beaker in hand, it takes
-/// the beaker, pours it away, and stands it on the next free spot for its
+/// the beaker, contents and all, and stands it on the next free spot for its
 /// size; a full rack refuses. Taking one back is an ordinary pickup.
 #[allow(clippy::too_many_arguments)]
 fn handle_rack(
@@ -2285,7 +2279,7 @@ fn handle_rack(
     (bodies, bloodstreams): (Query<&crate::body::Body>, Query<&crate::body::Bloodstream>),
     active: Query<&ActiveHand>,
     inventory: Query<(Entity, &InventorySlot)>,
-    mut containers: Query<&mut Container>,
+    containers: Query<&Container>,
     loose: Query<&Transform, (With<Container>, Without<InventorySlot>)>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
@@ -2310,7 +2304,7 @@ fn handle_rack(
         let Some(beaker) = active_hand_item(player, &active, &inventory) else {
             continue;
         };
-        let Ok(mut container) = containers.get_mut(beaker) else {
+        let Ok(container) = containers.get(beaker) else {
             continue;
         };
         let taken = |at: Vec3| {
@@ -2326,16 +2320,10 @@ fn handle_rack(
         else {
             continue;
         };
-        container.solution.clear();
+        // Label, batch and agitation describe the liquid, so they stay with it.
         commands
             .entity(beaker)
-            .remove::<(
-                HeldBy,
-                InventorySlot,
-                crate::labels::Label,
-                crate::knowledge::mastery::ManufacturingBatch,
-                crate::bench::BenchAgitation,
-            )>()
+            .remove::<(HeldBy, InventorySlot)>()
             .insert(Transform::from_translation(spot).with_rotation(rack.rotation));
         placed.push(spot);
         emit_world_sfx(&mut sounds, Sfx::GlassClunk, spot);
@@ -3676,7 +3664,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pressing_the_rack_with_a_beaker_stands_it_on_a_free_spot_emptied() {
+    fn pressing_the_rack_with_a_beaker_stands_it_on_a_free_spot_still_full() {
         let mut app = test_app();
         let (client, player) = chemist(&mut app);
         let rack_at = Transform::from_xyz(1.0, 0.95, -4.0);
@@ -3720,7 +3708,15 @@ pub(crate) mod tests {
         for (beaker, spot) in [(first, spots[0]), (second, spots[1])] {
             let world = app.world();
             assert!(world.get::<InventorySlot>(beaker).is_none());
-            assert!(world.get::<Container>(beaker).unwrap().solution.is_empty());
+            assert_eq!(
+                world
+                    .get::<Container>(beaker)
+                    .unwrap()
+                    .solution
+                    .total_volume(),
+                Units::whole(10),
+                "the rack keeps what was in the beaker"
+            );
             let at = world.get::<Transform>(beaker).unwrap().translation;
             assert!(at.distance(spot) < 0.001, "{at} should be on {spot}");
         }

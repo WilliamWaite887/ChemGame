@@ -2207,7 +2207,7 @@ mod tests {
     // -- movement against the real map's geometry ----------------------------
 
     /// An app whose walls and floor plan are the *authored* `lab.map`, not the
-    /// const-table fallback `move_app` uses — the only way to catch a chemist
+    /// const floor plan `move_app` uses — the only way to catch a chemist
     /// getting physically stuck on real collision geometry, since an empty
     /// solids query can never disagree with itself.
     fn map_app() -> App {

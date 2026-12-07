@@ -42,7 +42,6 @@ fn actor(app: &mut App, species: CrewSpecies) -> Entity {
                 hair_color: 1,
                 skin_tone: 2,
                 mutation_seed: 413,
-                ..default()
             },
             crate::body::Bloodstream::default(),
             Transform::from_xyz(3., 0.93, 7.),

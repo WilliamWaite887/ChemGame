@@ -30,9 +30,7 @@
 //! Nothing here is replicated, and nothing here reads client state. It is
 //! authority-only diagnostics, exactly like the decision log it drains.
 
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs::File;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -68,30 +66,10 @@ const RUNNERS_UP: usize = 3;
 /// stays honest without the file going quiet about a real problem.
 const REPEAT_FLUSH_SECONDS: f32 = 30.0;
 
-fn ailog_path() -> Option<PathBuf> {
-    let root = crate::saves::data_root();
-    // One level above `saves/`, matching `net::diagnostics`: throwaway
-    // diagnostic text must never go through the signed save path.
-    let dir = root;
-    if let Err(error) = std::fs::create_dir_all(&dir) {
-        warn!("could not create {}: {error}", dir.display());
-        return None;
-    }
-    Some(dir.join("ailog.txt"))
-}
-
 fn shared_file() -> Option<Arc<Mutex<File>>> {
     static FILE: OnceLock<Option<Arc<Mutex<File>>>> = OnceLock::new();
     FILE.get_or_init(|| {
-        let path = ailog_path()?;
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&path)
-            .inspect_err(|error| eprintln!("could not open {}: {error}", path.display()))
-            .ok()
-            .map(|file| Arc::new(Mutex::new(file)))
+        crate::game_log::open_truncated("ailog.txt").map(|file| Arc::new(Mutex::new(file)))
     })
     .clone()
 }
@@ -122,13 +100,9 @@ struct Repeat {
 
 impl AiLog {
     fn write(&self, text: &str) {
-        let stamp = format!("+{:>8.3}s", self.started.elapsed().as_secs_f64());
-        let Ok(mut file) = self.file.lock() else {
-            return;
-        };
-        // Best-effort: losing the diagnostic log is not worth crashing a
-        // session over.
-        let _ = writeln!(file, "{stamp} {text}");
+        if let Ok(mut file) = self.file.lock() {
+            crate::game_log::write_stamped(&mut file, Some(self.started), text);
+        }
     }
 
     /// Writes `text` for `agent`, collapsing an unbroken run of identical
@@ -189,9 +163,6 @@ fn open_log(mut commands: Commands, time: Res<Time>) {
     let Some(file) = shared_file() else {
         return;
     };
-    let Some(path) = ailog_path() else {
-        return;
-    };
     let log = AiLog {
         file,
         started: Instant::now(),
@@ -222,13 +193,17 @@ fn open_log(mut commands: Commands, time: Res<Time>) {
     );
     log.write("");
     log.write(
-        "Reading it: an odd-looking choice is usually character, not a defect.          A cook who breaks for lunch mid-shift, someone who wanders to the bar,          a botanist who would rather chat, are all the system working.",
+        "Reading it: an odd-looking choice is usually character, not a defect. \
+         A cook who breaks for lunch mid-shift, someone who wanders to the bar, \
+         a botanist who would rather chat, are all the system working.",
     );
     log.write(
-        "What is actually broken looks different, and looks the same every time:          a line that repeats forever, repeated failed EXEC results, an          incident whose age keeps climbing, or a STATION snapshot whose numbers          stop moving.",
+        "What is actually broken looks different, and looks the same every time: \
+         a line that repeats forever, repeated failed EXEC results, an \
+         incident whose age keeps climbing, or a STATION snapshot whose numbers \
+         stop moving.",
     );
     log.write("");
-    info!("utility-AI decision log: {}", path.display());
     commands.insert_resource(log);
 }
 

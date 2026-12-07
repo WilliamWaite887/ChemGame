@@ -89,17 +89,6 @@ fn can_act(body: Option<&Body>, blood: Option<&Bloodstream>) -> bool {
         })
 }
 
-fn clear_line(from: Vec3, to: Vec3, solids: &Solids) -> bool {
-    !solids.iter().any(|(transform, solid)| {
-        crate::interaction::authority_segment_blocked(
-            from,
-            to,
-            transform.translation,
-            solid.half_extents,
-        )
-    })
-}
-
 #[allow(clippy::type_complexity)]
 pub(crate) fn run_committed_strikes(
     mut commands: Commands,
@@ -146,7 +135,7 @@ pub(crate) fn run_committed_strikes(
                                 at.translation,
                                 strike.reach,
                             )
-                            && clear_line(from, at.translation, &solids)
+                            && crate::interaction::clear_line(from, at.translation, &solids)
                     })
                     .min_by(|a, b| {
                         from.distance_squared(a.1.translation)
@@ -236,7 +225,7 @@ pub(crate) fn run_committed_strikes(
                         let at = at.translation;
                         if !body.0.collapsed
                             && crate::interaction::authority_target_in_reach(from, at, strike.reach)
-                            && clear_line(from, at, &solids)
+                            && crate::interaction::clear_line(from, at, &solids)
                         {
                             body.0
                                 .apply(Damage::of(DamageKind::Brute, Units::whole(strike.brute)));

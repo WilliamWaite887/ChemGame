@@ -686,7 +686,7 @@ fn validate(
     Ok(())
 }
 
-fn frame(app: &mut App) {
+pub(super) fn frame(app: &mut App) {
     app.update();
     app.world()
         .resource::<RenderDevice>()

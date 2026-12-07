@@ -86,7 +86,7 @@ pub const JURY_RIG_SECONDS: f32 = 300.0;
 fn remedy_for(spot: &str, incident: IncidentId) -> crate::orders::Remedy {
     use crate::orders::Remedy;
     match spot {
-        GENERATOR_INSPECTION_SPOT if incident.0 % 2 == 0 => Remedy::Suppressant,
+        GENERATOR_INSPECTION_SPOT if incident.0.is_multiple_of(2) => Remedy::Suppressant,
         GENERATOR_INSPECTION_SPOT => Remedy::Heat,
         BREAKER_MAINTENANCE_SPOT => Remedy::Charge,
         COOLANT_MANIFOLD_SPOT => Remedy::Coolant,

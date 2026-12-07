@@ -448,10 +448,6 @@ impl Air {
         self.plumes.contains_key(&id)
     }
 
-    pub fn plume_ids(&self) -> impl Iterator<Item = PlumeId> + '_ {
-        self.plumes.keys().copied()
-    }
-
     pub fn is_idle(&self) -> bool {
         self.plumes.is_empty()
     }

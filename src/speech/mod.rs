@@ -52,7 +52,7 @@ use bevy_replicon::prelude::FromClient;
 use crate::audio::{PlaySfx, Sfx};
 use crate::combat::Pursuit;
 use crate::crew::{Ambient, CrewMember, Errand};
-use crate::interaction::{authority_segment_blocked, InteractRequested};
+use crate::interaction::InteractRequested;
 use crate::lab::{Solid, WalkableAreas};
 use crate::net::is_authority;
 use crate::orders::{Order, OrderResolved, Outcome};
@@ -1958,9 +1958,7 @@ fn place_bubbles(
         }
         // The only thing that decides whether you can read a line: is there a
         // wall in the way. Cheaper checks have already run.
-        let blocked = solids.iter().any(|(transform, solid)| {
-            authority_segment_blocked(eye, head, transform.translation, solid.half_extents)
-        });
+        let blocked = !crate::interaction::clear_line(eye, head, &solids);
         if blocked {
             continue;
         }
@@ -2315,7 +2313,7 @@ impl Knows {
     /// say. Same shape as `arc`'s own authored-threshold guard. The
     /// `cfg_attr` follows `crew::ErrandGoal::Point`'s precedent — plain
     /// `cargo check` does not compile tests, so without it this reads as dead.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn known_by(self) -> Option<&'static [&'static str]> {
         match self {
             // Their own relationship with you, and their own body. Universal.

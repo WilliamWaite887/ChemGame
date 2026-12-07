@@ -33,7 +33,7 @@
 use bevy::prelude::*;
 
 use super::{
-    stable_text_key, ActionResult, ActionTarget, Normalized, ReservationKey, UtilityActionId,
+    stable_text_key, ActionResult, ActionTarget, ReservationKey, UtilityActionId,
     UtilityActionResolved, UtilityAgent, UtilityBucket, UtilityOpportunity,
     UtilityOpportunityBuffer,
 };
@@ -1591,7 +1591,7 @@ pub fn complete_offered_tampering(app: &mut App, actor: Entity) -> bool {
 mod tests {
     use super::*;
     use crate::utility_ai::service::{MealBatch, MealChemistry, MealStage, ServiceRecipe};
-    use crate::utility_ai::{ActionKey, ReservationOwner, UtilityControlBundle};
+    use crate::utility_ai::{ActionKey, Normalized, ReservationOwner, UtilityControlBundle};
 
     fn chem() -> chem_sim::ChemData {
         chem_sim::ChemData::from_ron(

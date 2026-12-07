@@ -2290,7 +2290,7 @@ fn render_ui_design_previews() {
         }
         let path = output.join(format!("{case}-1366x768.png"));
         app.world_mut()
-            .spawn(Screenshot::image(image.clone().into()))
+            .spawn(Screenshot::image(image.clone()))
             .observe(save_to_disk(path.clone()));
         for _ in 0..6 {
             frame(&mut app);
@@ -2366,7 +2366,7 @@ fn render_ui_design_previews() {
         layout(&mut app, case, Vec2::new(1280.0, 800.0));
         let path = output.join(format!("{case}-1280x800.png"));
         app.world_mut()
-            .spawn(Screenshot::image(deck.clone().into()))
+            .spawn(Screenshot::image(deck.clone()))
             .observe(save_to_disk(path.clone()));
         for _ in 0..6 {
             frame(&mut app);
@@ -2426,7 +2426,7 @@ fn render_ui_design_previews() {
             layout(&mut app, case, Vec2::new(1280.0, 800.0));
             let path = output.join(format!("{case}-1280x800-scale{scale}.png"));
             app.world_mut()
-                .spawn(Screenshot::image(deck.clone().into()))
+                .spawn(Screenshot::image(deck.clone()))
                 .observe(save_to_disk(path.clone()));
             for _ in 0..6 {
                 frame(&mut app);
@@ -2510,7 +2510,7 @@ fn render_ui_design_previews() {
             layout(&mut app, case, Vec2::new(width as f32, height as f32));
             let path = output.join(format!("{case}-{width}x{height}-scale{scale}.png"));
             app.world_mut()
-                .spawn(Screenshot::image(target.clone().into()))
+                .spawn(Screenshot::image(target.clone()))
                 .observe(save_to_disk(path.clone()));
             for _ in 0..6 {
                 frame(&mut app);

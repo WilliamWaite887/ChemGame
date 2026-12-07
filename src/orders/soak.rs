@@ -12,6 +12,7 @@
 //! - `ORDER_SOAK_RUNS`: seeds per scenario, pooled (default 3).
 //! - `ORDER_SOAK_SWEEP=1`: instead of the scenarios, a grid of chemist speed
 //!   against accuracy for a new career: what kind of chemist the tuning asks for.
+//!
 //! Each scenario compares constant 1x drain with the production director using
 //! identical seeds. The emergency scenario holds an urgent lease during
 //! minutes 10-13 and 25-29; its chemist pauses routine work in those windows.

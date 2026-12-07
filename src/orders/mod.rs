@@ -29,7 +29,7 @@ use crate::crew::{
 };
 use crate::interaction::{InteractRequested, Interactable};
 use crate::knowledge::{research_for_delivery_at_purity, Knowledge};
-use crate::lab::{DeliveryLane, DeliveryStation, DeliveryStations, COUNTER_SPOT};
+use crate::lab::{DeliveryLane, DeliveryStation, DeliveryStations};
 #[cfg(test)]
 use crate::machines::MachineSlot;
 use crate::machines::{
@@ -366,7 +366,6 @@ impl Default for SupplyDef {
 /// counter, same as Botanist Ivy's packs.
 #[derive(Clone, Debug, Deserialize)]
 pub struct GlasswarePackDef {
-    pub id: String,
     pub label: String,
     pub blurb: String,
     /// In Miner Sato's own standing — see `shift::NpcRequisitionKind`.
@@ -693,7 +692,6 @@ pub struct FulfillmentApplied {
     pub carrier: Entity,
     pub beneficiary: Entity,
     pub source: Option<Entity>,
-    pub container: Entity,
     pub result: FulfillmentApplicationResult,
     pub helpful: bool,
     pub harmful: bool,
@@ -1015,7 +1013,6 @@ pub fn reputation_delta(outcome: Outcome, waited: f32, patience: f32, potency: u
 /// outcome carries the requester's name and role rather than just a score
 /// delta.
 #[derive(Message)]
-#[allow(dead_code)]
 pub struct OrderResolved {
     pub name: String,
     pub role: String,
@@ -3436,7 +3433,6 @@ fn apply_carried_fulfillments(
                     carrier,
                     beneficiary: fulfillment.beneficiary,
                     source: fulfillment.source,
-                    container: fulfillment.container,
                     result: FulfillmentApplicationResult::Empty,
                     helpful: false,
                     harmful: false,
@@ -3473,7 +3469,6 @@ fn apply_carried_fulfillments(
                 carrier,
                 beneficiary: fulfillment.beneficiary,
                 source: fulfillment.source,
-                container: fulfillment.container,
                 result: FulfillmentApplicationResult::TargetUnavailable,
                 helpful: false,
                 harmful: false,
@@ -3498,7 +3493,6 @@ fn apply_carried_fulfillments(
                 carrier,
                 beneficiary: fulfillment.beneficiary,
                 source: fulfillment.source,
-                container: fulfillment.container,
                 result: FulfillmentApplicationResult::TargetUnavailable,
                 helpful: false,
                 harmful: false,
@@ -3523,7 +3517,6 @@ fn apply_carried_fulfillments(
                 carrier,
                 beneficiary: fulfillment.beneficiary,
                 source: fulfillment.source,
-                container: fulfillment.container,
                 result: FulfillmentApplicationResult::TargetUnavailable,
                 helpful: false,
                 harmful: false,
@@ -3650,7 +3643,6 @@ fn apply_carried_fulfillments(
             carrier,
             beneficiary: fulfillment.beneficiary,
             source: fulfillment.source,
-            container: fulfillment.container,
             result: outcome.result,
             helpful: outcome.helpful,
             harmful: outcome.harmful,
@@ -4053,13 +4045,6 @@ const VIAL_LANE_Z_TOLERANCE: f32 = 0.35;
 ///
 /// Falls back to lane zero when every lane is taken: overlapping is bad, but
 /// spawning through the lobby's east wall is worse.
-pub fn free_vial_lane(occupied: &[Vec3]) -> Vec3 {
-    free_vial_lane_at(
-        occupied,
-        DeliveryStations::default().station(DeliveryLane::Public),
-    )
-}
-
 fn free_vial_lane_at(occupied: &[Vec3], station: DeliveryStation) -> Vec3 {
     let (_, height) = ContainerKind::Bottle.dimensions();
     let base = station.drop_position(crate::lab::COUNTER_TOP + height * 0.5);
@@ -4173,7 +4158,15 @@ fn leave_sample_vials(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lab::COUNTER_SPOT;
     use chem_sim::ChemData;
+
+    fn free_vial_lane(occupied: &[Vec3]) -> Vec3 {
+        free_vial_lane_at(
+            occupied,
+            DeliveryStations::default().station(DeliveryLane::Public),
+        )
+    }
 
     fn data() -> ChemData {
         ChemData::from_ron(
@@ -4415,7 +4408,6 @@ mod tests {
         assert_eq!(reports[0].carrier, doctor);
         assert_eq!(reports[0].beneficiary, patient);
         assert_eq!(reports[0].source, Some(source));
-        assert_eq!(reports[0].container, beaker);
         assert_eq!(reports[0].result, FulfillmentApplicationResult::Applied);
         assert!(reports[0].helpful);
         assert!(!reports[0].harmful);
@@ -6477,23 +6469,23 @@ mod tests {
         // A typo here would sell a free pack, or one that arrives empty —
         // mirrors `produce::every_pack_item_names_a_real_produce`'s guard.
         let config = station_orders();
-        let mut ids = std::collections::HashSet::new();
+        let mut labels = std::collections::HashSet::new();
         assert!(
             !config.supply.personal_packs.is_empty(),
             "station.orders.ron sells no personal glassware packs"
         );
         for pack in &config.supply.personal_packs {
-            assert!(!pack.id.is_empty(), "a personal pack has no id");
+            assert!(!pack.label.is_empty(), "a personal pack has no label");
             assert!(
-                ids.insert(pack.id.clone()),
-                "duplicate personal pack id '{}'",
-                pack.id
+                labels.insert(pack.label.clone()),
+                "duplicate personal pack '{}'",
+                pack.label
             );
-            assert!(pack.cost > 0, "pack '{}' costs nothing", pack.id);
+            assert!(pack.cost > 0, "pack '{}' costs nothing", pack.label);
             assert!(
                 pack.beakers + pack.large > 0,
                 "pack '{}' contains nothing",
-                pack.id
+                pack.label
             );
         }
     }
@@ -7062,7 +7054,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "trenchbroom")]
     fn stock_delivery_walks_back_with_the_real_bottle_before_entering_medical_intake() {
         let mut app = linked_fulfillment_app();
         app.init_resource::<crate::utility_ai::AidIntakes>()

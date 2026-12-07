@@ -49,7 +49,7 @@ const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
 /// rather than the `LaunchMode` resource, because the tracing layer has to
 /// be installed while `LogPlugin` builds, which is before
 /// `net::apply_command_line` inserts that resource (see `main.rs`).
-/// [`role_name`] re-derives the same string later from the resource, once it
+/// [`LaunchMode::role`] re-derives the same string later from the resource, once it
 /// exists, purely for the systems that are more natural to write against it
 /// — both paths have to agree, which is why this one reads the exact same
 /// flags `LaunchMode::parse_args` does.
@@ -265,16 +265,8 @@ fn has_replicon_server(state: Option<Res<State<ServerState>>>) -> bool {
     matches!(state.map(|s| *s.get()), Some(ServerState::Running))
 }
 
-fn role_name(mode: Option<&LaunchMode>) -> &'static str {
-    match mode {
-        Some(LaunchMode::Host) | Some(LaunchMode::HostSteam) => "host",
-        Some(LaunchMode::Join(_)) | Some(LaunchMode::JoinSteam(_)) => "client",
-        _ => "solo",
-    }
-}
-
 fn open_log(mut commands: Commands, mode: Option<Res<LaunchMode>>, account: Res<LocalAccount>) {
-    let role = role_name(mode.as_deref());
+    let role = mode.as_deref().map_or("solo", LaunchMode::role);
     let Some(mut log) = NetLog::open(role) else {
         return;
     };
@@ -320,7 +312,7 @@ fn log_entered_playing(mode: Option<Res<LaunchMode>>, mut log: Option<ResMut<Net
     let Some(log) = log.as_mut() else { return };
     log.line(&format!(
         "entered Playing as {}",
-        role_name(mode.as_deref())
+        mode.as_deref().map_or("solo", LaunchMode::role)
     ));
 }
 

@@ -76,7 +76,6 @@ pub struct ObsessedScript {
     /// for a stranger.
     pub name: String,
     pub role: String,
-    pub color: [f32; 3],
     pub gap_multiplier: (f32, f32),
     /// Ordered — escalation is an authored sequence, not a random draw.
     pub visits: Vec<ObsessedVisitDef>,
@@ -172,7 +171,6 @@ fn generate_obsessed_visit(
             context,
             name: &script.name,
             role: &script.role,
-            color: script.color,
             reagent,
             amount_units: visit.amount,
             plea: visit.plea.clone(),

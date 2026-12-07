@@ -1,8 +1,4 @@
-//! The TrenchBroom-authored lab: loads `assets/maps/lab.map` instead of
-//! building the shell from [`ROOMS`] and [`WALLS`].
-//!
-//! This is the default station path. `cargo run --no-default-features` keeps
-//! the compact const-table lab available as a supported fallback.
+//! The TrenchBroom-authored lab: loads `assets/maps/lab.map`.
 //!
 //! # What the map owns, and what it does not
 //!
@@ -75,9 +71,9 @@ fn brush_extents(brush: &bevy_trenchbroom::brush::Brush) -> Option<(Vec3, Vec3)>
 }
 
 /// Textures that are scenery: floors, ceilings and the painted door thresholds.
-/// A brush textured entirely with these gets no movement collider, matching
-/// `decor_box` in the hand-built lab. Roofs receive a separate spray barrier.
-fn is_scenery(texture: &str) -> bool {
+/// A brush textured entirely with these gets no movement collider. Roofs receive
+/// a separate spray barrier.
+pub(super) fn is_scenery(texture: &str) -> bool {
     texture.starts_with("floor_") || matches!(texture, "ceiling" | "stripe")
 }
 
@@ -106,7 +102,7 @@ fn brush_is_structural_wall(brush: &bevy_trenchbroom::brush::Brush) -> bool {
 }
 
 /// Whether a brush spanning `min_y..max_y` is something a body can walk into.
-fn blocks_a_body(min_y: f32, max_y: f32) -> bool {
+pub(super) fn blocks_a_body(min_y: f32, max_y: f32) -> bool {
     // Vertical overlap is resolved per body at movement time. Keeping every
     // structural brush is what lets underfloor tunnel walls collide without
     // making an overhead doorway header block the floor beneath it.

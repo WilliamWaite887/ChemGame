@@ -5,7 +5,6 @@
 (
     name: "Tech Boyle",
     role: "Engineering",
-    color: (0.86, 0.66, 0.28),
 
     gap_multiplier: (4.0, 7.0),
 

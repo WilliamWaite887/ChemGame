@@ -388,7 +388,7 @@ fn arm_showdown(
             let joined = join_the_finale(
                 &mut commands,
                 &script,
-                &campaign,
+                campaign,
                 allegiance.as_deref(),
                 &mut residents,
                 &mut sounds,
@@ -408,7 +408,6 @@ fn arm_showdown(
                 let guard_def = CrewDef {
                     name: guard_name.clone(),
                     role: "Cult".to_string(),
-                    color: [0.42, 0.05, 0.10],
                 };
                 let entity = spawn_crew_member(&mut commands, &guard_def, 0.0);
                 cue_cult_notice(
@@ -436,7 +435,7 @@ fn arm_showdown(
                 ));
             }
         }
-        ShowdownForm::Assailant { name, color } => {
+        ShowdownForm::Assailant { name } => {
             // A synthetic identity, never drawn from `station.crew.ron` — the
             // same rule `security::RaidOfficer` and `rogue_security` follow,
             // so the ordinary roster's own picks can never select it as a
@@ -444,7 +443,6 @@ fn arm_showdown(
             let def = CrewDef {
                 name: name.clone(),
                 role: "Security".to_string(),
-                color: *color,
             };
             let entity = spawn_crew_member(&mut commands, &def, 0.0);
             commands.entity(entity).insert((

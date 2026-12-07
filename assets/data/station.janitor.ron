@@ -2,7 +2,7 @@
 // The assignment stays private; ignoring a visit permits a witnessed,
 // interruptible utility action rather than changing any batch immediately.
 (
-    name: "Janitor Malik", role: "Service", color: (0.38, 0.68, 0.66),
+    name: "Janitor Malik", role: "Service",
     gap_multiplier: (4.0, 7.0),
     visits: [
         (reagent: "space_cleaner", amount: 20,

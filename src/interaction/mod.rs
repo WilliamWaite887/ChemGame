@@ -74,6 +74,18 @@ fn finite_within(actor: Vec3, endpoint: Vec3, distance: f32) -> bool {
 /// without a second physics or mesh-query architecture. Contact only at the
 /// last sliver of the segment is allowed: that is the supporting bench/floor
 /// surface the camera actually hit, rather than a wall between player and hit.
+/// Whether nothing in `solids` stands between `from` and `to`: the many-solid
+/// form of [`authority_segment_blocked`], for a solids query under any filter.
+pub(crate) fn clear_line<F: bevy::ecs::query::QueryFilter>(
+    from: Vec3,
+    to: Vec3,
+    solids: &Query<(&Transform, &crate::lab::Solid), F>,
+) -> bool {
+    !solids.iter().any(|(transform, solid)| {
+        authority_segment_blocked(from, to, transform.translation, solid.half_extents)
+    })
+}
+
 pub(crate) fn authority_segment_blocked(
     actor: Vec3,
     endpoint: Vec3,
@@ -122,46 +134,6 @@ pub(crate) fn authority_segment_blocked(
     // contact at the actor's own origin. A real intervening wall occupies a
     // measurable portion of the segment between those two margins.
     enter < 0.985 && exit > 0.015
-}
-
-/// Every body within a cone from `actor` toward `aim_direction`, out to
-/// `reach`, filtered by `half_angle_deg` and the same per-target occlusion
-/// [`authority_segment_blocked`] already performs for a single endpoint — the
-/// many-target counterpart of [`authority_target_in_reach`] for an aimed
-/// area weapon (a cone-spray held item) rather than a single crosshair
-/// target.
-///
-/// `aim_direction` must already be normalized; a zero vector matches nothing,
-/// since `dot` against it can never clear `cos_half_angle`.
-pub(crate) fn bodies_in_cone(
-    actor: Vec3,
-    aim_direction: Vec3,
-    reach: f32,
-    half_angle_deg: f32,
-    candidates: impl Iterator<Item = (Entity, Vec3)>,
-    solids: &Query<(&Transform, &crate::lab::Solid)>,
-) -> Vec<Entity> {
-    let cos_half_angle = half_angle_deg.to_radians().cos();
-    candidates
-        .filter(|(_, position)| {
-            let offset = *position - actor;
-            let distance = offset.length();
-            distance > 0.0
-                && distance <= reach
-                && offset.normalize().dot(aim_direction) >= cos_half_angle
-        })
-        .filter(|(_, position)| {
-            !solids.iter().any(|(transform, solid)| {
-                authority_segment_blocked(
-                    actor,
-                    *position,
-                    transform.translation,
-                    solid.half_extents,
-                )
-            })
-        })
-        .map(|(entity, _)| entity)
-        .collect()
 }
 
 pub struct InteractionPlugin;
@@ -830,9 +802,9 @@ fn request_interaction(
     keys: Res<ButtonInput<KeyCode>>,
     controls: Res<crate::settings::Settings>,
     mut players: Query<(&Focus, &mut InteractionMode), With<LocalPlayer>>,
-    #[cfg(feature = "trenchbroom")] stock_boards: Query<(), With<crate::lab::tb::SupplyBoard>>,
-    #[cfg(feature = "trenchbroom")] stocks: Query<&crate::utility_ai::PublicAidStatus>,
-    #[cfg(feature = "trenchbroom")] mut book: Option<ResMut<crate::ui::BookView>>,
+    stock_boards: Query<(), With<crate::lab::tb::SupplyBoard>>,
+    stocks: Query<&crate::utility_ai::PublicAidStatus>,
+    mut book: Option<ResMut<crate::ui::BookView>>,
     evacuations: Query<(), With<NeedsMedicalEvacuation>>,
     mut requests: MessageWriter<InteractRequested>,
     mut evacuation_requests: MessageWriter<EvacuateCrewRequested>,
@@ -851,7 +823,6 @@ fn request_interaction(
             continue;
         }
         if let Some(target) = focus.target {
-            #[cfg(feature = "trenchbroom")]
             if stock_boards.contains(target) {
                 if let Some(book) = book.as_deref_mut() {
                     let priority = crate::lab::ticker_priority(stocks.iter());
@@ -1140,69 +1111,6 @@ mod tests {
         let target = Vec3::new(5.0, 1.7, 0.0);
         assert!(!authority_target_in_reach(actor, target, REACH));
         assert!(authority_target_in_reach(actor, target, 6.0));
-    }
-
-    #[test]
-    fn bodies_in_cone_filters_by_angle_reach_and_occlusion() {
-        let mut world = World::new();
-        let actor = Vec3::ZERO;
-        let aim = Vec3::new(1.0, 0.0, 0.0);
-
-        // Dead ahead, within reach and angle: hits.
-        let ahead = world.spawn_empty().id();
-        // Off to the side, outside the 20 degree half-angle: misses.
-        let off_angle = world.spawn_empty().id();
-        // Dead ahead but past the reach: misses.
-        let too_far = world.spawn_empty().id();
-        // Dead ahead, in reach and angle, but behind a wall: misses.
-        let occluded = world.spawn_empty().id();
-        world.spawn((
-            Transform::from_xyz(2.0, 0.0, 0.0),
-            crate::lab::Solid {
-                half_extents: Vec3::new(0.1, 1.0, 1.0),
-            },
-        ));
-
-        let mut state = SystemState::<Query<(&Transform, &crate::lab::Solid)>>::new(&mut world);
-        let solids = state.get(&world).unwrap();
-
-        let candidates = [
-            (ahead, Vec3::new(1.0, 0.0, 0.0)),
-            (off_angle, Vec3::new(1.0, 0.0, 2.0)),
-            (too_far, Vec3::new(10.0, 0.0, 0.0)),
-            (occluded, Vec3::new(3.0, 0.0, 0.0)),
-        ];
-
-        let hits = bodies_in_cone(actor, aim, 4.5, 20.0, candidates.into_iter(), &solids);
-
-        assert_eq!(hits, vec![ahead]);
-    }
-
-    #[test]
-    fn bodies_in_cone_hits_every_body_it_catches() {
-        let mut world = World::new();
-        let mut state = SystemState::<Query<(&Transform, &crate::lab::Solid)>>::new(&mut world);
-        let solids = state.get(&world).unwrap();
-
-        let a = Entity::from_raw_u32(1).unwrap();
-        let b = Entity::from_raw_u32(2).unwrap();
-        let candidates = [
-            (a, Vec3::new(1.0, 0.0, 0.1)),
-            (b, Vec3::new(1.0, 0.0, -0.1)),
-        ];
-
-        let mut hits = bodies_in_cone(
-            Vec3::ZERO,
-            Vec3::new(1.0, 0.0, 0.0),
-            4.5,
-            20.0,
-            candidates.into_iter(),
-            &solids,
-        );
-        hits.sort();
-        let mut expected = vec![a, b];
-        expected.sort();
-        assert_eq!(hits, expected);
     }
 
     #[test]

@@ -161,8 +161,6 @@ pub struct AddictionScript {
     /// `knowledge::RESEARCH_PER_SUCCESS`). That gap *is* the temptation: it is
     /// what makes a habit visibly accelerate a 213-point tech tree.
     pub research_per_sale: u32,
-    /// Legacy authoring field; Security now counts witnessed episodes once.
-    pub suspicion_per_second: f32,
     /// Seconds without a dose before an addict turns up in withdrawal.
     pub withdrawal_after: f32,
     /// Standing cost to the addict's department when they do.
@@ -1044,7 +1042,6 @@ mod tests {
             script.research_per_sale > crate::knowledge::RESEARCH_PER_SUCCESS,
             "if a sale paid no better than an honest delivery there would be no temptation"
         );
-        assert!(script.suspicion_per_second > 0.0);
     }
 
     #[test]

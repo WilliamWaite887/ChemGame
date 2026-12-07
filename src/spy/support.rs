@@ -31,6 +31,7 @@ use crate::combat::security::{SECURITY_HIT_BRUTE, SECURITY_HIT_EVERY, SECURITY_S
 use crate::combat::{AggroCooldown, Pursuit};
 use crate::crew::{CrewMember, CrewRoute, ErrandGoal, StationResident};
 use crate::lab::MapReady;
+use crate::nav::flat_distance;
 use crate::orders::{deliverable_amount, CounterOrder, Order, StationData};
 use crate::radio::{RadioChannel, RadioEntry, RadioLog};
 use crate::utility_ai::{ControlOwner, CurrentAction, LocomotionOwner, UtilityAgent};
@@ -302,10 +303,6 @@ pub(super) fn on_duty(member: &CrewMember, body: &Body, blood: Option<&Bloodstre
         && !blood.is_some_and(|blood| {
             blood.0.incapacitated() || blood.0.status(StatusKind::Pacified).intensity > 0.0
         })
-}
-
-fn flat_distance(a: Vec3, b: Vec3) -> f32 {
-    Vec2::new(a.x - b.x, a.z - b.z).length()
 }
 
 /// Security's whole answer to the operation, done by its own residents:

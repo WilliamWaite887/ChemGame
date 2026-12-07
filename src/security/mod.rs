@@ -275,7 +275,6 @@ fn schedule_raid(
             let officer_def = CrewDef {
                 name: "Security".to_string(),
                 role: "Security".to_string(),
-                color: [0.80, 0.18, 0.18],
             };
             let officer = spawn_crew_member(&mut commands, &officer_def, 0.0);
             // Into the lab itself, not the public counter: the lobby only
@@ -591,14 +590,11 @@ fn run_sweep(
                             && lab_room(at.translation)
                             && position.translation.xz().distance(at.translation.xz()) <= reach
                             && (position.translation.y - at.translation.y).abs() < 1.1
-                            && !solids.iter().any(|(solid_at, solid)| {
-                                crate::interaction::authority_segment_blocked(
-                                    position.translation + Vec3::Y * 0.65,
-                                    at.translation,
-                                    solid_at.translation,
-                                    solid.half_extents,
-                                )
-                            })
+                            && crate::interaction::clear_line(
+                                position.translation + Vec3::Y * 0.65,
+                                at.translation,
+                                &solids,
+                            )
                     })
                     .map(|(id, container, label, _)| {
                         (id, reads_as(&db, &container.solution, label))

@@ -11,13 +11,6 @@
 //! room moved in `ROOMS` takes its floor, its lights and its walkable footprint
 //! with it.
 
-// Under the `trenchbroom` feature the map builds the shell, so the builders
-// below go unused and read as dead code. The floor plan is kept rather than
-// cfg'd out because `contain` still reads it, and so does every test in this
-// module — retiring it is Stage 1 of the station plan, once `func_walkable`
-// volumes in the map can answer "where may a body stand?" on their own.
-#![cfg_attr(feature = "trenchbroom", allow(dead_code))]
-
 use bevy::gltf::GltfAssetLabel;
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -35,26 +28,21 @@ use crate::AppState;
 
 #[cfg(test)]
 pub(crate) mod asset_checks;
-/// Checks on the hand-edited TrenchBroom map. Test-only, and unconditional: the
-/// map is in the repo whether or not the feature that loads it is on.
+/// Checks on the hand-edited TrenchBroom map. Test-only.
 #[cfg(test)]
 pub(crate) mod tb_map;
 
-/// The TrenchBroom-driven station loader. It is the default build; the feature
-/// gate keeps the const-table fallback available through `--no-default-features`.
-#[cfg(feature = "trenchbroom")]
+/// The TrenchBroom-driven station loader.
 pub mod tb;
 
 mod analyzer;
 mod ceiling;
 mod hatch;
-#[cfg(feature = "trenchbroom")]
 mod intake_signs;
-#[cfg(feature = "trenchbroom")]
 pub(crate) use intake_signs::ticker_priority;
-#[cfg(feature = "trenchbroom")]
 mod installations;
 
+#[cfg(test)]
 pub const ROOM_HEIGHT: f32 = 3.2;
 /// Visible casing underside below the authored roof brush (metres).
 pub(crate) const CEILING_PANEL_DROP: f32 = 0.059;
@@ -65,16 +53,13 @@ pub(crate) const CEILING_PANEL_DROP: f32 = 0.059;
 /// coordinate in the floor plan is a multiple of 0.025 m, so at 40 every brush
 /// lands on an integer and almost all on TrenchBroom's default 8-unit grid. At
 /// 39.37 the whole lab sits on fractional coordinates and is miserable to edit.
-// Only the feature-gated loader reads it, so a plain build never touches it.
-#[cfg_attr(not(feature = "trenchbroom"), allow(dead_code))]
 pub const TB_SCALE: f32 = 40.0;
 
 /// Semantic locations authored into the station map for crises and incidents.
 ///
 /// Gameplay refers to a stable id (for example `hazard.rad_leak`) rather than
 /// knowing a coordinate in one particular floor plan. The registry is replaced
-/// atomically when the TrenchBroom world finishes instantiating; the
-/// `--no-default-features` fallback seeds the same ids at their legacy spots.
+/// atomically when the TrenchBroom world finishes instantiating.
 #[derive(Resource, Debug, Default, Clone)]
 pub struct CrisisSpots {
     spots: std::collections::HashMap<String, Transform>,
@@ -298,7 +283,6 @@ pub enum DeliveryLane {
 }
 
 impl DeliveryLane {
-    #[cfg(feature = "trenchbroom")]
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "public" => Some(Self::Public),
@@ -384,7 +368,6 @@ impl DeliveryStations {
     }
 }
 
-#[cfg(feature = "trenchbroom")]
 fn machine_kind_named(name: &str) -> Option<MachineKind> {
     let name = name.trim();
     MachineKind::ALL
@@ -407,6 +390,7 @@ pub struct MapReady;
 /// need a complete route through it before they can approach and trigger its
 /// sensor. The id remains map-authored so validation can require exactly one
 /// entrance connection.
+#[cfg(test)]
 pub const LAB_ENTRANCE_BRIDGE_ID: &str = "lab_entrance";
 
 pub(crate) const WALL_THICKNESS: f32 = 0.25;
@@ -417,9 +401,6 @@ pub(crate) const DOOR_WIDTH: f32 = 1.8;
 /// 3.0 m and every opening in one is cut the full way up, so a door has to be
 /// exactly this tall to seal it: anything shorter leaves a strip of the next
 /// room visible over the top of a shut airlock.
-///
-/// The old const-table lab is 0.2 m taller than the station, so under
-/// `not(feature = "trenchbroom")` a short header still fills the difference.
 pub(crate) const DOOR_HEIGHT: f32 = 3.0;
 
 /// Centre of the crew door, in world x. Crew come in here and walk straight
@@ -461,11 +442,7 @@ pub const COUNTER_DROP_Z: f32 = 2.0;
 pub const SPAWN_SPOT: Vec3 = Vec3::new(0.0, 0.0, 0.0);
 
 /// Clear central aisle in Quarantine, the recovery room behind Medical.
-#[cfg(feature = "trenchbroom")]
 pub const MEDBAY_DROP: Vec3 = Vec3::new(-27.0, 0.0, -6.0);
-/// The compact fallback lab has no Medical wing; retain its safe recovery spot.
-#[cfg(not(feature = "trenchbroom"))]
-pub const MEDBAY_DROP: Vec3 = Vec3::new(DOOR_MIN_X - 0.6, 0.0, 6.3);
 
 /// A rectangular floor area, in world XZ. The suite is the union of these.
 pub struct Room {
@@ -474,15 +451,10 @@ pub struct Room {
     pub max_x: f32,
     pub min_z: f32,
     pub max_z: f32,
-    /// Floor tint. Each room gets its own, so you can tell from the doorway
-    /// which one you are looking into.
-    floor: [f32; 3],
-    /// Ceiling light colour, for the same reason: the reaction bay reads cold
-    /// and the storeroom warm before you have identified a single machine.
-    light: [f32; 3],
 }
 
 impl Room {
+    #[cfg(test)]
     pub fn center(&self) -> Vec3 {
         Vec3::new(
             (self.min_x + self.max_x) * 0.5,
@@ -491,15 +463,8 @@ impl Room {
         )
     }
 
-    fn width(&self) -> f32 {
-        self.max_x - self.min_x
-    }
-
-    fn depth(&self) -> f32 {
-        self.max_z - self.min_z
-    }
-
     /// The room's floor as a walkable region, held `margin` clear of the walls.
+    #[cfg(test)]
     fn inset(&self, margin: f32) -> Bounds {
         Bounds {
             min_x: self.min_x + margin,
@@ -531,8 +496,6 @@ pub const ROOMS: [Room; 5] = [
         max_x: 7.5,
         min_z: -5.5,
         max_z: 2.0,
-        floor: [0.22, 0.23, 0.26],
-        light: [1.00, 0.96, 0.90],
     },
     // Reaction bay, off the hall's west end, walled off deliberately: the
     // coolant vent hazard is contained by the room instead of washing over half
@@ -545,8 +508,6 @@ pub const ROOMS: [Room; 5] = [
         max_x: -7.5,
         min_z: -5.5,
         max_z: -1.5,
-        floor: [0.18, 0.21, 0.26],
-        light: [0.74, 0.85, 1.00],
     },
     // Packaging & Analysis, off the hall's east end: the outbound room. A
     // finished batch comes through here for the HPLC if it is dirty, then
@@ -557,8 +518,6 @@ pub const ROOMS: [Room; 5] = [
         max_x: 13.5,
         min_z: -5.5,
         max_z: -0.5,
-        floor: [0.26, 0.28, 0.30],
-        light: [0.90, 0.97, 1.00],
     },
     // Prep and storage. Opens onto both the hall and the lobby, and that second
     // door is the point: produce is dropped at the counter next door, so the
@@ -570,8 +529,6 @@ pub const ROOMS: [Room; 5] = [
         max_x: 0.5,
         min_z: 2.0,
         max_z: 6.0,
-        floor: [0.24, 0.22, 0.19],
-        light: [1.00, 0.90, 0.74],
     },
     // The lobby: the public half of the lab. Everything that arrives or leaves
     // crosses the counter in here, and the only door to the station is in its
@@ -582,101 +539,38 @@ pub const ROOMS: [Room; 5] = [
         max_x: 7.5,
         min_z: 2.0,
         max_z: 7.0,
-        floor: [0.20, 0.24, 0.22],
-        light: [0.92, 1.00, 0.95],
     },
 ];
 
-/// A straight run of wall, with its doorways cut out.
-///
-/// Written out rather than derived from room edges, because an edge does not
-/// know whether it is an outer wall, a wall shared with the next room, or a
-/// shared wall with a door in it. Thirteen runs is little enough to read at a
-/// glance, and `every_room_is_walled_in` catches a gap left by a mistyped span.
+/// A wall line of the const floor plan and the doorways cut into it. Only the
+/// tests' [`WalkableAreas::from_floor_plan`] reads these.
+#[cfg(test)]
 pub(crate) struct WallRun {
     /// True if the run travels along x — that is, a north or south wall.
     pub(crate) along_x: bool,
     /// The fixed axis: z for a run along x, x for a run along z.
     fixed: f32,
-    from: f32,
-    to: f32,
     /// Doorway centres, measured along the run's own axis.
     doors: &'static [f32],
 }
 
-/// The x span of the public delivery window where it fills the hall/lobby wall:
-/// the counter is the wall there, so chemist and crew face each other across it.
-const PUBLIC_HATCH: (f32, f32) = (
-    COUNTER_SPOT.x - HATCH_WIDTH * 0.5,
-    COUNTER_SPOT.x + HATCH_WIDTH * 0.5,
-);
-
+#[cfg(test)]
 #[rustfmt::skip]
-const WALLS: [WallRun; 13] = [
-    // North face of the whole suite. Reaction bay, hall and analysis all start
-    // at z = -5.5, so it is one unbroken run.
-    WallRun { along_x: true, fixed: -5.5, from: -13.5, to: 13.5, doors: &[] },
-    // Reaction bay's south face.
-    WallRun { along_x: true, fixed: -1.5, from: -13.5, to: -7.5, doors: &[] },
-    // Analysis' south face.
-    WallRun { along_x: true, fixed: -0.5, from: 7.5, to: 13.5, doors: &[] },
-    // Hall's south face, entirely internal: prep behind the west half, lobby
-    // behind the east half. A door into prep; the lobby meets the hall only at
-    // the public delivery hatch (see `PUBLIC_HATCH`).
-    WallRun { along_x: true, fixed: 2.0, from: -7.5, to: PUBLIC_HATCH.0, doors: &[-4.0] },
-    WallRun { along_x: true, fixed: 2.0, from: PUBLIC_HATCH.1, to: 7.5, doors: &[] },
-    // Prep's south face.
-    WallRun { along_x: true, fixed: 6.0, from: -7.5, to: 0.5, doors: &[] },
-    // Lobby's south face, and the only way in from the rest of the station.
-    WallRun { along_x: true, fixed: 7.0, from: 0.5, to: 7.5, doors: &[CREW_DOOR_X] },
-
-    // Reaction bay's west face.
-    WallRun { along_x: false, fixed: -13.5, from: -5.5, to: -1.5, doors: &[] },
-    // Between the hall and the reaction bay.
-    WallRun { along_x: false, fixed: -7.5, from: -5.5, to: -1.5, doors: &[-3.5] },
-    // West face of the hall's southern half and of prep, in one run — the
-    // reaction bay stops at z = -1.5, so everything below that is outer wall.
-    WallRun { along_x: false, fixed: -7.5, from: -1.5, to: 6.0, doors: &[] },
-    // Between prep and the lobby, continuing as the lobby's west face past
-    // where prep ends at z = 6.0.
-    WallRun { along_x: false, fixed: 0.5, from: 2.0, to: 7.0, doors: &[4.0] },
-    // Between the hall and analysis, continuing as outer wall for the hall and
-    // the lobby past where analysis ends at z = -0.5.
-    WallRun { along_x: false, fixed: 7.5, from: -5.5, to: 7.0, doors: &[-3.0] },
-    // Analysis' east face.
-    WallRun { along_x: false, fixed: 13.5, from: -5.5, to: -0.5, doors: &[] },
+const WALLS: [WallRun; 5] = [
+    // Hall to prep.
+    WallRun { along_x: true, fixed: 2.0, doors: &[-4.0] },
+    // The lobby's south face, and the only way in from the rest of the station.
+    WallRun { along_x: true, fixed: 7.0, doors: &[CREW_DOOR_X] },
+    // Hall to reaction bay.
+    WallRun { along_x: false, fixed: -7.5, doors: &[-3.5] },
+    // Prep to lobby.
+    WallRun { along_x: false, fixed: 0.5, doors: &[4.0] },
+    // Hall to analysis.
+    WallRun { along_x: false, fixed: 7.5, doors: &[-3.0] },
 ];
 
+#[cfg(test)]
 impl WallRun {
-    /// The solid stretches of this run, as spans along its own axis.
-    ///
-    /// Extended half a wall thickness past each end so runs overlap where they
-    /// meet, which fills the notch that would otherwise be left at every corner.
-    fn segments(&self) -> Vec<(f32, f32)> {
-        let start = self.from - WALL_THICKNESS * 0.5;
-        let end = self.to + WALL_THICKNESS * 0.5;
-
-        let mut gaps: Vec<(f32, f32)> = self
-            .doors
-            .iter()
-            .map(|center| (center - DOOR_WIDTH * 0.5, center + DOOR_WIDTH * 0.5))
-            .collect();
-        gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-        let mut segments = Vec::new();
-        let mut cursor = start;
-        for (gap_start, gap_end) in gaps {
-            if gap_start > cursor {
-                segments.push((cursor, gap_start));
-            }
-            cursor = cursor.max(gap_end);
-        }
-        if cursor < end {
-            segments.push((cursor, end));
-        }
-        segments
-    }
-
     /// Centre of a span on this run, in world space.
     pub(crate) fn point(&self, along: f32) -> Vec3 {
         if self.along_x {
@@ -685,22 +579,11 @@ impl WallRun {
             Vec3::new(self.fixed, 0.0, along)
         }
     }
-
-    /// A box of `length` along the run and `WALL_THICKNESS` across it.
-    fn extent(&self, length: f32, height: f32) -> Vec3 {
-        if self.along_x {
-            Vec3::new(length, height, WALL_THICKNESS)
-        } else {
-            Vec3::new(WALL_THICKNESS, height, length)
-        }
-    }
 }
 
-/// Every doorway in the suite, as (the run it is cut into, its centre).
-///
-/// `pub(crate)`: `door::spawn_doors` walks this to place the fallback lab's
-/// physical door. Authored navigation identifies its matching walkable bridge
-/// semantically rather than depending on this iterator's order.
+/// Every doorway in the const floor plan, as (the run it is cut into, its
+/// centre).
+#[cfg(test)]
 pub(crate) fn doorways() -> impl Iterator<Item = (&'static WallRun, f32)> {
     WALLS
         .iter()
@@ -711,20 +594,16 @@ pub struct LabPlugin;
 
 impl Plugin for LabPlugin {
     fn build(&self, app: &mut App) {
-        #[cfg(feature = "trenchbroom")]
         app.add_plugins(tb::LabTrenchBroomPlugin);
 
         app.add_plugins(ceiling::CeilingPlugin);
         app.add_systems(Startup, size_light_clusters);
         hatch::register(app);
-        #[cfg(feature = "trenchbroom")]
         intake_signs::register(app);
-        #[cfg(feature = "trenchbroom")]
         app.add_plugins(installations::InstallationsPlugin);
 
-        // Where a body may stand. Under the `trenchbroom` feature this is
-        // filled from the map's `func_walkable` volumes by [`tb`]'s map-ready
-        // collector.
+        // Where a body may stand: filled from the map's `func_walkable`
+        // volumes by [`tb`]'s map-ready collector.
         app.init_resource::<WalkableAreas>()
             .init_resource::<CrisisSpots>()
             .init_resource::<MachineSpots>()
@@ -733,24 +612,6 @@ impl Plugin for LabPlugin {
             // Readiness belongs to a single visit. `nav` inserts it only after
             // the replacement floor plan has produced a graph.
             .add_systems(OnExit(AppState::Playing), clear_map_runtime);
-        #[cfg(not(feature = "trenchbroom"))]
-        app.add_systems(
-            OnEnter(AppState::Playing),
-            seed_legacy_map_runtime.run_if(crate::session::career_session),
-        );
-
-        // The room itself is scenery: identical on both ends, derived from
-        // constants, and nothing about it is worth a packet. Under the
-        // `trenchbroom` feature the shell and its fixtures come out of
-        // `assets/maps/lab.map` instead — see [`tb`].
-        #[cfg(not(feature = "trenchbroom"))]
-        app.add_systems(
-            OnEnter(AppState::Playing),
-            (spawn_shell, spawn_fixtures)
-                .chain()
-                .run_if(crate::session::career_session)
-                .after(load_machine_assets),
-        );
 
         app.add_systems(OnEnter(AppState::Playing), load_machine_assets)
             .add_systems(
@@ -792,55 +653,6 @@ fn clear_map_runtime(world: &mut World) {
     world.insert_resource(DoorSpots::default());
     world.insert_resource(crate::crew::Departments::default());
     world.insert_resource(crate::nav::NavGraph::default());
-}
-
-/// Gives the compact const-table fallback the same semantic marker interface
-/// as the authored station.
-#[cfg(not(feature = "trenchbroom"))]
-fn seed_legacy_map_runtime(mut commands: Commands) {
-    commands.remove_resource::<MapReady>();
-
-    // Automatic doors stay traversable to route planning even when their
-    // leaves are shut. Otherwise a visitor cannot plan close enough to trigger
-    // the proximity sensor, leaving orders stranded until a chemist opens it.
-    commands.insert_resource(WalkableAreas::from_floor_plan());
-
-    let mut spots = CrisisSpots::default();
-    for (id, at) in [
-        ("cult.wet_chalk_sigil", Vec3::new(-2.8, 1.0, 0.2)),
-        ("cult.whispering_residue", Vec3::new(-2.2, 1.0, 2.4)),
-        ("cult.bleeding_offering_bowl", Vec3::new(-3.5, 1.0, 2.0)),
-        ("cult.scorched_invocation", Vec3::new(-1.7, 1.0, 0.8)),
-        ("cult.airless_candle", Vec3::new(-3.0, 1.0, 3.0)),
-        ("cult.rift_seal_scar", Vec3::new(-1.5, 1.0, 2.9)),
-        ("hazard.rad_leak", Vec3::new(-4.0, 0.0, -4.2)),
-        ("hazard.coolant_vent", Vec3::new(-12.9, 0.0, -3.5)),
-        ("showdown.breach", Vec3::new(-3.2, 1.0, 1.4)),
-    ] {
-        spots.insert(id, Transform::from_translation(at));
-    }
-    commands.insert_resource(spots);
-    commands.insert_resource(legacy_machine_spots());
-
-    let (run, center) = doorways()
-        .find(|(run, center)| {
-            let at = run.point(*center);
-            (at.x - CREW_DOOR_X).abs() < 0.001 && (at.z - ROOMS[LOBBY].max_z).abs() < 0.001
-        })
-        .expect("legacy lab entrance doorway exists");
-    let at = run.point(center);
-    let rotation = if run.along_x {
-        Quat::IDENTITY
-    } else {
-        Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)
-    };
-    let mut doors = DoorSpots::default();
-    doors.insert(
-        "door.lab.public",
-        LAB_ENTRANCE_BRIDGE_ID,
-        Transform::from_translation(at).with_rotation(rotation),
-    );
-    commands.insert_resource(doors);
 }
 
 fn rebuild_delivery_stations(spots: Res<MachineSpots>, mut stations: ResMut<DeliveryStations>) {
@@ -954,7 +766,6 @@ impl Bounds {
     /// false for every point. Available for a genuinely impassable dynamic
     /// barrier; the powered lab entrance deliberately never uses it because
     /// approaching crew must be able to plan through its proximity sensor.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub const EMPTY: Bounds = Bounds {
         min_x: 0.0,
         max_x: -1.0,
@@ -1027,6 +838,7 @@ impl Bounds {
 }
 
 /// The widest body containment has to work for. The chemist is 0.35.
+#[cfg(test)]
 const MAX_BODY_RADIUS: f32 = 0.4;
 
 /// How far a doorway bridge reaches past a wall's centre-line into each room.
@@ -1036,11 +848,11 @@ const MAX_BODY_RADIUS: f32 = 0.4;
 /// bridge by another, so anything under twice the radius leaves a gap and seals
 /// the two rooms apart — which is exactly the bug `contain` was written to fix,
 /// reintroduced from the other direction.
+#[cfg(test)]
 const DOOR_BRIDGE_REACH: f32 = 2.0 * MAX_BODY_RADIUS + WALL_THICKNESS * 0.5;
 
 /// The walkable bridge for the doorway cut into `run` at `center`.
-/// Factored out of [`WalkableAreas::from_floor_plan`] so every fallback
-/// doorway is connected using exactly the same clearance calculation.
+#[cfg(test)]
 fn doorway_bridge_bounds(run: &WallRun, center: f32) -> Bounds {
     let (half_x, half_z) = if run.along_x {
         (DOOR_WIDTH * 0.5, DOOR_BRIDGE_REACH)
@@ -1106,7 +918,6 @@ pub struct Region {
     pub bounds: Bounds,
     /// The authored/open shape. A dynamic blocker may collapse `bounds`, but
     /// reopening never has to reconstruct map geometry from Rust constants.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub open_bounds: Bounds,
     /// Which room this is part of, or `None` for a doorway bridge: a threshold
     /// belongs to neither of the rooms it joins.
@@ -1130,9 +941,8 @@ impl Region {
 /// Every place a body may stand.
 ///
 /// The single answer to "may I be here?", and what navigation is built from.
-/// Filled by whichever backend owns the floor plan — [`ROOMS`]/[`WALLS`] in a
-/// plain build, `func_walkable` volumes out of the map under the `trenchbroom`
-/// feature — and read by code that knows about neither.
+/// Filled from the map's `func_walkable` volumes, or in tests from the const
+/// floor plan ([`ROOMS`]/[`WALLS`]), and read by code that knows about neither.
 ///
 /// Regions are stored *raw*, un-inset. Callers pass the radius of the body they
 /// are asking about, because the chemist and a crew member are not the same
@@ -1143,7 +953,8 @@ pub struct WalkableAreas {
 }
 
 impl WalkableAreas {
-    /// Builds the areas from the const floor plan.
+    /// Builds the areas from the const floor plan: the tests' compact lab.
+    #[cfg(test)]
     pub fn from_floor_plan() -> Self {
         let mut areas = Self::default();
 
@@ -1205,10 +1016,9 @@ impl WalkableAreas {
         &self.regions
     }
 
-    /// Compatibility helper for a genuinely impassable fallback barrier that
-    /// still identifies a doorway through the const floor-plan iterator.
+    /// Blocks a const floor-plan doorway's bridge by its index in [`doorways`].
     /// Automatic proximity doors must remain traversable and must not call it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn set_door_blocked(&mut self, doorway_index: usize, blocked: bool) {
         let Some((run, center)) = doorways().nth(doorway_index) else {
             return;
@@ -1229,7 +1039,6 @@ impl WalkableAreas {
     /// callers and tests without making a temporarily unloaded map an error.
     /// This is reserved for barriers actors cannot open by approaching; using
     /// it for a proximity door creates a pathfinding/sensor deadlock.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_bridge_blocked(&mut self, bridge_id: &str, blocked: bool) -> usize {
         let mut matched = 0;
         for region in &mut self.regions {
@@ -1357,196 +1166,6 @@ impl WalkableAreas {
     }
 }
 
-/// Spawns a scaled cube that blocks movement.
-///
-/// `occludes_sound` marks the entity [`AcousticOccluder`] too — real wall
-/// structure only, never a bench or a shelf. Mirrors `lab::tb`'s own
-/// `is_structural_wall` split of the same `Solid`-bearing colliders in the
-/// TrenchBroom path, so the two build modes agree on what a voice can hide
-/// behind.
-fn solid_box(
-    commands: &mut Commands,
-    cube: &Handle<Mesh>,
-    material: &Handle<StandardMaterial>,
-    center: Vec3,
-    size: Vec3,
-    occludes_sound: bool,
-) -> Entity {
-    let mut solid = commands.spawn((
-        Mesh3d(cube.clone()),
-        MeshMaterial3d(material.clone()),
-        Transform::from_translation(center).with_scale(size),
-        Solid {
-            half_extents: size * 0.5,
-        },
-        crate::until_we_leave_the_lab(),
-    ));
-    if occludes_sound {
-        solid.insert(AcousticOccluder);
-    }
-    solid.id()
-}
-
-/// Spawns a scaled cube that does not block movement (floor, ceiling, trim).
-fn decor_box(
-    commands: &mut Commands,
-    cube: &Handle<Mesh>,
-    material: &Handle<StandardMaterial>,
-    center: Vec3,
-    size: Vec3,
-) -> Entity {
-    commands
-        .spawn((
-            Mesh3d(cube.clone()),
-            MeshMaterial3d(material.clone()),
-            Transform::from_translation(center).with_scale(size),
-            crate::until_we_leave_the_lab(),
-        ))
-        .id()
-}
-
-fn spawn_shell(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
-    let cube = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
-
-    let wall = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.38, 0.40, 0.44),
-        perceptual_roughness: 0.9,
-        ..default()
-    });
-    let ceiling = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.16, 0.17, 0.19),
-        perceptual_roughness: 0.95,
-        ..default()
-    });
-    let stripe = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.72, 0.62, 0.20),
-        perceptual_roughness: 0.7,
-        ..default()
-    });
-
-    // Floors and ceilings, one slab per room, overhanging by a wall thickness so
-    // no seam shows where a floor meets the wall standing on it.
-    for room in &ROOMS {
-        let [r, g, b] = room.floor;
-        let floor = materials.add(StandardMaterial {
-            base_color: Color::srgb(r, g, b),
-            perceptual_roughness: 0.85,
-            ..default()
-        });
-
-        let span = Vec3::new(
-            room.width() + WALL_THICKNESS * 2.0,
-            0.1,
-            room.depth() + WALL_THICKNESS * 2.0,
-        );
-        decor_box(
-            &mut commands,
-            &cube,
-            &floor,
-            room.center() + Vec3::Y * -0.05,
-            span,
-        );
-        decor_box(
-            &mut commands,
-            &cube,
-            &ceiling,
-            room.center() + Vec3::Y * (ROOM_HEIGHT + 0.05),
-            span,
-        );
-        let center = room.center() + Vec3::Y * (ROOM_HEIGHT + 0.05);
-        commands.spawn((
-            ceiling::spray_barrier(center - span * 0.5, center + span * 0.5),
-            crate::until_we_leave_the_lab(),
-        ));
-    }
-
-    // Walls, cut around their doorways.
-    for run in &WALLS {
-        for (from, to) in run.segments() {
-            let length = to - from;
-            if length <= 0.0 {
-                continue;
-            }
-            solid_box(
-                &mut commands,
-                &cube,
-                &wall,
-                run.point((from + to) * 0.5) + Vec3::Y * (ROOM_HEIGHT * 0.5),
-                run.extent(length, ROOM_HEIGHT),
-                true,
-            );
-        }
-    }
-
-    for (run, center) in doorways() {
-        // Fill the wall above the opening. Without this you see straight over
-        // the top of every internal wall into the next room's ceiling void.
-        let header = ROOM_HEIGHT - DOOR_HEIGHT;
-        decor_box(
-            &mut commands,
-            &cube,
-            &wall,
-            run.point(center) + Vec3::Y * (DOOR_HEIGHT + header * 0.5),
-            run.extent(DOOR_WIDTH, header),
-        );
-
-        // A painted threshold, so a doorway reads as a doorway from across the
-        // room. This replaces the single hazard stripe the one-room lab had:
-        // with five rooms, what a floor stripe is for is telling you where the
-        // exits are, and now every doorway says so.
-        let threshold = if run.along_x {
-            Vec3::new(DOOR_WIDTH, 0.02, WALL_THICKNESS + 0.4)
-        } else {
-            Vec3::new(WALL_THICKNESS + 0.4, 0.02, DOOR_WIDTH)
-        };
-        decor_box(
-            &mut commands,
-            &cube,
-            &stripe,
-            run.point(center) + Vec3::Y * 0.005,
-            threshold,
-        );
-    }
-
-    // Lighting. A few warm points beat one bright source for making the
-    // primitive geometry read as a room.
-    commands.insert_resource(GlobalAmbientLight {
-        color: Color::srgb(0.62, 0.68, 0.80),
-        brightness: 220.0,
-        ..default()
-    });
-
-    for (index, room) in ROOMS.iter().enumerate() {
-        let [r, g, b] = room.light;
-        let base_color = Color::srgb(r, g, b);
-        for spot in light_spots(room) {
-            commands.spawn((
-                PointLight {
-                    intensity: 260_000.0,
-                    range: 18.0,
-                    // Only the hall casts shadows. Eleven shadow-mapped points
-                    // is a lot of render target for a lab you can cross in six
-                    // seconds, and the side rooms read fine on their tint alone.
-                    shadow_maps_enabled: index == HALL,
-                    color: base_color,
-                    ..default()
-                },
-                Transform::from_translation(spot),
-                LabLight {
-                    base_color,
-                    base_intensity: 260_000.0,
-                    tint: None,
-                },
-                crate::until_we_leave_the_lab(),
-            ));
-        }
-    }
-}
-
 /// The station has enough lights in view that Bevy's GPU light clustering
 /// outgrew its first Z-slice list a few minutes into two playtests in a row,
 /// resized mid-frame and lit a few frames wrong. Start it at the size it grew
@@ -1571,21 +1190,6 @@ pub struct LabLight {
     /// A colour an antagonist has cast over its room (`arc::tells`). Red
     /// alert pulls from this instead of `base_color` while it is set.
     pub tint: Option<Color>,
-}
-
-/// Ceiling light positions for a room: one every few metres along its long
-/// axis, so a fifteen-metre hall is not lit by a single hotspot.
-fn light_spots(room: &Room) -> Vec<Vec3> {
-    const SPACING: f32 = 5.5;
-
-    let center = room.center();
-    let count = (room.width() / SPACING).ceil().max(1.0);
-    let step = room.width() / count;
-    let first = room.min_x + step * 0.5;
-
-    (0..count as usize)
-        .map(|index| Vec3::new(first + index as f32 * step, ROOM_HEIGHT - 0.35, center.z))
-        .collect()
 }
 
 /// Collision and authored-model geometry at one concrete placement.
@@ -1639,8 +1243,9 @@ fn placement_transform(base: Vec3, facing: Vec3) -> Transform {
     Transform::from_translation(base).with_rotation(Quat::from_rotation_y(facing.x.atan2(facing.z)))
 }
 
-/// The supported no-map layout, expressed through the same stable-id registry
-/// populated by TrenchBroom in the default build.
+/// Where each machine stands on the map, for a machine whose replicated
+/// transform has not arrived yet and for the starter glassware. The map is held
+/// to these spots by `the_map_still_places_every_machine`.
 fn legacy_machine_spots() -> MachineSpots {
     let hall = &ROOMS[HALL];
     let north = |room: &Room, x: f32| {
@@ -1758,7 +1363,7 @@ fn legacy_machine_spots() -> MachineSpots {
         MachineKind::ALL
             .into_iter()
             .all(|kind| spots.iter().any(|(_, placement)| placement.kind == kind)),
-        "the fallback registry must represent every machine kind",
+        "the legacy registry must represent every machine kind",
     );
     spots
 }
@@ -1847,11 +1452,9 @@ struct MachineVisual;
 /// export folder — one string, so a move of the kit is one edit.
 pub(crate) const STATION_KIT: &str = "3dassets/station_starter_kit/glb";
 
-/// Primitive fixture assets plus the authored machine scenes.
+/// The authored machine scenes.
 #[derive(Resource)]
 pub(crate) struct MachineAssets {
-    cube: Handle<Mesh>,
-    bench: Handle<StandardMaterial>,
     chem_master: Handle<WorldAsset>,
     packager: Handle<WorldAsset>,
     glassware_rack: Handle<WorldAsset>,
@@ -1885,24 +1488,12 @@ impl MachineAssets {
     }
 }
 
-pub(crate) fn load_machine_assets(
-    mut commands: Commands,
-    asset_server: Res<AssetServer>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
+pub(crate) fn load_machine_assets(mut commands: Commands, asset_server: Res<AssetServer>) {
     let model = |file: &'static str| {
         asset_server.load(GltfAssetLabel::Scene(0).from_asset(format!("{STATION_KIT}/{file}")))
     };
 
     commands.insert_resource(MachineAssets {
-        cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
-        bench: materials.add(StandardMaterial {
-            base_color: Color::srgb(0.30, 0.33, 0.38),
-            perceptual_roughness: 0.6,
-            metallic: 0.3,
-            ..default()
-        }),
         chem_master: model("machine_chem_master_5000.glb"),
         packager: model("machine_packager.glb"),
         glassware_rack: model("machine_glassware_rack.glb"),
@@ -1916,24 +1507,6 @@ pub(crate) fn load_machine_assets(
         mailbox: model("machine_mailbox.glb"),
         synthesis_bench: model("decor_chem_clean_workbench.glb"),
     });
-}
-
-/// Plain benches, so the rooms are not just corridors.
-///
-/// Scenery rather than equipment: no state, nothing to replicate, and the
-/// server needs them present to collide against.
-fn spawn_fixtures(mut commands: Commands, assets: Res<MachineAssets>) {
-    // Shelving down the storeroom's west wall.
-    for z in [3.1f32, 4.9] {
-        solid_box(
-            &mut commands,
-            &assets.cube,
-            &assets.bench,
-            Vec3::new(ROOMS[PREP].min_x + 0.5, 0.45, z),
-            Vec3::new(1.0, 0.9, 1.4),
-            false,
-        );
-    }
 }
 
 /// Authority-local identity used to reconcile hot-reloaded map markers.
@@ -2784,57 +2357,6 @@ mod tests {
         }
     }
 
-    /// Whether the wall line through `from..to` is unbroken, counting every run
-    /// lying on it. An edge may take more than one run to cover: the hall's west
-    /// side is a shared wall down to the reaction bay's corner and an outer wall
-    /// from there on, which is two runs on the same line.
-    fn line_is_covered(along_x: bool, fixed: f32, from: f32, to: f32) -> bool {
-        let mut spans: Vec<(f32, f32)> = WALLS
-            .iter()
-            .filter(|run| run.along_x == along_x && (run.fixed - fixed).abs() < 0.001)
-            .map(|run| (run.from, run.to))
-            .collect();
-        // The public hatch's counter stands in the hall/lobby wall.
-        if along_x && (fixed - COUNTER_DROP_Z).abs() < 0.001 {
-            spans.push(PUBLIC_HATCH);
-        }
-        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-        let mut reached = from;
-        for (start, end) in spans {
-            if start > reached + 0.001 {
-                break;
-            }
-            reached = reached.max(end);
-        }
-        reached >= to - 0.001
-    }
-
-    #[test]
-    fn every_room_is_walled_in() {
-        // Walls are hand-written spans, so a mistyped coordinate leaves a hole
-        // rather than a compile error. Every edge of every room has to be walled
-        // along its whole length or the suite leaks into the void — doorways
-        // excepted, which `every_doorway_is_a_door_to_somewhere` covers.
-        for room in &ROOMS {
-            let edges = [
-                (true, room.min_z, room.min_x, room.max_x),
-                (true, room.max_z, room.min_x, room.max_x),
-                (false, room.min_x, room.min_z, room.max_z),
-                (false, room.max_x, room.min_z, room.max_z),
-            ];
-
-            for (along_x, fixed, from, to) in edges {
-                let axis = if along_x { "z" } else { "x" };
-                assert!(
-                    line_is_covered(along_x, fixed, from, to),
-                    "{}'s {axis} = {fixed} edge from {from} to {to} is not walled all the way",
-                    room.name
-                );
-            }
-        }
-    }
-
     #[test]
     fn every_doorway_is_a_door_to_somewhere() {
         // A door cut into the wrong wall is a hole to space; a door cut past the
@@ -3065,8 +2587,6 @@ mod tests {
         let lobby = &ROOMS[LOBBY];
         for (what, spot) in [
             ("the counter queue", COUNTER_SPOT),
-            #[cfg(not(feature = "trenchbroom"))]
-            ("the medbay drop", MEDBAY_DROP),
             // The produce courier unloads a lane over from the order queue.
             ("the courier lane", COUNTER_SPOT - Vec3::X * 1.1),
         ] {

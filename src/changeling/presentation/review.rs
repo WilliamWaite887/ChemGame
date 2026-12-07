@@ -39,7 +39,6 @@ fn seed(
             &crate::crew::CrewDef {
                 name: "Changeling review".into(),
                 role: "Cargo".into(),
-                color: [0.6, 0.4, 0.2],
             },
             0.0,
         );

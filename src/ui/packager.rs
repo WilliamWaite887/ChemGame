@@ -312,7 +312,7 @@ const LINE_HEIGHT: f32 = 248.0;
 const RESTOCK_WIDTH: f32 = 30.0;
 
 /// One station on the main line, titled, on the section background.
-fn station(
+pub(super) fn station(
     parent: &mut ChildSpawnerCommands,
     node: Node,
     title: impl Bundle,

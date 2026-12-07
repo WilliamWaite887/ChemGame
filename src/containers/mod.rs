@@ -14,7 +14,7 @@ use bevy_replicon::prelude::*;
 use chem_sim::{resolve_step, ResolveReport, Solution, Units};
 use serde::{Deserialize, Serialize};
 
-use crate::audio::{EmitWorldSfx, Sfx};
+use crate::audio::{emit_world_sfx, EmitWorldSfx, Sfx};
 use crate::body::{Bloodstream, Body};
 use crate::chem_data::ChemDb;
 use crate::interaction::{InteractRequested, Interactable};
@@ -28,12 +28,6 @@ use crate::AppState;
 /// Where a carried container sits in view: low and to the right, clear of the
 /// crosshair so it never blocks what you are aiming at.
 const HOLD_OFFSET: Vec3 = Vec3::new(0.26, -0.20, -0.5);
-
-fn emit_world_sfx(sounds: &mut Option<ResMut<Messages<EmitWorldSfx>>>, sound: Sfx, position: Vec3) {
-    if let Some(sounds) = sounds {
-        sounds.write(EmitWorldSfx::new(sound, position));
-    }
-}
 
 fn hand_sound(container: Option<&Container>) -> Sfx {
     if container

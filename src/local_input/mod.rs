@@ -179,7 +179,6 @@ pub(crate) struct LocalInputFrame {
     pub controller: ControllerSource,
     held: u64,
     pressed: u64,
-    released: u64,
     consumed: u64,
     suppressed_controller: u64,
     suppressed_keyboard: u64,
@@ -193,9 +192,6 @@ impl LocalInputFrame {
     }
     pub fn pressed(&self, action: Action) -> bool {
         self.pressed & action.bit() != 0 && self.consumed & action.bit() == 0
-    }
-    pub fn released(&self, action: Action) -> bool {
-        self.released & action.bit() != 0
     }
     pub fn take(&mut self, action: Action) -> bool {
         let active = self.pressed(action);
@@ -212,7 +208,6 @@ impl LocalInputFrame {
     }
     fn update_digital(&mut self, held: u64) {
         self.pressed = held & !self.held;
-        self.released = self.held & !held;
         self.held = held;
         self.consumed = 0;
     }
@@ -888,10 +883,10 @@ mod tests {
             .take(Action::Interact));
         app.world_mut().get_mut::<Window>(window).unwrap().focused = false;
         app.update();
-        assert!(app
+        assert!(!app
             .world()
             .resource::<LocalInputFrame>()
-            .released(Action::Interact));
+            .held(Action::Interact));
         app.world_mut().get_mut::<Window>(window).unwrap().focused = true;
         app.update();
         assert!(!app
@@ -943,7 +938,7 @@ mod tests {
         app.update();
         let frame = app.world().resource::<LocalInputFrame>();
         assert_eq!(frame.movement, Vec2::ZERO);
-        assert!(frame.released(Action::Interact));
+        assert!(!frame.held(Action::Interact));
     }
     #[test]
     fn fractional_movement_and_diagonal_cap_are_preserved() {
@@ -953,7 +948,7 @@ mod tests {
         assert!(deadzone(Vec2::ONE).length() <= 1.00001);
     }
     #[test]
-    fn activation_is_consumed_once_and_release_edges_are_retained() {
+    fn activation_is_consumed_once_per_press() {
         let mut frame = LocalInputFrame::default();
         frame.update_digital(Action::Confirm.bit());
         assert!(frame.take(Action::Confirm));
@@ -961,7 +956,6 @@ mod tests {
         frame.update_digital(Action::Confirm.bit());
         assert!(!frame.pressed(Action::Confirm));
         frame.update_digital(0);
-        assert!(frame.released(Action::Confirm));
         assert!(!frame.held(Action::Confirm));
     }
     #[test]

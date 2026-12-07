@@ -88,10 +88,6 @@ pub(crate) fn support_crew() -> &'static [(&'static str, &'static str)] {
     FLUFF_CREW
 }
 
-/// Uniform tint. Presentation only — `CrewAssets::theme_for` picks the actual
-/// model, and an unrecognised role lands on the neutral one.
-const FLUFF_COLOR: [f32; 3] = [0.62, 0.66, 0.74];
-
 /// Gives the Bridge and each currently migrated department their support cast.
 ///
 /// Registered beside `populate_departments` and under the *same* run conditions,
@@ -126,7 +122,6 @@ pub(super) fn populate_fluff_posts(
         let def = CrewDef {
             name: (*name).to_string(),
             role: (*role).to_string(),
-            color: FLUFF_COLOR,
         };
         let crew = spawn_crew_member(&mut commands, &def, 0.0);
         commands.entity(crew).insert((

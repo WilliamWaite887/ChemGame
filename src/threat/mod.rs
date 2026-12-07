@@ -214,7 +214,6 @@ pub struct ScriptedVisit<'a> {
     pub context: crate::order_intake::RequestContext,
     pub name: &'a str,
     pub role: &'a str,
-    pub color: [f32; 3],
     pub reagent: chem_sim::ReagentId,
     pub amount_units: u32,
     pub plea: String,
@@ -302,7 +301,6 @@ pub fn dispatch_scripted_visit(
     let identity = crate::crew::CrewDef {
         name: visit.name.to_string(),
         role: visit.role.to_string(),
-        color: visit.color,
     };
     let crew = crate::crew::recall_or_spawn_crew_member(commands, residents, &identity, 0.0)?;
     let amount = crate::orders::deliverable_amount(
@@ -530,7 +528,7 @@ impl Countdown {
 
     /// Seconds left, if armed. Test-only today — `crisis`'s "the warning
     /// elapsing afflicts a real victim" needs to know how far to advance.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn remaining(&self) -> Option<f32> {
         self.remaining
     }

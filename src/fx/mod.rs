@@ -440,7 +440,7 @@ fn apply_camera_fx(
             *warp = screen_warp::screen_warp_for(&blood.0, calm, t);
         }
         if let Some(mut grading) = grading {
-            screen_warp::grade_for(&blood.0, t, &mut *grading);
+            screen_warp::grade_for(&blood.0, t, &mut grading);
         }
 
         // Hazard shake: a random jolt, strongest the instant it lands.

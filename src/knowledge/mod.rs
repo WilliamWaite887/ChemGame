@@ -407,7 +407,7 @@ impl Knowledge {
     /// Every dispensable reagent the chemist can actually draw from right
     /// now — everything at or below the current dispenser tier. Not
     /// necessarily all of them.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn dispensable(&self, data: &ChemData) -> HashSet<ReagentId> {
         data.reagents
             .iter()
@@ -640,7 +640,6 @@ impl Knowledge {
     ///
     /// This is the set worth asking for: reachable with one experiment, but
     /// not yet written down.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn frontier(&self, data: &ChemData) -> Vec<ReactionId> {
         let available = self.available_reagents(data);
         data.reactions

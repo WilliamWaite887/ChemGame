@@ -4,9 +4,7 @@ use crate::arc::{AntagId, Campaign, CampaignArc, CampaignId};
 use crate::body::Body;
 use crate::chem_data::ChemDb;
 use crate::containers::{ActiveHand, CarrySlot, Container, InventorySlot};
-use crate::interaction::{
-    authority_segment_blocked, authority_target_in_reach, InteractRequested, Interactable, REACH,
-};
+use crate::interaction::{authority_target_in_reach, InteractRequested, Interactable, REACH};
 use crate::lab::{CrisisSpots, MapReady, Solid};
 use crate::player::Chemist;
 use crate::radio::{RadioChannel, RadioEntry, RadioLog};
@@ -452,14 +450,11 @@ pub(crate) fn clean_residue(
                 target_transform.translation,
                 REACH,
             )
-            || solids.iter().any(|(at, solid)| {
-                authority_segment_blocked(
-                    actor_transform.translation,
-                    target_transform.translation,
-                    at.translation,
-                    solid.half_extents,
-                )
-            })
+            || !crate::interaction::clear_line(
+                actor_transform.translation,
+                target_transform.translation,
+                &solids,
+            )
         {
             continue;
         }

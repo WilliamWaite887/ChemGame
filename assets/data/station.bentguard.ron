@@ -12,7 +12,6 @@
 (
     name: "Cadet Ferreira",
     role: "Security",
-    color: (0.24, 0.32, 0.48),
 
     // Rarer than the other minors. Every one of these is a felony for both of
     // you, and a station where the same officer turns up every four minutes

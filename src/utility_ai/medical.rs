@@ -11,8 +11,7 @@ use bevy::prelude::*;
 
 use super::department::{control_for_resident, DepartmentRoster};
 use super::jobs::{
-    JobBoard, JobCapability, JobDomain, JobTicket, JobTicketId, JobTicketState, NpcJobProfile,
-    UtilitySpots,
+    JobBoard, JobCapability, JobDomain, JobTicket, JobTicketId, JobTicketState, UtilitySpots,
 };
 use super::{
     interrupt_utility_action, stable_text_key, try_handoff, ActionResult, ActionTarget,
@@ -372,10 +371,6 @@ fn reset_medical_response(
     for bed in MEDICAL_BEDS {
         reservations.release_key(&ReservationKey(format!("utility.spot.{bed}")));
     }
-}
-
-fn medical_profile(name: &str) -> Option<NpcJobProfile> {
-    MEDICAL_ROSTER.profile_for(name)
 }
 
 fn activate_medical_response(
@@ -2638,6 +2633,11 @@ fn repair_interrupted_medical_cases(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utility_ai::NpcJobProfile;
+
+    fn medical_profile(name: &str) -> Option<NpcJobProfile> {
+        MEDICAL_ROSTER.profile_for(name)
+    }
     use crate::body::{Bloodstream, Body};
     use crate::crew::{CrewPosts, ErrandResolved};
     use crate::utility_ai::{
@@ -4153,7 +4153,6 @@ mod tests {
             carrier: requester,
             beneficiary: patient,
             source: Some(source),
-            container: Entity::from_bits(501),
             result: FulfillmentApplicationResult::Applied,
             helpful: true,
             harmful: false,
@@ -4235,7 +4234,6 @@ mod tests {
             carrier: requester,
             beneficiary: patient,
             source: Some(source),
-            container: Entity::from_bits(503),
             result: FulfillmentApplicationResult::Applied,
             helpful: true,
             harmful: false,
@@ -4278,7 +4276,6 @@ mod tests {
             carrier: requester,
             beneficiary: patient,
             source: Some(source),
-            container: Entity::from_bits(503),
             result: FulfillmentApplicationResult::Applied,
             helpful: true,
             harmful: false,
@@ -4319,7 +4316,6 @@ mod tests {
             carrier: requester,
             beneficiary: patient,
             source: Some(source),
-            container: Entity::from_bits(502),
             result: FulfillmentApplicationResult::Applied,
             helpful: true,
             harmful: false,
@@ -4376,7 +4372,6 @@ mod tests {
             carrier: requester,
             beneficiary: patient,
             source: Some(source),
-            container: Entity::from_bits(502),
             result: FulfillmentApplicationResult::Applied,
             helpful: true,
             harmful: true,

@@ -166,7 +166,6 @@ pub struct SpyScript {
 pub struct OperativeDef {
     pub name: String,
     pub role: String,
-    pub color: [f32; 3],
 }
 
 /// One cover identity for the operative.
@@ -174,7 +173,6 @@ pub struct OperativeDef {
 pub struct CoverDef {
     pub name: String,
     pub role: String,
-    pub color: [f32; 3],
     /// How lines refer to them before a name is known: "technician".
     pub noun: String,
 }
@@ -298,7 +296,6 @@ pub struct SpyLines {
     pub clamp_tag: String,
     /// Read off the searched crate's tag: names the operative.
     pub crate_tag: String,
-    pub canvass_named: String,
 }
 
 impl SpyScript {
@@ -794,16 +791,6 @@ fn in_player_view(chemist: &Transform, target: Vec3) -> bool {
     }
 }
 
-fn clear_line(from: Vec3, to: Vec3, solids: &Query<(&Transform, &Solid)>) -> bool {
-    !solids.iter().any(|(transform, solid)| {
-        crate::interaction::authority_segment_blocked(
-            from,
-            to,
-            transform.translation,
-            solid.half_extents,
-        )
-    })
-}
 
 /// Down, or in Medical's hands: either way they cannot resist being secured.
 fn helpless(body: &Body, blood: Option<&Bloodstream>, in_medical: bool) -> bool {
@@ -1130,16 +1117,18 @@ fn drive_operation(
     // What the station can see him doing. A clamp is "being fitted" from the
     // moment he starts on it, and costs a module then; coming back to one he
     // was already fitting costs nothing more.
-    if op.phase == SpyPhase::InstallTamper && op.tamper == TamperState::None {
-        if op.tamper_stock > 0 && performing(action, acts::Step::Fit, op.campaign) {
-            op.tamper_stock -= 1;
-            // Reported only when someone sees it (`case`).
-            op.tamper = TamperState::Installing;
-            // A replacement is a new visible clamp, not a new lab trace.
-            // Resuming a half-fitted module never enters this branch.
-            op.tamper_reported = false;
-            op.panel_check_in = None;
-        }
+    if op.phase == SpyPhase::InstallTamper
+        && op.tamper == TamperState::None
+        && op.tamper_stock > 0
+        && performing(action, acts::Step::Fit, op.campaign)
+    {
+        op.tamper_stock -= 1;
+        // Reported only when someone sees it (`case`).
+        op.tamper = TamperState::Installing;
+        // A replacement is a new visible clamp, not a new lab trace.
+        // Resuming a half-fitted module never enters this branch.
+        op.tamper_reported = false;
+        op.panel_check_in = None;
     }
     // A fight lasts only while he is free, on his feet and named.
     let mut fighting = fighting;
@@ -1221,7 +1210,7 @@ fn drive_operation(
                 && chemist.translation.distance(at) <= script.witness_metres
                 && in_player_view(chemist, at)
                 && (chemist.translation.y - at.y).abs() < SAME_DECK_BAND + crate::crew::BODY_OFFSET
-                && clear_line(chemist.translation, at, &solids)
+                && crate::interaction::clear_line(chemist.translation, at, &solids)
         });
         if seen {
             op.exposed = true;
@@ -1283,7 +1272,7 @@ fn drive_operation(
                     && chemist.translation.distance(at) <= FIGHT_METRES
                     && (chemist.translation.y - at.y).abs()
                         < SAME_DECK_BAND + crate::crew::BODY_OFFSET
-                    && clear_line(chemist.translation, at, &solids)
+                    && crate::interaction::clear_line(chemist.translation, at, &solids)
             })
             .min_by(|a, b| {
                 a.1.translation
@@ -1420,7 +1409,7 @@ fn handle_spy_interactions(
                 player_at,
                 target,
                 crate::interaction::REACH,
-            ) && clear_line(player_at, target, &solids)
+            ) && crate::interaction::clear_line(player_at, target, &solids)
         };
 
         if let Ok((device, transform)) = devices.get(request.target) {
@@ -1761,7 +1750,6 @@ fn spawn_operative(commands: &mut Commands, script: &SpyScript, op: &SpyOperatio
     let def = CrewDef {
         name: cover.name.clone(),
         role: cover.role.clone(),
-        color: cover.color,
     };
     let entity = crate::crew::spawn_crew_member(commands, &def, 0.0);
     let seed = crate::utility_ai::stable_text_key(&cover.name) ^ op.campaign.0;

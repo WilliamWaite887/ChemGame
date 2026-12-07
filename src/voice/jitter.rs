@@ -134,11 +134,6 @@ impl JitterBuffer {
         self.cursor.is_some()
     }
 
-    /// Whether anything is currently being played out.
-    pub fn is_active(&self) -> bool {
-        self.cursor.is_some() || !self.held.is_empty()
-    }
-
     /// Forgets everything, including which stream was playing.
     ///
     /// For a speaker going away entirely. A new talk-spurt does not need this
@@ -459,7 +454,7 @@ mod tests {
         buffer.next_action();
         buffer.reset();
         assert_eq!(buffer.held(), 0);
-        assert!(!buffer.is_active());
+        assert!(!buffer.is_playing());
         assert_eq!(buffer.next_action(), FrameAction::Silence);
     }
 

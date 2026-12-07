@@ -1,5 +1,4 @@
 // Equipment approaches are a content contract, not just arbitrary reachable points.
-#[cfg(feature = "trenchbroom")]
 #[test]
 fn all_department_work_approaches_face_the_matching_fixture() {
     let map = parse();

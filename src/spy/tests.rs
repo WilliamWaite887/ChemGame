@@ -1858,11 +1858,6 @@ fn a_canvass_attribution_does_not_replace_lab_identification() {
         .unwrap();
     step(&mut app, 0.5);
     assert!(!op(&app).exposed);
-    let name = op(&app).cover(&script()).name.clone();
-    assert!(!radio_has(
-        &app,
-        &script().lines.canvass_named.replace("{name}", &name)
-    ));
     assert!(app.world().resource::<Campaign>().sole().exposed.is_empty());
 }
 

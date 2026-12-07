@@ -151,8 +151,8 @@ pub(super) fn restore_holds(
             if held.is_none() && committed {
                 continue;
             }
-            if *owner == ControlOwner::UtilityAction {
-                if crate::utility_ai::interrupt_utility_action(
+            if *owner == ControlOwner::UtilityAction
+                && crate::utility_ai::interrupt_utility_action(
                     &mut commands,
                     entity,
                     action,
@@ -162,9 +162,8 @@ pub(super) fn restore_holds(
                     LocomotionOwner::None,
                 )
                 .is_err()
-                {
-                    continue;
-                }
+            {
+                continue;
             }
             if *owner == ControlOwner::ScriptedErrand && held.is_none() {
                 commands.entity(entity).remove::<CrewRoute>().insert((
@@ -538,7 +537,7 @@ mod tests {
         let (mut app, suspect, _) = app();
         arrest(&mut app);
         tick(&mut app, 60.0);
-        let encoded = ron::to_string(&*app.world().resource::<SecurityCaseState>()).unwrap();
+        let encoded = ron::to_string(app.world().resource::<SecurityCaseState>()).unwrap();
         let saved: SecurityCaseState = ron::from_str(&encoded).unwrap();
         let remaining = saved.investigations[0].arrests[0].remaining;
         assert!((remaining - 120.0).abs() < 0.1);

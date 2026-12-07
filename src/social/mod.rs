@@ -18,7 +18,7 @@ use crate::containers::{
     active_hand_item, item_in_hand, ActiveHand, Container, ContainerKind, InventorySlot,
 };
 use crate::crew::{Ambient, CrewMember, CrewPhase, CrewRoute};
-use crate::interaction::{authority_segment_blocked, InteractRequested, Interactable};
+use crate::interaction::{InteractRequested, Interactable};
 use crate::net::is_authority;
 use crate::orders::{Department, Shift};
 use crate::player::Chemist;
@@ -1329,14 +1329,7 @@ fn observe_actions(
                 continue;
             }
             let eye = transform.translation + Vec3::Y * 1.3;
-            let blocked = solids.iter().any(|(solid_transform, solid)| {
-                authority_segment_blocked(
-                    eye,
-                    position,
-                    solid_transform.translation,
-                    solid.half_extents,
-                )
-            });
+            let blocked = !crate::interaction::clear_line(eye, position, &solids);
             if blocked {
                 continue;
             }

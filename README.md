@@ -136,7 +136,7 @@ Save schemas persist selected fields; geometry and presentation are rebuilt. Acc
 
 `world_state` loads before default spawning and restores as players/fixtures become available. It captures in `PostUpdate`, autosaves changes every two seconds, and flushes on exit. Content resources survive menu transitions; session state is cleared.
 
-Authoring lives in `assets/data/*.ron`, `assets/maps/`, and the model/texture/audio directories. The default `trenchbroom` feature loads the authored station; `--no-default-features` supports a compact fallback. Shipping `packed-assets` builds use the authenticated pack reader and [release/assets.ron](release/assets.ron) manifest.
+Authoring lives in `assets/data/*.ron`, `assets/maps/`, and the model/texture/audio directories. The station is authored in TrenchBroom (`assets/maps/lab.map`). Shipping `packed-assets` builds use the authenticated pack reader and [release/assets.ron](release/assets.ron) manifest.
 
 ## Development and deeper references
 

@@ -14,7 +14,6 @@ use bevy::prelude::*;
 use bevy::render::render_resource::PrimitiveTopology;
 
 use super::Bounds;
-#[cfg(feature = "trenchbroom")]
 use super::{LabLight, MapReady};
 use crate::AppState;
 
@@ -44,20 +43,11 @@ pub(super) struct CeilingPlugin;
 impl Plugin for CeilingPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(OnEnter(AppState::Playing), load_materials);
-        #[cfg(feature = "trenchbroom")]
         app.add_systems(
             Update,
             dress_map_ceiling
                 .run_if(in_state(AppState::Playing))
                 .run_if(resource_exists::<MapReady>),
-        );
-        #[cfg(not(feature = "trenchbroom"))]
-        app.add_systems(
-            OnEnter(AppState::Playing),
-            dress_legacy_ceiling
-                .after(super::spawn_shell)
-                .after(load_materials)
-                .run_if(crate::session::career_session),
         );
     }
 }
@@ -66,16 +56,13 @@ impl Plugin for CeilingPlugin {
 pub(super) struct CeilingMaterials(pub(super) [Handle<StandardMaterial>; 4]);
 
 #[derive(Component)]
-#[cfg(feature = "trenchbroom")]
 struct CeilingDressed;
 
 /// The visible roof is also the endpoint for installed equipment services.
 /// Keeping this on the map root gives connections the same reload lifetime.
 #[derive(Component)]
-#[cfg(feature = "trenchbroom")]
 pub(super) struct CeilingSurfaces(Vec<RoofPatch>);
 
-#[cfg(feature = "trenchbroom")]
 impl CeilingSurfaces {
     pub(super) fn height_at(&self, point: Vec3) -> Option<f32> {
         self.0
@@ -135,7 +122,6 @@ fn load_materials(
     commands.insert_resource(CeilingMaterials([casing, metal, recess, diffuser]));
 }
 
-#[cfg(feature = "trenchbroom")]
 fn roof_patches(brushes: &[bevy_trenchbroom::brush::Brush]) -> Vec<RoofPatch> {
     use bevy_trenchbroom::brush::ConvexHull;
 
@@ -170,10 +156,8 @@ fn roof_patches(brushes: &[bevy_trenchbroom::brush::Brush]) -> Vec<RoofPatch> {
         .collect()
 }
 
-#[cfg(feature = "trenchbroom")]
 type UndressedRoofs = (With<super::tb::LabWorldspawn>, Without<CeilingDressed>);
 
-#[cfg(feature = "trenchbroom")]
 fn dress_map_ceiling(
     mut commands: Commands,
     material: Option<Res<CeilingMaterials>>,
@@ -203,31 +187,6 @@ fn dress_map_ceiling(
             .entity(root)
             .insert((CeilingDressed, CeilingSurfaces(patches)));
     }
-}
-
-#[cfg(not(feature = "trenchbroom"))]
-fn dress_legacy_ceiling(
-    mut commands: Commands,
-    material: Res<CeilingMaterials>,
-    mut meshes: ResMut<Assets<Mesh>>,
-) {
-    let patches = visible_patches(
-        super::ROOMS
-            .iter()
-            .map(|room| RoofPatch {
-                bounds: Bounds {
-                    min_x: room.min_x,
-                    max_x: room.max_x,
-                    min_z: room.min_z,
-                    max_z: room.max_z,
-                },
-                height: super::ROOM_HEIGHT,
-            })
-            .collect(),
-    );
-    let lights: Vec<Vec3> = super::ROOMS.iter().flat_map(super::light_spots).collect();
-    let dressing = build_dressing(&patches, &lights);
-    spawn_dressing(&mut commands, &mut meshes, &material, None, dressing);
 }
 
 /// Subtract the already-covered area. The station's broad roof overlaps the
@@ -582,7 +541,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "trenchbroom")]
     #[test]
     fn authored_roofs_cover_the_station_with_bounded_geometry() {
         use bevy::math::DVec3;

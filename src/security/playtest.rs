@@ -47,12 +47,8 @@ pub(super) fn install(app: &mut App) {
 }
 
 fn output(world: &World) -> std::path::PathBuf {
-    let role = match world.resource::<crate::net::LaunchMode>() {
-        crate::net::LaunchMode::Singleplayer => "solo",
-        crate::net::LaunchMode::Join(_) => "client",
-        _ => "host",
-    };
-    std::path::PathBuf::from("target/security-raid-playtest").join(role)
+    std::path::PathBuf::from("target/security-raid-playtest")
+        .join(world.resource::<crate::net::LaunchMode>().role())
 }
 
 fn finish(world: &mut World, text: String, failed: bool) {

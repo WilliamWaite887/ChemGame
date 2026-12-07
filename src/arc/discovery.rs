@@ -35,14 +35,7 @@ pub fn crew_sighting<'a>(
             from.distance(at) <= range
                 && (from.y - at.y).abs() < SAME_DECK_BAND
                 && !crate::air::smoke_hides(smoke, *from, at)
-                && !solids.iter().any(|(transform, solid)| {
-                    crate::interaction::authority_segment_blocked(
-                        *from,
-                        at,
-                        transform.translation,
-                        solid.half_extents,
-                    )
-                })
+                && crate::interaction::clear_line(*from, at, solids)
         })
         .min_by(|a, b| a.1.distance(at).total_cmp(&b.1.distance(at)))
         .map(|(member, _)| Witness {

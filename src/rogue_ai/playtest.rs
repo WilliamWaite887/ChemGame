@@ -65,12 +65,7 @@ fn input(
 }
 
 fn output(world: &World) -> std::path::PathBuf {
-    let role = match world.resource::<LaunchMode>() {
-        LaunchMode::Singleplayer => "solo",
-        LaunchMode::Join(_) => "client",
-        _ => "host",
-    };
-    std::path::PathBuf::from("target/joyeuse-playtest").join(role)
+    std::path::PathBuf::from("target/joyeuse-playtest").join(world.resource::<LaunchMode>().role())
 }
 
 fn shot(world: &mut World, name: &str) {

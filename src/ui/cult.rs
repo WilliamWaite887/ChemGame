@@ -14,6 +14,117 @@ pub(super) fn register(app: &mut App) {
     );
 }
 
+pub(crate) fn sync_hud(
+    mut commands: Commands,
+    state: Res<State<crate::AppState>>,
+    presentation: Query<&RitualPresentation>,
+    roots: Query<Entity, With<RitualHud>>,
+    mut labels: Query<(&mut Text, &mut TextColor), With<RitualHudText>>,
+    mut vitals: Query<&mut Node, With<super::VitalsPanel>>,
+    mut rails: Query<
+        &mut Node,
+        (
+            With<super::MachineReferenceRail>,
+            Without<super::VitalsPanel>,
+        ),
+    >,
+    windows: Query<&Window>,
+) {
+    let finale = (*state.get() == crate::AppState::Playing)
+        .then(|| {
+            presentation
+                .iter()
+                .find(|state| state.phase == RitualPhase::Finale)
+        })
+        .flatten();
+    // Leave both the condition bars and the fixed rite card readable.
+    let bottom = px(if finale.is_some() { 160 } else { 16 });
+    for mut node in &mut vitals {
+        if node.bottom != bottom {
+            node.bottom = bottom;
+        }
+    }
+    let small_finale = windows
+        .iter()
+        .next()
+        .filter(|window| finale.is_some() && window.height() <= 800.0);
+    let alignment = if small_finale.is_some() {
+        AlignSelf::FlexStart
+    } else {
+        AlignSelf::Center
+    };
+    let max_height =
+        small_finale.map_or(Val::Auto, |window| px((window.height() - 384.0).max(180.0)));
+    for mut node in &mut rails {
+        if node.align_self != alignment {
+            node.align_self = alignment;
+        }
+        if node.max_height != max_height {
+            node.max_height = max_height;
+        }
+    }
+    let Some(finale) = finale else {
+        for root in &roots {
+            commands.entity(root).despawn();
+        }
+        return;
+    };
+    let caption = format!(
+        "CHAPEL RITE\nTime remaining: {}:{:02}\nSeal: {} / {} u",
+        finale.seconds_left / 60,
+        finale.seconds_left % 60,
+        finale.treated.as_f32(),
+        finale.needed.as_f32()
+    );
+    let color = if finale.seconds_left <= 30 {
+        Color::srgb(1.0, 0.32, 0.28)
+    } else if finale.seconds_left <= 60 {
+        Color::srgb(1.0, 0.72, 0.25)
+    } else {
+        super::TEXT
+    };
+    if roots.is_empty() {
+        commands
+            .spawn((
+                RitualHud,
+                Pickable::IGNORE,
+                super::projected::AvoidProjected,
+                Node {
+                    position_type: PositionType::Absolute,
+                    right: px(16),
+                    bottom: px(52),
+                    width: px(300),
+                    padding: UiRect::all(px(12)),
+                    ..default()
+                },
+                BackgroundColor(super::PANEL_BG),
+                GlobalZIndex(35),
+                crate::until_we_leave_the_lab(),
+            ))
+            .with_children(|parent| {
+                parent.spawn((
+                    RitualHudText,
+                    Pickable::IGNORE,
+                    Text::new(caption),
+                    TextFont {
+                        font_size: FontSize::Px(18.0),
+                        ..default()
+                    },
+                    TextColor(color),
+                ));
+            });
+    } else {
+        for (mut text, mut text_color) in &mut labels {
+            if text.0 != caption {
+                text.0.clone_from(&caption);
+            }
+            if text_color.0 != color {
+                text_color.0 = color;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,116 +247,5 @@ mod tests {
                 .count(),
             0
         );
-    }
-}
-
-pub(crate) fn sync_hud(
-    mut commands: Commands,
-    state: Res<State<crate::AppState>>,
-    presentation: Query<&RitualPresentation>,
-    roots: Query<Entity, With<RitualHud>>,
-    mut labels: Query<(&mut Text, &mut TextColor), With<RitualHudText>>,
-    mut vitals: Query<&mut Node, With<super::VitalsPanel>>,
-    mut rails: Query<
-        &mut Node,
-        (
-            With<super::MachineReferenceRail>,
-            Without<super::VitalsPanel>,
-        ),
-    >,
-    windows: Query<&Window>,
-) {
-    let finale = (*state.get() == crate::AppState::Playing)
-        .then(|| {
-            presentation
-                .iter()
-                .find(|state| state.phase == RitualPhase::Finale)
-        })
-        .flatten();
-    // Leave both the condition bars and the fixed rite card readable.
-    let bottom = px(if finale.is_some() { 160 } else { 16 });
-    for mut node in &mut vitals {
-        if node.bottom != bottom {
-            node.bottom = bottom;
-        }
-    }
-    let small_finale = windows
-        .iter()
-        .next()
-        .filter(|window| finale.is_some() && window.height() <= 800.0);
-    let alignment = if small_finale.is_some() {
-        AlignSelf::FlexStart
-    } else {
-        AlignSelf::Center
-    };
-    let max_height =
-        small_finale.map_or(Val::Auto, |window| px((window.height() - 384.0).max(180.0)));
-    for mut node in &mut rails {
-        if node.align_self != alignment {
-            node.align_self = alignment;
-        }
-        if node.max_height != max_height {
-            node.max_height = max_height;
-        }
-    }
-    let Some(finale) = finale else {
-        for root in &roots {
-            commands.entity(root).despawn();
-        }
-        return;
-    };
-    let caption = format!(
-        "CHAPEL RITE\nTime remaining: {}:{:02}\nSeal: {} / {} u",
-        finale.seconds_left / 60,
-        finale.seconds_left % 60,
-        finale.treated.as_f32(),
-        finale.needed.as_f32()
-    );
-    let color = if finale.seconds_left <= 30 {
-        Color::srgb(1.0, 0.32, 0.28)
-    } else if finale.seconds_left <= 60 {
-        Color::srgb(1.0, 0.72, 0.25)
-    } else {
-        super::TEXT
-    };
-    if roots.is_empty() {
-        commands
-            .spawn((
-                RitualHud,
-                Pickable::IGNORE,
-                super::projected::AvoidProjected,
-                Node {
-                    position_type: PositionType::Absolute,
-                    right: px(16),
-                    bottom: px(52),
-                    width: px(300),
-                    padding: UiRect::all(px(12)),
-                    ..default()
-                },
-                BackgroundColor(super::PANEL_BG),
-                GlobalZIndex(35),
-                crate::until_we_leave_the_lab(),
-            ))
-            .with_children(|parent| {
-                parent.spawn((
-                    RitualHudText,
-                    Pickable::IGNORE,
-                    Text::new(caption),
-                    TextFont {
-                        font_size: FontSize::Px(18.0),
-                        ..default()
-                    },
-                    TextColor(color),
-                ));
-            });
-    } else {
-        for (mut text, mut text_color) in &mut labels {
-            if text.0 != caption {
-                text.0.clone_from(&caption);
-            }
-            if text_color.0 != color {
-                text_color.0 = color;
-            }
-        }
     }
 }

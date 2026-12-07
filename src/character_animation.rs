@@ -1074,7 +1074,7 @@ impl ReactionSelection {
             *self = Self::default();
             return Collapsed;
         }
-        self.held += dt.max(0.0).min(1.0);
+        self.held += dt.clamp(0.0, 1.0);
         let mut candidate: Option<Reaction> = None;
         // Explicit order is the tie-break; never depend on hash iteration.
         for reaction in [

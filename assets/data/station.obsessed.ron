@@ -4,7 +4,6 @@
 (
     name: "Adair Voss",
     role: "Service",
-    color: (0.58, 0.30, 0.62),
     gap_multiplier: (10.0, 16.0),
     visits: [
         (

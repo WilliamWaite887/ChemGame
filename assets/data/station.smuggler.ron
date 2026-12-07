@@ -5,7 +5,6 @@
 (
     name: "Deckhand Prewitt",
     role: "Cargo",
-    color: (0.70, 0.54, 0.30),
 
     // Rarer than an ordinary order, more frequent than a main antagonist's
     // thread — a minor should be background you get used to, not an event.

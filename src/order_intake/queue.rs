@@ -45,7 +45,6 @@ impl Plugin for OrderQueuePlugin {
                     .run_if(in_state(AppState::Playing))
                     .run_if(resource_exists::<MapReady>),
             );
-        #[cfg(feature = "trenchbroom")]
         app.add_systems(
             Update,
             collect_paths
@@ -55,7 +54,6 @@ impl Plugin for OrderQueuePlugin {
     }
 }
 
-#[cfg(feature = "trenchbroom")]
 fn collect_paths(
     mut paths: ResMut<QueuePaths>,
     points: Query<(&crate::lab::tb::QueuePoint, &Transform)>,
@@ -213,7 +211,7 @@ fn assign_positions(
         } else {
             &paths.medical
         };
-        // The compact no-map fallback still has a real line, oriented to its window.
+        // Until the map's queue path arrives, a straight line out from the window.
         let fallback = [
             station.queue_position(2.0),
             station.queue_position(2.0) - station.transform.rotation * Vec3::Z * 50.0,
