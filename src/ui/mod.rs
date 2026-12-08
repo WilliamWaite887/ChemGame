@@ -23,7 +23,10 @@ use crate::containers::{
     BACKPACK_SLOTS,
 };
 use crate::crew::CrewMember;
-use crate::interaction::{leave_machine, Interactable, InteractionMode, LeaveMachineRequested};
+use crate::interaction::{
+    leave_machine, Interactable, InteractionMode, LocalMachineVisit, MachinePanelAction,
+    MachinePanelRequested,
+};
 use crate::knowledge::{
     product_name, reaction_categories, BuyHintRequested, Knowledge, RecipeDiscovered,
     UnlockAllRequested, UpgradeDispenserRequested, DISPENSE_PURITY, HINT_COST,
@@ -89,12 +92,14 @@ mod analyzer;
 mod beaker;
 mod board;
 mod carry_grid;
+mod coop;
 mod chemmaster;
 mod delivery;
 mod grinder;
 mod hotbar;
 mod hud_orders;
 mod locker;
+mod machine_access;
 mod radio_feed;
 mod reaction_chamber;
 mod recipe_book;
@@ -341,6 +346,7 @@ impl Plugin for UiPlugin {
                     reference::guide::update.after(crate::recipe_focus::evaluate_local),
                     incident_page::update_selection,
                     sync_panel,
+                    machine_access::disable_buttons,
                     restore_panel_scroll,
                     crew_directory::restore_state,
                     recipe_book::restore_focus,
@@ -365,6 +371,7 @@ impl Plugin for UiPlugin {
                     focus_card::patch,
                     reference::update_readouts,
                     reference::waypoint::update.after(reference::guide::update),
+                    coop::update_markers,
                 ),
                 update_phase_banner,
                 (update_order_queue, update_ai_request_slot, fit_order_queue).chain(),
@@ -380,7 +387,13 @@ impl Plugin for UiPlugin {
                 announce_discoveries,
                 incident_page::announce,
                 announce_accepting_toggle,
-                (announce_mailbox_full, show_toasts, expire_toasts).chain(),
+                (
+                    announce_mailbox_full,
+                    coop::announce_handoff,
+                    show_toasts,
+                    expire_toasts,
+                )
+                    .chain(),
                 tooltip::update_tooltips,
             )
                 .chain()
@@ -485,6 +498,11 @@ pub(crate) enum ButtonTone {
 #[derive(Component, Clone)]
 #[allow(private_interfaces)]
 pub(crate) enum PanelAction {
+    MachineAccess(MachinePanelAction),
+    BatchPicker(Entity),
+    SendAnalyzerBatch(Entity, Entity),
+    DismissAnalyzerBatch(Entity),
+    UseNextBeaker(Entity, Option<Entity>),
     SetAmount(Units),
     Dispense(ReagentId),
     /// Acidic (`true`) or basic buffer on the beaker in this slot.
@@ -1074,6 +1092,7 @@ pub(crate) struct BookView {
     /// Click-to-select then click-to-place rather than drag-and-drop: it is
     /// less code, and it works on a controller without a cursor.
     pub(crate) held_slot: Option<CarrySlot>,
+    batch_picker: Option<Entity>,
     category: BookSection,
     /// The accepted order the chemist is working toward, by the crew member
     /// carrying it. Every method that would satisfy it glows. Stale once that
@@ -1242,6 +1261,13 @@ struct PanelViews<'w, 's> {
     amount: Res<'w, packager::AmountDraft>,
     packager_scroll: Query<'w, 's, (&'static packager::ScrollArea, &'static ScrollPosition)>,
     reports: Query<'w, 's, &'static crate::analysis_reports::AnalyzerSnapshot>,
+    accounts: Query<'w, 's, &'static crate::player::PlayerAccount>,
+    teammates:
+        Query<'w, 's, (Entity, &'static crate::player::PlayerAccount), With<crate::player::Player>>,
+    handoffs: Query<'w, 's, &'static crate::coop_signals::AnalyzerHandoff>,
+    recent_move: Option<Res<'w, crate::coop_signals::RecentContainerMove>>,
+    handoff_result: Option<Res<'w, crate::coop_signals::HandoffResult>>,
+    fills: Query<'w, 's, (), With<crate::machines::Filling>>,
     report_outputs: Query<'w, 's, &'static crate::analysis_reports::ReportOutput>,
     panes: Query<'w, 's, &'static ScrollPosition, (With<ScrollPane>, Without<SkipScrollRestore>)>,
     children: Query<'w, 's, &'static Children>,
@@ -1326,6 +1352,10 @@ pub struct LastPanel(PanelSignature);
 #[derive(PartialEq)]
 struct PanelSignature {
     mode: InteractionMode,
+    access: Option<machine_access::PanelStatus>,
+    batch: coop::BatchPanel,
+    recent_move: Option<String>,
+    filling: bool,
     container: Option<Entity>,
     contents: Vec<(ReagentId, Units)>,
     /// Per-reagent purity and pH fingerprints. The HPLC renders these values,
@@ -1495,6 +1525,10 @@ struct PanelSignature {
 impl Default for PanelSignature {
     fn default() -> Self {
         PanelSignature {
+            access: None,
+            batch: Default::default(),
+            recent_move: None,
+            filling: false,
             // Deliberately unreachable: the default must differ from any real
             // state, or the first frame with no panel open would compare equal
             // and skip the despawn of a panel left over from last frame. A
@@ -2368,9 +2402,7 @@ fn sync_panel(
     let slot = loaded_entity.and_then(|entity| containers.get(entity).ok());
     let loaded = slot.map(|(container, _)| container);
     let marked = slot.and_then(|(_, marked)| marked);
-    // The Mixing Chamber's second beaker. `slotted_container_b` simply never
-    // matches for any other machine, since only the Mixing Chamber ever gets
-    // an `InSlotB` in the first place.
+    // The next beaker on a Packager or the second delivery tray.
     let loaded_entity_b = open_machine.and_then(|machine| slotted_container_b(machine, &slotted.b));
     let loaded_b = loaded_entity_b
         .and_then(|entity| containers.get(entity).ok())
@@ -2394,6 +2426,14 @@ fn sync_panel(
     let reacting_c =
         loaded_c.is_some_and(|container| chem_sim::is_reacting(&container.solution, &db.reactions));
     let machine_parts = open_machine.and_then(|machine| machines.get(machine).ok());
+    let local_actor = storage.local.iter().next();
+    let access = machine_parts
+        .filter(|(machine, ..)| machine.kind.has_shared_panel())
+        .zip(local_actor)
+        .map(|((machine, ..), actor)| {
+            machine_access::PanelStatus::read(machine, actor, &views.accounts)
+        });
+    let filling = open_machine.is_some_and(|machine| views.fills.contains(machine));
     let analyzer_report = open_machine
         .and_then(|machine| views.reports.get(machine).ok())
         .filter(|snapshot| loaded_entity == Some(snapshot.item))
@@ -2497,6 +2537,48 @@ fn sync_panel(
         InteractionMode::UsingMachine(_) => carried_items(&storage, &containers),
         _ => Vec::new(),
     };
+    let show_batch = open_machine.is_some()
+        || (matches!(mode, InteractionMode::ReadingBook(_)) && views.book.tab == BookTab::Backpack);
+    let batch = if let Some(actor) = local_actor.filter(|_| show_batch) {
+        let item = if let Some(selected) = views.book.held_slot {
+            carried.iter().find(|(slot, item)| *slot == selected && matches!(item.art, ItemArt::Container(kind) if crate::coop_signals::can_handoff(kind))).map(|(_, item)| item.item)
+        } else {
+            loaded_entity.filter(|_| {
+                loaded.is_some_and(|container| crate::coop_signals::can_handoff(container.kind))
+            })
+        };
+        let mut teammates = Vec::new();
+        if item.is_some() {
+            teammates.extend(
+                views
+                    .teammates
+                    .iter()
+                    .filter(|(peer, _)| *peer != actor)
+                    .map(|(peer, account)| (peer, crate::player::display_name(account.0))),
+            );
+            teammates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        }
+        coop::BatchPanel {
+            item,
+            picker: views.book.batch_picker,
+            teammates,
+            received: views.handoffs.get(actor).ok().copied(),
+            result: views
+                .handoff_result
+                .as_ref()
+                .and_then(|notice| notice.0)
+                .map(|(result, _)| result),
+        }
+    } else {
+        coop::BatchPanel::default()
+    };
+    let recent_move = views
+        .recent_move
+        .as_ref()
+        .and_then(|moves| moves.0)
+        .zip(local_actor)
+        .filter(|((notice, _), _)| Some(notice.station) == open_machine)
+        .map(|((notice, _), actor)| coop::container_move_text(notice, actor, &views.accounts));
 
     // Only while the manual is open, like `carried` above.
     let book_orders: Vec<BookOrder> = match mode {
@@ -2568,6 +2650,10 @@ fn sync_panel(
     let drawer = views.book.notebook.drawer == Some(mode);
     let rail = !drawer && machine_parts.is_some_and(|(machine, ..)| reference::is_docked(machine.kind, wide));
     let signature = PanelSignature {
+        access: access.clone(),
+        batch: batch.clone(),
+        recent_move: recent_move.clone(),
+        filling,
         packaging: views.packaging.clone(),
         amount_draft: views.amount.clone(),
         // No temperature: drift rebuilt the whole panel every few frames and
@@ -2817,6 +2903,7 @@ fn sync_panel(
             &views.icons,
             entrance,
             &carried,
+            &batch,
             &book_orders,
             focused_order,
             &board.station_snapshot(views.book.stock_department.unwrap_or(Department::Medical)),
@@ -3005,6 +3092,13 @@ fn sync_panel(
                                     });
                                 });
                             panel.spawn(accent_rule(accent));
+                            if let Some(access) = &access {
+                                access.draw(panel);
+                            }
+                            batch.draw(panel);
+                            if let Some(notice) = &recent_move {
+                                panel.spawn(label(notice.clone(), 13.0, TEXT_SECONDARY));
+                            }
                             if show_guide {
                                 if let Some(instruction) = &guide.instruction {
                                     reference::next_action(panel, fonts, instruction);
@@ -3054,6 +3148,13 @@ fn sync_panel(
                                             );
                                         }
                                         MachineKind::Packager => {
+                                            packager::trays(
+                                                body,
+                                                loaded_entity,
+                                                loaded_entity_b.zip(loaded_b),
+                                                loaded_entity_c.zip(loaded_c),
+                                                filling,
+                                            );
                                             packager::body(
                                                 body,
                                                 &db,
@@ -3204,6 +3305,10 @@ fn sync_panel(
                                     loaded_entity_b.is_some(),
                                     loaded_entity_c.is_some(),
                                 ],
+                                local_actor.is_some_and(|actor| {
+                                    machine.access.visit(actor).is_some()
+                                        && machine.operator_turn(actor).is_none()
+                                }),
                             );
                         });
 
@@ -3564,6 +3669,7 @@ enum HoldInput {
 #[derive(Resource, Default)]
 struct EmptyHold {
     target: Option<(Entity, MachineSlot)>,
+    turn: u64,
     input: Option<HoldInput>,
     held: f32,
     /// Set on completion so one long press fires once, not repeatedly.
@@ -3607,7 +3713,8 @@ fn tick_hold_buttons(
     mouse: Res<ButtonInput<MouseButton>>,
     actions: Option<Res<crate::local_input::LocalInputFrame>>,
     focus: Res<bevy::input_focus::InputFocus>,
-    modes: Query<&InteractionMode, With<LocalPlayer>>,
+    modes: Query<(Entity, &InteractionMode), With<LocalPlayer>>,
+    machines: Query<&Machine>,
     buttons: Query<(Entity, Ref<Interaction>, &PanelAction, &Children), With<HoldToConfirm>>,
     any_button: Query<(), With<Button>>,
     mut fills: Query<&mut Node, With<HoldFill>>,
@@ -3615,18 +3722,33 @@ fn tick_hold_buttons(
     mut empty: MessageWriter<EmptyRequested>,
     mut play: MessageWriter<PlaySfx>,
 ) {
-    let machine = modes.iter().find_map(|mode| mode.claimed_machine());
+    let operating = modes.iter().find_map(|(actor, mode)| {
+        let InteractionMode::UsingMachine(machine) = *mode else {
+            return None;
+        };
+        let turn = machines.get(machine).ok()?.operator_turn(actor)?;
+        Some((machine, turn))
+    });
+    let machine = operating.map(|(machine, _)| machine);
+    if hold.target.is_some() && operating != hold.target.map(|(machine, _)| (machine, hold.turn)) {
+        *hold = EmptyHold::default();
+    }
 
     // A fresh press starts a hold: mouse-down for a mouse, the one-frame
     // synthetic press for a controller.
     if hold.input.is_none() {
         let pressed = buttons
             .iter()
-            .filter(|(_, interaction, ..)| **interaction == Interaction::Pressed)
+            .filter(|(_, interaction, ..)| {
+                **interaction == Interaction::Pressed
+                    && interaction.is_changed()
+                    && (!mouse.pressed(MouseButton::Left) || mouse.just_pressed(MouseButton::Left))
+            })
             .find_map(|(_, _, action, _)| empty_slot(action));
-        if let (Some(machine), Some(slot)) = (machine, pressed) {
+        if let (Some((machine, turn)), Some(slot)) = (operating, pressed) {
             *hold = EmptyHold {
                 target: Some((machine, slot)),
+                turn,
                 input: Some(if mouse.pressed(MouseButton::Left) {
                     HoldInput::Mouse
                 } else {
@@ -3692,7 +3814,11 @@ fn tick_hold_buttons(
             hold.fired = true;
             play.write(PlaySfx(Sfx::UiClick));
             if let Some((machine, slot)) = target {
-                empty.write(EmptyRequested { machine, slot });
+                empty.write(EmptyRequested {
+                    machine,
+                    slot,
+                    turn: hold.turn,
+                });
             }
         }
     }
@@ -3951,7 +4077,10 @@ struct PanelMessages<'w> {
     requisition: MessageWriter<'w, RequisitionRequested>,
     npc_requisition: MessageWriter<'w, NpcRequisitionRequested>,
     underworld: MessageWriter<'w, crate::antagonist::UnderworldPurchaseRequested>,
-    leave_machine: MessageWriter<'w, LeaveMachineRequested>,
+    machine_access: MessageWriter<'w, MachinePanelRequested>,
+    batch_handoff: Option<ResMut<'w, Messages<crate::coop_signals::BatchHandoffRequested>>>,
+    dismiss_batch: Option<ResMut<'w, Messages<crate::coop_signals::DismissBatchHandoff>>>,
+    next_beaker: Option<ResMut<'w, Messages<crate::machines::packaging::UseStagedBeaker>>>,
     unlock_all: MessageWriter<'w, UnlockAllRequested>,
     buy_hint: MessageWriter<'w, BuyHintRequested>,
     answer_approach: MessageWriter<'w, crate::utility_ai::AnswerApproachRequested>,
@@ -3964,7 +4093,7 @@ struct PanelMessages<'w> {
 fn handle_panel_clicks(
     buttons: Query<(Entity, &Interaction, &PanelAction, Option<&ButtonTone>), Changed<Interaction>>,
     mut modes: Query<(Entity, &mut InteractionMode), With<LocalPlayer>>,
-    mut machine_views: ParamSet<(Query<&mut Machine>, Query<(Entity, &Machine)>)>,
+    machine_views: Query<(Entity, &Machine)>,
     mut out: PanelMessages,
     thermostats: Query<&Thermostat>,
     // Read-only mirrors of `handle_eject`'s own occupancy check - client-side,
@@ -3986,6 +4115,10 @@ fn handle_panel_clicks(
     mut amount_draft: ResMut<packager::AmountDraft>,
     activation: crate::menu::ControlActivation,
     accepted: Query<&crate::order_intake::AcceptedOrder>,
+    (mut local_visit, transfer_items): (
+        Option<ResMut<LocalMachineVisit>>,
+        machine_access::TransferItems,
+    ),
 ) {
     let (mut social_view, mut shop_view) = directories;
     let Some((player, mut mode)) = modes.iter_mut().next() else {
@@ -3996,15 +4129,30 @@ fn handle_panel_clicks(
         _ => None,
     };
     let shop_board = machine_views
-        .p1()
         .iter()
         .find(|(_, machine)| machine.kind == MachineKind::StandingBoard)
         .map(|(entity, _)| entity);
+    let station = open_machine
+        .and_then(|machine| machine_views.get(machine).ok())
+        .map(|(_, machine)| machine);
+    let turn = station
+        .and_then(|machine| machine.operator_turn(player))
+        .unwrap_or_default();
+    let visit = station.and_then(|machine| machine.access.visit(player));
 
     for (entity, interaction, action, tone) in &buttons {
         if *interaction != Interaction::Pressed
             || tone == Some(&ButtonTone::Disabled)
             || !activation.accepts(entity)
+            || station.is_some_and(|machine| {
+                !machine_access::allows_action(
+                    action,
+                    player,
+                    machine,
+                    &transfer_items,
+                    book.held_slot,
+                )
+            })
         {
             continue;
         }
@@ -4022,10 +4170,11 @@ fn handle_panel_clicks(
                 });
                 continue;
             }
-            // Career-wide like the hint purchase, so it goes out before the
-            // machine guard even though the button lives on the ChemMaster.
             PanelAction::UpgradeDispenser => {
-                out.upgrade_dispenser.write(UpgradeDispenserRequested);
+                if let Some(machine) = open_machine {
+                    out.upgrade_dispenser
+                        .write(UpgradeDispenserRequested { machine, turn });
+                }
                 continue;
             }
             PanelAction::UnlockAll => {
@@ -4406,8 +4555,41 @@ fn handle_panel_clicks(
                 // A pick-up made in the machine's carried footer must not
                 // reappear as a half-made move on the backpack tab.
                 book.held_slot = None;
-                let mut machines = machine_views.p0();
-                leave_machine(player, &mut mode, &mut machines, &mut out.leave_machine);
+                leave_machine(
+                    &mut mode,
+                    local_visit.as_deref_mut(),
+                    &mut out.machine_access,
+                );
+                return;
+            }
+            PanelAction::MachineAccess(action) => {
+                if let (Some(machine), Some(visit)) = (open_machine, visit) {
+                    out.machine_access.write(MachinePanelRequested {
+                        machine,
+                        visit: Some(visit),
+                        action: *action,
+                    });
+                }
+                return;
+            }
+            PanelAction::BatchPicker(item) => {
+                book.batch_picker = (book.batch_picker != Some(*item)).then_some(*item);
+                return;
+            }
+            PanelAction::SendAnalyzerBatch(item, recipient) => {
+                if let Some(writer) = out.batch_handoff.as_deref_mut() {
+                    writer.write(crate::coop_signals::BatchHandoffRequested {
+                        item: *item,
+                        recipient: *recipient,
+                    });
+                }
+                book.batch_picker = None;
+                return;
+            }
+            PanelAction::DismissAnalyzerBatch(item) => {
+                if let Some(writer) = out.dismiss_batch.as_deref_mut() {
+                    writer.write(crate::coop_signals::DismissBatchHandoff { item: *item });
+                }
                 return;
             }
             _ => {}
@@ -4430,40 +4612,49 @@ fn handle_panel_clicks(
         match action {
             PanelAction::SetAmount(units) => {
                 out.set_amount.write(crate::machines::SetDispenseAmount {
+                    turn,
                     machine,
                     amount: *units,
                 });
             }
             PanelAction::Dispense(reagent) => {
                 out.dispense.write(DispenseRequested {
+                    turn,
                     machine,
                     reagent: *reagent,
                 });
             }
             PanelAction::AdjustPh(slot, acidic) => {
                 out.adjust_ph.write(AdjustPhRequested {
+                    turn,
                     machine,
                     slot: *slot,
                     acidic: *acidic,
                 });
             }
             PanelAction::Eject(slot) => {
-                let occupied = match slot {
-                    MachineSlot::A => slotted_container(machine, &slotted).is_some(),
-                    MachineSlot::B => slotted_container_b(machine, &slotted_b).is_some(),
-                    MachineSlot::C => slotted_container_c(machine, &slotted_c).is_some(),
+                let vessel = match slot {
+                    MachineSlot::A => slotted_container(machine, &slotted),
+                    MachineSlot::B => slotted_container_b(machine, &slotted_b),
+                    MachineSlot::C => slotted_container_c(machine, &slotted_c),
                 };
-                if occupied {
+                if let Some(item) = vessel {
                     out.eject.write(EjectRequested {
+                        visit: visit.unwrap_or_default(),
                         machine,
+                        item,
                         slot: *slot,
                     });
                 }
             }
             PanelAction::LoadSlot(slot) => {
-                if let Some(from) = book.held_slot.take() {
+                if let Some((from, item)) = book.held_slot.take()
+                    .and_then(|from| transfer_items.carried(player, from).map(|item| (from, item)))
+                {
                     out.load.write(LoadRequested {
+                        visit: visit.unwrap_or_default(),
                         machine,
+                        item,
                         slot: *slot,
                         from,
                     });
@@ -4477,6 +4668,7 @@ fn handle_panel_clicks(
             }
             PanelAction::Donate(department, review) | PanelAction::CancelDonation(department, review) => {
                 out.donate.write(crate::utility_ai::OfferAidRequested {
+                    turn,
                     department: *department,
                     review: *review,
                     cancel: matches!(action, PanelAction::CancelDonation(..)),
@@ -4484,6 +4676,7 @@ fn handle_panel_clicks(
             }
             PanelAction::Take(item) => {
                 out.take.write(TakeRequested {
+                    visit: visit.unwrap_or_default(),
                     machine,
                     item: *item,
                 });
@@ -4514,6 +4707,7 @@ fn handle_panel_clicks(
             }
             PanelAction::Tank(tank, op) => {
                 out.tank.write(crate::machines::tanks::TankRequested {
+                    turn,
                     machine,
                     tank: *tank,
                     op: *op,
@@ -4521,6 +4715,7 @@ fn handle_panel_clicks(
             }
             PanelAction::PackagerPour(into_vessel) => {
                 out.packager_pour.write(crate::machines::PackagerPourRequested {
+                    turn,
                     machine,
                     into_vessel: *into_vessel,
                 });
@@ -4542,8 +4737,12 @@ fn handle_panel_clicks(
                 packaging.amount = *units;
             }
             PanelAction::FinishPackage => {
+                if slotted_container_c(machine, &slotted_c).is_some() {
+                    continue;
+                }
                 packaging.nonce += 1;
                 out.package.write(PackageRequested {
+                    turn,
                     machine,
                     kind: packaging.kind,
                     label: (!packaging.text.trim().is_empty()).then(|| packaging.text.clone()),
@@ -4555,18 +4754,25 @@ fn handle_panel_clicks(
             PanelAction::PrintReport(report_id) => {
                 out.print
                     .write(crate::analysis_reports::PrintReportRequested {
+                        turn,
                         machine,
                         report_id: *report_id,
                     });
             }
+            PanelAction::UseNextBeaker(staged, current) => {
+                if let Some(writer) = out.next_beaker.as_deref_mut() {
+                    writer.write(crate::machines::packaging::UseStagedBeaker { machine, turn, staged: *staged, current: *current });
+                }
+            }
             PanelAction::Analyze => {
-                out.analyze.write(AnalyzeRequested { machine });
+                out.analyze.write(AnalyzeRequested { turn, machine });
             }
             PanelAction::SelectHplc(item, reagent) => {
                 hplc_view.selected = Some((*item, *reagent));
             }
             PanelAction::Purify(item, forecast) => {
                 out.purify.write(PurifyRequested {
+                    turn,
                     machine,
                     item: *item,
                     forecast: *forecast,
@@ -4574,6 +4780,7 @@ fn handle_panel_clicks(
             }
             PanelAction::Grind(only) => {
                 out.grind.write(GrindRequested {
+                    turn,
                     machine,
                     only: *only,
                 });
@@ -4582,7 +4789,7 @@ fn handle_panel_clicks(
                 let on = thermostats
                     .get(machine)
                     .is_ok_and(|thermostat| !thermostat.powered);
-                out.set_power.write(SetHeaterPower { machine, on });
+                out.set_power.write(SetHeaterPower { turn, machine, on });
             }
             // The board's own. Requests, not writes: the server owns the
             // standing, the sign and the shift, and a client that moved any of
@@ -4590,16 +4797,20 @@ fn handle_panel_clicks(
             // frame later.
             PanelAction::ToggleAcceptingOrders => {
                 out.toggle_accepting
-                    .write(ToggleAcceptingOrders { board: machine });
+                    .write(ToggleAcceptingOrders { turn, board: machine });
             }
             PanelAction::CallItAShift => {
-                out.call_it.write(CallItAShift { board: machine });
+                out.call_it.write(CallItAShift { turn, board: machine });
             }
             PanelAction::OpenUpAgain => {
-                out.open_up.write(OpenUpAgain { board: machine });
+                out.open_up.write(OpenUpAgain { turn, board: machine });
             }
             // Handled above, before the machine guard.
             PanelAction::BuyHint(_)
+            | PanelAction::MachineAccess(_)
+            | PanelAction::BatchPicker(_)
+            | PanelAction::SendAnalyzerBatch(..)
+            | PanelAction::DismissAnalyzerBatch(_)
             | PanelAction::UpgradeDispenser
             | PanelAction::UnlockAll
             | PanelAction::ShowCategory(_)

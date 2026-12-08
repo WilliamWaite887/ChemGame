@@ -57,6 +57,7 @@ pub(crate) enum Action {
     MenuWheel,
     /// Held: the backpack wheel.
     PackWheel,
+    Ping,
 }
 
 /// Wheels that stay open only while their key is held, and choose on release.
@@ -69,7 +70,7 @@ const HOLD_WHEELS: u64 = Action::MenuWheel.bit() | Action::PackWheel.bit();
 /// purpose — suppressing it cut the voice off until a fresh press.
 const HOLD_VOICE: u64 = Action::ProximityVoice.bit() | Action::HandsetVoice.bit();
 impl Action {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::Interact,
         Self::Back,
         Self::Inspect,
@@ -102,6 +103,7 @@ impl Action {
         Self::RadioLog,
         Self::MenuWheel,
         Self::PackWheel,
+        Self::Ping,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -137,6 +139,7 @@ impl Action {
             Self::RadioLog => "radio_log",
             Self::MenuWheel => "menu_wheel",
             Self::PackWheel => "pack_wheel",
+            Self::Ping => "ping",
         }
     }
     const fn bit(self) -> u64 {
@@ -413,6 +416,7 @@ fn sample(
         (Action::RadioLog, bind.radio_log),
         (Action::MenuWheel, bind.menu_wheel),
         (Action::PackWheel, bind.pack_wheel),
+        (Action::Ping, bind.ping),
         (Action::PackSlot1, KeyCode::Digit1),
         (Action::PackSlot2, KeyCode::Digit2),
         (Action::PackSlot3, KeyCode::Digit3),
@@ -442,6 +446,9 @@ fn sample(
         .read()
         .any(|event| event.y != 0.0 || event.x != 0.0);
     if matches!(context, Context::Roaming) {
+        if mouse_buttons.pressed(MouseButton::Middle) {
+            keyboard |= Action::Ping.bit();
+        }
         if mouse_buttons.pressed(MouseButton::Left) {
             keyboard |= Action::UseHand.bit();
         }
@@ -638,6 +645,32 @@ mod tests {
         app
     }
 
+    #[test]
+    fn world_ping_uses_the_bound_key_and_middle_mouse() {
+        let mut app = roaming_app();
+        let key = app.world().resource::<Settings>().bindings.ping;
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(key);
+        app.update();
+        assert!(app
+            .world_mut()
+            .resource_mut::<LocalInputFrame>()
+            .take(Action::Ping));
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(key);
+        app.update();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Middle);
+        app.update();
+        assert!(app
+            .world_mut()
+            .resource_mut::<LocalInputFrame>()
+            .take(Action::Ping));
+    }
+
     /// The mouse has to reach the semantic bitmask, not just be read by the
     /// system that wants it.
     ///
@@ -703,6 +736,7 @@ mod tests {
             "combine_hands",
             "menu_wheel",
             "pack_wheel",
+            "ping",
         ] {
             assert!(
                 actions.contains(&format!("\"{action}\" \"#{action}\"")),

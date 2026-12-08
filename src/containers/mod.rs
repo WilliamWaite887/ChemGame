@@ -66,7 +66,7 @@ impl Plugin for ContainerPlugin {
                         ensure_active_hand,
                         handle_switch_hand,
                         handle_move_item,
-                        handle_pickup,
+                        handle_pickup.after(crate::machines::handle_machine_interact),
                         handle_drop,
                         tick_armed_charges,
                         forget_emptied_loaders,
@@ -1227,9 +1227,11 @@ fn handle_pickup(
     active: Query<&ActiveHand>,
     transforms: Query<&Transform>,
     contents: Query<&Container>,
+    docked: crate::machines::DockedVesselAccess,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     let mut reserved = Vec::new();
+    let mut picked_up = std::collections::HashSet::new();
     for request in requests.read() {
         let Some(player) = chemist_entity(&chemists, request.client_id) else {
             continue;
@@ -1255,7 +1257,11 @@ fn handle_pickup(
         // Belt and braces. A stored item is hidden, so the crosshair cannot
         // land on one — but the target comes off the wire, and the server does
         // not take a client's word for what it can see.
-        if stored.contains(request.target) || custody.contains(request.target) {
+        if stored.contains(request.target)
+            || custody.contains(request.target)
+            || !docked.allows(player, request.target)
+            || picked_up.contains(&request.target)
+        {
             continue;
         }
         // The active hand first, because it is the one every verb uses: a
@@ -1267,6 +1273,7 @@ fn handle_pickup(
             continue;
         };
         reserved.push((player, slot));
+        picked_up.insert(request.target);
 
         let mut item = commands.entity(request.target);
         item.remove::<InSlot>()
@@ -1279,6 +1286,18 @@ fn handle_pickup(
             });
         if slot.is_hand() {
             item.insert(HeldBy(player));
+        }
+        if let (Some(station), Ok(vessel)) = (
+            docked.station_of(request.target),
+            contents.get(request.target),
+        ) {
+            crate::coop_signals::container_moved(
+                &mut commands,
+                station,
+                player,
+                vessel.kind,
+                crate::coop_signals::ContainerMove::Took,
+            );
         }
         if let Ok(at) = transforms
             .get(request.target)

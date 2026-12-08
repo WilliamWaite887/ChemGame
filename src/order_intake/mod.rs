@@ -689,6 +689,13 @@ impl ConversationAccess<'_, '_> {
         {
             return None;
         }
+        if self.windows.iter().any(|(machine, _)| {
+            machine.kind == crate::machines::MachineKind::DeliveryWindow
+                && machine.access.visit(entity).is_some()
+                && machine.operator_turn(entity).is_none()
+        }) {
+            return None;
+        }
         // Through the glass: the chemist is working the delivery window this
         // visitor is standing at, so reach and line of sight do not apply.
         let through_window = self.windows.iter().any(|(machine, window)| {

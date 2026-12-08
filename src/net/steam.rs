@@ -610,6 +610,16 @@ fn apply_lobby_intent(
                 create_pregame_lobby(&mut commands, &client, visibility);
             }
         }
+        lobby::LobbyCommand::SetPingColor(color) => {
+            let Some(lobby) = lobby else { return };
+            let me = client.user().steam_id();
+            if view
+                .as_ref()
+                .is_some_and(|view| view.ping_colors.is_available_to(me, color))
+            {
+                matchmaking.set_lobby_member_data(lobby, lobby::PING_COLOR_KEY, color.label());
+            }
+        }
         lobby::LobbyCommand::ToggleReady => {
             let Some(lobby) = lobby else { return };
             // Per-member data, so a guest writes their own flag without
@@ -725,6 +735,18 @@ fn poll_lobby_view(
             (member, ready)
         })
         .collect();
+    let ping_colors = lobby::LobbyPingColors::resolve(
+        members
+            .iter()
+            .map(|(member, _)| {
+                let color = matchmaking
+                    .get_lobby_member_data(lobby, *member, lobby::PING_COLOR_KEY)
+                    .and_then(|value| lobby::PingColor::from_lobby_value(&value));
+                (*member, color)
+            })
+            .collect(),
+        host,
+    );
 
     let open_slots = matchmaking
         .lobby_data(lobby, lobby::OPEN_SLOTS_KEY)
@@ -753,6 +775,8 @@ fn poll_lobby_view(
 
     let view = lobby::LobbyView {
         slots: lobby::slots(&members, host, open_slots),
+        ping_colors,
+        local_member: Some(me),
         open_slots,
         i_am_host: me == host,
         i_am_ready: members
@@ -780,6 +804,7 @@ fn poll_lobby_view(
 /// writer of the decision and no ordering question. A guest un-readying is
 /// noticed here, not acted on there.
 fn drive_host_countdown(
+    mut commands: Commands,
     client: Res<Client>,
     // `Time<Real>`, not `Time<Virtual>`: `--speed` scales the simulation and
     // must not make a lobby countdown finish early.
@@ -817,6 +842,10 @@ fn drive_host_countdown(
     if lobby::remaining(started, time.elapsed()).is_none() {
         settings.launch_at = None;
         matchmaking.delete_lobby_data(lobby, lobby::LAUNCH_AT_KEY);
+        commands.insert_resource(lobby::SessionPingColors::from_lobby(
+            view.ping_colors.clone(),
+            client.user().steam_id(),
+        ));
         // `serve_existing_lobby` builds the transport on the way in and
         // publishes `state=playing`, which is what tells the guests to dial.
         app_state.set(AppState::Playing);

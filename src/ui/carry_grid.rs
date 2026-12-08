@@ -122,24 +122,31 @@ pub(super) fn carried_footer(
     held: Option<CarrySlot>,
     carried: &[(CarrySlot, StoredItem)],
     occupied: [bool; 3],
+    viewer: bool,
 ) {
+    let storage = matches!(kind, MachineKind::Locker | MachineKind::SupplyIntake);
     let trays = match kind {
         MachineKind::DeliveryWindow => 3,
+        MachineKind::Packager => 2,
         MachineKind::ChemMaster5000
-        | MachineKind::Packager
         | MachineKind::Grinder
         | MachineKind::Analyzer
-        | MachineKind::ReactionChamber => 1,
-        MachineKind::StandingBoard
+        | MachineKind::ReactionChamber
         | MachineKind::Locker
-        | MachineKind::SupplyIntake
+        | MachineKind::SupplyIntake => 1,
+        MachineKind::StandingBoard
         | MachineKind::Mailbox
         | MachineKind::SynthesisBench
         | MachineKind::GlasswareRack => return,
     };
     panel.spawn(accent_rule(machine_accent(kind)));
     // A picked-up plant goes in the grinder's hopper, not its beaker slot.
-    let plant = kind == MachineKind::Grinder
+    let portable = carried.iter().any(|(at, item)| {
+        Some(*at) == held
+            && matches!(item.art, ItemArt::Container(kind) if kind != ContainerKind::StockTank)
+    });
+    let plant = !viewer
+        && kind == MachineKind::Grinder
         && held.is_some_and(|slot| {
             carried.iter().any(|(at, item)| {
                 *at == slot && matches!(item.stack, Some(crate::containers::StackKey::Produce(_)))
@@ -147,7 +154,7 @@ pub(super) fn carried_footer(
         });
     // No heading or how-to line: the cells explain themselves on hover, and
     // the load buttons only exist once there is something picked up to load.
-    if held.is_some() {
+    if portable || plant {
         panel
             .spawn(Node {
                 width: percent(100),
@@ -162,9 +169,20 @@ pub(super) fn carried_footer(
                     .take(trays)
                     .enumerate()
                 {
+                    if viewer && occupied[index] {
+                        continue;
+                    }
                     let verb = if occupied[index] && !plant { "Swap" } else { "Load" };
                     let target = if plant {
                         "hopper".to_string()
+                    } else if storage {
+                        if kind == MachineKind::Locker {
+                            "locker".to_string()
+                        } else {
+                            "intake".to_string()
+                        }
+                    } else if kind == MachineKind::Packager {
+                        ["active slot", "staging tray"][index].to_string()
                     } else if trays == 1 {
                         "machine".to_string()
                     } else {

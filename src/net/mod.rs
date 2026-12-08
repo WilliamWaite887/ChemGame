@@ -16,6 +16,7 @@ use std::time::SystemTime;
 
 use bevy::prelude::*;
 use bevy_replicon::prelude::*;
+use bevy_replicon::shared::backend::connected_client::NetworkId;
 use bevy_replicon_renet::netcode::{
     ClientAuthentication, NetcodeClientTransport, NetcodeServerTransport, ServerAuthentication,
     ServerConfig,
@@ -63,7 +64,7 @@ pub mod steam;
 /// Explicit revision for replicated Rust types that are not represented by
 /// the authored chemistry catalogs below. Bump it when one of those wire
 /// shapes changes incompatibly.
-const PROTOCOL_REVISION: u64 = 73;
+const PROTOCOL_REVISION: u64 = 77;
 
 /// FNV-1a is deliberately small and `const`: the protocol id is derived at
 /// compile time from every catalog whose list position crosses the wire.
@@ -609,6 +610,8 @@ impl Plugin for NetPlugin {
             .add_message::<ConnectFailed>();
 
         register_replication(app);
+        // The mapped co-op messages need Replicon's protocol registry during plugin build.
+        app.add_plugins(crate::coop_signals::CoopSignalsPlugin);
         app.add_systems(
             Update,
             (bind_accounts, resync_on_join).chain().run_if(is_authority),
@@ -676,26 +679,55 @@ fn send_account_hello(
 fn bind_accounts(
     mut commands: Commands,
     mut hello: MessageReader<FromClient<AccountHello>>,
-    clients: Query<(Entity, Option<&ConnectedAccount>), With<AuthorizedClient>>,
+    clients: Query<
+        (
+            Entity,
+            Option<&ConnectedAccount>,
+            Option<&NetworkId>,
+            Option<&lobby::PingColor>,
+        ),
+        With<AuthorizedClient>,
+    >,
     mut decisions: MessageWriter<ToClients<AccountDecision>>,
     mut disconnects: MessageWriter<DisconnectRequest>,
     // Absent for a LAN game, a singleplayer save and every existing test,
     // which is exactly the "no cap beyond the transport's own" case.
     settings: Option<Res<lobby::LobbySettings>>,
     mut looks: Option<ResMut<crate::player::PlayerLooks>>,
+    (ping_colors, steam_client, hosted): (
+        Option<Res<lobby::SessionPingColors>>,
+        Option<Res<steam::Client>>,
+        Option<Res<steam::HostedLobby>>,
+    ),
 ) {
+    if hello.is_empty() {
+        return;
+    }
     // Commands are deferred, so this frame-local map is deliberately updated
     // as hellos are accepted. Without it, two clients claiming the same ID in
     // the same packet batch would both look unbound to the ECS query.
     let mut bindings: HashMap<Entity, AccountId> = clients
         .iter()
-        .filter_map(|(entity, bound)| bound.map(|bound| (entity, bound.0)))
+        .filter_map(|(entity, bound, _, _)| bound.map(|bound| (entity, bound.0)))
         .collect();
+    let default_colors = lobby::SessionPingColors::default();
+    let ping_colors = ping_colors.as_deref().unwrap_or(&default_colors);
+    let mut used_colors = vec![ping_colors.host];
+    used_colors.extend(
+        clients
+            .iter()
+            .filter_map(|(_, bound, _, color)| bound.and(color.copied())),
+    );
+    let lobby_members = steam_client
+        .as_deref()
+        .zip(hosted.as_deref())
+        .map(|(steam, hosted)| steam.matchmaking().lobby_members(hosted.0))
+        .unwrap_or_default();
     for incoming in hello.read() {
         let ClientId::Client(client) = incoming.client_id else {
             continue;
         };
-        let Ok((_, bound)) = clients.get(client) else {
+        let Ok((_, bound, network_id, _)) = clients.get(client) else {
             disconnects.write(DisconnectRequest { client });
             continue;
         };
@@ -749,7 +781,16 @@ fn bind_accounts(
         if let (Some(look), Some(looks)) = (incoming.message.look, looks.as_deref_mut()) {
             looks.0.insert(account, look);
         }
-        commands.entity(client).insert(ConnectedAccount(account));
+        // The Steam backend uses the authenticated Steam ID as the transport ID.
+        let steam_member = hosted
+            .as_ref()
+            .and(network_id)
+            .map(|id| bevy_steamworks::SteamId::from_raw(id.get()));
+        let ping_color = ping_colors.for_guest(steam_member, &lobby_members, &used_colors);
+        used_colors.push(ping_color);
+        commands
+            .entity(client)
+            .insert((ConnectedAccount(account), ping_color));
         bindings.insert(client, account);
         decisions.write(ToClients {
             targets: SendTargets::Single(incoming.client_id),
@@ -1211,6 +1252,67 @@ mod tests {
 
     use super::*;
     use crate::containers::ContainerKind;
+
+    #[test]
+    fn networking_startup_registers_the_coop_ping_messages() {
+        use crate::coop_signals::PingRequested;
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, StatesPlugin))
+            .init_state::<AppState>()
+            .add_plugins(NetPlugin);
+        app.finish();
+
+        assert!(app.world().contains_resource::<Messages<PingRequested>>());
+        assert!(app.world().contains_resource::<Messages<FromClient<PingRequested>>>());
+    }
+
+    #[test]
+    fn guest_ping_colors_follow_their_steam_lobby_choices_through_account_binding() {
+        use bevy_replicon::shared::backend::connected_client::NetworkIdMap;
+        use bevy_steamworks::SteamId;
+        use lobby::PingColor::{Blue, Green, Yellow};
+
+        let host = SteamId::from_raw(1);
+        let first = SteamId::from_raw(2);
+        let second = SteamId::from_raw(3);
+        let choices = lobby::LobbyPingColors::resolve(
+            vec![
+                (host, Some(Yellow)),
+                (first, Some(Blue)),
+                (second, Some(Green)),
+            ],
+            host,
+        );
+        let mut app = App::new();
+        app.init_resource::<NetworkIdMap>()
+            .insert_resource(steam::HostedLobby(steam::LobbyId::from_raw(1)))
+            .insert_resource(lobby::SessionPingColors::from_lobby(choices, host))
+            .add_message::<FromClient<AccountHello>>()
+            .add_message::<ToClients<AccountDecision>>()
+            .add_message::<DisconnectRequest>()
+            .add_systems(Update, bind_accounts);
+
+        let mut joined = Vec::new();
+        for (member, color) in [(second, Green), (first, Blue)] {
+            let client = app
+                .world_mut()
+                .spawn((AuthorizedClient, NetworkId::new(member.raw())))
+                .id();
+            app.world_mut().write_message(FromClient {
+                client_id: ClientId::Client(client),
+                message: AccountHello {
+                    account: AccountId::from_bytes([member.raw() as u8; 16]),
+                    look: None,
+                },
+            });
+            joined.push((client, color));
+        }
+        app.update();
+        for (client, color) in joined {
+            assert_eq!(app.world().get::<lobby::PingColor>(client), Some(&color));
+        }
+    }
 
     /// Two apps wired together in memory, with no sockets and no renderer.
     ///
@@ -1964,6 +2066,7 @@ mod tests {
             Machine {
                 kind: crate::machines::MachineKind::ChemMaster5000,
                 in_use_by: Some(chemist),
+                access: default(),
                 disabled_for: 0.0,
             },
         ));

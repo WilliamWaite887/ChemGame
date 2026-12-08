@@ -401,7 +401,7 @@ fn spawn_joining_chemists(
 /// `ConnectedClient` is despawned by the networking backend the instant a
 /// connection drops (see its own docs), so this is the mirror image of
 /// [`spawn_joining_chemists`] rather than a poll for anything. Nothing else
-fn despawn_leaving_chemists(
+pub(crate) fn despawn_leaving_chemists(
     mut commands: Commands,
     mut gone: RemovedComponents<ConnectedClient>,
     chemists: Query<(Entity, &Chemist)>,

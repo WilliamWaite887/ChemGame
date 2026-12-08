@@ -29,7 +29,7 @@ use crate::saves::SaveSlot;
 use crate::social::{EvidenceItem, ParcelPayload, SocialParcel};
 use crate::AppState;
 
-const WORLD_FORMAT_VERSION: u32 = 13;
+const WORLD_FORMAT_VERSION: u32 = 14;
 const AUTOSAVE_SECONDS: f32 = 2.0;
 
 pub struct WorldStatePlugin;
@@ -494,6 +494,7 @@ impl MachineLocator {
 enum MachineSlot {
     Primary,
     Secondary,
+    PackagerStaging,
     Tertiary,
     Stored,
     Bench(crate::bench::BenchSocket),
@@ -1081,15 +1082,22 @@ fn restore_placed_items(
             &db,
         );
         let relation = relation.filter(|(machine, slot)| {
-            *slot != Some(MachineSlot::Secondary)
-                || machines
-                    .get(*machine)
-                    .is_ok_and(|(_, state, _, _)| state.kind != MachineKind::Packager)
+            let packager = machines
+                .get(*machine)
+                .is_ok_and(|(_, state, _, _)| state.kind == MachineKind::Packager);
+            match slot {
+                Some(MachineSlot::Secondary) => !packager,
+                Some(MachineSlot::PackagerStaging) => packager,
+                _ => true,
+            }
         });
         if let Some((machine, slot)) = relation {
             match slot {
                 Some(MachineSlot::Primary) => commands.entity(item).insert(InSlot(machine)),
                 Some(MachineSlot::Secondary) => commands.entity(item).insert(InSlotB(machine)),
+                Some(MachineSlot::PackagerStaging) => {
+                    commands.entity(item).insert(InSlotB(machine))
+                }
                 Some(MachineSlot::Tertiary) => commands.entity(item).insert(InSlotC(machine)),
                 Some(MachineSlot::Stored) => commands.entity(item).insert(Stored(machine)),
                 Some(MachineSlot::Donation(slot)) => commands
@@ -1772,7 +1780,21 @@ fn capture_world(source: &SnapshotSource, db: &ChemDb, pending: &PendingWorldSta
 
         let relation = in_slot
             .map(|slot| (slot.0, MachineSlot::Primary))
-            .or_else(|| in_slot_b.map(|slot| (slot.0, MachineSlot::Secondary)))
+            .or_else(|| {
+                in_slot_b.map(|slot| {
+                    let kind = source
+                        .machines
+                        .get(slot.0)
+                        .ok()
+                        .map(|(machine, ..)| machine.kind);
+                    let role = if kind == Some(MachineKind::Packager) {
+                        MachineSlot::PackagerStaging
+                    } else {
+                        MachineSlot::Secondary
+                    };
+                    (slot.0, role)
+                })
+            })
             .or_else(|| {
                 source
                     .slot_c
@@ -3909,6 +3931,50 @@ mod tests {
         let text = ron::ser::to_string(saved).unwrap();
         let restored: WorldSave = ron::from_str(&text).unwrap();
         assert_eq!(restored, *saved);
+    }
+
+    #[test]
+    fn packager_restores_the_new_staging_slot_and_keeps_legacy_secondary_glassware_loose() {
+        let mut world = World::new();
+        let db = db();
+        let make = |kind, slot| PlacedItemSave {
+            transform: TransformSave::from_transform(&Transform::default()),
+            placement: PlacementSave::Machine {
+                machine: MachineLocator {
+                    kind: MachineKind::Packager,
+                    position: [0.0; 3],
+                    id: None,
+                },
+                slot,
+            },
+            item: ItemSave::Container(ContainerSave::from_live(&Container::new(kind), None, &db)),
+        };
+        let pending = PendingWorldState {
+            placed: vec![
+                make(ContainerKind::LargeBeaker, MachineSlot::PackagerStaging),
+                make(ContainerKind::Bottle, MachineSlot::Tertiary),
+                make(ContainerKind::Beaker, MachineSlot::Secondary),
+            ],
+            ..default()
+        };
+        world.insert_resource(db);
+        world.insert_resource(pending);
+        let machine = world
+            .spawn((Machine::new(MachineKind::Packager), Transform::default()))
+            .id();
+        world.run_system_once(restore_placed_items).unwrap();
+        for (container, stage, output) in world
+            .query::<(&Container, Option<&InSlotB>, Option<&InSlotC>)>()
+            .iter(&world)
+        {
+            match container.kind {
+                ContainerKind::LargeBeaker => assert_eq!(stage.map(|slot| slot.0), Some(machine)),
+                ContainerKind::Bottle => assert_eq!(output.map(|slot| slot.0), Some(machine)),
+                ContainerKind::Beaker => assert!(stage.is_none() && output.is_none()),
+                _ => panic!("unexpected restored vessel"),
+            }
+        }
+        assert_eq!(world.query::<&Container>().iter(&world).count(), 3);
     }
 
     #[test]

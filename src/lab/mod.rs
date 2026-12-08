@@ -1423,8 +1423,11 @@ fn authored_container_sockets(kind: MachineKind) -> (Option<Vec3>, Option<Vec3>,
 
     match kind {
         MachineKind::ChemMaster5000 => a(Vec3::new(0.0, 1.77, 0.10)),
-        // The packager's beaker stage, drawn in `machines::packaging`.
-        MachineKind::Packager => a(crate::machines::packaging::BEAKER_STAGE),
+        MachineKind::Packager => (
+            Some(crate::machines::packaging::BEAKER_STAGE),
+            Some(crate::machines::packaging::NEXT_BEAKER_STAGE),
+            Some(crate::machines::packaging::OUTPUT_STAGE),
+        ),
         MachineKind::Grinder => a(Vec3::new(0.30, 1.14, 0.08)),
         MachineKind::Analyzer => a(Vec3::new(-0.16, 1.43, 0.04)),
         MachineKind::ReactionChamber => a(Vec3::new(0.0, 1.58, 0.13)),
@@ -1811,11 +1814,7 @@ fn align_slotted_items(machines: MachineSocketGeometry, mut items: SlottedItemTr
                         socket.map(|socket| {
                             machine.translation
                                 + socket.offset
-                                + if state.kind == MachineKind::Packager {
-                                    crate::machines::packaging::input_adjustment(container.kind)
-                                } else {
-                                    Vec3::ZERO
-                                }
+                                + packager_slot_lift(state.kind, container.kind)
                         })
                     })
             })
@@ -1824,8 +1823,12 @@ fn align_slotted_items(machines: MachineSocketGeometry, mut items: SlottedItemTr
                     machines
                         .get(slot.0)
                         .ok()
-                        .and_then(|(machine, _, socket, _, _)| {
-                            socket.map(|socket| machine.translation + socket.offset)
+                        .and_then(|(machine, _, socket, _, state)| {
+                            socket.map(|socket| {
+                                machine.translation
+                                    + socket.offset
+                                    + packager_slot_lift(state.kind, container.kind)
+                            })
                         })
                 })
             })
@@ -1834,8 +1837,12 @@ fn align_slotted_items(machines: MachineSocketGeometry, mut items: SlottedItemTr
                     machines
                         .get(slot.0)
                         .ok()
-                        .and_then(|(machine, _, _, socket, _)| {
-                            socket.map(|socket| machine.translation + socket.offset)
+                        .and_then(|(machine, _, _, socket, state)| {
+                            socket.map(|socket| {
+                                machine.translation
+                                    + socket.offset
+                                    + packager_slot_lift(state.kind, container.kind)
+                            })
                         })
                 })
             });
@@ -1845,6 +1852,14 @@ fn align_slotted_items(machines: MachineSocketGeometry, mut items: SlottedItemTr
         if transform.translation != socket {
             transform.translation = socket;
         }
+    }
+}
+
+fn packager_slot_lift(machine: MachineKind, container: crate::containers::ContainerKind) -> Vec3 {
+    if machine == MachineKind::Packager {
+        crate::machines::packaging::input_adjustment(container)
+    } else {
+        Vec3::ZERO
     }
 }
 
@@ -2038,8 +2053,8 @@ mod tests {
             (
                 MachineKind::Packager,
                 crate::machines::packaging::BEAKER_STAGE,
-                None,
-                None,
+                Some(crate::machines::packaging::NEXT_BEAKER_STAGE),
+                Some(crate::machines::packaging::OUTPUT_STAGE),
             ),
             (
                 MachineKind::Grinder,

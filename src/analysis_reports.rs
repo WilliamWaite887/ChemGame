@@ -184,6 +184,7 @@ pub struct AnalyzerSnapshot {
 pub struct ReportOutput(#[entities] pub Entity);
 #[derive(Message, Clone, Serialize, Deserialize, MapEntities)]
 pub struct PrintReportRequested {
+    pub turn: u64,
     #[entities]
     pub machine: Entity,
     pub report_id: u64,
@@ -246,6 +247,7 @@ pub(crate) fn scan(
     for request in requests.read() {
         if crate::machines::authorized_machine_actor(
             request.client_id,
+            request.turn,
             machines.get(request.machine).ok(),
             &[MachineKind::Analyzer],
             &chemists,
@@ -354,6 +356,7 @@ fn print(
         };
         let Some(player) = crate::machines::authorized_machine_actor(
             request.client_id,
+            request.turn,
             Some(machine),
             &[MachineKind::Analyzer],
             &chemists,
@@ -538,7 +541,7 @@ mod tests {
     fn analyze(app: &mut App, machine: Entity, client: ClientId) -> AnalysisReport {
         app.world_mut().write_message(FromClient {
             client_id: client,
-            message: crate::machines::AnalyzeRequested { machine },
+            message: crate::machines::AnalyzeRequested { turn: 0, machine },
         });
         app.update();
         app.world()
@@ -552,6 +555,7 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id: client,
             message: PrintReportRequested {
+                turn: 0,
                 machine,
                 report_id: id,
             },
@@ -594,7 +598,12 @@ mod tests {
         let forecast = hplc::pass(app.world().resource::<ChemDb>(), sample, kelotane).unwrap().report;
         app.world_mut().write_message(FromClient {
             client_id: client,
-            message: PurifyRequested { machine, item, forecast },
+            message: PurifyRequested {
+                turn: 0,
+                machine,
+                item,
+                forecast,
+            },
         });
         request_print(&mut app, machine, original.id, client);
         app.update();
@@ -776,7 +785,7 @@ mod tests {
         for client in [stranger, owner] {
             app.world_mut().write_message(FromClient {
                 client_id: client,
-                message: crate::machines::AnalyzeRequested { machine },
+                message: crate::machines::AnalyzeRequested { turn: 0, machine },
             });
         }
         app.update();
@@ -798,6 +807,7 @@ mod tests {
             report
         );
         let request = PrintReportRequested {
+            turn: 0,
             machine,
             report_id: report.id,
         };

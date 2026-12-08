@@ -24,6 +24,7 @@ mod chem_data;
 mod chem_world;
 mod combat;
 mod containers;
+mod coop_signals;
 mod crew;
 mod crisis;
 mod cult;

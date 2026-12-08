@@ -451,6 +451,7 @@ fn drive(world: &mut World) {
                     .entity_mut(local)
                     .insert(InteractionMode::UsingMachine(f.analyzer));
                 world.write_message(crate::machines::AnalyzeRequested {
+                    turn: 0,
                     machine: f.analyzer,
                 });
             }
@@ -473,6 +474,7 @@ fn drive(world: &mut World) {
                 {
                     if phase_age > 2.0 && once(world, f.step, 0) {
                         world.write_message(crate::analysis_reports::PrintReportRequested {
+                            turn: 0,
                             machine: f.analyzer,
                             report_id: report,
                         });

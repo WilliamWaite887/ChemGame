@@ -1083,9 +1083,10 @@ pub struct NpcRequisitionRequested {
     pub kind: NpcRequisitionKind,
 }
 
-/// Flips the "not accepting requests" sign. Either chemist can use it.
+/// Flips the "not accepting requests" sign from the board's current turn.
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct ToggleAcceptingOrders {
+    pub turn: u64,
     #[entities]
     pub board: Entity,
 }
@@ -1303,12 +1304,12 @@ fn find_role(station: &StationData, name: &str) -> String {
 
 fn handle_toggle_accepting(
     mut requests: MessageReader<FromClient<ToggleAcceptingOrders>>,
-    boards: Query<&Machine>,
+    access: BoardControl,
     mut shift: ResMut<Shift>,
     mut radio: ResMut<RadioLog>,
 ) {
     for request in requests.read() {
-        if !is_board(request.board, &boards) {
+        if !access.allows(request.board, request.client_id, request.turn) {
             continue;
         }
         shift.accepting_orders = !shift.accepting_orders;
@@ -1352,6 +1353,7 @@ fn handle_toggle_accepting(
 /// would make a mis-click on a busy counter unrecoverable.
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct CallItAShift {
+    pub turn: u64,
     #[entities]
     pub board: Entity,
 }
@@ -1359,6 +1361,7 @@ pub struct CallItAShift {
 /// Starts the next shift: snapshot reset, number up, sign back up.
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct OpenUpAgain {
+    pub turn: u64,
     #[entities]
     pub board: Entity,
 }
@@ -1483,7 +1486,7 @@ fn open_the_shift(mut shift: ResMut<Shift>, knowledge: Res<Knowledge>) {
 
 fn handle_call_it_a_shift(
     mut requests: MessageReader<FromClient<CallItAShift>>,
-    boards: Query<&Machine>,
+    access: BoardControl,
     counter: Query<
         (),
         (
@@ -1498,7 +1501,7 @@ fn handle_call_it_a_shift(
     mut radio: ResMut<RadioLog>,
 ) {
     for request in requests.read() {
-        if !is_board(request.board, &boards) {
+        if !access.allows(request.board, request.client_id, request.turn) {
             continue;
         }
         if !can_call_it(&shift, counter.iter().count()) {
@@ -1519,13 +1522,13 @@ fn handle_call_it_a_shift(
 
 fn handle_open_up_again(
     mut requests: MessageReader<FromClient<OpenUpAgain>>,
-    boards: Query<&Machine>,
+    access: BoardControl,
     knowledge: Res<Knowledge>,
     mut shift: ResMut<Shift>,
     mut radio: ResMut<RadioLog>,
 ) {
     for request in requests.read() {
-        if !is_board(request.board, &boards) {
+        if !access.allows(request.board, request.client_id, request.turn) {
             continue;
         }
         if !shift.called {
@@ -1560,6 +1563,30 @@ pub(crate) fn is_board(entity: Entity, boards: &Query<&Machine>) -> bool {
     boards
         .get(entity)
         .is_ok_and(|machine| machine.kind == MachineKind::StandingBoard)
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct BoardControl<'w, 's> {
+    boards: Query<'w, 's, &'static Machine>,
+    chemists: Query<'w, 's, (Entity, &'static crate::player::Chemist)>,
+    bodies: Query<'w, 's, &'static crate::body::Body>,
+    blood: Query<'w, 's, &'static crate::body::Bloodstream>,
+}
+
+impl BoardControl<'_, '_> {
+    fn allows(&self, board: Entity, client: ClientId, turn: u64) -> bool {
+        is_board(board, &self.boards)
+            && machines::authorized_machine_actor(
+                client,
+                turn,
+                self.boards.get(board).ok(),
+                &[MachineKind::StandingBoard],
+                &self.chemists,
+                &self.bodies,
+                &self.blood,
+            )
+            .is_some()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1607,15 +1634,41 @@ impl Plugin for ProgressPlugin {
             .add_systems(
                 PostUpdate,
                 // The physical snapshot captures this frame's bottle transfers here too.
+                //
+                // On a clock, like `world_state`'s autosave, not every frame:
+                // the save holds countdowns (Blob injury clock, JOYEUSE request
+                // timers) that change every frame, so the "unchanged, skip"
+                // check never held and a signed, fsync'd 32 KB file was
+                // rewritten 60 times a second — 3.9 ms of every frame.
                 persist_progress
                     .after(crate::arc::incidents::PublishIncidents)
                     .after(crate::arc::director::ApplyStockConsumption)
+                    .run_if(bevy::time::common_conditions::on_timer(PERSIST_INTERVAL))
                     .run_if(in_state(AppState::Playing))
+                    .run_if(crate::session::career_session)
+                    .run_if(is_authority),
+            )
+            // Quitting flushes the exact last state, as `world_state` does.
+            .add_systems(
+                Last,
+                persist_progress
+                    .run_if(on_message::<AppExit>)
+                    .run_if(in_state(AppState::Playing))
+                    .run_if(crate::session::career_session)
+                    .run_if(is_authority),
+            )
+            .add_systems(
+                OnExit(AppState::Playing),
+                persist_progress
+                    .before(crate::session::clear_session_state)
                     .run_if(crate::session::career_session)
                     .run_if(is_authority),
             );
     }
 }
+
+/// How often the career save reaches disk while playing.
+const PERSIST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `Eq` is deliberately absent: `addictions` carries the float weights that
 /// make a habit build gradually, and `persist_progress` only ever needs
@@ -3685,14 +3738,14 @@ mod tests {
 
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
-            message: ToggleAcceptingOrders { board },
+            message: ToggleAcceptingOrders { turn: 0, board },
         });
         app.update();
         assert!(app.world().resource::<Shift>().accepting_orders);
 
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
-            message: ToggleAcceptingOrders { board },
+            message: ToggleAcceptingOrders { turn: 0, board },
         });
         app.update();
         assert!(!app.world().resource::<Shift>().accepting_orders);
@@ -3721,7 +3774,7 @@ mod tests {
     fn call_it(app: &mut App, board: Entity) {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
-            message: CallItAShift { board },
+            message: CallItAShift { turn: 0, board },
         });
         app.update();
     }
@@ -3729,7 +3782,7 @@ mod tests {
     fn open_up(app: &mut App, board: Entity) {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
-            message: OpenUpAgain { board },
+            message: OpenUpAgain { turn: 0, board },
         });
         app.update();
     }
@@ -3742,7 +3795,7 @@ mod tests {
         if app.world().resource::<Shift>().accepting_orders {
             app.world_mut().write_message(FromClient {
                 client_id: ClientId::Server,
-                message: ToggleAcceptingOrders { board },
+                message: ToggleAcceptingOrders { turn: 0, board },
             });
             app.update();
         }
@@ -3753,7 +3806,7 @@ mod tests {
         if !app.world().resource::<Shift>().accepting_orders {
             app.world_mut().write_message(FromClient {
                 client_id: ClientId::Server,
-                message: ToggleAcceptingOrders { board },
+                message: ToggleAcceptingOrders { turn: 0, board },
             });
             app.update();
         }
@@ -4169,6 +4222,58 @@ mod tests {
             on_enter.graph().dependency().graph().edge_count() > 0,
             "load_progress declares no ordering — it can race the utility resets",
         );
+    }
+
+    #[test]
+    fn a_save_that_changes_every_frame_is_written_on_the_clock_and_on_quit() {
+        // The save holds countdowns that change every frame. Written whenever
+        // it changed, that was a signed, fsync'd file rewrite 60 times a second.
+        let slot = SaveSlot::new(format!(
+            "persist-cadence-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let path = slot.progress_path();
+        let mut app = App::new();
+        app.add_plugins((bevy::time::TimePlugin, StatesPlugin))
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(16),
+            ))
+            .init_state::<AppState>()
+            .init_resource::<Shift>()
+            .init_resource::<crate::arc::ThwartedAntags>()
+            .init_resource::<crate::addiction::Addictions>()
+            .insert_resource(slot.clone())
+            .add_plugins(ProgressPlugin);
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::Playing);
+        let tick = |app: &mut App, frames: u32| {
+            for _ in 0..frames {
+                app.world_mut().resource_mut::<Shift>().credits += 1;
+                app.update();
+            }
+        };
+
+        tick(&mut app, 30);
+        assert!(!path.exists(), "written before the clock came round");
+        tick(&mut app, 110);
+        assert!(path.exists(), "never written on the clock");
+        std::fs::remove_file(&path).unwrap();
+        tick(&mut app, 30);
+        assert!(!path.exists(), "rewritten every frame again");
+
+        app.world_mut()
+            .resource_mut::<NextState<AppState>>()
+            .set(AppState::MainMenu);
+        app.update();
+        let credits = app.world().resource::<Shift>().credits;
+        assert_eq!(
+            read_progress(&path).map(|save| save.credits),
+            Some(credits),
+            "quitting did not flush the last state",
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

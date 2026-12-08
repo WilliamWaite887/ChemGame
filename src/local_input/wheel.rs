@@ -1,6 +1,6 @@
 use super::*;
 
-const ENTRIES: [(Action, &str); 7] = [
+const ENTRIES: [(Action, &str); 8] = [
     (Action::Crew, "Crew"),
     (Action::Label, "Label"),
     (Action::Drop, "Drop"),
@@ -8,6 +8,7 @@ const ENTRIES: [(Action, &str); 7] = [
     (Action::Apply, "Apply"),
     (Action::RadioLog, "Radio"),
     (Action::Book, "Book"),
+    (Action::Ping, "Ping"),
 ];
 const MENUS: [(Action, &str); 3] = [
     (Action::Book, "Book"),

@@ -74,6 +74,7 @@
             "Button"
             {
                 "interact" "#interact"
+                "ping" "#ping"
                 "back" "#back"
                 "inspect" "#inspect"
                 "wheel" "#wheel"
@@ -169,6 +170,7 @@
             "pack_slot_4" "Pack slot 4"
             "pack_wheel" "Pack wheel"
             "pause" "Pause"
+            "ping" "World ping"
             "previous_tab" "Previous tab"
             "proximity_voice" "Proximity voice"
             "right" "Right"

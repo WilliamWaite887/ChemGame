@@ -968,6 +968,7 @@ pub(crate) enum MenuAction {
     LoadSave(String),
     /// Creates the Steam lobby at the chosen visibility and opens the seats.
     OpenLobby(crate::net::lobby::Visibility),
+    SetPingColor(crate::net::lobby::PingColor),
     /// A guest saying they are ready, or taking it back.
     ToggleReady,
     /// The host starting the launch countdown.
@@ -1898,7 +1899,7 @@ fn render_lobby_screen(
     error: &ConnectError,
     names: &MemberNames,
 ) {
-    use crate::net::lobby::Slot;
+    use crate::net::lobby::{PingColor, Slot};
 
     let default_view = crate::net::lobby::LobbyView::default();
     let view = view.unwrap_or(&default_view);
@@ -1937,8 +1938,13 @@ fn render_lobby_screen(
         for (slot, name) in &seats {
             panel.spawn(row()).with_children(|row| match slot {
                 Slot::Filled {
-                    ready, host: owner, ..
+                    member,
+                    ready,
+                    host: owner,
                 } => {
+                    if let Some(color) = view.ping_colors.color_for(*member) {
+                        row.spawn(crate::ui::swatch_chip(color.tint()));
+                    }
                     row.spawn(label(name.clone(), 15.0, TEXT));
                     let (status, colour) = if *owner {
                         ("HOST · READY", crate::ui::GOOD_TEXT)
@@ -1974,6 +1980,30 @@ fn render_lobby_screen(
                     if host && can_open {
                         row.spawn(button("Open", MenuAction::OpenSlot));
                     }
+                }
+            });
+        }
+
+        if let Some(member) = view.local_member {
+            panel.spawn(crate::ui::wrap_row()).with_children(|row| {
+                row.spawn(label("Ping color", 13.0, TEXT_DIM));
+                let selected = view.ping_colors.color_for(member);
+                for color in PingColor::ALL {
+                    let available = view.ping_colors.is_available_to(member, color);
+                    let tone = if available {
+                        crate::ui::ButtonTone::Choice
+                    } else {
+                        crate::ui::ButtonTone::Disabled
+                    };
+                    let mut button = row.spawn(crate::ui::styled_button(
+                        color.label(),
+                        MenuAction::SetPingColor(color),
+                        tone,
+                    ));
+                    if selected == Some(color) {
+                        button.insert(crate::ui::Selected);
+                    }
+                    button.with_child(crate::ui::swatch_chip(color.tint()));
                 }
             });
         }
@@ -2208,6 +2238,7 @@ fn handle_menu_clicks(
                 intent.0 = Some(LobbyCommand::Create(visibility));
                 screen.set(MenuScreen::Lobby);
             }
+            MenuAction::SetPingColor(color) => intent.0 = Some(LobbyCommand::SetPingColor(color)),
             MenuAction::ToggleReady => intent.0 = Some(LobbyCommand::ToggleReady),
             MenuAction::Launch => intent.0 = Some(LobbyCommand::Launch),
             MenuAction::CancelLaunch => intent.0 = Some(LobbyCommand::CancelLaunch),
@@ -2930,6 +2961,10 @@ mod tests {
         // one — every menu test here runs with no Steam in the world at all.
         // Each button's whole job is to leave an intent behind.
         for (action, expected) in [
+            (
+                MenuAction::SetPingColor(crate::net::lobby::PingColor::Green),
+                LobbyCommand::SetPingColor(crate::net::lobby::PingColor::Green),
+            ),
             (MenuAction::ToggleReady, LobbyCommand::ToggleReady),
             (MenuAction::Launch, LobbyCommand::Launch),
             (MenuAction::CancelLaunch, LobbyCommand::CancelLaunch),

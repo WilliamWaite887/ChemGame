@@ -358,14 +358,20 @@ fn drive(world: &mut World) {
             let open = matches!(world.get::<InteractionMode>(local), Some(InteractionMode::UsingMachine(machine)) if *machine == fixture.intake);
             if local == fixture.worker && open && age > 2.0 {
                 shot(world, "1-intake-action");
-                if let Some(review) = world
-                    .get::<crate::utility_ai::DonationReview>(fixture.intake)
-                    .filter(|review| review.can_donate() && !world.resource::<Run>().offered)
-                {
+                let turn = world
+                    .get::<crate::machines::Machine>(fixture.intake)
+                    .and_then(|machine| machine.operator_turn(fixture.worker));
+                if let (Some(turn), Some(review)) = (
+                    turn,
+                    world
+                        .get::<crate::utility_ai::DonationReview>(fixture.intake)
+                        .filter(|review| review.can_donate() && !world.resource::<Run>().offered),
+                ) {
                     let line = review.bottles.first().expect("one bottle at intake");
                     assert_eq!((line.take, line.keep), (Units::whole(25), DOSE));
                     let review = review.revision;
                     world.write_message(super::super::OfferAidRequested {
+                        turn,
                         department: crate::orders::Department::Medical,
                         review,
                         cancel: false,
@@ -447,11 +453,16 @@ fn drive(world: &mut World) {
         2 => {
             if local == fixture.worker && age > 1.0 && !world.resource::<Run>().pickup_requested {
                 shot(world, "3-stored");
-                if world
-                    .get::<crate::containers::Stored>(fixture.bottle)
-                    .is_some_and(|stored| stored.0 == fixture.intake)
-                {
+                let visit = world
+                    .get::<crate::machines::Machine>(fixture.intake)
+                    .and_then(|machine| machine.access.visit(fixture.worker));
+                if let Some(visit) = visit.filter(|_| {
+                    world
+                        .get::<crate::containers::Stored>(fixture.bottle)
+                        .is_some_and(|stored| stored.0 == fixture.intake)
+                }) {
                     world.write_message(crate::machines::TakeRequested {
+                        visit,
                         machine: fixture.intake,
                         item: fixture.bottle,
                     });

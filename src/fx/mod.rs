@@ -21,6 +21,7 @@ use rand::prelude::*;
 
 use crate::body::Bloodstream;
 use crate::character_lab::{TestSubjectSurface, TestSubjectVisual};
+use crate::coop_signals::{npc_ping_anchor, ping_in_view_range, WorldPing};
 use crate::crew::{CrewBody, CrewSurface};
 use crate::hazards::{HazardFelt, HazardKind};
 use crate::player::{ChemistBody, ChemistSurface, LocalPlayer, PlayerCamera};
@@ -826,7 +827,27 @@ fn animate_crew_body(
     )>,
     mut parts: Query<(&CrewBody, &mut Transform)>,
     surfaces: Query<(&CrewSurface, &MeshMaterial3d<StandardMaterial>)>,
+    pings: Query<&WorldPing>,
+    cameras: Query<(&GlobalTransform, &PlayerCamera)>,
+    actors: Query<&GlobalTransform>,
 ) {
+    let mut highlights = bevy::platform::collections::HashMap::new();
+    if let Some((view, camera)) = cameras.iter().next() {
+        for ping in &pings {
+            let Some(npc) = ping.npc() else { continue };
+            let Ok(at) = actors.get(npc) else { continue };
+            let anchor = npc_ping_anchor(
+                at.translation(),
+                bloods.get(npc).ok().map(|(blood, _)| blood),
+            );
+            if ping_in_view_range(view.translation(), anchor) {
+                let color = highlights.entry(npc).or_insert(ping.color);
+                if ping.sender == camera.chemist {
+                    *color = ping.color;
+                }
+            }
+        }
+    }
     let t = time.elapsed_secs();
     for (part, mut transform) in &mut parts {
         let Ok((blood, symptom)) = bloods.get(part.crew) else {
@@ -850,12 +871,17 @@ fn animate_crew_body(
         let Ok((blood, _)) = bloods.get(surface.crew) else {
             continue;
         };
-        apply_surface_tint(
-            &mut materials,
-            &material.0,
-            status_tint_with_mutation(surface.base_color, &blood.0, !surface.prototype),
-            &surface.base_alpha_mode,
-        );
+        let mut tint = status_tint_with_mutation(surface.base_color, &blood.0, !surface.prototype);
+        if let Some(color) = highlights.get(&surface.crew) {
+            let accent = color.tint().to_srgba();
+            let base = tint.to_srgba();
+            tint = Srgba {
+                alpha: base.alpha,
+                ..base.mix(&accent, 0.42)
+            }
+            .into();
+        }
+        apply_surface_tint(&mut materials, &material.0, tint, &surface.base_alpha_mode);
     }
 }
 
@@ -928,6 +954,82 @@ mod tests {
 
     use super::*;
     use chem_sim::Bloodstream as ChemBloodstream;
+
+    #[test]
+    fn a_ping_highlights_only_the_selected_crew_surface_until_it_clears() {
+        use crate::coop_signals::PingSubject;
+        use crate::net::lobby::PingColor;
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .add_systems(Update, animate_crew_body);
+        let base_color = Color::srgb(0.25, 0.32, 0.44);
+        let spawn_crew = |world: &mut World| {
+            let mut blood = Bloodstream::default();
+            blood.0.add_status(StatusKind::Obscured, 10.0, 1.0);
+            let crew = world.spawn((blood, GlobalTransform::IDENTITY)).id();
+            let material = world
+                .resource_mut::<Assets<StandardMaterial>>()
+                .add(StandardMaterial {
+                    base_color,
+                    ..default()
+                });
+            world.spawn((
+                CrewSurface {
+                    crew,
+                    prototype: true,
+                    base_color,
+                    base_alpha_mode: AlphaMode::Blend,
+                },
+                MeshMaterial3d(material.clone()),
+            ));
+            (crew, material)
+        };
+        let (crew, marked) = spawn_crew(app.world_mut());
+        let (other, unmarked) = spawn_crew(app.world_mut());
+        let camera = app
+            .world_mut()
+            .spawn((GlobalTransform::IDENTITY, PlayerCamera { chemist: other }))
+            .id();
+        let color = |app: &App, handle: &Handle<StandardMaterial>| {
+            app.world()
+                .resource::<Assets<StandardMaterial>>()
+                .get(handle)
+                .unwrap()
+                .base_color
+                .to_srgba()
+        };
+        app.update();
+        let normal = color(&app, &marked);
+        assert!(normal.alpha < 1.0);
+        let ping = app
+            .world_mut()
+            .spawn(WorldPing {
+                sender: other,
+                target: Some(crew),
+                point: Vec3::ZERO,
+                offset: Vec3::ZERO,
+                subject: Some(PingSubject::Npc("Ivy".into())),
+                color: PingColor::Blue,
+            })
+            .id();
+        app.update();
+        assert_ne!(color(&app, &marked), normal);
+        assert_eq!(color(&app, &marked).alpha, normal.alpha);
+        assert_eq!(color(&app, &unmarked), normal);
+        app.world_mut()
+            .entity_mut(camera)
+            .insert(GlobalTransform::from_translation(Vec3::Z * 40.0));
+        app.update();
+        assert_eq!(color(&app, &marked), normal);
+        app.world_mut()
+            .entity_mut(camera)
+            .insert(GlobalTransform::IDENTITY);
+        app.world_mut().entity_mut(ping).despawn();
+        app.update();
+        assert_eq!(color(&app, &marked), normal);
+    }
 
     #[test]
     fn an_empty_bloodstream_wobbles_and_tints_nothing() {

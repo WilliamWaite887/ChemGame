@@ -28,6 +28,7 @@
 //! | `launch_at` | room | host — when the countdown started |
 //! | `looks` | room | host — the accounts its save already has a look for |
 //! | `ready` | member | each member, for themselves |
+//! | `ping_color` | member | each member, for themselves |
 //!
 //! `set_lobby_data` is owner-only, so the host is the single writer of every
 //! room key and there is no ordering question about the countdown: guests
@@ -37,6 +38,7 @@ use std::time::Duration;
 
 use bevy::prelude::*;
 use bevy_steamworks::{LobbyType, SteamId};
+use serde::{Deserialize, Serialize};
 
 pub(super) use super::steam::LOBBY_CAPACITY;
 
@@ -45,6 +47,7 @@ pub(super) const OPEN_SLOTS_KEY: &str = "open_slots";
 pub(super) const STATE_KEY: &str = "state";
 pub(super) const LAUNCH_AT_KEY: &str = "launch_at";
 pub(super) const READY_KEY: &str = "ready";
+pub(super) const PING_COLOR_KEY: &str = "ping_color";
 /// Every account with a saved look, as concatenated `AccountId` hex. A guest
 /// not in it builds a look before taking a seat.
 pub(super) const LOOKS_KEY: &str = "looks";
@@ -188,6 +191,146 @@ impl Visibility {
     }
 }
 
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PingColor {
+    #[default]
+    Red,
+    Yellow,
+    Green,
+    Blue,
+}
+
+impl PingColor {
+    pub(crate) const ALL: [Self; LOBBY_CAPACITY] =
+        [Self::Red, Self::Yellow, Self::Green, Self::Blue];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Red => "Red",
+            Self::Yellow => "Yellow",
+            Self::Green => "Green",
+            Self::Blue => "Blue",
+        }
+    }
+
+    pub(crate) fn from_lobby_value(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|color| color.label() == value)
+    }
+
+    pub(crate) fn tint(self) -> Color {
+        match self {
+            Self::Red => Color::srgb(1.0, 0.39, 0.36),
+            Self::Yellow => Color::srgb(1.0, 0.83, 0.32),
+            Self::Green => Color::srgb(0.30, 0.89, 0.53),
+            Self::Blue => Color::srgb(0.36, 0.72, 1.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MemberPingColor {
+    member: SteamId,
+    color: PingColor,
+    chosen: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LobbyPingColors(Vec<MemberPingColor>);
+
+impl LobbyPingColors {
+    pub(super) fn resolve(mut members: Vec<(SteamId, Option<PingColor>)>, host: SteamId) -> Self {
+        // Steam can deliver simultaneous choices. Every peer breaks the tie the same way.
+        members.sort_by_key(|(member, _)| (*member != host, member.raw()));
+        members.truncate(LOBBY_CAPACITY);
+        let mut colors = Self(Vec::with_capacity(members.len()));
+        for (member, preference) in &members {
+            if let Some(color) = preference.filter(|color| colors.is_available_to(*member, *color))
+            {
+                colors.0.push(MemberPingColor {
+                    member: *member,
+                    color,
+                    chosen: true,
+                });
+            }
+        }
+        for (member, _) in members {
+            if colors.color_for(member).is_some() {
+                continue;
+            }
+            if let Some(color) = PingColor::ALL
+                .into_iter()
+                .find(|color| !colors.0.iter().any(|entry| entry.color == *color))
+            {
+                colors.0.push(MemberPingColor {
+                    member,
+                    color,
+                    chosen: false,
+                });
+            }
+        }
+        colors
+    }
+
+    pub(crate) fn color_for(&self, member: SteamId) -> Option<PingColor> {
+        self.0
+            .iter()
+            .find(|entry| entry.member == member)
+            .map(|entry| entry.color)
+    }
+
+    pub(crate) fn is_available_to(&self, member: SteamId, color: PingColor) -> bool {
+        !self
+            .0
+            .iter()
+            .any(|entry| entry.chosen && entry.member != member && entry.color == color)
+    }
+}
+
+/// The authority keeps the colors agreed in the lobby when it opens the lab.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct SessionPingColors {
+    pub(crate) host: PingColor,
+    lobby: LobbyPingColors,
+}
+
+impl SessionPingColors {
+    pub(super) fn from_lobby(lobby: LobbyPingColors, host: SteamId) -> Self {
+        Self {
+            host: lobby.color_for(host).unwrap_or_default(),
+            lobby,
+        }
+    }
+
+    pub(super) fn for_guest(
+        &self,
+        member: Option<SteamId>,
+        lobby_members: &[SteamId],
+        used: &[PingColor],
+    ) -> PingColor {
+        if let Some(color) = member
+            .and_then(|member| self.lobby.color_for(member))
+            .filter(|color| !used.contains(color))
+        {
+            return color;
+        }
+        let mut free = PingColor::ALL
+            .into_iter()
+            .filter(|color| !used.contains(color));
+        // A late guest can use a departed player's color. Give original lobby members
+        // time to connect before handing their colors out to someone else.
+        free.clone()
+            .find(|color| {
+                !self
+                    .lobby
+                    .0
+                    .iter()
+                    .any(|entry| entry.color == *color && lobby_members.contains(&entry.member))
+            })
+            .or_else(|| free.next())
+            .unwrap_or_default()
+    }
+}
+
 /// The pre-game lobby as this process last saw it.
 ///
 /// Rebuilt by `steam::poll_lobby_view` from Steam's own state; the UI renders
@@ -198,6 +341,8 @@ impl Visibility {
 #[derive(Resource, Debug, PartialEq)]
 pub struct LobbyView {
     pub slots: [Slot; LOBBY_CAPACITY],
+    pub(crate) ping_colors: LobbyPingColors,
+    pub(crate) local_member: Option<SteamId>,
     pub open_slots: usize,
     pub i_am_host: bool,
     pub i_am_ready: bool,
@@ -213,6 +358,8 @@ impl Default for LobbyView {
     fn default() -> Self {
         Self {
             slots: [Slot::Closed; LOBBY_CAPACITY],
+            ping_colors: LobbyPingColors::default(),
+            local_member: None,
             open_slots: LOBBY_CAPACITY,
             i_am_host: false,
             i_am_ready: false,
@@ -296,6 +443,7 @@ pub struct LobbyIntent(pub Option<LobbyCommand>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LobbyCommand {
     Create(Visibility),
+    SetPingColor(PingColor),
     ToggleReady,
     Launch,
     CancelLaunch,
@@ -314,6 +462,53 @@ mod tests {
     }
 
     const HOST: u64 = 1;
+
+    #[test]
+    fn ping_colors_resolve_distinctly_even_when_lobby_reads_arrive_in_different_orders() {
+        use PingColor::{Blue, Green, Red, Yellow};
+
+        let host = id(HOST);
+        let members = vec![
+            (id(4), Some(Blue)),
+            (host, None),
+            (id(3), Some(Red)),
+            (id(2), Some(Blue)),
+        ];
+        let colors = LobbyPingColors::resolve(members.clone(), host);
+        let other_view = LobbyPingColors::resolve(members.into_iter().rev().collect(), host);
+        assert_eq!(colors, other_view);
+        assert_eq!(colors.color_for(host), Some(Yellow));
+        assert_eq!(colors.color_for(id(2)), Some(Blue));
+        assert_eq!(colors.color_for(id(3)), Some(Red));
+        assert_eq!(colors.color_for(id(4)), Some(Green));
+        assert!(!colors.is_available_to(id(4), Blue));
+        assert!(colors.is_available_to(id(4), Yellow));
+    }
+
+    #[test]
+    fn late_joiners_use_free_colors_without_taking_a_connecting_players_color() {
+        use PingColor::{Blue, Green, Red, Yellow};
+
+        let host = id(HOST);
+        let colors = LobbyPingColors::resolve(
+            vec![
+                (host, Some(Blue)),
+                (id(2), Some(Yellow)),
+                (id(3), Some(Green)),
+            ],
+            host,
+        );
+        let session = SessionPingColors::from_lobby(colors, host);
+        assert_eq!(SessionPingColors::default().host, Red);
+        assert_eq!(session.host, Blue);
+        let members = [host, id(2), id(4)];
+        assert_eq!(session.for_guest(Some(id(2)), &members, &[Blue]), Yellow);
+        assert_eq!(session.for_guest(Some(id(4)), &members, &[Blue]), Red);
+        assert_eq!(
+            session.for_guest(Some(id(4)), &members, &[Blue, Red]),
+            Green
+        );
+    }
 
     #[test]
     fn four_members_fill_every_slot() {

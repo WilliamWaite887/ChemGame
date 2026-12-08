@@ -1220,6 +1220,20 @@ impl Settings {
         if !presence.bindings.menu_wheel {
             settings.bindings.migrate_menu_wheel_binding();
         }
+        if !presence.bindings.ping {
+            if let Some(key) = settings.bindings.free_key(
+                BindingSlot::Ping,
+                &[
+                    KeyCode::KeyP,
+                    KeyCode::KeyJ,
+                    KeyCode::KeyK,
+                    KeyCode::KeyH,
+                    KeyCode::KeyO,
+                ],
+            ) {
+                settings.bindings.ping = key;
+            }
+        }
         settings.version = 1;
         settings.ui_scale = if settings.ui_scale.is_finite() {
             settings.ui_scale.clamp(0.75, 1.5)
@@ -1251,6 +1265,8 @@ struct BindingPresence {
     menu_wheel: bool,
     #[serde(deserialize_with = "binding_present")]
     pack_wheel: bool,
+    #[serde(deserialize_with = "binding_present")]
+    ping: bool,
 }
 fn binding_present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     KeyCode::deserialize(deserializer).map(|_| true)
@@ -1319,6 +1335,7 @@ pub struct Bindings {
     /// Held: the backpack wheel. Releasing over a cell swaps it with the
     /// active hand.
     pub pack_wheel: KeyCode,
+    pub ping: KeyCode,
 }
 
 impl Default for Bindings {
@@ -1343,6 +1360,7 @@ impl Default for Bindings {
             radio_log: KeyCode::KeyM,
             menu_wheel: KeyCode::ControlLeft,
             pack_wheel: KeyCode::Tab,
+            ping: KeyCode::KeyP,
         }
     }
 }
@@ -1567,12 +1585,13 @@ enum BindingSlot {
     RadioLog,
     MenuWheel,
     PackWheel,
+    Ping,
 }
 
 impl BindingSlot {
     /// In the order the Controls screen reads best — movement, then the
     /// hands, then the book, then voice last since it is the newest.
-    const ALL: [BindingSlot; 18] = [
+    const ALL: [BindingSlot; 19] = [
         BindingSlot::Forward,
         BindingSlot::Back,
         BindingSlot::Left,
@@ -1591,6 +1610,7 @@ impl BindingSlot {
         BindingSlot::RadioLog,
         BindingSlot::MenuWheel,
         BindingSlot::PackWheel,
+        BindingSlot::Ping,
     ];
 
     fn title(self) -> &'static str {
@@ -1613,6 +1633,7 @@ impl BindingSlot {
             BindingSlot::RadioLog => "Recent radio",
             BindingSlot::MenuWheel => "Menu wheel (hold)",
             BindingSlot::PackWheel => "Backpack wheel (hold)",
+            BindingSlot::Ping => "World ping (or middle mouse)",
         }
     }
 
@@ -1636,6 +1657,7 @@ impl BindingSlot {
             BindingSlot::RadioLog => bindings.radio_log,
             BindingSlot::MenuWheel => bindings.menu_wheel,
             BindingSlot::PackWheel => bindings.pack_wheel,
+            BindingSlot::Ping => bindings.ping,
         }
     }
 
@@ -1659,6 +1681,7 @@ impl BindingSlot {
             BindingSlot::RadioLog => bindings.radio_log = key,
             BindingSlot::MenuWheel => bindings.menu_wheel = key,
             BindingSlot::PackWheel => bindings.pack_wheel = key,
+            BindingSlot::Ping => bindings.ping = key,
         }
     }
 }
@@ -2029,7 +2052,7 @@ mod tests {
         // `label` had no row on the old `described()`-based Controls screen —
         // no way for a player to ever discover it existed. `BindingSlot::ALL`
         // enumerating every field of `Bindings` fixes that by construction.
-        assert_eq!(BindingSlot::ALL.len(), 18);
+        assert_eq!(BindingSlot::ALL.len(), 19);
         assert!(BindingSlot::ALL.iter().all(|slot| !slot.title().is_empty()));
         assert!(
             BindingSlot::ALL.contains(&BindingSlot::Label),

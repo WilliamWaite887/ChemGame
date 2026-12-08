@@ -791,7 +791,7 @@ fn clicks(
     inventory: Query<(Entity, &InventorySlot, &Container)>,
     liquids: Query<(&InBench, &Container)>,
     mut send: MessageWriter<BenchCommand>,
-    mut leave: MessageWriter<crate::interaction::LeaveMachineRequested>,
+    mut leave: MessageWriter<crate::interaction::MachinePanelRequested>,
 ) {
     let Some(bench) = local_modes.iter().next().and_then(|m| m.claimed_machine()) else {
         return;
@@ -821,11 +821,10 @@ fn clicks(
             }
             Action::Close => {
                 for mut mode in &mut local_modes {
-                    *mode = InteractionMode::Roaming;
+                    crate::interaction::leave_machine(&mut mode, None, &mut leave);
                 }
                 draft.editing = false;
                 carried.held_slot = None;
-                leave.write(crate::interaction::LeaveMachineRequested);
                 continue;
             }
             Action::Conditions => {
@@ -1896,7 +1895,7 @@ mod tests {
             .init_resource::<crate::ui::BookView>()
             .init_resource::<BenchNumberDraft>()
             .add_message::<BenchCommand>()
-            .add_message::<crate::interaction::LeaveMachineRequested>()
+            .add_message::<crate::interaction::MachinePanelRequested>()
             .add_systems(Update, clicks);
         let bench = app.world_mut().spawn(BenchState::default()).id();
         let actor = app
@@ -1909,12 +1908,12 @@ mod tests {
             *app.world().get::<InteractionMode>(actor).unwrap(),
             InteractionMode::Roaming
         );
-        let mut cursor = MessageCursor::<crate::interaction::LeaveMachineRequested>::default();
+        let mut cursor = MessageCursor::<crate::interaction::MachinePanelRequested>::default();
         assert_eq!(
             cursor
                 .read(
                     app.world()
-                        .resource::<Messages<crate::interaction::LeaveMachineRequested>>()
+                        .resource::<Messages<crate::interaction::MachinePanelRequested>>()
                 )
                 .count(),
             1
@@ -1929,7 +1928,7 @@ mod tests {
             .init_resource::<crate::ui::BookView>()
             .init_resource::<BenchNumberDraft>()
             .add_message::<BenchCommand>()
-            .add_message::<crate::interaction::LeaveMachineRequested>()
+            .add_message::<crate::interaction::MachinePanelRequested>()
             .add_systems(Update, clicks);
         let bench = app.world_mut().spawn(BenchState::default()).id();
         let actor = app

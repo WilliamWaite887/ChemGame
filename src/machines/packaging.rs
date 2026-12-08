@@ -1,8 +1,13 @@
 //! Real container stock and the packager's moving product. Authored machine
 //! bodies provide the shelves, docks and glass lines these visuals sit inside.
-use crate::containers::ContainerKind;
-use crate::machines::{Buffer, Filling, MachineKind, FILL_SECONDS};
+use crate::containers::{Container, ContainerKind, InSlot, InSlotB, InSlotC};
+use crate::machines::{
+    authorized_machine_actor, slotted_container, slotted_container_b, Buffer, ContainerSlot,
+    ContainerSlotB, Filling, Machine, MachineKind, FILL_SECONDS,
+};
+use bevy::ecs::entity::MapEntities;
 use bevy::prelude::*;
+use bevy_replicon::prelude::FromClient;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
@@ -270,11 +275,88 @@ const POUR_SHOWN: f32 = 0.8;
 
 /// Where the loaded beaker stands, for the machine's container slot.
 pub(crate) const BEAKER_STAGE: Vec3 = Vec3::new(STAGE.x, COUNTER + 0.02 + 0.065, STAGE.z);
+pub(crate) const NEXT_BEAKER_STAGE: Vec3 = Vec3::new(-0.65, COUNTER + 0.014 + 0.065, 0.23);
+pub(crate) const OUTPUT_STAGE: Vec3 = Vec3::new(BAY.x, BAY.y + 0.065, BAY.z);
 
 /// The input socket was authored for a small beaker. Other vessel origins
 /// need this height adjustment to keep their bottoms on the same dock.
 pub(crate) fn input_adjustment(kind: ContainerKind) -> Vec3 {
     Vec3::Y * (crate::containers::display_lift(kind) - 0.065)
+}
+
+#[derive(Message, Clone, Serialize, Deserialize, MapEntities)]
+pub(crate) struct UseStagedBeaker {
+    #[entities]
+    pub machine: Entity,
+    #[entities]
+    pub staged: Entity,
+    #[entities]
+    pub current: Option<Entity>,
+    pub turn: u64,
+}
+
+pub(super) fn use_staged_beaker(
+    mut commands: Commands,
+    mut requests: MessageReader<FromClient<UseStagedBeaker>>,
+    packagers: Query<(&Machine, &Transform, &ContainerSlot, &ContainerSlotB)>,
+    chemists: Query<(Entity, &crate::player::Chemist)>,
+    bodies: Query<&crate::body::Body>,
+    blood: Query<&crate::body::Bloodstream>,
+    slotted: Query<(Entity, &InSlot)>,
+    staging: Query<(Entity, &InSlotB)>,
+    vessels: Query<&Container>,
+) {
+    let mut moved = std::collections::HashSet::new();
+    for request in requests.read() {
+        let station = request.machine;
+        let Ok((machine, at, active, next)) = packagers.get(station) else {
+            continue;
+        };
+        let Some(actor) = authorized_machine_actor(
+            request.client_id,
+            request.turn,
+            Some(machine),
+            &[MachineKind::Packager],
+            &chemists,
+            &bodies,
+            &blood,
+        ) else {
+            continue;
+        };
+        if slotted_container_b(station, &staging) != Some(request.staged)
+            || slotted_container(station, &slotted) != request.current
+        {
+            continue;
+        }
+        let Ok(vessel) = vessels.get(request.staged) else {
+            continue;
+        };
+        let current = request
+            .current
+            .and_then(|item| vessels.get(item).ok().map(|vessel| (item, vessel.kind)));
+        if (request.current.is_some() && current.is_none()) || !moved.insert(station) {
+            continue;
+        }
+        commands.entity(request.staged).remove::<InSlotB>().insert((
+            InSlot(station),
+            Transform::from_translation(
+                at.translation + active.offset + input_adjustment(vessel.kind),
+            ),
+        ));
+        if let Some((item, kind)) = current {
+            commands.entity(item).remove::<InSlot>().insert((
+                InSlotB(station),
+                Transform::from_translation(at.translation + next.offset + input_adjustment(kind)),
+            ));
+        }
+        crate::coop_signals::container_moved(
+            &mut commands,
+            station,
+            actor,
+            vessel.kind,
+            crate::coop_signals::ContainerMove::Advanced,
+        );
+    }
 }
 
 /// Advances every fill on this end; see [`Filling`].
@@ -324,6 +406,7 @@ pub(crate) fn show_packagers(
         With<crate::lab::MachineDressed>,
     >,
     mut placed: Query<(&mut Transform, &mut Visibility), Without<crate::machines::Machine>>,
+    output: Query<&InSlotC>,
 ) {
     let (Some(db), Some(assets), Some(mut meshes), Some(mut materials)) =
         (db, assets, meshes, materials)
@@ -358,6 +441,9 @@ pub(crate) fn show_packagers(
         let portion = filling.map_or(0.0, |f| volume.min(f.kind.capacity().as_f32()));
         let in_vessel = volume - progress * portion;
         let shown = filling.map(|f| f.kind).or_else(|| {
+            if output.iter().any(|slot| slot.0 == machine) {
+                return None;
+            }
             draft
                 .as_ref()
                 .filter(|d| d.machine == Some(machine) && stock.count(d.kind) > 0)
@@ -458,6 +544,17 @@ fn build_packager(
             ChildOf(machine),
         ))
         .id();
+    commands.spawn((
+        Name::new("Packager staging pad"),
+        Mesh3d(meshes.add(Cuboid::new(0.17, 0.014, 0.19))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.23, 0.32, 0.37),
+            perceptual_roughness: 0.65,
+            ..default()
+        })),
+        Transform::from_translation(NEXT_BEAKER_STAGE - Vec3::Y * (0.065 + 0.007)),
+        ChildOf(body),
+    ));
     let mut product = |at: Transform| {
         commands
             .spawn((

@@ -102,7 +102,11 @@ pub(crate) fn input(
                     .is_ok_and(|(_, slot)| slot.owner == player && slot.slot.is_hand())
             {
                 *mode = machine
-                    .filter(|m| machines.get(*m).is_ok_and(|m| m.available_to(player)))
+                    .filter(|m| {
+                        machines.get(*m).is_ok_and(|m| {
+                            m.access.visit(player).is_some() || m.available_to(player)
+                        })
+                    })
                     .map_or(InteractionMode::Roaming, InteractionMode::UsingMachine);
             }
             continue;

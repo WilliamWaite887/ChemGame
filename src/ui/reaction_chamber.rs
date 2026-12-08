@@ -509,6 +509,7 @@ pub(super) fn heater_body(
                             },
                             BackgroundColor(Color::srgb(0.08, 0.09, 0.12)),
                             TempSlider,
+                            ButtonTone::Choice,
                             crate::settings::NavigableSlider,
                             PreserveButtonBackground,
                         ))
@@ -810,32 +811,47 @@ pub(super) fn drag_thermostat_slider(
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
     track: Query<(&Interaction, &ComputedNode, &UiGlobalTransform), With<TempSlider>>,
-    modes: Query<&InteractionMode, With<LocalPlayer>>,
-    mut held: Local<bool>,
+    modes: Query<(Entity, &InteractionMode), With<LocalPlayer>>,
+    machines: Query<&Machine>,
+    mut held: Local<Option<(Entity, u64)>>,
     mut drag: ResMut<ThermostatDrag>,
     mut set_target: MessageWriter<SetTargetTemperature>,
 ) {
     if !mouse.pressed(MouseButton::Left) {
-        *held = false;
+        *held = None;
         drag.0 = None;
         return;
     }
     let Ok((interaction, node, transform)) = track.single() else {
         // No slider on screen - the panel is closed, or showing a different
         // machine - so there is nothing to drag and nothing to keep held.
-        *held = false;
+        *held = None;
         drag.0 = None;
         return;
     };
-    if !*held {
-        *held = *interaction != Interaction::None;
-    }
-    if !*held {
-        return;
-    }
-    let Some(InteractionMode::UsingMachine(machine)) = modes.iter().next().copied() else {
+    let Some((actor, InteractionMode::UsingMachine(machine))) = modes.iter().next() else {
+        *held = None;
+        drag.0 = None;
         return;
     };
+    let machine = *machine;
+    let Some(turn) = machines
+        .get(machine)
+        .ok()
+        .and_then(|machine| machine.operator_turn(actor))
+    else {
+        *held = None;
+        drag.0 = None;
+        return;
+    };
+    if mouse.just_pressed(MouseButton::Left) && *interaction != Interaction::None {
+        *held = Some((machine, turn));
+    }
+    if *held != Some((machine, turn)) {
+        *held = None;
+        drag.0 = None;
+        return;
+    }
     let Ok(window) = windows.single() else {
         return;
     };
@@ -850,6 +866,7 @@ pub(super) fn drag_thermostat_slider(
         drag.0 = Some(value);
         set_target.write(SetTargetTemperature {
             machine,
+            turn,
             target: Kelvin(value),
         });
     }
@@ -859,11 +876,21 @@ pub(super) fn drag_thermostat_slider(
 pub(super) fn step_thermostat_slider(
     mut adjustments: MessageReader<crate::settings::AdjustFocusedSlider>,
     tracks: Query<(), With<TempSlider>>,
-    modes: Query<&InteractionMode, With<LocalPlayer>>,
+    modes: Query<(Entity, &InteractionMode), With<LocalPlayer>>,
+    machines: Query<&Machine>,
     thermostats: Query<&Thermostat>,
     mut target: MessageWriter<SetTargetTemperature>,
 ) {
-    let Some(InteractionMode::UsingMachine(machine)) = modes.iter().next().copied() else {
+    let Some((actor, InteractionMode::UsingMachine(machine))) = modes.iter().next() else {
+        adjustments.clear();
+        return;
+    };
+    let machine = *machine;
+    let Some(turn) = machines
+        .get(machine)
+        .ok()
+        .and_then(|machine| machine.operator_turn(actor))
+    else {
         adjustments.clear();
         return;
     };
@@ -875,6 +902,7 @@ pub(super) fn step_thermostat_slider(
         if tracks.contains(adjustment.entity) {
             target.write(SetTargetTemperature {
                 machine,
+                turn,
                 target: Kelvin(
                     (thermostat.target.0 + adjustment.direction.signum() * 5.0)
                         .clamp(TEMPERATURE_MIN, TEMPERATURE_MAX),

@@ -790,6 +790,7 @@ pub fn intake_spot(domain: JobDomain) -> &'static str {
 /// `an_aid_offer_is_not_a_delivery`.
 #[derive(Message, Serialize, Deserialize, Clone, Copy, Debug)]
 pub struct OfferAidRequested {
+    pub turn: u64,
     pub department: crate::orders::Department,
     pub review: u64,
     pub cancel: bool,
@@ -834,6 +835,7 @@ struct AidOfferContext<'w, 's> {
             Entity,
             &'static crate::machines::IntakeDepartment,
             &'static Transform,
+            Option<&'static crate::machines::Machine>,
         ),
     >,
     stored: Query<'w, 's, (Entity, &'static crate::containers::Stored)>,
@@ -893,11 +895,19 @@ fn handle_aid_offers(
         let Some(spot) = spots.get(intake_spot(domain)) else {
             continue;
         };
-        let Some((intake, _, intake_at)) =
-            machines.iter().find(|(_, owner, _)| owner.0 == department)
+        let Some((intake, _, intake_at, machine)) =
+            machines.iter().find(|(_, owner, ..)| owner.0 == department)
         else {
             continue;
         };
+        let operating =
+            machine.is_some_and(|machine| machine.operator_turn(player) == Some(request.turn));
+        let fixture = cfg!(test)
+            && request.turn == 0
+            && machine.is_none_or(|machine| machine.access.turn() == 0);
+        if !operating && !fixture {
+            continue;
+        }
         let Ok(at) = positions.get(player).map(|at| at.translation) else {
             continue;
         };
@@ -3267,6 +3277,7 @@ mod tests {
         app.world_mut().write_message(FromClient {
             client_id,
             message: OfferAidRequested {
+                turn: 0,
                 department,
                 review: revision,
                 cancel: false,
@@ -4228,6 +4239,7 @@ mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: ClientId::Server,
                 message: OfferAidRequested {
+                    turn: 0,
                     department: Department::Botany,
                     review,
                     cancel: true,

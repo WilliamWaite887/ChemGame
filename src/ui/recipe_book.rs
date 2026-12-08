@@ -480,6 +480,7 @@ pub(super) fn spawn_reference_book(
     icons: &BookIconAssets,
     entrance: bookmarks::PanelEntrance,
     carried: &[(CarrySlot, StoredItem)],
+    batch: &super::coop::BatchPanel,
     orders: &[BookOrder],
     focused_order: Option<Entity>,
     stock: &StationStatusSnapshot,
@@ -666,7 +667,10 @@ pub(super) fn spawn_reference_book(
                         BookTab::Backpack => {
                             content
                                 .spawn(scrolls.pane(ManualPane::Backpack, manual_scroller()))
-                                .with_children(|pane| backpack_body(pane, view, carried, icons));
+                                .with_children(|pane| {
+                                    batch.draw(pane);
+                                    backpack_body(pane, view, carried, icons);
+                                });
                         }
                         BookTab::Stock => stock_page::body(content, &manual, stock),
                         BookTab::Incidents => incident_page::body(content, &manual, incidents),

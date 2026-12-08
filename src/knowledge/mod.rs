@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use bevy::ecs::entity::MapEntities;
 use bevy::prelude::*;
 use bevy_replicon::prelude::*;
 use chem_sim::{Category, ChemData, ReactionId, ReagentId};
@@ -136,7 +137,7 @@ impl Plugin for KnowledgePlugin {
             // Same reasoning as the line above: career-wide, carries no
             // `Entity`, so nothing for `MapEntities` to translate.
             .add_client_message::<BuyHintRequested>(Channel::Ordered)
-            .add_client_message::<UpgradeDispenserRequested>(Channel::Ordered)
+            .add_mapped_client_message::<UpgradeDispenserRequested>(Channel::Ordered)
             .add_systems(OnEnter(AppState::Playing), initialise_knowledge)
             .add_systems(
                 Update,
@@ -228,19 +229,36 @@ fn handle_hint_purchase(
     }
 }
 
-/// Buying the next ChemMaster 5000 purity tier. Career-wide and carries no
-/// `Entity`, so like [`BuyHintRequested`] there is nothing to map.
-#[derive(Message, Serialize, Deserialize)]
-pub struct UpgradeDispenserRequested;
+/// Buy the next purity tier from the ChemMaster panel.
+#[derive(Message, Clone, Serialize, Deserialize, MapEntities)]
+pub struct UpgradeDispenserRequested {
+    #[entities]
+    pub machine: Entity,
+    pub turn: u64,
+}
 
 fn handle_dispenser_upgrade(
     mut requests: MessageReader<FromClient<UpgradeDispenserRequested>>,
     mut knowledge: ResMut<Knowledge>,
+    machines: Query<&crate::machines::Machine>,
+    chemists: Query<(Entity, &crate::player::Chemist)>,
+    bodies: Query<&crate::body::Body>,
+    blood: Query<&crate::body::Bloodstream>,
 ) {
-    for _ in requests.read() {
-        // Same trust boundary as `handle_hint_purchase`: `buy_upgrade` decides
-        // whether it can happen, not the panel that offered the button.
-        knowledge.buy_upgrade();
+    for request in requests.read() {
+        if crate::machines::authorized_machine_actor(
+            request.client_id,
+            request.turn,
+            machines.get(request.machine).ok(),
+            &[crate::machines::MachineKind::ChemMaster5000],
+            &chemists,
+            &bodies,
+            &blood,
+        )
+        .is_some()
+        {
+            knowledge.buy_upgrade();
+        }
     }
 }
 

@@ -960,7 +960,7 @@ fn grown(stage: SiteStage, bud_seconds: f32) -> u8 {
 }
 
 impl BlobSite {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         if self.rupture > 0
             && !matches!(
                 self.stage,
@@ -2686,6 +2686,40 @@ fn connection(
     path.extend(reverse(to.descent));
     path.retain(|part| part.from.distance(part.to) > 0.01);
     path
+}
+
+/// A visible vein can be several metres from the site that owns its mesh.
+pub(crate) fn trace_contains(
+    site: &BlobSite,
+    at: &Transform,
+    parent: &BlobSite,
+    parent_at: &Transform,
+    hit: Vec3,
+) -> bool {
+    if site.grown == 0 || site.stage == BlobVisualStage::Dormant {
+        return false;
+    }
+    let route = connection((parent_at, parent.mount), (at, site.mount));
+    let length: f32 = route.iter().map(|part| part.from.distance(part.to)).sum();
+    let mut remaining = length * f32::from(site.grown) / f32::from(GROWN);
+    for part in route {
+        let segment = part.to - part.from;
+        let length_squared = segment.length_squared();
+        if length_squared < 0.0001 {
+            continue;
+        }
+        let metres = length_squared.sqrt();
+        let end = (remaining / metres).min(1.0);
+        let closest = ((hit - part.from).dot(segment) / length_squared).clamp(0.0, end);
+        if hit.distance_squared(part.from + closest * segment) <= 1.7_f32.powi(2) {
+            return true;
+        }
+        remaining -= metres;
+        if remaining <= 0.0 {
+            break;
+        }
+    }
+    false
 }
 
 fn reverse(path: Vec<TraceSegment>) -> Vec<TraceSegment> {

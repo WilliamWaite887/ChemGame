@@ -1619,6 +1619,7 @@ mod tests {
                 Machine {
                     kind: crate::machines::MachineKind::Packager,
                     in_use_by: Some(operator),
+                    access: default(),
                     disabled_for: 0.0,
                 },
                 Transform::from_xyz(4.0, 0.8, -2.0),
@@ -2250,6 +2251,7 @@ mod tests {
                 Machine {
                     kind: crate::machines::MachineKind::Packager,
                     in_use_by: None,
+                    access: default(),
                     disabled_for: 0.0,
                 },
                 Transform::from_xyz(1.0, 0.0, 1.0),
@@ -2287,6 +2289,7 @@ mod tests {
                 Machine {
                     kind: crate::machines::MachineKind::Packager,
                     in_use_by: Some(owner),
+                    access: default(),
                     disabled_for: 0.0,
                 },
                 Transform::from_xyz(1.0, 0.0, 0.0),

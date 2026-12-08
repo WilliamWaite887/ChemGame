@@ -512,7 +512,7 @@ fn panel_click_app() -> App {
         .add_message::<RequisitionRequested>()
         .add_message::<NpcRequisitionRequested>()
         .add_message::<crate::antagonist::UnderworldPurchaseRequested>()
-        .add_message::<LeaveMachineRequested>()
+        .add_message::<MachinePanelRequested>()
         .add_message::<UnlockAllRequested>()
         .add_message::<BuyHintRequested>()
         .add_message::<crate::utility_ai::AnswerApproachRequested>()
@@ -649,7 +649,7 @@ fn directory_escape_dismisses_the_bubble_before_leaving_the_department() {
         .init_resource::<crate::settings::Rebinding>()
         .init_resource::<crate::interaction::CursorReleased>()
         .init_resource::<SocialView>()
-        .add_message::<LeaveMachineRequested>()
+        .add_message::<MachinePanelRequested>()
         .add_systems(Update, crate::interaction::panel_input);
     app.world_mut()
         .spawn(bevy::window::CursorOptions::default());
@@ -923,9 +923,18 @@ fn an_empty_hold_survives_the_panel_being_rebuilt() {
         .add_message::<EmptyRequested>()
         .add_message::<PlaySfx>()
         .add_systems(Update, tick_hold_buttons);
-    let machine = app.world_mut().spawn_empty().id();
+    let machine = app
+        .world_mut()
+        .spawn(Machine::new(MachineKind::ChemMaster5000))
+        .id();
+    let player = app
+        .world_mut()
+        .spawn((LocalPlayer, InteractionMode::UsingMachine(machine)))
+        .id();
     app.world_mut()
-        .spawn((LocalPlayer, InteractionMode::UsingMachine(machine)));
+        .get_mut::<Machine>(machine)
+        .unwrap()
+        .in_use_by = Some(player);
     let spawn_button = |world: &mut World, interaction: Interaction| {
         world
             .spawn((

@@ -23,9 +23,8 @@ use crate::containers::{
     stack_key_of, ActiveHand, CarrySlot, Container, ContainerKind, HeldBy, InSlot, InSlotB,
     InSlotC, InventorySlot, StackKey, StackParts, Stored,
 };
-use crate::interaction::{
-    InteractRequested, InteractionMode, LeaveMachineRequested, MachineOpened,
-};
+use crate::coop_signals::{container_moved, ContainerMove};
+use crate::interaction::{InteractRequested, InteractionMode, MachineOpened};
 use crate::knowledge::Knowledge;
 use crate::lab::Solid;
 use crate::net::is_authority;
@@ -33,6 +32,7 @@ use crate::player::Chemist;
 use crate::produce::{Produce, ProduceCatalog};
 use crate::AppState;
 
+mod access;
 pub(crate) mod hplc;
 pub(crate) mod packaging;
 pub(crate) mod tanks;
@@ -54,6 +54,7 @@ impl Plugin for MachinePlugin {
             .add_client_message::<CombineHandsRequested>(Channel::Ordered)
             .add_mapped_client_message::<PackageRequested>(Channel::Ordered)
             .add_mapped_client_message::<PackagerPourRequested>(Channel::Ordered)
+            .add_mapped_client_message::<packaging::UseStagedBeaker>(Channel::Ordered)
             .add_mapped_client_message::<tanks::TankRequested>(Channel::Ordered)
             .add_mapped_client_message::<AnalyzeRequested>(Channel::Ordered)
             .add_mapped_client_message::<PurifyRequested>(Channel::Ordered)
@@ -61,6 +62,7 @@ impl Plugin for MachinePlugin {
             .add_mapped_client_message::<SetTargetTemperature>(Channel::Ordered)
             .add_mapped_client_message::<SetHeaterPower>(Channel::Ordered)
             .add_mapped_client_message::<SetDispenseAmount>(Channel::Ordered)
+            .init_resource::<access::MachineVisitIds>()
             .add_message::<ReactionsFired>()
             .add_message::<EmitWorldSfx>()
             .add_systems(
@@ -68,15 +70,21 @@ impl Plugin for MachinePlugin {
                 (
                     (
                         recover_from_emp,
+                        access::maintain_access.after(crate::player::despawn_leaving_chemists),
                         handle_machine_interact,
-                        handle_leave_machine,
                         handle_dispense,
                         handle_combine_hands,
                         (handle_package, finish_fills, handle_rack).chain(),
                         handle_analyze,
                         handle_purify,
                         handle_grind,
-                        (handle_eject, handle_load, handle_packager_pour).chain(),
+                        (
+                            handle_eject,
+                            handle_load,
+                            packaging::use_staged_beaker,
+                            handle_packager_pour,
+                        )
+                            .chain(),
                         handle_take,
                         handle_empty,
                         handle_thermostat_controls,
@@ -157,6 +165,10 @@ pub enum MachineKind {
 }
 
 impl MachineKind {
+    pub(crate) fn has_shared_panel(self) -> bool {
+        !matches!(self, Self::SynthesisBench | Self::GlasswareRack)
+    }
+
     /// Every equipment kind. Authored map spots may repeat a kind (the paired
     /// ChemMaster 5000/mixer lanes do); this list is the code-owned catalogue used
     /// for geometry, fittings and legacy placement coverage.
@@ -296,6 +308,8 @@ pub struct Machine {
     /// their own entity id rather than the server's.
     #[entities]
     pub in_use_by: Option<Entity>,
+    #[entities]
+    pub(crate) access: access::MachineAccess,
     /// Seconds until the machine's controls recover from an EMP.
     #[serde(default)]
     pub disabled_for: f32,
@@ -306,6 +320,7 @@ impl Machine {
         Machine {
             kind,
             in_use_by: None,
+            access: default(),
             disabled_for: 0.0,
         }
     }
@@ -339,14 +354,6 @@ fn tick_overclock(
     }
 }
 
-/// Checks the kind, not just that the entity exists — mirrors `shift::
-/// is_board`'s "don't just trust the entity id" idiom.
-fn is_reaction_chamber(entity: Entity, chambers: &Query<&Machine>) -> bool {
-    chambers
-        .get(entity)
-        .is_ok_and(|machine| machine.kind == MachineKind::ReactionChamber)
-}
-
 /// Applies a held [`Overclock`] to a Reaction Chamber. An independent reader
 /// of `ApplyHeldRequested`, the same message the syringe's own F-key
 /// dispatch reads — mirrors `rogue_security::handle_deterrent_use` exactly,
@@ -355,7 +362,10 @@ fn handle_overclock_use(
     mut commands: Commands,
     mut requests: MessageReader<FromClient<ApplyHeldRequested>>,
     chemists: Query<(Entity, &Chemist)>,
-    chambers: Query<&Machine>,
+    chambers: Query<(&Machine, &Transform)>,
+    reach: access::MachineReach,
+    bodies: Query<&crate::body::Body>,
+    bloodstreams: Query<&crate::body::Bloodstream>,
     inventory: Query<(Entity, &InventorySlot)>,
     mut tools: Query<&mut Overclock>,
 ) {
@@ -369,7 +379,14 @@ fn handle_overclock_use(
         let Some(target) = request.target else {
             continue;
         };
-        if !is_reaction_chamber(target, &chambers) {
+        let Ok((machine, transform)) = chambers.get(target) else {
+            continue;
+        };
+        if machine.kind != MachineKind::ReactionChamber
+            || !machine.can_handle_from_floor(player)
+            || !reach.can_reach(player, machine, transform)
+            || incapacitated(player, &bodies, &bloodstreams)
+        {
             continue;
         }
         let Some(tool_entity) = item_in_hand(player, request.hand, &inventory) else {
@@ -537,6 +554,7 @@ pub struct HplcReport {
 
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct DispenseRequested {
+    pub turn: u64,
     #[entities]
     pub machine: Entity,
     pub reagent: ReagentId,
@@ -547,6 +565,7 @@ pub struct DispenseRequested {
 /// never needs a round trip to the ChemMaster.
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct AdjustPhRequested {
+    pub turn: u64,
     #[entities]
     pub machine: Entity,
     pub slot: MachineSlot,
@@ -612,8 +631,11 @@ impl ReactionsFired {
 
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct EjectRequested {
+    pub visit: u64,
     #[entities]
     pub machine: Entity,
+    #[entities]
+    pub item: Entity,
     pub slot: MachineSlot,
 }
 
@@ -622,14 +644,18 @@ pub struct EjectRequested {
 /// vessel takes the place the new one came from. Nothing to close or re-aim.
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct LoadRequested {
+    pub visit: u64,
     #[entities]
     pub machine: Entity,
+    #[entities]
+    pub item: Entity,
     pub slot: MachineSlot,
     pub from: CarrySlot,
 }
 
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct EmptyRequested {
+    pub turn: u64,
     #[entities]
     pub machine: Entity,
     pub slot: MachineSlot,
@@ -643,6 +669,7 @@ pub struct EmptyRequested {
 /// the server checks they belong together rather than acting on either alone.
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct TakeRequested {
+    pub visit: u64,
     #[entities]
     pub machine: Entity,
     #[entities]
@@ -676,6 +703,7 @@ pub struct CombineHandsRequested;
 
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct PackageRequested {
+    pub turn: u64,
     #[entities]
     pub machine: Entity,
     pub kind: ContainerKind,
@@ -689,6 +717,7 @@ pub struct PackageRequested {
 /// Pour the packager's loaded beaker into its vessel, or the vessel back.
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct PackagerPourRequested {
+    pub turn: u64,
     #[entities]
     pub machine: Entity,
     pub into_vessel: bool,
@@ -697,6 +726,7 @@ pub struct PackagerPourRequested {
 /// Run the loaded sample through the analyzer and work out how it was made.
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct AnalyzeRequested {
+    pub turn: u64,
     #[entities]
     pub machine: Entity,
 }
@@ -704,6 +734,7 @@ pub struct AnalyzeRequested {
 /// Separate and refine one named portion in the analyzer's HPLC mode.
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct PurifyRequested {
+    pub turn: u64,
     #[entities]
     pub machine: Entity,
     #[entities]
@@ -714,6 +745,7 @@ pub struct PurifyRequested {
 /// Break produce down into the loaded beaker.
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct GrindRequested {
+    pub turn: u64,
     #[entities]
     pub machine: Entity,
     /// One item of this kind and quality, or `None` for everything in the
@@ -724,6 +756,7 @@ pub struct GrindRequested {
 /// Dial the chamber to a temperature.
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct SetTargetTemperature {
+    pub turn: u64,
     #[entities]
     pub machine: Entity,
     /// `Kelvin` is a newtype over `f32` and needs no special wire encoding.
@@ -735,6 +768,7 @@ pub struct SetTargetTemperature {
 /// Switch the chamber on or off.
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct SetHeaterPower {
+    pub turn: u64,
     #[entities]
     pub machine: Entity,
     pub on: bool,
@@ -745,6 +779,7 @@ pub struct SetHeaterPower {
 /// only its own copy, and the server went on dispensing the old amount.
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct SetDispenseAmount {
+    pub turn: u64,
     #[entities]
     pub machine: Entity,
     pub amount: Units,
@@ -778,9 +813,46 @@ pub fn slotted_container_c(machine: Entity, slotted: &Query<(Entity, &InSlotC)>)
         .map(|(entity, _)| entity)
 }
 
-/// Using a machine with a beaker in hand loads it; using one empty-handed
-/// opens the panel. That matches how SS13 plays and avoids a separate
-/// "insert" control.
+pub(crate) fn slotted_machine(
+    (a, b, c): (Option<&InSlot>, Option<&InSlotB>, Option<&InSlotC>),
+) -> Option<Entity> {
+    a.map(|slot| slot.0)
+        .or_else(|| b.map(|slot| slot.0))
+        .or_else(|| c.map(|slot| slot.0))
+}
+
+/// World actions aimed at docked glassware obey the same station boundary as
+/// the panel's buttons. Loose items continue to use the ordinary hand rules.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct DockedVesselAccess<'w, 's> {
+    slots: Query<
+        'w,
+        's,
+        (
+            Option<&'static InSlot>,
+            Option<&'static InSlotB>,
+            Option<&'static InSlotC>,
+        ),
+    >,
+    machines: Query<'w, 's, &'static Machine>,
+}
+
+impl DockedVesselAccess<'_, '_> {
+    pub(crate) fn station_of(&self, item: Entity) -> Option<Entity> {
+        self.slots.get(item).ok().and_then(slotted_machine)
+    }
+
+    pub(crate) fn allows(&self, actor: Entity, item: Entity) -> bool {
+        self.station_of(item).is_none_or(|machine| {
+            self.machines
+                .get(machine)
+                .is_ok_and(|machine| machine.can_handle_from_floor(actor))
+        })
+    }
+}
+
+/// Using a free machine with a beaker in hand loads it; an empty-handed
+/// interaction opens its panel. Using an occupied machine opens a visit.
 ///
 /// Produce follows the same rule but only at the grinder. Loading keys off
 /// *what* is in hand rather than merely that something is, because a plant
@@ -800,11 +872,11 @@ type MachineSockets<'w, 's> = Query<
 >;
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn handle_machine_interact(
+pub(crate) fn handle_machine_interact(
     mut commands: Commands,
     mut requests: MessageReader<FromClient<InteractRequested>>,
     mut machines: MachineSockets,
-    mut modes: Query<&mut InteractionMode>,
+    mut modes: Query<(&mut InteractionMode, Has<crate::player::LocalPlayer>)>,
     chemists: Query<(Entity, &Chemist)>,
     active: Query<&ActiveHand>,
     inventory: Query<(Entity, &InventorySlot)>,
@@ -815,11 +887,12 @@ fn handle_machine_interact(
     (stored, donation_positions): (Query<(Entity, &Stored)>, Query<&DonationSlot>),
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
-    (mut opened, mut sounds, players, parts): (
+    (mut opened, mut sounds, reach, parts, mut visit_ids): (
         MessageWriter<ToClients<MachineOpened>>,
         Option<ResMut<Messages<EmitWorldSfx>>>,
-        Query<&Transform, With<Chemist>>,
+        access::MachineReach,
         StackParts,
+        ResMut<access::MachineVisitIds>,
     ),
 ) {
     let mut reserved_slots = HashSet::new();
@@ -836,10 +909,15 @@ fn handle_machine_interact(
         // A collapsed or chemically incapacitated chemist cannot work a
         // machine. Checked before anything is claimed or loaded so forged
         // input cannot operate the lab while its owner is unconscious.
-        if bodies.get(player).is_ok_and(|body| body.0.collapsed)
-            || bloodstreams
-                .get(player)
-                .is_ok_and(|blood| blood.0.incapacitated())
+        if incapacitated(player, &bodies, &bloodstreams) {
+            continue;
+        }
+        if modes
+            .get(player)
+            .is_ok_and(|(mode, _)| mode.claimed_machine().is_some())
+            || machines
+                .iter()
+                .any(|(machine, ..)| machine.access.visit(player).is_some())
         {
             continue;
         }
@@ -851,11 +929,16 @@ fn handle_machine_interact(
         if machine.kind == MachineKind::GlasswareRack {
             continue;
         }
-        if from_behind(machine.kind, transform, players.get(player).ok()) {
+        if !reach.can_reach(player, &machine, transform) {
             continue;
         }
 
-        let carrying = active_hand_item(player, &active, &inventory);
+        // At an occupied or offline machine, Interact opens its panel without
+        // turning whatever the visitor is holding into a quick-load action.
+        let carrying = machine
+            .available_to(player)
+            .then(|| active_hand_item(player, &active, &inventory))
+            .flatten();
 
         // A locker takes whatever is in hand and asks nothing about it. That
         // is deliberately unlike the branch below, which keys off *what* the
@@ -915,6 +998,19 @@ fn handle_machine_interact(
                     if let Some(slot) = donation_slot {
                         bottle.insert(slot);
                     }
+                    if let Some(kind) = carried
+                        .get(item)
+                        .ok()
+                        .and_then(|(_, vessel)| vessel.map(|vessel| vessel.kind))
+                    {
+                        container_moved(
+                            &mut commands,
+                            request.target,
+                            player,
+                            kind,
+                            ContainerMove::Loaded,
+                        );
+                    }
                     emit_world_sfx(&mut sounds, Sfx::BackpackStore, transform.translation);
                     continue;
                 }
@@ -941,13 +1037,15 @@ fn handle_machine_interact(
                 Some((slot.offset, MachineSlot::A))
             }
             (_, Some(slot_b), _)
-                if slotted_container_b(request.target, &slotted_b).is_none()
+                if machine.kind != MachineKind::Packager
+                    && slotted_container_b(request.target, &slotted_b).is_none()
                     && !reserved_slots.contains(&(request.target, MachineSlot::B)) =>
             {
                 Some((slot_b.offset, MachineSlot::B))
             }
             (_, _, Some(slot_c))
-                if slotted_container_c(request.target, &slotted_c).is_none()
+                if machine.kind != MachineKind::Packager
+                    && slotted_container_c(request.target, &slotted_c).is_none()
                     && !reserved_slots.contains(&(request.target, MachineSlot::C)) =>
             {
                 Some((slot_c.offset, MachineSlot::C))
@@ -957,18 +1055,8 @@ fn handle_machine_interact(
 
         match (loading, free_slot) {
             (Some(container), Some((offset, slot))) => {
-                let offset = offset
-                    + if machine.kind == MachineKind::Packager {
-                        carried
-                            .get(container)
-                            .ok()
-                            .and_then(|(_, vessel)| vessel)
-                            .map_or(Vec3::ZERO, |vessel| {
-                                packaging::input_adjustment(vessel.kind)
-                            })
-                    } else {
-                        Vec3::ZERO
-                    };
+                let vessel = carried.get(container).ok().and_then(|(_, vessel)| vessel);
+                let offset = adjusted_input_offset(machine.kind, offset, vessel);
                 reserved_slots.insert((request.target, slot));
                 let mut item = commands.entity(container);
                 item.remove::<HeldBy>()
@@ -990,6 +1078,15 @@ fn handle_machine_interact(
                         )
                     })
                 });
+                if let Some(vessel) = vessel {
+                    container_moved(
+                        &mut commands,
+                        request.target,
+                        player,
+                        vessel.kind,
+                        ContainerMove::Loaded,
+                    );
+                }
                 emit_world_sfx(
                     &mut sounds,
                     if glass {
@@ -1010,58 +1107,27 @@ fn handle_machine_interact(
                 );
             }
             _ => {
-                if !machine.available_to(player) {
+                if !machine.kind.has_shared_panel() && !machine.available_to(player) {
                     continue;
                 }
-                if machine.kind != MachineKind::SynthesisBench {
-                    machine.in_use_by = Some(player);
+                let visit = machine
+                    .kind
+                    .has_shared_panel()
+                    .then(|| machine.open_visit(player, &mut visit_ids));
+                if let Ok((mut mode, local)) = modes.get_mut(player) {
+                    if !local {
+                        *mode = InteractionMode::UsingMachine(request.target);
+                    }
                 }
-                if let Ok(mut mode) = modes.get_mut(player) {
-                    *mode = InteractionMode::UsingMachine(request.target);
-                }
-                // The claim is granted here but the panel lives on the asking
-                // client, and `InteractionMode` is deliberately local. Telling
-                // them is what actually opens it.
                 opened.write(ToClients {
                     targets: SendTargets::Single(request.client_id),
                     message: MachineOpened {
                         machine: request.target,
+                        visit,
                     },
                 });
             }
         }
-    }
-}
-
-/// Releases a chemist's claim when they close their panel.
-///
-/// The server's own copy of `InteractionMode` is cleared alongside the
-/// machine: leaving them to disagree would mean a chemist the server still
-/// believes is at the ChemMaster 5000, unable to open anything else.
-fn handle_leave_machine(
-    mut requests: MessageReader<FromClient<LeaveMachineRequested>>,
-    mut machines: Query<&mut Machine>,
-    mut modes: Query<&mut InteractionMode>,
-    chemists: Query<(Entity, &Chemist)>,
-) {
-    for request in requests.read() {
-        let Some(player) = chemist_entity(&chemists, request.client_id) else {
-            continue;
-        };
-        let Ok(mut mode) = modes.get_mut(player) else {
-            continue;
-        };
-        // Not a bare `UsingMachine` match: on a listening host this component
-        // *is* the local player's, so it can be `ReadingBook` over a machine
-        // the claim is still theirs.
-        if let Some(machine) = mode.claimed_machine() {
-            if let Ok(mut machine) = machines.get_mut(machine) {
-                if machine.in_use_by == Some(player) {
-                    machine.in_use_by = None;
-                }
-            }
-        }
-        *mode = InteractionMode::Roaming;
     }
 }
 
@@ -1077,6 +1143,7 @@ fn handle_thermostat_controls(
     for request in targets.read() {
         if authorized_machine_actor(
             request.client_id,
+            request.turn,
             machines.get(request.machine).ok(),
             &[MachineKind::ReactionChamber],
             &chemists,
@@ -1097,6 +1164,7 @@ fn handle_thermostat_controls(
     for request in power.read() {
         if authorized_machine_actor(
             request.client_id,
+            request.turn,
             machines.get(request.machine).ok(),
             &[MachineKind::ReactionChamber],
             &chemists,
@@ -1659,6 +1727,7 @@ pub fn chemist_entity(chemists: &Query<(Entity, &Chemist)>, client: ClientId) ->
 /// use the wrong machine kind, and cannot act while incapacitated.
 pub(crate) fn authorized_machine_actor(
     client: ClientId,
+    turn: u64,
     machine: Option<&Machine>,
     allowed: &[MachineKind],
     chemists: &Query<(Entity, &Chemist)>,
@@ -1675,20 +1744,56 @@ pub(crate) fn authorized_machine_actor(
 
     let player = chemist_entity(chemists, client)?;
     let machine = machine?;
-    if machine.disabled_for > 0.0
-        || !allowed.contains(&machine.kind)
-        || machine.in_use_by != Some(player)
-    {
-        return None;
+    (allowed.contains(&machine.kind)
+        && machine.operator_turn(player) == Some(turn)
+        && !incapacitated(player, bodies, bloodstreams))
+    .then_some(player)
+}
+
+fn authorized_container_actor(
+    client: ClientId,
+    visit: u64,
+    machine: Option<&Machine>,
+    allowed: &[MachineKind],
+    chemists: &Query<(Entity, &Chemist)>,
+    bodies: &Query<&crate::body::Body>,
+    bloodstreams: &Query<&crate::body::Bloodstream>,
+) -> Option<Entity> {
+    #[cfg(test)]
+    if visit == 0 {
+        return authorized_machine_actor(
+            client,
+            0,
+            machine,
+            allowed,
+            chemists,
+            bodies,
+            bloodstreams,
+        );
     }
-    if bodies.get(player).is_ok_and(|body| body.0.collapsed)
+
+    let player = chemist_entity(chemists, client)?;
+    let machine = machine?;
+    (allowed.contains(&machine.kind)
+        && machine.disabled_for <= 0.0
+        && machine.access.visit(player) == Some(visit)
+        && !incapacitated(player, bodies, bloodstreams))
+    .then_some(player)
+}
+
+pub(crate) fn incapacitated(
+    player: Entity,
+    bodies: &Query<&crate::body::Body>,
+    bloodstreams: &Query<&crate::body::Bloodstream>,
+) -> bool {
+    bodies.get(player).is_ok_and(|body| body.0.collapsed)
         || bloodstreams
             .get(player)
             .is_ok_and(|blood| blood.0.incapacitated())
-    {
-        return None;
-    }
-    Some(player)
+}
+
+pub(crate) fn portable_container(container: &Container) -> bool {
+    container.kind != ContainerKind::StockTank
 }
 
 fn handle_dispense(
@@ -1715,6 +1820,7 @@ fn handle_dispense(
         if request.amount <= Units::ZERO
             || authorized_machine_actor(
                 request.client_id,
+                request.turn,
                 machine_states.get(request.machine).ok(),
                 &[MachineKind::ChemMaster5000],
                 &chemists,
@@ -1732,6 +1838,7 @@ fn handle_dispense(
     for request in requests.read() {
         let Some(actor) = authorized_machine_actor(
             request.client_id,
+            request.turn,
             machine_states.get(request.machine).ok(),
             &[MachineKind::ChemMaster5000],
             &chemists,
@@ -1809,6 +1916,7 @@ fn handle_adjust_ph(
     for request in requests.read() {
         if authorized_machine_actor(
             request.client_id,
+            request.turn,
             machine_states.get(request.machine).ok(),
             &[
                 MachineKind::ChemMaster5000,
@@ -2121,6 +2229,8 @@ pub struct Filling {
     /// Authority only.
     #[serde(skip)]
     order: Option<(Entity, Option<String>, Option<Units>)>,
+    #[serde(skip)]
+    shared_output: bool,
 }
 
 /// Whether the packager can fill `kind` from `vessel` now.
@@ -2145,7 +2255,14 @@ fn handle_package(
     mut commands: Commands,
     db: Res<ChemDb>,
     mut requests: MessageReader<FromClient<PackageRequested>>,
-    machines: Query<(&ContainerStock, &Buffer, &Transform, Has<Filling>)>,
+    machines: Query<(
+        &ContainerStock,
+        &Buffer,
+        &Transform,
+        Has<Filling>,
+        Has<ContainerSlotC>,
+    )>,
+    output: Query<(Entity, &InSlotC)>,
     machine_states: Query<&Machine>,
     chemists: Query<(Entity, &Chemist)>,
     (bodies, bloodstreams): (Query<&crate::body::Body>, Query<&crate::body::Bloodstream>),
@@ -2155,6 +2272,7 @@ fn handle_package(
     for request in requests.read() {
         let Some(player) = authorized_machine_actor(
             request.client_id,
+            request.turn,
             machine_states.get(request.machine).ok(),
             &[MachineKind::Packager],
             &chemists,
@@ -2174,10 +2292,11 @@ fn handle_package(
         if !packaging::FORMS.contains(&request.kind) {
             continue;
         }
-        let Ok((stock, vessel, transform, filling)) = machines.get(request.machine) else {
+        let Ok((stock, vessel, transform, filling, tray)) = machines.get(request.machine) else {
             continue;
         };
         if filling
+            || (tray && slotted_container_c(request.machine, &output).is_some())
             || !can_package(&db, request.kind, &vessel.0, stock)
             || request.amount.is_some_and(|amount| !amount.is_positive())
         {
@@ -2187,6 +2306,10 @@ fn handle_package(
             kind: request.kind,
             elapsed: 0.0,
             order: Some((player, request.label.clone(), request.amount)),
+            shared_output: tray
+                && machine_states
+                    .get(request.machine)
+                    .is_ok_and(|state| state.access.viewer_count(state.in_use_by) > 0),
         });
         emit_world_sfx(&mut sounds, Sfx::BufferTransfer, transform.translation);
     }
@@ -2205,14 +2328,16 @@ fn finish_fills(
         &mut ContainerStock,
         &mut Buffer,
         &Transform,
+        Option<&ContainerSlotC>,
     )>,
+    output_slots: Query<(Entity, &InSlotC)>,
     active_hands: Query<&ActiveHand>,
     inventory: Query<&InventorySlot>,
     fittings: Query<(&Solid, Option<&Facing>)>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     let mut reserved = Vec::new();
-    for (machine, filling, mut stock, mut vessel, transform) in &mut machines {
+    for (machine, filling, mut stock, mut vessel, transform, tray) in &mut machines {
         if filling.elapsed < FILL_SECONDS {
             continue;
         }
@@ -2259,6 +2384,16 @@ fn finish_fills(
         // rule as every other fill. Without this a fresh bottle read as
         // someone else's, and recipe focus lost the product it had just made.
         crate::containers::note_loader(&mut commands, package, player);
+        if let Some(tray) = tray.filter(|_| {
+            filling.shared_output && slotted_container_c(machine, &output_slots).is_none()
+        }) {
+            let at = transform.translation + tray.offset + packaging::input_adjustment(kind);
+            commands
+                .entity(package)
+                .insert((InSlotC(machine), Transform::from_translation(at)));
+            emit_world_sfx(&mut sounds, Sfx::PackagePop, at);
+            continue;
+        }
         if let Some(slot) = slot {
             reserved.push((player, slot));
         }
@@ -2432,6 +2567,7 @@ pub(crate) fn place_output(
 /// take always names the one item it means, so a full-handed take has one
 /// natural place to land; an eject from multi-slot equipment does not, and a
 /// fallback spot shared by several slots would let consecutive ejects overlap.
+#[allow(clippy::too_many_arguments)]
 fn handle_eject(
     mut commands: Commands,
     mut requests: MessageReader<FromClient<EjectRequested>>,
@@ -2441,6 +2577,7 @@ fn handle_eject(
     slotted: Query<(Entity, &InSlot)>,
     slotted_b: Query<(Entity, &InSlotB)>,
     slotted_c: Query<(Entity, &InSlotC)>,
+    vessels: Query<&Container>,
     inventory: Query<&InventorySlot>,
     hands: Query<&ActiveHand>,
     bodies: Query<&crate::body::Body>,
@@ -2448,6 +2585,7 @@ fn handle_eject(
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
 ) {
     let mut reserved = Vec::new();
+    let mut ejected = HashSet::new();
     for request in requests.read() {
         if active.contains(request.machine) {
             continue;
@@ -2460,11 +2598,15 @@ fn handle_eject(
         let Some(container) = container else {
             continue;
         };
+        if container != request.item {
+            continue;
+        }
         let Ok((machine, transform)) = machines.get(request.machine) else {
             continue;
         };
-        let Some(player) = authorized_machine_actor(
+        let Some(player) = authorized_container_actor(
             request.client_id,
+            request.visit,
             Some(machine),
             &[
                 MachineKind::ChemMaster5000,
@@ -2480,6 +2622,12 @@ fn handle_eject(
         ) else {
             continue;
         };
+        if (machine.in_use_by != Some(player)
+            && !vessels.get(container).is_ok_and(portable_container))
+            || ejected.contains(&container)
+        {
+            continue;
+        }
         // The active hand first, as for packaging, so the ejected beaker is
         // the one the next machine will load.
         let preferred = hands.get(player).ok().map(|hand| CarrySlot::Hand(hand.0));
@@ -2487,6 +2635,7 @@ fn handle_eject(
             continue;
         };
         reserved.push((player, slot));
+        ejected.insert(container);
 
         match request.slot {
             MachineSlot::A => commands.entity(container).remove::<InSlot>(),
@@ -2501,6 +2650,15 @@ fn handle_eject(
         if slot.is_hand() {
             item.insert(HeldBy(player));
         }
+        if let Ok(vessel) = vessels.get(container) {
+            container_moved(
+                &mut commands,
+                request.machine,
+                player,
+                vessel.kind,
+                ContainerMove::Took,
+            );
+        }
         emit_world_sfx(&mut sounds, Sfx::Eject, transform.translation);
     }
 }
@@ -2508,9 +2666,9 @@ fn handle_eject(
 /// Loads the vessel in `from` into a tray of the machine the chemist has open,
 /// swapping with whatever already sits there.
 ///
-/// Mirrors the load branch of [`handle_machine_interact`], but sourced from any
-/// carry slot rather than only the active hand, and gated like an eject: the
-/// machine must be claimed by the sender. Only vessels go in a tray.
+/// Like walk-up loading, but sourced from any carry slot. A visitor can fill
+/// a free tray with a portable vessel. The operator can
+/// also swap an occupied tray and load produce into the grinder's hopper.
 #[allow(clippy::too_many_arguments)]
 fn handle_load(
     mut commands: Commands,
@@ -2527,18 +2685,19 @@ fn handle_load(
     slotted: Query<(Entity, &InSlot)>,
     slotted_b: Query<(Entity, &InSlotB)>,
     slotted_c: Query<(Entity, &InSlotC)>,
-    inventory: Query<(Entity, &InventorySlot)>,
+    inventory: Query<&InventorySlot>,
     vessels: Query<&Container>,
     bodies: Query<&crate::body::Body>,
     bloodstreams: Query<&crate::body::Bloodstream>,
     mut sounds: Option<ResMut<Messages<EmitWorldSfx>>>,
     (stored, parts): (Query<(Entity, &Stored)>, StackParts),
+    (sealed, donation_positions): (Query<(), With<DonationSealed>>, Query<&DonationSlot>),
 ) {
     // Deferred commands are invisible to the queries above, so a second request
     // in the same frame must not reuse a tray or a carry cell already spoken for.
     let mut touched_trays = HashSet::new();
     let mut touched_cells = HashSet::new();
-    let mut hopper_now: std::collections::HashMap<Entity, Vec<Option<StackKey>>> = default();
+    let mut stored_now: std::collections::HashMap<Entity, Vec<Option<StackKey>>> = default();
     for request in requests.read() {
         if active.contains(request.machine) || !request.from.is_valid() {
             continue;
@@ -2546,8 +2705,12 @@ fn handle_load(
         let Ok((machine, transform, slot_a, slot_b, slot_c)) = machines.get(request.machine) else {
             continue;
         };
-        let Some(player) = authorized_machine_actor(
+        if machine.kind == MachineKind::Packager && request.slot == MachineSlot::C {
+            continue;
+        }
+        let Some(player) = authorized_container_actor(
             request.client_id,
+            request.visit,
             Some(machine),
             &[
                 MachineKind::ChemMaster5000,
@@ -2556,6 +2719,8 @@ fn handle_load(
                 MachineKind::Analyzer,
                 MachineKind::DeliveryWindow,
                 MachineKind::ReactionChamber,
+                MachineKind::Locker,
+                MachineKind::SupplyIntake,
             ],
             &chemists,
             &bodies,
@@ -2563,29 +2728,73 @@ fn handle_load(
         ) else {
             continue;
         };
-        let Some(item) = inventory.iter().find_map(|(item, entry)| {
-            (entry.owner == player && entry.slot == request.from).then_some(item)
-        }) else {
+        let item = request.item;
+        let Ok(cell) = inventory.get(item) else {
             continue;
         };
-        // A plant goes into the grinder's hopper, under the same room rule as
-        // storing one with E.
-        if machine.kind == MachineKind::Grinder
-            && parts.get(item).is_ok_and(|(produce, ..)| produce.is_some())
-        {
-            let pending = hopper_now.entry(request.machine).or_default();
-            let key = stack_key_of(&parts, item);
-            let inside = stored
-                .iter()
-                .filter(|(_, shut_in)| shut_in.0 == request.machine)
-                .map(|(inside, _)| stack_key_of(&parts, inside));
-            if spaces(inside.chain(pending.iter().copied()).chain([key])) <= HOPPER_CAPACITY
-                && touched_cells.insert((player, request.from))
-            {
-                pending.push(key);
-                stow(&mut commands, item, request.machine, transform);
-                emit_world_sfx(&mut sounds, Sfx::BackpackStore, transform.translation);
+        if cell.owner != player || cell.slot != request.from {
+            continue;
+        }
+        let operator = machine.in_use_by == Some(player);
+        let vessel = vessels
+            .get(item)
+            .ok()
+            .filter(|container| portable_container(container));
+        let storage_capacity = match machine.kind {
+            MachineKind::Locker if vessel.is_some() => Some(LOCKER_CAPACITY),
+            MachineKind::SupplyIntake if vessel.is_some() && !sealed.contains(request.machine) => {
+                Some(DONATION_BOX_CAPACITY)
             }
+            MachineKind::Grinder
+                if operator && parts.get(item).is_ok_and(|(produce, ..)| produce.is_some()) =>
+            {
+                Some(HOPPER_CAPACITY)
+            }
+            _ => None,
+        };
+        if let Some(capacity) = storage_capacity {
+            if touched_cells.contains(&(player, request.from)) {
+                continue;
+            }
+            let pending = stored_now.entry(request.machine).or_default();
+            let key = stack_key_of(&parts, item);
+            let donation_slot = if machine.kind == MachineKind::SupplyIntake {
+                let tray = donation_slots(request.machine, &stored, &donation_positions);
+                let Some((index, _)) = tray
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| item.is_none())
+                    .nth(pending.len())
+                else {
+                    continue;
+                };
+                Some(DonationSlot(index as u8))
+            } else {
+                let inside = stored
+                    .iter()
+                    .filter(|(_, shut_in)| shut_in.0 == request.machine)
+                    .map(|(inside, _)| stack_key_of(&parts, inside));
+                if spaces(inside.chain(pending.iter().copied()).chain([key])) > capacity {
+                    continue;
+                }
+                None
+            };
+            pending.push(key);
+            touched_cells.insert((player, request.from));
+            let mut stored_item = stow(&mut commands, item, request.machine, transform);
+            if let Some(slot) = donation_slot {
+                stored_item.insert(slot);
+            }
+            if let Some(vessel) = vessel {
+                container_moved(
+                    &mut commands,
+                    request.machine,
+                    player,
+                    vessel.kind,
+                    ContainerMove::Loaded,
+                );
+            }
+            emit_world_sfx(&mut sounds, Sfx::BackpackStore, transform.translation);
             continue;
         }
         let (offset, occupant) = match request.slot {
@@ -2602,15 +2811,18 @@ fn handle_load(
                 slotted_container_c(request.machine, &slotted_c),
             ),
         };
-        let Some(offset) = offset else {
+        let (Some(offset), Some(vessel)) = (offset, vessel) else {
             continue;
         };
-        if vessels.get(item).is_err()
-            || !touched_trays.insert((request.machine, request.slot))
-            || !touched_cells.insert((player, request.from))
+        if (!operator && occupant.is_some())
+            || touched_trays.contains(&(request.machine, request.slot))
+            || touched_cells.contains(&(player, request.from))
         {
             continue;
         }
+        touched_trays.insert((request.machine, request.slot));
+        touched_cells.insert((player, request.from));
+        let offset = adjusted_input_offset(machine.kind, offset, Some(vessel));
 
         // The old occupant takes the cell the new vessel is leaving.
         if let Some(old) = occupant {
@@ -2639,11 +2851,30 @@ fn handle_load(
             MachineSlot::B => loading.insert(InSlotB(request.machine)),
             MachineSlot::C => loading.insert(InSlotC(request.machine)),
         };
+        let action = if machine.kind == MachineKind::Packager && request.slot == MachineSlot::B {
+            ContainerMove::Staged
+        } else if occupant.is_some() {
+            ContainerMove::Swapped
+        } else {
+            ContainerMove::Loaded
+        };
+        container_moved(&mut commands, request.machine, player, vessel.kind, action);
         emit_world_sfx(
             &mut sounds,
             Sfx::BeakerPlace,
             transform.translation + offset,
         );
+    }
+}
+
+fn adjusted_input_offset(kind: MachineKind, offset: Vec3, vessel: Option<&Container>) -> Vec3 {
+    if kind == MachineKind::Packager {
+        offset
+            + vessel.map_or(Vec3::ZERO, |vessel| {
+                packaging::input_adjustment(vessel.kind)
+            })
+    } else {
+        offset
     }
 }
 
@@ -2687,6 +2918,7 @@ fn handle_packager_pour(
         };
         let Some(player) = authorized_machine_actor(
             request.client_id,
+            request.turn,
             Some(machine),
             &[MachineKind::Packager],
             &chemists,
@@ -2816,8 +3048,9 @@ pub(crate) fn handle_take(
         if sealed {
             continue;
         }
-        let Some(player) = authorized_machine_actor(
+        let Some(player) = authorized_container_actor(
             request.client_id,
+            request.visit,
             Some(machine),
             &[
                 MachineKind::Locker,
@@ -2831,6 +3064,11 @@ pub(crate) fn handle_take(
         ) else {
             continue;
         };
+        if machine.in_use_by != Some(player)
+            && !containers.get(request.item).is_ok_and(portable_container)
+        {
+            continue;
+        }
         // The claim was taken at the lab face, but the wall is thin enough to
         // reach through: nothing comes out to someone who has walked behind it.
         if from_behind(machine.kind, transform, positions.get(player).ok()) {
@@ -2843,8 +3081,11 @@ pub(crate) fn handle_take(
                     transform.translation,
                     crate::interaction::REACH,
                 )
-            }) || !taken.insert(request.item))
+            }))
         {
+            continue;
+        }
+        if !taken.insert(request.item) {
             continue;
         }
 
@@ -2864,6 +3105,15 @@ pub(crate) fn handle_take(
             facing,
             set_down_lift(containers.get(request.item).ok()),
         );
+        if let Ok(vessel) = containers.get(request.item) {
+            container_moved(
+                &mut commands,
+                request.machine,
+                player,
+                vessel.kind,
+                ContainerMove::Took,
+            );
+        }
         emit_world_sfx(&mut sounds, Sfx::BackpackTake, transform.translation);
     }
 }
@@ -2883,6 +3133,7 @@ fn handle_empty(
     for request in requests.read() {
         if authorized_machine_actor(
             request.client_id,
+            request.turn,
             machines.get(request.machine).ok(),
             &[
                 MachineKind::ChemMaster5000,
@@ -2945,6 +3196,7 @@ pub(crate) fn handle_analyze(
     for request in requests.read() {
         if authorized_machine_actor(
             request.client_id,
+            request.turn,
             machines.get(request.machine).ok(),
             &[MachineKind::Analyzer],
             &chemists,
@@ -3017,6 +3269,7 @@ pub(crate) fn handle_purify(
     for request in requests.read() {
         if authorized_machine_actor(
             request.client_id,
+            request.turn,
             machines.get(request.machine).ok(),
             &[MachineKind::Analyzer],
             &chemists,
@@ -3087,6 +3340,7 @@ fn handle_grind(
     for request in requests.read() {
         if authorized_machine_actor(
             request.client_id,
+            request.turn,
             machines.get(request.machine).ok(),
             &[MachineKind::Grinder],
             &chemists,
@@ -3210,6 +3464,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::containers::ContainerKind;
+    use crate::interaction::{MachinePanelAction, MachinePanelClosed, MachinePanelRequested};
     use crate::produce::{CropQuality, ProduceId};
     use chem_sim::ChemData;
 
@@ -3232,6 +3487,7 @@ pub(crate) mod tests {
 
         let mut app = App::new();
         app.insert_resource(ChemDb(data))
+            .init_resource::<access::MachineVisitIds>()
             .insert_resource(knowledge)
             .insert_resource(catalog)
             .add_message::<FromClient<DispenseRequested>>()
@@ -3239,12 +3495,14 @@ pub(crate) mod tests {
             .add_message::<EmitWorldSfx>()
             .add_message::<ReactionsFired>()
             .add_message::<FromClient<InteractRequested>>()
-            .add_message::<FromClient<LeaveMachineRequested>>()
+            .add_message::<FromClient<MachinePanelRequested>>()
+            .add_message::<ToClients<MachinePanelClosed>>()
             .add_message::<FromClient<GrindRequested>>()
             .add_message::<FromClient<SetTargetTemperature>>()
             .add_message::<FromClient<SetHeaterPower>>()
             .add_message::<FromClient<PackageRequested>>()
             .add_message::<FromClient<PackagerPourRequested>>()
+            .add_message::<FromClient<packaging::UseStagedBeaker>>()
             .add_message::<FromClient<PurifyRequested>>()
             .add_message::<FromClient<EjectRequested>>()
             .add_message::<FromClient<LoadRequested>>()
@@ -3261,14 +3519,20 @@ pub(crate) mod tests {
                 Update,
                 (
                     recover_from_emp,
+                    access::maintain_access,
                     handle_machine_interact,
-                    handle_leave_machine,
                     handle_dispense,
                     handle_combine_hands,
                     (handle_package, finish_fills, handle_rack).chain(),
                     handle_purify,
                     handle_grind,
-                    (handle_eject, handle_load, handle_packager_pour).chain(),
+                    (
+                        handle_eject,
+                        handle_load,
+                        packaging::use_staged_beaker,
+                        handle_packager_pour,
+                    )
+                        .chain(),
                     handle_take,
                     handle_empty,
                     handle_thermostat_controls,
@@ -3326,6 +3590,7 @@ pub(crate) mod tests {
             .spawn(Machine {
                 kind: MachineKind::Packager,
                 in_use_by: Some(player),
+                access: default(),
                 disabled_for: 2.0,
             })
             .id();
@@ -3363,6 +3628,7 @@ pub(crate) mod tests {
                 InteractionMode::default(),
                 Chemist { client },
                 ActiveHand::default(),
+                Transform::from_translation(Vec3::Z),
             ))
             .id();
         (client, chemist)
@@ -3410,6 +3676,7 @@ pub(crate) mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: GrindRequested {
+                turn: 0,
                 machine,
                 only: only.map(|kind| Produce(kind, CropQuality::Good)),
             },
@@ -3440,6 +3707,7 @@ pub(crate) mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: PackageRequested {
+                turn: 0,
                 machine,
                 kind,
                 label: None,
@@ -3517,8 +3785,15 @@ pub(crate) mod tests {
 
     fn purification_request(world: &World, machine: Entity, item: Entity, reagent: ReagentId) -> PurifyRequested {
         let sample = &world.get::<Container>(item).unwrap().solution;
-        let forecast = hplc::pass(world.resource::<ChemDb>(), sample, reagent).unwrap().report;
-        PurifyRequested { machine, item, forecast }
+        let forecast = hplc::pass(world.resource::<ChemDb>(), sample, reagent)
+            .unwrap()
+            .report;
+        PurifyRequested {
+            turn: 0,
+            machine,
+            item,
+            forecast,
+        }
     }
 
     fn request_purification(app: &mut App, machine: Entity, reagent: ReagentId) {
@@ -3642,6 +3917,7 @@ pub(crate) mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: ClientId::Server,
                 message: PackageRequested {
+                    turn: 0,
                     machine,
                     kind,
                     label: None,
@@ -3770,7 +4046,9 @@ pub(crate) mod tests {
         app.world_mut().write_message(FromClient {
             client_id: client,
             message: LoadRequested {
+                visit: 0,
                 machine,
+                item: glass,
                 slot: MachineSlot::A,
                 from: hand,
             },
@@ -3800,6 +4078,7 @@ pub(crate) mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: client,
                 message: PackagerPourRequested {
+                    turn: 0,
                     machine,
                     into_vessel,
                 },
@@ -4182,6 +4461,7 @@ pub(crate) mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: ClientId::Server,
                 message: DispenseRequested {
+                    turn: 0,
                     machine: chemmaster5000,
                     reagent,
                 },
@@ -4214,6 +4494,7 @@ pub(crate) mod tests {
         let set = |amount| FromClient {
             client_id: ClientId::Server,
             message: SetDispenseAmount {
+                turn: 0,
                 machine: chemmaster5000,
                 amount,
             },
@@ -4222,6 +4503,7 @@ pub(crate) mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: DispenseRequested {
+                turn: 0,
                 machine: chemmaster5000,
                 reagent: water,
             },
@@ -4265,6 +4547,7 @@ pub(crate) mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: ClientId::Server,
                 message: DispenseRequested {
+                    turn: 0,
                     machine: chemmaster5000,
                     reagent,
                 },
@@ -4304,6 +4587,7 @@ pub(crate) mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: ClientId::Server,
                 message: DispenseRequested {
+                    turn: 0,
                     machine: chemmaster5000,
                     reagent,
                 },
@@ -4334,6 +4618,7 @@ pub(crate) mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: DispenseRequested {
+                turn: 0,
                 machine: chemmaster5000,
                 reagent: oxygen,
             },
@@ -4351,6 +4636,7 @@ pub(crate) mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: DispenseRequested {
+                turn: 0,
                 machine: invalid_machine,
                 reagent: oxygen,
             },
@@ -4389,6 +4675,7 @@ pub(crate) mod tests {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
             message: DispenseRequested {
+                turn: 0,
                 machine: chemmaster5000,
                 reagent: hydrogen,
             },
@@ -4418,6 +4705,7 @@ pub(crate) mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: ClientId::Server,
                 message: DispenseRequested {
+                    turn: 0,
                     machine: chemmaster5000,
                     reagent,
                 },
@@ -4705,11 +4993,13 @@ pub(crate) mod tests {
                 },
             ))
             .id();
-        let load = |app: &mut App| {
+        let load = |app: &mut App, visit| {
             app.world_mut().write_message(FromClient {
                 client_id: client,
                 message: LoadRequested {
+                    visit,
                     machine,
+                    item: packed,
                     slot: MachineSlot::A,
                     from: CarrySlot::Pack(2),
                 },
@@ -4717,14 +5007,15 @@ pub(crate) mod tests {
             app.update();
         };
 
-        load(&mut app);
+        load(&mut app, 0);
         assert!(
             app.world().get::<InSlot>(packed).is_none(),
             "the panel is not open, so the machine is not the sender's to load"
         );
 
         press_e(&mut app, client, machine);
-        load(&mut app);
+        let visit = panel_visit(&app, machine, chemist);
+        load(&mut app, visit);
         assert!(app.world().get::<InSlot>(packed).is_some());
         assert!(app.world().get::<InventorySlot>(packed).is_none());
         assert!(app.world().get::<InSlot>(loaded).is_none());
@@ -4919,15 +5210,7 @@ pub(crate) mod tests {
             ))
             .id();
 
-        let client = ClientId::Client(app.world_mut().spawn_empty().id());
-        let chemist = app
-            .world_mut()
-            .spawn((
-                InteractionMode::default(),
-                Chemist { client },
-                ActiveHand::default(),
-            ))
-            .id();
+        let (client, chemist) = chemist(&mut app);
         let item = app
             .world_mut()
             .spawn((
@@ -4968,15 +5251,7 @@ pub(crate) mod tests {
             .entity_mut(machine)
             .insert(ContainerSlot { offset: Vec3::ZERO });
 
-        let client = ClientId::Client(app.world_mut().spawn_empty().id());
-        let chemist = app
-            .world_mut()
-            .spawn((
-                InteractionMode::default(),
-                Chemist { client },
-                ActiveHand::default(),
-            ))
-            .id();
+        let (client, chemist) = chemist(&mut app);
         let item = app
             .world_mut()
             .spawn((
@@ -5045,6 +5320,7 @@ pub(crate) mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: ClientId::Server,
                 message: GrindRequested {
+                    turn: 0,
                     machine,
                     only: Some(Produce(poppy, quality)),
                 },
@@ -5091,11 +5367,17 @@ pub(crate) mod tests {
         let last_space = pack(&mut app, kinds[HOPPER_CAPACITY - 1], CarrySlot::Pack(0));
         let no_room = pack(&mut app, kinds[HOPPER_CAPACITY], CarrySlot::Pack(1));
         press_e(&mut app, client, machine);
-        for from in [CarrySlot::Pack(0), CarrySlot::Pack(1)] {
+        let visit = panel_visit(&app, machine, chemist);
+        for (item, from) in [
+            (last_space, CarrySlot::Pack(0)),
+            (no_room, CarrySlot::Pack(1)),
+        ] {
             app.world_mut().write_message(FromClient {
                 client_id: client,
                 message: LoadRequested {
+                    visit,
                     machine,
+                    item,
                     slot: MachineSlot::A,
                     from,
                 },
@@ -5123,10 +5405,12 @@ pub(crate) mod tests {
         let machine = grinder(&mut app, &[aloe], None);
         let (plant, _) = hopper_items(&mut app, machine)[0];
         press_e(&mut app, client, machine);
+        let visit = panel_visit(&app, machine, chemist);
 
         app.world_mut().write_message(FromClient {
             client_id: client,
             message: TakeRequested {
+                visit,
                 machine,
                 item: plant,
             },
@@ -5160,11 +5444,14 @@ pub(crate) mod tests {
         };
 
         press_e(&mut app, client, machine);
+        let visit = panel_visit(&app, machine, chemist);
 
         app.world_mut().write_message(FromClient {
             client_id: client,
             message: EjectRequested {
+                visit,
                 machine,
+                item: beaker,
                 slot: MachineSlot::A,
             },
         });
@@ -5208,7 +5495,9 @@ pub(crate) mod tests {
         app.world_mut().write_message(FromClient {
             client_id: client,
             message: EjectRequested {
+                visit: 0,
                 machine,
+                item: beaker,
                 slot: MachineSlot::A,
             },
         });
@@ -5248,7 +5537,9 @@ pub(crate) mod tests {
         app.world_mut().write_message(FromClient {
             client_id: client,
             message: EjectRequested {
+                visit: 0,
                 machine,
+                item: beaker,
                 slot: MachineSlot::A,
             },
         });
@@ -5327,7 +5618,6 @@ pub(crate) mod tests {
             .id();
 
         press_e(&mut app, client, locker);
-
         assert_eq!(
             app.world().get::<Stored>(beaker).map(|stored| stored.0),
             Some(locker),
@@ -5345,10 +5635,12 @@ pub(crate) mod tests {
         // Taking from storage is a panel action, so claim the locker just as
         // a real player must after putting the first item away.
         press_e(&mut app, client, locker);
+        let visit = panel_visit(&app, locker, chemist);
 
         app.world_mut().write_message(FromClient {
             client_id: client,
             message: TakeRequested {
+                visit,
                 machine: locker,
                 item: beaker,
             },
@@ -5537,6 +5829,13 @@ pub(crate) mod tests {
         press_e(&mut app, client, intake);
         assert!(app.world().get::<Stored>(tool).is_none());
         app.world_mut().entity_mut(tool).despawn();
+        control_request(
+            &mut app,
+            intake,
+            (client, chemist),
+            MachinePanelAction::Close,
+        );
+        app.update();
 
         for _ in 0..DONATION_BOX_CAPACITY {
             let bottle = hold(&mut app, Some(Container::new(ContainerKind::Bottle)));
@@ -5585,6 +5884,7 @@ pub(crate) mod tests {
         app.world_mut().write_message(FromClient {
             client_id: client,
             message: TakeRequested {
+                visit: 0,
                 machine: locker,
                 item: elsewhere,
             },
@@ -5613,11 +5913,7 @@ pub(crate) mod tests {
                 Transform::default(),
             ))
             .id();
-        let client = ClientId::Client(app.world_mut().spawn_empty().id());
-        let chemist = app
-            .world_mut()
-            .spawn((InteractionMode::default(), Chemist { client }))
-            .id();
+        let (client, chemist) = chemist(&mut app);
 
         app.world_mut().write_message(FromClient {
             client_id: client,
@@ -5634,9 +5930,19 @@ pub(crate) mod tests {
         app.world_mut()
             .entity_mut(chemist)
             .insert(InteractionMode::ReadingBook(Some(machine)));
+        let visit = app
+            .world()
+            .get::<Machine>(machine)
+            .unwrap()
+            .access
+            .visit(chemist);
         app.world_mut().write_message(FromClient {
             client_id: client,
-            message: LeaveMachineRequested,
+            message: MachinePanelRequested {
+                machine,
+                visit,
+                action: MachinePanelAction::Close,
+            },
         });
         app.update();
 
@@ -5662,27 +5968,8 @@ pub(crate) mod tests {
                 Transform::default(),
             ))
             .id();
-        // Two real connections, each driving their own chemist.
-        let first_client = ClientId::Client(app.world_mut().spawn_empty().id());
-        let second_client = ClientId::Client(app.world_mut().spawn_empty().id());
-        let first = app
-            .world_mut()
-            .spawn((
-                InteractionMode::default(),
-                Chemist {
-                    client: first_client,
-                },
-            ))
-            .id();
-        let second = app
-            .world_mut()
-            .spawn((
-                InteractionMode::default(),
-                Chemist {
-                    client: second_client,
-                },
-            ))
-            .id();
+        let (first_client, first) = chemist(&mut app);
+        let (second_client, second) = chemist(&mut app);
 
         app.world_mut().write_message(FromClient {
             client_id: first_client,
@@ -5703,8 +5990,15 @@ pub(crate) mod tests {
         );
         assert_eq!(
             *app.world().get::<InteractionMode>(second).unwrap(),
-            InteractionMode::Roaming,
-            "the second chemist must be turned away, not silently take over"
+            InteractionMode::UsingMachine(machine),
+            "the second chemist opens the panel as a viewer"
+        );
+        assert_eq!(
+            app.world()
+                .get::<Machine>(machine)
+                .unwrap()
+                .operator_turn(second),
+            None
         );
     }
 
@@ -5758,10 +6052,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn another_player_can_load_a_free_packager_slot_without_stealing_the_panel() {
+    fn a_viewer_can_load_and_take_a_beaker_without_getting_the_controls() {
         let mut app = test_app();
         let (owner_client, owner) = chemist(&mut app);
         let (loader_client, loader) = chemist(&mut app);
+        let (other_client, other) = chemist(&mut app);
         let machine = app
             .world_mut()
             .spawn((
@@ -5782,6 +6077,25 @@ pub(crate) mod tests {
             .spawn((Container::new(ContainerKind::Beaker), HeldBy(loader)))
             .id();
         press_e(&mut app, loader_client, machine);
+        press_e(&mut app, other_client, machine);
+        assert!(app.world().get::<InSlot>(beaker).is_none());
+        assert_eq!(
+            *app.world().get::<InteractionMode>(loader).unwrap(),
+            InteractionMode::UsingMachine(machine)
+        );
+
+        let visit = panel_visit(&app, machine, loader);
+        app.world_mut().write_message(FromClient {
+            client_id: loader_client,
+            message: LoadRequested {
+                visit,
+                machine,
+                item: beaker,
+                slot: MachineSlot::A,
+                from: CarrySlot::Hand(ActiveHand::default().0),
+            },
+        });
+        app.update();
 
         assert_eq!(
             app.world().get::<InSlot>(beaker).map(|slot| slot.0),
@@ -5797,11 +6111,568 @@ pub(crate) mod tests {
             *app.world().get::<InteractionMode>(owner).unwrap(),
             InteractionMode::UsingMachine(machine)
         );
+        let other_visit = panel_visit(&app, machine, other);
+        for (client_id, visit) in [(other_client, other_visit), (loader_client, visit)] {
+            app.world_mut().write_message(FromClient {
+                client_id,
+                message: EjectRequested {
+                    visit,
+                    machine,
+                    item: beaker,
+                    slot: MachineSlot::A,
+                },
+            });
+        }
+        app.update();
         assert_eq!(
-            *app.world().get::<InteractionMode>(loader).unwrap(),
-            InteractionMode::Roaming,
-            "loading is a physical action, not a second panel claim"
+            app.world().get::<InventorySlot>(beaker).unwrap().owner,
+            other
         );
+        assert!(app.world().get::<InSlot>(beaker).is_none());
+        assert_eq!(
+            app.world().get::<Machine>(machine).unwrap().in_use_by,
+            Some(owner)
+        );
+    }
+
+    fn panel_visit(app: &App, machine: Entity, actor: Entity) -> u64 {
+        app.world()
+            .get::<Machine>(machine)
+            .unwrap()
+            .access
+            .visit(actor)
+            .unwrap()
+    }
+
+    fn control_request(
+        app: &mut App,
+        machine: Entity,
+        (client_id, actor): (ClientId, Entity),
+        action: MachinePanelAction,
+    ) {
+        let visit = Some(panel_visit(app, machine, actor));
+        app.world_mut().write_message(FromClient {
+            client_id,
+            message: MachinePanelRequested {
+                machine,
+                visit,
+                action,
+            },
+        });
+    }
+
+    #[test]
+    fn four_chemists_take_turns_in_the_order_they_requested_control() {
+        let mut app = test_app();
+        let machine = app
+            .world_mut()
+            .spawn((
+                Machine::new(MachineKind::ReactionChamber),
+                Transform::default(),
+                Thermostat::default(),
+            ))
+            .id();
+        let [owner, first, middle, last] = std::array::from_fn(|_| chemist(&mut app));
+        for (client, _) in [owner, middle, first, last] {
+            press_e(&mut app, client, machine);
+        }
+        for actor in [first, middle, last, first] {
+            control_request(&mut app, machine, actor, MachinePanelAction::Request);
+        }
+        let old_turn = app
+            .world()
+            .get::<Machine>(machine)
+            .unwrap()
+            .operator_turn(owner.1)
+            .unwrap();
+        let initial_target = app.world().get::<Thermostat>(machine).unwrap().target;
+        app.world_mut().write_message(FromClient {
+            client_id: middle.0,
+            message: SetTargetTemperature {
+                machine,
+                turn: old_turn,
+                target: Kelvin(390.0),
+            },
+        });
+        app.update();
+        assert_eq!(
+            app.world().get::<Thermostat>(machine).unwrap().target,
+            initial_target
+        );
+        let state = app.world().get::<Machine>(machine).unwrap();
+        assert_eq!(state.access.queue_position(first.1), Some(1));
+        assert_eq!(state.access.queue_position(last.1), Some(3));
+
+        control_request(&mut app, machine, middle, MachinePanelAction::Cancel);
+        control_request(
+            &mut app,
+            machine,
+            owner,
+            MachinePanelAction::Release(old_turn),
+        );
+        app.update();
+        let state = app.world().get::<Machine>(machine).unwrap();
+        assert_eq!(state.in_use_by, Some(first.1));
+        assert_eq!(state.access.queue_position(last.1), Some(1));
+        assert!(state.access.visit(owner.1).is_some());
+
+        app.world_mut()
+            .entity_mut(first.1)
+            .insert(InteractionMode::ReadingBook(Some(machine)));
+        control_request(&mut app, machine, owner, MachinePanelAction::Request);
+        control_request(&mut app, machine, first, MachinePanelAction::Close);
+        app.update();
+        assert_eq!(
+            app.world().get::<Machine>(machine).unwrap().in_use_by,
+            Some(last.1)
+        );
+        control_request(&mut app, machine, last, MachinePanelAction::Close);
+        app.update();
+        let new_turn = app
+            .world()
+            .get::<Machine>(machine)
+            .unwrap()
+            .operator_turn(owner.1)
+            .unwrap();
+        assert_ne!(new_turn, old_turn);
+        app.world_mut().write_message(FromClient {
+            client_id: owner.0,
+            message: SetTargetTemperature {
+                machine,
+                turn: old_turn,
+                target: Kelvin(390.0),
+            },
+        });
+        app.update();
+        assert_eq!(
+            app.world().get::<Thermostat>(machine).unwrap().target,
+            initial_target
+        );
+        app.world_mut().write_message(FromClient {
+            client_id: owner.0,
+            message: SetTargetTemperature {
+                machine,
+                turn: new_turn,
+                target: Kelvin(390.0),
+            },
+        });
+        app.update();
+        assert_eq!(
+            app.world().get::<Thermostat>(machine).unwrap().target,
+            Kelvin(390.0)
+        );
+    }
+
+    #[test]
+    fn recovery_skips_a_disconnected_waiter_and_keeps_the_panel_open() {
+        let mut app = test_app();
+        let machine = app
+            .world_mut()
+            .spawn((Machine::new(MachineKind::Packager), Transform::default()))
+            .id();
+        let [owner, first, second] = std::array::from_fn(|_| chemist(&mut app));
+        for (client, _) in [owner, first, second] {
+            press_e(&mut app, client, machine);
+        }
+        control_request(&mut app, machine, first, MachinePanelAction::Request);
+        control_request(&mut app, machine, second, MachinePanelAction::Request);
+        app.world_mut()
+            .get_mut::<Machine>(machine)
+            .unwrap()
+            .disabled_for = 1.0;
+        app.update();
+        assert_eq!(app.world().get::<Machine>(machine).unwrap().in_use_by, None);
+        app.world_mut().entity_mut(first.1).remove::<Chemist>();
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs(2));
+        app.update();
+        let state = app.world().get::<Machine>(machine).unwrap();
+        assert_eq!(state.in_use_by, Some(second.1));
+        assert!(state.access.visit(owner.1).is_some());
+        assert!(state.access.visit(first.1).is_none());
+    }
+
+    #[test]
+    fn a_viewer_can_share_bottles_through_a_locker() {
+        let mut app = test_app();
+        let (owner_client, owner) = chemist(&mut app);
+        let (viewer_client, viewer) = chemist(&mut app);
+        let locker = locker(&mut app);
+        for client in [owner_client, viewer_client] {
+            press_e(&mut app, client, locker);
+        }
+        let from = CarrySlot::Pack(0);
+        let bottle = app
+            .world_mut()
+            .spawn((
+                Container::new(ContainerKind::Bottle),
+                InventorySlot {
+                    owner: viewer,
+                    slot: from,
+                },
+            ))
+            .id();
+        let aloe = produce(&app, "Aloe");
+        let plant = app
+            .world_mut()
+            .spawn((Produce(aloe, CropQuality::Good), Stored(locker)))
+            .id();
+        let visit = panel_visit(&app, locker, viewer);
+        app.world_mut().write_message(FromClient {
+            client_id: viewer_client,
+            message: LoadRequested {
+                visit,
+                machine: locker,
+                item: bottle,
+                slot: MachineSlot::A,
+                from,
+            },
+        });
+        app.update();
+        assert_eq!(app.world().get::<Stored>(bottle).unwrap().0, locker);
+        for item in [bottle, plant] {
+            app.world_mut().write_message(FromClient {
+                client_id: viewer_client,
+                message: TakeRequested {
+                    visit,
+                    machine: locker,
+                    item,
+                },
+            });
+        }
+        app.update();
+        assert_eq!(
+            app.world().get::<InventorySlot>(bottle).unwrap().owner,
+            viewer
+        );
+        assert!(app.world().get::<Stored>(plant).is_some());
+        assert_eq!(
+            app.world().get::<Machine>(locker).unwrap().in_use_by,
+            Some(owner)
+        );
+    }
+
+    #[test]
+    fn a_packager_helper_can_stage_the_next_beaker_and_collect_the_finished_package() {
+        use crate::coop_signals::ContainerMoved;
+
+        let mut app = test_app();
+        app.add_message::<ToClients<ContainerMoved>>();
+        let (operator_client, operator) = chemist(&mut app);
+        let (helper_client, helper) = chemist(&mut app);
+        let (bystander, _) = chemist(&mut app);
+        let mut buffer = Solution::unbounded();
+        let _ = buffer.add(reagent(&app, "water"), Units::whole(20));
+        let packager = app
+            .world_mut()
+            .spawn((
+                Machine::new(MachineKind::Packager),
+                Transform::default(),
+                ContainerSlot { offset: Vec3::ZERO },
+                ContainerSlotB { offset: Vec3::X },
+                ContainerSlotC { offset: Vec3::Z },
+                Buffer(buffer),
+                ContainerStock::starting(),
+            ))
+            .id();
+        let current = app
+            .world_mut()
+            .spawn((InSlot(packager), Container::new(ContainerKind::Beaker)))
+            .id();
+        for client in [operator_client, helper_client] {
+            press_e(&mut app, client, packager);
+        }
+        let turn = app
+            .world()
+            .get::<Machine>(packager)
+            .unwrap()
+            .operator_turn(operator)
+            .unwrap();
+        let helper_visit = panel_visit(&app, packager, helper);
+        let package = |app: &mut App, nonce| {
+            app.world_mut().write_message(FromClient {
+                client_id: operator_client,
+                message: PackageRequested {
+                    turn,
+                    machine: packager,
+                    kind: ContainerKind::Bottle,
+                    label: None,
+                    amount: Some(Units::whole(5)),
+                    nonce,
+                },
+            });
+            app.update();
+        };
+        package(&mut app, 1);
+        assert!(app.world().get::<Filling>(packager).is_some());
+
+        let from = CarrySlot::Pack(0);
+        let staged = app
+            .world_mut()
+            .spawn((
+                Container::new(ContainerKind::LargeBeaker),
+                InventorySlot {
+                    owner: helper,
+                    slot: from,
+                },
+            ))
+            .id();
+        app.world_mut().write_message(FromClient {
+            client_id: helper_client,
+            message: LoadRequested {
+                visit: helper_visit,
+                machine: packager,
+                item: staged,
+                slot: MachineSlot::B,
+                from,
+            },
+        });
+        app.update();
+        assert_eq!(app.world().get::<InSlotB>(staged).unwrap().0, packager);
+        assert_eq!(app.world().get::<InSlot>(current).unwrap().0, packager);
+        let notices: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<ToClients<ContainerMoved>>>()
+            .drain()
+            .collect();
+        assert_eq!(notices.len(), 2);
+        assert!(notices.iter().all(
+            |notice| matches!(notice.targets, SendTargets::Single(client) if client != bystander)
+                && notice.message.actor == helper
+                && notice.message.action == ContainerMove::Staged
+        ));
+
+        for client_id in [helper_client, operator_client] {
+            app.world_mut().write_message(FromClient {
+                client_id,
+                message: packaging::UseStagedBeaker {
+                    machine: packager,
+                    staged,
+                    current: Some(current),
+                    turn,
+                },
+            });
+            app.update();
+            if client_id == helper_client {
+                assert!(app.world().get::<InSlotB>(staged).is_some());
+            }
+        }
+        assert_eq!(app.world().get::<InSlot>(staged).unwrap().0, packager);
+        assert_eq!(app.world().get::<InSlotB>(current).unwrap().0, packager);
+        app.world_mut()
+            .get_mut::<Filling>(packager)
+            .unwrap()
+            .elapsed = FILL_SECONDS;
+        app.update();
+        let product = app
+            .world_mut()
+            .query::<(Entity, &InSlotC)>()
+            .iter(app.world())
+            .find_map(|(item, slot)| (slot.0 == packager).then_some(item))
+            .unwrap();
+        assert_eq!(
+            app.world()
+                .get::<Container>(product)
+                .unwrap()
+                .solution
+                .total_volume(),
+            Units::whole(5)
+        );
+        package(&mut app, 2);
+        assert!(app.world().get::<Filling>(packager).is_none());
+
+        app.world_mut().write_message(FromClient {
+            client_id: helper_client,
+            message: EjectRequested {
+                visit: helper_visit,
+                machine: packager,
+                item: product,
+                slot: MachineSlot::C,
+            },
+        });
+        app.update();
+        assert_eq!(
+            app.world().get::<InventorySlot>(product).unwrap().owner,
+            helper
+        );
+        assert!(app.world().get::<InSlotC>(product).is_none());
+        package(&mut app, 3);
+        assert!(app.world().get::<Filling>(packager).is_some());
+    }
+
+    #[test]
+    fn remote_viewer_sees_live_contents_and_continues_the_same_batch_after_a_pass() {
+        use bevy::state::app::StatesPlugin;
+        use bevy_replicon::test_app::ServerTestAppExt;
+
+        let mut server = test_app();
+        let mut client = App::new();
+        for peer in [&mut server, &mut client] {
+            peer.add_plugins((
+                MinimalPlugins,
+                StatesPlugin,
+                RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+            ))
+            .replicate::<Machine>()
+            .replicate::<Thermostat>()
+            .replicate::<Container>()
+            .replicate::<InSlot>()
+            .replicate::<InventorySlot>()
+            .add_mapped_client_message::<InteractRequested>(Channel::Ordered)
+            .add_mapped_client_message::<MachinePanelRequested>(Channel::Ordered)
+            .add_mapped_client_message::<SetTargetTemperature>(Channel::Ordered)
+            .add_mapped_server_message::<MachineOpened>(Channel::Ordered)
+            .add_server_message::<MachinePanelClosed>(Channel::Ordered);
+            peer.finish();
+        }
+        server.connect_client(&mut client);
+        let link = server
+            .world_mut()
+            .query_filtered::<Entity, With<ConnectedClient>>()
+            .single(server.world())
+            .unwrap();
+        let trainee = server
+            .world_mut()
+            .spawn((
+                Replicated,
+                Chemist {
+                    client: ClientId::Client(link),
+                },
+                Transform::from_translation(Vec3::Z),
+                InteractionMode::Roaming,
+            ))
+            .id();
+        let teacher = server
+            .world_mut()
+            .spawn((
+                Replicated,
+                Chemist {
+                    client: ClientId::Server,
+                },
+                Transform::default(),
+                InteractionMode::Roaming,
+            ))
+            .id();
+        let chamber = server
+            .world_mut()
+            .spawn((
+                Replicated,
+                Machine::new(MachineKind::ReactionChamber),
+                Thermostat::default(),
+                Transform::default(),
+            ))
+            .id();
+        let beaker = server
+            .world_mut()
+            .spawn((
+                Replicated,
+                Container::new(ContainerKind::Beaker),
+                InSlot(chamber),
+            ))
+            .id();
+
+        let settle = |server: &mut App, client: &mut App| {
+            let mut opened = None;
+            for _ in 0..4 {
+                server.update();
+                server.exchange_with_client(client);
+                client.update();
+                opened = client
+                    .world_mut()
+                    .resource_mut::<Messages<MachineOpened>>()
+                    .drain()
+                    .last()
+                    .or(opened);
+            }
+            opened
+        };
+        press_e(&mut server, ClientId::Server, chamber);
+        settle(&mut server, &mut client);
+        let remote_chamber = client
+            .world_mut()
+            .query_filtered::<Entity, With<Machine>>()
+            .single(client.world())
+            .unwrap();
+        client.world_mut().write_message(InteractRequested {
+            target: remote_chamber,
+        });
+        let opened =
+            settle(&mut server, &mut client).expect("the viewer receives the open-panel reply");
+        assert_eq!(opened.machine, remote_chamber);
+        let visit = panel_visit(&server, chamber, trainee);
+        assert_eq!(opened.visit, Some(visit));
+        assert_eq!(
+            *server.world().get::<InteractionMode>(trainee).unwrap(),
+            InteractionMode::UsingMachine(chamber)
+        );
+        let old_turn = server
+            .world()
+            .get::<Machine>(chamber)
+            .unwrap()
+            .operator_turn(teacher)
+            .unwrap();
+
+        let sample = reagent(&server, "water");
+        let _ = server
+            .world_mut()
+            .get_mut::<Container>(beaker)
+            .unwrap()
+            .solution
+            .add(sample, Units::whole(12));
+        client.world_mut().write_message(MachinePanelRequested {
+            machine: remote_chamber,
+            visit: Some(visit),
+            action: MachinePanelAction::Request,
+        });
+        settle(&mut server, &mut client);
+        let remote_beaker = client
+            .world_mut()
+            .query::<(&Container, &InSlot)>()
+            .single(client.world())
+            .unwrap();
+        assert_eq!(remote_beaker.0.solution.volume_of(sample), Units::whole(12));
+        assert_eq!(remote_beaker.1 .0, remote_chamber);
+        assert_eq!(
+            server
+                .world()
+                .get::<Machine>(chamber)
+                .unwrap()
+                .access
+                .queue_position(trainee),
+            Some(1)
+        );
+
+        control_request(
+            &mut server,
+            chamber,
+            (ClientId::Server, teacher),
+            MachinePanelAction::Release(old_turn),
+        );
+        settle(&mut server, &mut client);
+        let state = client.world().get::<Machine>(remote_chamber).unwrap();
+        let mapped_operator = state.in_use_by.unwrap();
+        assert_eq!(state.access.visit(mapped_operator), Some(visit));
+        let turn = state.operator_turn(mapped_operator).unwrap();
+        client.world_mut().write_message(SetTargetTemperature {
+            machine: remote_chamber,
+            turn,
+            target: Kelvin(365.0),
+        });
+        settle(&mut server, &mut client);
+        assert_eq!(
+            client
+                .world()
+                .get::<Thermostat>(remote_chamber)
+                .unwrap()
+                .target,
+            Kelvin(365.0)
+        );
+        assert_eq!(
+            server.world().get::<Machine>(chamber).unwrap().in_use_by,
+            Some(trainee)
+        );
+        assert_eq!(server.world().get::<InSlot>(beaker).unwrap().0, chamber);
     }
 
     #[test]
@@ -5901,6 +6772,7 @@ pub(crate) mod tests {
         app.world_mut().write_message(FromClient {
             client_id: client,
             message: TakeRequested {
+                visit: 0,
                 machine,
                 item: stored,
             },
@@ -5957,6 +6829,7 @@ pub(crate) mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: ClientId::Server,
                 message: SetTargetTemperature {
+                    turn: 0,
                     machine,
                     target: Kelvin(requested),
                 },
@@ -6396,6 +7269,7 @@ pub(crate) mod tests {
             Some("x".repeat(crate::labels::MAX_LABEL)),
         ] {
             let request = PackageRequested {
+                turn: 0,
                 machine,
                 kind: ContainerKind::ChemicalCharge10,
                 label: label.clone(),
@@ -6434,6 +7308,7 @@ pub(crate) mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: client,
                 message: PackageRequested {
+                    turn: 0,
                     machine,
                     kind: ContainerKind::Bottle,
                     label: None,
@@ -6476,6 +7351,7 @@ pub(crate) mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: client,
                 message: PackageRequested {
+                    turn: 0,
                     machine,
                     kind,
                     label: None,
@@ -6540,6 +7416,7 @@ pub(crate) mod tests {
         app.world_mut().write_message(FromClient {
             client_id: client,
             message: PackageRequested {
+                turn: 0,
                 machine,
                 kind: ContainerKind::Bottle,
                 label: None,
@@ -6596,6 +7473,7 @@ pub(crate) mod tests {
         app.world_mut().write_message(FromClient {
             client_id: stranger,
             message: PackageRequested {
+                turn: 0,
                 machine,
                 kind: ContainerKind::Bottle,
                 label: Some("Forged".into()),
@@ -6606,6 +7484,7 @@ pub(crate) mod tests {
         app.world_mut().write_message(FromClient {
             client_id: owner,
             message: PackageRequested {
+                turn: 0,
                 machine,
                 kind: ContainerKind::Bottle,
                 label: None,
@@ -6668,6 +7547,7 @@ pub(crate) mod tests {
             let _ = stock.add_profiled(ethanol, Units::whole(6), 0.6, 7.5);
             vessel_mut(&mut app, machine).0 = stock;
             let request = PackageRequested {
+                turn: 0,
                 machine,
                 kind: ContainerKind::Pill,
                 label: Some("Just water".into()),
@@ -6738,6 +7618,7 @@ pub(crate) mod tests {
             app.world_mut().write_message(FromClient {
                 client_id: client,
                 message: PackageRequested {
+                    turn: 0,
                     machine,
                     kind,
                     label: None,

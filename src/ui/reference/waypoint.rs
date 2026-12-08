@@ -66,6 +66,35 @@ type Stations<'w, 's> = Query<
     ),
 >;
 
+/// Projects an item or station to the HUD. Team callouts stay at the edge
+/// while a chemist is turning toward the target.
+pub(in crate::ui) fn pin_position(
+    camera: &Camera,
+    view: &GlobalTransform,
+    anchor: Vec3,
+    scale: f32,
+) -> Option<Vec2> {
+    if !anchor.is_finite() || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let viewport = camera.logical_viewport_size()? / scale;
+    let middle = viewport * 0.5;
+    let edge = (middle - Vec2::new(88.0, 34.0)).max(Vec2::ONE);
+    let direction = if let Ok(point) = camera.world_to_viewport(view, anchor) {
+        point / scale - middle
+    } else {
+        let local = view.affine().inverse().transform_point3(anchor);
+        let side = Vec2::new(local.x, -local.y);
+        if side.length_squared() < 0.0001 {
+            Vec2::Y * viewport.y
+        } else {
+            side.normalize() * viewport.length()
+        }
+    };
+    let overshoot = (direction.abs() / edge).max_element().max(1.0);
+    Some(middle + direction / overshoot)
+}
+
 pub(in crate::ui) fn update(
     guide: Res<guide::Readout>,
     players: Query<(Entity, &InteractionMode), With<LocalPlayer>>,

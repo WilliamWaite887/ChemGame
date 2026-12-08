@@ -174,14 +174,25 @@ pub(super) fn type_label(
     mut editor: Option<ResMut<crate::local_input::text_entry::TextEntry>>,
     mut events: MessageReader<KeyboardInput>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
-    modes: Query<&InteractionMode, With<LocalPlayer>>,
+    modes: Query<(Entity, &InteractionMode), With<LocalPlayer>>,
     machines: Query<&Machine>,
     mut draft: ResMut<PackagingDraft>,
     mut amount: ResMut<AmountDraft>,
     mut set_amount: MessageWriter<crate::machines::SetDispenseAmount>,
+    mut previous: Local<Option<(Entity, u64)>>,
 ) {
     use crate::local_input::text_entry::Target;
-    let claimed = modes.iter().find_map(|mode| mode.claimed_machine());
+    let operating = modes.iter().find_map(|(actor, mode)| {
+        let machine = mode.claimed_machine()?;
+        Some((machine, machines.get(machine).ok()?.operator_turn(actor)?))
+    });
+    let claimed = operating.map(|(machine, _)| machine);
+    if *previous != operating {
+        let nonce = draft.nonce;
+        *draft = PackagingDraft { nonce, ..default() };
+        *amount = AmountDraft::default();
+        *previous = operating;
+    }
     let kind = |e: &Entity| machines.get(*e).ok().map(|m| m.kind);
     let machine_is_packager = |e: Entity| kind(&e) == Some(MachineKind::Packager);
     let machine = claimed.filter(|e| kind(e) == Some(MachineKind::Packager));
@@ -240,6 +251,7 @@ pub(super) fn type_label(
                     if kind(&machine) == Some(MachineKind::ChemMaster5000) {
                         set_amount.write(crate::machines::SetDispenseAmount {
                             machine,
+                            turn: operating.map_or(0, |(_, turn)| turn),
                             amount: units,
                         });
                     } else if machine_is_packager(machine) {
@@ -411,6 +423,62 @@ pub(super) fn amount_field(
 
 /// The metered volumes both the ChemMaster and the packager offer.
 pub(super) const TRANSFER_STEPS: [i32; 5] = [1, 5, 10, 25, 50];
+
+pub(super) fn trays(
+    panel: &mut ChildSpawnerCommands,
+    active: Option<Entity>,
+    staged: Option<(Entity, &Container)>,
+    output: Option<(Entity, &Container)>,
+    filling: bool,
+) {
+    panel.spawn(wrap_row()).with_children(|row| {
+        row.spawn(wrap_row()).with_children(|next| {
+            next.spawn(label(
+                "Staging",
+                13.0,
+                section_title_color(MachineKind::Packager),
+            ));
+            if let Some((item, vessel)) = staged {
+                next.spawn(label(vessel.kind.label(), 13.0, TEXT));
+                next.spawn(styled_button(
+                    if active.is_some() {
+                        "Swap into active slot"
+                    } else {
+                        "Use next beaker"
+                    },
+                    PanelAction::UseNextBeaker(item, active),
+                    ButtonTone::Utility,
+                ));
+                next.spawn(styled_button(
+                    "Remove",
+                    PanelAction::Eject(MachineSlot::B),
+                    ButtonTone::Utility,
+                ));
+            } else {
+                next.spawn(label("Empty", 13.0, TEXT_DIM));
+            }
+        });
+        row.spawn(wrap_row()).with_children(|bay| {
+            bay.spawn(label(
+                "Output",
+                13.0,
+                section_title_color(MachineKind::Packager),
+            ));
+            if let Some((_, product)) = output {
+                bay.spawn(label(product.kind.label(), 13.0, GOOD_TEXT));
+                bay.spawn(styled_button(
+                    "Collect",
+                    PanelAction::Eject(MachineSlot::C),
+                    ButtonTone::Primary,
+                ));
+            } else if filling {
+                bay.spawn(label("Filling", 13.0, GOOD_TEXT));
+            } else {
+                bay.spawn(label("Empty", 13.0, TEXT_DIM));
+            }
+        });
+    });
+}
 
 /// The step buttons, then a Custom box that shows `selected` when it is not
 /// one of the steps.
@@ -1072,6 +1140,10 @@ mod tests {
             .world_mut()
             .spawn((LocalPlayer, InteractionMode::UsingMachine(machine)))
             .id();
+        app.world_mut()
+            .get_mut::<Machine>(machine)
+            .unwrap()
+            .in_use_by = Some(player);
         app.update();
         app.world_mut().resource_mut::<PackagingDraft>().editing = true;
         (app, player, machine)

@@ -92,7 +92,7 @@ impl Plugin for BodyPlugin {
                 Update,
                 (
                     (
-                        handle_apply_held,
+                        handle_apply_held.after(crate::machines::handle_machine_interact),
                         handle_consume,
                         run_metabolism,
                         forward_body_reactions.before(crate::hazards::ReactionHazards),
@@ -332,7 +332,7 @@ pub(crate) fn handle_apply_held(
     held: Query<(Entity, &crate::containers::InventorySlot)>,
     mut containers: Query<&mut Container>,
     // Paired only because this system is at Bevy's parameter limit.
-    (chemist_bodies, mut puddles, residue, chemical_surfaces): (
+    (chemist_bodies, mut puddles, residue, chemical_surfaces, docked): (
         Query<(), With<Chemist>>,
         Query<(Entity, &Transform, &mut crate::chem_world::ChemicalPuddle)>,
         Query<(
@@ -348,6 +348,7 @@ pub(crate) fn handle_apply_held(
                 With<crate::rogue_ai::AiDevice>,
             )>,
         >,
+        crate::machines::DockedVesselAccess,
     ),
     test_subjects: Query<(), With<crate::character_lab::TestSubject>>,
     orders: Query<(
@@ -370,6 +371,12 @@ pub(crate) fn handle_apply_held(
         };
         let actor_position = actor_transform.translation;
         if !actor_position.is_finite() || request.point.is_some_and(|point| !point.is_finite()) {
+            continue;
+        }
+        if request
+            .target
+            .is_some_and(|target| !docked.allows(player, target))
+        {
             continue;
         }
         if request.spray_payload.is_none()

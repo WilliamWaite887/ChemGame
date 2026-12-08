@@ -6,6 +6,7 @@
 //! actions later instead of rewriting every panel.
 
 use bevy::ecs::entity::MapEntities;
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions};
 use bevy_replicon::prelude::*;
@@ -13,7 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::chem_world::PuddleVisual;
 use crate::containers::{
-    active_hand_item, ActiveHand, Container, ContainerKind, HeldBy, InSlot, InventorySlot,
+    active_hand_item, ActiveHand, Container, ContainerKind, HeldBy, InSlot, InSlotB, InSlotC,
+    InventorySlot,
 };
 use crate::crew::{EvacuateCrewRequested, NeedsMedicalEvacuation};
 use crate::hazards::{HazardVisual, SmokeVisual};
@@ -142,9 +144,15 @@ impl Plugin for InteractionPlugin {
     fn build(&self, app: &mut App) {
         app.add_mapped_client_message::<InteractRequested>(Channel::Ordered)
             .add_mapped_client_message::<EvacuateCrewRequested>(Channel::Ordered)
-            .add_client_message::<LeaveMachineRequested>(Channel::Ordered)
+            .add_mapped_client_message::<MachinePanelRequested>(Channel::Ordered)
             .add_mapped_server_message::<MachineOpened>(Channel::Ordered)
+            .add_server_message::<MachinePanelClosed>(Channel::Ordered)
             .init_resource::<CursorReleased>()
+            .init_resource::<LocalMachineVisit>()
+            .add_systems(
+                OnExit(AppState::Playing),
+                |mut visit: ResMut<LocalMachineVisit>| visit.0 = None,
+            )
             .add_systems(OnEnter(AppState::Playing), spawn_hud)
             .add_systems(
                 Update,
@@ -184,27 +192,24 @@ impl CursorReleased {
     }
 }
 
-/// Closes whatever panel `player` has open and releases their claim on it.
-///
-/// Shared by the Escape key and the panel's own Close button so the two can
-/// never drift apart and strand a machine marked in-use forever.
-///
-/// Closes the panel locally *and* tells the server. The local half keeps the
-/// UI instant; the message is what actually frees the machine, because on a
-/// client the claim lives in the server's copy of `Machine` and clearing the
-/// replicated one here is only a prediction. Without it a client walking away
-/// from the machine would lock it against the other chemist for the rest of
-/// the shift.
-pub fn leave_machine(
-    player: Entity,
+/// Close immediately on this peer. Only the host advances the control queue.
+pub(crate) fn leave_machine(
     mode: &mut InteractionMode,
-    machines: &mut Query<&mut Machine>,
-    leaving: &mut MessageWriter<LeaveMachineRequested>,
+    visit: Option<&mut LocalMachineVisit>,
+    leaving: &mut MessageWriter<MachinePanelRequested>,
 ) {
-    if mode.claimed_machine().is_some() {
-        leaving.write(LeaveMachineRequested);
+    if let Some(machine) = mode.claimed_machine() {
+        let visit = visit
+            .and_then(|local| local.0.take())
+            .filter(|(current, _)| *current == machine)
+            .map(|(_, id)| id);
+        leaving.write(MachinePanelRequested {
+            machine,
+            visit,
+            action: MachinePanelAction::Close,
+        });
     }
-    release_claim(player, mode, machines);
+    *mode = InteractionMode::Roaming;
 }
 
 /// The local half of leaving: close the panel, let go of the machine.
@@ -229,12 +234,25 @@ pub fn release_claim(
     *mode = InteractionMode::Roaming;
 }
 
-/// A chemist has closed their panel and is done with the machine.
-///
-/// Carries no machine id: the server already knows which one it granted, and
-/// a client naming one could release the other chemist's claim.
-#[derive(Message, Serialize, Deserialize, Clone)]
-pub struct LeaveMachineRequested;
+#[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
+pub(crate) struct MachinePanelRequested {
+    #[entities]
+    pub machine: Entity,
+    /// The shared Synthesis Bench does not use numbered visits.
+    pub visit: Option<u64>,
+    pub action: MachinePanelAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum MachinePanelAction {
+    Request,
+    Cancel,
+    Release(u64),
+    Close,
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct LocalMachineVisit(Option<(Entity, u64)>);
 
 /// The server granting a machine to the client that asked for it.
 ///
@@ -246,16 +264,53 @@ pub struct LeaveMachineRequested;
 pub struct MachineOpened {
     #[entities]
     pub machine: Entity,
+    pub visit: Option<u64>,
+}
+
+#[derive(Message, Serialize, Deserialize, Clone)]
+pub(crate) struct MachinePanelClosed {
+    pub visit: u64,
 }
 
 /// Opens the panel the server has just granted.
 fn apply_machine_opened(
     mut opened: MessageReader<MachineOpened>,
+    mut closed: MessageReader<MachinePanelClosed>,
     mut players: Query<&mut InteractionMode, With<LocalPlayer>>,
+    machines: Query<(), With<Machine>>,
+    mut local: ResMut<LocalMachineVisit>,
+    mut requests: MessageWriter<MachinePanelRequested>,
 ) {
     for message in opened.read() {
         for mut mode in &mut players {
+            local.0 = message.visit.map(|visit| (message.machine, visit));
             *mode = InteractionMode::UsingMachine(message.machine);
+        }
+    }
+    for message in closed.read() {
+        if local.0.is_some_and(|(_, visit)| visit == message.visit) {
+            local.0 = None;
+            for mut mode in &mut players {
+                *mode = InteractionMode::Roaming;
+            }
+        }
+    }
+    if let Some((machine, visit)) = local.0 {
+        if !machines.contains(machine) {
+            local.0 = None;
+            for mut mode in &mut players {
+                *mode = InteractionMode::Roaming;
+            }
+        } else if !players
+            .iter()
+            .any(|mode| mode.claimed_machine() == Some(machine))
+        {
+            local.0 = None;
+            requests.write(MachinePanelRequested {
+                machine,
+                visit: Some(visit),
+                action: MachinePanelAction::Close,
+            });
         }
     }
 }
@@ -303,8 +358,11 @@ pub(crate) fn panel_input(
     finished: Option<Res<crate::ending::FinishedArc>>,
     mut released: ResMut<CursorReleased>,
     mut players: Query<(Entity, &mut InteractionMode), With<LocalPlayer>>,
-    mut machines: Query<&mut Machine>,
-    mut leaving: MessageWriter<LeaveMachineRequested>,
+    machines: Query<&Machine>,
+    (mut visit, mut leaving): (
+        Option<ResMut<LocalMachineVisit>>,
+        MessageWriter<MachinePanelRequested>,
+    ),
     mut social_view: Option<ResMut<crate::ui::SocialView>>,
     mut overlays: PanelOverlays,
 ) {
@@ -422,9 +480,10 @@ pub(crate) fn panel_input(
                 InteractionMode::Inspecting { machine, .. } => {
                     *mode = machine
                         .filter(|entity| {
-                            machines
-                                .get(*entity)
-                                .is_ok_and(|machine| machine.available_to(player))
+                            machines.get(*entity).is_ok_and(|machine| {
+                                machine.access.visit(player).is_some()
+                                    || machine.available_to(player)
+                            })
                         })
                         .map_or(InteractionMode::Roaming, InteractionMode::UsingMachine);
                     panel_open = !mode.is_roaming();
@@ -447,7 +506,7 @@ pub(crate) fn panel_input(
                 }
                 _ => {}
             }
-            leave_machine(player, &mut mode, &mut machines, &mut leaving);
+            leave_machine(&mut mode, visit.as_deref_mut(), &mut leaving);
             released.0 = false;
             continue;
         } else {
@@ -614,13 +673,8 @@ impl InteractionMode {
         }
     }
 
-    /// The machine this chemist is holding, whether they are working it or
-    /// reading over the top of it.
-    ///
-    /// Every release path goes through this rather than matching
-    /// `UsingMachine` directly: a book opened at a machine still owns the
-    /// claim, and a path that forgot would strand it in-use for the rest of
-    /// the shift.
+    /// The open machine panel for an operator or a viewer, including the
+    /// machine underneath an overlay. Machine state owns the write permission.
     pub fn claimed_machine(&self) -> Option<Entity> {
         match *self {
             InteractionMode::UsingMachine(machine) => Some(machine),
@@ -695,7 +749,7 @@ fn update_focus(
     mut players: Query<(&mut Focus, &InteractionMode)>,
     interactables: Query<(), With<Interactable>>,
     parents: Query<&ChildOf>,
-    held: Query<(), With<HeldBy>>,
+    held: Query<&HeldBy>,
     active: Query<&ActiveHand>,
     inventory: Query<(Entity, &InventorySlot)>,
     containers: Query<&Container>,
@@ -704,6 +758,8 @@ fn update_focus(
     puddles: Query<(), With<PuddleVisual>>,
     ai_warnings: Query<(), With<crate::rogue_ai::AiWarning>>,
     effects: Query<(), With<crate::fx::FxOnly>>,
+    slots: Query<(Option<&InSlot>, Option<&InSlotB>, Option<&InSlotC>)>,
+    (machines, mut pings): (Query<&Machine>, PingInput),
 ) {
     for (camera_transform, camera) in &cameras {
         let Ok((mut focus, mode)) = players.get_mut(camera.chemist) else {
@@ -736,24 +792,79 @@ fn update_focus(
         // 4.5m centred on the ChemMaster 5000 for a rad leak, so it would take the
         // ChemMaster 5000 and half the hall with it. Everything else stays in the
         // cast, so walls and benches still occlude properly.
-        let filter = |entity: Entity| {
-            !has_ancestor(entity, &held, &parents)
-                && !smoke.contains(entity)
+        let solid_mesh = |entity: Entity| {
+            !smoke.contains(entity)
                 && !hazards.contains(entity)
                 && !puddles.contains(entity)
                 && !effects.contains(entity)
                 && !has_ancestor(entity, &ai_warnings, &parents)
         };
-        let settings = MeshRayCastSettings::default().with_filter(&filter);
 
+        if pings.local.contains(camera.chemist)
+            && crate::local_input::take_action(
+                &mut pings.frame,
+                crate::local_input::Action::Ping,
+                false,
+            )
+        {
+            let ping_mesh = |entity| {
+                solid_mesh(entity)
+                    && !nearest_ancestor(entity, &held, &parents)
+                        .and_then(|root| held.get(root).ok())
+                        .is_some_and(|held| held.0 == camera.chemist)
+            };
+            let settings = MeshRayCastSettings::default().with_filter(&ping_mesh);
+            let impact = ray_cast
+                .cast_ray(ray, &settings)
+                .first()
+                .filter(|(_, hit)| hit.distance <= crate::coop_signals::PING_REACH);
+            if let (Some(out), Some((entity, hit))) = (pings.out.as_deref_mut(), impact) {
+                let target = nearest_ancestor(*entity, &pings.net_targets, &parents);
+                let decoration = if target.is_none() {
+                    nearest_ancestor(*entity, &pings.decorations, &parents)
+                        .and_then(|root| pings.decorations.get(root).ok())
+                        .map(GlobalTransform::translation)
+                } else {
+                    None
+                };
+                out.write(crate::coop_signals::PingRequested {
+                    point: hit.point,
+                    target,
+                    decoration,
+                });
+            }
+        }
+        let filter = |entity| solid_mesh(entity) && !has_ancestor(entity, &held, &parents);
+        let settings = MeshRayCastSettings::default().with_filter(&filter);
         let hit = ray_cast
             .cast_ray(ray, &settings)
             .first()
             .filter(|(_, hit)| hit.distance <= max_reach);
         focus.point = hit.map(|(_, hit)| hit.point);
-        focus.target =
-            hit.and_then(|(entity, _)| interactable_ancestor(*entity, &interactables, &parents));
+        focus.target = hit
+            .and_then(|(entity, _)| nearest_ancestor(*entity, &interactables, &parents))
+            .map(|target| {
+                slots
+                    .get(target)
+                    .ok()
+                    .and_then(crate::machines::slotted_machine)
+                    .filter(|machine| {
+                        machines.get(*machine).is_ok_and(|machine| {
+                            machine.kind.has_shared_panel() && !machine.available_to(camera.chemist)
+                        })
+                    })
+                    .unwrap_or(target)
+            });
     }
+}
+
+#[derive(SystemParam)]
+struct PingInput<'w, 's> {
+    frame: Option<ResMut<'w, crate::local_input::LocalInputFrame>>,
+    out: Option<ResMut<'w, Messages<crate::coop_signals::PingRequested>>>,
+    local: Query<'w, 's, (), With<LocalPlayer>>,
+    net_targets: Query<'w, 's, (), With<Replicated>>,
+    decorations: Query<'w, 's, &'static GlobalTransform, With<crate::lab::tb::DecorationSpot>>,
 }
 
 /// Whether `entity` or one of its gameplay ancestors matches `query`.
@@ -763,33 +874,24 @@ fn update_focus(
 /// the camera ray, making the held beaker block the person or container the
 /// player is trying to apply it to. Walking the same bounded hierarchy used
 /// for interactable lookup keeps the complete held object out of the cast.
-fn has_ancestor<F: bevy::ecs::query::QueryFilter>(
-    mut entity: Entity,
-    query: &Query<(), F>,
+fn has_ancestor<D: bevy::ecs::query::QueryData, F: bevy::ecs::query::QueryFilter>(
+    entity: Entity,
+    query: &Query<D, F>,
     parents: &Query<&ChildOf>,
 ) -> bool {
-    for _ in 0..64 {
-        if query.contains(entity) {
-            return true;
-        }
-        let Ok(parent) = parents.get(entity) else {
-            return false;
-        };
-        entity = parent.parent();
-    }
-    false
+    nearest_ancestor(entity, query, parents).is_some()
 }
 
 /// Detailed GLB meshes are children of their gameplay entity. Preserve normal
 /// occlusion by raycasting the real triangle first, then walk only that hit's
 /// hierarchy until the nearest usable ancestor is found.
-fn interactable_ancestor(
+fn nearest_ancestor<D: bevy::ecs::query::QueryData, F: bevy::ecs::query::QueryFilter>(
     mut entity: Entity,
-    interactables: &Query<(), With<Interactable>>,
+    query: &Query<D, F>,
     parents: &Query<&ChildOf>,
 ) -> Option<Entity> {
     for _ in 0..64 {
-        if interactables.contains(entity) {
+        if query.contains(entity) {
             return Some(entity);
         }
         entity = parents.get(entity).ok()?.parent();
@@ -963,10 +1065,12 @@ fn update_prompt(
                         format!("{name} - heading to the window")
                     });
                 }
-                // Occupied machines still show a prompt, just an unusable one,
-                // so the other chemist's activity is visible rather than
-                // mysterious.
                 Some(match machines.get(target) {
+                    Ok(machine)
+                        if machine.kind.has_shared_panel() && !machine.available_to(player) =>
+                    {
+                        format!("[{interact}]  watch {label}")
+                    }
                     Ok(machine) if !machine.available_to(player) => {
                         format!("{label} - in use")
                     }
@@ -1203,10 +1307,10 @@ mod tests {
         let (interactables, parents) = state.get(&world).unwrap();
 
         assert_eq!(
-            interactable_ancestor(mesh, &interactables, &parents),
+            nearest_ancestor(mesh, &interactables, &parents),
             Some(machine)
         );
-        assert_eq!(interactable_ancestor(wall, &interactables, &parents), None);
+        assert_eq!(nearest_ancestor(wall, &interactables, &parents), None);
     }
 
     #[test]

@@ -159,6 +159,17 @@ fn drive(world: &mut World) {
 
 fn send(world: &mut World, f: &Fixture) -> bool {
     let machine = f.machine;
+    let visit = world
+        .get::<machines::Machine>(machine)
+        .and_then(|machine| machine.access.visit(f.worker));
+    let turn = world
+        .get::<machines::Machine>(machine)
+        .and_then(|machine| machine.operator_turn(f.worker));
+    if (1..=6).contains(&f.stage) && (visit.is_none() || turn.is_none()) {
+        return false;
+    }
+    let visit = visit.unwrap_or_default();
+    let turn = turn.unwrap_or_default();
     match f.stage {
         0 => {
             let Some((origin, eye)) = world
@@ -180,13 +191,15 @@ fn send(world: &mut World, f: &Fixture) -> bool {
                 return false;
             }
             world.write_message(LoadRequested {
+                visit,
                 machine,
+                item: f.item,
                 slot: MachineSlot::A,
                 from: CarrySlot::Pack(3),
             });
         }
         2 | 4 => {
-            world.write_message(AnalyzeRequested { machine });
+            world.write_message(AnalyzeRequested { turn, machine });
         }
         3 => {
             let Some(sample) = world.get::<Container>(f.item) else {
@@ -198,6 +211,7 @@ fn send(world: &mut World, f: &Fixture) -> bool {
                 return false;
             };
             let message = PurifyRequested {
+                turn,
                 machine,
                 item: f.item,
                 forecast: pass.report,
@@ -215,11 +229,17 @@ fn send(world: &mut World, f: &Fixture) -> bool {
                 return false;
             };
             shot(world, "refined");
-            world.write_message(PrintReportRequested { machine, report_id });
+            world.write_message(PrintReportRequested {
+                turn,
+                machine,
+                report_id,
+            });
         }
         6 => {
             world.write_message(EjectRequested {
+                visit,
                 machine,
+                item: f.item,
                 slot: MachineSlot::A,
             });
         }

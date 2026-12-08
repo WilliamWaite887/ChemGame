@@ -33,6 +33,7 @@ pub enum TankOp {
 
 #[derive(Message, Serialize, Deserialize, Clone, MapEntities)]
 pub struct TankRequested {
+    pub turn: u64,
     #[entities]
     pub machine: Entity,
     #[entities]
@@ -95,6 +96,7 @@ pub(super) fn handle_tank(
         };
         let Some(player) = authorized_machine_actor(
             request.client_id,
+            request.turn,
             Some(machine),
             &[MachineKind::ChemMaster5000],
             &chemists,
@@ -199,7 +201,12 @@ mod tests {
     fn send(app: &mut App, machine: Entity, tank: Entity, op: TankOp) {
         app.world_mut().write_message(FromClient {
             client_id: ClientId::Server,
-            message: TankRequested { machine, tank, op },
+            message: TankRequested {
+                turn: 0,
+                machine,
+                tank,
+                op,
+            },
         });
         app.update();
     }
