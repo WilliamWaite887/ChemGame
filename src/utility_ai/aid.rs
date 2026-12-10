@@ -141,6 +141,8 @@ pub struct AidBatch {
     /// A sealed player bottle still in the intake. Its contents remain in
     /// the physical bottle until the worker commits this reserved portion.
     source: Option<DonationSource>,
+    /// Groups bottles from the same tray submission during settlement.
+    collected_submission: Option<u64>,
     guarded: bool,
 }
 
@@ -214,6 +216,7 @@ impl AidIntakes {
                 contributor_account: None,
                 single_reagent_shelved: None,
                 source: None,
+                collected_submission: None,
                 guarded: false,
             },
         );
@@ -663,6 +666,7 @@ impl AidIntakes {
                     contributor_account: record.contributor_account,
                     single_reagent_shelved: None,
                     source: record.source,
+                    collected_submission: None,
                     guarded: record.guarded,
                 },
             );
@@ -1506,6 +1510,7 @@ fn apply_assessment_results(
                         report.matches(&portion, db) || report.certifies_remaining(&portion, db)
                     });
                     batch.contents = portion;
+                    batch.collected_submission = Some(source.review);
                     batch.source = None;
                 }
             }
@@ -1621,6 +1626,49 @@ fn worth(
     })
 }
 
+fn donated_products(
+    department: crate::orders::Department,
+    batch: &AidBatch,
+    worth: &Worth,
+    db: &crate::chem_data::ChemDb,
+) -> Vec<chem_sim::ReagentId> {
+    let label = batch
+        .provenance
+        .claimed_label
+        .as_deref()
+        .unwrap_or("")
+        .trim();
+    if db.reagents.iter().any(|reagent| {
+        (reagent.name.eq_ignore_ascii_case(label) || reagent.key.eq_ignore_ascii_case(label))
+            && !batch.contents.volume_of(reagent.id).is_positive()
+    }) {
+        return Vec::new();
+    }
+    let medical = department == crate::orders::Department::Medical;
+    let label = label.to_lowercase();
+    let dominant = batch.contents.iter().max_by_key(|&(_, amount)| amount);
+    batch
+        .contents
+        .iter()
+        .filter_map(|(id, _)| {
+            let reagent = db.reagents.get(id);
+            if medical
+                && (dominant.is_none_or(|(main, _)| id != main)
+                    || !(label.contains(&reagent.name.to_lowercase())
+                        || label.contains(&reagent.key.to_lowercase())))
+            {
+                return None;
+            }
+            let class = super::supply::stock_class_of(department, reagent)?;
+            worth
+                .landed_by_class
+                .iter()
+                .any(|&(filled, amount)| filled == class && amount.is_positive())
+                .then_some(id)
+        })
+        .collect()
+}
+
 /// Working units that pay one delivery: Medical's is a window restock order.
 fn units_per_delivery(department: crate::orders::Department) -> f32 {
     if department == crate::orders::Department::Medical {
@@ -1669,6 +1717,7 @@ fn pay_out_aid_outcomes(
     mut suspicion: Option<ResMut<crate::antagonist::SecuritySuspicion>>,
     mut supplies: Option<ResMut<super::supply::DepartmentSupplies>>,
     mut knowledge: Option<ResMut<crate::knowledge::Knowledge>>,
+    mut radio: Option<ResMut<crate::radio::RadioLog>>,
     mut stability: Option<ResMut<Messages<crate::instability::StabilityEvent>>>,
     db: Option<Res<crate::chem_data::ChemDb>>,
     incoming: Option<Res<super::medical_stock::MedicalIncoming>>,
@@ -1690,6 +1739,7 @@ fn pay_out_aid_outcomes(
     settled.sort_by_key(|(id, ..)| *id);
 
     let mut handoffs: std::collections::HashMap<JobDomain, Handoff> = default();
+    let mut mastery_submissions = std::collections::BTreeMap::<_, Vec<_>>::new();
     for (id, state, domain) in settled {
         let Some((standing, suspicion_delta)) = payout_for(state) else {
             continue;
@@ -1791,6 +1841,12 @@ fn pay_out_aid_outcomes(
                             }
                         }
                     }
+                    if let Some(submission) = batch.collected_submission {
+                        mastery_submissions
+                            .entry(submission)
+                            .or_default()
+                            .extend(donated_products(department, batch, &worth, db));
+                    }
                     let share = landed.as_f32() / units_per_delivery(department);
                     let scaled = |amount: u32| (amount as f32 * share).round() as u32;
                     let potency = db.reagents.get(worth.reagent).potency;
@@ -1822,6 +1878,24 @@ fn pay_out_aid_outcomes(
         if suspicion_delta != 0 {
             if let Some(suspicion) = suspicion.as_deref_mut() {
                 crate::antagonist::nudge_suspicion(suspicion, suspicion_delta);
+            }
+        }
+    }
+
+    if let (Some(db), Some(knowledge)) = (db.as_deref(), knowledge.as_deref_mut()) {
+        for products in mastery_submissions
+            .into_values()
+            .filter(|products| !products.is_empty())
+        {
+            let notices = knowledge.credit_mastery(
+                db,
+                products,
+                crate::knowledge::mastery::Contribution::Donation,
+            );
+            if let Some(radio) = radio.as_deref_mut() {
+                for notice in notices {
+                    radio.push(notice);
+                }
             }
         }
     }
@@ -2008,7 +2082,7 @@ pub(super) fn register(app: &mut App) {
                 handle_aid_offers,
                 witness_aid_offers,
                 apply_assessment_results,
-                pay_out_aid_outcomes,
+                pay_out_aid_outcomes.after(crate::knowledge::mastery::record_manufacture),
                 shelve_accepted_aid,
                 publish_assessment_tickets,
                 seal_donation_boxes,
@@ -3977,6 +4051,72 @@ mod tests {
                 .feedback
                 .get(&JobDomain::from_department(department))
                 .cloned()
+        }
+
+        fn prove_recipes(app: &mut App, keys: &[&str]) {
+            use crate::knowledge::Knowledge;
+            app.world_mut()
+                .resource_scope(|world, mut knowledge: Mut<Knowledge>| {
+                    let db = world.resource::<crate::chem_data::ChemDb>();
+                    for key in keys {
+                        knowledge.learn(db.reactions.find(key).unwrap().id);
+                        knowledge.mastery.made_recipes.insert((*key).into());
+                    }
+                });
+        }
+
+        fn mastery(app: &App, recipe: &str) -> u8 {
+            app.world()
+                .resource::<crate::knowledge::Knowledge>()
+                .mastery
+                .progress(recipe)
+        }
+
+        #[test]
+        fn mastery_awards_ten_for_small_large_and_partially_accepted_donations() {
+            for (offered, room, retained) in [(5, 50, 5), (50, 50, 50), (50, 5, 5), (5, 0, 0)] {
+                let (mut app, intake) = stocking_app(Department::Service, room_for(room as f32));
+                prove_recipes(&mut app, &["space_cleaner"]);
+                let bottle = load(&mut app, intake, "space_cleaner", offered, None);
+                if retained > 0 {
+                    donate_and_collect(&mut app, Department::Service);
+                } else {
+                    offer(&mut app, Department::Service);
+                }
+                let remainder = app
+                    .world()
+                    .get::<crate::containers::Container>(bottle)
+                    .map_or(chem_sim::Units::ZERO, |bottle| {
+                        bottle.solution.total_volume()
+                    });
+                assert_eq!(remainder, chem_sim::Units::whole(offered - retained));
+                assert_eq!(
+                    mastery(&app, "space_cleaner"),
+                    if retained > 0 { 10 } else { 0 }
+                );
+                app.update();
+                assert_eq!(
+                    mastery(&app, "space_cleaner"),
+                    if retained > 0 { 10 } else { 0 }
+                );
+            }
+        }
+
+        #[test]
+        fn medical_mastery_credits_each_recipe_once_for_a_box_and_checks_the_label() {
+            let (mut app, intake) = stocking_app(Department::Medical, 0.0);
+            prove_recipes(&mut app, &["bicaridine", "inaprovaline"]);
+            load(&mut app, intake, "bicaridine", 5, Some("Bicaridine"));
+            load(&mut app, intake, "bicaridine", 5, Some("Bicaridine"));
+            load(&mut app, intake, "bicaridine", 5, Some("Dylovene"));
+            donate_and_collect(&mut app, Department::Medical);
+            assert_eq!(mastery(&app, "bicaridine"), 10);
+            assert_eq!(mastery(&app, "inaprovaline"), 10);
+
+            load(&mut app, intake, "bicaridine", 5, Some("Dylovene"));
+            donate_and_collect(&mut app, Department::Medical);
+            assert_eq!(mastery(&app, "bicaridine"), 10);
+            assert_eq!(mastery(&app, "inaprovaline"), 10);
         }
 
         /// Falsified by refilling on the claim, by not refilling at all, or by

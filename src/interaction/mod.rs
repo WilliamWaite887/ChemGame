@@ -433,6 +433,16 @@ pub(crate) fn panel_input(
             panel_open = true;
             continue;
         }
+        if (escape || social || book)
+            && overlays
+                .reference
+                .as_deref_mut()
+                .is_some_and(|view| view.close_mastery_categories(*mode))
+            && escape
+        {
+            panel_open = true;
+            continue;
+        }
         // The book opens and closes on the same key from anywhere it can be
         // read: on the floor, or over an open machine panel. Looking a recipe
         // up mid-batch is the common case, and having to close the machine panel

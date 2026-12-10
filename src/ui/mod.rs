@@ -505,6 +505,11 @@ pub(crate) enum PanelAction {
     UseNextBeaker(Entity, Option<Entity>),
     SetAmount(Units),
     Dispense(ReagentId),
+    ShowChemMasterTab(ChemMasterTab),
+    SearchMastery,
+    ClearMasterySearch,
+    ToggleMasteryCategories,
+    ShowMasteryCategory(Option<Category>),
     /// Acidic (`true`) or basic buffer on the beaker in this slot.
     AdjustPh(MachineSlot, bool),
     UnlockAll,
@@ -857,6 +862,7 @@ struct BookOrder {
     wanted: crate::orders::Wanted,
     /// How much was asked for, so a recipe can be shown at that size.
     amount: Units,
+    minimum_purity: f32,
     /// What a clean delivery of a potency-1 medicine would move standing by
     /// right now. Falls as the requester waits, so it is in the panel
     /// signature: the glow recolours when a tier is lost.
@@ -864,6 +870,19 @@ struct BookOrder {
 }
 
 impl BookOrder {
+    fn mastered_match(&self, db: &ChemDb, knowledge: &Knowledge, product: ReagentId) -> bool {
+        if knowledge.dispense_purity() < self.minimum_purity
+            || !self.wanted.accepts(db, product)
+            || !knowledge.is_mastered_product(db, product)
+        {
+            return false;
+        }
+        match self.wanted {
+            crate::orders::Wanted::Remedy(remedy) => remedy.ph_ok(db.reagents.get(product).ph),
+            _ => true,
+        }
+    }
+
     fn recipe_goal(
         &self,
         db: &ChemDb,
@@ -1133,6 +1152,7 @@ pub(crate) struct BookView {
     /// default but this one opens on an empty list.
     rail_category: Option<Category>,
     rail_categories_open: bool,
+    chemmaster: ChemMasterView,
     /// What the chemist is working toward. Kept apart from every browsing
     /// field above: paging, filtering or opening another recipe never moves
     /// it, only the focus controls do.
@@ -1186,13 +1206,20 @@ impl BookView {
 
     pub(crate) fn recipe_search(&self) -> Option<(crate::local_input::text_entry::Target, &str)> {
         use crate::local_input::text_entry::Target;
-        if self.notebook.searching {
+        if let Some(machine) = self.chemmaster.editing {
+            Some((Target::MasterySearch(machine), &self.chemmaster.search))
+        } else if self.notebook.searching {
             Some((Target::NotebookSearch, &self.notebook.search))
         } else {
             self.manual
                 .searching
                 .then_some((Target::ManualSearch, &self.manual.search))
         }
+    }
+
+    pub(crate) fn close_mastery_categories(&mut self, mode: InteractionMode) -> bool {
+        matches!(mode, InteractionMode::UsingMachine(_))
+            && std::mem::take(&mut self.chemmaster.categories_open)
     }
 
     pub(crate) fn dismiss_reference(&mut self, mode: InteractionMode) -> bool {
@@ -1411,7 +1438,7 @@ struct PanelSignature {
     book_category: BookSection,
     /// The order strip and which order is focused: an order arriving or
     /// leaving changes the strip, and focusing changes what glows.
-    book_orders: Vec<(Entity, u64, String, i32)>,
+    book_orders: Vec<(Entity, u64, String, i32, f32)>,
     book_focus: Option<Entity>,
     /// Which half of the manual is open, and which slot is picked up inside
     /// the backpack half. Same rationale as `book_category`.
@@ -1493,6 +1520,7 @@ struct PanelSignature {
     board: BoardStage,
     research_points: u32,
     mastery: crate::knowledge::mastery::Mastery,
+    chemmaster: ChemMasterView,
     /// The ChemMaster's purity tier. Without it the stock-purity readout and
     /// the recalibrate button would both freeze at whatever they showed when
     /// the panel opened - the upgrade lands in `Knowledge`, which nothing else
@@ -1609,6 +1637,7 @@ impl Default for PanelSignature {
             board: BoardStage::Open,
             research_points: u32::MAX,
             mastery: crate::knowledge::mastery::Mastery::default(),
+            chemmaster: ChemMasterView::default(),
             dispenser_tier: u32::MAX,
             arcs: Vec::new(),
             temperature: Some(i32::MAX),
@@ -2596,6 +2625,7 @@ fn sync_panel(
                     ),
                     wanted: crate::orders::wanted_for(order, crate::orders::OrderKind::Normal, &db),
                     amount: order.amount,
+                    minimum_purity: order.minimum_purity,
                     success_base: crate::orders::reputation_delta(
                         crate::orders::Outcome::Success,
                         order.waited,
@@ -2640,6 +2670,8 @@ fn sync_panel(
     let focused_order = views.book.matching_order(|key| {
         views.accepted.get(key.entity).is_ok_and(|(_, _, _, accepted)| accepted.sequence == key.sequence)
     });
+    let order =
+        focused_order.and_then(|entity| book_orders.iter().find(|order| order.entity == entity));
     let default_guide = reference::guide::Readout::default();
     let guide = views.guide.as_deref().unwrap_or(&default_guide);
     let viewport = views.cameras.iter().filter(|camera| camera.is_active)
@@ -2728,6 +2760,7 @@ fn sync_panel(
                     order.sequence,
                     order.label.clone(),
                     order.success_base,
+                    order.minimum_purity,
                 )
             })
             .collect(),
@@ -2786,6 +2819,7 @@ fn sync_panel(
         board: stage.clone(),
         research_points: knowledge.research_points,
         mastery: knowledge.mastery.clone(),
+        chemmaster: views.book.chemmaster.clone(),
         dispenser_tier: knowledge.dispenser_tier(),
         arcs: arcs.clone(),
         // Only tracked while a chamber panel is open, so no other machine pays
@@ -2825,6 +2859,13 @@ fn sync_panel(
         && previous.0.book_filter == signature.book_filter
         && previous.0.book_page == signature.book_page
         && previous.0.book_recipe == signature.book_recipe
+        && previous.0.chemmaster.tab == signature.chemmaster.tab
+        && previous.0.chemmaster.search == signature.chemmaster.search
+        && previous.0.chemmaster.category == signature.chemmaster.category
+        && (signature.chemmaster.tab != ChemMasterTab::Mastery
+            || !machine_parts
+                .is_some_and(|(machine, ..)| machine.kind == MachineKind::ChemMaster5000)
+            || previous.0.book_focus == signature.book_focus)
         && previous.0.social_view.department == signature.social_view.department
         && previous.0.social_view.compact == signature.social_view.compact
         && previous.0.shop_tab == signature.shop_tab
@@ -2874,8 +2915,7 @@ fn sync_panel(
         db: &db,
         knowledge: &knowledge,
         book: &views.book,
-        order: focused_order
-            .and_then(|entity| book_orders.iter().find(|order| order.entity == entity)),
+        order,
         fonts,
         icons: &views.icons,
         readout: guide,
@@ -3145,6 +3185,8 @@ fn sync_panel(
                                                 &views.icons,
                                                 &views.amount,
                                                 &tanks,
+                                                &views.book.chemmaster,
+                                                order,
                                             );
                                         }
                                         MachineKind::Packager => {
@@ -3239,7 +3281,6 @@ fn sync_panel(
                                                 catalog.as_deref(),
                                                 knowledge.known_count(),
                                                 &knowledge.mastery,
-                                                tanks.len(),
                                                 &views.shop,
                                                 &views.icons,
                                                 board
@@ -4157,9 +4198,38 @@ fn handle_panel_clicks(
             continue;
         }
 
+        if !matches!(action, PanelAction::SearchMastery) {
+            book.chemmaster.editing = None;
+        }
+        if !matches!(action, PanelAction::ToggleMasteryCategories) {
+            book.chemmaster.categories_open = false;
+        }
         // Actions available without a machine panel open: the book's own
         // controls, and closing whatever is up.
         match action {
+            PanelAction::ShowChemMasterTab(tab) => {
+                book.chemmaster.tab = *tab;
+                continue;
+            }
+            PanelAction::SearchMastery => {
+                book.manual.searching = false;
+                book.notebook.searching = false;
+                amount_draft.editing = false;
+                book.chemmaster.editing = open_machine;
+                continue;
+            }
+            PanelAction::ClearMasterySearch => {
+                book.chemmaster.search.clear();
+                continue;
+            }
+            PanelAction::ToggleMasteryCategories => {
+                book.chemmaster.categories_open = !book.chemmaster.categories_open;
+                continue;
+            }
+            PanelAction::ShowMasteryCategory(category) => {
+                book.chemmaster.category = *category;
+                continue;
+            }
             PanelAction::ShowShopTab(tab) => {
                 shop_view.tab = *tab;
                 continue;
@@ -4278,6 +4348,7 @@ fn handle_panel_clicks(
                 book.notebook.order = Some(*order);
                 book.notebook.alternatives = false;
                 book.focused_order = Some(order.entity);
+                book.page = 0;
                 continue;
             }
             PanelAction::NotebookAlternatives => {
@@ -4299,6 +4370,7 @@ fn handle_panel_clicks(
                         book.recipe_focus.focus(recipe);
                     }
                     book.focused_order = Some(goal.key.entity);
+                    book.page = 0;
                     book.notebook.goal = Some(*goal);
                     book.notebook.tab = reference::Tab::Guide;
                     book.notebook.details = false;
@@ -4861,6 +4933,11 @@ fn handle_panel_clicks(
             | PanelAction::ShowDepartmentStock(..)
             | PanelAction::ShowSocialDepartment(_)
             | PanelAction::ShowShopTab(_)
+            | PanelAction::ShowChemMasterTab(_)
+            | PanelAction::SearchMastery
+            | PanelAction::ClearMasterySearch
+            | PanelAction::ToggleMasteryCategories
+            | PanelAction::ShowMasteryCategory(_)
             | PanelAction::SelectSocialResident(_)
             | PanelAction::CloseSocialResident
             | PanelAction::CloseSocial
@@ -4877,37 +4954,11 @@ fn handle_panel_clicks(
 fn draw_bench_shop(
     panel: &mut ChildSpawnerCommands,
     mastery: &crate::knowledge::mastery::Mastery,
-    tanks: usize,
     shift: &Shift,
     station: Option<&StationData>,
     icons: &BookIconAssets,
 ) {
     let Some(station) = station else { return };
-    let bays = crate::machines::tanks::TANK_BAYS as usize;
-    let allowed = crate::machines::tanks::allowed(mastery);
-    let tank = NpcRequisitionKind::LindqvistTank;
-    let price = tank.price(shift, station, None).unwrap_or(0);
-    panel.spawn(label("STOCK TANKS", 14.0, TEXT));
-    panel.spawn(shop::product_grid()).with_children(|grid| {
-        shop::offer(
-            grid,
-            &format!("Stock tank · {tanks}/{bays} hung"),
-            "Stores 200u of your own chemistry on the shared ChemMaster manifold. Mastering ingredients opens additional tank bays.",
-            price,
-            shift.credits,
-            PanelAction::NpcPack(tank),
-            if tanks >= bays {
-                shop::OfferState::Locked("All tank bays occupied".into())
-            } else if tanks < allowed {
-                shop::OfferState::Available
-            } else {
-                shop::OfferState::Locked("Master another ingredient".into())
-            },
-            icons,
-            &shop::OfferArt::item(ItemArt::Container(ContainerKind::StockTank)),
-            shop::accent(Department::Engineering),
-        );
-    });
     panel.spawn(label("SYNTHESIS BENCH MODULES", 14.0, TEXT));
     panel.spawn(shop::product_grid()).with_children(|grid| {
         for module in crate::bench::BenchModuleKind::ALL {
@@ -4917,12 +4968,12 @@ fn draw_bench_shop(
                 crate::bench::BenchModuleKind::HeatPlate => {
                     "Two 10u Saline-Glucose or Stabilizing Agent batches at 70% purity"
                 }
-                crate::bench::BenchModuleKind::DosingPump => "Master one manufactured ingredient",
+                crate::bench::BenchModuleKind::DosingPump => "Master one recipe",
                 crate::bench::BenchModuleKind::CoolingCoil => {
                     "Two heated staged batches at 70% purity"
                 }
                 crate::bench::BenchModuleKind::DualFeed => {
-                    "Master three ingredients and complete two staged methods"
+                    "Master three recipes and complete two staged methods"
                 }
             };
             let kind = NpcRequisitionKind::LindqvistBench(module);

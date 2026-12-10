@@ -778,6 +778,15 @@ pub(super) fn filter_matches(filter: BookFilter, state: RecipeState) -> bool {
 }
 
 impl Manual<'_> {
+    fn mastered_match(&self, recipe: &Reaction) -> bool {
+        self.focused.is_some_and(|order| {
+            recipe
+                .product_ids()
+                .next()
+                .is_some_and(|product| order.mastered_match(self.db, self.knowledge, product))
+        })
+    }
+
     fn recipes(
         &self,
         content: &mut ChildSpawnerCommands,
@@ -803,6 +812,7 @@ impl Manual<'_> {
             .collect();
         visible.sort_by_cached_key(|recipe| {
             (
+                !self.mastered_match(recipe),
                 std::cmp::Reverse(tier(recipe)),
                 book::query_rank(self.db, recipe, &view.manual.search),
                 self.progress.state(self.knowledge, recipe),
@@ -1148,8 +1158,13 @@ impl Manual<'_> {
     ) {
         let state = self.progress.state(self.knowledge, recipe);
         let title = product_name(self.db, recipe.id);
+        let mastered_match = self.mastered_match(recipe);
         let category = reaction_categories(self.db, recipe.id).first().copied();
-        let accent = category_color(category);
+        let accent = if mastered_match {
+            ORDER_ACCENT
+        } else {
+            category_color(category)
+        };
         let product = recipe
             .product_ids()
             .next()
@@ -1271,6 +1286,15 @@ impl Manual<'_> {
                             INSET_BG,
                             true,
                         ));
+                }
+                if mastered_match {
+                    status.spawn(reference::words(
+                        self.fonts,
+                        "Dispense for order",
+                        14.0,
+                        ORDER_ACCENT,
+                        true,
+                    ));
                 }
             });
         });
@@ -1889,12 +1913,75 @@ impl Manual<'_> {
         recipe: &Reaction,
         product: Option<&chem_sim::Reagent>,
     ) {
+        if let Some(product) =
+            product.filter(|_| crate::knowledge::mastery::eligible(self.db, recipe))
+        {
+            let mastery = &self.knowledge.mastery;
+            let progress = mastery.progress(&recipe.key);
+            let mastered_match = self.mastered_match(recipe);
+            pane.spawn((
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(6),
+                    padding: UiRect::axes(px(12), px(8)),
+                    border_radius: BorderRadius::all(px(5)),
+                    ..default()
+                },
+                BackgroundColor(SECTION_BG),
+            ))
+            .with_children(|card| {
+                card.spawn(reference::words(
+                    self.fonts,
+                    if mastered_match {
+                        "Available at the ChemMaster · Fits focused order"
+                    } else if progress == 100 {
+                        "Available at the ChemMaster"
+                    } else {
+                        "Recipe mastery"
+                    },
+                    16.0,
+                    if mastered_match { ORDER_ACCENT } else if progress == 100 { GOOD_TEXT } else { TEXT },
+                    true,
+                ));
+                super::chemmaster::mastery_meter(card, &product.name, progress);
+                if progress < 100 {
+                    card.spawn(reference::words(
+                        self.fonts,
+                        if mastery.made_recipes.contains(&recipe.key) {
+                            "Supply this product or a recipe that uses it."
+                        } else {
+                            "Make a successful batch first, then supply this product or a recipe that uses it."
+                        },
+                        14.0,
+                        TEXT_SECONDARY,
+                        false,
+                    ));
+                    card.spawn(reference::words(
+                        self.fonts,
+                        super::chemmaster::mastery_credit_caption(),
+                        14.0,
+                        TEXT_SECONDARY,
+                        false,
+                    ));
+                }
+            });
+        }
         let order = book::order_amount(self.db, recipe, self.focused);
         let amount = self.view.manual.batch_amount(recipe.id, order);
         let goal = self
             .focused
             .and_then(|order| order.recipe_goal(self.db, recipe))
-            .filter(|goal| goal.amount == amount);
+            .filter(|goal| goal.amount == amount)
+            .map(|mut goal| {
+                if let Some(product) = goal
+                    .method
+                    .product()
+                    .filter(|_| self.mastered_match(recipe))
+                {
+                    goal.method = reference::guide::Method::Dispense(product);
+                }
+                goal
+            });
         if let Some(order) = self.focused.filter(|_| self.compact && order.is_some()) {
             pane.spawn(reference::words(
                 self.fonts,
@@ -1904,12 +1991,15 @@ impl Manual<'_> {
                 false,
             ));
         }
-        let same_guide = self.view.recipe_focus.root == Some(recipe.id)
-            && self
-                .view
-                .focus_batch(self.db)
-                .is_some_and(|(_, target)| target == amount)
-            && goal.is_none_or(|goal| self.view.notebook.goal == Some(goal));
+        let same_guide = if let Some(goal) = goal {
+            self.view.notebook.goal == Some(goal)
+        } else {
+            self.view.recipe_focus.root == Some(recipe.id)
+                && self
+                    .view
+                    .focus_batch(self.db)
+                    .is_some_and(|(_, target)| target == amount)
+        };
         let procedure = match recipe.process {
             ReactionProcess::Ambient if recipe.catalysts.is_empty() => {
                 "Combine the inputs in one vessel."
@@ -2354,23 +2444,6 @@ impl Manual<'_> {
                 properties,
                 16.0,
                 TEXT_SECONDARY,
-                false,
-            ));
-        }
-        if crate::knowledge::mastery::candidate(self.db, product.id) {
-            let mastery = &self.knowledge.mastery;
-            pane.spawn(reference::words(
-                self.fonts,
-                if mastery.is_mastered(&product.key) {
-                    "Ingredient mastered".into()
-                } else {
-                    format!(
-                        "Ingredient mastery · {}/3 downstream batches",
-                        mastery.progress(&product.key)
-                    )
-                },
-                16.0,
-                GOOD_TEXT,
                 false,
             ));
         }

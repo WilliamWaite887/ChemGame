@@ -1248,6 +1248,7 @@ fn a_recipe_reads_in_parts_and_scales_to_the_order() {
         label: String::new(),
         wanted: crate::orders::Wanted::Exact(db.reagent("kelotane")),
         amount: Units::whole(15),
+        minimum_purity: 0.0,
         success_base: 0,
     };
     let requested = book::order_amount(&db, kelotane, Some(&order));
@@ -1620,6 +1621,7 @@ fn the_glow_is_the_tier_a_clean_batch_would_earn() {
         label: String::new(),
         wanted: Wanted::Remedy(Remedy::Treat(Need::Poisoning)),
         amount: Units::whole(10),
+        minimum_purity: 0.0,
         success_base,
     };
     let tier = |base, key| order(base).tier_for(&db, db.reagent(key));

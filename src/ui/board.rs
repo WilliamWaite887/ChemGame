@@ -20,7 +20,6 @@ pub(super) fn standing_board_body(
     catalog: Option<&ProduceCatalog>,
     recipes_known: usize,
     mastery: &crate::knowledge::mastery::Mastery,
-    tanks: usize,
     shop_view: &ShopView,
     icons: &BookIconAssets,
     security_text: &str,
@@ -115,7 +114,6 @@ pub(super) fn standing_board_body(
                         catalog,
                         recipes_known,
                         mastery,
-                        tanks,
                     );
                 });
         });

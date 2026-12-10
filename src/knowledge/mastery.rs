@@ -1,4 +1,4 @@
-//! Persistent manufacture and downstream-use evidence, independent of recipe discovery.
+//! Recipe mastery earned by supplying the lab, with manual manufacture as proof.
 use super::Knowledge;
 use crate::{
     chem_data::ChemDb,
@@ -7,13 +7,19 @@ use crate::{
     radio::{RadioEntry, RadioLog},
 };
 use bevy::prelude::*;
-use chem_sim::{ChemData, ReagentId, Units};
+use chem_sim::{ChemData, Reaction, ReagentId, Units};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Mastery {
+    #[serde(default)]
+    pub made_recipes: BTreeSet<String>,
+    #[serde(default)]
+    progress: BTreeMap<String, u8>,
+    /// Legacy manufacturing proof, keyed by primary product rather than method.
     pub manufactured: BTreeSet<String>,
+    /// Legacy ingredient mastery. Kept as a floor for earned bench eligibility.
     pub downstream: BTreeMap<String, u8>,
     pub practice: BTreeMap<String, u32>,
     pub heated_batches: u32,
@@ -21,15 +27,43 @@ pub struct Mastery {
     pub purchased_modules: BTreeSet<usize>,
 }
 impl Mastery {
-    pub fn count(&self) -> usize {
-        self.downstream.values().filter(|n| **n >= 3).count()
+    fn bench_mastery_count(&self) -> usize {
+        let recipes = self.progress.values().filter(|&&n| n >= 100).count();
+        let legacy = self.downstream.values().filter(|&&n| n >= 3).count();
+        recipes.max(legacy)
     }
+
     pub fn progress(&self, key: &str) -> u8 {
-        self.downstream.get(key).copied().unwrap_or(0).min(3)
+        self.progress.get(key).copied().unwrap_or(0).min(100)
     }
+
     pub fn is_mastered(&self, key: &str) -> bool {
-        self.progress(key) >= 3
+        self.progress(key) == 100
     }
+
+    pub(super) fn restore_proof(&mut self, data: &ChemData) {
+        self.made_recipes.extend(
+            self.manufactured
+                .iter()
+                .filter_map(|product| data.reagents.id_of(product))
+                .filter_map(|product| recipe_for(data, product))
+                .map(|recipe| recipe.key.clone()),
+        );
+        self.made_recipes.extend(
+            self.practice
+                .iter()
+                .filter(|(_, batches)| **batches > 0)
+                .filter_map(|(method, _)| data.reactions.find(method))
+                .filter(|recipe| eligible(data, recipe))
+                .map(|recipe| recipe.key.clone()),
+        );
+        self.progress.retain(|key, _| {
+            data.reactions
+                .find(key)
+                .is_some_and(|recipe| eligible(data, recipe))
+        });
+    }
+
     pub fn module_available(&self, kind: crate::bench::BenchModuleKind) -> bool {
         use crate::bench::BenchModuleKind::*;
         match kind {
@@ -38,15 +72,14 @@ impl Mastery {
                     + self.practice.get("stabilizing_agent").copied().unwrap_or(0)
                     >= 2
             }
-            DosingPump => self.count() >= 1,
+            DosingPump => self.bench_mastery_count() >= 1,
             CoolingCoil => self.heated_batches >= 2,
-            DualFeed => self.count() >= 3 && self.practice.len() >= 2,
+            DualFeed => self.bench_mastery_count() >= 3 && self.practice.len() >= 2,
         }
     }
 }
 
-/// One public method can earn one credit per physical vessel charge. Emptying
-/// clears the marker; pumping, scanning, splitting and reconnecting do not.
+/// Bench practice and the completion chime are tracked per physical charge.
 #[derive(Component, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ManufacturingBatch {
     pub methods: BTreeMap<String, BatchEvidence>,
@@ -54,46 +87,146 @@ pub struct ManufacturingBatch {
     pub announced: BTreeSet<String>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BatchEvidence {
+    /// Positive production in an older world save proves the method was made.
     pub produced: Units,
-    pub clean: Units,
     pub high_quality: Units,
-    pub consumed: BTreeMap<String, Units>,
-    pub catalysts: BTreeMap<String, Units>,
-    pub credited: bool,
     pub practice_credited: bool,
 }
 
-pub fn candidate(data: &ChemData, reagent: ReagentId) -> bool {
+pub(crate) fn recipe_for(data: &ChemData, reagent: ReagentId) -> Option<&Reaction> {
+    if reagent.index() >= data.reagents.len() {
+        return None;
+    }
     let r = data.reagents.get(reagent);
-    !r.dispensable
-        && !r.material.residue
-        && data
-            .reactions
-            .producer_of(reagent)
-            .is_some_and(|p| !p.residue && !p.material_only)
-        && (data.reactions.iter().any(|r| {
-            !r.residue
-                && !r.material_only
-                && r.reactants
+    if r.dispensable || r.material.residue {
+        return None;
+    }
+    data.reactions
+        .producer_of(reagent)
+        .filter(|recipe| !recipe.residue && !recipe.material_only)
+}
+
+pub(crate) fn eligible(data: &ChemData, recipe: &Reaction) -> bool {
+    recipe.products.first().is_some_and(|&(product, _)| {
+        recipe_for(data, product).is_some_and(|producer| producer.id == recipe.id)
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Contribution {
+    Order,
+    Donation,
+}
+
+impl Contribution {
+    pub(crate) const fn points(self) -> u8 {
+        match self {
+            Self::Order => 20,
+            Self::Donation => 10,
+        }
+    }
+}
+
+impl Knowledge {
+    /// One contribution visits each known method at most once, even when
+    /// several products or branches need the same input.
+    pub(crate) fn credit_mastery(
+        &mut self,
+        data: &ChemData,
+        supplied: impl IntoIterator<Item = ReagentId>,
+        contribution: Contribution,
+    ) -> Vec<RadioEntry> {
+        let before = crate::bench::BenchModuleKind::ALL.map(|m| self.mastery.module_available(m));
+        let mut remaining: Vec<_> = supplied.into_iter().collect();
+        let mut visited = BTreeSet::new();
+        let mut unlocked = Vec::new();
+        while let Some(reagent) = remaining.pop() {
+            let Some(recipe) = recipe_for(data, reagent) else {
+                continue;
+            };
+            if !self.is_known(recipe.id) || !visited.insert(recipe.id) {
+                continue;
+            }
+            remaining.extend(
+                recipe
+                    .reactants
                     .iter()
-                    .chain(&r.catalysts)
-                    .any(|(id, _)| *id == reagent)
-        }) || r.key == "pyrosium")
+                    .chain(&recipe.catalysts)
+                    .map(|&(id, _)| id),
+            );
+            if self.mastery.made_recipes.contains(&recipe.key) {
+                let percent = self.mastery.progress.entry(recipe.key.clone()).or_default();
+                if *percent < 100 {
+                    *percent = (*percent + contribution.points()).min(100);
+                    if *percent == 100 {
+                        unlocked.push(data.reagents.get(reagent).name.as_str());
+                    }
+                }
+            }
+        }
+        let mut notices = Vec::new();
+        if !unlocked.is_empty() {
+            unlocked.sort_unstable();
+            notices.push(
+                RadioEntry::new(
+                    crate::radio::RadioChannel::Lab,
+                    format!(
+                        "Mastered {}. Available at the ChemMaster.",
+                        unlocked.join(", ")
+                    ),
+                )
+                .positive(),
+            );
+        }
+        notices.extend(module_notices(&self.mastery, before));
+        notices
+    }
+}
+
+fn module_notices(
+    mastery: &Mastery,
+    before: [bool; crate::bench::BenchModuleKind::ALL.len()],
+) -> impl Iterator<Item = RadioEntry> + '_ {
+    crate::bench::BenchModuleKind::ALL
+        .into_iter()
+        .filter(move |&module| !before[module.index()] && mastery.module_available(module))
+        .map(|module| {
+            RadioEntry::new(
+                crate::radio::RadioChannel::Lab,
+                format!("{} available from Tech Lindqvist.", module.label()),
+            )
+            .positive()
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn record_manufacture(
+pub(crate) fn record_manufacture(
     mut commands: Commands,
     db: Res<ChemDb>,
     mut knowledge: ResMut<Knowledge>,
     mut events: MessageReader<ReactionsFired>,
     batches: Query<&ManufacturingBatch>,
+    restored: Query<&ManufacturingBatch, Added<ManufacturingBatch>>,
     loaded: Query<&LoadedBy>,
     machines: Query<&crate::machines::Machine>,
     chemists: Query<(), With<crate::player::Chemist>>,
     mut radio: ResMut<RadioLog>,
 ) {
+    for batch in &restored {
+        for (key, evidence) in &batch.methods {
+            if evidence.produced.is_positive()
+                && db
+                    .reactions
+                    .find(key)
+                    .is_some_and(|recipe| eligible(&db, recipe))
+                && !knowledge.mastery.made_recipes.contains(key)
+            {
+                knowledge.mastery.made_recipes.insert(key.clone());
+            }
+        }
+    }
     let previously_available =
         crate::bench::BenchModuleKind::ALL.map(|m| knowledge.mastery.module_available(m));
     let mut pending = BTreeMap::<Entity, ManufacturingBatch>::new();
@@ -114,17 +247,9 @@ pub(super) fn record_manufacture(
         if !player_made {
             continue;
         }
-        let ledger = pending.entry(event.container).or_insert_with(|| {
-            batches
-                .get(event.container)
-                .map_or_else(|_| ManufacturingBatch::default(), |b| b.clone())
-        });
         for p in &event.manufacture {
             let recipe = db.reactions.get(p.reaction);
-            if (recipe.residue && recipe.key != "pyrosium_heating")
-                || recipe.material_only
-                || !p.successful
-            {
+            if recipe.residue || recipe.material_only || !p.successful {
                 continue;
             }
             let Some(&(product, _)) = recipe.products.first() else {
@@ -138,89 +263,26 @@ pub(super) fn record_manufacture(
             if !made.is_positive() {
                 continue;
             }
-            let e = ledger.methods.entry(recipe.key.clone()).or_default();
-            e.produced += made;
-            if p.purity + 0.000001 >= 0.5 {
-                e.clean += made;
+            if eligible(&db, recipe) && !knowledge.mastery.made_recipes.contains(&recipe.key) {
+                knowledge.mastery.made_recipes.insert(recipe.key.clone());
             }
-            if p.purity + 0.000001 >= 0.7 {
-                e.high_quality += made;
-            }
-            for &(id, u) in &p.consumed {
-                *e.consumed
-                    .entry(db.reagents.get(id).key.clone())
-                    .or_default() += u;
-            }
-            for &(id, u) in &p.catalysts {
-                let slot = e
-                    .catalysts
-                    .entry(db.reagents.get(id).key.clone())
-                    .or_default();
-                *slot = (*slot).max(u);
-            }
-            if e.produced >= Units::whole(5)
-                && candidate(&db, product)
-                && !knowledge
-                    .mastery
-                    .manufactured
-                    .contains(&db.reagents.get(product).key)
+            if !matches!(recipe.process, chem_sim::ReactionProcess::Staged)
+                || p.purity + 0.000001 < 0.7
             {
-                knowledge
-                    .mastery
-                    .manufactured
-                    .insert(db.reagents.get(product).key.clone());
+                continue;
             }
-            if !e.credited && e.clean >= Units::whole(5) {
-                e.credited = true;
-                for (ingredient, amount) in e.consumed.iter().chain(&e.catalysts) {
-                    let Some(id) = db.reagents.id_of(ingredient) else {
-                        continue;
-                    };
-                    let minimum = recipe
-                        .catalysts
-                        .iter()
-                        .find_map(|(r, u)| (*r == id).then_some(*u))
-                        .unwrap_or(Units::ONE);
-                    if *amount < minimum
-                        || !candidate(&db, id)
-                        || !knowledge.mastery.manufactured.contains(ingredient)
-                    {
-                        continue;
-                    }
-                    let count = knowledge
-                        .mastery
-                        .downstream
-                        .entry(ingredient.clone())
-                        .or_default();
-                    if *count < 3 {
-                        *count += 1;
-                        if *count == 3 {
-                            let name = &db.reagents.get(id).name;
-                            radio.push(RadioEntry::new(
-                                crate::radio::RadioChannel::Lab,
-                                if knowledge.mastery.count()
-                                    <= crate::machines::tanks::TANK_BAYS as usize
-                                {
-                                    format!(
-                                        "{name} mastered. Another stock tank available from \
-                                         Tech Lindqvist."
-                                    )
-                                } else {
-                                    format!("{name} mastered.")
-                                },
-                            ));
-                        }
-                    }
-                }
-            }
-            let staged = matches!(recipe.process, chem_sim::ReactionProcess::Staged);
+            let ledger = pending
+                .entry(event.container)
+                .or_insert_with(|| batches.get(event.container).cloned().unwrap_or_default());
+            let e = ledger.methods.entry(recipe.key.clone()).or_default();
+            e.high_quality += made;
             let practice_min =
                 if recipe.key == "saline_glucose" || recipe.key == "stabilizing_agent" {
                     10
                 } else {
                     5
                 };
-            if staged && !e.practice_credited && e.high_quality >= Units::whole(practice_min) {
+            if !e.practice_credited && e.high_quality >= Units::whole(practice_min) {
                 e.practice_credited = true;
                 *knowledge
                     .mastery
@@ -240,16 +302,8 @@ pub(super) fn record_manufacture(
     for (entity, ledger) in pending {
         commands.entity(entity).insert(ledger);
     }
-    for module in crate::bench::BenchModuleKind::ALL {
-        if !previously_available[module.index()] && knowledge.mastery.module_available(module) {
-            radio.push(
-                RadioEntry::new(
-                    crate::radio::RadioChannel::Lab,
-                    format!("{} available from Tech Lindqvist.", module.label()),
-                )
-                .positive(),
-            );
-        }
+    for entry in module_notices(&knowledge.mastery, previously_available) {
+        radio.push(entry);
     }
     // Clear only when the physical charge is empty, including idle reservoirs.
     // Deferring a clear until the next frame also closes out its final receipts.
@@ -335,46 +389,49 @@ mod tests {
         app.update();
     }
     #[test]
-    fn exactly_three_downstream_batches_master_an_ingredient() {
+    fn four_orders_and_two_donations_master_the_product_and_its_precursor() {
         let (mut app, actor) = app();
-        let first = charge(&mut app, actor);
-        receipt(&mut app, first, "bicaridine", 6.0, 0.8, true);
-        for n in 1..=3 {
-            let vessel = charge(&mut app, actor);
-            // Pump quanta count as one public-method batch, with one credit.
-            for _ in 0..60 {
-                receipt(&mut app, vessel, "synthflesh", 0.1, 0.8, true);
-            }
-            assert_eq!(
-                app.world()
-                    .resource::<Knowledge>()
-                    .mastery
-                    .progress("bicaridine"),
-                n
-            );
-            receipt(&mut app, vessel, "synthflesh", 6.0, 0.8, true);
-            assert_eq!(
-                app.world()
-                    .resource::<Knowledge>()
-                    .mastery
-                    .progress("bicaridine"),
-                n
-            );
-        }
-        let d = app.world().resource::<ChemDb>();
-        let k = app.world().resource::<Knowledge>();
-        assert!(k.mastery.is_mastered("bicaridine"));
-        assert!(
-            !k.is_reagent_unlocked(d, d.reagent("bicaridine")),
-            "mastered stock comes from a tank, never from nothing"
-        );
-        assert!(
-            !k.mastery.is_mastered("synthflesh"),
-            "a finished medicine with no downstream recipe was mastered"
-        );
-        let text = ron::to_string(&k.to_save(d)).unwrap();
-        let restored = Knowledge::from_save(d, ron::from_str(&text).unwrap());
-        assert_eq!(restored.mastery, k.mastery);
+        let vessel = charge(&mut app, actor);
+        receipt(&mut app, vessel, "inaprovaline", 6.0, 0.8, true);
+        receipt(&mut app, vessel, "bicaridine", 6.0, 0.8, true);
+        app.world_mut()
+            .resource_scope(|world, mut knowledge: Mut<Knowledge>| {
+                let db = world.resource::<ChemDb>();
+                let product = db.reagent("bicaridine");
+                let input = db.reagent("inaprovaline");
+                knowledge.learn(db.reactions.find("bicaridine").unwrap().id);
+                knowledge.learn(db.reactions.find("inaprovaline").unwrap().id);
+                for (contribution, expected) in [
+                    (Contribution::Order, 20),
+                    (Contribution::Order, 40),
+                    (Contribution::Donation, 50),
+                    (Contribution::Order, 70),
+                    (Contribution::Order, 90),
+                    (Contribution::Donation, 100),
+                ] {
+                    let notices =
+                        knowledge.credit_mastery(db, [product, product, input], contribution);
+                    assert_eq!(knowledge.mastery.progress("bicaridine"), expected);
+                    assert_eq!(knowledge.mastery.progress("inaprovaline"), expected);
+                    assert_eq!(knowledge.is_reagent_unlocked(db, product), expected == 100);
+                    if expected < 100 {
+                        assert!(notices.is_empty());
+                    } else {
+                        assert_eq!(
+                            notices.len(),
+                            2,
+                            "mastery and the Dosing Pump are announced"
+                        );
+                    }
+                }
+                assert!(knowledge
+                    .credit_mastery(db, [product], Contribution::Order)
+                    .is_empty());
+                let save = knowledge.to_save(db);
+                let disk = ron::to_string(&save).unwrap();
+                let restored = Knowledge::from_save(db, ron::from_str(&disk).unwrap());
+                assert_eq!(restored.mastery, knowledge.mastery);
+            });
     }
     #[test]
     fn scans_failed_batches_and_npc_production_cannot_earn_mastery() {
@@ -385,7 +442,7 @@ mod tests {
             .world()
             .resource::<Knowledge>()
             .mastery
-            .manufactured
+            .made_recipes
             .contains("bicaridine"));
         app.world_mut().entity_mut(vessel).remove::<LoadedBy>();
         receipt(&mut app, vessel, "bicaridine", 10.0, 1.0, true);
@@ -393,7 +450,7 @@ mod tests {
             .world()
             .resource::<Knowledge>()
             .mastery
-            .manufactured
+            .made_recipes
             .contains("bicaridine"));
         let r = app
             .world()
@@ -416,32 +473,21 @@ mod tests {
             .world()
             .resource::<Knowledge>()
             .mastery
-            .downstream
+            .made_recipes
             .is_empty());
     }
     #[test]
-    fn batch_credit_survives_reload_and_clears_only_when_the_charge_empties() {
+    fn saved_bench_evidence_proves_the_method_and_prevents_repeated_practice() {
         let (mut app, actor) = app();
-        let proof = charge(&mut app, actor);
-        receipt(&mut app, proof, "bicaridine", 6.0, 0.8, true);
         let vessel = charge(&mut app, actor);
-        receipt(&mut app, vessel, "synthflesh", 6.0, 0.8, true);
-        let encoded =
-            ron::to_string(app.world().get::<ManufacturingBatch>(vessel).unwrap()).unwrap();
-        app.world_mut()
-            .entity_mut(vessel)
-            .remove::<ManufacturingBatch>();
+        let encoded = r#"(methods:{"synthflesh":(produced:6,clean:6,high_quality:6,credited:true,practice_credited:true)})"#;
         app.world_mut()
             .entity_mut(vessel)
             .insert(ron::from_str::<ManufacturingBatch>(&encoded).unwrap());
         receipt(&mut app, vessel, "synthflesh", 6.0, 0.8, true);
-        assert_eq!(
-            app.world()
-                .resource::<Knowledge>()
-                .mastery
-                .progress("bicaridine"),
-            1
-        );
+        let mastery = &app.world().resource::<Knowledge>().mastery;
+        assert!(mastery.made_recipes.contains("synthflesh"));
+        assert!(mastery.practice.is_empty());
         app.world_mut()
             .get_mut::<Container>(vessel)
             .unwrap()
@@ -461,35 +507,28 @@ mod tests {
             app.world()
                 .resource::<Knowledge>()
                 .mastery
-                .progress("bicaridine"),
-            2
+                .practice
+                .get("synthflesh"),
+            Some(&1)
         );
     }
     #[test]
-    fn catalyst_use_and_useful_pyrosium_heating_qualify_without_consuming_the_catalyst() {
+    fn a_known_catalyst_counts_after_it_is_made_even_if_the_product_is_unproven() {
         let (mut app, actor) = app();
-        let a = charge(&mut app, actor);
-        receipt(&mut app, a, "exotic_stabilizer", 6.0, 1.0, true);
-        let b = charge(&mut app, actor);
-        receipt(&mut app, b, "tatp", 6.0, 1.0, true);
-        assert_eq!(
-            app.world()
-                .resource::<Knowledge>()
-                .mastery
-                .progress("exotic_stabilizer"),
-            1
-        );
-        let p = charge(&mut app, actor);
-        receipt(&mut app, p, "pyrosium", 6.0, 1.0, true);
-        let heat = charge(&mut app, actor);
-        receipt(&mut app, heat, "pyrosium_heating", 6.0, 1.0, true);
-        assert_eq!(
-            app.world()
-                .resource::<Knowledge>()
-                .mastery
-                .progress("pyrosium"),
-            1
-        );
+        let vessel = charge(&mut app, actor);
+        receipt(&mut app, vessel, "stabilizing_agent", 1.0, 0.8, true);
+        app.world_mut()
+            .resource_scope(|world, mut knowledge: Mut<Knowledge>| {
+                let db = world.resource::<ChemDb>();
+                let product = db.reagent("sorium");
+                knowledge.learn(db.reactions.find("sorium").unwrap().id);
+                knowledge.credit_mastery(db, [product], Contribution::Order);
+                assert_eq!(knowledge.mastery.progress("stabilizing_agent"), 0);
+                knowledge.learn(db.reactions.find("stabilizing_agent").unwrap().id);
+                knowledge.credit_mastery(db, [product], Contribution::Order);
+                assert_eq!(knowledge.mastery.progress("stabilizing_agent"), 20);
+                assert_eq!(knowledge.mastery.progress("sorium"), 0);
+            });
     }
     #[test]
     fn equipment_practice_requires_the_authored_volume_and_quality() {
@@ -518,16 +557,16 @@ mod tests {
             .module_available(crate::bench::BenchModuleKind::HeatPlate));
     }
     #[test]
-    fn categories_do_not_determine_ingredient_mastery() {
+    fn finished_recipes_and_precursors_are_eligible_for_mastery() {
         let data = ChemData::from_ron(
             include_str!("../../assets/data/chem.reagents.ron"),
             include_str!("../../assets/data/chem.reactions.ron"),
         )
         .unwrap();
-        assert!(candidate(&data, data.reagent("bicaridine")));
-        assert!(candidate(&data, data.reagent("exotic_stabilizer")));
-        assert!(!candidate(&data, data.reagent("sugar")));
-        assert!(!candidate(&data, data.reagent("slime_jelly")));
+        assert!(recipe_for(&data, data.reagent("bicaridine")).is_some());
+        assert!(recipe_for(&data, data.reagent("synthflesh")).is_some());
+        assert!(recipe_for(&data, data.reagent("sugar")).is_none());
+        assert!(recipe_for(&data, data.reagent("slime_jelly")).is_none());
     }
     #[test]
     fn old_progress_defaults_and_purchase_gates_do_not_form_a_circle() {
@@ -537,5 +576,24 @@ mod tests {
         assert!(m.module_available(crate::bench::BenchModuleKind::HeatPlate));
         m.heated_batches = 2;
         assert!(m.module_available(crate::bench::BenchModuleKind::CoolingCoil));
+    }
+
+    #[test]
+    fn old_manufacture_and_module_eligibility_do_not_grant_recipe_progress() {
+        let (app, _) = app();
+        let db = app.world().resource::<ChemDb>();
+        let old = r#"(known:["bicaridine", "stabilizing_agent"],mastery:(manufactured:["bicaridine"],downstream:{"bicaridine":3,"kelotane":3,"inaprovaline":3},practice:{"saline_glucose":1,"stabilizing_agent":1},heated_batches:0,purchased_modules:[0]))"#;
+        let knowledge = Knowledge::from_save(db, ron::from_str(old).unwrap());
+        assert!(knowledge.mastery.made_recipes.contains("bicaridine"));
+        assert!(knowledge.mastery.made_recipes.contains("stabilizing_agent"));
+        assert_eq!(knowledge.mastery.progress("bicaridine"), 0);
+        assert!(!knowledge.is_reagent_unlocked(db, db.reagent("bicaridine")));
+        assert!(knowledge
+            .mastery
+            .module_available(crate::bench::BenchModuleKind::DosingPump));
+        assert!(knowledge
+            .mastery
+            .module_available(crate::bench::BenchModuleKind::DualFeed));
+        assert!(knowledge.mastery.purchased_modules.contains(&0));
     }
 }

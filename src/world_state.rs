@@ -4238,7 +4238,7 @@ mod bench_persistence_tests {
         ledger.methods.insert(
             "synthflesh".into(),
             crate::knowledge::mastery::BatchEvidence {
-                credited: true,
+                practice_credited: true,
                 produced: Units::whole(6),
                 ..default()
             },

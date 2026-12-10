@@ -592,6 +592,16 @@ pub(in crate::ui) fn update(
         }
         if state.goal.is_none() {
             next.instruction = evaluation.map(|evaluation| {
+                if matches!(&evaluation.status, Status::Missing(_))
+                    && book.active_recipe_focus().pinned.is_none()
+                {
+                    if let Some((product, amount)) = book
+                        .focus_batch(&db)
+                        .filter(|&(id, _)| knowledge.is_mastered_product(&db, id))
+                    {
+                        return dispense_instruction(&db, product, amount);
+                    }
+                }
                 recipe_instruction(&db, evaluation, world.bench(mode.claimed_machine()))
             });
         }
@@ -721,6 +731,7 @@ fn advise(
         label: String::new(),
         wanted,
         amount: order.amount,
+        minimum_purity: order.minimum_purity,
         success_base: orders::reputation_delta(
             orders::Outcome::Success,
             order.waited,
@@ -775,7 +786,11 @@ fn advise(
             add(
                 Method::Dispense(id),
                 "Dispense",
-                "Available directly at the ChemMaster 5000.",
+                if reagent.dispensable {
+                    "Available directly at the ChemMaster 5000."
+                } else {
+                    "Available in the ChemMaster 5000's Mastery tab."
+                },
                 1,
             );
         } else if supplies.tanks.iter().any(|tank| {
@@ -912,6 +927,21 @@ fn delivery_instruction(
         None => format!("Hold the batch in your active hand and interact with {name}."),
     };
     Instruction::new(Phase::Deliver, text).toward(lane.map(Destination::Window))
+}
+
+fn dispense_instruction(db: &ChemDb, product: ReagentId, amount: Units) -> Instruction {
+    let reagent = db.reagents.get(product);
+    let name = &reagent.name;
+    let location = if reagent.dispensable {
+        "at the ChemMaster 5000"
+    } else {
+        "from the ChemMaster 5000's Mastery tab"
+    };
+    Instruction::new(
+        Phase::Prepare,
+        format!("Load a clean vessel and dispense {amount} of {name} {location}."),
+    )
+    .at(MachineKind::ChemMaster5000)
 }
 
 fn order_instruction(
@@ -1092,14 +1122,7 @@ fn order_instruction(
                     format!("Prepare {} of {name}.", order.amount),
                 )
             }),
-        Method::Dispense(_) => Instruction::new(
-            Phase::Prepare,
-            format!(
-                "Load a clean vessel and dispense {} of {name} at the ChemMaster 5000.",
-                order.amount
-            ),
-        )
-        .at(MachineKind::ChemMaster5000),
+        Method::Dispense(id) => dispense_instruction(db, id, order.amount),
         Method::DrawStock(_) => {
             if supplies
                 .tanks
@@ -1368,6 +1391,17 @@ fn recipe_instruction(
             Source::Stock => prepare(format!(
                 "Draw {amount}{name} from its stock tank at the ChemMaster 5000."
             )).at(MachineKind::ChemMaster5000),
+            Source::Mastered => {
+                let destination = if input.catalyst {
+                    " into a clean beaker for the Catalyst bed"
+                } else {
+                    ""
+                };
+                prepare(format!(
+                    "At the ChemMaster 5000, use Mastery to dispense {amount}{name}{destination}."
+                ))
+                .at(MachineKind::ChemMaster5000)
+            }
             Source::Grind => prepare(format!("Use the Grinder to get {amount}{name}."))
                 .at(MachineKind::Grinder),
             Source::Make(_) => prepare(format!(
@@ -2056,6 +2090,37 @@ mod tests {
         let raw = order(&db, "oxygen", 10);
         let advice = advise(&db, &knowledge, request(&raw), &supplies, &steps);
         assert_eq!(advice.choices[0].method, Method::Dispense(raw.reagent));
+    }
+
+    #[test]
+    fn mastery_dispensing_is_offered_only_at_sufficient_calibration() {
+        let (db, mut knowledge) = fixture();
+        let mut wanted = order(&db, "bicaridine", 10);
+        let product = wanted.reagent;
+        knowledge.learn(db.reactions.find("bicaridine").unwrap().id);
+        knowledge.mastery.made_recipes.insert("bicaridine".into());
+        for _ in 0..5 {
+            knowledge.credit_mastery(
+                &db,
+                [product],
+                crate::knowledge::mastery::Contribution::Order,
+            );
+        }
+        let supplies = Supplies::default();
+        let steps = db.synthesis_steps();
+        wanted.minimum_purity = knowledge.dispense_purity();
+        let advice = advise(&db, &knowledge, request(&wanted), &supplies, &steps);
+        assert_eq!(advice.choices[0].method, Method::Dispense(product));
+        assert!(dispense_instruction(&db, product, wanted.amount)
+            .text
+            .contains("Mastery tab"));
+
+        wanted.minimum_purity += 0.01;
+        let advice = advise(&db, &knowledge, request(&wanted), &supplies, &steps);
+        assert!(advice
+            .choices
+            .iter()
+            .all(|choice| choice.method != Method::Dispense(product)));
     }
 
     #[test]

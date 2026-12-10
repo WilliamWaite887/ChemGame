@@ -4653,16 +4653,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn dispensing_a_crafted_reagent_is_refused() {
-        // `test_app()` starts with everything unlocked, which is right for
-        // every other test here — this one is specifically about what a
-        // *locked* reagent does, so it overwrites that with a fresh
-        // `Knowledge`, closer to what a real career actually starts with.
+    fn crafted_dispensing_requires_mastery_and_uses_calibration_and_capacity() {
         let mut app = test_app();
         let data = app.world().resource::<ChemDb>().0.clone();
-        app.insert_resource(Knowledge::new(&data));
+        let product = data.reagent("bicaridine");
+        let mut knowledge = Knowledge::new(&data);
+        knowledge.learn(data.reactions.find("bicaridine").unwrap().id);
+        knowledge.mastery.made_recipes.insert("bicaridine".into());
+        for _ in 0..4 {
+            knowledge.credit_mastery(
+                &data,
+                [product],
+                crate::knowledge::mastery::Contribution::Order,
+            );
+        }
+        app.insert_resource(knowledge);
 
-        let chemmaster5000 = app.world_mut().spawn(DispenseAmount(Units::whole(15))).id();
+        let chemmaster5000 = app
+            .world_mut()
+            .spawn(DispenseAmount(Units::whole(500)))
+            .id();
         let beaker = app
             .world_mut()
             .spawn((
@@ -4671,22 +4681,40 @@ pub(crate) mod tests {
             ))
             .id();
 
-        let hydrogen = reagent(&app, "bicaridine");
-        app.world_mut().write_message(FromClient {
+        let dispense = || FromClient {
             client_id: ClientId::Server,
             message: DispenseRequested {
                 turn: 0,
                 machine: chemmaster5000,
-                reagent: hydrogen,
+                reagent: product,
             },
-        });
+        };
+        app.world_mut().write_message(dispense());
         app.update();
-
+        assert!(app
+            .world()
+            .get::<Container>(beaker)
+            .unwrap()
+            .solution
+            .is_empty());
+        let purity = {
+            let mut knowledge = app.world_mut().resource_mut::<Knowledge>();
+            knowledge.credit_mastery(
+                &data,
+                [product],
+                crate::knowledge::mastery::Contribution::Order,
+            );
+            assert!(knowledge.grant_upgrade());
+            knowledge.dispense_purity()
+        };
+        app.world_mut().write_message(dispense());
+        app.update();
         let container = app.world().get::<Container>(beaker).unwrap();
-        assert!(
-            container.solution.is_empty(),
-            "a synthesized reagent must never be dispensed, even by a forged request"
+        assert_eq!(
+            container.solution.volume_of(product),
+            container.kind.capacity()
         );
+        assert_eq!(container.solution.purity_of(product), purity);
     }
 
     #[test]

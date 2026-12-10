@@ -728,8 +728,7 @@ pub enum NpcRequisitionKind {
     /// locker. Appended: client messages carry the variant index.
     IvyCrop(produce::ProduceId),
     LindqvistBench(crate::bench::BenchModuleKind),
-    /// A stock tank, hung on the manifold on purchase; one per mastered
-    /// ingredient (`machines::tanks`).
+    /// Retired requisition retained for its serialized variant.
     LindqvistTank,
     /// A carton of `count` empties for the packager, bought from a form's
     /// card at the packager's own panel: glassware is Sato's line. Priced per
@@ -829,8 +828,7 @@ impl NpcRequisitionKind {
                 (crate::bench::BenchCatalog::default().module_prices[module.index()] / PRICE_SCALE)
                     as i32
             }
-            NpcRequisitionKind::LindqvistTank => machines::tanks::TANK_COST,
-            NpcRequisitionKind::SatoCarton(..) => return None,
+            NpcRequisitionKind::LindqvistTank | NpcRequisitionKind::SatoCarton(..) => return None,
             NpcRequisitionKind::LindqvistSyringeGun => SYRINGE_GUN_COST,
             NpcRequisitionKind::LindqvistPressureSprayer => PRESSURE_SPRAYER_COST,
             NpcRequisitionKind::LindqvistWrench => WRENCH_COST,
@@ -997,9 +995,8 @@ pub fn apply_npc_requisition(
         }
         // The caller fits or shelves these once the purchase stands. A
         // carton's form and count were already checked by `price` above.
-        NpcRequisitionKind::LindqvistBench(_)
-        | NpcRequisitionKind::LindqvistTank
-        | NpcRequisitionKind::SatoCarton(..) => true,
+        NpcRequisitionKind::LindqvistBench(_) | NpcRequisitionKind::SatoCarton(..) => true,
+        NpcRequisitionKind::LindqvistTank => false,
         NpcRequisitionKind::LindqvistOverclock => {
             if let Some(mut existing) = overclocks.iter_mut().next() {
                 existing.charges += machines::OVERCLOCK_CHARGES;
@@ -1191,11 +1188,7 @@ fn handle_npc_requisition(
     mut botany: Option<ResMut<crate::utility_ai::BotanyWorkState>>,
     mut radio: ResMut<RadioLog>,
     mut knowledge: Option<ResMut<Knowledge>>,
-    (racks, tanks, mut stocks): (
-        Query<(Entity, &Transform, &Machine)>,
-        Query<&machines::tanks::StockTank>,
-        Query<(&Machine, &mut machines::ContainerStock)>,
-    ),
+    mut stocks: Query<(&Machine, &mut machines::ContainerStock)>,
 ) {
     // Only `StationData` is unconditionally required — `catalog` is Ivy-only
     // and is threaded through as an `Option`, so Sato's/Lindqvist's own
@@ -1206,10 +1199,8 @@ fn handle_npc_requisition(
     };
     let empty = crate::estrangement::Estranged::default();
     let estranged = estranged.as_deref().unwrap_or(&empty);
-    // Updated as tanks are hung: two purchases in one frame need two bays.
-    let mut owned: Vec<u8> = tanks.iter().map(|t| t.bay).collect();
     for request in requests.read() {
-        if !is_board(request.board, &boards) {
+        if !is_board(request.board, &boards) || request.kind == NpcRequisitionKind::LindqvistTank {
             continue;
         }
         if let NpcRequisitionKind::LindqvistBench(module) = request.kind {
@@ -1219,17 +1210,6 @@ fn handle_npc_requisition(
             }) {
                 continue;
             }
-        }
-        let rack = racks
-            .iter()
-            .find(|(_, _, m)| m.kind == MachineKind::GlasswareRack);
-        if request.kind == NpcRequisitionKind::LindqvistTank
-            && (rack.is_none()
-                || !knowledge
-                    .as_ref()
-                    .is_some_and(|k| owned.len() < machines::tanks::allowed(&k.mastery)))
-        {
-            continue;
         }
         // Empties go straight onto the packager's shelves, so there must be one.
         let packager = stocks
@@ -1270,9 +1250,6 @@ fn handle_npc_requisition(
             if let Some(k) = knowledge.as_mut() {
                 k.mastery.purchased_modules.insert(module.index());
             }
-        }
-        if let (NpcRequisitionKind::LindqvistTank, Some((rack, at, _))) = (request.kind, rack) {
-            owned.extend(machines::tanks::hang_tank(&mut commands, rack, at, &owned));
         }
         if let (NpcRequisitionKind::SatoCarton(form, count), Some(mut stock)) =
             (request.kind, packager)

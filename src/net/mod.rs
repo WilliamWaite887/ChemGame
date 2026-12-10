@@ -64,7 +64,7 @@ pub mod steam;
 /// Explicit revision for replicated Rust types that are not represented by
 /// the authored chemistry catalogs below. Bump it when one of those wire
 /// shapes changes incompatibly.
-const PROTOCOL_REVISION: u64 = 77;
+const PROTOCOL_REVISION: u64 = 78;
 
 /// FNV-1a is deliberately small and `const`: the protocol id is derived at
 /// compile time from every catalog whose list position crosses the wire.
@@ -1371,6 +1371,92 @@ mod tests {
 
     fn connected_pair() -> (App, App) {
         connected_pair_inner(false)
+    }
+
+    #[test]
+    fn recipe_mastery_reaches_connected_and_late_joining_guests() {
+        use crate::chem_data::ChemDb;
+        use crate::knowledge::{mastery::Contribution, Knowledge, KnowledgePlugin};
+        let data = chem_sim::ChemData::from_ron(
+            include_str!("../../assets/data/chem.reagents.ron"),
+            include_str!("../../assets/data/chem.reactions.ron"),
+        )
+        .unwrap();
+        let make_peer = |mode| {
+            let mut app = App::new();
+            app.add_plugins((
+                MinimalPlugins,
+                StatesPlugin,
+                RepliconPlugins.set(ServerPlugin::new(PostUpdate)),
+                KnowledgePlugin,
+            ))
+            .insert_state(AppState::Playing)
+            .insert_resource(mode)
+            .insert_resource(ChemDb(data.clone()))
+            .init_resource::<crate::radio::RadioLog>()
+            .add_message::<crate::machines::ReactionsFired>();
+            if mode == LaunchMode::Host {
+                app.add_systems(Update, resync_on_join);
+            }
+            app.finish();
+            app
+        };
+        let mut server = make_peer(LaunchMode::Host);
+        let mode = LaunchMode::Join("127.0.0.1:0".parse().unwrap());
+        let mut guest = make_peer(mode);
+        server.connect_client(&mut guest);
+        settle(&mut server, &mut guest);
+
+        let bicaridine = data.reagent("bicaridine");
+        {
+            let mut knowledge = server.world_mut().resource_mut::<Knowledge>();
+            knowledge.learn(data.reactions.find("bicaridine").unwrap().id);
+            knowledge.mastery.made_recipes.insert("bicaridine".into());
+            knowledge.mastery.made_recipes.insert("inaprovaline".into());
+            knowledge.credit_mastery(&data, [bicaridine], Contribution::Order);
+        }
+        settle(&mut server, &mut guest);
+        assert_eq!(
+            guest
+                .world()
+                .resource::<Knowledge>()
+                .mastery
+                .progress("bicaridine"),
+            20
+        );
+        assert!(!guest
+            .world()
+            .resource::<Knowledge>()
+            .is_reagent_unlocked(&data, bicaridine));
+
+        for _ in 0..4 {
+            server
+                .world_mut()
+                .resource_mut::<Knowledge>()
+                .credit_mastery(&data, [bicaridine], Contribution::Order);
+        }
+        settle(&mut server, &mut guest);
+        assert!(guest
+            .world()
+            .resource::<Knowledge>()
+            .is_reagent_unlocked(&data, bicaridine));
+
+        let mut late = make_peer(mode);
+        server.connect_client(&mut late);
+        let connection = **late
+            .world()
+            .resource::<bevy_replicon::test_app::TestClientEntity>();
+        server
+            .world_mut()
+            .entity_mut(connection)
+            .insert(ConnectedAccount(AccountId::from_bytes([19; 16])));
+        settle(&mut server, &mut late);
+        let synced = late.world().resource::<Knowledge>();
+        assert_eq!(
+            synced.mastery,
+            server.world().resource::<Knowledge>().mastery
+        );
+        assert!(synced.is_reagent_unlocked(&data, bicaridine));
     }
 
     #[test]

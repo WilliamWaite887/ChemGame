@@ -1,5 +1,7 @@
 mod visible_work {
     use super::*;
+    use crate::machines::{DonationSealed, IntakeDepartment, Machine, MachineKind};
+    use crate::orders::Department;
     use crate::utility_ai::*;
     use std::collections::{HashMap, HashSet};
 
@@ -51,6 +53,22 @@ mod visible_work {
                 -xyz[0] / crate::lab::TB_SCALE,
             );
             match prop("classname").as_deref() {
+                Some("machine_spot") if prop("kind").as_deref() == Some("SupplyIntake") => {
+                    let department = Department::from_role(&prop("department").unwrap()).unwrap();
+                    let yaw: f32 = prop("angles")
+                        .unwrap()
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    app.world_mut().spawn((
+                        Machine::new(MachineKind::SupplyIntake),
+                        IntakeDepartment(department),
+                        Transform::from_translation(at)
+                            .with_rotation(Quat::from_rotation_y(yaw.to_radians())),
+                    ));
+                }
                 Some("utility_spot") => {
                     app.world_mut()
                         .resource_mut::<crate::utility_ai::UtilitySpots>()
@@ -147,6 +165,182 @@ mod visible_work {
             );
         }
         workers
+    }
+
+    #[test]
+    fn every_department_walks_to_its_tray_and_collects_its_donation() {
+        use bevy_replicon::prelude::{ClientId, FromClient};
+        use chem_sim::Units;
+
+        let mut app = authored_station();
+        app.add_plugins(crate::npc_motion::NpcMotionPlugin);
+        spawn_roster(&mut app);
+        app.world_mut()
+            .resource_mut::<supply::DepartmentSupplies>()
+            .restore(&HashMap::from([(Department::Bridge, 0.0)]));
+        let player = app
+            .world_mut()
+            .spawn((
+                crate::player::Chemist {
+                    client: ClientId::Server,
+                },
+                Transform::default(),
+            ))
+            .id();
+
+        let mut donations = Vec::new();
+        for department in Department::ALL {
+            let (reagent, label, units) = match department {
+                Department::Medical => ("kelotane", "Kelotane", 5),
+                Department::Security => ("space_cleaner", "Space Cleaner", 10),
+                Department::Engineering => ("cryostylane", "Cryostylane", 10),
+                Department::Cargo => ("chemical_foam", "Chemical Foam", 10),
+                Department::Service => ("space_cleaner", "Space Cleaner", 10),
+                Department::Botany => ("ammonia", "Ammonia", 10),
+                Department::Bridge => ("cryostylane", "Cryostylane", 50),
+            };
+            let world = app.world_mut();
+            let (tray, at) = world
+                .query::<(Entity, &IntakeDepartment, &Transform)>()
+                .iter(world)
+                .find_map(|(tray, owner, at)| (owner.0 == department).then_some((tray, *at)))
+                .unwrap();
+            world.get_mut::<Transform>(player).unwrap().translation =
+                (at.translation + at.rotation * Vec3::Z).with_y(crate::player::EYE_HEIGHT);
+            let reagent = world.resource::<ChemDb>().reagent(reagent);
+            let mut solution = chem_sim::Solution::unbounded();
+            assert_eq!(solution.add(reagent, Units::whole(units)), Units::ZERO);
+            let bottle = world
+                .spawn((
+                    Container {
+                        kind: ContainerKind::Bottle,
+                        solution,
+                    },
+                    crate::containers::Stored(tray),
+                    crate::labels::Label(label.into()),
+                ))
+                .id();
+            app.update();
+            let review = app.world().get::<DonationReview>(tray).unwrap();
+            assert_eq!(
+                review.bottles[0].take,
+                Units::whole(units),
+                "{department:?}"
+            );
+            let revision = review.revision;
+            app.world_mut().write_message(FromClient {
+                client_id: ClientId::Server,
+                message: OfferAidRequested {
+                    turn: 0,
+                    department,
+                    review: revision,
+                    cancel: false,
+                },
+            });
+            app.update();
+            assert!(
+                app.world().get::<DonationSealed>(tray).is_some(),
+                "{department:?}"
+            );
+            donations.push((department, tray, bottle));
+        }
+
+        let collections: HashMap<_, _> = app
+            .world()
+            .resource::<JobBoard>()
+            .iter()
+            .filter(|ticket| ticket.kind == "aid.assess")
+            .map(|ticket| (ticket.id.0, ticket.domain))
+            .collect();
+        assert_eq!(collections.len(), donations.len());
+
+        let mut progress = bevy::ecs::message::MessageCursor::<work_trace::WorkProgress>::default();
+        let mut results = bevy::ecs::message::MessageCursor::<UtilityActionResolved>::default();
+        let mut actions = app.world_mut().query::<(&CurrentAction, &Transform)>();
+        let mut arrivals = HashSet::new();
+        let mut most_walking = 0;
+        let mut most_in_dock = 0;
+        for _ in 0..1200 {
+            tick(&mut app, 0.1);
+            let world = app.world();
+            let areas = world.resource::<WalkableAreas>();
+            let mut walking = 0;
+            let mut in_dock = 0;
+            for (action, at) in actions.iter(world) {
+                if action.key.action == UtilityActionId::PerformJob
+                    && collections
+                        .get(&action.key.target_key)
+                        .is_some_and(|domain| *domain != JobDomain::Medical)
+                {
+                    walking += usize::from(action.phase == ActionPhase::Traveling);
+                    in_dock += usize::from(areas.room_at(at.translation) == Some("Supply Dock"));
+                }
+            }
+            most_walking = most_walking.max(walking);
+            most_in_dock = most_in_dock.max(in_dock);
+
+            for event in progress.read(world.resource::<Messages<work_trace::WorkProgress>>()) {
+                if event.kind == "aid.assess" && event.phase == "ARRIVE" {
+                    let member = world.get::<CrewMember>(event.agent).unwrap();
+                    let department = Department::from_role(&member.role).unwrap();
+                    let domain = JobDomain::from_department(department);
+                    let spot = world
+                        .resource::<UtilitySpots>()
+                        .get(aid::intake_spot(domain))
+                        .unwrap();
+                    assert!(
+                        in_handling_reach(event.destination, spot.at),
+                        "{department:?}"
+                    );
+                    arrivals.insert(department);
+                }
+            }
+            for result in results.read(world.resource::<Messages<UtilityActionResolved>>()) {
+                if let (UtilityActionId::PerformJob, Some(domain)) =
+                    (result.key.action, collections.get(&result.key.target_key))
+                {
+                    assert!(
+                        !matches!(result.result, ActionResult::Unreachable | ActionResult::TimedOut),
+                        "{domain:?} collection ended as {:?}",
+                        result.result
+                    );
+                }
+            }
+
+            if donations
+                .iter()
+                .all(|&(_, _, bottle)| world.get_entity(bottle).is_err())
+            {
+                break;
+            }
+        }
+        println!(
+            "Donation routes: {most_walking} walking to the dock, {most_in_dock} in the dock at once"
+        );
+        assert!(
+            most_walking >= 2 && most_in_dock >= 2,
+            "no shared dock traffic"
+        );
+        assert_eq!(
+            arrivals.len(),
+            donations.len(),
+            "trays reached: {arrivals:?}"
+        );
+        let pending: Vec<_> = donations
+            .into_iter()
+            .filter_map(|(department, tray, bottle)| {
+                (app.world().get::<DonationSealed>(tray).is_some()
+                    || app.world().get_entity(bottle).is_ok())
+                    .then_some(department)
+            })
+            .collect();
+        assert!(pending.is_empty(), "donations still at the tray: {pending:?}");
+        assert!(
+            app.world()
+                .resource::<supply::DepartmentSupplies>()
+                .level(Department::Bridge)
+                > 0.0
+        );
     }
 
     #[test]

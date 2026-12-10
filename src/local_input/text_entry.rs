@@ -16,6 +16,7 @@ pub(crate) enum Target {
     NewCareerName,
     NotebookSearch,
     ManualSearch,
+    MasterySearch(Entity),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -75,7 +76,7 @@ impl Session {
             KeyCode::Tab
                 if matches!(
                     self.target,
-                    Some(Target::ManualSearch | Target::NotebookSearch)
+                    Some(Target::ManualSearch | Target::NotebookSearch | Target::MasterySearch(_))
                 ) =>
             {
                 self.finish(Outcome::Submit);
@@ -256,6 +257,12 @@ fn select_and_edit(
         } else if let Some((target, text)) = notebook
             .as_deref()
             .and_then(crate::ui::BookView::recipe_search)
+            .filter(|(target, _)| match *target {
+                Target::MasterySearch(machine) => modes
+                    .iter()
+                    .any(|mode| *mode == InteractionMode::UsingMachine(machine)),
+                _ => true,
+            })
         {
             Some((target, text.into(), 64))
         } else {

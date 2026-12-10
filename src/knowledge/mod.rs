@@ -422,9 +422,7 @@ impl Knowledge {
         true
     }
 
-    /// Every dispensable reagent the chemist can actually draw from right
-    /// now — everything at or below the current dispenser tier. Not
-    /// necessarily all of them.
+    /// Everything the ChemMaster can dispense directly at this lab.
     #[cfg(test)]
     pub fn dispensable(&self, data: &ChemData) -> HashSet<ReagentId> {
         data.reagents
@@ -434,11 +432,15 @@ impl Knowledge {
             .collect()
     }
 
-    /// Whether the ChemMaster 5000 makes this from nothing. Mastered
-    /// ingredients are not: they come out of the stock tanks the chemist
-    /// filled (`machines::tanks`).
+    /// Direct dispensing serves base stock and the lab's mastered recipes.
     pub fn is_reagent_unlocked(&self, data: &ChemData, reagent: ReagentId) -> bool {
-        data.reagents.get(reagent).dispensable
+        reagent.index() < data.reagents.len()
+            && (data.reagents.get(reagent).dispensable || self.is_mastered_product(data, reagent))
+    }
+
+    pub(crate) fn is_mastered_product(&self, data: &ChemData, reagent: ReagentId) -> bool {
+        mastery::recipe_for(data, reagent)
+            .is_some_and(|recipe| self.is_known(recipe.id) && self.mastery.is_mastered(&recipe.key))
     }
 
     /// Research points to upgrade the ChemMaster 5000 to its next tier, or `None`
@@ -729,6 +731,7 @@ impl Knowledge {
         }
         knowledge.dispenser_tier = save.dispenser_tier;
         knowledge.mastery = save.mastery;
+        knowledge.mastery.restore_proof(data);
         knowledge
     }
 }

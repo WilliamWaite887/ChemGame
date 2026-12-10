@@ -106,7 +106,6 @@ pub(super) fn draw(
     catalog: Option<&ProduceCatalog>,
     recipes_known: usize,
     mastery: &crate::knowledge::mastery::Mastery,
-    tanks: usize,
 ) {
     let selected = view.visible_tab(shift);
     panel.spawn(heading("DEPARTMENT SHOP"));
@@ -204,7 +203,7 @@ pub(super) fn draw(
             ShopTab::Department(department) => {
                 draw_department_shop(catalogue, shift, department, station, recipes_known, icons);
                 if department == Department::Engineering {
-                    super::draw_bench_shop(catalogue, mastery, tanks, shift, station, icons);
+                    super::draw_bench_shop(catalogue, mastery, shift, station, icons);
                 }
                 draw_department_sellers(catalogue, shift, department, catalog, station, icons);
             }

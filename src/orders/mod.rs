@@ -95,7 +95,7 @@ impl Plugin for OrderPlugin {
                     // Deliberately not gated the same way: the sign stops new
                     // arrivals, not the clock on whoever is already waiting.
                     expire_orders.run_if(crate::session::career_session),
-                    handle_delivery,
+                    handle_delivery.after(crate::knowledge::mastery::record_manufacture),
                     handle_window_delivery,
                     leave_sample_vials.run_if(crate::session::career_session),
                     broadcast_shift,
@@ -2710,7 +2710,13 @@ pub(crate) fn handle_delivery(
     estranged: Option<Res<crate::estrangement::Estranged>>,
     mut suspicion: Option<ResMut<crate::antagonist::SecuritySuspicion>>,
 ) {
+    // Orders and inventory slots are removed through deferred commands.
+    let mut handed_over = HashSet::new();
+    let mut served = HashSet::new();
     for request in requests.read() {
+        if served.contains(&request.target) {
+            continue;
+        }
         let Some((player, active_hand)) = chemists
             .iter()
             .find(|(_, chemist, _)| chemist.client == request.client_id)
@@ -2755,6 +2761,9 @@ pub(crate) fn handle_delivery(
         else {
             continue;
         };
+        if handed_over.contains(&container_entity) {
+            continue;
+        }
 
         let kind = OrderKind::of_with_hostile(illicit, crisis, counter.is_some(), hostile)
             .for_request(context);
@@ -2815,6 +2824,8 @@ pub(crate) fn handle_delivery(
         .flatten();
 
         let analysis_return = analysis.as_ref().map(|report| report.sample);
+        handed_over.insert(container_entity);
+        served.insert(request.target);
         complete_delivery(
             &mut commands,
             &db,
@@ -3050,6 +3061,22 @@ fn complete_delivery(
     if outcome.is_good() {
         shift.succeeded += 1;
         knowledge.award_research(research_for_delivery_at_purity(potency, delivered_purity));
+        if let Some(product) = matched.filter(|_| believed.is_none() && analysis.is_none()) {
+            let notices = knowledge.credit_mastery(
+                db,
+                [product],
+                crate::knowledge::mastery::Contribution::Order,
+            );
+            if !notices.is_empty() {
+                commands.queue(move |world: &mut World| {
+                    if let Some(mut radio) = world.get_resource_mut::<crate::radio::RadioLog>() {
+                        for notice in notices {
+                            radio.push(notice);
+                        }
+                    }
+                });
+            }
+        }
     } else {
         shift.botched += 1;
     }
@@ -5055,6 +5082,69 @@ mod tests {
             "the order should be closed out"
         );
         assert_eq!(app.world().resource::<Shift>().succeeded, 1);
+    }
+
+    #[test]
+    fn window_and_direct_handover_credit_the_actual_product_once_per_order() {
+        use crate::containers::Hand;
+        let mut app = window_app();
+        app.add_message::<FromClient<InteractRequested>>()
+            .add_systems(Update, handle_delivery.before(handle_window_delivery));
+        app.world_mut()
+            .resource_scope(|world, mut knowledge: Mut<Knowledge>| {
+                let db = world.resource::<ChemDb>();
+                for key in ["bicaridine", "inaprovaline"] {
+                    knowledge.learn(db.reactions.find(key).unwrap().id);
+                    knowledge.mastery.made_recipes.insert(key.into());
+                }
+            });
+        window_with(&mut app, &[("bicaridine", 10)]);
+        waiting_crew(&mut app, "Window customer", "bicaridine", 10, 60.0, true);
+        app.update();
+        let progress = |app: &App| {
+            let mastery = &app.world().resource::<Knowledge>().mastery;
+            (
+                mastery.progress("bicaridine"),
+                mastery.progress("inaprovaline"),
+            )
+        };
+        assert_eq!(progress(&app), (20, 20));
+
+        let npc = waiting_crew(&mut app, "Counter customer", "bicaridine", 10, 60.0, true);
+        let player = app
+            .world_mut()
+            .spawn((
+                Chemist {
+                    client: ClientId::Server,
+                },
+                ActiveHand(Hand::Right),
+            ))
+            .id();
+        let solution = solution_of(app.world().resource::<ChemDb>(), &[("bicaridine", 10)]);
+        app.world_mut().spawn((
+            Container {
+                kind: ContainerKind::Bottle,
+                solution,
+            },
+            InventorySlot {
+                owner: player,
+                slot: CarrySlot::Hand(Hand::Right),
+            },
+        ));
+        for _ in 0..2 {
+            app.world_mut().write_message(FromClient {
+                client_id: ClientId::Server,
+                message: InteractRequested { target: npc },
+            });
+        }
+        app.update();
+        assert_eq!(progress(&app), (40, 40));
+        assert_eq!(app.world().resource::<Shift>().succeeded, 2);
+
+        window_with(&mut app, &[("bicaridine", 5)]);
+        waiting_crew(&mut app, "Short order", "bicaridine", 10, 60.0, true);
+        app.update();
+        assert_eq!(progress(&app), (40, 40));
     }
 
     #[test]

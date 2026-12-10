@@ -1,6 +1,76 @@
 //! The ChemMaster 5000 panel.
 
 use super::*;
+use crate::knowledge::mastery::{self, Contribution};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ChemMasterTab {
+    #[default]
+    BaseStock,
+    Mastery,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ChemMasterView {
+    pub tab: ChemMasterTab,
+    pub search: String,
+    pub editing: Option<Entity>,
+    pub category: Option<Category>,
+    pub categories_open: bool,
+}
+
+pub(super) fn mastery_credit_caption() -> String {
+    format!(
+        "Successful orders +{}%  ·  Accepted donations +{}%",
+        Contribution::Order.points(),
+        Contribution::Donation.points(),
+    )
+}
+
+pub(super) fn mastery_meter(parent: &mut ChildSpawnerCommands, name: &str, progress: u8) {
+    let color = if progress == 100 {
+        GOOD_TEXT
+    } else {
+        BOOK_ACCENT
+    };
+    let mut accessible = accessibility_label(format!("{name} mastery"), Role::ProgressIndicator);
+    accessible.0.set_numeric_value(f64::from(progress));
+    accessible.0.set_min_numeric_value(0.0);
+    accessible.0.set_max_numeric_value(100.0);
+    parent
+        .spawn(Node {
+            width: percent(100),
+            align_items: AlignItems::Center,
+            column_gap: px(9),
+            ..default()
+        })
+        .with_children(|meter| {
+            meter
+                .spawn((
+                    Node {
+                        flex_grow: 1.0,
+                        height: px(9),
+                        overflow: Overflow::clip(),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                        ..default()
+                    },
+                    BackgroundColor(INSET_BG),
+                    BorderColor::all(BUTTON_BORDER),
+                    accessible,
+                ))
+                .with_child((
+                    Node {
+                        width: percent(f32::from(progress)),
+                        height: percent(100),
+                        ..default()
+                    },
+                    BackgroundColor(color),
+                    Pickable::IGNORE,
+                ));
+            meter.spawn(label(format!("{progress}%"), 14.0, color));
+        });
+}
 
 /// Fixed width keeps the manifold's reagent portraits aligned as names wrap.
 pub(super) const BASE_STOCK_CHIP_WIDTH: f32 = 150.0;
@@ -184,6 +254,319 @@ fn stock_grid(panel: &mut ChildSpawnerCommands, db: &ChemDb, amount: Units, puri
     }
 }
 
+struct MasteryRow<'a> {
+    reagent: &'a chem_sim::Reagent,
+    progress: u8,
+    matches_order: bool,
+}
+
+fn mastery_rows<'a>(
+    db: &'a ChemDb,
+    knowledge: &Knowledge,
+    order: Option<&BookOrder>,
+) -> Vec<MasteryRow<'a>> {
+    let mut rows: Vec<_> = db
+        .reagents
+        .iter()
+        .filter_map(|reagent| {
+            let recipe = mastery::recipe_for(db, reagent.id)?;
+            let progress = knowledge.mastery.progress(&recipe.key);
+            (progress > 0 && knowledge.is_known(recipe.id)).then(|| MasteryRow {
+                reagent,
+                progress,
+                matches_order: order
+                    .is_some_and(|order| order.mastered_match(db, knowledge, reagent.id)),
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.matches_order
+            .cmp(&a.matches_order)
+            .then_with(|| b.progress.cmp(&a.progress))
+            .then_with(|| a.reagent.name.cmp(&b.reagent.name))
+    });
+    rows
+}
+
+fn filtered_mastery<'a>(
+    rows: &'a [MasteryRow<'a>],
+    view: &ChemMasterView,
+) -> Vec<&'a MasteryRow<'a>> {
+    let query = view.search.to_lowercase();
+    rows.iter()
+        .filter(|row| {
+            view.category
+                .is_none_or(|category| row.reagent.categories.contains(&category))
+                && (query.trim().is_empty() || {
+                    let name = row.reagent.name.to_lowercase();
+                    query.split_whitespace().all(|word| name.contains(word))
+                })
+        })
+        .collect()
+}
+
+fn mastery_filters(panel: &mut ChildSpawnerCommands, rows: &[MasteryRow], view: &ChemMasterView) {
+    let category = |category: Option<Category>| category.map_or("All categories", Category::label);
+    panel.spawn(wrap_row()).with_children(|filters| {
+        let search = if view.editing.is_some() {
+            format!("{}|", view.search)
+        } else if view.search.is_empty() {
+            "Search chemicals".into()
+        } else {
+            view.search.clone()
+        };
+        filters.spawn((
+            styled_button_with_node(
+                search,
+                PanelAction::SearchMastery,
+                if view.editing.is_some() {
+                    ButtonTone::Primary
+                } else {
+                    ButtonTone::Utility
+                },
+                Node {
+                    flex_grow: 1.0,
+                    flex_basis: px(160),
+                    justify_content: JustifyContent::Start,
+                    ..machine_button_node()
+                },
+            ),
+            accessibility_label("Search mastery by chemical name", Role::Button),
+        ));
+        if !view.search.is_empty() {
+            filters.spawn((
+                styled_button(
+                    "Clear",
+                    PanelAction::ClearMasterySearch,
+                    ButtonTone::Utility,
+                ),
+                accessibility_label("Clear mastery search", Role::Button),
+            ));
+        }
+        let caret_rotation = if view.categories_open { 225.0 } else { 45.0 };
+        filters
+            .spawn(styled_button_with_node(
+                category(view.category),
+                PanelAction::ToggleMasteryCategories,
+                if view.categories_open {
+                    ButtonTone::Primary
+                } else {
+                    ButtonTone::Utility
+                },
+                Node {
+                    column_gap: px(10),
+                    ..machine_button_node()
+                },
+            ))
+            .with_child((
+                Node {
+                    width: px(7),
+                    height: px(7),
+                    border: UiRect {
+                        right: px(1.5),
+                        bottom: px(1.5),
+                        ..default()
+                    },
+                    ..default()
+                },
+                BorderColor::all(TEXT_SECONDARY),
+                UiTransform::from_rotation(Rot2::degrees(caret_rotation)),
+                Pickable::IGNORE,
+            ));
+    });
+    if view.categories_open {
+        panel
+            .spawn((wrap_row(), BackgroundColor(INSET_BG)))
+            .with_children(|menu| {
+                let choices = Category::ALL.into_iter().filter(|category| {
+                    rows.iter()
+                        .any(|row| row.reagent.categories.contains(category))
+                });
+                for option in std::iter::once(None).chain(choices.map(Some)) {
+                    menu.spawn(styled_button(
+                        category(option),
+                        PanelAction::ShowMasteryCategory(option),
+                        if view.category == option {
+                            ButtonTone::Primary
+                        } else {
+                            ButtonTone::Utility
+                        },
+                    ));
+                }
+            });
+    }
+}
+
+fn mastery_list(
+    panel: &mut ChildSpawnerCommands,
+    rows: &[MasteryRow],
+    view: &ChemMasterView,
+    knowledge: &Knowledge,
+    selected: Units,
+    loaded: Option<&Container>,
+) {
+    mastery_filters(panel, rows, view);
+    let visible = filtered_mastery(rows, view);
+    if visible.is_empty() {
+        panel.spawn(label(
+            if rows.is_empty() {
+                "Make a recipe, then deliver it or a recipe that uses it. Progress appears here after your first credit."
+            } else {
+                "No chemicals match the current filters."
+            },
+            14.0,
+            TEXT_SECONDARY,
+        ));
+    }
+    let blocked = match loaded {
+        None => Some("Load a vessel to dispense."),
+        Some(container) if !container.solution.available_volume().is_positive() => {
+            Some("The loaded vessel is full.")
+        }
+        Some(_) => None,
+    };
+    for &MasteryRow {
+        reagent,
+        progress,
+        matches_order,
+    } in visible
+    {
+        panel
+            .spawn((
+                Node {
+                    width: percent(100),
+                    padding: UiRect::axes(px(10), px(6)),
+                    align_items: AlignItems::Center,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: px(12),
+                    row_gap: px(6),
+                    min_height: px(52),
+                    border: UiRect::left(px(if matches_order { 3 } else { 0 })),
+                    border_radius: BorderRadius::all(px(5)),
+                    ..default()
+                },
+                BackgroundColor(SECTION_BG),
+                BorderColor::all(ORDER_ACCENT),
+            ))
+            .with_children(|row| {
+                row.spawn(Node {
+                    flex_basis: px(132),
+                    flex_grow: 1.0,
+                    align_items: AlignItems::Center,
+                    column_gap: px(9),
+                    ..default()
+                })
+                .with_children(|name| {
+                    let [r, g, b] = reagent.color;
+                    stock_vial(name, Color::srgb(r, g, b), 0.7);
+                    name.spawn(Node {
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(3),
+                        ..default()
+                    })
+                    .with_children(|text| {
+                        text.spawn(label(&reagent.name, 15.0, TEXT));
+                        if matches_order {
+                            text.spawn(label("Fits focused order", 11.0, ORDER_ACCENT));
+                        }
+                    });
+                });
+                row.spawn(Node {
+                    flex_basis: px(140),
+                    flex_grow: 2.0,
+                    ..default()
+                })
+                .with_children(|meter| mastery_meter(meter, &reagent.name, progress));
+                row.spawn(Node {
+                    width: px(124),
+                    justify_content: JustifyContent::End,
+                    ..default()
+                })
+                .with_children(|action| {
+                    if progress == 100 {
+                        let title = format!("Dispense {selected} of {}", reagent.name);
+                        let help = blocked.map_or_else(
+                            || format!("Stock purity {:.0}%.", knowledge.dispense_purity() * 100.0),
+                            str::to_owned,
+                        );
+                        action.spawn((
+                            styled_button(
+                                "Dispense",
+                                PanelAction::Dispense(reagent.id),
+                                if blocked.is_some() {
+                                    ButtonTone::Disabled
+                                } else {
+                                    ButtonTone::Primary
+                                },
+                            ),
+                            accessibility_label(title.clone(), Role::Button),
+                            TooltipSource::new(title, help),
+                        ));
+                    }
+                });
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mastery_filters_combine_and_focused_matches_sort_first() {
+        let db = ChemDb(
+            chem_sim::ChemData::from_ron(
+                include_str!("../../assets/data/chem.reagents.ron"),
+                include_str!("../../assets/data/chem.reactions.ron"),
+            )
+            .unwrap(),
+        );
+        let mut knowledge = Knowledge::new(&db);
+        for (chemical, orders) in [("bicaridine", 5), ("kelotane", 5), ("dylovene", 2)] {
+            knowledge.learn(db.reactions.find(chemical).unwrap().id);
+            knowledge.mastery.made_recipes.insert(chemical.into());
+            for _ in 0..orders {
+                knowledge.credit_mastery(&db, [db.reagent(chemical)], Contribution::Order);
+            }
+        }
+        let mut order = BookOrder {
+            entity: Entity::PLACEHOLDER,
+            sequence: 1,
+            label: "Burn treatment".into(),
+            wanted: crate::orders::Wanted::Category(Category::Burns),
+            amount: Units::whole(10),
+            minimum_purity: knowledge.dispense_purity(),
+            success_base: 0,
+        };
+        let rows = mastery_rows(&db, &knowledge, Some(&order));
+        assert_eq!(
+            rows.len(),
+            3,
+            "recipes at zero progress stay out of the list"
+        );
+        assert_eq!(rows[0].reagent.key, "kelotane");
+        assert!(rows[0].matches_order);
+        assert_eq!(rows[1].reagent.key, "bicaridine");
+
+        let mut view = ChemMasterView {
+            search: "  DYL  ".into(),
+            category: Some(Category::Antitoxins),
+            ..default()
+        };
+        let visible = filtered_mastery(&rows, &view);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].reagent.key, "dylovene");
+        assert_eq!(visible[0].progress, 40);
+        view.category = Some(Category::Burns);
+        assert!(filtered_mastery(&rows, &view).is_empty());
+
+        order.minimum_purity += 0.01;
+        let rows = mastery_rows(&db, &knowledge, Some(&order));
+        assert!(rows.iter().all(|row| !row.matches_order));
+        assert_eq!(rows[0].reagent.key, "bicaridine");
+    }
+}
+
 /// One tank: its contents as a swatch you draw from, then Fill and Drain.
 fn tank_row(
     section: &mut ChildSpawnerCommands,
@@ -261,8 +644,12 @@ pub(super) fn chemmaster5000_body(
     icons: &BookIconAssets,
     draft: &packager::AmountDraft,
     tanks: &[(Entity, &Container)],
+    view: &ChemMasterView,
+    order: Option<&BookOrder>,
 ) {
     let selected = amount.map(|a| a.0).unwrap_or(Units::whole(10));
+    let mastery = mastery_rows(db, knowledge, order);
+    let matching = mastery.iter().filter(|row| row.matches_order).count();
 
     panel.spawn(wrap_row()).with_children(|strip| {
         live_fact_chip(
@@ -356,16 +743,56 @@ pub(super) fn chemmaster5000_body(
                         },
                     );
 
-                    instrument_card(
-                        controls,
-                        icons,
-                        BookIcon::RawReagent,
-                        "BASE STOCK MANIFOLD",
-                        "Choose a stock vial; the selected volume enters the loaded vessel.",
-                        |section| {
-                            stock_grid(section, db, selected, knowledge.dispense_purity());
-                        },
-                    );
+                    controls.spawn(wrap_row()).with_children(|tabs| {
+                        for (choice, title) in [
+                            (ChemMasterTab::BaseStock, "Base Stock".into()),
+                            (
+                                ChemMasterTab::Mastery,
+                                match matching {
+                                    0 => "Mastery".into(),
+                                    1 => "Mastery · 1 order match".into(),
+                                    count => format!("Mastery · {count} order matches"),
+                                },
+                            ),
+                        ] {
+                            tabs.spawn(styled_button(
+                                title,
+                                PanelAction::ShowChemMasterTab(choice),
+                                if view.tab == choice {
+                                    ButtonTone::Primary
+                                } else {
+                                    ButtonTone::Utility
+                                },
+                            ));
+                        }
+                    });
+                    match view.tab {
+                        ChemMasterTab::BaseStock => instrument_card(
+                            controls,
+                            icons,
+                            BookIcon::RawReagent,
+                            "BASE STOCK MANIFOLD",
+                            "Choose a stock vial; the selected volume enters the loaded vessel.",
+                            |section| {
+                                stock_grid(section, db, selected, knowledge.dispense_purity())
+                            },
+                        ),
+                        ChemMasterTab::Mastery => instrument_card(
+                            controls,
+                            icons,
+                            BookIcon::Recorded,
+                            "RECIPE MASTERY",
+                            "Mastered recipes dispense directly into the loaded vessel.",
+                            |section| {
+                                section.spawn(label(
+                                    mastery_credit_caption(),
+                                    13.0,
+                                    TEXT_SECONDARY,
+                                ));
+                                mastery_list(section, &mastery, view, knowledge, selected, loaded);
+                            },
+                        ),
+                    }
 
                     if !tanks.is_empty() {
                         instrument_card(

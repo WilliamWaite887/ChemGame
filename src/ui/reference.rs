@@ -97,6 +97,7 @@ pub(super) fn reset(
     book.manual = default();
     book.manual_focus = None;
     book.manual_guide_amount = None;
+    book.chemmaster = default();
     if let Some(mut scrolls) = manual_scrolls {
         *scrolls = default();
     }
@@ -114,16 +115,19 @@ pub(super) fn type_search(
         return;
     };
     let manual = target == Target::ManualSearch;
-    let visible = modes.iter().any(|mode| match mode {
-        InteractionMode::ReadingBook(_) if manual => {
+    let visible = modes.iter().any(|mode| match (target, *mode) {
+        (Target::MasterySearch(machine), InteractionMode::UsingMachine(open)) => machine == open,
+        (Target::MasterySearch(_), _) => false,
+        (_, InteractionMode::ReadingBook(_)) if manual => {
             book.tab == BookTab::Recipes && !book.reference_open(*mode)
         }
-        InteractionMode::ReadingBook(_) | InteractionMode::UsingMachine(_) => !manual,
+        (_, InteractionMode::ReadingBook(_) | InteractionMode::UsingMachine(_)) => !manual,
         _ => false,
     });
     if !visible {
         book.notebook.searching = false;
         book.manual.searching = false;
+        book.chemmaster.editing = None;
         return;
     }
     let Some(mut editor) = editor else { return };
@@ -131,7 +135,12 @@ pub(super) fn type_search(
     let Some((_, outcome)) = editor.apply(target, &mut draft) else {
         return;
     };
-    if manual {
+    if matches!(target, Target::MasterySearch(_)) {
+        book.chemmaster.search = draft;
+        if outcome.is_some() {
+            book.chemmaster.editing = None;
+        }
+    } else if manual {
         if draft != book.manual.search {
             book.manual.search = draft;
             book.page = 0;
@@ -208,6 +217,7 @@ pub(super) struct ReminderInstruction;
 pub(super) enum Tone {
     Quiet,
     ListItem,
+    FocusedRecipe,
     Selected,
     Primary,
 }
@@ -246,9 +256,13 @@ pub(super) fn words(
 fn colors(tone: Tone, interaction: Interaction) -> (Color, Color) {
     let style = match tone {
         Tone::Primary => ButtonTone::Primary,
-        Tone::Quiet | Tone::ListItem | Tone::Selected => ButtonTone::Utility,
+        Tone::Quiet | Tone::ListItem | Tone::FocusedRecipe | Tone::Selected => ButtonTone::Utility,
     };
-    button_colors(style, interaction, matches!(tone, Tone::Selected))
+    button_colors(
+        style,
+        interaction,
+        matches!(tone, Tone::FocusedRecipe | Tone::Selected),
+    )
 }
 
 fn button(
@@ -260,7 +274,7 @@ fn button(
 ) -> Entity {
     let caption = caption.into();
     let (background, edge) = colors(tone, Interaction::None);
-    let list_item = matches!(tone, Tone::ListItem);
+    let list_item = matches!(tone, Tone::ListItem | Tone::FocusedRecipe);
     let mut button = parent.spawn((
         Button,
         action,
@@ -541,20 +555,32 @@ impl Notebook<'_> {
             });
             return;
         }
-        let recipes = rail_recipes(self.db, self.knowledge, self.book.rail_category);
-        let mut empty = true;
-        for recipe in recipes
+        let mut recipes: Vec<_> = rail_recipes(self.db, self.knowledge, self.book.rail_category)
             .into_iter()
             .filter(|recipe| book::matches_query(self.db, recipe, &state.search))
-        {
-            empty = false;
+            .map(|recipe| {
+                let matched = self.order.is_some_and(|order| {
+                    recipe.product_ids().next().is_some_and(|product| {
+                        order.mastered_match(self.db, self.knowledge, product)
+                    })
+                });
+                (recipe, matched)
+            })
+            .collect();
+        recipes.sort_by_key(|(_, matched)| !matched);
+        let empty = recipes.is_empty();
+        for (recipe, matched) in recipes {
             let name = product_name(self.db, recipe.id);
             let item = button(
                 page,
                 self.fonts,
                 name,
                 PanelAction::ShowRailRecipe(recipe.id),
-                Tone::ListItem,
+                if matched {
+                    Tone::FocusedRecipe
+                } else {
+                    Tone::ListItem
+                },
             );
             page.commands().entity(item).with_children(|entry| {
                 entry.spawn(row()).with_children(|station| {
@@ -564,9 +590,17 @@ impl Notebook<'_> {
                     }
                     station.spawn(words(
                         self.fonts,
-                        book::recipe_station(recipe),
+                        if matched {
+                            "ChemMaster Mastery · Fits order"
+                        } else {
+                            book::recipe_station(recipe)
+                        },
                         14.0,
-                        TEXT_SECONDARY,
+                        if matched {
+                            ORDER_ACCENT
+                        } else {
+                            TEXT_SECONDARY
+                        },
                         false,
                     ));
                 });

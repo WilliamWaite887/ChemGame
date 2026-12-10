@@ -143,6 +143,8 @@ pub struct Observed<'a> {
 pub enum Source {
     /// The ChemMaster hands it over: a base reagent, or a stock tank holds it.
     Stock,
+    /// Dispensed from the ChemMaster's Mastery tab.
+    Mastered,
     /// Comes out of the Grinder.
     Grind,
     /// A recorded recipe.
@@ -210,6 +212,9 @@ impl Evaluation {
 }
 
 pub fn source(db: &ChemDb, knowledge: &Knowledge, reagent: ReagentId) -> Source {
+    if knowledge.is_mastered_product(db, reagent) {
+        return Source::Mastered;
+    }
     if knowledge.is_reagent_unlocked(db, reagent) {
         return Source::Stock;
     }
@@ -306,10 +311,11 @@ fn evaluate_for(
             .any(|o| o.stock && o.solution.volume_of(reagent) >= need)
     };
     let source = |db: &ChemDb, knowledge: &Knowledge, reagent, need: Option<Units>| {
-        if stocked(reagent, need.unwrap_or(Units::from_raw(1))) {
+        let direct = source(db, knowledge, reagent);
+        if direct != Source::Mastered && stocked(reagent, need.unwrap_or(Units::from_raw(1))) {
             Source::Stock
         } else {
-            source(db, knowledge, reagent)
+            direct
         }
     };
     let pinned = focus
@@ -658,7 +664,10 @@ pub fn workstation(reaction: &Reaction, status: &Status, inputs: &[Input]) -> Op
                 |id: &ReagentId| inputs.iter().find(|i| i.reagent == *id).map(|i| i.source);
             if missing.iter().any(|id| source(id) == Some(Source::Grind)) {
                 Some(MachineKind::Grinder)
-            } else if missing.iter().any(|id| source(id) == Some(Source::Stock)) {
+            } else if missing
+                .iter()
+                .any(|id| matches!(source(id), Some(Source::Stock | Source::Mastered)))
+            {
                 Some(MachineKind::ChemMaster5000)
             } else {
                 None
@@ -917,7 +926,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stocked_tank_skips_its_branch_but_mastery_alone_does_not() {
+    fn stocked_tanks_and_mastered_products_skip_their_recipe_branches() {
         let (db, mut knowledge) = data();
         let bicaridine = reaction(&db, "bicaridine");
         let inaprovaline = db.reagent("inaprovaline");
@@ -930,7 +939,7 @@ mod tests {
         assert_eq!(
             evaluation.path.len(),
             2,
-            "mastery no longer stocks anything"
+            "legacy ingredient mastery does not grant direct dispensing"
         );
 
         let mut tank = Solution::new(Units::whole(200));
@@ -953,6 +962,18 @@ mod tests {
             "a tank is never the vessel being worked in: {:?}",
             evaluation.status
         );
+        knowledge.mastery.made_recipes.insert("inaprovaline".into());
+        for _ in 0..5 {
+            knowledge.credit_mastery(
+                &db,
+                [inaprovaline],
+                crate::knowledge::mastery::Contribution::Order,
+            );
+        }
+        let evaluation = evaluate(&db, &knowledge, focused(bicaridine), &[]).unwrap();
+        assert_eq!(evaluation.path, vec![bicaridine]);
+        assert_eq!(evaluation.inputs[0].source, Source::Mastered);
+        assert_eq!(evaluation.workstation, Some(MachineKind::ChemMaster5000));
     }
 
     #[test]

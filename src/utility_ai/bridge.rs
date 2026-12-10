@@ -237,6 +237,9 @@ fn apply_bridge_post_results(
         .filter(|result| {
             result.key.action == UtilityActionId::PerformJob
                 && result.result == ActionResult::Completed
+                && BRIDGE_JOBS
+                    .iter()
+                    .any(|kind| bridge_ticket_id(*kind).0 == result.key.target_key)
         })
         .map(|result| (JobTicketId(result.key.target_key), result.claim))
         .collect();

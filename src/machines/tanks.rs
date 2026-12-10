@@ -1,17 +1,11 @@
-//! Stock tanks: where mastered chemistry is kept.
+//! Installed stock tanks on the glassware rack manifold.
 //!
-//! Each mastered ingredient lets Tech Lindqvist hang one more tank on the
-//! manifold above the glassware rack. A tank is an ordinary [`Container`]:
+//! A tank is an ordinary [`Container`]:
 //! whatever goes in reacts, cools and comes back out proportionally, so a
 //! careless fill spoils the stock. Either ChemMaster fills, draws from and
 //! drains every tank through its loaded beaker.
 
 use super::*;
-
-/// Bays on the manifold, and so the most tanks a lab can own.
-pub const TANK_BAYS: u8 = 4;
-/// On the old standing scale (`shift::PRICE_SCALE`). First pass.
-pub(crate) const TANK_COST: i32 = 6;
 
 #[derive(Component, Clone, Copy, Debug, Serialize, Deserialize, MapEntities)]
 pub struct StockTank {
@@ -39,41 +33,6 @@ pub struct TankRequested {
     #[entities]
     pub tank: Entity,
     pub op: TankOp,
-}
-
-/// How many tanks mastery allows: one per mastered ingredient.
-pub fn allowed(mastery: &crate::knowledge::mastery::Mastery) -> usize {
-    mastery.count().min(TANK_BAYS as usize)
-}
-
-/// A bay's centre from the rack's root: one row against the wall, above the
-/// shelves.
-fn bay_offset(bay: u8) -> Vec3 {
-    let (radius, height) = ContainerKind::StockTank.dimensions();
-    let pitch = crate::lab::RACK.x / TANK_BAYS as f32;
-    Vec3::new(
-        (bay as f32 + 0.5) * pitch - crate::lab::RACK.x * 0.5,
-        crate::lab::RACK.y * 0.5 + 0.08 + height * 0.5,
-        -crate::lab::RACK.z * 0.5 + radius + 0.02,
-    )
-}
-
-/// Hangs a new, empty tank in the first bay of `rack` not in `owned`, and
-/// returns that bay.
-pub(crate) fn hang_tank(
-    commands: &mut Commands,
-    rack: Entity,
-    at: &Transform,
-    owned: &[u8],
-) -> Option<u8> {
-    let bay = (0..TANK_BAYS).find(|bay| !owned.contains(bay))?;
-    let tank = crate::containers::spawn_container(
-        commands,
-        ContainerKind::StockTank,
-        at.transform_point(bay_offset(bay)),
-    );
-    commands.entity(tank).insert(StockTank { rack, bay });
-    Some(bay)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -256,21 +215,5 @@ mod tests {
         send(&mut app, chemmaster, tank, TankOp::Draw);
         let drawn = &app.world().get::<Container>(beaker).unwrap().solution;
         assert!(drawn.volume_of(product).is_positive());
-    }
-
-    #[test]
-    fn mastery_allows_one_tank_per_mastered_ingredient_up_to_the_bays() {
-        let mut mastery = crate::knowledge::mastery::Mastery::default();
-        assert_eq!(allowed(&mastery), 0);
-        for (n, key) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
-            mastery.downstream.insert(key.into(), 3);
-            assert_eq!(allowed(&mastery), (n + 1).min(TANK_BAYS as usize));
-        }
-        let (radius, _) = ContainerKind::StockTank.dimensions();
-        let pitch = bay_offset(1).x - bay_offset(0).x;
-        assert!(pitch > 2.0 * radius, "neighbouring tanks overlap");
-        assert!(bay_offset(TANK_BAYS - 1).x + radius <= crate::lab::RACK.x * 0.5);
-        let top = bay_offset(0).y + ContainerKind::StockTank.dimensions().1 * 0.5;
-        assert!(top + crate::lab::RACK.y * 0.5 < crate::lab::ROOM_HEIGHT);
     }
 }

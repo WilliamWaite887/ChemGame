@@ -361,7 +361,39 @@ pub(super) fn prepare(app: &mut App, case: &str) {
     {
         knowledge.unlock_all(&db.0);
     }
+    if matches!(
+        case,
+        "chemmaster-mastery"
+            | "chemmaster-mastery-filters"
+            | "manual-mastery"
+            | "manual-mastery-order"
+    ) {
+        for (key, orders) in [("bicaridine", 5), ("kelotane", 2)] {
+            knowledge.learn(db.reactions.find(key).unwrap().id);
+            knowledge.mastery.made_recipes.insert(key.into());
+            for _ in 0..orders {
+                knowledge.credit_mastery(
+                    db,
+                    [db.reagent(key)],
+                    crate::knowledge::mastery::Contribution::Order,
+                );
+            }
+        }
+    }
     world.insert_resource(knowledge);
+    if matches!(
+        case,
+        "chemmaster-mastery" | "chemmaster-mastery-filters" | "manual-mastery-order"
+    ) {
+        let customer = request(world, "Dr. Vance", "Medical", 190.0);
+        let bicaridine = world.resource::<ChemDb>().reagent("bicaridine");
+        let mut order = world.get_mut::<Order>(customer).unwrap();
+        order.reagent = bicaridine;
+        order.specific = true;
+        order.minimum_purity = 0.8;
+        order.remedy = None;
+        world.resource_mut::<BookView>().focused_order = Some(customer);
+    }
     world.remove_resource::<Campaign>();
     world.remove_resource::<crate::security_case::SecurityCaseSummary>();
     world.remove_resource::<NewSoloCareer>();
@@ -757,6 +789,50 @@ pub(super) fn prepare(app: &mut App, case: &str) {
                 .entity_mut(waiting)
                 .insert(Transform::from_xyz(-1.5, 0.93, -2.5));
             carried(world, player);
+        }
+        "chemmaster-mastery" | "chemmaster-mastery-empty" | "chemmaster-mastery-filters" => {
+            let mut book = world.resource_mut::<BookView>();
+            book.chemmaster.tab = ChemMasterTab::Mastery;
+            if case == "chemmaster-mastery-filters" {
+                book.chemmaster.search = "kel".into();
+                book.chemmaster.category = Some(Category::Burns);
+                book.chemmaster.categories_open = true;
+            }
+            let machine = world
+                .spawn((
+                    Fixture,
+                    Machine::new(MachineKind::ChemMaster5000),
+                    DispenseAmount::default(),
+                ))
+                .id();
+            world
+                .entity_mut(player)
+                .insert(InteractionMode::UsingMachine(machine));
+            if case != "chemmaster-mastery-empty" {
+                world.spawn((
+                    Fixture,
+                    Container::new(ContainerKind::Beaker),
+                    InSlot(machine),
+                ));
+            }
+        }
+        "manual-mastery" | "manual-mastery-order" => {
+            let recipe = world
+                .resource::<ChemDb>()
+                .reactions
+                .find(if case == "manual-mastery-order" {
+                    "bicaridine"
+                } else {
+                    "kelotane"
+                })
+                .unwrap()
+                .id;
+            world
+                .entity_mut(player)
+                .insert(InteractionMode::ReadingBook(None));
+            world
+                .resource_mut::<BookView>()
+                .open_manual_recipe(recipe, None);
         }
         "chemmaster-empty"
         | "mixing-start"
@@ -2028,6 +2104,12 @@ fn render_ui_design_previews() {
             visible_text >= 10,
             "{case}: the production UI has no measured content"
         );
+        if case == "manual-mastery-order" {
+            assert!(world.query::<&PanelAction>().iter(world).any(|action| matches!(
+                action,
+                PanelAction::GuideOrder(goal) if matches!(goal.method, reference::guide::Method::Dispense(_))
+            )));
+        }
         if case.starts_with("mixing-") || case == "chemmaster-empty" || case == "reaction-chamber" {
             let (node, transform) = world
                 .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<MachineReferenceRail>>()
@@ -2198,6 +2280,11 @@ fn render_ui_design_previews() {
         "order-hud-busy",
         "delivery-window",
         "chemmaster-empty",
+        "chemmaster-mastery-empty",
+        "chemmaster-mastery",
+        "chemmaster-mastery-filters",
+        "manual-mastery",
+        "manual-mastery-order",
         "mixing-start",
         "mixing-empty",
         "mixing-orders",
