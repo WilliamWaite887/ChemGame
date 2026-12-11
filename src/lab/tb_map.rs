@@ -7503,6 +7503,40 @@ fn every_department_box_backs_onto_the_supply_dock() {
     }
 }
 
+/// The donation lever is flush to Shared Storage's wall, facing into the room
+/// the boxes line, and in reach from the Prep doorway at the head of the row.
+/// Falsified by flipping its yaw, or moving it off the doorway's wall.
+#[test]
+fn the_donation_lever_faces_shared_storage_beside_the_prep_doorway() {
+    let areas = authored_walkable_areas();
+    let at = crate::lab::CrisisSpots::authored()
+        .get("supply.donation_lever")
+        .expect("lab.map places the donation lever");
+    let floor = at.translation.with_y(0.0);
+    let out = at.rotation * Vec3::Z;
+    assert_eq!(areas.room_at(floor + out * 0.6), Some("Shared Storage"));
+    assert_ne!(
+        areas.room_at(floor - out * 0.3),
+        Some("Shared Storage"),
+        "the lever must hang on the wall, not stand in the room",
+    );
+    let doorway = parse()
+        .into_iter()
+        .find(|entity| property(entity, "bridge_id").as_deref() == Some("storage_prep"))
+        .map(|entity| footprint(&entity.brushes[0]))
+        .expect("Shared Storage has its Prep doorway");
+    let eye = Vec3::new(
+        (doorway.min_x + doorway.max_x) * 0.5,
+        1.6,
+        (doorway.min_z + doorway.max_z) * 0.5,
+    );
+    assert!(
+        at.translation.distance(eye) < crate::interaction::REACH,
+        "the lever is {} m from the doorway",
+        at.translation.distance(eye),
+    );
+}
+
 /// The lobby is public: its floor meets nothing but the station's corridor, so
 /// visitors reach the lab only across the hatch. Chemists leave by the staff
 /// entrances instead: through Shared Storage into Medical, or out of Analysis

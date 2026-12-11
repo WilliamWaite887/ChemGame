@@ -33,7 +33,7 @@ mod handoff;
 pub(crate) use handoff::publish_reviews as publish_donation_reviews;
 #[cfg(test)]
 pub(crate) use handoff::BottleReview;
-pub(crate) use handoff::DonationReview;
+pub(crate) use handoff::{DonationLever, DonationReview};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DonationSource {
@@ -336,7 +336,7 @@ impl AidIntakes {
                 let class = Remedy::Stock(super::medical_stock::CLASSES[index].0);
                 room.get(&class).copied().unwrap_or_default()
             })
-            .min()?
+            .max()?
             .min(bottle.total_volume());
         if !amount.is_positive() {
             return None;
@@ -856,11 +856,16 @@ struct AidOfferContext<'w, 's> {
             Option<&'static crate::body::Bloodstream>,
         ),
     >,
+    levers: Query<'w, 's, (&'static mut handoff::DonationLever, &'static Transform)>,
+    sounds: Option<ResMut<'w, Messages<crate::audio::EmitWorldSfx>>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_aid_offers(
     mut commands: Commands,
     mut requests: MessageReader<FromClient<OfferAidRequested>>,
+    // Optional so a headless app without interaction still sends boxes.
+    mut pulls: Option<MessageReader<FromClient<crate::interaction::InteractRequested>>>,
     mut intakes: ResMut<AidIntakes>,
     mut offered: MessageWriter<AidOffered>,
     spots: Res<super::jobs::UtilitySpots>,
@@ -883,23 +888,52 @@ fn handle_aid_offers(
         incoming,
         botany,
         physical,
+        mut levers,
+        mut sounds,
     } = context;
     let Some(db) = db.as_deref() else { return };
+    let able = |client| {
+        crate::machines::chemist_entity(&chemists, client).filter(|player| {
+            !physical.get(*player).is_ok_and(|(body, blood)| {
+                body.0.collapsed || blood.is_some_and(|blood| blood.0.incapacitated())
+            })
+        })
+    };
+    // Each box to send: who sent it, and the review the sender saw. The lever
+    // sends without one: the chemist judged the bottles as they dropped them in.
+    let mut sends = Vec::new();
+    for request in pulls.iter_mut().flat_map(|pulls| pulls.read()) {
+        let Ok((mut lever, lever_at)) = levers.get_mut(request.target) else {
+            continue;
+        };
+        let Some(player) = able(request.client_id) else {
+            continue;
+        };
+        let in_reach = positions.get(player).is_ok_and(|at| {
+            crate::interaction::authority_target_in_reach(
+                at.translation,
+                lever_at.translation,
+                crate::interaction::REACH,
+            )
+        });
+        if !in_reach {
+            continue;
+        }
+        lever.pulls = lever.pulls.wrapping_add(1);
+        crate::audio::emit_world_sfx(
+            &mut sounds,
+            crate::audio::Sfx::LeverStart,
+            lever_at.translation,
+        );
+        sends.extend(machines.iter().map(|(_, owner, ..)| (player, owner.0, None)));
+    }
     for request in requests.read() {
-        let Some(player) = crate::machines::chemist_entity(&chemists, request.client_id) else {
+        let Some(player) = able(request.client_id) else {
             continue;
         };
         let department = request.department;
         let domain = JobDomain::from_department(department);
-        if physical.get(player).is_ok_and(|(body, blood)| {
-            body.0.collapsed || blood.is_some_and(|blood| blood.0.incapacitated())
-        }) {
-            continue;
-        }
-        let Some(spot) = spots.get(intake_spot(domain)) else {
-            continue;
-        };
-        let Some((intake, _, intake_at, machine)) =
+        let Some((_, _, intake_at, machine)) =
             machines.iter().find(|(_, owner, ..)| owner.0 == department)
         else {
             continue;
@@ -934,6 +968,17 @@ fn handle_aid_offers(
             intakes.cancel_donation(domain, request.review);
             continue;
         }
+        sends.push((player, department, Some(request.review)));
+    }
+    for (player, department, seen) in sends {
+        let domain = JobDomain::from_department(department);
+        let Some(spot) = spots.get(intake_spot(domain)) else {
+            continue;
+        };
+        let Some((intake, ..)) = machines.iter().find(|(_, owner, ..)| owner.0 == department)
+        else {
+            continue;
+        };
         if intakes.awaiting_collection(domain) {
             continue;
         }
@@ -962,8 +1007,12 @@ fn handle_aid_offers(
             db,
             intakes.revisions.get(&domain).copied().unwrap_or_default(),
         );
-        if request.review != review.revision {
+        if seen.is_some_and(|seen| seen != review.revision) {
             intakes.feedback(domain, "Capacity or contents changed. Review updated quantities.");
+            continue;
+        }
+        // The lever passes every box; an empty one has nothing to say.
+        if seen.is_none() && review.bottles.is_empty() {
             continue;
         }
         if accepted.is_empty() {
@@ -1109,7 +1158,8 @@ fn medical_room(
         .collect()
 }
 
-/// Fits a detached Medical batch from an old save to its smallest shelf.
+/// Fits a detached Medical batch from an old save to the roomiest class it
+/// treats, as [`handoff::fit_bottle`] does for a fresh donation.
 fn fit_on_shelf(
     batch: &mut AidBatch,
     room: &mut [chem_sim::Units],
@@ -1121,13 +1171,15 @@ fn fit_on_shelf(
         .as_deref()
         .map_or_else(Vec::new, |label| treated_classes(db, label));
     // Unlabelled, or no medicine the shelf counts: it takes no class's room.
-    let Some(fits) = treats.iter().map(|&index| room[index]).min() else {
+    let Some(fits) = treats.iter().map(|&index| room[index]).max() else {
         return chem_sim::Units::ZERO;
     };
     let volume = batch.contents.total_volume();
-    let poured = batch.contents.take((volume - fits).clamp_non_negative());
+    let poured = batch
+        .contents
+        .take((volume - fits.clamp_non_negative()).clamp_non_negative());
     for index in treats {
-        room[index] -= batch.contents.total_volume();
+        room[index] = (room[index] - batch.contents.total_volume()).clamp_non_negative();
     }
     poured
 }
@@ -1763,7 +1815,8 @@ fn pay_out_aid_outcomes(
                     if batch.guarded {
                         if let Some(label) = batch.provenance.claimed_label.as_deref() {
                             for index in treated_classes(db, label) {
-                                room[index] -= batch.contents.total_volume();
+                                room[index] = (room[index] - batch.contents.total_volume())
+                                    .clamp_non_negative();
                             }
                         }
                     } else {
@@ -2079,6 +2132,7 @@ pub(super) fn register(app: &mut App) {
         .add_systems(
             Update,
             (
+                handoff::keep_donation_lever,
                 handle_aid_offers,
                 witness_aid_offers,
                 apply_assessment_results,
@@ -2469,6 +2523,7 @@ mod tests {
             .insert_resource(real_db())
             .insert_resource(spots)
             .add_message::<FromClient<OfferAidRequested>>()
+            .add_message::<FromClient<crate::interaction::InteractRequested>>()
             .add_message::<AidOffered>()
             .add_message::<super::super::Stimulus>()
             .add_message::<super::super::UtilityActionResolved>()
@@ -4432,17 +4487,18 @@ mod tests {
         }
 
         #[test]
-        fn a_shared_medical_dose_respects_the_fullest_class() {
+        fn a_shared_medical_dose_fills_every_class_with_room() {
             use crate::orders::{Need, Remedy};
             let db = real_db();
             let mut bottle = chem_sim::Solution::unbounded();
-            let _ = bottle.add(db.reagent("tricordrazine"), chem_sim::Units::whole(15));
+            let _ = bottle.add(db.reagent("tricordrazine"), chem_sim::Units::whole(22));
             let mut room: handoff::ShelfRoom =
                 crate::utility_ai::stock_classes(Department::Medical)
                     .iter()
-                    .map(|&class| (class, chem_sim::Units::whole(15)))
+                    .map(|&class| (class, chem_sim::Units::whole(10)))
                     .collect();
-            room.insert(Remedy::Stock(Need::Burns), chem_sim::Units::whole(5));
+            room.insert(Remedy::Stock(Need::Burns), chem_sim::Units::ZERO);
+            room.insert(Remedy::Stock(Need::Bleeding), chem_sim::Units::whole(20));
             let fit = handoff::fit_bottle(
                 Department::Medical,
                 &bottle,
@@ -4451,12 +4507,15 @@ mod tests {
                 &mut room,
                 &db,
             );
-            assert_eq!(fit.portion.total_volume(), chem_sim::Units::whole(5));
-            assert_eq!(room[&Remedy::Stock(Need::Burns)], chem_sim::Units::ZERO);
+            assert_eq!(fit.problem, None, "a full Burns shelf does not turn it away");
             assert_eq!(
-                room[&Remedy::Stock(Need::Breathing)],
-                chem_sim::Units::whole(10)
+                fit.portion.total_volume(),
+                chem_sim::Units::whole(20),
+                "whole doses up to the roomiest class"
             );
+            assert_eq!(room[&Remedy::Stock(Need::Burns)], chem_sim::Units::ZERO);
+            assert_eq!(room[&Remedy::Stock(Need::Bleeding)], chem_sim::Units::ZERO);
+            assert_eq!(room[&Remedy::Stock(Need::Breathing)], chem_sim::Units::ZERO);
         }
 
         #[test]
@@ -4577,6 +4636,50 @@ mod tests {
                 feedback(&app, Department::Medical).as_deref(),
                 Some("Shelved Burns 15u.")
             );
+        }
+
+        /// One pull submits every loaded box at once, wherever the boxes are,
+        /// without opening any of them; an empty box stays open. A lever out
+        /// of the puller's reach does nothing.
+        #[test]
+        fn the_donation_lever_submits_every_loaded_box() {
+            let (mut app, botany) = stocking_app(Department::Botany, room_for(10.0));
+            let medical = department_box(&mut app, Department::Medical, SPOT + Vec3::X * 8.0);
+            let security = department_box(&mut app, Department::Security, SPOT - Vec3::X * 8.0);
+            app.world_mut()
+                .resource_mut::<super::super::super::jobs::UtilitySpots>()
+                .insert(intake_spot(JobDomain::Security), SPOT - Vec3::X * 8.0, 1);
+            load(&mut app, botany, "ammonia", 10, None);
+            load(&mut app, medical, "kelotane", 10, Some("Kelotane"));
+            let pull = |app: &mut App, at: Vec3| {
+                let lever = app
+                    .world_mut()
+                    .spawn((handoff::DonationLever::default(), Transform::from_translation(at)))
+                    .id();
+                app.world_mut().write_message(FromClient {
+                    client_id: ClientId::Server,
+                    message: crate::interaction::InteractRequested { target: lever },
+                });
+                app.update();
+                lever
+            };
+
+            pull(&mut app, SPOT + Vec3::X * 10.0);
+            assert!(app.world().resource::<AidIntakes>().is_empty(), "out of reach");
+
+            let lever = pull(&mut app, SPOT + Vec3::X);
+            assert_eq!(app.world().get::<handoff::DonationLever>(lever).unwrap().pulls, 1);
+            let intakes = app.world().resource::<AidIntakes>();
+            assert!(intakes.awaiting_collection(JobDomain::Botany));
+            assert!(intakes.awaiting_collection(JobDomain::Medical));
+            assert!(!intakes.awaiting_collection(JobDomain::Security));
+            for (sent, sealed) in [(botany, true), (medical, true), (security, false)] {
+                assert_eq!(
+                    app.world().get::<crate::machines::DonationSealed>(sent).is_some(),
+                    sealed
+                );
+            }
+            assert_eq!(feedback(&app, Department::Security), None);
         }
 
         #[test]

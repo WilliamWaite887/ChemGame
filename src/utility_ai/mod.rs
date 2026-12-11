@@ -58,7 +58,7 @@ mod work_trace;
 
 #[cfg(test)]
 pub(crate) use aid::{publish_donation_reviews, BottleReview};
-pub(crate) use aid::{DonationReview, COLLECTION_GRACE_SECONDS, MEDICAL_SHELF_DOSES};
+pub(crate) use aid::{DonationLever, DonationReview, COLLECTION_GRACE_SECONDS, MEDICAL_SHELF_DOSES};
 pub use aid::{
     AidBatch, AidBatchId, AidError, AidIntakes, AidProvenance, AidRecord, AidRefusal, AidState,
     OfferAidRequested, PublicAidStatus, StockLevel, StockReading,

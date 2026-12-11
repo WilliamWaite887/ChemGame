@@ -404,6 +404,44 @@ mod tests {
             && reading.partial == Units::whole(4)));
     }
 
+    #[test]
+    fn a_shared_bottle_reads_full_over_a_full_class_and_drains_every_class() {
+        let db = db();
+        let mut stock = AidIntakes::default();
+        let mut shelve = |key: &str, label: &str, amount| {
+            let mut contents = Solution::unbounded();
+            let _ = contents.add(db.reagent(key), Units::whole(amount));
+            let id = stock
+                .offer(
+                    JobDomain::Medical,
+                    AidProvenance {
+                        contributor: Entity::PLACEHOLDER,
+                        claimed_label: Some(label.into()),
+                        offered_at: 0.0,
+                        domain: JobDomain::Medical,
+                    },
+                    contents,
+                )
+                .unwrap();
+            stock.assess(id, Ok(())).unwrap();
+            stock.mark_ordered(id);
+            stock.shelve_settled();
+            id
+        };
+        shelve("kelotane", "Kelotane", 30);
+        let tricord = shelve("tricordrazine", "Tricordrazine", 30);
+        let full = super::super::medical::shelf_readiness(&stock, &db);
+        assert!(full[..4]
+            .iter()
+            .all(|reading| reading.remaining == RESTOCK && reading.doses == 6));
+        stock.take_dose(tricord, Units::whole(10)).unwrap();
+        let used = super::super::medical::shelf_readiness(&stock, &db);
+        assert_eq!(used[0].remaining, RESTOCK, "Burns still holds 50u of medicine");
+        assert!(used[1..4]
+            .iter()
+            .all(|reading| reading.remaining == Units::whole(20) && reading.doses == 4));
+    }
+
     fn demand_app() -> App {
         let mut app = App::new();
         let db = db();

@@ -672,13 +672,8 @@ pub(crate) fn pixel_sign_text_mesh(text: &str, width: f32, height: f32) -> Mesh 
         cell > 0.0,
         "a {width} x {height} sign is inside its own margin: {text:?}"
     );
-    let pixel = cell * 0.78;
     let mut cursor = -(columns as f32 * cell) * 0.5;
-
-    let mut positions = Vec::<[f32; 3]>::new();
-    let mut normals = Vec::<[f32; 3]>::new();
-    let mut indices = Vec::<u32>::new();
-
+    let mut dots = Vec::new();
     for character in chars {
         if character.is_whitespace() {
             cursor += cell * 4.0;
@@ -686,24 +681,33 @@ pub(crate) fn pixel_sign_text_mesh(text: &str, width: f32, height: f32) -> Mesh 
         }
         for (row, bits) in glyph_rows(character).into_iter().enumerate() {
             for column in 0..5 {
-                if bits & (1 << (4 - column)) == 0 {
-                    continue;
+                if bits & (1 << (4 - column)) != 0 {
+                    dots.push(Vec2::new(
+                        cursor + (column as f32 + 0.5) * cell,
+                        (3.0 - row as f32) * cell,
+                    ));
                 }
-                let center_x = cursor + (column as f32 + 0.5) * cell;
-                let center_y = (3.0 - row as f32) * cell;
-                let x0 = center_x - pixel * 0.5;
-                let x1 = center_x + pixel * 0.5;
-                let y0 = center_y - pixel * 0.5;
-                let y1 = center_y + pixel * 0.5;
-                let base = positions.len() as u32;
-                positions.extend([[x0, y0, 0.0], [x0, y1, 0.0], [x1, y1, 0.0], [x1, y0, 0.0]]);
-                normals.extend([[0.0, 0.0, 1.0]; 4]);
-                indices.extend([base, base + 2, base + 1, base, base + 3, base + 2]);
             }
         }
         cursor += cell * 6.0;
     }
+    pixel_mesh(dots, cell)
+}
 
+/// The sign font's dots as real geometry: a square `cell * 0.78` wide at each
+/// centre, facing +Z. `pub(crate)` for the supply boxes' department emblems,
+/// which the same signwriter painted.
+pub(crate) fn pixel_mesh(centers: impl IntoIterator<Item = Vec2>, cell: f32) -> Mesh {
+    let half = cell * 0.78 * 0.5;
+    let mut positions = Vec::<[f32; 3]>::new();
+    let mut indices = Vec::<u32>::new();
+    for center in centers {
+        let (x0, x1, y0, y1) = (center.x - half, center.x + half, center.y - half, center.y + half);
+        let base = positions.len() as u32;
+        positions.extend([[x0, y0, 0.0], [x0, y1, 0.0], [x1, y1, 0.0], [x1, y0, 0.0]]);
+        indices.extend([base, base + 2, base + 1, base, base + 3, base + 2]);
+    }
+    let normals = vec![[0.0, 0.0, 1.0]; positions.len()];
     Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,

@@ -64,7 +64,7 @@ pub mod steam;
 /// Explicit revision for replicated Rust types that are not represented by
 /// the authored chemistry catalogs below. Bump it when one of those wire
 /// shapes changes incompatibly.
-const PROTOCOL_REVISION: u64 = 78;
+const PROTOCOL_REVISION: u64 = 79;
 
 /// FNV-1a is deliberately small and `const`: the protocol id is derived at
 /// compile time from every catalog whose list position crosses the wire.
@@ -977,6 +977,8 @@ fn register_replication(app: &mut App) {
         .replicate::<crate::machines::DonationSlot>()
         .replicate::<crate::machines::IntakeDepartment>()
         .replicate::<crate::utility_ai::DonationReview>()
+        // The Shared Storage lever, whose handle swings on every peer.
+        .replicate::<crate::utility_ai::DonationLever>()
         .replicate::<crate::utility_ai::PublicAidStatus>()
         .replicate::<Machine>()
         .replicate::<crate::bench::BenchState>()

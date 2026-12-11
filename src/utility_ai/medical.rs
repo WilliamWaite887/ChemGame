@@ -1681,6 +1681,15 @@ pub(super) fn shelf_readiness(
                 })
                 .sum();
             let partial = remaining - super::medical_stock::DOSE * doses as i32;
+            // A bottle counts toward every class it treats, so one that topped
+            // up an emptier class can hold more than this one's shelf: it
+            // reads full, and drops only once use brings it under.
+            let capacity = super::medical_stock::DOSE * super::aid::MEDICAL_SHELF_DOSES as i32;
+            let (remaining, doses, partial) = if remaining > capacity {
+                (capacity, super::aid::MEDICAL_SHELF_DOSES, Units::ZERO)
+            } else {
+                (remaining, doses, partial)
+            };
             let shared = batches.iter().any(|batch| {
                 SHELF_INJURIES
                     .iter()

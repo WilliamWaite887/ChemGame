@@ -16,6 +16,40 @@ use crate::utility_ai::{botany::BotanyWorkState, medical_stock, supply::Departme
 
 pub(super) type ShelfRoom = HashMap<Remedy, Units>;
 
+/// The `crisis_spot` of the lever beside Shared Storage's Prep doorway.
+pub(crate) const DONATION_LEVER: &str = "supply.donation_lever";
+
+/// One pull submits every loaded supply box, so a chemist can drop bottles in
+/// on the run and never open a box (`handle_aid_offers`). `pulls` only counts,
+/// for every peer's handle to swing on.
+#[derive(Component, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DonationLever {
+    pub pulls: u32,
+}
+
+/// Keeps the one replicated lever at its map spot.
+pub(super) fn keep_donation_lever(
+    mut commands: Commands,
+    spots: Option<Res<crate::lab::CrisisSpots>>,
+    levers: Query<(), With<DonationLever>>,
+) {
+    if !levers.is_empty() {
+        return;
+    }
+    let Some(at) = spots.and_then(|spots| spots.get(DONATION_LEVER)) else {
+        return;
+    };
+    commands.spawn((
+        Name::new("Donation lever"),
+        crate::interaction::Interactable::new("Donation lever: submit all supply boxes"),
+        DonationLever::default(),
+        at,
+        Visibility::default(),
+        bevy_replicon::prelude::Replicated,
+        crate::until_we_leave_the_lab(),
+    ));
+}
+
 #[derive(Component, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DonationReview {
     pub revision: u64,
@@ -106,37 +140,26 @@ pub(super) fn fit_bottle(
     if let Some(problem) = donation_problem(department, contents, claim, db) {
         return blocked(problem.into());
     }
-    let medical = department == Department::Medical;
     let total = contents.total_volume();
-    if medical && total < medical_stock::DOSE {
-        return blocked("Minimum dose is 5u".into());
-    }
     let full = contributions(department, contents, claim, db);
     if full.is_empty() {
         return blocked("No eligible stock category".into());
     }
+    if department == Department::Medical {
+        return fit_medicine(department, contents, claim, ceiling, room, db);
+    }
     let room_for = |class| room.get(&class).copied().unwrap_or(Units::ZERO);
-    let step = if medical {
-        medical_stock::DOSE
-    } else {
-        Units::from_raw(1)
-    };
-    let round = |amount: Units| Units::from_raw(amount.raw() / step.raw() * step.raw());
-    let mut take = round(total.min(ceiling));
+    let step = Units::from_raw(1);
+    let mut take = total.min(ceiling);
     let mut estimate = take;
     let mut limiting = full[0].0;
     for &(class, amount) in &full {
         let available = room_for(class);
         if available < step {
             let name = crate::utility_ai::supply::stock_name(department, class);
-            if medical && available.is_positive() {
-                return blocked(format!("{name} requires a 5u dose ({available} free)"));
-            }
             return blocked(format!("{name} at capacity"));
         }
-        let share = if medical {
-            available
-        } else if available < amount {
+        let share = if available < amount {
             let raw = i64::from(total.raw()) * i64::from(available.raw()) / i64::from(amount.raw());
             Units::from_raw(raw as i32)
         } else {
@@ -158,7 +181,7 @@ pub(super) fn fit_bottle(
             .find(|&&(class, amount)| amount > room_for(class))
         {
             limiting = overflow;
-            take = round(estimate).min(take - step);
+            take = estimate.min(take - step);
             continue;
         }
         for &(category, amount) in &stock {
@@ -172,6 +195,55 @@ pub(super) fn fit_bottle(
     }
     let name = crate::utility_ai::supply::stock_name(department, limiting);
     blocked(format!("{name} has room for {}", room_for(limiting)))
+}
+
+/// A Medical bottle is one medicine on one shelf, counted toward every class
+/// its label treats. It is taken in whole doses up to the class with the most
+/// room, so a class that is already full never turns away a medicine another
+/// class still needs. Each class's room shrinks by the dose and stops at zero.
+fn fit_medicine(
+    department: Department,
+    contents: &Solution,
+    claim: Option<&str>,
+    ceiling: Units,
+    room: &mut ShelfRoom,
+    db: &ChemDb,
+) -> BottleFit {
+    let blocked = |problem| BottleFit {
+        portion: Solution::unbounded(),
+        stock: Vec::new(),
+        problem: Some(problem),
+    };
+    let step = medical_stock::DOSE;
+    if contents.total_volume().min(ceiling) < step {
+        return blocked("Minimum dose is 5u".into());
+    }
+    let (limiting, available) = contributions(department, contents, claim, db)
+        .into_iter()
+        .map(|(class, _)| (class, room.get(&class).copied().unwrap_or(Units::ZERO)))
+        .max_by_key(|&(_, available)| available)
+        .expect("the caller checked a class is treated");
+    if available < step {
+        let name = crate::utility_ai::supply::stock_name(department, limiting);
+        if available.is_positive() {
+            return blocked(format!("{name} requires a 5u dose ({available} free)"));
+        }
+        return blocked(format!("{name} at capacity"));
+    }
+    let take = contents.total_volume().min(ceiling).min(available);
+    let portion = contents
+        .clone()
+        .split(Units::from_raw(take.raw() / step.raw() * step.raw()));
+    let stock = contributions(department, &portion, claim, db);
+    for &(class, amount) in &stock {
+        let left = room.entry(class).or_default();
+        *left = (*left - amount).clamp_non_negative();
+    }
+    BottleFit {
+        portion,
+        stock,
+        problem: None,
+    }
 }
 
 pub(super) fn shelf_room(

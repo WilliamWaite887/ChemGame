@@ -2820,6 +2820,14 @@
 "department" "Bridge"
 "angles" "0 180 0"
 }
+// The donation lever on the wall beside the Prep doorway, at the head of the
+// box row: one pull submits every loaded box (`aid::handoff::DonationLever`).
+{
+"classname" "crisis_spot"
+"origin" "-181 305 44"
+"angles" "0 -90 0"
+"id" "supply.donation_lever"
+}
 // The lab's mailbox, through the walled-up Prep doorway: couriers post from
 // the lobby, the chemist opens it from the storeroom.
 {

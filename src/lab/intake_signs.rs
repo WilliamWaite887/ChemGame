@@ -7,19 +7,24 @@
 //!   a slow amber pulse when low, a fast red one when out, dark while the
 //!   department takes nothing from Chemistry;
 //! - the Mixing Hall's wall ticker, showing all seven departments and the
-//!   most pressing shortage.
+//!   most pressing shortage;
+//! - each Supply Dock box in its own department's enamel and emblem, where
+//!   the model it shares with Medical has a teal cross;
+//! - the donation lever beside the Prep doorway, its handle swinging on
+//!   every pull.
 //!
 //! Presentation only, run on every peer. Everything it reads replicates:
-//! `IntakeDepartment`, `DonationSealed`, and the `PublicDepartmentStatus` and
-//! `PublicAidStatus` rows. The light is the `__PowerLight` node in the
-//! intake's GLB (`build_medical_intake.py`), found once the scene has spawned.
+//! `IntakeDepartment`, `DonationSealed`, `DonationLever`, and the
+//! `PublicDepartmentStatus` and `PublicAidStatus` rows. The light and the
+//! cross are `__PowerLight` and `__Cross*` nodes in the intake's GLB
+//! (`build_medical_intake.py`), found once the scene has spawned.
 
 use bevy::prelude::*;
 
-use super::tb::{pixel_sign_text_mesh, SIGN_TEXT_MARGIN};
+use super::tb::{pixel_mesh, pixel_sign_text_mesh, SIGN_TEXT_MARGIN};
 use crate::machines::{DonationSealed, IntakeDepartment};
 use crate::orders::Department;
-use crate::utility_ai::{PublicAidStatus, PublicDepartmentStatus, StockLevel};
+use crate::utility_ai::{DonationLever, PublicAidStatus, PublicDepartmentStatus, StockLevel};
 
 mod ticker;
 pub(crate) use ticker::priority as ticker_priority;
@@ -148,6 +153,9 @@ pub(super) fn register(app: &mut App) {
                 find_intake_lamps,
                 drive_intake_lamps,
                 dress_plaques,
+                redecorate_boxes,
+                dress_levers,
+                swing_levers,
                 ticker::dress,
                 write_plaque_lines,
                 ticker::refresh,
@@ -156,6 +164,280 @@ pub(super) fn register(app: &mut App) {
                 .chain()
                 .run_if(in_state(crate::AppState::Playing)),
         );
+}
+
+/// A department's emblem, painted where Medical's box has its cross: eleven
+/// rows of eleven dots in the sign font's hand. Medical keeps its cross.
+#[rustfmt::skip]
+fn emblem(department: Department) -> Option<[&'static str; 11]> {
+    Some(match department {
+        Department::Medical => return None,
+        // A shield.
+        Department::Security => [
+            "###########", "###########", "##.......##", "##.......##",
+            "##.......##", ".##.....##.", ".##.....##.", "..##...##..",
+            "...##.##...", "....###....", ".....#.....",
+        ],
+        // A strapped crate.
+        Department::Cargo => [
+            "###########", "##.......##", "#.#.....#.#", "#..#...#..#",
+            "#...#.#...#", "#....#....#", "#...#.#...#", "#..#...#..#",
+            "#.#.....#.#", "##.......##", "###########",
+        ],
+        // A gear.
+        Department::Engineering => [
+            "....###....", ".##.###.##.", ".#########.", "..###.###..",
+            "####...####", "###.....###", "####...####", "..###.###..",
+            ".#########.", ".##.###.##.", "....###....",
+        ],
+        // A sprout.
+        Department::Botany => [
+            ".##.....##.", "####...####", "#####.#####", ".####.####.",
+            "..###.###..", "....#.#....", ".....#.....", ".....#.....",
+            ".....#.....", "..#######..", ".#########.",
+        ],
+        // A serving cloche.
+        Department::Service => [
+            "...........", ".....#.....", "....###....", "..#######..",
+            ".##.######.", ".#.#######.", "###########", "###########",
+            "...........", "###########", "...........",
+        ],
+        // A star.
+        Department::Bridge => [
+            ".....#.....", ".....#.....", "....###....", "....###....",
+            "###########", ".#########.", "..#######..", "...#####...",
+            "..###.###..", "..##...##..", ".#.......#.",
+        ],
+    })
+}
+
+/// One emblem dot, metres: eleven span the cross they replace.
+const EMBLEM_CELL: f32 = 0.01;
+/// How far the emblem stands off its field's centre: just proud of the face.
+const EMBLEM_LIFT: f32 = 0.0105;
+
+fn emblem_mesh(rows: &[&str; 11]) -> Mesh {
+    pixel_mesh(
+        rows.iter().enumerate().flat_map(|(row, line)| {
+            line.chars().enumerate().filter(|(_, dot)| *dot == '#').map(move |(column, _)| {
+                Vec2::new(column as f32 - 5.0, 5.0 - row as f32) * EMBLEM_CELL
+            })
+        }),
+        EMBLEM_CELL,
+    )
+}
+
+#[derive(Component)]
+struct Redecorated;
+
+/// Paints a Supply Dock box in its department: the enamel (cross field,
+/// stripe and lip) in its colour, its emblem where the cross was. Both come
+/// from the department's accent the way Medical's own teal and pale cross
+/// come from Medical's: enamel at half the accent, marks most of the way to
+/// white. Waits for the model's scene to spawn.
+#[allow(clippy::type_complexity)]
+fn redecorate_boxes(
+    mut commands: Commands,
+    intakes: Query<(Entity, &IntakeDepartment), Without<Redecorated>>,
+    children: Query<&Children>,
+    names: Query<&Name>,
+    paints: Query<&MeshMaterial3d<StandardMaterial>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    for (intake, department) in &intakes {
+        let Some(rows) = emblem(department.0) else {
+            commands.entity(intake).insert(Redecorated);
+            continue;
+        };
+        let part = |suffix: &str| {
+            children.iter_descendants(intake).find(|part| {
+                names
+                    .get(*part)
+                    .is_ok_and(|name| name.as_str().ends_with(suffix))
+            })
+        };
+        // A node's paint is on the node itself or on a primitive under it.
+        let paint = |node: Entity| {
+            std::iter::once(node)
+                .chain(children.iter_descendants(node))
+                .find_map(|part| paints.get(part).ok().map(|paint| paint.0.clone()))
+        };
+        let (Some(field), Some(arms), Some(upright)) =
+            (part("__CrossField"), part("__CrossArms"), part("__CrossUpright"))
+        else {
+            continue;
+        };
+        let (Some(old_enamel), Some(old_mark)) = (paint(field), paint(arms)) else {
+            continue;
+        };
+        let (Some(mut enamel), Some(mut mark)) = (
+            materials.get(&old_enamel).cloned(),
+            materials.get(&old_mark).cloned(),
+        ) else {
+            continue;
+        };
+        let accent = crate::ui::department_accent(department.0).to_linear();
+        enamel.base_color = (accent * 0.5).with_alpha(1.0).into();
+        let pale = accent * 0.3 + LinearRgba::rgb(0.7, 0.7, 0.7);
+        mark.base_color = pale.with_alpha(1.0).into();
+        mark.emissive = (pale * 0.2).with_alpha(1.0);
+        mark.cull_mode = None;
+        let (enamel, mark) = (materials.add(enamel), materials.add(mark));
+        for part in children.iter_descendants(intake) {
+            match paints.get(part) {
+                Ok(paint) if paint.0 == old_enamel => {
+                    commands.entity(part).insert(MeshMaterial3d(enamel.clone()));
+                }
+                // The indicator's tick marks share the cross's paint.
+                Ok(paint) if paint.0 == old_mark => {
+                    commands.entity(part).insert(MeshMaterial3d(mark.clone()));
+                }
+                _ => {}
+            }
+        }
+        commands.entity(arms).insert(Visibility::Hidden);
+        commands.entity(upright).insert(Visibility::Hidden);
+        commands.entity(field).with_child((
+            Name::new(format!("{} emblem", department.0.label())),
+            Mesh3d(meshes.add(emblem_mesh(&rows))),
+            MeshMaterial3d(mark),
+            Transform::from_xyz(0.0, 0.0, EMBLEM_LIFT),
+        ));
+        commands.entity(intake).insert(Redecorated);
+    }
+}
+
+/// The lever's plate and its plaque, from the wall face out, metres.
+const LEVER_PLATE: Vec3 = Vec3::new(0.16, 0.3, 0.03);
+const LEVER_PLAQUE: Vec3 = Vec3::new(0.44, 0.11, 0.03);
+/// The handle's angle about its pivot, radians: up and out at rest, down when
+/// pulled.
+const LEVER_REST: f32 = -0.6;
+const LEVER_PULLED: f32 = 0.8;
+/// Seconds a pull takes going down, held down, and springing back.
+const LEVER_THROW: f32 = 0.12;
+const LEVER_HOLD: f32 = 0.18;
+const LEVER_RETURN: f32 = 0.5;
+
+/// The pivot of a lever's handle, swung by [`swing_levers`].
+#[derive(Component)]
+struct LeverHandle {
+    lever: Entity,
+    seen: u32,
+    since: f32,
+}
+
+/// Builds the donation lever: a plate on the wall, a steel handle with a red
+/// knob, and a plaque over it naming what it does.
+fn dress_levers(
+    mut commands: Commands,
+    assets: Option<Res<SignAssets>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    levers: Query<(Entity, &DonationLever), Without<Dressed>>,
+) {
+    let Some(assets) = assets else {
+        return;
+    };
+    for (entity, lever) in &levers {
+        let steel = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.62, 0.66, 0.7),
+            metallic: 0.85,
+            perceptual_roughness: 0.3,
+            ..default()
+        });
+        let knob = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.85, 0.16, 0.1),
+            perceptual_roughness: 0.45,
+            ..default()
+        });
+        let face = LEVER_PLATE.z;
+        commands
+            .entity(entity)
+            .insert(Dressed)
+            .with_children(|parent| {
+                parent.spawn((
+                    Mesh3d(meshes.add(Cuboid::from_size(LEVER_PLATE))),
+                    MeshMaterial3d(assets.backing.clone()),
+                    Transform::from_xyz(0.0, 0.0, face * 0.5),
+                ));
+                let plaque_y = LEVER_PLATE.y * 0.5 + LEVER_PLAQUE.y * 0.5 + 0.03;
+                parent.spawn((
+                    Mesh3d(meshes.add(Cuboid::from_size(LEVER_PLAQUE))),
+                    MeshMaterial3d(assets.backing.clone()),
+                    Transform::from_xyz(0.0, plaque_y, LEVER_PLAQUE.z * 0.5),
+                ));
+                parent.spawn((
+                    Mesh3d(meshes.add(lettering("DONATE ALL", LEVER_PLAQUE.x * 0.86, STATE_TALL))),
+                    MeshMaterial3d(assets.lettering.clone()),
+                    Transform::from_xyz(0.0, plaque_y, LEVER_PLAQUE.z * 1.02),
+                ));
+                parent
+                    .spawn((
+                        LeverHandle {
+                            lever: entity,
+                            seen: lever.pulls,
+                            since: f32::INFINITY,
+                        },
+                        Transform::from_xyz(0.0, -0.04, face)
+                            .with_rotation(Quat::from_rotation_x(LEVER_REST)),
+                        Visibility::default(),
+                    ))
+                    .with_children(|handle| {
+                        handle.spawn((
+                            Mesh3d(meshes.add(Cylinder::new(0.028, 0.07))),
+                            MeshMaterial3d(steel.clone()),
+                            Transform::from_rotation(Quat::from_rotation_z(
+                                std::f32::consts::FRAC_PI_2,
+                            )),
+                        ));
+                        handle.spawn((
+                            Mesh3d(meshes.add(Cuboid::new(0.02, 0.02, 0.17))),
+                            MeshMaterial3d(steel),
+                            Transform::from_xyz(0.0, 0.0, 0.085),
+                        ));
+                        handle.spawn((
+                            Mesh3d(meshes.add(Sphere::new(0.03))),
+                            MeshMaterial3d(knob),
+                            Transform::from_xyz(0.0, 0.0, 0.175),
+                        ));
+                    });
+            });
+    }
+}
+
+/// How far down a handle is, `since` seconds into a pull: 0 at rest, 1 down.
+fn lever_travel(since: f32) -> f32 {
+    if since < LEVER_THROW {
+        since / LEVER_THROW
+    } else if since < LEVER_THROW + LEVER_HOLD {
+        1.0
+    } else {
+        1.0 - ((since - LEVER_THROW - LEVER_HOLD) / LEVER_RETURN).min(1.0)
+    }
+}
+
+fn swing_levers(
+    time: Res<Time>,
+    levers: Query<&DonationLever>,
+    mut handles: Query<(&mut LeverHandle, &mut Transform)>,
+) {
+    for (mut handle, mut transform) in &mut handles {
+        let Ok(lever) = levers.get(handle.lever) else {
+            continue;
+        };
+        if lever.pulls != handle.seen {
+            handle.seen = lever.pulls;
+            handle.since = 0.0;
+        }
+        handle.since += time.delta_secs();
+        let angle = LEVER_REST + (LEVER_PULLED - LEVER_REST) * lever_travel(handle.since);
+        let rotation = Quat::from_rotation_x(angle);
+        if transform.rotation != rotation {
+            transform.rotation = rotation;
+        }
+    }
 }
 
 fn load_sign_assets(
@@ -384,12 +666,36 @@ mod tests {
             find_intake_lamps,
             drive_intake_lamps,
             dress_plaques,
+            redecorate_boxes,
+            dress_levers,
+            swing_levers,
             ticker::dress,
             write_plaque_lines,
             ticker::refresh,
             redraw_sign_lines,
         ));
         schedule.initialize(&mut world).unwrap();
+    }
+
+    /// Every box but Medical's wears its own emblem, a full eleven-by-eleven
+    /// grid of dots, and no two departments share one.
+    #[test]
+    fn every_supply_dock_box_has_its_own_emblem() {
+        let mut seen = Vec::new();
+        for department in Department::ALL {
+            let Some(rows) = emblem(department) else {
+                assert_eq!(department, Department::Medical, "{department:?} has no emblem");
+                continue;
+            };
+            assert!(
+                rows.iter()
+                    .all(|row| row.len() == 11 && row.chars().all(|dot| matches!(dot, '#' | '.'))),
+                "{department:?}'s emblem is not an 11x11 grid",
+            );
+            assert!(!seen.contains(&rows), "{department:?} copies another emblem");
+            seen.push(rows);
+        }
+        assert_eq!(seen.len(), Department::ALL.len() - 1);
     }
 
     /// An empty mesh would cause a slab use-after-free error in Bevy.
